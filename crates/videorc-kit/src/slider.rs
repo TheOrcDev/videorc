@@ -21,12 +21,18 @@ pub use gpui_base::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     chrome::{self, Direction, box_shadow},
     switch::knob,
-    theme::{Appearance, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Shadow},
 };
 
 /// The thumb's diameter.
 const THUMB: f32 = 16.0;
+
+/// The key context around every slider. gpui-base's slider sets none, so a
+/// page that leaves a key to whatever takes it (the Studio's soundboard
+/// digits: Electron's `soundKeyBlocked` yields to `role="slider"`) can tell
+/// that a slider has the focus from the focused path's contexts.
+pub const SLIDER_CONTEXT: &str = "Slider";
 
 #[derive(IntoElement)]
 pub struct Slider {
@@ -109,7 +115,7 @@ impl Slider {
 impl RenderOnce for Slider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         // The keys work while this handle has focus; one per slider state.
         let focus: FocusHandle = window
@@ -246,7 +252,7 @@ impl RenderOnce for Slider {
         if let Some(label) = self.accessibility_label {
             slider = slider.accessibility_label(label);
         }
-        slider.flex().w_full().items_center().child(
+        let slider = slider.flex().w_full().items_center().child(
             gpui_base::SliderTrack::new(&self.state)
                 .disabled(disabled)
                 .when(!disabled, |track| {
@@ -271,6 +277,14 @@ impl RenderOnce for Slider {
                         .child(range_fill)
                         .child(thumb),
                 ),
-        )
+        );
+        // A plain wrapper, laid out as the slider was, that names it in the
+        // key-context stack ([`SLIDER_CONTEXT`]).
+        div()
+            .key_context(SLIDER_CONTEXT)
+            .flex()
+            .w_full()
+            .items_center()
+            .child(slider)
     }
 }

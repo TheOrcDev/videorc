@@ -324,6 +324,11 @@ impl<B: StudioBackend> Studio<B> {
             self.post(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
+        // A debug parity seed's fake page: no provider is asked.
+        #[cfg(debug_assertions)]
+        if let Some(url) = self.details_now().smoke_oauth_url {
+            return Some(url);
+        }
         let mut params = json!({ "platform": platform });
         if !optional_scopes.is_empty() {
             params["optionalScopes"] = json!(optional_scopes);
@@ -697,6 +702,12 @@ impl<B: StudioBackend> Studio<B> {
         if !self.is_connected() {
             self.post(vec![crate::user_error::toast_offline(ctx)]);
             return None;
+        }
+        // A debug parity seed's fake page: X is not asked.
+        #[cfg(debug_assertions)]
+        if let Some(url) = self.details_now().smoke_oauth_url {
+            self.show_browser_approval(copy::APPROVE_X_LIVE, &url);
+            return Some(url);
         }
         match self
             .livestream_call(methods::X_START_LIVE_AUTHORIZATION, json!({}))

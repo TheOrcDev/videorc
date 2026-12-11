@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use crate::{
     balanced_text::BalancedText,
     icon::{IconName, icon},
+    label::static_text_with_id,
     theme::{Appearance, TypeScale, hsla, resolve},
     tokens::{radius, text},
 };
@@ -161,6 +162,7 @@ impl RenderOnce for Field {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
         let _invalid = self.invalid;
+        let label_id = SharedString::from(format!("{}/label", self.id));
         let label_row = self.label.map(|label| {
             let words = div()
                 .min_w(px(0.0))
@@ -171,7 +173,9 @@ impl RenderOnce for Field {
                 // Electron keeps the label in the foreground; the error
                 // line below carries the refusal.
                 .text_color(hsla(t.foreground))
-                .child(label);
+                // A text node, so a screen reader (and the ui-driver) reads
+                // the label even where the control's own name differs.
+                .child(static_text_with_id(label_id, label));
             let name = div()
                 .flex()
                 .flex_1()
@@ -221,7 +225,7 @@ impl RenderOnce for Field {
                     if horizontal {
                         row.child(BalancedText::new(description_id, description, 12.0, line))
                     } else {
-                        row.child(description)
+                        row.child(static_text_with_id(description_id, description))
                     }
                 })
         });

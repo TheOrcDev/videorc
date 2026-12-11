@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Role, SharedString,
     StrikethroughStyle, Subscription, UnderlineStyle, WeakEntity, Window, div, list, prelude::*,
     px,
 };
@@ -38,10 +38,12 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::spinner::Spinner;
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::{Color, Theme, radius, size, text};
@@ -52,11 +54,12 @@ use videorc_protocol::{
     CleanCutTranscriptSegment, CleanCutTranscriptWord, RecordingFinalizationState, SessionListItem,
 };
 
-use super::SidekickScreen;
 use super::clean_cut::OpenLibrarySession;
+use super::{SidekickScreen, Tab};
 use crate::screens::session_player::{self, Player, PlayheadMoved};
 
 const BACK_TO_CLEAN_CUT: &str = "Back to Clean cut";
+const BACK_TO_LIBRARY: &str = "Back to Library";
 const KIND_OF_CUT: &str = "Kind of cut";
 const WHAT_PLAYS: &str = "What plays";
 const PREVIEW_THE_CUT: &str = "Preview the cut";
@@ -181,6 +184,9 @@ pub struct ReviewState {
     mode: CleanCutMode,
     /// The job asked for; `None` follows the newest job of `mode`.
     job_id: Option<String>,
+    /// Opened from the Library (origin Library, E-12): leaving goes back
+    /// to its row.
+    from_library: bool,
     load: Load,
     /// Only the newest load lands.
     generation: u64,
@@ -520,22 +526,93 @@ impl SidekickScreen {
     }
 
     /// Opens one job's review in place of the card, its recording in the
-    /// shared player.
+    /// shared player. On the recording the Library asked for, it goes back
+    /// to the Library.
     pub(crate) fn open_clean_cut_review(
         &mut self,
         job_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((session_id, mode)) = self.clean_cut.as_ref().and_then(|clean| {
-            clean
-                .jobs
-                .iter()
-                .find(|job| job.id == job_id)
-                .map(|job| (job.source_session_id.clone(), job.mode))
+        let Some((session_id, mode, from_library)) = self.clean_cut.as_ref().and_then(|clean| {
+            clean.jobs.iter().find(|job| job.id == job_id).map(|job| {
+                (
+                    job.source_session_id.clone(),
+                    job.mode,
+                    clean
+                        .library_focus
+                        .returns_to_library(&job.source_session_id),
+                )
+            })
         }) else {
             return;
         };
+        self.open_review(session_id, mode, Some(job_id), from_library, window, cx);
+    }
+
+    /// The Library's ⋯ → Make a clean cut… (`review: None`: the card picks
+    /// that recording, and an open review closes, its draft kept) or Review
+    /// clean cut (the recording's newest finished cut of `mode`), as
+    /// Electron's `applyCleanCutRequest` does. Either way the review goes
+    /// back to the Library.
+    pub(crate) fn open_clean_cut_from_library(
+        &mut self,
+        session_id: String,
+        review: Option<CleanCutMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_clean_cut(window, cx);
+        self.select_tab(Tab::CleanCut.index(), cx);
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.picked = Some(session_id.clone());
+            clean.library_focus.ask(&session_id);
+        }
+        match review {
+            Some(mode) => self.open_review(session_id, mode, None, true, window, cx),
+            None => self.close_clean_cut_review(cx),
+        }
+        cx.notify();
+    }
+
+    /// A notice's door into Clean cut: Electron's `openCleanCut` with no
+    /// Library origin. The ready entry's Review opens that job's review
+    /// (`review: Some((mode, job))`); "Open Clean cut" on an automatic cut
+    /// that didn't start picks its recording in the card, closing an open
+    /// review (its draft kept). Either way a review goes back to Clean cut.
+    pub(crate) fn open_clean_cut_from_notice(
+        &mut self,
+        session_id: String,
+        review: Option<(CleanCutMode, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_clean_cut(window, cx);
+        self.select_tab(Tab::CleanCut.index(), cx);
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.library_focus.forget();
+            if review.is_none() {
+                clean.picked = Some(session_id.clone());
+            }
+        }
+        match review {
+            Some((mode, job_id)) => {
+                self.open_review(session_id, mode, Some(job_id), false, window, cx)
+            }
+            None => self.close_clean_cut_review(cx),
+        }
+        cx.notify();
+    }
+
+    fn open_review(
+        &mut self,
+        session_id: String,
+        mode: CleanCutMode,
+        job_id: Option<String>,
+        from_library: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_clean_cut_review(cx);
         let player = session_player::hosted(session_player::Mode::Embedded, window, cx);
         let playhead = player.as_ref().map(|player| {
@@ -547,7 +624,8 @@ impl SidekickScreen {
         let review = ReviewState {
             session_id,
             mode,
-            job_id: Some(job_id),
+            job_id,
+            from_library,
             load: Load::Loading,
             generation: 0,
             draft: Draft::default(),
@@ -1104,7 +1182,31 @@ impl SidekickScreen {
             review.leave.open(window, cx);
             cx.notify();
         } else {
-            self.close_clean_cut_review(cx);
+            self.leave_clean_cut_review(cx);
+        }
+    }
+
+    /// Leaves the review for where it was opened (E-12): the Library's row
+    /// (whose opening drops the Library's ask, `openLibrarySession`), or
+    /// Clean cut's list.
+    fn leave_clean_cut_review(&mut self, cx: &mut Context<Self>) {
+        let library_row = self
+            .review()
+            .filter(|review| review.from_library)
+            .map(|review| review.session_id.clone());
+        self.close_clean_cut_review(cx);
+        if let Some(session_id) = library_row {
+            self.forget_library_focus();
+            cx.emit(OpenLibrarySession(session_id));
+        }
+    }
+
+    /// Drops the Library's ask (`setCleanCutRequest(null)`): the shell calls
+    /// it on every way to a page except the Library's own Clean cut route.
+    /// A review already open keeps its way back, as Electron's does.
+    pub(crate) fn forget_library_focus(&mut self) {
+        if let Some(clean) = self.clean_cut.as_mut() {
+            clean.library_focus.forget();
         }
     }
 
@@ -1132,7 +1234,7 @@ impl SidekickScreen {
         if let Some(next) = next {
             clean.persist_drafts(&next);
         }
-        self.close_clean_cut_review(cx);
+        self.leave_clean_cut_review(cx);
     }
 
     /// "Save changes": one `cleanCut.updateEdl`, then the cut renders again.
@@ -1525,6 +1627,12 @@ fn header(
     };
     let other_job = view::latest_job(&clean.jobs, &review.session_id, other);
     let locked = |mode: CleanCutMode| review.mode != mode && (changes > 0 || other_job.is_none());
+    // Back where the review was opened (E-12): the Library row, or the list.
+    let back = if review.from_library {
+        BACK_TO_LIBRARY
+    } else {
+        BACK_TO_CLEAN_CUT
+    };
 
     let mut row = div()
         .flex()
@@ -1541,9 +1649,9 @@ fn header(
         .child(
             Button::new("clean-cut-review-back")
                 .variant(ButtonVariant::Ghost)
-                .accessibility_label(BACK_TO_CLEAN_CUT)
+                .accessibility_label(back)
                 .child(icon(IconName::ArrowLeft, 16., fg))
-                .child(BACK_TO_CLEAN_CUT)
+                .child(back)
                 .on_click(cx.listener(|screen, _, window, cx| screen.review_back(window, cx))),
         )
         .child(
@@ -1571,19 +1679,18 @@ fn header(
         );
     if let Some(derived) = review.derived.as_ref() {
         let stats = derived.stats;
-        let tail = match &derived.blocks {
-            Some(blocks) => format!(
-                " · {} parts",
-                blocks.iter().filter(|block| !block.removed).count()
-            ),
-            None => format!(" · {} cuts", stats.cuts),
-        };
+        let kept_parts = derived
+            .blocks
+            .as_ref()
+            .map(|blocks| blocks.iter().filter(|block| !block.removed).count());
+        let tail = view::review_count_label(stats.cuts, kept_parts);
         row = row.child(
             div()
                 .flex()
                 .flex_none()
                 .items_baseline()
                 .gap(px(8.))
+                .tabular_nums()
                 .child(
                     div()
                         .text_size(px(15.))
@@ -1778,7 +1885,7 @@ fn moments(pins: &[Pin], t: &Theme, cx: &mut Context<SidekickScreen>) -> Option<
                 .accessibility_label(pin.label.clone())
                 .tooltip(tip)
                 .child(icon(pin_icon(&pin.kind), 12., fg))
-                .child(clock(start))
+                .child(div().tabular_nums().child(clock(start)))
                 .child(div().min_w(px(0.)).truncate().child(pin.label.clone()))
                 .on_click(cx.listener(move |screen, _, _, cx| screen.review_seek(start, cx))),
         );
@@ -1803,6 +1910,7 @@ fn moments(pins: &[Pin], t: &Theme, cx: &mut Context<SidekickScreen>) -> Option<
                         div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(muted)
+                            .tabular_nums()
                             .child(format!("· {}", pins.len())),
                     ),
             )
@@ -1942,7 +2050,12 @@ fn kind_chips(chips: &[KindChip], t: &Theme, cx: &mut Context<SidekickScreen>) -
                     .bg(hsla(tone_color(chip.group.tone, t))),
             )
             .child(chip.group.label)
-            .child(div().text_color(muted).child(chip.count_label()));
+            .child(
+                div()
+                    .text_color(muted)
+                    .tabular_nums()
+                    .child(chip.count_label()),
+            );
         group = group.item(
             ToggleItem::new(chip.group.id.as_str(), chip.group.label)
                 .disabled(chip.state == ChipState::Empty)
@@ -2056,7 +2169,7 @@ fn word(
         .px(px(1.))
         .rounded(px(radius::CHIP))
         .hover(move |style| style.bg(accent))
-        .child(text.to_string());
+        .child(word_text(index, text));
     let selected_word = context
         .selection
         .is_some_and(|(low, high)| (low..=high).contains(&index));
@@ -2111,13 +2224,28 @@ fn word(
         .on_mouse_down(MouseButton::Left, press)
         .on_mouse_move(drag);
     match state {
-        // Why it's a cut and what a click does, on hover.
-        Some((removal, cut, _)) => word
-            .id(("clean-cut-word", index))
-            .tooltip(tooltip(model::removal_title(removal, cut)))
-            .into_any_element(),
+        // Why it's a cut and what a click does, on hover. A cut word is a
+        // deletion to assistive technology, as Electron's `<del>` run.
+        Some((removal, cut, _)) => {
+            let word = word.id(("clean-cut-word", index));
+            let word = if cut {
+                word.role(Role::ContentDeletion)
+            } else {
+                word
+            };
+            word.tooltip(tooltip(model::removal_title(removal, cut)))
+                .into_any_element()
+        }
         None => word.into_any_element(),
     }
+}
+
+/// A transcript word's words, as a screen reader reads them: an accessible
+/// label (GPUI draws a bare string with no node). Its id is the word's index,
+/// unique in the transcript, never the words (`static_text`), since a
+/// transcript repeats words ("the", "so") and two nodes with one id panic.
+fn word_text(index: usize, text: &str) -> gpui::Text {
+    static_text_with_id(("clean-cut-word-text", index), text.to_string())
 }
 
 /// A cut with no words: a silence, a pause with sound, the start or the end.
@@ -2129,11 +2257,13 @@ fn cut_marker(
 ) -> AnyElement {
     let id = removal.id.clone();
     let weak = weak.clone();
-    let mut badge = Badge::new(model::marker_label(removal)).variant(if removal.enabled {
-        BadgeVariant::Outline
-    } else {
-        BadgeVariant::Ghost
-    });
+    let mut badge = Badge::new(model::marker_label(removal))
+        .tabular_nums()
+        .variant(if removal.enabled {
+            BadgeVariant::Outline
+        } else {
+            BadgeVariant::Ghost
+        });
     if removal.kind == CleanCutRemovalKind::Gap {
         badge = badge.icon(icon(IconName::Waveform, 12., hsla(t.muted_foreground)));
     }
@@ -2185,6 +2315,7 @@ fn pin_marker(pin: &Pin, weak: &WeakEntity<SidekickScreen>, t: &Theme) -> AnyEle
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.subtle))
+                .tabular_nums()
                 .child(clock(start)),
         )
         .into_any_element()
@@ -2226,6 +2357,7 @@ fn block_row(block: &Block, weak: &WeakEntity<SidekickScreen>, t: &Theme) -> Any
                 .flex_none()
                 .type_scale(text::META)
                 .text_color(muted)
+                .tabular_nums()
                 .child(format!(
                     "{}–{} · {}",
                     clock(block.start_ms),
@@ -2480,4 +2612,110 @@ fn leave_dialog(review: &ReviewState, cx: &mut Context<SidekickScreen>) -> AnyEl
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use gpui::{Context, IntoElement, Render, TestAppContext, WeakEntity, Window, div, prelude::*};
+    use videorc_app_core::buddy::clean_cut_review::{Paragraph, Token};
+    use videorc_app_core::smoke::{
+        gpui_tree::parse_gpui_tree,
+        ui_tree::{UiNode, UiSelector},
+    };
+    use videorc_kit::theme;
+    use videorc_protocol::{CleanCutRemoval, CleanCutRemovalKind};
+
+    use super::{RowContext, paragraph_row};
+
+    fn word(index: usize, text: &str, removal: Option<&str>) -> Token {
+        Token::Word {
+            index,
+            text: text.into(),
+            start_ms: index as u64 * 500,
+            end_ms: index as u64 * 500 + 400,
+            removal_ids: removal.map(|id| vec![id.to_string()]).unwrap_or_default(),
+        }
+    }
+
+    /// "so the um the take": "the" twice, "um" cut.
+    struct Row;
+
+    impl Render for Row {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = theme::resolve(None, window, cx);
+            let mut by_id = HashMap::new();
+            by_id.insert(
+                "um-1".to_string(),
+                CleanCutRemoval {
+                    id: "um-1".into(),
+                    start_ms: 1000,
+                    end_ms: 1400,
+                    start_frame: 30,
+                    end_frame: 42,
+                    kind: CleanCutRemovalKind::Filler,
+                    reason: "um".into(),
+                    confidence: None,
+                    enabled: true,
+                },
+            );
+            let paragraph = Paragraph {
+                key: "p0".into(),
+                start_ms: 0,
+                end_ms: 2400,
+                tokens: vec![
+                    word(0, "so", None),
+                    word(1, "the", None),
+                    word(2, "um", Some("um-1")),
+                    word(3, "the", None),
+                    word(4, "take", None),
+                ],
+                removal_ids: vec!["um-1".into()],
+            };
+            let weak = WeakEntity::new_invalid();
+            let context = RowContext {
+                by_id: &by_id,
+                selected: None,
+                active: None,
+                selection: None,
+                weak: &weak,
+            };
+            div().child(paragraph_row(&paragraph, &context, t))
+        }
+    }
+
+    #[gpui::test]
+    fn transcript_words_are_read_and_a_cut_word_is_a_deletion(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Row);
+        window.update(|window, _| window.activate_a11y_in_process());
+        // A repeated word gets its own node: no duplicate id (debug panics).
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        for words in ["so", "um", "take"] {
+            let node = UiSelector::label(words).find(&tree).unwrap();
+            assert_eq!(node.role, "label", "{words}");
+        }
+        let both_the = UiSelector::label("the").find_all(&tree);
+        assert_eq!(both_the.len(), 2);
+        // The cut word, and only it, sits in a deletion.
+        let mut deletions = Vec::new();
+        collect(&tree, "content-deletion", &mut deletions);
+        assert_eq!(deletions.len(), 1, "{dump}");
+        let mut inside = Vec::new();
+        collect(deletions[0], "label", &mut inside);
+        let words: Vec<&str> = inside.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(words, ["um"]);
+    }
+
+    fn collect<'a>(node: &'a UiNode, role: &str, out: &mut Vec<&'a UiNode>) {
+        if node.role == role {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect(child, role, out);
+        }
+    }
 }

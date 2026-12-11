@@ -3,9 +3,9 @@
 //!
 //! Mirrors `BackendEventMap` and `validateBackendEventPayload` in
 //! `apps/desktop/src/shared/backend-rpc-contract.ts`: a typed event whose
-//! payload does not fit its type, and any event this client does not type,
-//! are logged and passed on as JSON. Neither is ever fatal: the socket stays
-//! up and the next event arrives as usual.
+//! payload does not fit its type, and events without a client type, are
+//! passed on as JSON. Diagnostics log malformed typed events and unfamiliar
+//! names so the socket can stay up and deliver the next event.
 
 use std::collections::HashSet;
 
@@ -202,8 +202,8 @@ impl BackendEvent {
     }
 }
 
-/// Types a wire event and logs what it could not type: an unknown name once
-/// per name (`seen` remembers them), every payload that did not fit.
+/// Types a wire event. Logs unfamiliar names once via `seen` and every
+/// malformed typed payload.
 pub fn route_event(
     event: ServerEvent,
     logger: &Logger,
@@ -211,12 +211,19 @@ pub fn route_event(
 ) -> BackendEvent {
     let typed = BackendEvent::from_wire(event);
     match &typed {
-        BackendEvent::Untyped { event, .. } => {
-            if seen.insert(event.clone()) {
-                logger.info(format!(
-                    "Backend event \"{event}\" has no typed shape in this client; passing it on as JSON."
-                ));
-            }
+        // Studio and the app screens already decode these JSON payloads.
+        BackendEvent::Untyped { event, .. }
+            if !matches!(
+                event.as_str(),
+                "ui.settings.changed"
+                    | "virtualCamera.changed"
+                    | "diagnostics.stats"
+                    | "sounds.changed"
+            ) && seen.insert(event.clone()) =>
+        {
+            logger.info(format!(
+                "Backend event \"{event}\" has no typed shape in this client; passing it on as JSON."
+            ));
         }
         BackendEvent::Unreadable { event, error, .. } => {
             logger.warn(format!(
@@ -305,6 +312,26 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 1, "logged once per name: {lines:?}");
         assert_eq!(first.name(), "totally.new");
+    }
+
+    #[test]
+    fn established_json_events_reach_consumers_without_log_noise() {
+        let logger = Logger::silent();
+        for name in [
+            "ui.settings.changed",
+            "virtualCamera.changed",
+            "diagnostics.stats",
+            "sounds.changed",
+        ] {
+            let payload = json!({"sample": 1});
+            let routed = route_event(wire(name, payload.clone()), &logger, &mut HashSet::new());
+            assert!(matches!(
+                routed,
+                BackendEvent::Untyped { event, payload: delivered }
+                    if event == name && delivered == payload
+            ));
+        }
+        assert!(logger.recent().is_empty());
     }
 
     #[test]

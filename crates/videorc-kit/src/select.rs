@@ -26,7 +26,7 @@ use crate::{
     input::Input,
     motion::{floating, presence},
     popover::popup_glass,
-    theme::{Appearance, FONT, faded_over, hsla, resolve, with_alpha},
+    theme::{Appearance, FONT, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, Theme, radius, size},
 };
 
@@ -312,7 +312,7 @@ fn matches_query(option: &SelectOption, query: &str) -> bool {
 impl RenderOnce for Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         let searchable = self.searchable;
         let appearance = self.appearance;
@@ -650,6 +650,9 @@ struct PopupList<'a> {
     t: &'static Theme,
 }
 
+/// The key context of an open Select's list (and its search field).
+pub const SELECT_CONTENT_CONTEXT: &str = "SelectContent";
+
 fn popup_list(p: PopupList<'_>) -> AnyElement {
     let highlight = p.highlighted.min(p.visible_count.saturating_sub(1));
     let mut last_group: Option<SharedString> = None;
@@ -825,6 +828,10 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 )
                 .id("select-content")
                 .role(Role::ListBox)
+                // Only an open list has this context (gpui-base keys the
+                // trigger `Select` open or closed): the app's shell chords
+                // hold while it is open, not while a closed select is focused.
+                .key_context(SELECT_CONTENT_CONTEXT)
                 .occlude()
                 .track_focus(&p.content_focus)
                 .map(|list| {

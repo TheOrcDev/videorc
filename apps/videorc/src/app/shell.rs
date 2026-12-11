@@ -27,6 +27,7 @@ use videorc_kit::{
     shortcut_keys::ShortcutKeys,
     status_bar::{StatusBar, StatusBarHint},
     status_dot::{StatusDot, StatusTone},
+    tabular_nums::TabularNums,
     theme::{self, FONT, TypeScale, hsla, with_alpha},
     tokens::{Theme, radius, size, text},
     tooltip::tooltip,
@@ -116,6 +117,8 @@ struct SessionWords {
     tone: SessionTone,
     pulse: bool,
     also_records: bool,
+    /// The running session's `startedAt`, for the clocks (P004, P036).
+    started_at: Option<String>,
 }
 
 impl SessionWords {
@@ -127,8 +130,26 @@ impl SessionWords {
             tone,
             pulse: transport::session_status_pulses(&snapshot.session, &snapshot.connection),
             also_records: connected && transport::session_also_records(&snapshot.session),
+            started_at: snapshot.session.status.started_at.clone(),
         }
     }
+
+    /// The status bar's clock and the sidebar Studio row's, now
+    /// (`transport::session_clocks`).
+    fn clocks(&self, now: chrono::DateTime<chrono::Utc>) -> (Option<String>, Option<String>) {
+        transport::session_clocks(self.pulse, self.started_at.as_deref(), now)
+    }
+}
+
+/// How long until the session clock next turns over: the rest of the
+/// current elapsed second, so the clocks change on the second (a second when
+/// `startedAt` doesn't read).
+fn until_next_clock_tick(
+    started_at: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::time::Duration {
+    let into = transport::session_elapsed_ms(started_at, now).map_or(0, |ms| ms.rem_euclid(1000));
+    std::time::Duration::from_millis((1000 - into) as u64)
 }
 
 fn session_tone(tone: SessionTone) -> StatusTone {
@@ -139,6 +160,43 @@ fn session_tone(tone: SessionTone) -> StatusTone {
         SessionTone::Warn => StatusTone::Warn,
         SessionTone::Error => StatusTone::Error,
     }
+}
+
+/// The Studio slab's clock (`sidebar.tsx` `SessionClock`, P004): the live
+/// dot and the elapsed time at `text-xs font-medium`, in the slab's ink. It
+/// is a repeat for the eye, hidden from assistive technology as Electron's
+/// `aria-hidden` one is: plain text has no AccessKit node, and the status
+/// bar's clock (`status-bar-session-clock`) is the one a reader and a smoke
+/// find.
+fn sidebar_clock(clock: String, tone: StatusTone, ink: gpui::Hsla) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .tabular_nums()
+        .child(
+            StatusDot::new("sidebar-session-clock-dot")
+                .tone(tone)
+                .pulse(true),
+        )
+        .child(clock)
+}
+
+/// A sidebar row's keyboard focus ring: the ring colour drawn inside the
+/// row's own edge, so the sidebar's padding never clips it and the plate's
+/// shadows stay as they are.
+fn sidebar_focus_ring(t: &Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius::ROW))
+        .border_2()
+        .border_color(hsla(t.ring))
 }
 
 /// `NavRow` and the Studio slab set their words at `text-sm`: 14/20.
@@ -164,7 +222,7 @@ fn chrome_plate<E: Styled>(element: E, t: &Theme) -> E {
 /// The pane toolbar (`pane.tsx` `Toolbar`): the page title at 14 px / 600
 /// on the window's 40 px header band, a hairline under it. On macOS it
 /// shares the band with the traffic lights, which sit over the sidebar.
-fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
+pub(crate) fn toolbar(title: &'static str, focus: &gpui::FocusHandle, t: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .h(px(size::TOOLBAR))
@@ -179,7 +237,15 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
             super::titlebar::handle_double_click(event, window);
         })
         .child(
+            // The page's `h1`: a heading node named by the title, focusable
+            // by the shell only (not a Tab stop), like Electron's
+            // `tabIndex={-1}` title. No ring: Electron's is `outline-none`.
             div()
+                .id("page-title")
+                .role(gpui::Role::Heading)
+                .aria_level(1)
+                .aria_label(title)
+                .track_focus(focus)
                 .min_w(px(0.))
                 .truncate()
                 .text_size(px(ROW_TEXT))
@@ -192,6 +258,18 @@ fn toolbar(title: &'static str, t: &Theme) -> gpui::Div {
 
 pub struct Shell {
     _tab_focus: gpui::Subscription,
+    _keep_focus: gpui::Subscription,
+    /// The window's own focus (the root element's): a page with no focus of
+    /// its own hands the focus here, so the shell's keys (page chords, ⌘K,
+    /// Tab) still find a key context after a page switch (P018).
+    root_focus: gpui::FocusHandle,
+    /// The sidebar's page rows as Tab stops (Electron's are `<button>`s):
+    /// the Studio slab and each row, made the first time it draws.
+    sidebar_focus: std::cell::RefCell<std::collections::HashMap<PageId, gpui::FocusHandle>>,
+    /// Every way to a page but the sidebar's own rows hands the focus to the
+    /// page title, so the new page is announced and the next Tab starts at
+    /// its top (`app-shell.tsx`, plan 174 A-18).
+    title_focus: gpui::FocusHandle,
     page: PageId,
     backend: Entity<Mirror<StatusLine>>,
     connection: Entity<Mirror<String>>,
@@ -237,15 +315,23 @@ pub struct Shell {
     scene: Entity<ScenePage>,
     /// S1.6f (L4): the Videorc account, for the sidebar's account row.
     account: Option<Entity<Mirror<videorc_app_core::accounts::AccountsState>>>,
+    /// P024 / P026: the account's picture through the avatar cache.
+    account_face: super::account_menu::AccountFace,
     /// P025: a chat destination waits on the Videorc sign-in.
     chat_waits: Option<Entity<Mirror<bool>>>,
     /// P017: sidebar shortcut chips while ⌘ / Ctrl is held.
     command_held: bool,
     /// The status bar's state: the session's own words.
     session: Option<Entity<Mirror<SessionWords>>>,
+    /// Redraws the session clocks each second while the state pulses
+    /// (`useSessionElapsedMs`); none otherwise.
+    clock_tick: Option<gpui::Task<()>>,
     /// `guestsVisible`: the Guests row shows with talk shows or a room
     /// that isn't closed (L2, plan 224 D16).
     guests_visible: Option<Entity<Mirror<bool>>>,
+    /// The Show stage replaces the Studio's Preview (a talk-show room is
+    /// open): the docked Preview is not on screen.
+    preview_replaced: Option<Entity<Mirror<bool>>>,
     /// Witness for `first-run-state.workspaceBeforeSetup`: true if the
     /// workspace sidebar/body was ever rendered before setup opened.
     workspace_painted_before_setup: bool,
@@ -299,7 +385,11 @@ impl Shell {
             )
         });
         if let Some(account) = &account {
-            cx.observe(account, |_, _, cx| cx.notify()).detach();
+            cx.observe(account, |this, _, cx| {
+                this.load_account_face(cx);
+                cx.notify();
+            })
+            .detach();
         }
         let chat_store = cx
             .try_global::<super::accounts::Shared>()
@@ -317,11 +407,51 @@ impl Shell {
             .map(|shared| shared.studio.watch());
         let session = session_store.map(|store| super::bridge::mirror(cx, store, SessionWords::of));
         if let Some(session) = &session {
-            cx.observe(session, |_, _, cx| cx.notify()).detach();
+            cx.observe(session, |this, _, cx| {
+                this.arm_clock(cx);
+                cx.notify();
+            })
+            .detach();
         }
         let cloud_store = cx
             .try_global::<super::accounts::Shared>()
             .map(|shared| shared.studio.cloud());
+        // P122 / P357: the Show stage replaces the Studio's Preview while a
+        // talk-show room is open, so the docked Preview is not on screen.
+        // On Linux its child (a wl_subsurface, or an X11 child window) sits
+        // above GPUI's drawing and outlives the slot: shown, it would cover
+        // the room view where the slot last was (Warchief, 2026-12-04).
+        let preview_replaced = cloud_store.clone().map(|store| {
+            super::bridge::mirror(
+                cx,
+                store,
+                |cloud: &videorc_app_core::studio::cloud::CloudState| {
+                    crate::screens::studio::transport::talk_show_of(cloud).preview_replaced
+                },
+            )
+        });
+        if let Some(preview_replaced) = &preview_replaced {
+            cx.observe(preview_replaced, |this, _, cx| {
+                this.sync_docked_preview(cx);
+                cx.notify();
+            })
+            .detach();
+        }
+        // The standing-by microphone stands down while the main window is off
+        // screen (minimized, hidden or fully covered: Electron's
+        // `documentVisible`) and stands by again when it shows.
+        if let Some(studio) = cx
+            .try_global::<super::accounts::Shared>()
+            .map(|shared| shared.studio.clone())
+        {
+            studio.set_microphone_window_visible(
+                window.visibility() != gpui::WindowVisibility::Hidden,
+            );
+            cx.observe_window_visibility(window, move |_, visibility, _, _| {
+                studio.set_microphone_window_visible(visibility != gpui::WindowVisibility::Hidden);
+            })
+            .detach();
+        }
         let guests_visible = cloud_store.map(|store| {
             super::bridge::mirror(
                 cx,
@@ -404,6 +534,35 @@ impl Shell {
                 }
                 NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => cx.open_url(url),
                 NoticeNavigate::Action(NoticeAction::SignIn) => super::accounts::sign_in(cx),
+                // Clean cut's doors (`openCleanCut` with no Library origin):
+                // the page first, which drops any Library ask, then Clean
+                // cut on the recording or the ready cut's review.
+                NoticeNavigate::Action(NoticeAction::OpenCleanCut { session_id }) => {
+                    let session_id = session_id.clone();
+                    this.open_page(PageId::Ai, window, cx);
+                    this.sidekick.update(cx, |sidekick, cx| {
+                        sidekick.open_clean_cut_from_notice(session_id, None, window, cx)
+                    });
+                    window.activate_window();
+                }
+                NoticeNavigate::Action(NoticeAction::ReviewCleanCut(ask)) => {
+                    let mode = if ask.condensed {
+                        videorc_app_core::protocol::CleanCutMode::Condensed
+                    } else {
+                        videorc_app_core::protocol::CleanCutMode::Clean
+                    };
+                    let (session_id, job_id) = (ask.session_id.clone(), ask.job_id.clone());
+                    this.open_page(PageId::Ai, window, cx);
+                    this.sidekick.update(cx, |sidekick, cx| {
+                        sidekick.open_clean_cut_from_notice(
+                            session_id,
+                            Some((mode, job_id)),
+                            window,
+                            cx,
+                        )
+                    });
+                    window.activate_window();
+                }
                 _ => {}
             },
         )
@@ -426,6 +585,21 @@ impl Shell {
             },
         )
         .detach();
+        // Library ⋯ → Make a clean cut… / Review clean cut (P1341).
+        cx.subscribe_in(
+            &library,
+            window,
+            |this, _, open: &crate::screens::library::OpenSidekickCleanCut, window, cx| {
+                let (session_id, review) = (open.session_id.clone(), open.review);
+                // The page first: opening a page drops any earlier ask, and
+                // this one is the Library's.
+                this.open_page(PageId::Ai, window, cx);
+                this.sidekick.update(cx, |sidekick, cx| {
+                    sidekick.open_clean_cut_from_library(session_id, review, window, cx)
+                });
+            },
+        )
+        .detach();
         cx.observe(&backend, |_, _, cx| cx.notify()).detach();
         cx.observe(&connection, |_, _, cx| cx.notify()).detach();
         // The preview notifies only when its slot's words or its window
@@ -434,6 +608,14 @@ impl Shell {
         cx.observe(&sources, |_, _, cx| cx.notify()).detach();
         cx.observe(&output, |_, _, cx| cx.notify()).detach();
         cx.observe(&destinations, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &destinations,
+            window,
+            |this, _, open: &crate::screens::destinations::OpenPage, window, cx| {
+                this.open_page(open.0, window, cx)
+            },
+        )
+        .detach();
         cx.observe(&guests, |_, _, cx| cx.notify()).detach();
         cx.observe(&avatar, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
@@ -573,8 +755,15 @@ impl Shell {
             },
         )
         .detach();
-        let shell = Self {
+        let root_focus = cx.focus_handle();
+        let mut shell = Self {
             _tab_focus: super::tab_focus::install(window, cx),
+            // W192: the shell's keys work before anything is clicked, and
+            // after the focused element goes away.
+            _keep_focus: super::tab_focus::keep_focus(&root_focus, window, cx),
+            root_focus,
+            sidebar_focus: Default::default(),
+            title_focus: cx.focus_handle(),
             page: PageId::Studio,
             backend,
             connection,
@@ -601,14 +790,118 @@ impl Shell {
             notice_hub,
             scene,
             account,
+            account_face: Default::default(),
             chat_waits,
             command_held,
             session,
+            clock_tick: None,
             guests_visible,
+            preview_replaced,
             workspace_painted_before_setup: false,
         };
         shell.sync_docked_preview(cx);
+        shell.arm_clock(cx);
+        shell.load_account_face(cx);
         shell
+    }
+
+    /// P024 / P026 (`AvatarCircle`'s `useCachedAvatar`): follows the
+    /// account's `avatarUrl`, releasing a picture it no longer has.
+    fn load_account_face(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.as_ref() else {
+            return;
+        };
+        let (old, fetch) = self.account_face.follow(&account.read(cx).value().account);
+        if let Some(old) = old {
+            old.release(cx);
+        }
+        if let Some(url) = fetch {
+            self.fetch_account_face(url, cx);
+        }
+    }
+
+    /// One fetch of the account's picture through the backend's avatar
+    /// cache (`chatImages.cache`, the allowlist that also admits the web's
+    /// account avatar route), never hot-linked. A refusal is asked again
+    /// after 5, 20 and 60 s, then left as the initials.
+    fn fetch_account_face(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(shared) = cx.try_global::<super::accounts::Shared>() else {
+            return;
+        };
+        let backend = shared.studio.backend().clone();
+        let remote = url.clone();
+        let job = shared.runtime.spawn(async move {
+            let local = videorc_app_core::chat::highlight_driver::cache_image_as(
+                &*backend, &remote, "avatar",
+            )
+            .await?;
+            let bytes = videorc_app_core::chat::images::read_route(&local)
+                .await
+                .ok()?;
+            Some(crate::screens::chat_media::picture_from_bytes(bytes))
+        });
+        cx.spawn(async move |this, cx| {
+            let picture = job.await.ok().flatten();
+            let retry = this
+                .update(cx, |shell, cx| {
+                    let retry = shell.account_face.settle(&url, picture);
+                    cx.notify();
+                    retry
+                })
+                .ok()
+                .flatten();
+            let Some(delay) = retry else {
+                return;
+            };
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.account_face.retries(&url) {
+                    shell.fetch_account_face(url, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts the clocks' second tick while the session state pulses and
+    /// stops it otherwise. Each tick redraws the shell on the second, so the
+    /// sidebar's and the status bar's clocks turn over together.
+    fn arm_clock(&mut self, cx: &mut Context<Self>) {
+        let pulsing = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.read(cx).value().pulse);
+        if !pulsing {
+            self.clock_tick = None;
+            return;
+        }
+        if self.clock_tick.is_some() {
+            return;
+        }
+        self.clock_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(started_at) = this.update(cx, |this, cx| {
+                    this.session
+                        .as_ref()
+                        .and_then(|session| session.read(cx).value().started_at.clone())
+                }) else {
+                    break;
+                };
+                let wait = until_next_clock_tick(started_at.as_deref(), chrono::Utc::now());
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The session clocks now: the status bar's and the sidebar's.
+    fn session_clocks(&self, cx: &gpui::App) -> (Option<String>, Option<String>) {
+        self.session
+            .as_ref()
+            .map(|session| session.read(cx).value().clocks(chrono::Utc::now()))
+            .unwrap_or((None, None))
     }
 
     /// Keeps the docked preview hidden whenever the workspace is replaced by
@@ -620,6 +913,10 @@ impl Shell {
         let root_error = errors.is_root();
         let page_error = errors.is_page();
         let page = self.page;
+        let preview_replaced = self
+            .preview_replaced
+            .as_ref()
+            .is_some_and(|replaced| *replaced.read(cx).value());
         self.preview.update(cx, |preview, cx| {
             let shown = docked_preview_shown(
                 page,
@@ -627,6 +924,7 @@ impl Shell {
                 surface,
                 root_error,
                 page_error,
+                preview_replaced,
             );
             preview.set_docked_shown(shown);
             // The Scene editor's chrome stays on the Scene page while the
@@ -680,6 +978,7 @@ impl Shell {
             preview: !self.preview.read(cx).is_closed(),
             notes: crate::screens::notes::window::handle(cx).is_some(),
             stream_manager: crate::screens::stream_manager::window::handle(cx).is_some(),
+            stream_manager_hidden: crate::screens::stream_manager::window::hidden_from_stream(cx),
         };
         self.palette
             .update(cx, |palette, _| palette.set_open_windows(windows));
@@ -850,12 +1149,24 @@ impl Shell {
         let visible = true;
         #[cfg(target_os = "macos")]
         let miniaturized = crate::platform::macos::is_window_miniaturized(window);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let miniaturized = crate::platform::windows::is_window_minimized(window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let miniaturized = false;
-        let _ = window;
+        // Windows' own read of the frame (title, Mica, the OS title bar).
+        #[cfg(target_os = "windows")]
+        let frame = crate::platform::windows::smoke_frame(window);
+        #[cfg(not(target_os = "windows"))]
+        let frame = serde_json::Value::Null;
+        let bounds = window.bounds();
         serde_json::json!({
             "visible": visible,
             "miniaturized": miniaturized,
+            "bounds": {
+                "width": f32::from(bounds.size.width),
+                "height": f32::from(bounds.size.height),
+            },
+            "frame": frame,
             "page": format!("{:?}", self.page),
             "guestsShown": self.guests_shown(cx),
             "notesOpen": crate::screens::notes::window::handle(cx).is_some(),
@@ -1014,6 +1325,18 @@ impl Shell {
             "ok": true,
             "openedUrls": opened_urls,
         }))
+    }
+
+    /// Debug-only parity seed (`health-alerts-parity-seed`) for Health's
+    /// Alerts group (`P082`).
+    #[cfg(debug_assertions)]
+    pub fn smoke_health_alerts_parity_seed(
+        &mut self,
+        params: &serde_json::Map<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.health
+            .update(cx, |health, cx| health.smoke_seed_alerts(params, cx))
     }
 
     /// Debug-only parity seed (`destinations-upcoming-parity-seed`) for
@@ -1970,11 +2293,38 @@ impl Shell {
     }
 
     pub fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(page, true, window, cx);
+    }
+
+    /// A click (or Enter) on a sidebar row: the row keeps the focus, as
+    /// Electron's `setActive(tab, { focusTitle: false })` for its rows.
+    fn open_page_from_sidebar(
+        &mut self,
+        page: PageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(page, false, window, cx);
+    }
+
+    fn navigate(
+        &mut self,
+        page: PageId,
+        focus_title: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Electron's `setActive` (and `openBuddyReport`, `openLibrarySession`):
+        // every way to a page, even the one showing, drops the Library's
+        // Clean cut ask. Only its own route sets it again, after this.
+        self.sidekick
+            .update(cx, |sidekick, _| sidekick.forget_library_focus());
         // P017: a fired page shortcut closes the reminder layer.
         if self.command_held {
             self.command_held = false;
         }
         if self.page != page {
+            let focused_before = window.focused(cx);
             self.settings
                 .update(cx, |settings, cx| settings.disarm_shortcut(cx));
             // The Scene page's stage lets go of its selection hold (review
@@ -1992,8 +2342,17 @@ impl Shell {
             self.output.update(cx, |output, cx| {
                 output.set_active(page == PageId::Recording, cx)
             });
+            self.sources.update(cx, |sources, cx| {
+                sources.set_active(page == PageId::Sources, cx)
+            });
+            self.destinations.update(cx, |destinations, cx| {
+                destinations.set_active(page == PageId::Live, cx)
+            });
             self.avatar.update(cx, |avatar, cx| {
                 avatar.set_active(page == PageId::Avatar, cx)
+            });
+            self.studio.update(cx, |studio, cx| {
+                studio.set_active(page == PageId::Studio, cx)
             });
             // Clean cut's review plays in a native layer: it stops off the page.
             self.sidekick.update(cx, |sidekick, cx| {
@@ -2036,8 +2395,28 @@ impl Shell {
                 window.focus(&focus, cx);
                 self.scene.update(cx, |scene, cx| scene.entered(cx));
             }
+            // A page that took no focus of its own: the focus goes to its
+            // title (the toolbar's heading), so a screen reader announces
+            // the page and the next Tab starts at its top, as Electron's
+            // shell focuses the toolbar's `h1` (plan 174 A-18). A sidebar
+            // row keeps the focus it has (it is still drawn).
+            if window.focused(cx) == focused_before {
+                if focus_title {
+                    window.focus(&self.title_focus, cx);
+                } else if !self.sidebar_holds_focus(window) {
+                    window.focus(&self.root_focus, cx);
+                }
+            }
             cx.notify();
         }
+    }
+
+    /// Whether one of the sidebar's page rows holds the focus.
+    fn sidebar_holds_focus(&self, window: &Window) -> bool {
+        self.sidebar_focus
+            .borrow()
+            .values()
+            .any(|focus| focus.is_focused(window))
     }
 
     /// One page row (`sidebar.tsx` `NavRow`): 28 px, 14 px words in the
@@ -2050,7 +2429,34 @@ impl Shell {
             .is_some_and(|visible| *visible.read(cx).value())
     }
 
-    fn nav_row(&self, page: PageId, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A sidebar row's Tab stop, made the first time the row draws, and the
+    /// keyboard ring it wears while it holds the focus from a key.
+    fn sidebar_stop(
+        &self,
+        page: PageId,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::FocusHandle, Option<gpui::Div>) {
+        let focus = self
+            .sidebar_focus
+            .borrow_mut()
+            .entry(page)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let ring = (focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| sidebar_focus_ring(t));
+        (focus, ring)
+    }
+
+    fn nav_row(
+        &self,
+        page: PageId,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (focus, ring) = self.sidebar_stop(page, t, window, cx);
         let selected = page == self.page;
         let ink = if selected {
             t.sidebar_accent_foreground
@@ -2077,6 +2483,8 @@ impl Shell {
             .id(page.id())
             .role(gpui::Role::Button)
             .aria_label(page.label())
+            .track_focus(&focus)
+            .relative()
             .flex_none()
             .h(px(size::ROW_COMPACT))
             .flex()
@@ -2107,14 +2515,20 @@ impl Shell {
         row.child(icon(glyph, 16., hsla(icon_ink)))
             .child(div().flex_1().min_w(px(0.)).truncate().child(page.label()))
             .children(shortcut)
-            .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+            .children(ring)
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.open_page_from_sidebar(page, window, cx)
+                }),
+            )
     }
 
     /// The Studio row (`sidebar.tsx` `StudioNavButton`, plan 235 D5): the
     /// way home, a 40 px slab of the chrome primary's metal (`chrome-fill`:
     /// polished silver in dark, black chrome in light) on every page. Its
     /// shortcut chip takes the slab's ink.
-    fn studio_slab(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn studio_slab(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focus, ring) = self.sidebar_stop(PageId::Studio, t, window, cx);
         let ink = hsla(t.chrome_fill_ink);
         // Filled while the Studio is open (`sidebar.tsx:140`).
         let slab_glyph = if self.page == PageId::Studio {
@@ -2122,9 +2536,24 @@ impl Shell {
         } else {
             page_icon(PageId::Studio)
         };
+        // P004 (`SessionClock`): the live dot and the elapsed time while the
+        // session records or is on air. It takes the shortcut chip's slot
+        // while ⌘ isn't held (`trailingShown`), and the chip takes it back.
+        let clock = self
+            .session_clocks(cx)
+            .1
+            .filter(|_| !self.command_held)
+            .map(|clock| {
+                let tone = self.session.as_ref().map_or(StatusTone::Live, |session| {
+                    session_tone(session.read(cx).value().tone)
+                });
+                sidebar_clock(clock, tone, ink)
+            });
+        let clock_shown = clock.is_some();
         let shortcut = PageId::Studio
             .key(self.guests_shown(cx))
             .and_then(super::menus::page_action)
+            .filter(|_| !clock_shown)
             .map(|action| {
                 div()
                     .flex_none()
@@ -2135,6 +2564,7 @@ impl Shell {
             .id("sidebar-studio-slab")
             .role(gpui::Role::Button)
             .aria_label(PageId::Studio.label())
+            .track_focus(&focus)
             .group(SLAB_GROUP)
             .relative()
             .flex_none()
@@ -2173,12 +2603,16 @@ impl Shell {
                             .truncate()
                             .child(PageId::Studio.label()),
                     )
+                    .children(clock)
                     .children(shortcut),
             )
-            .on_click(cx.listener(|this, _, window, cx| this.open_page(PageId::Studio, window, cx)))
+            .children(ring)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_page_from_sidebar(PageId::Studio, window, cx)
+            }))
     }
 
-    fn sidebar(&self, t: &Theme, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The top row shares the window's 40 px header band with the
         // traffic lights: Search sits at its end (`sidebar.tsx`).
         let top = div()
@@ -2222,7 +2656,7 @@ impl Shell {
             .pb(px(8.));
         for (group, pages) in ZONES {
             if group == PageGroup::Stage {
-                nav = nav.child(self.studio_slab(t, cx));
+                nav = nav.child(self.studio_slab(t, window, cx));
                 continue;
             }
             let mut zone = div().flex().flex_col().gap(px(2.));
@@ -2239,7 +2673,7 @@ impl Shell {
                         .line_height(px(text::LABEL.size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(t.subtle))
-                        .child(label),
+                        .child(videorc_kit::label::static_text(label)),
                 );
             }
             for &page in pages {
@@ -2247,7 +2681,7 @@ impl Shell {
                 if page == PageId::Guests && !self.guests_shown(cx) {
                     continue;
                 }
-                zone = zone.child(self.nav_row(page, t, cx));
+                zone = zone.child(self.nav_row(page, t, window, cx));
             }
             nav = nav.child(zone);
         }
@@ -2307,6 +2741,7 @@ impl Shell {
                         };
                         super::account_menu::row(
                             state,
+                            self.account_face.image(),
                             needs_sign_in,
                             tone,
                             label,
@@ -2316,19 +2751,20 @@ impl Shell {
                         )
                     })),
             )
-            .child(
+            .child({
+                let theme_switch = if dark {
+                    "Switch to light theme"
+                } else {
+                    "Switch to dark theme"
+                };
                 Button::new("sidebar-theme-toggle")
                     .size(ButtonSize::Icon)
                     .variant(ButtonVariant::Ghost)
                     .accessibility_label("Toggle color theme")
-                    .tooltip_with_action(
-                        if dark {
-                            "Switch to light theme"
-                        } else {
-                            "Switch to dark theme"
-                        },
-                        &super::menus::ToggleTheme,
-                    )
+                    // What a press does, for a screen reader as for the tooltip
+                    // (P060: D flips it too).
+                    .accessibility_description(theme_switch)
+                    .tooltip_with_action(theme_switch, &super::menus::ToggleTheme)
                     // `theme-toggle.tsx:46-48`: the moon in dark, the sun in
                     // light, both at the fill weight.
                     .child(icon(
@@ -2340,8 +2776,8 @@ impl Shell {
                         16.,
                         hsla(t.foreground),
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
-            );
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
+            });
         // `w-52`: 208 px.
         div()
             .w(px(208.))
@@ -2406,7 +2842,8 @@ impl Shell {
                 PageId::Diagnostics => body.child(self.health.clone()),
             }
         };
-        pane.child(toolbar(page.label(), t)).child(body)
+        pane.child(toolbar(page.label(), &self.title_focus, t))
+            .child(body)
     }
 
     /// The status bar's state (`status-bar-session.tsx`): the session's dot
@@ -2433,6 +2870,9 @@ impl Shell {
             ),
             None => (connection.into(), status_tone(status.tone), false, false),
         };
+        // P036: the elapsed time after the words while it pulses and
+        // `startedAt` reads (`status-bar-session.tsx:63`).
+        let clock = self.session_clocks(cx).0;
         let (accent, foreground) = (hsla(t.accent), hsla(t.foreground));
         gpui_base::Button::new("open-health")
             .accessibility_label(label.clone())
@@ -2461,6 +2901,17 @@ impl Shell {
                         .child(transport::ALSO_RECORDS_LABEL),
                 )
             })
+            .children(clock.map(|clock| {
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .tabular_nums()
+                    .child(videorc_kit::label::static_text_with_id(
+                        "status-bar-session-clock",
+                        clock,
+                    ))
+            }))
             .on_click(
                 cx.listener(|this, _, window, cx| this.open_page(PageId::Diagnostics, window, cx)),
             )
@@ -2486,6 +2937,7 @@ impl Render for Shell {
         if root_error {
             return div()
                 .size_full()
+                .track_focus(&self.root_focus)
                 .tab_root(cx)
                 .font_family(FONT)
                 .bg(hsla(t.glass_solid))
@@ -2498,6 +2950,7 @@ impl Render for Shell {
         }
         let root = div()
             .size_full()
+            .track_focus(&self.root_focus)
             .tab_root(cx)
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2642,7 +3095,18 @@ impl Render for Shell {
             .when(first_run_surface == ShellSurface::Setup, |shell| {
                 shell.child(self.first_run.clone())
             })
-            .child(self.notices.read(cx).toasts())
+            // The toasts stay with assistive technology while a dialog leaves
+            // the rest of the window out (W193): one answering a press inside
+            // the dialog is still announced. The layer covers the root, so
+            // the toasts sit where they did without it.
+            .child(
+                div()
+                    .id("toast-layer")
+                    .absolute()
+                    .inset_0()
+                    .aria_exposed_behind_modal()
+                    .child(self.notices.read(cx).toasts()),
+            )
     }
 }
 
@@ -2766,7 +3230,7 @@ pub fn run_watchdog_fix_in_main(
                 let studio = shared.studio.clone();
                 shared.runtime.spawn(async move {
                     if !studio.request_microphone_mute(false).await {
-                        studio.post_notices(vec![NoticeCommand::Show(
+                        studio.post_press_answers(vec![NoticeCommand::Show(
                             ToastRequest::warning(UNMUTE_FIX_FAILED).finish(),
                         )]);
                     }
@@ -2779,7 +3243,7 @@ pub fn run_watchdog_fix_in_main(
                 shared.runtime.spawn(async move {
                     if let Err(error) = studio.backend().screens_clear().await {
                         eprintln!("[videorc-app] Watchdog end takeover: {error}");
-                        studio.post_notices(vec![NoticeCommand::Show(
+                        studio.post_press_answers(vec![NoticeCommand::Show(
                             ToastRequest::warning(END_TAKEOVER_FIX_FAILED).finish(),
                         )]);
                     }
@@ -2804,24 +3268,80 @@ pub fn run_watchdog_fix_in_main(
 
 /// Whether the workspace currently hosts the docked Preview slot.
 /// False while First-Run setup (or its pre-hydration placeholder) or an error
-/// panel replaces the workspace, or on any page other than Studio (and Scene
-/// when Scene hosts the docked preview).
+/// panel replaces the workspace, on the Studio while the Show stage replaces
+/// the Preview (a talk-show room is open), or on any page other than Studio
+/// (and Scene when Scene hosts the docked preview).
 fn docked_preview_shown(
     page: PageId,
     scene_hosts_docked: bool,
     surface: ShellSurface,
     root_error: bool,
     page_error: bool,
+    preview_replaced: bool,
 ) -> bool {
     !root_error
         && !page_error
         && surface == ShellSurface::Workspace
-        && (page == PageId::Studio || (scene_hosts_docked && page == PageId::Layouts))
+        && ((page == PageId::Studio && !preview_replaced)
+            || (scene_hosts_docked && page == PageId::Layouts))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PageId, ShellSurface, docked_preview_shown};
+    use super::{
+        PageId, SessionTone, SessionWords, ShellSurface, docked_preview_shown,
+        until_next_clock_tick,
+    };
+    use chrono::TimeZone;
+    use std::time::Duration;
+
+    fn words(pulse: bool, started_at: Option<&str>) -> SessionWords {
+        SessionWords {
+            label: if pulse { "Recording" } else { "Ready" },
+            tone: if pulse {
+                SessionTone::Live
+            } else {
+                SessionTone::Good
+            },
+            pulse,
+            also_records: false,
+            started_at: started_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_sidebar_and_status_bar_clocks_show_only_while_the_session_pulses() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 1, 5).unwrap();
+        // P004 + P036: recording for 1:05, both clocks read it.
+        assert_eq!(
+            words(true, Some("2026-12-03T12:00:00Z")).clocks(now),
+            (Some("1:05".into()), Some("1:05".into()))
+        );
+        // No readable start: the sidebar still shows 0:00, the status bar
+        // nothing (`SessionClock` vs `StatusBarSessionState`).
+        assert_eq!(words(true, None).clocks(now), (None, Some("0:00".into())));
+        // Ready: no clock anywhere, so the slab keeps its shortcut chip.
+        assert_eq!(
+            words(false, Some("2026-12-03T12:00:00Z")).clocks(now),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn the_clock_tick_waits_for_the_next_whole_second_of_the_session() {
+        let started = Some("2026-12-03T12:00:00Z");
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 7).unwrap()
+            + chrono::Duration::milliseconds(250);
+        assert_eq!(
+            until_next_clock_tick(started, now),
+            Duration::from_millis(750)
+        );
+        // On the second: a whole second to the next one.
+        let on = chrono::Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 7).unwrap();
+        assert_eq!(until_next_clock_tick(started, on), Duration::from_secs(1));
+        // No start time: tick each second.
+        assert_eq!(until_next_clock_tick(None, now), Duration::from_secs(1));
+    }
 
     #[test]
     fn docked_preview_hides_off_studio_and_under_setup_or_error_surfaces() {
@@ -2830,12 +3350,14 @@ mod tests {
             false,
             ShellSurface::Workspace,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Settings,
             false,
             ShellSurface::Workspace,
+            false,
             false,
             false
         ));
@@ -2845,12 +3367,14 @@ mod tests {
             true,
             ShellSurface::Workspace,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Layouts,
             false,
             ShellSurface::Workspace,
+            false,
             false,
             false
         ));
@@ -2861,6 +3385,7 @@ mod tests {
             true,
             ShellSurface::Setup,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
@@ -2868,12 +3393,14 @@ mod tests {
             true,
             ShellSurface::Setup,
             false,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Studio,
             false,
             ShellSurface::Placeholder,
+            false,
             false,
             false
         ));
@@ -2883,12 +3410,37 @@ mod tests {
             false,
             ShellSurface::Workspace,
             true,
+            false,
             false
         ));
         assert!(!docked_preview_shown(
             PageId::Studio,
             false,
             ShellSurface::Workspace,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn docked_preview_hides_while_the_show_stage_replaces_it() {
+        // A talk-show room is open: the Studio shows the Show stage, not the
+        // Preview, so the docked child must not cover the room view.
+        assert!(!docked_preview_shown(
+            PageId::Studio,
+            false,
+            ShellSurface::Workspace,
+            false,
+            false,
+            true
+        ));
+        // The Scene page still hosts it where it supports docking.
+        assert!(docked_preview_shown(
+            PageId::Layouts,
+            true,
+            ShellSurface::Workspace,
+            false,
             false,
             true
         ));

@@ -39,7 +39,212 @@ pub async fn list_devices(ffmpeg_path: &str) -> DeviceList {
     if let Some(device) = crate::camera_fixture::fixture_camera_device() {
         list.devices.push(device);
     }
+    // W180: the synthetic microphone (and its alternate) the debug caption and
+    // source-switch smokes record from, so the GPUI picker keeps a saved one.
+    list.devices.extend(synthetic_microphone_devices(
+        cfg!(debug_assertions),
+        std::env::var(SYNTHETIC_MICROPHONE_ENV).ok().as_deref(),
+        std::env::var(SYNTHETIC_SWITCH_MICROPHONE_ENV)
+            .ok()
+            .as_deref(),
+    ));
     list
+}
+
+/// Turns on the synthetic microphone (`audio.rs`,
+/// `CAPTION_CONTRACT_TEST_DEVICE_ID`) in a debug build.
+const SYNTHETIC_MICROPHONE_ENV: &str = "VIDEORC_CAPTION_CONTRACT_TEST";
+/// With it, also turns on the alternate, the id one below.
+const SYNTHETIC_SWITCH_MICROPHONE_ENV: &str = "VIDEORC_LIVE_SOURCE_SWITCH_TEST";
+/// The synthetic microphone's CoreAudio id. Release builds do not compile the
+/// constant in `audio.rs`, so this copy is checked against it in debug builds.
+const SYNTHETIC_MICROPHONE_DEVICE_ID: u32 = u32::MAX;
+#[cfg(debug_assertions)]
+const _: () =
+    assert!(crate::audio::CAPTION_CONTRACT_TEST_DEVICE_ID == SYNTHETIC_MICROPHONE_DEVICE_ID);
+const SYNTHETIC_MICROPHONE_NAME: &str = "Videorc test microphone";
+const SYNTHETIC_SWITCH_MICROPHONE_NAME: &str = "Videorc test microphone 2";
+
+/// Pure: the synthetic microphone rows `devices.list` adds, by the same rules
+/// `start_native_audio_source` opens them. Release builds add none. A debug
+/// build adds the synthetic microphone while `VIDEORC_CAPTION_CONTRACT_TEST=1`,
+/// and its alternate too while `VIDEORC_LIVE_SOURCE_SWITCH_TEST=1` is also set.
+fn synthetic_microphone_devices(
+    debug_build: bool,
+    caption_contract: Option<&str>,
+    live_source_switch: Option<&str>,
+) -> Vec<Device> {
+    if !debug_build || caption_contract != Some("1") {
+        return Vec::new();
+    }
+    let row = |device_id: u32, name: &str, detail: &str| Device {
+        app: None,
+        window_title: None,
+        display_uuid: None,
+        id: format!("microphone:coreaudio:{device_id}"),
+        name: name.to_string(),
+        kind: DeviceKind::Microphone,
+        status: DeviceStatus::Available,
+        detail: Some(detail.to_string()),
+        width: None,
+        height: None,
+    };
+    let mut devices = vec![row(
+        SYNTHETIC_MICROPHONE_DEVICE_ID,
+        SYNTHETIC_MICROPHONE_NAME,
+        "Dev-only synthetic microphone from VIDEORC_CAPTION_CONTRACT_TEST (debug builds).",
+    )];
+    if live_source_switch == Some("1") {
+        devices.push(row(
+            SYNTHETIC_MICROPHONE_DEVICE_ID - 1,
+            SYNTHETIC_SWITCH_MICROPHONE_NAME,
+            "Dev-only alternate synthetic microphone from VIDEORC_LIVE_SOURCE_SWITCH_TEST (debug builds).",
+        ));
+    }
+    devices
+}
+
+/// [`list_devices`] shared between callers that ask at the same time: the
+/// `devices.list` command and the device watch go through here.
+///
+/// One macOS enumeration spawns `ffmpeg -list_devices` (about 1.4 s) and
+/// costs `coreaudiod` about half a CPU-second, beside the native camera,
+/// microphone and screen lists. The GPUI app asks once per caller (bootstrap,
+/// every lag resync, the Settings page's re-reads), and a burst of lags sent
+/// eight at once on the owner's Mac (2026-12-08). Callers now share: each one
+/// gets a list from an enumeration that started after it asked, so N callers
+/// at once cost at most two runs (the one in flight, then one fresh run).
+pub async fn list_devices_shared(ffmpeg_path: &str) -> DeviceList {
+    static SHARED: FreshSingleFlight<DeviceList> = FreshSingleFlight::new();
+    static TALLY: Mutex<EnumerationTally> = Mutex::new(EnumerationTally::new());
+    let note = |ran: bool| {
+        let summary = TALLY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(Instant::now(), ran);
+        if let Some(summary) = summary {
+            tracing::info!(
+                runs = summary.runs,
+                callers = summary.callers,
+                seconds = summary.seconds,
+                "[devices] {} device enumerations for {} callers in the last {} s",
+                summary.runs,
+                summary.callers,
+                summary.seconds
+            );
+        }
+    };
+    note(false);
+    SHARED
+        .run(ffmpeg_path, || {
+            note(true);
+            list_devices(ffmpeg_path)
+        })
+        .await
+}
+
+/// Enumerations per minute, for the log: a minute with
+/// [`EnumerationTally::NOTABLE_RUNS`] or more says so once it ends, so a
+/// coreaudiod report can be read against the backend log (each run costs
+/// coreaudiod about half a CPU-second).
+#[derive(Debug)]
+pub(crate) struct EnumerationTally {
+    started: Option<Instant>,
+    runs: u32,
+    callers: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnumerationSummary {
+    pub runs: u32,
+    pub callers: u32,
+    pub seconds: u64,
+}
+
+impl EnumerationTally {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const NOTABLE_RUNS: u32 = 3;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            started: None,
+            runs: 0,
+            callers: 0,
+        }
+    }
+
+    /// One caller (`ran == false`) or one enumeration (`ran == true`). The
+    /// first note after a window ends closes it and returns its summary when
+    /// it was notable.
+    pub(crate) fn note(&mut self, now: Instant, ran: bool) -> Option<EnumerationSummary> {
+        let mut closed = None;
+        match self.started {
+            Some(started) if now.saturating_duration_since(started) >= Self::WINDOW => {
+                if self.runs >= Self::NOTABLE_RUNS {
+                    closed = Some(EnumerationSummary {
+                        runs: self.runs,
+                        callers: self.callers,
+                        seconds: now.saturating_duration_since(started).as_secs(),
+                    });
+                }
+                *self = Self {
+                    started: Some(now),
+                    runs: 0,
+                    callers: 0,
+                };
+            }
+            Some(_) => {}
+            None => self.started = Some(now),
+        }
+        if ran {
+            self.runs += 1;
+        } else {
+            self.callers += 1;
+        }
+        closed
+    }
+}
+
+/// A single flight that never hands out a stale answer: a caller joins a
+/// run that started after it asked, or waits for the run in flight and then
+/// starts (or joins) one fresh run behind it. Electron's renderer kept the
+/// same rule for Refresh (`single-flight-generation.ts`).
+pub(crate) struct FreshSingleFlight<T> {
+    /// Runs started so far; a run's generation is its number in this count.
+    started: std::sync::atomic::AtomicU64,
+    /// Held for the whole run, so runs never overlap; keeps the last answer
+    /// with its generation and key.
+    last: tokio::sync::Mutex<Option<(u64, String, T)>>,
+}
+
+impl<T: Clone> FreshSingleFlight<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            started: std::sync::atomic::AtomicU64::new(0),
+            last: tokio::sync::Mutex::const_new(None),
+        }
+    }
+
+    pub(crate) async fn run<F, Fut>(&self, key: &str, run: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use std::sync::atomic::Ordering;
+        // Any run numbered past the count now began after this call did.
+        let wanted = self.started.load(Ordering::SeqCst) + 1;
+        let mut last = self.last.lock().await;
+        if let Some((generation, last_key, answer)) = last.as_ref()
+            && *generation >= wanted
+            && last_key == key
+        {
+            return answer.clone();
+        }
+        let generation = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+        let answer = run().await;
+        *last = Some((generation, key.to_string(), answer.clone()));
+        answer
+    }
 }
 
 async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
@@ -76,10 +281,10 @@ async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
 
 /// Linux: the portal screen/window entries (Plan 0006, L4), V4L2 cameras
 /// (L3), PulseAudio / PipeWire microphones through FFmpeg (L2), and the
-/// system audio device (Unavailable: Linux system audio is out of scope).
+/// PipeWire system audio device.
 #[cfg(target_os = "linux")]
 async fn list_linux_devices(ffmpeg_path: &str) -> DeviceList {
-    let native_capture_sources = list_native_capture_sources();
+    let native_capture_sources = crate::screen_capture::list_native_capture_sources_checked().await;
     let cameras = list_native_cameras();
     let mut devices = Vec::new();
     let mut warnings = Vec::new();
@@ -120,6 +325,10 @@ async fn list_macos_devices(ffmpeg_path: &str) -> DeviceList {
     let native_camera_rows_present = !native_cameras.devices.is_empty();
     warnings.extend(native_cameras.warnings);
     devices.extend(native_cameras.devices);
+    // Plan 255 D3: the SRT Camera, while its setting is on.
+    devices.extend(crate::srt_camera::camera_device(
+        &crate::srt_camera::current_state(),
+    ));
 
     let probed = probe_avfoundation_devices_uncached(ffmpeg_path).await;
     if let Ok(av_devices) = probed.as_ref() {
@@ -371,8 +580,8 @@ fn avfoundation_probe_failed_screen_device() -> Device {
     }
 }
 
-/// Stable id of the one system-audio device (plan 069). Everything the
-/// computer plays, except Videorc, is one source; there is no per-output pick.
+/// Stable id of the one system-audio device (plan 069). There is no
+/// per-output picker.
 pub(crate) const SYSTEM_AUDIO_DEVICE_ID: &str = "system-audio:default";
 
 /// What the platform says about capturing system audio. It comes from a cheap
@@ -386,8 +595,9 @@ enum SystemAudioSupport {
     Ready,
     /// macOS: system audio rides the Screen Recording grant, which is missing.
     ScreenRecordingPermissionMissing,
-    /// No system audio capture here: Windows before build 20348 (no process
-    /// loopback), or Linux (out of scope).
+    /// Linux: no PipeWire socket at the configured runtime path.
+    PipeWireUnavailable,
+    /// No system audio capture here (including Windows before build 20348).
     UnsupportedPlatform,
 }
 
@@ -447,6 +657,47 @@ pub(crate) fn windows_system_audio_supported() -> bool {
     })
 }
 
+/// Locate the local PipeWire socket without opening a client or a stream.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_pipewire_socket() -> Option<std::path::PathBuf> {
+    let remote = std::env::var_os("PIPEWIRE_REMOTE");
+    let pipewire_dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR");
+    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let fallback = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    pipewire_socket(
+        remote.as_deref(),
+        pipewire_dir.as_deref().map(std::path::Path::new),
+        xdg_dir.as_deref().map(std::path::Path::new),
+        &fallback,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn pipewire_socket(
+    remote: Option<&std::ffi::OsStr>,
+    pipewire_dir: Option<&std::path::Path>,
+    xdg_dir: Option<&std::path::Path>,
+    fallback: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let runtime = [pipewire_dir, xdg_dir]
+        .into_iter()
+        .flatten()
+        .find(|path| !path.as_os_str().is_empty())
+        .unwrap_or(fallback);
+    let remote = remote
+        .filter(|name| !name.is_empty())
+        .unwrap_or(std::ffi::OsStr::new("pipewire-0"));
+    // An absolute PIPEWIRE_REMOTE supersedes the runtime directory.
+    let path = runtime.join(remote);
+    std::fs::metadata(&path)
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
+        .then_some(path)
+}
+
 fn system_audio_support() -> SystemAudioSupport {
     #[cfg(target_os = "macos")]
     {
@@ -467,7 +718,15 @@ fn system_audio_support() -> SystemAudioSupport {
             SystemAudioSupport::UnsupportedPlatform
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        if linux_pipewire_socket().is_some() {
+            SystemAudioSupport::Ready
+        } else {
+            SystemAudioSupport::PipeWireUnavailable
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         SystemAudioSupport::UnsupportedPlatform
     }
@@ -490,6 +749,10 @@ fn system_audio_device_for(support: SystemAudioSupport) -> Device {
                 "System audio needs the Screen Recording permission. Allow Videorc in System Settings > Privacy & Security > Screen & System Audio Recording."
                     .to_string(),
             ),
+        ),
+        SystemAudioSupport::PipeWireUnavailable => (
+            DeviceStatus::Unavailable,
+            Some("System audio capture needs a running PipeWire session.".to_string()),
         ),
         SystemAudioSupport::UnsupportedPlatform => (
             DeviceStatus::Unavailable,
@@ -916,10 +1179,20 @@ pub async fn probe_avfoundation_devices(
     Ok(devices)
 }
 
+/// How long one `ffmpeg -list_devices` may run before it is stopped.
+const AVFOUNDATION_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Always spawns FFmpeg. The device picker uses this so a freshly plugged device
 /// appears immediately; its result refreshes the cache for the start path.
 pub async fn probe_avfoundation_devices_uncached(
     ffmpeg_path: &str,
+) -> Result<Vec<AvFoundationDevice>, String> {
+    probe_avfoundation_devices_within(ffmpeg_path, AVFOUNDATION_PROBE_TIMEOUT).await
+}
+
+async fn probe_avfoundation_devices_within(
+    ffmpeg_path: &str,
+    limit: Duration,
 ) -> Result<Vec<AvFoundationDevice>, String> {
     let mut command = Command::new(ffmpeg_path);
     command
@@ -933,11 +1206,21 @@ pub async fn probe_avfoundation_devices_uncached(
             "",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // A probe past its timeout is dropped with its future: without this
+        // the FFmpeg child lived on, still talking to coreaudiod, and every
+        // later list added another (2026-12-08: probes seen alive 26-57 s).
+        .kill_on_drop(true);
 
-    let output = timeout(Duration::from_secs(6), output_owned_tokio(&mut command))
+    let output = timeout(limit, output_owned_tokio(&mut command))
         .await
-        .map_err(|_| "FFmpeg device probe timed out".to_string())?
+        .map_err(|_| {
+            tracing::warn!(
+                timeout_ms = limit.as_millis() as u64,
+                "[devices] the FFmpeg device probe timed out; its process was stopped"
+            );
+            "FFmpeg device probe timed out".to_string()
+        })?
         .map_err(|error| format!("Could not run {ffmpeg_path}: {error}"))?;
 
     let text = format!(
@@ -1145,6 +1428,199 @@ fn parse_indexed_device_line(line: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(devices: &[Device]) -> Vec<&str> {
+        devices.iter().map(|device| device.id.as_str()).collect()
+    }
+
+    /// W180: with the caption contract env on, a debug build lists the
+    /// synthetic microphone as an available microphone; with the source
+    /// switch env too, its alternate as well.
+    #[test]
+    fn the_synthetic_microphones_are_listed_while_their_env_is_on() {
+        let one = synthetic_microphone_devices(true, Some("1"), None);
+        assert_eq!(ids(&one), ["microphone:coreaudio:4294967295"]);
+        assert_eq!(one[0].name, "Videorc test microphone");
+        assert_eq!(one[0].kind, DeviceKind::Microphone);
+        assert_eq!(one[0].status, DeviceStatus::Available);
+        assert_eq!(
+            parse_coreaudio_microphone_id(&one[0].id),
+            Some(SYNTHETIC_MICROPHONE_DEVICE_ID)
+        );
+
+        let two = synthetic_microphone_devices(true, Some("1"), Some("1"));
+        assert_eq!(
+            ids(&two),
+            [
+                "microphone:coreaudio:4294967295",
+                "microphone:coreaudio:4294967294"
+            ]
+        );
+        assert!(
+            two.iter()
+                .all(|device| device.kind == DeviceKind::Microphone
+                    && device.status == DeviceStatus::Available)
+        );
+        assert_ne!(two[0].name, two[1].name);
+    }
+
+    /// Without `VIDEORC_CAPTION_CONTRACT_TEST=1` nothing is added, even with
+    /// the source switch env on (the backend would refuse to open either).
+    #[test]
+    fn nothing_extra_is_listed_without_the_env() {
+        for (caption, switch) in [
+            (None, None),
+            (None, Some("1")),
+            (Some("0"), Some("1")),
+            (Some(""), None),
+            (Some("true"), Some("1")),
+        ] {
+            assert!(
+                synthetic_microphone_devices(true, caption, switch).is_empty(),
+                "{caption:?} {switch:?}"
+            );
+        }
+    }
+
+    /// A release build never lists either synthetic microphone.
+    #[test]
+    fn release_builds_never_list_the_synthetic_microphones() {
+        for (caption, switch) in [(Some("1"), None), (Some("1"), Some("1")), (None, Some("1"))] {
+            assert!(synthetic_microphone_devices(false, caption, switch).is_empty());
+        }
+    }
+
+    /// Eight callers during one enumeration (the owner's lag burst, 12-08)
+    /// cost two runs, not eight, and none gets the run that began first.
+    #[tokio::test]
+    async fn callers_during_a_run_share_one_fresh_run_behind_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let flight = Arc::new(FreshSingleFlight::<u64>::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let first = {
+            let (flight, runs) = (flight.clone(), runs.clone());
+            tokio::spawn(async move {
+                flight
+                    .run("ffmpeg", || async move {
+                        let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                        held.await.ok();
+                        n
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let late: Vec<_> = (0..7)
+            .map(|_| {
+                let (flight, runs) = (flight.clone(), runs.clone());
+                tokio::spawn(async move {
+                    flight
+                        .run("ffmpeg", || async move {
+                            runs.fetch_add(1, Ordering::SeqCst) + 1
+                        })
+                        .await
+                })
+            })
+            .collect();
+        // Let every late caller ask (and park on the run in flight) first.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), 1);
+        for caller in late {
+            // Every later caller asked after run 1 began: it gets run 2.
+            assert_eq!(caller.await.unwrap(), 2);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_tally_reports_a_minute_with_three_or_more_enumerations_once() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut tally = EnumerationTally::new();
+        for secs in [0, 10, 20] {
+            assert_eq!(tally.note(at(secs), false), None);
+            assert_eq!(tally.note(at(secs), true), None);
+        }
+        assert_eq!(tally.note(at(25), false), None);
+        assert_eq!(
+            tally.note(at(61), false),
+            Some(EnumerationSummary {
+                runs: 3,
+                callers: 4,
+                seconds: 61
+            })
+        );
+        // A quiet minute (two runs) says nothing.
+        assert_eq!(tally.note(at(70), true), None);
+        assert_eq!(tally.note(at(121), true), None);
+        assert_eq!(tally.note(at(200), false), None);
+    }
+
+    /// A probe past its time limit is stopped, not left running: the owner's
+    /// Mac showed `-list_devices` children alive 26-57 s (2026-12-08).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_device_probe_stops_its_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("videorc-probe-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("hanging-ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error =
+            probe_avfoundation_devices_within(script.to_str().unwrap(), Duration::from_millis(800))
+                .await
+                .unwrap_err();
+        assert_eq!(error, "FFmpeg device probe timed out");
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        // Running = listed and not a zombie (a killed child not yet reaped).
+        let alive = || {
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .is_ok_and(|out| {
+                    let stat = String::from_utf8_lossy(&out.stdout);
+                    let stat = stat.trim();
+                    !stat.is_empty() && !stat.starts_with('Z')
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let still_alive = alive();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!still_alive, "the timed-out probe {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn a_caller_after_a_finished_run_or_with_another_ffmpeg_runs_again() {
+        let flight = FreshSingleFlight::<u32>::new();
+        assert_eq!(flight.run("a", || async { 1 }).await, 1);
+        // Finished before this call: never reused.
+        assert_eq!(flight.run("a", || async { 2 }).await, 2);
+        assert_eq!(flight.run("b", || async { 3 }).await, 3);
+    }
 
     fn probe_fixture() -> Vec<AvFoundationDevice> {
         vec![AvFoundationDevice {
@@ -1494,7 +1970,11 @@ mod tests {
         assert_eq!(unsupported.status, DeviceStatus::Unavailable);
         assert!(unsupported.detail.is_some());
 
-        for device in [ready, missing, unsupported] {
+        let pipewire = system_audio_device_for(SystemAudioSupport::PipeWireUnavailable);
+        assert_eq!(pipewire.status, DeviceStatus::Unavailable);
+        assert!(pipewire.detail.as_deref().unwrap().contains("PipeWire"));
+
+        for device in [ready, missing, unsupported, pipewire] {
             let detail = device.detail.clone().unwrap_or_default();
             assert!(
                 !detail.contains('\u{2014}'),
@@ -1574,9 +2054,65 @@ mod tests {
             },
             "{device:?}"
         );
-        // Linux is out of scope: the row stays hidden.
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            device.status,
+            if linux_pipewire_socket().is_some() {
+                DeviceStatus::Available
+            } else {
+                DeviceStatus::Unavailable
+            }
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         assert_eq!(device.status, DeviceStatus::Unavailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_runtime_probe_resolves_the_configured_local_socket() {
+        use std::ffi::OsStr;
+        use std::os::unix::net::UnixListener;
+
+        let root = crate::test_temp_dir::TestTempDir::new("pw-socket");
+        let xdg = root.join("xdg");
+        let pipewire = root.join("pw");
+        std::fs::create_dir(&xdg).unwrap();
+        std::fs::create_dir(&pipewire).unwrap();
+        let default = xdg.join("pipewire-0");
+        let custom = pipewire.join("custom");
+        let fallback = root.join("pipewire-0");
+        let _default = UnixListener::bind(&default).unwrap();
+        let _custom = UnixListener::bind(&custom).unwrap();
+        let _fallback = UnixListener::bind(&fallback).unwrap();
+
+        assert_eq!(
+            pipewire_socket(None, None, Some(&xdg), &root),
+            Some(default)
+        );
+        assert_eq!(pipewire_socket(None, None, None, &root), Some(fallback));
+        assert_eq!(
+            pipewire_socket(
+                Some(OsStr::new("custom")),
+                Some(&pipewire),
+                Some(&xdg),
+                &root
+            ),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            pipewire_socket(Some(custom.as_os_str()), None, Some(&xdg), &root),
+            Some(custom)
+        );
+        assert_eq!(
+            pipewire_socket(None, Some(&pipewire), Some(&xdg), &root),
+            None
+        );
+        assert_eq!(
+            pipewire_socket(Some(OsStr::new("missing")), None, Some(&xdg), &root),
+            None
+        );
+        std::fs::write(pipewire.join("pipewire-0"), b"regular file").unwrap();
+        assert_eq!(pipewire_socket(None, None, Some(&pipewire), &root), None);
     }
 
     #[test]

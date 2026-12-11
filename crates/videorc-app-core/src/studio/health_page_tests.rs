@@ -528,6 +528,12 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         now,
     });
     assert_eq!(view.checks.len(), 13);
+    // #2786: the log judges the very checks the page shows.
+    assert_eq!(
+        page_checks(&telemetry, f(&sources), true, "darwin", now),
+        view.checks
+    );
+    assert_eq!(telemetry.diagnostics_revision(), 1);
     assert_eq!(
         copy::show_all_checks(view.checks.len()),
         "Show all checks (13)"
@@ -695,6 +701,80 @@ fn a_missing_recorder_says_so_and_opens_its_group() {
 }
 
 #[test]
+fn the_alerts_group_lists_the_sessions_watchdog_history_only_when_there_is_one() {
+    let event = |code: &str, message: &str, at: &str| videorc_protocol::HealthEvent {
+        id: format!("{code}-{at}"),
+        session_id: Some("s".to_string()),
+        level: videorc_protocol::HealthLevel::Warn,
+        code: code.to_string(),
+        message: message.to_string(),
+        permission_pane: None,
+        created_at: at.to_string(),
+    };
+    let log = RecordingLog {
+        session_id: Some("s".to_string()),
+        title: Some("Friday show".to_string()),
+        health_events: vec![
+            event(
+                "camera-missing",
+                "Camera unplugged.",
+                "2026-12-03T12:00:00Z",
+            ),
+            event(
+                "watchdog-mic-silent",
+                "Your microphone went quiet. Check it.",
+                "2026-12-03T12:04:10Z",
+            ),
+            event(
+                "watchdog-mic-silent-cleared",
+                "Sound is back.",
+                "2026-12-03T12:05:02Z",
+            ),
+            event(
+                "watchdog-picture-black",
+                "The picture is black.",
+                "2026-12-03T12:06:00Z",
+            ),
+        ],
+        ..RecordingLog::default()
+    };
+    let group = alerts_group(&log).expect("two alerts make the group");
+    assert_eq!((group.id, group.title.as_str()), ("alerts", "Alerts"));
+    assert_eq!(group.meta, "Friday show");
+    assert!(!group.attention, "a record of the past never opens itself");
+    let titles: Vec<&str> = group.history.iter().map(|row| row.0.as_str()).collect();
+    // `message.split('. ')[0]`: a one-sentence message keeps its period.
+    assert_eq!(
+        titles,
+        ["Your microphone went quiet", "The picture is black."]
+    );
+    assert!(
+        group.history[0].1.ends_with("(0:52)"),
+        "{:?}",
+        group.history[0]
+    );
+    assert!(group.history[1].1.ends_with(", still open"));
+
+    // No watchdog event, or no session: no group (Electron leaves it out).
+    let quiet = RecordingLog {
+        health_events: vec![event(
+            "camera-missing",
+            "Camera unplugged.",
+            "2026-12-03T12:00:00Z",
+        )],
+        ..log.clone()
+    };
+    assert!(alerts_group(&quiet).is_none());
+    assert!(
+        alerts_group(&RecordingLog {
+            session_id: None,
+            ..log
+        })
+        .is_none()
+    );
+}
+
+#[test]
 fn logs_say_whose_they_are_and_when_they_were_cut() {
     let entry = |index: usize| videorc_protocol::SessionLogEntry {
         id: index.to_string(),
@@ -714,6 +794,7 @@ fn logs_say_whose_they_are_and_when_they_were_cut() {
         loading: false,
         failed: false,
         entries: (0..150).map(entry).collect(),
+        health_events: Vec::new(),
     };
     let group = recording_log_group(&log);
     assert_eq!(group.title, copy::LOG_OF_THIS_RECORDING);
@@ -1054,4 +1135,200 @@ fn the_preview_reads_the_surface_when_the_jpeg_fallback_isnt_running() {
     assert_eq!((live.value.as_str(), live.tone), ("Running", Tone::Good));
     let closed = preview_check(preview_state(Some("unavailable"), Some("stopped")), "", "");
     assert!(!check_needs_attention(closed.tone));
+}
+
+/// #2786: a Rendering blip lasts one stats tick; the log says which check
+/// turned amber, on which numbers, and how long it lasted.
+#[test]
+fn a_health_check_is_logged_as_it_turns_amber_and_recovers() {
+    let row = |value: &str, tone| HealthCheck {
+        id: "rendering",
+        label: "Rendering",
+        value: value.to_string(),
+        tone,
+    };
+    let stats = json!({
+        "renderFps": 29.6,
+        "targetFps": 30.0,
+        "compositorTickGapMaxMs": 312.0,
+        "bottleneck": "none",
+    });
+    let stats = Fields::of(Some(&stats));
+    let mut log = HealthCheckLog::default();
+    let start = Instant::now();
+    assert!(
+        log.observe(&[row("30 fps", Tone::Good)], stats, start)
+            .is_empty()
+    );
+    assert!(
+        log.observe(&[row("30 fps", Tone::Good)], stats, start)
+            .is_empty()
+    );
+    assert_eq!(
+        log.observe(&[row("Frame spikes", Tone::Warn)], stats, start),
+        vec![
+            "[health] Rendering: Frame spikes (warn); renderFps=29.6 targetFps=30.0 compositorTickGapMaxMs=312.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+    assert!(
+        log.observe(&[row("Frame spikes", Tone::Warn)], stats, start)
+            .is_empty(),
+        "an unchanged amber check is logged once"
+    );
+    let later = start + std::time::Duration::from_millis(1500);
+    let back = log.observe(&[row("30 fps", Tone::Good)], stats, later);
+    assert_eq!(back.len(), 1);
+    assert!(
+        back[0].starts_with("[health] Rendering: 30 fps (good) after 1.5 s; "),
+        "{}",
+        back[0]
+    );
+    assert_eq!(
+        HealthCheckLog::default().observe(
+            &[row("Uneven frames", Tone::Warn)],
+            Fields::of(None),
+            start
+        ),
+        vec!["[health] Rendering: Uneven frames (warn); no diagnostics numbers yet".to_string()]
+    );
+}
+
+/// Moving values while a check holds the same tone (memory MiB, encoder
+/// speed, camera fps) stay silent; only tone transitions and recovery log.
+#[test]
+fn moving_values_at_the_same_tone_log_once_until_tone_changes_or_recovers() {
+    let row = |value: String, tone| HealthCheck {
+        id: "memory",
+        label: "Memory",
+        value,
+        tone,
+    };
+    let stats = json!({
+        "renderFps": 29.8,
+        "targetFps": 30.0,
+        "encoderSpeed": 0.96,
+        "bottleneck": "none",
+    });
+    let stats = Fields::of(Some(&stats));
+    let mut log = HealthCheckLog::default();
+    let start = Instant::now();
+    let mut at = start;
+    let tick = std::time::Duration::from_secs(1);
+
+    assert!(
+        log.observe(&[row("410.0 MiB".to_string(), Tone::Good)], stats, at)
+            .is_empty()
+    );
+
+    // 10 ticks at amber with a different value each tick -> 1 line.
+    let mut warn_lines = Vec::new();
+    for step in 0..10 {
+        at += tick;
+        let value = format!("{:.1} MiB", 512.0 + f64::from(step) * 1.5);
+        warn_lines.extend(log.observe(&[row(value, Tone::Warn)], stats, at));
+    }
+    assert_eq!(
+        warn_lines,
+        vec![
+            "[health] Memory: 512.0 MiB (warn); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Escalation to red with moving values -> 1 more line.
+    let mut error_lines = Vec::new();
+    for step in 0..5 {
+        at += tick;
+        let value = format!("{:.1} MiB", 900.0 + f64::from(step) * 4.0);
+        error_lines.extend(log.observe(&[row(value, Tone::Error)], stats, at));
+    }
+    assert_eq!(
+        error_lines,
+        vec![
+            "[health] Memory: 900.0 MiB (error); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Step down from red back to amber with moving values -> 1 more line.
+    let mut step_down_lines = Vec::new();
+    for step in 0..3 {
+        at += tick;
+        let value = format!("{:.1} MiB", 650.0 - f64::from(step) * 5.0);
+        step_down_lines.extend(log.observe(&[row(value, Tone::Warn)], stats, at));
+    }
+    assert_eq!(
+        step_down_lines,
+        vec![
+            "[health] Memory: 650.0 MiB (warn); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Recovery -> 1 line covering the whole unhealthy span (18 ticks after first amber),
+    // and moving values while healthy stay silent.
+    at += tick;
+    let recovered = log.observe(&[row("420.0 MiB".to_string(), Tone::Good)], stats, at);
+    assert_eq!(
+        recovered,
+        vec![
+            "[health] Memory: 420.0 MiB (good) after 18.0 s; renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+    at += tick;
+    assert!(
+        log.observe(&[row("425.0 MiB".to_string(), Tone::Good)], stats, at)
+            .is_empty()
+    );
+}
+
+/// #2786: what judging the checks costs per new stats (about one a second),
+/// on a stats payload as wide as the backend's. Run by hand in release
+/// (`-- --ignored --nocapture`); timing has no place in CI.
+#[test]
+#[ignore = "timing measurement; run by hand in release"]
+fn judging_the_checks_for_the_log_costs_microseconds() {
+    let now = Instant::now();
+    let mut stats = serde_json::Map::new();
+    for index in 0..200 {
+        stats.insert(format!("metric{index}"), json!(index as f64 * 1.5));
+    }
+    for (key, value) in [
+        ("renderFps", json!(29.6)),
+        ("targetFps", json!(30.0)),
+        ("previewTargetFps", json!(30.0)),
+        ("compositorTickGapP95Ms", json!(46.9)),
+        ("compositorTickGapMaxMs", json!(71.0)),
+        ("previewRenderFrameTimeP95Ms", json!(66.2)),
+        ("captureFps", json!(30.0)),
+        ("encoderSpeed", json!(0.98)),
+        ("droppedFrames", json!(0)),
+        ("bottleneck", json!("preview")),
+        ("previewTransport", json!("cpu-shared-memory")),
+    ] {
+        stats.insert(key.to_string(), value);
+    }
+    let mut telemetry = HealthTelemetry::default();
+    telemetry.apply(DIAGNOSTICS_STATS_EVENT, Value::Object(stats), now);
+    let sources = json!({"cameraId": "camera:1", "screenId": "screen:1"});
+    let mut log = HealthCheckLog::default();
+    let rounds = 20_000;
+    let started = Instant::now();
+    let mut lines = 0;
+    for round in 0..rounds {
+        let checks = page_checks(&telemetry, f(&sources), false, "win32", now);
+        // Flip one check every other round: the worst case, a line each time.
+        let mut checks = checks;
+        if round % 2 == 1 {
+            checks[0].value = "Flipped".to_string();
+            checks[0].tone = Tone::Warn;
+        }
+        lines += log
+            .observe(&checks, Fields::of(telemetry.diagnostics.as_ref()), now)
+            .len();
+    }
+    let per_call = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+    eprintln!("page_checks + observe: {per_call:.2} µs per stats ({lines} lines built)");
 }

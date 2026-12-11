@@ -37,6 +37,16 @@ pub struct ChatCommandsStore {
     /// The Stream Manager asked for the section; the page scrolls there
     /// once and says so.
     pub reveal_pending: bool,
+    /// Debug-only parity seed (`chatCommandsOffline`): the section reads as
+    /// if Videorc were reconnecting, so P797's alert can be proven without
+    /// dropping the backend.
+    #[cfg(debug_assertions)]
+    pub smoke_offline: bool,
+    /// Debug-only parity seed (`chatCommandsDeleteDelayMs`): Delete command
+    /// waits this long before it asks the backend, so "Deleting…" can be
+    /// seen and its dialog's no-way-out proven.
+    #[cfg(debug_assertions)]
+    pub smoke_delete_delay_ms: u64,
     /// Bumped by every state that arrives, so a `chatCommands.list` answer
     /// older than a `chatCommands.changed` never wins.
     revision: u64,
@@ -250,5 +260,17 @@ impl<B: StudioBackend> Studio<B> {
 
     pub fn chat_commands_reveal_handled(&self) {
         self.edit_chat_commands(|store| store.reveal_pending = false);
+    }
+
+    /// Debug-only (`studio-destinations-parity-seed` `chatCommandsOffline`).
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_commands_offline_for_smoke(&self, offline: bool) {
+        self.edit_chat_commands(|store| store.smoke_offline = offline);
+    }
+
+    /// Debug-only (`studio-destinations-parity-seed` `chatCommandsDeleteDelayMs`).
+    #[cfg(debug_assertions)]
+    pub fn seed_chat_commands_delete_delay_for_smoke(&self, delay_ms: u64) {
+        self.edit_chat_commands(|store| store.smoke_delete_delay_ms = delay_ms);
     }
 }

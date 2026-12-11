@@ -1,9 +1,11 @@
 use super::*;
-use gpui::{FontWeight, SharedString, div, prelude::*, px};
+use gpui::{FontWeight, Role, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
-    noise::{NoiseCleanupAction, latest_job_for_session},
+    noise::{self, NoiseCleanupAction, latest_job_for_session},
 };
+use videorc_app_core::notices::NoticeCommand;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     Checkbox, CheckboxChecked, MenuShortcut,
     alert::{Alert, AlertVariant},
@@ -118,39 +120,20 @@ impl LibraryScreen {
                 if item.separated {
                     group += 1;
                 }
-                let implemented = matches!(
-                    item.id,
-                    MenuId::Play
-                        | MenuId::BuddyReport
-                        | MenuId::StreamManager
-                        | MenuId::Markers
-                        | MenuId::Reveal
-                        | MenuId::ExportMp4
-                        | MenuId::Rename
-                        | MenuId::Duplicate
-                        | MenuId::Check
-                        | MenuId::Repair
-                        | MenuId::Restore
-                        | MenuId::Delete
-                );
+                // Every item has its action (`actions.rs` matches each
+                // `MenuId`, with no catch-all).
                 let weak = cx.entity().downgrade();
                 let id = row.id.clone();
                 let action = item.id;
+                let item_icon = item.icon;
                 let item =
                     KebabMenuItem::new(item.id.as_str(), item.label.clone(), move |window, cx| {
                         let _ =
                             weak.update(cx, |this, cx| this.action(id.clone(), action, window, cx));
                     })
-                    .disabled(
-                        item.disabled
-                            || !implemented
-                            || row.menu_disabled
-                            || self.busy.contains(&row.id),
-                    )
+                    .disabled(item.disabled || row.menu_disabled || self.busy.contains(&row.id))
                     .disabled_reason(item.reason.clone().unwrap_or_else(|| {
-                        if !implemented {
-                            "This action isn't available in this window yet.".into()
-                        } else if row.menu_disabled {
+                        if row.menu_disabled {
                             "Videorc is reconnecting…".into()
                         } else {
                             "This recording isn't ready for that action.".into()
@@ -160,7 +143,7 @@ impl LibraryScreen {
                     .group(group.to_string());
                 // Electron's row menu (`library-tab.tsx`): each item's icon,
                 // and Rename's and Delete's keys.
-                let item = match menu_icon(action) {
+                let item = match menu_icon(action, item_icon) {
                     Some(name) => item.icon(move |ink| icon(name, 16., ink)),
                     None => item,
                 };
@@ -261,6 +244,15 @@ fn columns(actions_width: f32, cells: [gpui::AnyElement; 7]) -> gpui::Div {
         )
 }
 
+/// Electron's `fromRowControl`: a press on one of the row's own controls
+/// (its checkbox, Play, the noise cleanup button, ⋯) stays with that
+/// control, so the row's click (pick, double-click Play) never runs under
+/// it and the selection bar doesn't push the rows (W190). It stops the
+/// press, not the click, so the wrapper adds no accessible Click of its own.
+fn row_control<E: InteractiveElement>(control: E) -> E {
+    control.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 fn status_tone(tone: p::StatusTone) -> StatusTone {
     match tone {
         p::StatusTone::Neutral => StatusTone::Neutral,
@@ -272,10 +264,11 @@ fn status_tone(tone: p::StatusTone) -> StatusTone {
 }
 
 impl LibraryScreen {
-    /// `runNoiseCleanupAction` for the row's direct button: Upgrade opens
-    /// Premium, Start queues the cleanup, and the cleaned copy or its source
-    /// opens in the Library.
-    fn noise_action(
+    /// `runNoiseCleanupAction`, for the row's direct button and its ⋯ menu:
+    /// Upgrade opens Premium, Start queues the cleanup, Cancel (the menu's
+    /// only) stops it, and the cleaned copy or its source opens in the
+    /// Library.
+    pub(super) fn noise_action(
         &mut self,
         id: &str,
         action: NoiseCleanupAction,
@@ -306,22 +299,73 @@ impl LibraryScreen {
                     self.focus_session(Some(source.as_str()), window, cx);
                 }
             }
+            // The row shows the job's progress: that is the confirmation
+            // (J2-11). A refusal is the press's toast.
             NoiseCleanupAction::Start => {
                 let core = self.core.clone();
-                let id = id.to_string();
+                let session_id = id.to_string();
                 self.task(
-                    async move {
-                        core.start_noise_cleanup(&id)
-                            .await
-                            .map(|_| ())
-                            .map_err(|_| "Couldn't start noise cleanup.".to_string())
+                    async move { Ok(core.start_noise_cleanup(&session_id).await) },
+                    {
+                        let session_id = id.to_string();
+                        move |this, result, _| match result {
+                            Ok(answer) => this.noise_press_answered(
+                                &session_id,
+                                noise::Press::Start,
+                                answer.map(|_| ()),
+                            ),
+                            Err(error) => this.message = Some(error),
+                        }
                     },
-                    |this, result, _| this.message = result.err(),
                     cx,
                 );
             }
             // Cancel lives in the row's menu, never on the direct button.
-            NoiseCleanupAction::Cancel => {}
+            NoiseCleanupAction::Cancel => {
+                let data = self.core.data();
+                let Some(job_id) =
+                    latest_job_for_session(&data.noise_jobs, id).map(|job| job.id.clone())
+                else {
+                    return;
+                };
+                let core = self.core.clone();
+                let session_id = id.to_string();
+                self.task(
+                    async move { Ok(core.cancel_noise_cleanup(&job_id).await) },
+                    move |this, result, _| match result {
+                        // `noiseCleanupCancellationNotice`: canceled only
+                        // once the backend says so.
+                        Ok(Ok(job)) => this.studio.post_press_answers(vec![NoticeCommand::Show(
+                            noise::cancellation_toast(&session_id, &job),
+                        )]),
+                        Ok(Err(error)) => {
+                            this.noise_press_answered(&session_id, noise::Press::Cancel, Err(error))
+                        }
+                        Err(error) => this.message = Some(error),
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// A noise cleanup press's answer: nothing when it went through (the
+    /// row says so), else `toastUserError`'s toast, the raw text logged.
+    fn noise_press_answered(
+        &self,
+        session_id: &str,
+        press: noise::Press,
+        answer: Result<(), videorc_app_core::client::RpcError>,
+    ) {
+        let Err(error) = answer else {
+            return;
+        };
+        eprintln!(
+            "[videorc-app] Noise cleanup: {} failed ({}): {}",
+            error.method, error.code, error.message
+        );
+        if let Some(command) = noise::press_failed_toast(session_id, press, &error) {
+            self.studio.post_press_answers(vec![command]);
         }
     }
 
@@ -349,6 +393,15 @@ impl LibraryScreen {
 impl Render for LibraryScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(window, cx).theme();
+        let root = div()
+            .id("library-page")
+            .role(Role::Group)
+            .aria_label("Library")
+            .size_full()
+            .flex()
+            .flex_col()
+            .type_scale(text::LABEL)
+            .text_color(hsla(t.foreground));
         // The title is the shell's toolbar band (#2206), not the page's.
         if self.cloud_shown {
             let cloud = self.cloud_body(t, cx);
@@ -361,14 +414,7 @@ impl Render for LibraryScreen {
                     .p(px(size::GUTTER))
                     .child(cloud),
             );
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .type_scale(text::LABEL)
-                .text_color(hsla(t.foreground))
-                .child(tabs)
-                .child(self.markers_dialog_view(cx));
+            return root.child(tabs).child(self.markers_dialog_view(cx));
         }
         let view = self.view();
         self.posters(&view.rows, cx);
@@ -500,7 +546,10 @@ impl Render for LibraryScreen {
                     .child(
                         div()
                             .text_color(muted)
-                            .child(format!("{} selected", view.selected_count)),
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-selected-count",
+                                format!("{} selected", view.selected_count),
+                            )),
                     )
                     .child(
                         Button::new("library-delete-selected")
@@ -520,7 +569,9 @@ impl Render for LibraryScreen {
                             .on_click(cx.listener(|this, _, _, cx| this.select_all(false, cx))),
                     )
                     .children(view.bulk_hold.map(|reason| {
-                        div().type_scale(text::META).text_color(muted).child(reason)
+                        div().type_scale(text::META).text_color(muted).child(
+                            videorc_kit::label::static_text_with_id("library-bulk-hold", reason),
+                        )
                     })),
             );
         }
@@ -641,27 +692,54 @@ impl Render for LibraryScreen {
                     actions_width,
                     [
                         select_all.into_any_element(),
-                        div().child(copy::COLUMN_NAME).into_any_element(),
-                        div().child(copy::COLUMN_SCENE).into_any_element(),
-                        div().child(copy::COLUMN_DURATION).into_any_element(),
-                        div().child(copy::COLUMN_SIZE).into_any_element(),
-                        div().child(copy::COLUMN_FILE).into_any_element(),
-                        div().child(copy::COLUMN_ACTIONS).into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-name",
+                                copy::COLUMN_NAME,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-scene",
+                                copy::COLUMN_SCENE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-duration",
+                                copy::COLUMN_DURATION,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-size",
+                                copy::COLUMN_SIZE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-file",
+                                copy::COLUMN_FILE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-actions",
+                                copy::COLUMN_ACTIONS,
+                            ))
+                            .into_any_element(),
                     ],
                 ));
             let focused = self.focus.is_focused(window);
             let last = view.rows.len() - 1;
-            let mut rows = div().flex().flex_col();
+            let mut rows = div()
+                .id("library-recording-list")
+                .role(Role::List)
+                .aria_label("Recordings")
+                .flex()
+                .flex_col();
             for (index, row) in view.rows.iter().enumerate() {
-                rows = rows.child(self.row(
-                    row,
-                    index == last,
-                    focused,
-                    view.bulk_hold,
-                    actions_width,
-                    t,
-                    cx,
-                ));
+                rows = rows.child(self.row(row, index == last, focused, actions_width, t, cx));
             }
             panel = panel.child(header).child(
                 div()
@@ -685,7 +763,9 @@ impl Render for LibraryScreen {
                     .border_color(hsla(t.border))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(div().children(view.footer.clone()))
+                    .child(div().children(view.footer.clone().map(|footer| {
+                        videorc_kit::label::static_text_with_id("library-footer", footer)
+                    })))
                     .children(view.load_more.map(|label| {
                         Button::new("library-load-more")
                             .variant(ButtonVariant::Outline)
@@ -697,14 +777,9 @@ impl Render for LibraryScreen {
             );
         }
 
-        let mut root = div()
-            .size_full()
-            .flex()
-            .flex_col()
+        let mut root = root
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
-            .type_scale(text::LABEL)
-            .text_color(ink)
             .child(self.tabs(cx).child(panel));
         if let Some(rename) = view.rename {
             root = root.child(
@@ -767,7 +842,6 @@ impl LibraryScreen {
         row: &p::RowView,
         last: bool,
         focused: bool,
-        hold: Option<&'static str>,
         actions_width: f32,
         t: &'static Theme,
         cx: &mut Context<Self>,
@@ -778,20 +852,32 @@ impl LibraryScreen {
         let ink = hsla(t.foreground);
         let id = row.id.clone();
         let menu = self.menu(row, cx);
+        // The row's own hold (W190): the selection bar's `bulk_hold` speaks
+        // only for the picked rows, so with none picked a row under noise
+        // cleanup read "in use". The fallback is for a row held for another
+        // reason (the live take's own row).
         let reason = if !row.selectable {
-            hold.unwrap_or("This recording is in use.")
+            row.hold.unwrap_or("This recording is in use.")
         } else {
             ""
         };
-        let selection = Checkbox::new(SharedString::from(format!("pick-{id}")))
-            .checked(row.selected)
-            .disabled(!row.selectable)
-            .disabled_reason(reason)
-            .accessibility_label(format!("Select {}", row.title))
-            .on_change(Self::change(cx, {
-                let id = id.clone();
-                move |this, _, _, cx| this.pick(&id, v::PickModifier::Toggle, cx)
-            }));
+        // Electron's row checkbox is only disabled: the hold's words live in
+        // the ⋯ menu and the selection bar. The Checkbox's own reason line
+        // spilled out of this narrow column under the poster, over the date
+        // (W186), so the cell carries it on hover instead (`DisabledReason`:
+        // a disabled control takes no hover).
+        let selection = row_control(div().id(SharedString::from(format!("pick-cell-{id}"))))
+            .when(!row.selectable, |cell| cell.tooltip(tooltip(reason)))
+            .child(
+                Checkbox::new(SharedString::from(format!("pick-{id}")))
+                    .checked(row.selected)
+                    .disabled(!row.selectable)
+                    .accessibility_label(format!("Select {}", row.title))
+                    .on_change(Self::change(cx, {
+                        let id = id.clone();
+                        move |this, _, _, cx| this.pick(&id, v::PickModifier::Toggle, cx)
+                    })),
+            );
 
         // Name: the poster, the title with its chips, and the meta line.
         let mut title_line = div().min_w(px(0.)).flex().items_center().gap(px(8.)).child(
@@ -844,7 +930,10 @@ impl LibraryScreen {
                             .truncate()
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(row.meta.clone()),
+                            .child(videorc_kit::label::static_text_with_id(
+                                SharedString::from(format!("meta-{id}")),
+                                row.meta.clone(),
+                            )),
                     ),
             );
         let scene = div().flex().children(
@@ -852,7 +941,16 @@ impl LibraryScreen {
                 .as_ref()
                 .map(|scene| Badge::new(scene.text.clone()).variant(BadgeVariant::Outline)),
         );
-        let meta = |words: String| div().type_scale(text::META).text_color(muted).child(words);
+        // The row's words are nodes of their own: a bare string is drawn but
+        // never reaches the accessibility tree.
+        let meta = |key: &str, words: String| {
+            div().type_scale(text::META).text_color(muted).child(
+                videorc_kit::label::static_text_with_id(
+                    SharedString::from(format!("{key}-{id}")),
+                    words,
+                ),
+            )
+        };
         let file = match &row.file {
             p::FileCell::None => div().into_any_element(),
             p::FileCell::Live { label, tone, pulse } => {
@@ -952,13 +1050,15 @@ impl LibraryScreen {
             .items_center()
             .justify_end()
             .gap(px(2.))
-            .child(play)
-            .children(noise)
-            .child(
-                KebabMenu::new(SharedString::from(format!("actions-{id}")), menu.clone())
-                    .label(copy::SESSION_ACTIONS)
-                    .busy(row.menu_busy || self.busy.contains(&id)),
-            );
+            .child(row_control(div().flex().child(play)))
+            .children(noise.map(|noise| row_control(div().flex().child(noise))))
+            .child(row_control(
+                div().flex().child(
+                    KebabMenu::new(SharedString::from(format!("actions-{id}")), menu.clone())
+                        .label(copy::SESSION_ACTIONS)
+                        .busy(row.menu_busy || self.busy.contains(&id)),
+                ),
+            ));
 
         // Electron's LIBRARY_ROW_CLASS: a picked or revealed row is tinted;
         // the active row only shows the inset focus ring, and only while the
@@ -967,6 +1067,10 @@ impl LibraryScreen {
         let ring = row.active && focused && self.keyboard_focus;
         let line = div()
             .id(SharedString::from(format!("session-{id}")))
+            .role(Role::ListItem)
+            .aria_label(row.title.clone())
+            .aria_selected(row.selected)
+            .when(row.active && focused, |line| line.aria_active_descendant())
             .w_full()
             .py(px(8.))
             .when(!last, |line| line.border_b_1().border_color(hsla(t.border)))
@@ -981,8 +1085,12 @@ impl LibraryScreen {
                     selection.into_any_element(),
                     name.into_any_element(),
                     scene.into_any_element(),
-                    meta(row.duration.clone()).into_any_element(),
-                    meta(row.size.clone()).into_any_element(),
+                    meta("duration", row.duration.clone())
+                        .tabular_nums()
+                        .into_any_element(),
+                    meta("size", row.size.clone())
+                        .tabular_nums()
+                        .into_any_element(),
                     file,
                     actions.into_any_element(),
                 ],
@@ -1023,8 +1131,11 @@ impl LibraryScreen {
 /// FolderOpen, WaveformSlash, FileVideo, ChatCircle, PencilSimple, Copy,
 /// CheckCircle, ArrowCounterClockwise and Trash. Repair's Wrench isn't in
 /// the kit's set yet.
-fn menu_icon(id: MenuId) -> Option<IconName> {
+/// The item's icon; `page` is app-core's name for it, which says when noise
+/// cleanup is the Premium lock.
+fn menu_icon(id: MenuId, page: &str) -> Option<IconName> {
     Some(match id {
+        MenuId::NoiseCleanup if page == "lock" => IconName::LockKey,
         MenuId::Play => IconName::Play,
         MenuId::BuddyReport => IconName::UserSound,
         MenuId::CleanCut | MenuId::ReviewCleanCut => IconName::Scissors,
@@ -1040,4 +1151,114 @@ fn menu_icon(id: MenuId) -> Option<IconName> {
         MenuId::Delete => IconName::Trash,
         MenuId::Repair => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui::{
+        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
+        prelude::*, px,
+    };
+    use videorc_kit::{
+        Checkbox,
+        button::{Button, ButtonSize},
+        kebab_menu::{KebabMenu, KebabMenuItem},
+    };
+
+    use super::row_control;
+
+    /// A Library row's shape: the row picks on click; its checkbox, its
+    /// noise cleanup button and ⋯ sit in `row_control`, as `row()` puts them.
+    struct Row {
+        picks: Rc<Cell<usize>>,
+        presses: Rc<Cell<usize>>,
+        toggles: Rc<Cell<usize>>,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picks = self.picks.clone();
+            let presses = self.presses.clone();
+            let toggles = self.toggles.clone();
+            div()
+                .id("session-a")
+                .w(px(600.))
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .gap(px(40.))
+                .on_click(move |_, _, _| picks.set(picks.get() + 1))
+                .child(
+                    row_control(div().id("pick-cell-a").debug_selector(|| "pick".into())).child(
+                        Checkbox::new("pick-a")
+                            .on_change(move |_, _, _| toggles.set(toggles.get() + 1)),
+                    ),
+                )
+                .child(
+                    row_control(div().flex().debug_selector(|| "noise".into())).child(
+                        Button::new("noise-a")
+                            .size(ButtonSize::Icon)
+                            .label("Reduce noise")
+                            .on_click(move |_, _, _| presses.set(presses.get() + 1)),
+                    ),
+                )
+                .child(
+                    row_control(div().flex().debug_selector(|| "kebab".into())).child(
+                        KebabMenu::new(
+                            "actions-a",
+                            vec![KebabMenuItem::new("rename", "Rename", |_, _| {})],
+                        )
+                        .label("Session actions"),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(200.))
+                        .h(px(20.))
+                        .debug_selector(|| "name".into()),
+                )
+        }
+    }
+
+    fn click(window: &mut VisualTestContext, selector: &'static str) {
+        let bounds = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    }
+
+    /// W190, Electron's `fromRowControl`: pressing a row's own button (here
+    /// "Reduce noise"), its checkbox or ⋯ runs that control and never the
+    /// row's pick, so the selection stays as it was; the row itself still
+    /// picks on a click anywhere else.
+    #[gpui::test]
+    fn a_row_control_press_leaves_the_row_unpicked(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let picks = Rc::new(Cell::new(0));
+        let presses = Rc::new(Cell::new(0));
+        let toggles = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| Row {
+            picks: picks.clone(),
+            presses: presses.clone(),
+            toggles: toggles.clone(),
+        });
+        window.run_until_parked();
+
+        click(window, "noise");
+        assert_eq!(presses.get(), 1, "the button ran");
+        assert_eq!(picks.get(), 0, "the button's press did not pick the row");
+
+        click(window, "pick");
+        assert_eq!(toggles.get(), 1, "the checkbox toggled");
+        assert_eq!(picks.get(), 0, "the checkbox did not also pick the row");
+
+        click(window, "kebab");
+        assert_eq!(picks.get(), 0, "⋯ did not pick the row");
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+
+        click(window, "name");
+        assert_eq!(picks.get(), 1, "the row still picks on its own cells");
+    }
 }

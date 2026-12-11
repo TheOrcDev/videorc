@@ -195,6 +195,13 @@ export function bundleCopies({ root, binaries, bridge, ffmpeg }) {
         'source-patches/**'
       ],
       required: false
+    },
+    // Plan 255: the SRT Camera's libsrt, built by scripts/build-libsrt-macos.sh.
+    {
+      from: path.join(root, 'vendor/libsrt/current'),
+      to: 'Resources/libsrt',
+      files: ['lib/libsrt.dylib', 'NOTICE.txt', 'SOURCE.txt', 'licenses/**'],
+      required: false
     }
   ]
 }

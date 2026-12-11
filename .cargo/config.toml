@@ -1,0 +1,17 @@
+# Windows x64: link the C runtime statically (`/MT`), so every Rust binary
+# Videorc ships (Videorc.exe, videorc-backend.exe, videorc-mcp.exe,
+# videorc_wer_helper.dll) starts on a clean Windows 11 with no Visual C++
+# Redistributable installed (W199: the signed GPUI Beta failed at launch with
+# "VCRUNTIME140.dll was not found"). The universal CRT is linked in too, so
+# no binary imports VCRUNTIME140*.dll, MSVCP140*.dll or api-ms-win-crt-*.
+#
+# This is a target section, not RUSTFLAGS, so it applies to every Windows
+# build with no workflow edit: `pnpm package:backend` and the release app
+# build in sign-windows-alpha.yml's gpui-build job, gpui-windows.yml, the
+# Windows CI test builds and local `cargo build` / `cargo xwin`. `cc` and
+# `cmake` builds read the same target feature and compile their C with `/MT`.
+# A RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment replaces this
+# list: `scripts/lib/windows-pe-imports.mjs`, run by package:gpui:windows,
+# fails the package if a shipped binary still imports the runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

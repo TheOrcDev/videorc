@@ -8,6 +8,7 @@ use videorc_app_core::settings_page::remote::{
     PAIRING_TROUBLE_HINT_AFTER_MS, PHONE_NAME_MAX_CHARS, RemoteLanDevice, RemoteLanPairing,
     format_countdown, pairing_seconds_left, renamed_phone_name,
 };
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     alert::Alert,
     button::{Button, ButtonVariant},
@@ -232,7 +233,7 @@ impl SettingsScreen {
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child("This code expired."),
+                            .child(videorc_kit::label::static_text("This code expired.")),
                     )
                     .child(
                         Button::new("pair-new-code")
@@ -254,9 +255,12 @@ impl SettingsScreen {
             body = body
                 .child(QrCode::new("pair-qr", url.clone()).accessibility_label("Pairing QR code"));
         } else {
+            // A button, as Electron's: named "Show code", with the reason it's
+            // hidden as its description, so a keyboard can reveal the code.
             body = body.child(
-                div()
-                    .id("pair-reveal")
+                gpui_base::Button::new("pair-reveal")
+                    .accessibility_label("Show code")
+                    .aria_description("Hidden so it never lands on your stream by accident.")
                     .flex()
                     .size(px(224.))
                     .flex_col()
@@ -300,7 +304,11 @@ impl SettingsScreen {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(format!("Expires in {}", format_countdown(seconds_left))),
+                    .tabular_nums()
+                    .child(videorc_kit::label::static_text_with_id(
+                        "pair-expires",
+                        format!("Expires in {}", format_countdown(seconds_left)),
+                    )),
             );
         }
 
@@ -328,9 +336,9 @@ impl SettingsScreen {
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
                         .text_center()
-                        .child(
+                        .child(videorc_kit::label::static_text(
                             "This computer is on more than one network. Pick the one your phone is on.",
-                        ),
+                        )),
                 )
                 .child(networks);
         }

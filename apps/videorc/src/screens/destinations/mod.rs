@@ -7,7 +7,9 @@ mod category;
 mod chat_commands;
 mod cloud;
 mod details;
+mod details_each;
 mod discord;
+mod key_save;
 mod oauth_extras;
 mod quality;
 mod ready;
@@ -20,16 +22,17 @@ mod watchdog;
 mod x_details;
 mod x_live;
 mod youtube_consent;
+pub(crate) use youtube_consent::{ConsentHandlers, consent_dialog};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::screens::dialogs::after_open_change;
 use gpui::{
-    Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div, point,
-    prelude::*, px, relative,
+    App, ClickEvent, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, canvas, div,
+    point, prelude::*, px, relative,
 };
 use serde_json::json;
 use videorc_app_core::livestream::DetailsState;
@@ -52,6 +55,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::DialogHandle;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::page_tabs::PageTabs;
 use videorc_kit::panel_section::PanelSection;
@@ -61,6 +65,13 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{size, text};
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// A door to another page: Ready to go live's FFmpeg · Missing row goes to
+/// Health (`openWorkspaceTab('diagnostics')`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPage(pub videorc_app_core::nav::PageId);
+
+impl gpui::EventEmitter<OpenPage> for DestinationsPanel {}
 
 /// `LIVESTREAM_SETUP_GRID`'s one breakpoint: two columns from 940 px of page.
 const SETUP_SPLIT_MIN: f32 = 940.;
@@ -104,6 +115,9 @@ fn badge_variant(tone: Tone) -> BadgeVariant {
 }
 
 pub struct DestinationsPanel {
+    /// The page shows ([`Self::set_active`]). Hidden, it doesn't rebuild on
+    /// every Studio and telemetry change (~12 a second at idle).
+    active: bool,
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     user_data_dir: PathBuf,
@@ -113,6 +127,10 @@ pub struct DestinationsPanel {
     cloud: Option<CloudSectionView>,
     details: DetailsState,
     details_inputs: Option<details::DetailsInputs>,
+    /// Stream details rows the streamer opened (P738), by platform.
+    details_open: std::collections::BTreeSet<String>,
+    /// Each destination's own title and description boxes (P740).
+    override_inputs: std::collections::BTreeMap<String, details_each::OverrideInputs>,
     details_dirty: bool,
     /// The title was edited or Save pressed: only then is an empty title an
     /// error (`titleChecked`, Electron V-3).
@@ -137,8 +155,24 @@ pub struct DestinationsPanel {
     /// The destination whose saved key (or full URL) Clear asks to remove.
     clear_key_target: Option<String>,
     clear_key_confirm: DialogHandle,
+    /// A Save that needs the streamer's OK first (`pendingKeySave`): it
+    /// replaces a saved key, or the paste looks like another platform's.
+    key_save: Option<setup::Question>,
+    key_save_confirm: DialogHandle,
+    /// Chat commands' Delete asks first (`pendingDelete`, P806): the
+    /// command's id and name.
+    command_delete: Option<(String, String)>,
+    command_delete_confirm: DialogHandle,
+    /// The Delete runs (`deletePending`): "Deleting…", and no way out.
+    command_delete_pending: bool,
+    /// The backend is connected: offline, Chat commands say Videorc is
+    /// reconnecting and nothing in it acts (P797).
+    connected: bool,
     /// P1493: keyring LinuxSetupAlert before sign-in (Linux only).
     keyring_issue: Option<videorc_app_core::studio::linux_desktop::LinuxSetupIssue>,
+    /// The plan as the caption feed last read it (P684's Livestreaming
+    /// lock, the destination cap); `None` until it is read.
+    entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     youtube_consent: DialogHandle,
     youtube_consent_accepted: bool,
     /// Disconnect confirm (P720); platform while the dialog is open.
@@ -161,6 +195,8 @@ pub struct DestinationsPanel {
     thumbnail_field: thumbnail::Field,
     thumbnail_probe: Option<thumbnail::ThumbnailProbe>,
     schedule: Option<schedule::ScheduleEditor>,
+    schedule_youtube_focus: FocusHandle,
+    schedule_x_focus: FocusHandle,
     /// Live on X while an X broadcast is on air (plan 260 L2).
     x_live_edit: Option<x_live::XLiveEdit>,
     /// Tracks X live category loads so `rebuild` notifies when `platforms_rx`
@@ -171,6 +207,14 @@ pub struct DestinationsPanel {
     setup_scroll: ScrollHandle,
     cloud_focus: FocusHandle,
     reveal_cloud: Rc<Cell<bool>>,
+    /// What scrolls into view and takes focus on the next paint (P691,
+    /// P807): a destination card's id ([`destination_card_id`]) or
+    /// [`CHAT_COMMANDS_REVEAL`]. Its probe takes it once.
+    reveal: Rc<RefCell<Option<String>>>,
+    /// Each destination card's focus, for the reveal (`list-row-button`'s
+    /// focus in Electron).
+    card_focus: std::collections::BTreeMap<String, FocusHandle>,
+    chat_commands_focus: FocusHandle,
     #[cfg(debug_assertions)]
     smoke_upcoming: Option<SmokeUpcomingOverride>,
 }
@@ -201,6 +245,7 @@ fn card_field(
     disabled: bool,
     control: impl IntoElement,
 ) -> impl IntoElement {
+    let description_id = format!("{id}/description");
     div()
         .id(SharedString::from(id))
         .flex()
@@ -210,15 +255,22 @@ fn card_field(
         .child(control)
         .when_some(
             description.filter(|d| !d.is_empty()),
-            |field, description| {
-                field.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(description),
-                )
-            },
+            |field, description| field.child(muted_line(t, description_id, description)),
         )
+}
+
+/// A card's muted line (Electron's `text-xs text-muted-foreground`), its
+/// words a node of their own so a screen reader reads them: a bare string
+/// child is drawn but never reaches the accessibility tree.
+fn muted_line(
+    t: &videorc_kit::tokens::Theme,
+    id: String,
+    words: impl Into<SharedString>,
+) -> gpui::Div {
+    div()
+        .type_scale(text::META)
+        .text_color(hsla(t.muted_foreground))
+        .child(static_text_with_id(SharedString::from(id), words.into()))
 }
 
 impl DestinationsPanel {
@@ -228,7 +280,21 @@ impl DestinationsPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        let setup = Self::build_setup(&studio, &PageMemory::default());
+        // P684: the plan's entitlements, as the caption feed reads them on
+        // every connection (Output's lock reads the same).
+        let entitlements = crate::screens::captions::feed::feed(cx)
+            .and_then(|feed| feed.read(cx).entitlements().cloned());
+        if let Some(feed) = crate::screens::captions::feed::feed(cx) {
+            cx.observe(&feed, |panel: &mut Self, feed, cx| {
+                let next = feed.read(cx).entitlements().cloned();
+                if panel.entitlements != next {
+                    panel.entitlements = next;
+                    panel.rebuild(cx);
+                }
+            })
+            .detach();
+        }
+        let setup = Self::build_setup(&studio, &PageMemory::default(), entitlements.as_ref());
         let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
@@ -254,8 +320,11 @@ impl DestinationsPanel {
                     changed = watchdog_rx.changed() => if changed.is_err() { break },
                     changed = stream_report_rx.changed() => if changed.is_err() { break },
                 }
+                // Hidden, the page waits: `set_active` rebuilds it as it shows.
                 let _ = this.update(cx, |panel, cx| {
-                    panel.rebuild(cx);
+                    if panel.active {
+                        panel.rebuild(cx);
+                    }
                 });
             }
         })
@@ -297,6 +366,7 @@ impl DestinationsPanel {
             .detach();
         }
         let mut panel = Self {
+            active: false,
             studio,
             runtime,
             user_data_dir,
@@ -306,6 +376,8 @@ impl DestinationsPanel {
             cloud: None,
             details: DetailsState::default(),
             details_inputs: None,
+            details_open: std::collections::BTreeSet::new(),
+            override_inputs: std::collections::BTreeMap::new(),
             details_dirty: false,
             title_checked: false,
             chat_commands: ChatCommandsStore::default(),
@@ -328,8 +400,15 @@ impl DestinationsPanel {
             manual_looks: std::collections::BTreeMap::new(),
             clear_key_target: None,
             clear_key_confirm: DialogHandle::new(false),
+            key_save: None,
+            key_save_confirm: DialogHandle::new(false),
+            command_delete: None,
+            command_delete_confirm: DialogHandle::new(false),
+            command_delete_pending: false,
+            connected: false,
             manual_url_drafts: std::collections::BTreeMap::new(),
             keyring_issue: None,
+            entitlements,
             youtube_consent: DialogHandle::new(false),
             youtube_consent_accepted: false,
             disconnect_confirm: DialogHandle::new(false),
@@ -338,6 +417,8 @@ impl DestinationsPanel {
             thumbnail_field: thumbnail::Field::default(),
             thumbnail_probe: None,
             schedule: None,
+            schedule_youtube_focus: cx.focus_handle().tab_stop(true),
+            schedule_x_focus: cx.focus_handle().tab_stop(true),
             x_live_edit: None,
             x_live_categories: Vec::new(),
             x_live_categories_status:
@@ -354,11 +435,26 @@ impl DestinationsPanel {
             setup_scroll: ScrollHandle::new(),
             cloud_focus: cx.focus_handle(),
             reveal_cloud: Rc::new(Cell::new(false)),
+            reveal: Rc::new(RefCell::new(None)),
+            card_focus: std::collections::BTreeMap::new(),
+            chat_commands_focus: cx.focus_handle(),
             #[cfg(debug_assertions)]
             smoke_upcoming: None,
         };
         panel.rebuild_from_studio();
         panel
+    }
+
+    /// The Shell says whether the page shows. Shown, it reads the Studio
+    /// afresh (it skipped every change while hidden).
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.rebuild(cx);
+        }
     }
 
     /// Switches to Setup and schedules scrolling/focusing the Videorc Cloud
@@ -379,7 +475,7 @@ impl DestinationsPanel {
                     return;
                 }
                 reveal.set(false);
-                window.focus(&focus, cx);
+                focus_after_draw(focus.clone(), window, cx);
                 let view = scroll.bounds();
                 let offset = scroll.offset();
                 if let Some(y) = cloud_reveal_offset(
@@ -390,7 +486,11 @@ impl DestinationsPanel {
                 ) {
                     scroll.set_offset(point(offset.x, px(y)));
                 }
-                window.refresh();
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
             },
             |_, _, _, _| {},
         )
@@ -400,7 +500,57 @@ impl DestinationsPanel {
         .size_full()
     }
 
-    fn build_setup(studio: &AppStudio, memory: &PageMemory) -> SetupView {
+    /// The reveal for a destination card or Chat commands (P691, P807),
+    /// as `cloud_reveal_probe`: on the paint after it is asked for, the
+    /// element scrolls into view (`block: 'nearest'`) and takes focus.
+    fn reveal_probe(&self, key: String, focus: FocusHandle) -> impl IntoElement {
+        let reveal = self.reveal.clone();
+        let scroll = self.setup_scroll.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if !take_reveal(&reveal, &key) {
+                    return;
+                }
+                focus_after_draw(focus.clone(), window, cx);
+                let view = scroll.bounds();
+                let offset = scroll.offset();
+                if let Some(y) = cloud_reveal_offset(
+                    (f32::from(view.top()), f32::from(view.bottom())),
+                    (f32::from(bounds.top()), f32::from(bounds.bottom())),
+                    f32::from(offset.y),
+                    f32::from(scroll.max_offset().y),
+                ) {
+                    scroll.set_offset(point(offset.x, px(y)));
+                }
+                // This runs mid-draw, where `window.refresh()` is a no-op
+                // (it marks the window dirty only when not drawing): ask for
+                // one more frame so the new offset is drawn without waiting
+                // for input. One frame, never a loop.
+                window.request_animation_frame();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The plan Setup gates on: the caption feed's, or a debug build's
+    /// parity seed (`livestreamingLocked`).
+    fn plan_entitlements(&self) -> Option<videorc_protocol::EntitlementsSnapshot> {
+        #[cfg(debug_assertions)]
+        if let Some(seeded) = self.studio.details_now().smoke_entitlements {
+            return Some(seeded);
+        }
+        self.entitlements.clone()
+    }
+
+    fn build_setup(
+        studio: &AppStudio,
+        memory: &PageMemory,
+        entitlements: Option<&videorc_protocol::EntitlementsSnapshot>,
+    ) -> SetupView {
         let snapshot = studio.snapshot();
         let platforms = studio.platforms_now();
         let telemetry = studio.telemetry_now();
@@ -411,7 +561,7 @@ impl DestinationsPanel {
                 capture: &snapshot.settings.capture_doc,
                 platforms: &platforms,
                 runtimes: &runtimes,
-                entitlements: None,
+                entitlements,
                 session_active: setup::session_locks_setup(&snapshot.session),
                 go_live_pending: go_live.open || go_live.pending,
                 development: cfg!(debug_assertions),
@@ -421,18 +571,26 @@ impl DestinationsPanel {
     }
 
     fn rebuild_from_studio(&mut self) {
-        self.setup = Self::build_setup(&self.studio, &self.memory);
+        let entitlements = self.plan_entitlements();
+        self.setup = Self::build_setup(&self.studio, &self.memory, entitlements.as_ref());
         let platforms = self.studio.platforms_now();
         self.x_live_categories = platforms.x_live_categories;
         self.x_live_categories_status = platforms.x_live_categories_status;
         let cloud = self.studio.cloud_now();
         self.cloud = cloud_view::section_view(
             cloud.status.as_ref(),
-            self.studio.snapshot().session.phase.is_active(),
+            self.studio.snapshot().session.is_session_active(),
             self.studio.cloud_upload_plan().as_ref(),
         );
         self.details = self.studio.details_now();
         self.chat_commands = self.studio.chat_commands_now();
+        self.connected = self.studio.is_connected();
+        // ⋯ Chat commands… (P807): the section scrolls into view and takes
+        // focus once it is on screen.
+        if self.chat_commands.reveal_pending {
+            *self.reveal.borrow_mut() = Some(CHAT_COMMANDS_REVEAL.to_string());
+            self.studio.chat_commands_reveal_handled();
+        }
         self.watchdog = self.studio.watchdog_settings_now();
         self.stream_report = self.studio.stream_report_now();
         self.scheduled = self.studio.scheduled_now();
@@ -448,6 +606,7 @@ impl DestinationsPanel {
         let before_cloud = self.cloud.clone();
         let before_details = self.details.clone();
         let before_chat = self.chat_commands.clone();
+        let before_connected = self.connected;
         let before_watchdog = self.watchdog.clone();
         let before_stream_report = self.stream_report.clone();
         let before_scheduled = self.scheduled.clone();
@@ -459,6 +618,7 @@ impl DestinationsPanel {
             || self.cloud != before_cloud
             || self.details != before_details
             || self.chat_commands != before_chat
+            || self.connected != before_connected
             || self.watchdog != before_watchdog
             || self.stream_report != before_stream_report
             || self.scheduled != before_scheduled
@@ -470,6 +630,7 @@ impl DestinationsPanel {
 
     pub fn open_chat_commands(&mut self, cx: &mut Context<Self>) {
         self.set_tab(DestinationsTab::Setup, cx);
+        self.studio.request_chat_commands_reveal();
     }
 
     fn set_tab(&mut self, tab: DestinationsTab, cx: &mut Context<Self>) {
@@ -848,11 +1009,7 @@ impl DestinationsPanel {
 
     fn confirm_clear_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.clear_key_target.take() {
-            for drafts in [&self.manual_key_drafts, &self.manual_url_drafts] {
-                if let Some(input) = drafts.get(&id) {
-                    input.update(cx, |state, cx| state.set_value("", window, cx));
-                }
-            }
+            self.clear_manual_draft(&id, None, window, cx);
             self.save_manual_key(id, String::new());
         }
         if self.clear_key_confirm.is_open() {
@@ -928,6 +1085,13 @@ impl DestinationsPanel {
                     state.set_value(value, window, cx);
                     state
                 });
+                self.watch_manual_input(
+                    dest.id.clone(),
+                    key_save::ManualField::Server,
+                    &input,
+                    window,
+                    cx,
+                );
                 self.manual_url_drafts.insert(dest.id.clone(), input);
             }
             if !self.manual_key_drafts.contains_key(&dest.id) {
@@ -937,6 +1101,13 @@ impl DestinationsPanel {
                     state.set_value(value, window, cx);
                     state
                 });
+                self.watch_manual_input(
+                    dest.id.clone(),
+                    key_save::ManualField::Key,
+                    &input,
+                    window,
+                    cx,
+                );
                 self.manual_key_drafts.insert(dest.id.clone(), input);
             }
             // Electron: the key box (and a full URL, which holds the key) is a
@@ -980,11 +1151,14 @@ impl DestinationsPanel {
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(if pending.has_url {
-                    page_copy::WAITING_FOR_BROWSER.to_string()
-                } else {
-                    pending.other_browser.clone()
-                }),
+                .child(static_text_with_id(
+                    format!("dest-sign-in-pending-{dest_id}"),
+                    if pending.has_url {
+                        page_copy::WAITING_FOR_BROWSER.to_string()
+                    } else {
+                        pending.other_browser.clone()
+                    },
+                )),
         );
         let mut actions = div().flex().items_center().gap(px(8.));
         if pending.has_url {
@@ -1029,6 +1203,11 @@ impl DestinationsPanel {
         if dest.expanded {
             self.ensure_manual_inputs(dest, window, cx);
         }
+        let focus = self
+            .card_focus
+            .entry(dest.id.clone())
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
         let id = dest.id.clone();
         let enabled = dest.enabled;
         let switch_enabled = dest.switch_enabled && !dest.disabled;
@@ -1075,52 +1254,59 @@ impl DestinationsPanel {
             ));
         trailing = trailing.child(controls);
 
-        let mut card = div().id(destination_card_id(&dest.id)).child(
-            ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
-                .icon(crate::screens::platform_glyph(&dest.platform))
-                .context(dest.context.clone())
-                .interactive(true)
-                .child(trailing)
-                .on_click({
-                    let entity = entity.clone();
-                    let id = id.clone();
-                    move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.toggle_expanded(id.clone(), cx))
-                    }
-                }),
-        );
+        let card_id = destination_card_id(&dest.id);
+        let mut card = div()
+            .id(card_id.clone())
+            .relative()
+            // The reveal's focus lands here (Electron moves it to the card's
+            // row button; the kit row keeps its focus to itself), so the
+            // focused node is named by the destination ("Kick destination",
+            // never the row's own name, which clicks find by).
+            .role(gpui::Role::Group)
+            .aria_label(format!("{} destination", dest.label))
+            .track_focus(&focus)
+            .child(self.reveal_probe(card_id.to_string(), focus))
+            .child(
+                ListRow::new(format!("dest-{}", dest.id), dest.label.clone())
+                    .icon(crate::screens::platform_glyph(&dest.platform))
+                    .context(dest.context.clone())
+                    .interactive(true)
+                    .child(trailing)
+                    .on_click({
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.toggle_expanded(id.clone(), cx))
+                        }
+                    }),
+            );
 
         // Electron: `flex flex-col gap-3 px-3 pb-3` under the row.
         let mut detail = div().flex().flex_col().gap(px(12.)).px(px(12.)).pb(px(12.));
         let mut has_detail = false;
         if let Some(message) = &dest.status_message {
             has_detail = true;
-            detail = detail.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(message.clone()),
-            );
+            detail = detail.child(muted_line(
+                t,
+                format!("dest-status-{}", dest.id),
+                message.clone(),
+            ));
         }
         if let Some(line) = &dest.uplink_line {
             has_detail = true;
             detail = detail.child(
                 // Electron: muted words; the warning tone is the row's
                 // "Falling behind" badge.
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(line.clone()),
+                muted_line(t, format!("dest-uplink-{}", dest.id), line.clone()),
             );
         }
         if !dest.switch_reason.is_empty() && !dest.switch_enabled {
             has_detail = true;
-            detail = detail.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(dest.switch_reason.clone()),
-            );
+            detail = detail.child(muted_line(
+                t,
+                format!("dest-switch-reason-{}", dest.id),
+                dest.switch_reason.clone(),
+            ));
         }
         if dest.expanded {
             has_detail = true;
@@ -1233,12 +1419,11 @@ impl DestinationsPanel {
                 ));
             }
             if let Some(line) = &dest.key_only_line {
-                detail = detail.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(line.clone()),
-                );
+                detail = detail.child(muted_line(
+                    t,
+                    format!("dest-key-only-{}", dest.id),
+                    line.clone(),
+                ));
             }
             if let Some((guidance, link)) = &dest.guidance {
                 // Electron: one muted paragraph, the dashboard a small link
@@ -1249,7 +1434,10 @@ impl DestinationsPanel {
                     .items_start()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(guidance.clone());
+                    .child(static_text_with_id(
+                        SharedString::from(format!("dest-guidance-{}", dest.id)),
+                        guidance.clone(),
+                    ));
                 if let Some(link) = link {
                     let url = link.url.clone();
                     paragraph = paragraph.child(
@@ -1271,7 +1459,49 @@ impl DestinationsPanel {
                 detail = detail.child(
                     Alert::new(format!("dest-quota-{}", dest.id))
                         .variant(AlertVariant::Warning)
-                        .title(quota.clone()),
+                        .title(quota.clone())
+                        .action(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(format!("dest-quota-key-{}", dest.id))
+                                        .label(page_copy::USE_STREAM_KEY)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(dest.disabled)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            let id = id.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |this, _| {
+                                                    this.set_auth_mode(
+                                                        id.clone(),
+                                                        "manual-rtmp".to_string(),
+                                                    )
+                                                })
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(format!("dest-quota-studio-{}", dest.id))
+                                        .label(page_copy::YOUTUBE_STREAM_KEY_LINK_LABEL)
+                                        .variant(ButtonVariant::Link)
+                                        .size(ButtonSize::Xs)
+                                        .child(div().pl(px(4.)).child(icon(
+                                            IconName::ArrowSquareOut,
+                                            12.,
+                                            hsla(t.primary),
+                                        )))
+                                        .on_click(|_, _, cx| {
+                                            crate::app::menus::open_url_or_capture(
+                                                page_copy::YOUTUBE_STREAM_KEY_URL,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        ),
                 );
             }
             if let Some(oauth) = &dest.oauth {
@@ -1290,7 +1520,10 @@ impl DestinationsPanel {
                                 BadgeVariant::Success
                             }),
                         );
-                        row = row.child(div().type_scale(text::META).child(account.label.clone()));
+                        row = row.child(div().type_scale(text::META).child(static_text_with_id(
+                            SharedString::from(format!("dest-account-{}", dest.id)),
+                            account.label.clone(),
+                        )));
                         if account.reconnect {
                             let platform = platform.clone();
                             row = row.child(
@@ -1327,27 +1560,28 @@ impl DestinationsPanel {
                         }
                         detail = detail.child(row);
                         if !account.handle.is_empty() {
-                            detail = detail.child(
-                                div()
-                                    .type_scale(text::META)
-                                    .text_color(hsla(t.muted_foreground))
-                                    .child(account.handle.clone()),
-                            );
+                            detail = detail.child(muted_line(
+                                t,
+                                format!("dest-handle-{}", dest.id),
+                                account.handle.clone(),
+                            ));
                         }
                         if account.reconnect && !account.validation_message.is_empty() {
-                            detail = detail.child(
-                                div()
-                                    .type_scale(text::META)
-                                    .text_color(hsla(t.muted_foreground))
-                                    .child(page_copy::LOST_ACCESS),
-                            );
+                            detail = detail.child(muted_line(
+                                t,
+                                format!("dest-lost-access-{}", dest.id),
+                                page_copy::LOST_ACCESS,
+                            ));
                         }
                         if let Some(line) = &account.shared_line {
                             detail = detail.child(
                                 div()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(line.clone()),
+                                    .child(static_text_with_id(
+                                        format!("dest-shared-line-{}", dest.id),
+                                        line.clone(),
+                                    )),
                             );
                         }
                         if let Some((message, action)) = &account.permissions {
@@ -1357,30 +1591,36 @@ impl DestinationsPanel {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.))
+                                    // Electron: `gap-3`, the words wrapping beside a `shrink-0` button.
+                                    .gap(px(12.))
                                     .child(
-                                        div()
-                                            .type_scale(text::META)
-                                            .text_color(hsla(t.muted_foreground))
-                                            .child(message.clone()),
+                                        muted_line(
+                                            t,
+                                            format!("dest-permissions-line-{}", dest.id),
+                                            message.clone(),
+                                        )
+                                        .flex_1()
+                                        .min_w(px(0.)),
                                     )
                                     .child(
-                                        Button::new(format!("dest-permissions-{}", dest.id))
-                                            .label(action.clone())
-                                            .variant(ButtonVariant::Outline)
-                                            .disabled(dest.disabled)
-                                            .on_click({
-                                                let entity = entity.clone();
-                                                move |_, window, cx| {
-                                                    entity.update(cx, |this, cx| {
-                                                        this.begin_connect(
-                                                            platform.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
+                                        div().flex_none().child(
+                                            Button::new(format!("dest-permissions-{}", dest.id))
+                                                .label(action.clone())
+                                                .variant(ButtonVariant::Outline)
+                                                .disabled(dest.disabled)
+                                                .on_click({
+                                                    let entity = entity.clone();
+                                                    move |_, window, cx| {
+                                                        entity.update(cx, |this, cx| {
+                                                            this.begin_connect(
+                                                                platform.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
                                     ),
                             );
                         }
@@ -1464,10 +1704,16 @@ impl DestinationsPanel {
                                         .label(page_copy::SAVE_URL)
                                         .variant(ButtonVariant::Outline)
                                         .disabled(dest.disabled)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let url = url_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, _| {
-                                                this.save_manual_url(id.clone(), url)
+                                            entity.update(cx, |this, cx| {
+                                                this.request_key_save(
+                                                    id.clone(),
+                                                    url,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
                                             })
                                         }),
                                 )
@@ -1489,11 +1735,16 @@ impl DestinationsPanel {
                             }),
                     ));
                     if let Some(issue) = &manual.server_issue {
+                        // `FieldError`: its words are a node of their own, so a
+                        // screen reader reads them.
                         detail = detail.child(
                             div()
                                 .type_scale(text::META)
                                 .text_color(hsla(t.destructive))
-                                .child(issue.clone()),
+                                .child(videorc_kit::label::static_text_with_id(
+                                    SharedString::from(format!("dest-server-issue-{}", dest.id)),
+                                    issue.clone(),
+                                )),
                         );
                     }
                 }
@@ -1522,10 +1773,16 @@ impl DestinationsPanel {
                                         .label(page_copy::SAVE_KEY)
                                         .variant(ButtonVariant::Outline)
                                         .disabled(dest.disabled)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let key = key_input.read(cx).value().to_string();
-                                            entity.update(cx, |this, _| {
-                                                this.save_manual_key(id.clone(), key)
+                                            entity.update(cx, |this, cx| {
+                                                this.request_key_save(
+                                                    id.clone(),
+                                                    key,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                )
                                             })
                                         }),
                                 )
@@ -1569,10 +1826,44 @@ impl DestinationsPanel {
     }
 }
 
+fn destination_failure_alert(
+    description: String,
+    end_livestream: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    continue_streaming: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Alert {
+    Alert::new("dest-failure")
+        .variant(AlertVariant::Destructive)
+        .title(page_copy::FAILURE_TITLE)
+        // A text node, so the lines (which destinations, and why) reach
+        // screen readers, not only the title (P685).
+        .description(static_text_with_id("dest-failure-lines", description))
+        .action(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    Button::new("dest-end-live")
+                        .label(page_copy::END_LIVESTREAM)
+                        .variant(ButtonVariant::Destructive)
+                        .on_click(end_livestream),
+                )
+                .child(
+                    Button::new("dest-continue")
+                        .label(page_copy::CONTINUE_STREAMING)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(continue_streaming),
+                ),
+        )
+}
+
 impl Render for DestinationsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Escape can close the kit handle before Cancel's owner cleanup runs.
-        if self.schedule.as_ref().is_some_and(|e| !e.dialog.is_open()) {
+        // Escape can close the kit handle before Cancel's owner cleanup runs;
+        // never drop a dirty or saving editor before its guard/confirm runs.
+        if self.schedule.as_ref().is_some_and(|e| {
+            !e.dialog.is_open() && !e.discard_dialog.is_open() && !e.dirty && !e.saving
+        }) {
             self.schedule = None;
         }
         self.ensure_details_inputs(window, cx);
@@ -1632,33 +1923,18 @@ impl Render for DestinationsPanel {
                 if let Some(failure) = &setup.notices.failure {
                     let key = failure.key.clone();
                     let entity = cx.entity();
-                    notices = notices.child(
-                        Alert::new("dest-failure")
-                            .variant(AlertVariant::Destructive)
-                            .title(page_copy::FAILURE_TITLE)
-                            .description(failure.lines.join("\n"))
-                            .action(
-                                Button::new("dest-end-live")
-                                    .label(page_copy::END_LIVESTREAM)
-                                    .variant(ButtonVariant::Destructive)
-                                    .on_click({
-                                        let entity = entity.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |this, _| this.end_livestream());
-                                        }
-                                    }),
-                            )
-                            .action(
-                                Button::new("dest-continue")
-                                    .label(page_copy::CONTINUE_STREAMING)
-                                    .variant(ButtonVariant::Outline)
-                                    .on_click(move |_, _, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.dismiss_failure(key.clone(), cx)
-                                        })
-                                    }),
-                            ),
-                    );
+                    notices = notices.child(destination_failure_alert(
+                        failure.lines.join("\n"),
+                        {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, _| this.end_livestream());
+                            }
+                        },
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.dismiss_failure(key.clone(), cx));
+                        },
+                    ));
                 }
                 for (target_id, line) in &setup.notices.scheduled {
                     let id = target_id.clone();
@@ -1717,7 +1993,24 @@ impl Render for DestinationsPanel {
                     // `XLiveEditSection` while X is live, above Stream details.
                     .children(self.x_live_section(window, cx))
                     .child(self.details_section(&details, setup.controls_disabled, window, cx))
-                    .child(self.chat_commands_section(&self.chat_commands.clone(), window, cx));
+                    .child(
+                        div()
+                            .id("destinations-chat-commands-reveal")
+                            .relative()
+                            // `role="group" aria-label="Chat commands"`.
+                            .role(gpui::Role::Group)
+                            .aria_label("Chat commands")
+                            .track_focus(&self.chat_commands_focus)
+                            .child(self.chat_commands_section(
+                                &self.chat_commands.clone(),
+                                window,
+                                cx,
+                            ))
+                            .child(self.reveal_probe(
+                                CHAT_COMMANDS_REVEAL.to_string(),
+                                self.chat_commands_focus.clone(),
+                            )),
+                    );
                 let mut trail = div()
                     .flex()
                     .flex_col()
@@ -1800,13 +2093,13 @@ impl Render for DestinationsPanel {
                     now_ms,
                 );
                 #[cfg(debug_assertions)]
-                let session_active = self.studio.snapshot().session.phase.is_active()
+                let session_active = self.studio.snapshot().session.is_session_active()
                     || details
                         .smoke_discord
                         .as_ref()
                         .is_some_and(|s| s.session_active);
                 #[cfg(not(debug_assertions))]
-                let session_active = self.studio.snapshot().session.phase.is_active();
+                let session_active = self.studio.snapshot().session.is_session_active();
                 #[cfg(debug_assertions)]
                 let smoke_connecting = details.smoke_discord.as_ref().is_some_and(|s| s.connecting);
                 #[cfg(not(debug_assertions))]
@@ -1822,8 +2115,11 @@ impl Render for DestinationsPanel {
         let youtube_consent = self.youtube_consent_dialog(window, cx);
         let disconnect = self.disconnect_dialog(window, cx);
         let clear_key = self.clear_key_dialog(cx);
+        let key_save = self.key_save_dialog(cx);
+        let command_delete = self.command_delete_dialog(cx);
         let discord_remove = self.discord_remove_dialog(cx);
         let schedule = self.schedule_dialog(window, cx);
+        let schedule_discard = self.schedule_discard_dialog(window, cx);
         let cancel_event = self.cancel_dialog_element(cx);
         let recover_event = self.recover_dialog_element(cx);
         let start_event = self.start_dialog_element(window, cx);
@@ -1845,8 +2141,11 @@ impl Render for DestinationsPanel {
             .child(youtube_consent)
             .child(disconnect)
             .child(clear_key)
+            .child(key_save)
+            .child(command_delete)
             .child(discord_remove)
             .child(schedule)
+            .child(schedule_discard)
             .child(cancel_event)
             .child(recover_event)
             .child(start_event)
@@ -1879,6 +2178,29 @@ fn cloud_reveal_offset(
     Some((offset_y + delta).clamp(-max_scroll, 0.0))
 }
 
+/// Focuses `focus` once the current draw is done. A reveal asks for it
+/// mid-draw, and the control that asked (the Go Live panel's Open) often
+/// stops drawing in that same frame: the window's focus-lost fallback
+/// (`tab_focus::keep_focus`) then runs at the end of the draw and moves
+/// the focus to the window root, over a focus set during it (P691).
+fn focus_after_draw(focus: FocusHandle, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| window.focus(&focus, cx));
+}
+
+/// The Chat commands section's reveal key (`CHAT_COMMANDS_SECTION_ID`).
+const CHAT_COMMANDS_REVEAL: &str = "chat-commands-section";
+
+/// Takes a pending reveal when it names `key`, so it runs once.
+fn take_reveal(pending: &RefCell<Option<String>>, key: &str) -> bool {
+    let mut pending = pending.borrow_mut();
+    if pending.as_deref() == Some(key) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Per-destination wrapper element ID so sibling expanded detail nodes (such as
 /// repeated `Badge::new("Connected")` static text nodes across two expanded
 /// OAuth cards) receive distinct GPUI `GlobalElementId` / AccessKit node IDs.
@@ -1888,7 +2210,21 @@ fn destination_card_id(dest_id: &str) -> SharedString {
 
 #[cfg(test)]
 mod cloud_focus_tests {
-    use super::{cloud_reveal_offset, destination_card_id};
+    use super::{CHAT_COMMANDS_REVEAL, cloud_reveal_offset, destination_card_id, take_reveal};
+    use std::cell::RefCell;
+
+    /// P691/P807: a reveal runs once, and only for the element it names.
+    #[test]
+    fn a_reveal_is_taken_once_by_the_element_it_names() {
+        let pending = RefCell::new(Some(destination_card_id("twitch").to_string()));
+        assert!(!take_reveal(&pending, CHAT_COMMANDS_REVEAL));
+        assert!(!take_reveal(&pending, "dest-card-kick"));
+        assert!(take_reveal(&pending, "dest-card-twitch"));
+        assert!(!take_reveal(&pending, "dest-card-twitch"));
+        let pending = RefCell::new(Some(CHAT_COMMANDS_REVEAL.to_string()));
+        assert!(take_reveal(&pending, CHAT_COMMANDS_REVEAL));
+        assert_eq!(*pending.borrow(), None);
+    }
 
     #[test]
     fn destination_card_ids_scope_each_card_uniquely() {
@@ -1930,5 +2266,46 @@ mod cloud_focus_tests {
             cloud_reveal_offset((0.0, 600.0), (900.0, 1200.0), 0.0, 400.0),
             Some(-400.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    struct FailureBanner;
+
+    impl Render for FailureBanner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            destination_failure_alert(
+                "A destination went off air.".into(),
+                |_, _, _| {},
+                |_, _, _| {},
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn destination_failure_alert_renders_both_actions(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| FailureBanner);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let tree = window.update(|window, _| {
+            window
+                .debug_a11y_tree_json()
+                .expect("the banner produced an accessibility tree")
+        });
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        for label in [page_copy::END_LIVESTREAM, page_copy::CONTINUE_STREAMING] {
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["role"] == "Button" && node["aria"]["label"] == label
+                }),
+                "missing rendered button: {label}"
+            );
+        }
     }
 }

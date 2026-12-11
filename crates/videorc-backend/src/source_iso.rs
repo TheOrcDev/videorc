@@ -501,9 +501,8 @@ pub(crate) fn iso_muxer_ffmpeg_args(
     }
     let mut next_input_index = 0;
     let audio_input_index = audio_fifo.map(|path| {
+        args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("1024"));
         args.extend([
-            "-thread_queue_size".to_string(),
-            "1024".to_string(),
             "-f".to_string(),
             "f32le".to_string(),
             "-ar".to_string(),

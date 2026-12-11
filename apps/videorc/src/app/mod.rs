@@ -7,14 +7,17 @@
 //! (`src/smoke/`, L6) join as their slices land. Phase 3 screens live
 //! under [`crate::screens`].
 
+pub(crate) mod a11y_disabled;
 pub mod account_menu;
 pub mod accounts;
 pub mod agent_library;
 pub mod args;
+pub mod backend_events;
 pub mod bridge;
 pub mod bundled_backgrounds;
 pub mod camera;
 pub mod capture;
+pub mod contrast;
 pub mod exit;
 pub mod frames;
 pub mod hide;
@@ -29,6 +32,7 @@ pub mod shell;
 pub mod sleep;
 #[cfg(target_os = "macos")]
 pub mod speech;
+pub mod startup;
 pub mod tab_focus;
 pub mod titlebar;
 pub mod update_chip;

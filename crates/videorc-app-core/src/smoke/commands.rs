@@ -13,6 +13,10 @@
 //! - `inspect-backend-state-isolation`: whether the backend's sqlite,
 //!   secrets and recordings live inside the smoke state directory, and the
 //!   backend reports that database.
+//! - `inspect-packaged-bundled-background` (a packaged app's harness only):
+//!   the first bundled preset, registered with the backend and decoded, as
+//!   `{id, name, fileName, managedAssetPath, assetUrl, decodedWidth,
+//!   decodedHeight}` (`smoke:packaged`, `smoke:virtual-camera`).
 //! - The preview lifecycle probe's quit guard (`SmokeAppQuitGuard`):
 //!   `preview-lifecycle-attempt-app-quit` (an unrelated quit, prevented
 //!   while `VIDEORC_PREVIEW_LIFECYCLE_PROBE=1` and not yet allowed) and
@@ -57,6 +61,7 @@ pub const IMPLEMENTED_COMMANDS: &[&str] = &[
     "import-smoke-scheduled-thumbnail",
     "import-takeover-image",
     "inspect-backend-state-isolation",
+    "inspect-packaged-bundled-background",
     "preview-lifecycle-allow-app-quit",
     "preview-lifecycle-attempt-app-quit",
 ];
@@ -96,6 +101,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-go-live",
     #[cfg(debug_assertions)]
     "studio-library-cloud-parity-seed",
+    #[cfg(debug_assertions)]
     "studio-live-audio-hold",
     #[cfg(debug_assertions)]
     "studio-live-sources-seed",
@@ -130,6 +136,7 @@ pub const STUDIO_COMMANDS: &[&str] = &[
     "studio-stream-manager-parity-seed",
     #[cfg(debug_assertions)]
     "studio-watchdog-seed",
+    "windows-live-audio-harness",
 ];
 
 /// Every command the app's window handlers take, Electron's names and the
@@ -192,6 +199,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "global-shortcuts-fire",
     "global-shortcuts-recorder",
     "global-shortcuts-state",
+    #[cfg(debug_assertions)]
+    "health-alerts-parity-seed",
     "inspect-native-preview-bootstrap",
     "inspect-native-preview-live-background",
     "inspect-native-preview-runtime",
@@ -278,7 +287,9 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -449,8 +460,51 @@ impl AppSmokeCommands {
             "import-smoke-scheduled-thumbnail" => self.import_scheduled_thumbnail(&params).await,
             "import-takeover-image" => self.import_takeover(&params).await,
             "inspect-backend-state-isolation" => self.inspect_isolation(&params).await,
+            "inspect-packaged-bundled-background" => {
+                self.inspect_packaged_bundled_background(&params).await
+            }
             other => Err(not_supported_message(other)),
         }
+    }
+
+    /// `inspect-packaged-bundled-background`, as Electron main answers it:
+    /// only in a packaged app (whose server runs only for its harness), with
+    /// no params. The first bundled preset is registered with the backend
+    /// under its id (`resource.capability.register_background`), then
+    /// decoded with the codecs the app draws pictures with, which proves
+    /// the package carries a picture the app can show.
+    async fn inspect_packaged_bundled_background(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        if !self.config.packaged || !params.is_empty() {
+            return Err(
+                "Packaged bundled-background inspection is unavailable in this app mode.".into(),
+            );
+        }
+        let dir = crate::bundled::current().backgrounds.clone();
+        let (id, file, path) = first_bundled_background(&dir)
+            .ok_or("The packaged app contains no bundled background assets.")?;
+        self.admin
+            .request(
+                "resource.capability.register_background",
+                json!({ "assetId": id, "path": path.to_string_lossy() }),
+                ADMIN_TIMEOUT,
+            )
+            .await?;
+        let decode_path = path.clone();
+        let (width, height) = tokio::task::spawn_blocking(move || decoded_size(&decode_path))
+            .await
+            .map_err(|error| format!("The bundled background decode stopped: {error}"))??;
+        Ok(json!({
+            "id": id,
+            "name": crate::scenes::background::bundled_background_name(id).unwrap_or(id),
+            "fileName": file,
+            "managedAssetPath": path.to_string_lossy(),
+            "assetUrl": managed_background_asset_url(file),
+            "decodedWidth": width,
+            "decodedHeight": height,
+        }))
     }
 
     /// `authorizeSmokeResource`: the pickers' own issue
@@ -765,6 +819,33 @@ pub fn managed_background_asset_url(file_name: &str) -> String {
     format!("videorc-asset://background/{encoded}")
 }
 
+/// `bundledBackgroundAssetsInternal()[0]`: the first preset, in manifest
+/// order, whose file is in `dir`, as `(assetId, fileName, path)`.
+fn first_bundled_background(dir: &Path) -> Option<(&'static str, &'static str, PathBuf)> {
+    crate::scenes::background::BUNDLED_BACKGROUNDS
+        .iter()
+        .map(|(id, file)| (*id, *file, dir.join(file)))
+        .find(|(_, _, path)| path.is_file())
+}
+
+/// A picture's size after a full decode (the renderer's `naturalWidth` and
+/// `naturalHeight` once the image loaded).
+fn decoded_size(path: &Path) -> Result<(u32, u32), String> {
+    let picture = image::open(path).map_err(|error| {
+        format!(
+            "The bundled background {} does not decode: {error}",
+            path.display()
+        )
+    })?;
+    if picture.width() == 0 || picture.height() == 0 {
+        return Err(format!(
+            "The bundled background {} is empty.",
+            path.display()
+        ));
+    }
+    Ok((picture.width(), picture.height()))
+}
+
 /// `importBackgroundImageFromPath`'s answer from `backgrounds.import`'s.
 fn background_import_answer(source: &std::path::Path, imported: &Value) -> Result<Value, String> {
     let id = imported
@@ -819,6 +900,29 @@ mod tests {
         let name = "studio-watchdog-seed";
         assert!(!security::is_smoke_command(name));
         assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// `smoke:rnnoise`'s hold on the live audio sync: a debug build's own,
+    /// and never in a packaged app's harness.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn studio_live_audio_hold_is_debug_only_unpackaged_command() {
+        let name = "studio-live-audio-hold";
+        assert!(security::is_smoke_command(name));
+        assert!(STUDIO_COMMANDS.contains(&name));
+        assert!(crate::smoke::STUDIO_SMOKE_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// Run with `cargo test --release -p videorc-app-core --lib`.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_studio_live_audio_hold_command() {
+        let name = "studio-live-audio-hold";
+        assert!(!security::is_smoke_command(name));
+        assert!(!STUDIO_COMMANDS.contains(&name));
+        assert!(!crate::smoke::STUDIO_SMOKE_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 
@@ -1215,6 +1319,23 @@ mod tests {
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn health_alerts_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "health-alerts-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_health_alerts_parity_seed_command() {
+        let name = "health-alerts-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+    }
+
     #[cfg(not(debug_assertions))]
     #[test]
     fn release_build_has_no_destinations_upcoming_parity_seed_command() {
@@ -1436,5 +1557,82 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_packaged_app_registers_and_decodes_its_first_bundled_background() {
+        let admin = Arc::new(FakeAdmin {
+            answers: vec![("resource.capability.register_background", json!({}))],
+            ..FakeAdmin::default()
+        });
+        let packaged = runner(
+            admin.clone(),
+            AppSmokeConfig {
+                packaged: true,
+                ..AppSmokeConfig::default()
+            },
+        );
+        let answer = packaged
+            .dispatch("inspect-packaged-bundled-background", Map::new())
+            .await
+            .unwrap();
+        let path = crate::bundled::current().backgrounds.join("code-demo.webp");
+        assert_eq!(answer["id"], "builtin-bg-01");
+        assert_eq!(answer["name"], "Code Demo");
+        assert_eq!(answer["fileName"], "code-demo.webp");
+        assert_eq!(answer["managedAssetPath"], json!(path.to_string_lossy()));
+        assert_eq!(
+            answer["assetUrl"],
+            "videorc-asset://background/code-demo.webp"
+        );
+        assert!(answer["decodedWidth"].as_u64().unwrap() > 0);
+        assert!(answer["decodedHeight"].as_u64().unwrap() > 0);
+        assert_eq!(
+            admin.calls.lock().unwrap().as_slice(),
+            &[(
+                "resource.capability.register_background".to_string(),
+                json!({ "assetId": "builtin-bg-01", "path": path.to_string_lossy() })
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn bundled_background_inspection_is_packaged_only_and_takes_no_params() {
+        let admin = Arc::new(FakeAdmin::default());
+        let development = runner(admin.clone(), AppSmokeConfig::default());
+        assert!(
+            development
+                .dispatch("inspect-packaged-bundled-background", Map::new())
+                .await
+                .unwrap_err()
+                .contains("unavailable in this app mode")
+        );
+        let packaged = runner(
+            admin.clone(),
+            AppSmokeConfig {
+                packaged: true,
+                ..AppSmokeConfig::default()
+            },
+        );
+        assert!(
+            packaged
+                .dispatch(
+                    "inspect-packaged-bundled-background",
+                    object(json!({ "x": 1 }))
+                )
+                .await
+                .is_err()
+        );
+        assert!(admin.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_first_present_preset_is_inspected_and_a_broken_picture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(first_bundled_background(dir.path()), None);
+        std::fs::write(dir.path().join("tutorial.webp"), b"not a picture").unwrap();
+        let (id, file, path) = first_bundled_background(dir.path()).unwrap();
+        assert_eq!((id, file), ("builtin-bg-03", "tutorial.webp"));
+        assert!(decoded_size(&path).unwrap_err().contains("does not decode"));
     }
 }

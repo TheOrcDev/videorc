@@ -301,7 +301,8 @@ impl<B: StudioBackend> Studio<B> {
                 action: if compensation { "turn on" } else { "turn off" },
                 object: "low-light compensation",
             };
-            self.post(
+            // Only Sources' switch (a press) asks: its answer pops (W189).
+            self.post_press_answers(
                 user_error::toast_user_error(Failure::Rpc(error), context, SAVE_FAILED_TOAST_ID)
                     .into_iter()
                     .collect(),

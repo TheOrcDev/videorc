@@ -149,7 +149,9 @@ describe('userErrorMessage', () => {
       description: LINUX_KEYRING_SIGN_IN_REFUSAL,
       tone: 'error'
     })
-    expect(LINUX_KEYRING_SIGN_IN_REFUSAL).toContain('GNOME Keyring or KWallet')
+    expect(LINUX_KEYRING_SIGN_IN_REFUSAL).toContain(
+      'Enable Secret Service in KWallet, GNOME Keyring, or KeePassXC'
+    )
   })
 
   it("keeps an MP4 export's disk-space refusal, which names the sizes and the next step", () => {

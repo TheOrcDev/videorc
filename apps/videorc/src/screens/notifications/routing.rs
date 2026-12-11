@@ -142,6 +142,10 @@ impl Hub {
                 }
                 "replay.saved" => {
                     if let Ok(saved) = serde_json::from_value::<ReplaySavedEvent>(payload) {
+                        if !saved.path.is_empty() {
+                            self.clip_paths
+                                .insert(format!("clip:{}", saved.save_id), saved.path.clone());
+                        }
                         self.store.publish(
                             sources::work::clip_saved(
                                 &saved.save_id,
@@ -175,6 +179,16 @@ impl Hub {
                         }
                     }
                 }
+                // `announceCleanCutReady`: a finished cut, once per job and
+                // cut-list revision, with Review. Work done waits behind the
+                // bell; it never pops a toast.
+                videorc_app_core::library::CLEAN_CUT_STATUS_EVENT => {
+                    if let Ok(job) =
+                        serde_json::from_value::<videorc_app_core::protocol::CleanCutJob>(payload)
+                    {
+                        self.clean_cut_ready(&job);
+                    }
+                }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
                     if let Some(input) = sources::app::agent_activity_notice(&payload) {
@@ -189,6 +203,38 @@ impl Hub {
             _ => {}
         }
         let _ = cx;
+    }
+    fn clean_cut_ready(&mut self, job: &videorc_app_core::protocol::CleanCutJob) {
+        use videorc_app_core::studio::families;
+        let settings = self.studio.snapshot().settings;
+        let stored = &settings.families.clean_cut_announced;
+        let said = families::merge_clean_cut_announced(stored, &self.clean_cut_announced);
+        let Some(ready) = sources::work::clean_cut_ready_announcement(job, &said) else {
+            return;
+        };
+        self.clean_cut_announced = families::merge_clean_cut_announced(
+            &self.clean_cut_announced,
+            std::slice::from_ref(&ready.announced),
+        );
+        self.clean_cut_reviews
+            .insert(ready.input.key.clone(), ready.review);
+        self.store.publish(ready.input, now());
+        // Remembered across launches (`videorc.cleanCutAnnounced`): the
+        // stored list merged with everything this window said, staged at
+        // once so writes land in the order they were made and none drops
+        // another's key; only the send waits. Before the store's snapshot is
+        // in, nothing is written (it would replace what is stored with this
+        // window's keys alone): the next announcement writes them all.
+        if settings.hydrated {
+            let write =
+                families::write_clean_cut_announced_merged(stored, &self.clean_cut_announced);
+            if self.studio.stage_settings(&[write]).is_ok() {
+                let studio = self.studio.clone();
+                self.runtime.spawn(async move {
+                    let _ = studio.flush_settings().await;
+                });
+            }
+        }
     }
     pub(super) fn legacy(&mut self, command: NoticeCommand, cx: &mut Context<Self>) {
         let notice = match command {
@@ -208,13 +254,26 @@ impl Hub {
             }
             return;
         }
+        // W189: a press's own handler marked it (`Studio::post_press_answers`):
+        // the press's answer, a toast, with no per-id list. The mark is the
+        // press itself, so the launch's quiet minute is over for the store
+        // too (`press_toast`, Electron's `notePressed`).
+        if notice.answers_press {
+            self.pressed();
+            cx.emit(Delivery::Press(notice));
+            return;
+        }
+        // The ids below answer presses and predate the mark; kept so an
+        // unmarked producer of them still pops.
         if id == n::ids::END_LIVESTREAM_ARMED
             || id == n::ids::CLIP_MARKED
             || id == "account-callback-retry"
             || id == "global-shortcut-system-audio"
             || id == "permission-relaunch-refused"
+            || refused_drop_answer(id)
             || refused_layout_answer(id)
             || account_connect_answer(id)
+            || library_work_answer(id)
         {
             cx.emit(Delivery::Press(notice));
             return;
@@ -242,6 +301,15 @@ impl Hub {
             }
         }
         if typed_legacy(&notice) {
+            return;
+        }
+        // W131: held settings, behind the bell and counted there, with no
+        // Open Health (the generic background problem's door).
+        if id == n::ids::EARLIER_SETTINGS {
+            self.store.publish(
+                sources::app::earlier_settings_held(&notice.title, notice.description.as_deref()),
+                now(),
+            );
             return;
         }
         // Pre-bell APIs do not carry the initiating window or provenance.
@@ -290,6 +358,14 @@ impl Hub {
     }
 }
 
+/// A refused file drop on Takeovers or Sounds: the answer to the drop the
+/// person just made, a toast like the Import button's own refusals. Behind
+/// the bell only, the refused drop said nothing where it happened.
+fn refused_drop_answer(id: &str) -> bool {
+    id == videorc_app_core::assets::copy::TAKEOVER_DROP_REFUSED_ID
+        || id == videorc_app_core::soundboard::copy::DROP_REFUSED_ID
+}
+
 /// A layout change refused before it was asked of the backend: the answer
 /// to the layout the user chose, a warning toast in Electron
 /// (`requestCameraPresetTransaction`, `use-studio.tsx`: `toast.warning(…,
@@ -307,6 +383,17 @@ fn refused_layout_answer(id: &str) -> bool {
 /// Electron toasts it (`showOAuthCallbackResult`), and so does this app.
 fn account_connect_answer(id: &str) -> bool {
     id.starts_with("oauth-callback:")
+}
+
+/// A press on a recording's work (W187): the Library's Reduce noise and
+/// Cancel cleanup (Cancel's "Noise cleanup canceled", or why Start or Cancel
+/// was refused), and the Clean cut card's refused Make, Retry or Cancel.
+/// Electron toasts each (`runNoiseCleanupAction`, `clean-cut-card.tsx`), and
+/// so does this app: behind the bell only, the press said nothing where it
+/// happened.
+fn library_work_answer(id: &str) -> bool {
+    videorc_app_core::library::noise::is_press_answer(id)
+        || videorc_app_core::buddy::clean_cut_view::is_press_answer(id)
 }
 
 /// These old producers are replaced above (or by the microphone snapshot).
@@ -353,7 +440,17 @@ fn typed_legacy(notice: &Notice) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{account_connect_answer, refused_layout_answer};
+    use super::{
+        account_connect_answer, library_work_answer, refused_drop_answer, refused_layout_answer,
+    };
+
+    #[test]
+    fn a_refused_drop_is_the_press_answer_the_dropped_on_section_toasts() {
+        assert!(refused_drop_answer("takeover-drop-refused"));
+        assert!(refused_drop_answer("sound-drop-refused"));
+        assert!(!refused_drop_answer("takeover-import-failed"));
+        assert!(!refused_drop_answer(""));
+    }
 
     #[test]
     fn a_refused_layout_is_the_press_answer_electron_toasts() {
@@ -369,5 +466,226 @@ mod tests {
         assert!(account_connect_answer("oauth-callback:provider"));
         assert!(!account_connect_answer("oauth-authorization-link"));
         assert!(!account_connect_answer(""));
+    }
+
+    #[test]
+    fn a_noise_cleanup_or_clean_cut_press_result_is_the_press_answer_electron_toasts() {
+        assert!(library_work_answer("noise-cleanup:session-1"));
+        assert!(library_work_answer("clean-cut-start"));
+        assert!(library_work_answer("clean-cut-cancel"));
+        assert!(!library_work_answer("noise-cleanup:"));
+        assert!(!library_work_answer("clean-cut-ready"));
+        assert!(!library_work_answer(""));
+    }
+
+    use super::super::{Delivery, Hub};
+    use gpui::AppContext as _;
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+    use videorc_app_core::notices::NoticeCommand;
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+    /// The real Hub over a Studio whose backend never starts, and what it
+    /// delivers. The runtime's guard and the backend's sender are held by
+    /// the caller: the Hub's loop ends when the backend's state closes.
+    struct HubRig {
+        studio: Arc<Studio<BackendClient>>,
+        hub: gpui::Entity<Hub>,
+        delivered: Rc<RefCell<Vec<Delivery>>>,
+        _backend_state: tokio::sync::watch::Sender<BackendState>,
+        _subscription: gpui::Subscription,
+    }
+
+    impl HubRig {
+        fn new(runtime: &tokio::runtime::Runtime, cx: &mut gpui::TestAppContext) -> Self {
+            let (backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
+                generation: 0,
+                attempt: None,
+            });
+            let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+            let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+            let handle = runtime.handle().clone();
+            let hub = cx.new(|cx| Hub::new(studio.clone(), handle, backend, None, cx));
+            let delivered: Rc<RefCell<Vec<Delivery>>> = Rc::default();
+            let sink = delivered.clone();
+            let subscription = cx.update(|cx| {
+                cx.subscribe(&hub, move |_, delivery: &Delivery, _| {
+                    sink.borrow_mut().push(delivery.clone());
+                })
+            });
+            cx.run_until_parked();
+            Self {
+                studio,
+                hub,
+                delivered,
+                _backend_state: backend_state,
+                _subscription: subscription,
+            }
+        }
+
+        /// The toasts delivered as a press's answer: (id, title).
+        fn pressed(&self) -> Vec<(Option<String>, String)> {
+            self.delivered
+                .borrow()
+                .iter()
+                .filter_map(|delivery| match delivery {
+                    Delivery::Press(notice) => Some((notice.id.clone(), notice.title.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn behind_the_bell(&self, cx: &mut gpui::TestAppContext) -> usize {
+            self.hub.read_with(cx, |hub, _| hub.store.snapshot().len())
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// W186 → W187: Library ⋯ → Cancel cleanup posts its answer through the
+    /// Studio, as the Library does, and the real Hub pops it as the press's
+    /// toast instead of filing it behind the bell. Its Studio's backend
+    /// never starts.
+    #[gpui::test]
+    fn the_noise_cleanup_cancel_answer_pops_as_a_toast(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+
+        let job: videorc_app_core::protocol::NoiseCleanupJob = serde_json::from_value(
+            serde_json::json!({
+                "id": "job-1", "sourceSessionId": "session-1", "status": "cancelled",
+                "progressPercent": 40, "preset": "speech-v1", "createdAt": "2026-12-10T10:00:00.000Z",
+                "updatedAt": "2026-12-10T10:00:05.000Z"
+            }),
+        )
+        .unwrap();
+        rig.studio.post_notices(vec![NoticeCommand::Show(
+            videorc_app_core::library::noise::cancellation_toast("session-1", &job),
+        )]);
+        cx.run_until_parked();
+
+        let pressed = rig.pressed();
+        assert_eq!(pressed.len(), 1, "one toast answers the press");
+        assert_eq!(pressed[0].1, "Noise cleanup canceled");
+        assert_eq!(pressed[0].0.as_deref(), Some("noise-cleanup:session-1"));
+        assert_eq!(
+            rig.behind_the_bell(cx),
+            0,
+            "the answer is not filed behind the bell"
+        );
+    }
+
+    /// W189: a refused Sidekick Live switch (`buddy-live-on`, on no id list)
+    /// posted by its click handler as the press's answer pops as a toast
+    /// through the real Hub, and nothing is filed behind the bell.
+    #[gpui::test]
+    fn a_press_marked_answer_pops_as_a_toast_without_an_id_list(cx: &mut gpui::TestAppContext) {
+        use videorc_app_core::client::RpcError;
+        use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+
+        let error = RpcError::new("cohost.settings.set", "internal", "boom");
+        let context = UserErrorContext {
+            action: "turn on",
+            object: "Sidekick Live",
+        };
+        let answer = toast_user_error(Failure::Rpc(&error), context, "buddy-live-on").unwrap();
+        rig.studio.post_press_answers(vec![answer]);
+        cx.run_until_parked();
+
+        let pressed = rig.pressed();
+        assert_eq!(pressed.len(), 1, "one toast answers the press");
+        assert_eq!(pressed[0].0.as_deref(), Some("buddy-live-on"));
+        assert_eq!(pressed[0].1, "Couldn't turn on Sidekick Live");
+        assert_eq!(
+            rig.behind_the_bell(cx),
+            0,
+            "the answer is not filed behind the bell"
+        );
+        assert!(
+            rig.hub.read_with(cx, |hub, _| hub.store.pressed()),
+            "the answer's press counts as the run's press"
+        );
+    }
+
+    /// W189: the same notice from the same path, posted without the press's
+    /// mark (what Videorc says on its own), waits behind the bell.
+    #[gpui::test]
+    fn an_unmarked_notice_from_the_same_path_stays_behind_the_bell(cx: &mut gpui::TestAppContext) {
+        use videorc_app_core::client::RpcError;
+        use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+
+        let error = RpcError::new("cohost.settings.set", "internal", "boom");
+        let context = UserErrorContext {
+            action: "turn on",
+            object: "Sidekick Live",
+        };
+        let notice = toast_user_error(Failure::Rpc(&error), context, "buddy-live-on").unwrap();
+        rig.studio.post_notices(vec![notice]);
+        cx.run_until_parked();
+
+        assert!(rig.pressed().is_empty(), "no toast pops on its own");
+        assert_eq!(rig.behind_the_bell(cx), 1, "it waits behind the bell");
+        assert!(
+            !rig.hub.read_with(cx, |hub, _| hub.store.pressed()),
+            "nothing was pressed"
+        );
+    }
+
+    /// W189: every press producer's id from the inventory pops once marked,
+    /// and none of them pops unmarked unless it is on the older id lists.
+    #[gpui::test]
+    fn the_inventory_press_ids_pop_only_when_marked(cx: &mut gpui::TestAppContext) {
+        use videorc_app_core::notices::ToastRequest;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+        let ids = [
+            "buddy-live-on",
+            "buddy-live-off",
+            "buddy-voice-setting",
+            "buddy-start-over",
+            "buddy-say",
+            "buddy-react",
+            "buddy-on-stream",
+            "cohost-action",
+            "cohost-enable",
+            "cohost-command",
+            "cohost-utterance",
+            "community-wave",
+            "community-card",
+            "community-bot",
+            "community-link-undo",
+            "chat-removal:message-1",
+            "chat-removal-answer",
+            "account-sign-in",
+        ];
+        for id in ids {
+            rig.studio.post_notices(vec![NoticeCommand::Show(
+                ToastRequest::error(format!("unmarked {id}"))
+                    .id(id)
+                    .finish(),
+            )]);
+        }
+        cx.run_until_parked();
+        assert!(rig.pressed().is_empty(), "unmarked, none pops");
+        for id in ids {
+            rig.studio.post_press_answers(vec![NoticeCommand::Show(
+                ToastRequest::error(format!("marked {id}")).id(id).finish(),
+            )]);
+        }
+        cx.run_until_parked();
+        let pressed: Vec<_> = rig.pressed().into_iter().filter_map(|(id, _)| id).collect();
+        assert_eq!(pressed, ids.map(String::from).to_vec(), "marked, each pops");
     }
 }

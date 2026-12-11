@@ -37,6 +37,12 @@ impl ShowStage {
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
                 };
+                // Only what the match below reads hops to the UI thread.
+                if let Some(event) = &event
+                    && !crate::app::backend_events::wants(event, &[SCREEN_PRIVACY_CHANGED_EVENT])
+                {
+                    continue;
+                }
                 let alive = this.update(cx, |stage, cx| match event {
                     None
                     | Some(BackendEvent::Ready(_))
@@ -125,7 +131,7 @@ impl ShowStage {
             this.update(cx, |stage, cx| {
                 let outcome = screen_privacy_outcome(!hidden, answer);
                 if let Some(notice) = outcome.notice {
-                    stage.studio.post_notices(vec![notice]);
+                    stage.studio.post_press_answers(vec![notice]);
                 }
                 if let Some(privacy) = outcome.privacy {
                     stage.privacy_changed(privacy, cx);

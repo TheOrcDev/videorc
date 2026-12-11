@@ -4,24 +4,32 @@
 //! Pages, Windows, Scenes, Sounds, Avatar, Sidekick, Settings, Appearance),
 //! each under its heading; a row's value is the footer's words and what
 //! search matches, its context follows the title, its key sits at the end.
+use crate::app::a11y_disabled::A11yDisabledExt as _;
 use gpui::{
     Context, Entity, EntityInputHandler, EventEmitter, Focusable, ScrollHandle, SharedString,
     Window, div, prelude::*, px,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
+use videorc_app_core::desktop::capture_protection::{self, HideMethod};
 use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
 use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::audio_section::bound_accelerator;
-use videorc_app_core::studio::scene_on_stream::{copy as screen_copy, screen_hide_accelerator};
+use videorc_app_core::studio::camera_background_view::{self, ChoiceId};
+use videorc_app_core::studio::inspector::AgentsState;
+use videorc_app_core::studio::scene_on_stream::{
+    SCREEN_PRIVACY_GET_METHOD, screen_hide_accelerator, screen_privacy_action_label,
+};
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::virtual_camera::OutputCameraView;
 use videorc_app_core::studio::{
-    StudioBackend, camera_background_view, families, inspector::StartGates,
-    transport::TransportView,
+    StudioBackend, families, inspector::StartGates, transport::TransportView,
 };
-use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
+use videorc_app_core::user_error::{
+    Failure, UserErrorContext, backend_error_toast, toast_user_error,
+};
 use videorc_app_core::{BackendClient, StopOrigin, Studio};
 use videorc_app_core::{
     nav::{self, PageId, ThemeChoice},
@@ -75,7 +83,146 @@ pub enum Command {
     SidekickTab(usize),
     /// Plan 214 E2: Output → Videorc Camera's switch, to this state.
     VideorcCamera(bool),
+    /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
+    /// Camera row picks it (`background.choose`).
+    CameraBackground(ChoiceId),
+    /// Plan 209 D12 (P094): every agent cut and Agents off.
+    StopAgents,
+    /// Plan 215 D6 (P100): the Stream Manager's Hide from stream, to this
+    /// state, with the window open or closed.
+    StreamManagerHidden(bool),
+    /// Plan 186 S7 (P102): one banner shown or hidden.
+    Banner {
+        id: String,
+        show: bool,
+    },
+    /// Plan 186 S7 (P102): every banner hidden (`hideBanner()`).
+    HideAllBanners,
 }
+
+/// `STOP_AGENTS_COMMAND` (`lib/agents-view.ts:43`).
+const STOP_AGENTS_COMMAND: &str = "Stop agents";
+/// `HIDE_ALL_BANNERS` (`command-palette.tsx:676`).
+const HIDE_ALL_BANNERS: &str = "Hide all banners";
+
+/// A banner as ⌘K reads it (`banners.list`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaletteBanner {
+    pub id: String,
+    pub name: String,
+    pub shown: bool,
+}
+
+/// `screen.privacy.get`'s `hidden` for the Hide/Show screen row. A read that
+/// failed (or an answer without it) reads as shown, so the row still says
+/// "Hide screen" as it did before the read, rather than dropping out.
+fn screen_hidden_of(answer: Option<&Value>) -> bool {
+    answer
+        .and_then(|privacy| privacy.get("hidden"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// `banners.list`'s answer: the list itself or `{banners: [...]}`, read for
+/// the three fields the rows need, so a banner from an older or newer backend
+/// still reads; an unreadable answer or row is left out.
+fn parse_banners(value: Value) -> Vec<PaletteBanner> {
+    let list = value.get("banners").cloned().unwrap_or(value);
+    list.as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(PaletteBanner {
+                        id: row.get("id")?.as_str()?.to_string(),
+                        name: row.get("name")?.as_str()?.to_string(),
+                        shown: row.get("shown").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `command-palette.tsx:654-686`: each banner by its verb now, then Hide all
+/// banners while any shows.
+fn banner_commands(banners: &[PaletteBanner]) -> Vec<(String, Command)> {
+    let mut rows: Vec<(String, Command)> = banners
+        .iter()
+        .map(|banner| {
+            let verb = if banner.shown { "Hide" } else { "Show" };
+            (
+                format!("{verb} banner: {}", banner.name),
+                Command::Banner {
+                    id: banner.id.clone(),
+                    show: !banner.shown,
+                },
+            )
+        })
+        .collect();
+    if banners.iter().any(|banner| banner.shown) {
+        rows.push((HIDE_ALL_BANNERS.to_string(), Command::HideAllBanners));
+    }
+    rows
+}
+
+/// `command-palette.tsx:332-354` (plan 258 S5): the camera's Background
+/// commands, only with a camera picked. The blur command by state (P089) is
+/// left out where an effect can't be turned on (`effect_reason`) unless one
+/// is on, since turning one off always can; the green screen switch (P090)
+/// is always there with a camera.
+fn camera_background_commands(
+    camera_selected: bool,
+    background: &Value,
+    layout: &Value,
+    effect_reason: Option<&str>,
+) -> Vec<(&'static str, String, ChoiceId)> {
+    if !camera_selected {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if camera_background_view::is_effect(Some(background)) || effect_reason.is_none() {
+        let (label, next) = camera_background_view::command(background);
+        rows.push((CAMERA_BACKGROUND_ROW, label.to_string(), next));
+    }
+    let keyed = layout["cameraChromaKeyEnabled"] == Value::Bool(true);
+    rows.push((
+        GREEN_SCREEN_ROW,
+        camera_background_view::green_screen_command_label(layout),
+        if keyed {
+            ChoiceId::Off
+        } else {
+            ChoiceId::Green
+        },
+    ));
+    rows
+}
+
+/// The two Background rows' ids (P089, P090).
+const CAMERA_BACKGROUND_ROW: &str = "camera-background";
+const GREEN_SCREEN_ROW: &str = "green-screen";
+
+/// `command-palette.tsx:578-603` (plan 215 D6): the Stream Manager's Hide
+/// from stream by state; a platform that can't hide a window keeps the row,
+/// off, with the reason as its context.
+fn stream_manager_hidden_command(
+    hidden: bool,
+    method: HideMethod,
+) -> (String, bool, Option<&'static str>) {
+    let label = if hidden {
+        format!("Show {STREAM_MANAGER} on stream")
+    } else {
+        format!("Hide {STREAM_MANAGER} from stream")
+    };
+    let unsupported = method == HideMethod::Unsupported;
+    (
+        label,
+        !unsupported,
+        unsupported.then_some(capture_protection::UNSUPPORTED_REASON),
+    )
+}
+
+/// `WINDOW_NAMES.streamManager`.
+const STREAM_MANAGER: &str = "Stream Manager";
 
 /// `VIDEORC_CAMERA_COPY.turnOn` / `.turnOff` (`virtual-camera-view.ts`).
 const CAMERA_TURN_ON: &str = "Turn Videorc Camera on";
@@ -95,8 +242,10 @@ struct Row {
     context: Option<&'static str>,
     /// The key that runs it, as an accelerator (`CommandShortcut`).
     shortcut: Option<String>,
-    /// The look or the switch in use wears the check.
-    checked: bool,
+    /// The look or the switch in use wears the check: `Some` on a row that
+    /// can wear one (the Appearance group), read as checked or not; `None`
+    /// on every other row.
+    checked: Option<RowCheck>,
     keywords: Vec<String>,
     command: Command,
     enabled: bool,
@@ -121,7 +270,7 @@ impl Row {
             label,
             context: None,
             shortcut: None,
-            checked: false,
+            checked: None,
             keywords: Vec::new(),
             command,
             enabled,
@@ -143,8 +292,8 @@ impl Row {
         self.shortcut = accelerator.filter(|accelerator| !accelerator.is_empty());
         self
     }
-    fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
+    fn checked(mut self, check: RowCheck) -> Self {
+        self.checked = Some(check);
         self
     }
     fn icon(mut self, icon: IconName) -> Self {
@@ -181,16 +330,38 @@ fn command_icon(command: &Command) -> Option<IconName> {
         // the Avatar page's glyph stands in.
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
-        Command::VideorcCamera(_) => IconName::VideoCamera,
+        Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
+        Command::StopAgents => IconName::Stop,
+        // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
+        Command::StreamManagerHidden(_) => IconName::EyeClosed,
+        Command::Banner { .. } | Command::HideAllBanners => IconName::ImageSquare,
     })
 }
 
 /// Which windows are open when Search opens: their rows say Open or Close.
+/// A row that wears the check when on: one of a group where one is on (the
+/// theme in use) or a switch on its own (Chat in Studio).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RowCheck {
+    Radio(bool),
+    Toggle(bool),
+}
+impl RowCheck {
+    fn on(self) -> bool {
+        match self {
+            RowCheck::Radio(on) | RowCheck::Toggle(on) => on,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct OpenWindows {
     pub preview: bool,
     pub notes: bool,
     pub stream_manager: bool,
+    /// The Stream Manager's Hide from stream and how this platform hides a
+    /// window (P100); none before its window module is installed.
+    pub stream_manager_hidden: Option<(bool, HideMethod)>,
 }
 impl EventEmitter<Command> for CommandPalette {}
 pub struct CommandPalette {
@@ -208,6 +379,52 @@ pub struct CommandPalette {
     windows: OpenWindows,
     /// Videorc Camera's status for its row; read when Search opens.
     camera: Option<VirtualCameraStatus>,
+    /// What ⌘K reads each time Search opens, each `None` until this
+    /// opening's own read answers, so a row never shows the last opening's
+    /// state: `agents.status` for Stop agents (P094), `banners.list` for the
+    /// Banners group (P102), `screen.privacy.get`'s `hidden` for Hide/Show
+    /// screen (P088).
+    reads: OpenReads,
+    /// Which opening the reads belong to: an answer for an earlier one is
+    /// dropped.
+    opening: u64,
+    /// The view tests' Studio state in place of the Studio's own, whose
+    /// backend never starts (so its settings never hydrate).
+    #[cfg(test)]
+    snapshot: Option<videorc_app_core::studio::StudioSnapshot>,
+}
+
+/// One opening's backend reads (see [`CommandPalette::load_states`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OpenReads {
+    agents: Option<AgentsState>,
+    banners: Option<Vec<PaletteBanner>>,
+    screen_hidden: Option<bool>,
+}
+
+impl OpenReads {
+    /// Stop agents shows once `agents.status` says Agents is on.
+    fn agents_on(&self) -> bool {
+        self.agents.as_ref().is_some_and(|agents| agents.enabled)
+    }
+
+    /// The Hide/Show screen row's words once `screen.privacy.get` answered;
+    /// offline it stays "Hide screen", off, as before.
+    fn screen_row(&self, connected: bool) -> Option<&'static str> {
+        match self.screen_hidden {
+            Some(hidden) => Some(screen_privacy_action_label(hidden)),
+            None if !connected => Some(screen_privacy_action_label(false)),
+            None => None,
+        }
+    }
+
+    /// The Banners group's rows once `banners.list` answered.
+    fn banner_rows(&self) -> Vec<(String, Command)> {
+        self.banners
+            .as_deref()
+            .map(banner_commands)
+            .unwrap_or_default()
+    }
 }
 impl CommandPalette {
     pub fn new(
@@ -264,7 +481,94 @@ impl CommandPalette {
             board: None,
             windows: OpenWindows::default(),
             camera: None,
+            reads: OpenReads::default(),
+            opening: 0,
+            #[cfg(test)]
+            snapshot: None,
         }
+    }
+
+    fn snapshot(&self) -> videorc_app_core::studio::StudioSnapshot {
+        #[cfg(test)]
+        if let Some(snapshot) = &self.snapshot {
+            return snapshot.clone();
+        }
+        self.studio.snapshot()
+    }
+
+    /// What ⌘K reads from the backend each time Search opens, the three at
+    /// once, each row following its own answer: `agents.status` (P094),
+    /// `banners.list` (P102) and `screen.privacy.get` (P088). A failed
+    /// agents or banners read leaves its rows out for this opening; a failed
+    /// privacy read still shows "Hide screen", as before the read.
+    fn load_states(&mut self, cx: &mut Context<Self>) {
+        self.opening += 1;
+        self.reads = OpenReads::default();
+        if !self.studio.is_connected() {
+            return;
+        }
+        let opening = self.opening;
+        let studio = self.studio.clone();
+        let agents = self.runtime.spawn(async move {
+            studio
+                .backend()
+                .request("agents.status", json!({}))
+                .await
+                .ok()
+                .map(|status| AgentsState::read(&status))
+        });
+        let studio = self.studio.clone();
+        let banners = self
+            .runtime
+            .spawn(async move { studio.banners().await.ok().map(parse_banners) });
+        let studio = self.studio.clone();
+        let privacy = self.runtime.spawn(async move {
+            studio
+                .backend()
+                .request(SCREEN_PRIVACY_GET_METHOD, Value::Null)
+                .await
+                .ok()
+                .map(|privacy| screen_hidden_of(Some(&privacy)))
+                .or(Some(screen_hidden_of(None)))
+        });
+        self.take_read(opening, agents, |reads, agents| reads.agents = agents, cx);
+        self.take_read(
+            opening,
+            banners,
+            |reads, banners| reads.banners = banners,
+            cx,
+        );
+        self.take_read(
+            opening,
+            privacy,
+            |reads, hidden| reads.screen_hidden = hidden,
+            cx,
+        );
+    }
+
+    /// One read's answer, kept when it belongs to this opening.
+    fn take_read<T: Send + 'static>(
+        &mut self,
+        opening: u64,
+        job: tokio::task::JoinHandle<Option<T>>,
+        keep: fn(&mut OpenReads, Option<T>),
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(answer)) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |palette, cx| {
+                if palette.opening != opening {
+                    return;
+                }
+                keep(&mut palette.reads, Some(answer));
+                if palette.handle.is_open() {
+                    palette.refresh(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Videorc Camera's status (`virtualCamera.status`), for its row.
@@ -336,6 +640,7 @@ impl CommandPalette {
             self.selected = 0;
             self.load_board(cx);
             self.load_camera(cx);
+            self.load_states(cx);
             self.refresh(cx);
             self.handle.open(window, cx);
             cx.on_next_frame(window, |this, window, cx| {
@@ -345,7 +650,7 @@ impl CommandPalette {
         cx.notify();
     }
     fn catalogue(&self) -> Vec<Row> {
-        let s = self.studio.snapshot();
+        let s = self.snapshot();
         let connected = self.studio.is_connected();
         let view = TransportView::from_snapshot(&s, &StartGates::of_snapshot(&s), false);
         let globals = s.settings.studio.global_shortcuts();
@@ -385,20 +690,58 @@ impl CommandPalette {
                 .keywords(&["stream", "livestream", "broadcast"]),
             );
         }
-        rows.push(
-            Row::new(
-                "hide-screen",
-                "Session",
-                screen_copy::HIDE_SCREEN,
-                Command::HideScreen,
-                connected,
-            )
-            .shortcut(screen_hide_accelerator(
-                globals
-                    .get("screenHideToggle")
-                    .and_then(serde_json::Value::as_str),
-            )),
+        // P088: Hide screen or Show screen, by the backend's state once it
+        // answered.
+        if let Some(label) = self.reads.screen_row(connected) {
+            rows.push(
+                Row::new(
+                    "hide-screen",
+                    "Session",
+                    label,
+                    Command::HideScreen,
+                    connected,
+                )
+                .shortcut(screen_hide_accelerator(
+                    globals
+                        .get("screenHideToggle")
+                        .and_then(serde_json::Value::as_str),
+                )),
+            );
+        }
+        // P089 + P090 (plan 258 S5): the camera's Background as the Studio's
+        // Camera row picks it, only with a camera.
+        let camera_id = s.settings.capture.sources.camera_id.as_deref();
+        let background = camera_background_view::background_for(
+            s.settings.studio.get("cameraBackgrounds"),
+            camera_id,
         );
+        let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
+        let effect_reason =
+            camera_background_view::platform_reason(Some(crate::app::hotkeys::node_platform()))
+                .or(room_open.then_some(camera_background_view::ROOM_BACKGROUND_UNAVAILABLE));
+        for (id, label, choice) in camera_background_commands(
+            camera_id.is_some_and(|id| !id.is_empty()),
+            &background,
+            &s.settings.capture_doc["layout"],
+            effect_reason,
+        ) {
+            let words: &[&str] = if id == GREEN_SCREEN_ROW {
+                &camera_background_view::GREEN_SCREEN_KEYWORDS
+            } else {
+                &camera_background_view::KEYWORDS
+            };
+            rows.push(
+                Row::new(
+                    id,
+                    "Session",
+                    label,
+                    Command::CameraBackground(choice),
+                    connected,
+                )
+                .keywords(words)
+                .context("Camera"),
+            );
+        }
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -483,6 +826,29 @@ impl CommandPalette {
                     .shortcut(bound_accelerator(&globals, key)),
                 );
             }
+        }
+        // P094 (plan 209 D12): every agent cut and Agents off, from anywhere,
+        // while Agents is on.
+        if self.reads.agents_on() {
+            rows.push(
+                Row::new(
+                    "stop-agents",
+                    "Session",
+                    STOP_AGENTS_COMMAND,
+                    Command::StopAgents,
+                    connected,
+                )
+                .keywords(&[
+                    "agents",
+                    "ai",
+                    "mcp",
+                    "claude",
+                    "cursor",
+                    "codex",
+                    "disconnect",
+                    "off",
+                ]),
+            );
         }
         // Pages: one verb for every page, in sidebar order, Health last.
         // The shell routes every page, as its sidebar row does.
@@ -579,6 +945,23 @@ impl CommandPalette {
             .keywords(&["chat", "comments", "activity", "viewers", "window", "buddy"])
             .shortcut(shortcut_accelerator("comments-window")),
         );
+        // P100 (plan 215 D6): the Stream Manager's Hide from stream, with
+        // the window closed too (the switch is remembered).
+        if let Some((hidden, method)) = self.windows.stream_manager_hidden {
+            let (label, enabled, reason) = stream_manager_hidden_command(hidden, method);
+            let mut row = Row::new(
+                "manager-hidden-from-stream",
+                "Windows",
+                label,
+                Command::StreamManagerHidden(!hidden),
+                enabled,
+            )
+            .keywords(&["chat", "window", "capture", "hidden", "private", "pin"]);
+            if let Some(reason) = reason {
+                row = row.context(reason);
+            }
+            rows.push(row);
+        }
         rows.push(
             Row::new(
                 "captions-reader",
@@ -623,6 +1006,21 @@ impl CommandPalette {
                 .keywords(&["scene", "layout"])
                 .context("Scene"),
             );
+        }
+        // Banners (P102, plan 186 S7): each banner by its verb now, then Hide
+        // all banners while any shows.
+        for (label, command) in self.reads.banner_rows() {
+            let (id, words): (String, &[&str]) = match &command {
+                Command::Banner { id, .. } => (
+                    format!("banner-{id}"),
+                    &["banner", "sponsor", "logo", "image", "overlay"],
+                ),
+                _ => (
+                    "hide-all-banners".to_string(),
+                    &["banners", "off", "clear", "remove"],
+                ),
+            };
+            rows.push(Row::new(id, "Banners", label, command, connected).keywords(words));
         }
         // Sounds (P103): each pad with its Studio key, then Stop all.
         if let Some(board) = &self.board {
@@ -721,7 +1119,9 @@ impl CommandPalette {
                 }),
             );
         }
-        if !s.session.phase.is_active() {
+        // `firstRunReplayLocked`: setup waits for a recording or livestream,
+        // never the Clips ring.
+        if !s.session.is_session_active() {
             rows.push(
                 Row::new(
                     "setup",
@@ -756,7 +1156,7 @@ impl CommandPalette {
                 )
                 .value(value)
                 .keywords(words)
-                .checked(theme == choice),
+                .checked(RowCheck::Radio(theme == choice)),
             );
         }
         rows.push(
@@ -768,7 +1168,7 @@ impl CommandPalette {
                 s.settings.hydrated,
             )
             .keywords(&["chat", "comments", "messages", "studio"])
-            .checked(studio_chat_on(&s)),
+            .checked(RowCheck::Toggle(studio_chat_on(&s))),
         );
         rows
     }
@@ -847,6 +1247,10 @@ impl CommandPalette {
                     runtime: self.runtime.clone(),
                 }
                 .run(action);
+            }
+            // P100: the open window's own switch, or the remembered one.
+            Command::StreamManagerHidden(hidden) => {
+                crate::screens::stream_manager::window::set_hidden_from_stream(hidden, cx);
             }
             _ => {
                 if command == Command::Stop {
@@ -927,9 +1331,48 @@ impl CommandPalette {
                                     context,
                                     CAMERA_SWITCH_TOAST_ID,
                                 ) {
-                                    studio.post_notices(vec![command]);
+                                    studio.post_press_answers(vec![command]);
                                 }
                             }
+                        }
+                        // P089 + P090: `background.choose(next)` on the
+                        // selected camera's background now.
+                        Command::CameraBackground(choice) => {
+                            let snapshot = studio.snapshot();
+                            let current = camera_background_view::background_for(
+                                snapshot.settings.studio.get("cameraBackgrounds"),
+                                snapshot.settings.capture.sources.camera_id.as_deref(),
+                            );
+                            let next =
+                                camera_background_view::background_for_choice(&current, &choice);
+                            studio.apply_camera_background(&next).await;
+                        }
+                        // P094: a failed stop is `toastUserError(error,
+                        // { action: 'stop', object: 'the agents' })`.
+                        Command::StopAgents => {
+                            if let Err(error) = studio.backend().agents_stop().await {
+                                let context = UserErrorContext {
+                                    action: "stop",
+                                    object: "the agents",
+                                };
+                                if let Some(command) =
+                                    backend_error_toast(&error, studio.is_connected(), context)
+                                {
+                                    studio.post_press_answers(vec![command]);
+                                }
+                            }
+                        }
+                        // P102: the picture is the confirmation; a refusal
+                        // is the Studio's toast.
+                        Command::Banner { id, show } => {
+                            if show {
+                                studio.show_banner(&id).await;
+                            } else {
+                                studio.hide_banner(&id).await;
+                            }
+                        }
+                        Command::HideAllBanners => {
+                            studio.hide_all_banners().await;
                         }
                         _ => {}
                     }
@@ -962,6 +1405,12 @@ impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current(window, cx).theme();
         let mut list = CommandList::new("command-results", &self.scroll);
+        // The search field keeps the focus (typing, the caret) while the
+        // selected row is what a screen reader reads: each row is an option
+        // node, and the selected one is the field's active descendant
+        // (cmdk's `aria-activedescendant` on its input), so arrowing through
+        // the results reads each row (the Linux Orca run, 2026-12-05).
+        let search_focus = self.input.read(cx).focus_handle(cx);
         if self.rows.is_empty() {
             list = list.child(CommandEmpty::new("No results found."));
         }
@@ -984,6 +1433,12 @@ impl Render for CommandPalette {
                 item = item.icon(glyph);
             }
             if let Some(context) = row.context {
+                // A disabled row's context is why it is off ("This system
+                // cannot hide a window from screen capture."): cmdk reads it
+                // with the row, and gpui names no node from child text (P100).
+                if !row.enabled {
+                    item = item.accessibility_description(context);
+                }
                 item = item.child(
                     div()
                         .min_w(px(0.))
@@ -1000,17 +1455,26 @@ impl Render for CommandPalette {
                         .flex_none()
                         .child(ShortcutKeys::accelerator(accelerator.clone())),
                 );
-            } else if row.checked {
+            } else if row.checked.is_some_and(RowCheck::on) {
                 item = item.child(div().ml_auto().flex_none().child(icon(
                     IconName::Check,
                     16.,
                     hsla(t.foreground),
                 )));
             }
-            list = list.child(item.on_click(cx.listener(move |this, _, window, cx| {
+            let item = item.on_click(cx.listener(move |this, _, window, cx| {
                 this.selected = index;
                 this.run_selected(window, cx);
-            })));
+            }));
+            list = list.child(result_option(
+                index,
+                SharedString::from(row.label.clone()),
+                selected,
+                (!row.enabled).then_some(row.context),
+                row.checked,
+                &search_focus,
+                item,
+            ));
         }
         let footer = self
             .rows
@@ -1058,12 +1522,73 @@ impl Render for CommandPalette {
                 // runs it.
                 .child(
                     CommandFooter::new()
-                        .child(div().min_w(px(0.)).truncate().child(footer))
+                        .child(div().min_w(px(0.)).truncate().child(
+                            videorc_kit::label::static_text_with_id(
+                                "command-palette-footer",
+                                footer,
+                            ),
+                        ))
                         .child(div().flex_none().child(ShortcutKeys::keystrokes("enter"))),
                 ),
         )
     }
 }
+/// One result as an option node around its row: named by the row's label,
+/// selected with it, and the search field's active descendant while it is
+/// the selected one, so a screen reader reads it as the arrows reach it.
+/// A row that is off is an option that is off, with why as its description
+/// (cmdk's `aria-disabled` item reads its context with it, P100): the option
+/// is what a screen reader reads, not the row inside it. `off`: `None` a
+/// working row, `Some(None)` off with no reason, `Some(Some(reason))` off
+/// with its reason. `checked`: `Some` on a row that can wear the check,
+/// read as checked or not; `None` on every other row.
+/// A row that wears the check is a menu item radio (the theme) or check box
+/// (Chat in Studio) with its toggled state and no selected one, as the
+/// dropdown menus' check rows are: every platform reads that state there. On
+/// an option it was lost: Windows (accesskit_windows 0.34
+/// `is_toggle_pattern_supported`) drops the Toggle pattern of a node that
+/// has the SelectionItem one, which an option with a selected state has, and
+/// macOS reads an option as static text. The highlight still reads, as the
+/// active descendant whatever the role.
+/// The box adds no layout: it is the row's full width and never shrinks.
+pub(crate) fn result_option(
+    index: usize,
+    label: SharedString,
+    selected: bool,
+    off: Option<Option<&'static str>>,
+    checked: Option<RowCheck>,
+    search_focus: &gpui::FocusHandle,
+    row: impl IntoElement,
+) -> impl IntoElement {
+    let role = match checked {
+        None => gpui::Role::ListBoxOption,
+        Some(RowCheck::Radio(_)) => gpui::Role::MenuItemRadio,
+        Some(RowCheck::Toggle(_)) => gpui::Role::MenuItemCheckBox,
+    };
+    div()
+        .id(("command-option", index))
+        .role(role)
+        .aria_label(label)
+        .when_some(checked, |option, check| {
+            option.aria_toggled(if check.on() {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+        })
+        .when(checked.is_none(), |option| option.aria_selected(selected))
+        .when_some(off.flatten(), |option, reason| {
+            option.aria_description(reason)
+        })
+        .when(selected, |option| {
+            option.aria_active_descendant_of(search_focus)
+        })
+        .w_full()
+        .flex_none()
+        .child(row)
+        .a11y_disabled(off.is_some())
+}
+
 /// `studioChatOn`: Chat in Studio unless it was turned off.
 fn studio_chat_on(snapshot: &videorc_app_core::studio::StudioSnapshot) -> bool {
     snapshot
@@ -1197,5 +1722,418 @@ fn page_keywords(page: PageId) -> &'static [&'static str] {
             "report",
             "checks",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real palette, open, over a Studio whose backend never starts.
+    /// The runtime must outlive the window.
+    fn open_palette(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tokio::runtime::Runtime,
+        Entity<CommandPalette>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use videorc_app_core::{BackendState, ClientConfig, StudioConfig};
+        cx.update(videorc_kit::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let studio = {
+            let _entered = runtime.enter();
+            let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+                generation: 0,
+                attempt: None,
+            });
+            let (client, _) = BackendClient::start(backend, ClientConfig::default());
+            Arc::new(Studio::new(Arc::new(client), StudioConfig::default()))
+        };
+        let handle = runtime.handle().clone();
+        let (palette, window) =
+            cx.add_window_view(|window, cx| CommandPalette::new(studio, handle, window, cx));
+        window.update(|window, _| window.activate_a11y_in_process());
+        palette.update_in(window, |palette, window, cx| palette.toggle(window, cx));
+        window.run_until_parked();
+        (runtime, palette, window)
+    }
+
+    /// The settings as hydrated: `videorc.theme` (`None` the default) and
+    /// Chat in Studio. The palette reads them again, as a Studio change makes
+    /// it do while it is open.
+    fn set_appearance(
+        palette: &Entity<CommandPalette>,
+        theme: Option<&str>,
+        chat: bool,
+        window: &mut gpui::VisualTestContext,
+    ) {
+        palette.update(window, |palette, cx| {
+            let mut snapshot = palette.studio.snapshot();
+            snapshot.settings.hydrated = true;
+            snapshot.settings.theme = theme.map(str::to_string);
+            snapshot.settings.studio.set("studioChat", json!(chat));
+            palette.snapshot = Some(snapshot);
+            palette.refresh(cx);
+        });
+        window.run_until_parked();
+    }
+
+    /// One result row's node as the platform adapters get it (the
+    /// AccessKit node, before any adapter maps it).
+    #[derive(Debug)]
+    struct ResultNode {
+        label: String,
+        role: String,
+        toggled: Option<String>,
+        selected: Option<bool>,
+    }
+
+    const RESULT_ROLES: [&str; 3] = ["ListBoxOption", "MenuItemRadio", "MenuItemCheckBox"];
+
+    fn a11y_dump(window: &mut gpui::VisualTestContext) -> Value {
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        serde_json::from_str(&dump).unwrap()
+    }
+
+    fn result_node(aria: &Value) -> ResultNode {
+        ResultNode {
+            label: aria["label"].as_str().unwrap_or_default().to_string(),
+            role: aria["role"].as_str().unwrap_or_default().to_string(),
+            toggled: aria["toggled"].as_str().map(str::to_string),
+            selected: aria["selected"].as_bool(),
+        }
+    }
+
+    fn result_nodes(window: &mut gpui::VisualTestContext) -> Vec<ResultNode> {
+        let dump = a11y_dump(window);
+        dump["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|node| result_node(&node["aria"]))
+            .filter(|node| RESULT_ROLES.contains(&node.role.as_str()))
+            .collect()
+    }
+
+    fn node<'a>(nodes: &'a [ResultNode], label: &str) -> &'a ResultNode {
+        let found: Vec<_> = nodes.iter().filter(|node| node.label == label).collect();
+        assert_eq!(found.len(), 1, "one {label:?} result in {nodes:?}");
+        found[0]
+    }
+
+    /// What Narrator and NVDA read as checked, by accesskit_windows 0.34.0's
+    /// rules (`node.rs`): the Toggle pattern only when the node has a toggled
+    /// state and no SelectionItem pattern (`is_toggle_pattern_supported`);
+    /// SelectionItem is there for a radio or menu item radio with a toggled
+    /// state, and for an option (list item, tab, tree item) with a selected
+    /// one (`is_selection_item_pattern_supported`); on a radio it reads the
+    /// toggled state, on the others the selected one (`is_selected`). `None`:
+    /// no pattern carries the check. W194 round 2: an option with both
+    /// states read nothing.
+    fn uia_checked(node: &ResultNode) -> Option<bool> {
+        let toggled = node.toggled.as_deref().map(|toggled| toggled == "True");
+        let radio = matches!(node.role.as_str(), "RadioButton" | "MenuItemRadio");
+        let selection_item = if radio {
+            toggled.is_some()
+        } else {
+            matches!(
+                node.role.as_str(),
+                "ListBoxOption" | "ListItem" | "MenuListOption" | "Tab" | "TreeItem"
+            ) && node.selected.is_some()
+        };
+        if toggled.is_some() && !selection_item {
+            return toggled;
+        }
+        if radio { toggled } else { None }
+    }
+
+    /// A check row: a menu item radio or check box (macOS AXMenuItem, AT-SPI
+    /// radio or check menu item, UIA SelectionItem or Toggle from its toggled
+    /// state) with no selected state, read checked as `on` everywhere.
+    fn assert_check_row(nodes: &[ResultNode], label: &str, role: &str, on: bool) {
+        let row = node(nodes, label);
+        assert_eq!(row.role, role, "{row:?}");
+        let toggled = if on { "True" } else { "False" };
+        assert_eq!(row.toggled.as_deref(), Some(toggled), "{row:?}");
+        assert_eq!(
+            row.selected, None,
+            "a check row has no selected state: {row:?}"
+        );
+        assert_eq!(uia_checked(row), Some(on), "Windows reads it: {row:?}");
+    }
+
+    fn assert_appearance(nodes: &[ResultNode], theme: &str, chat: bool) {
+        for label in ["Light", "Dark", "System"] {
+            assert_check_row(nodes, label, "MenuItemRadio", label == theme);
+        }
+        assert_check_row(nodes, "Chat in Studio", "MenuItemCheckBox", chat);
+    }
+
+    /// W194: the check glyph on the theme in use and on Chat in Studio is
+    /// what a screen reader reads too, on every platform, and follows the
+    /// settings; every other row stays an option with no checked state.
+    #[gpui::test]
+    fn the_appearance_rows_read_checked_as_their_check_shows(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        set_appearance(&palette, Some("system"), true, window);
+        let nodes = result_nodes(window);
+        assert_appearance(&nodes, "System", true);
+        let check_rows = ["Light", "Dark", "System", "Chat in Studio"];
+        let others: Vec<_> = nodes
+            .iter()
+            .filter(|node| !check_rows.contains(&node.label.as_str()))
+            .collect();
+        assert!(!others.is_empty(), "{nodes:?}");
+        for other in &others {
+            assert_eq!(other.role, "ListBoxOption", "{other:?}");
+            assert_eq!(other.toggled, None, "no other row reads checked: {other:?}");
+            assert!(other.selected.is_some(), "an option says if it is selected");
+        }
+
+        set_appearance(&palette, Some("light"), false, window);
+        assert_appearance(&result_nodes(window), "Light", false);
+
+        // Nothing stored is Dark (`ThemeChoice::parse`).
+        set_appearance(&palette, None, true, window);
+        assert_appearance(&result_nodes(window), "Dark", true);
+    }
+
+    /// The highlight still reads on a check row: arrowing onto a theme row
+    /// makes it the search field's active descendant, as an option is.
+    #[gpui::test]
+    fn the_highlighted_check_row_is_the_search_fields_active_descendant(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_runtime, palette, window) = open_palette(cx);
+        set_appearance(&palette, Some("system"), true, window);
+        window.update(|window, cx| {
+            let focus = palette.read(cx).input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        let active = |window: &mut gpui::VisualTestContext| {
+            let dump = a11y_dump(window);
+            let id = dump["active_descendant_focus"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            result_node(&dump["nodes"][&id]["aria"])
+        };
+        let first = active(window);
+        assert_eq!(first.role, "ListBoxOption", "{first:?}");
+        assert_eq!(first.selected, Some(true), "{first:?}");
+        for (label, role) in [
+            ("Light", "MenuItemRadio"),
+            ("Chat in Studio", "MenuItemCheckBox"),
+        ] {
+            palette.update(window, |palette, cx| {
+                palette.selected = palette.rows.iter().position(|r| r.label == label).unwrap();
+                cx.notify();
+            });
+            let row = active(window);
+            assert_eq!(
+                (row.label.as_str(), row.role.as_str()),
+                (label, role),
+                "{row:?}"
+            );
+        }
+    }
+
+    fn banner(id: &str, name: &str, shown: bool) -> PaletteBanner {
+        PaletteBanner {
+            id: id.into(),
+            name: name.into(),
+            shown,
+        }
+    }
+
+    #[test]
+    fn banners_read_from_the_list_or_its_wrapper() {
+        let list = json!([
+            {"id": "b1", "name": "Sponsor", "shown": true},
+            {"id": "b2", "name": "Logo", "shown": false},
+        ]);
+        let want = vec![banner("b1", "Sponsor", true), banner("b2", "Logo", false)];
+        assert_eq!(parse_banners(list.clone()), want);
+        assert_eq!(parse_banners(json!({ "banners": list })), want);
+        assert!(parse_banners(json!({"nope": true})).is_empty());
+    }
+
+    #[test]
+    fn each_banner_says_its_verb_now_and_hide_all_only_while_one_shows() {
+        // P102 (`command-palette.tsx:660-686`).
+        let rows = banner_commands(&[banner("b1", "Sponsor", true), banner("b2", "Logo", false)]);
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "Hide banner: Sponsor".to_string(),
+                    Command::Banner {
+                        id: "b1".into(),
+                        show: false
+                    }
+                ),
+                (
+                    "Show banner: Logo".to_string(),
+                    Command::Banner {
+                        id: "b2".into(),
+                        show: true
+                    }
+                ),
+                ("Hide all banners".to_string(), Command::HideAllBanners),
+            ]
+        );
+        let none_shown = banner_commands(&[banner("b2", "Logo", false)]);
+        assert_eq!(none_shown.len(), 1);
+        assert!(banner_commands(&[]).is_empty(), "no banners, no group");
+    }
+
+    #[test]
+    fn the_camera_background_rows_need_a_camera_and_follow_the_state() {
+        let off = json!({"mode": "off", "blurPct": 70});
+        let blur = json!({"mode": "blur", "blurPct": 70});
+        let unkeyed = json!({"cameraChromaKeyEnabled": false});
+        let green_on = json!({"cameraChromaKeyEnabled": true, "cameraChromaKeyColor": "#00FF00"});
+        let blue_on = json!({"cameraChromaKeyEnabled": true, "cameraChromaKeyColor": "#0000ff"});
+        // No camera: neither row (`cameraPicked`).
+        assert!(camera_background_commands(false, &off, &unkeyed, None).is_empty());
+        // P089 + P090 on macOS with a camera.
+        assert_eq!(
+            camera_background_commands(true, &off, &unkeyed, None),
+            vec![
+                (
+                    CAMERA_BACKGROUND_ROW,
+                    "Blur background".to_string(),
+                    ChoiceId::StrongBlur
+                ),
+                (
+                    GREEN_SCREEN_ROW,
+                    "Turn on green screen".to_string(),
+                    ChoiceId::Green
+                ),
+            ]
+        );
+        // An effect on: the command turns it off.
+        assert_eq!(
+            camera_background_commands(true, &blur, &unkeyed, None)[0],
+            (
+                CAMERA_BACKGROUND_ROW,
+                "Turn off background effect".to_string(),
+                ChoiceId::Off
+            )
+        );
+        // A keyed screen turns off, in its own colour.
+        assert_eq!(
+            camera_background_commands(true, &off, &green_on, None)[1],
+            (
+                GREEN_SCREEN_ROW,
+                "Turn off green screen".to_string(),
+                ChoiceId::Off
+            )
+        );
+        assert_eq!(
+            camera_background_commands(true, &off, &blue_on, None)[1].1,
+            "Turn off blue screen"
+        );
+        // Where an effect can't run (Windows, Linux, an open room) the blur
+        // command goes unless one is on; the green screen stays.
+        let reason = Some("Background effects come to Linux in a later update.");
+        let keyed_only = camera_background_commands(true, &off, &green_on, reason);
+        assert_eq!(keyed_only.len(), 1);
+        assert_eq!(
+            keyed_only[0],
+            (
+                GREEN_SCREEN_ROW,
+                "Turn off green screen".to_string(),
+                ChoiceId::Off
+            )
+        );
+        assert_eq!(
+            camera_background_commands(true, &blur, &unkeyed, reason)[0].2,
+            ChoiceId::Off,
+            "turning an effect off always can"
+        );
+    }
+
+    #[test]
+    fn the_stream_manager_row_says_hide_or_show_and_is_off_where_it_cannot_hide() {
+        // P100 (`command-palette.tsx:578-603`).
+        assert_eq!(
+            stream_manager_hidden_command(false, HideMethod::CaptureFilter),
+            ("Hide Stream Manager from stream".to_string(), true, None)
+        );
+        assert_eq!(
+            stream_manager_hidden_command(true, HideMethod::CaptureFilter).0,
+            "Show Stream Manager on stream"
+        );
+        assert_eq!(
+            stream_manager_hidden_command(false, HideMethod::Unsupported),
+            (
+                "Hide Stream Manager from stream".to_string(),
+                false,
+                Some("This system cannot hide a window from screen capture.")
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_privacy_read_still_says_hide_screen() {
+        assert!(screen_hidden_of(Some(&json!({"hidden": true}))));
+        assert!(!screen_hidden_of(Some(&json!({"hidden": false}))));
+        // Failed, or no `hidden` in the answer: shown, so "Hide screen".
+        assert!(!screen_hidden_of(None));
+        assert!(!screen_hidden_of(Some(&json!({}))));
+        let failed = OpenReads {
+            screen_hidden: Some(screen_hidden_of(None)),
+            ..OpenReads::default()
+        };
+        assert_eq!(failed.screen_row(true), Some("Hide screen"));
+    }
+
+    #[test]
+    fn rows_from_the_backend_wait_for_this_openings_own_answer() {
+        // Nothing read yet (Search just opened): no Stop agents, no Banners,
+        // no Hide screen while connected, so no stale row from the last time.
+        let fresh = OpenReads::default();
+        assert!(!fresh.agents_on());
+        assert!(fresh.banner_rows().is_empty());
+        assert_eq!(fresh.screen_row(true), None);
+        // Offline the Hide screen row stays, off, as before.
+        assert_eq!(fresh.screen_row(false), Some("Hide screen"));
+        // Each row follows its own answer.
+        let read = OpenReads {
+            agents: Some(AgentsState::read(&json!({"enabled": true}))),
+            banners: Some(vec![banner("b1", "Sponsor", true)]),
+            screen_hidden: Some(true),
+        };
+        assert!(read.agents_on());
+        assert_eq!(read.banner_rows().len(), 2);
+        assert_eq!(read.screen_row(true), Some("Show screen"));
+        let agents_off = OpenReads {
+            agents: Some(AgentsState::read(&json!({"enabled": false}))),
+            ..OpenReads::default()
+        };
+        assert!(!agents_off.agents_on());
+    }
+
+    #[test]
+    fn every_new_command_wears_electrons_glyph() {
+        assert_eq!(
+            command_icon(&Command::CameraBackground(ChoiceId::Green)),
+            Some(IconName::VideoCamera)
+        );
+        assert_eq!(command_icon(&Command::StopAgents), Some(IconName::Stop));
+        assert_eq!(
+            command_icon(&Command::StreamManagerHidden(true)),
+            Some(IconName::EyeClosed)
+        );
+        assert_eq!(
+            command_icon(&Command::HideAllBanners),
+            Some(IconName::ImageSquare)
+        );
     }
 }

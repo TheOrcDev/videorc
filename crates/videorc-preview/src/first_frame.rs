@@ -21,6 +21,8 @@ pub struct Snapshot {
     pub surface_live: bool,
     /// The layer is attached and the presenter thread is running.
     pub native_presenting: bool,
+    /// Whether the shown frame's capture sources are live, when reported.
+    pub source_live: Option<bool>,
     /// The compositor's `framesRendered` advanced since the previous tick.
     pub frames_advancing: bool,
     /// The presenter's presented frame id advanced since the previous tick.
@@ -141,6 +143,7 @@ pub enum Assessment {
 pub fn contract_met(snapshot: &Snapshot) -> bool {
     snapshot.surface_live
         && snapshot.native_presenting
+        && snapshot.source_live != Some(false)
         && snapshot.frames_advancing
         && snapshot.metal_target_present
         && snapshot.renderer_scene_revision.is_some()
@@ -153,6 +156,9 @@ pub fn contract_met(snapshot: &Snapshot) -> bool {
 pub fn blocked_reason(snapshot: &Snapshot) -> String {
     if !snapshot.surface_live {
         return "Preview surface is starting.".to_string();
+    }
+    if snapshot.source_live == Some(false) {
+        return "Waiting for the Preview's capture sources.".to_string();
     }
     let Some(renderer) = snapshot.renderer_scene_revision else {
         return "Waiting for the app to commit its scene.".to_string();
@@ -198,6 +204,7 @@ fn preferred_action(snapshot: &Snapshot) -> HealingAction {
         return HealingAction::ResyncScene;
     }
     if snapshot.surface_live
+        && snapshot.source_live != Some(false)
         && snapshot.metal_target_present
         && snapshot.frames_advancing
         && (!snapshot.native_presenting || !snapshot.presentation_advancing)
@@ -205,6 +212,14 @@ fn preferred_action(snapshot: &Snapshot) -> HealingAction {
         return HealingAction::ResetNativePath;
     }
     HealingAction::PresentKick
+}
+
+/// Missing capture sources are a soft stall while the compositor and
+/// presenter still advance. Recovering the preview path would hide those frames.
+pub(crate) fn presenting_without_live_sources(snapshot: &Snapshot) -> bool {
+    snapshot.source_live == Some(false)
+        && snapshot.frames_advancing
+        && snapshot.presentation_advancing
 }
 
 /// `assessFirstFrame`: one tick of the startup contract.
@@ -220,6 +235,9 @@ pub fn assess_first_frame(
         return (Assessment::Met, ledger.clone());
     }
     let reason = blocked_reason(snapshot);
+    if presenting_without_live_sources(snapshot) {
+        return (Assessment::Pending { reason }, Ledger::default());
+    }
     if snapshot.elapsed_ms >= budgets.declare_fallback_after_ms {
         return (Assessment::Fallback { reason }, ledger.clone());
     }
@@ -313,6 +331,7 @@ pub enum Presenting {
 fn is_soft_stall(snapshot: &Snapshot) -> bool {
     snapshot.surface_live
         && snapshot.native_presenting
+        && snapshot.source_live != Some(false)
         && snapshot.metal_target_present
         && snapshot.renderer_scene_revision.is_some()
         && snapshot.compositor_scene_revision == snapshot.renderer_scene_revision
@@ -330,6 +349,14 @@ pub fn assess_presenting(
     if contract_met(snapshot) && snapshot.presentation_advancing {
         // Recovery resets everything, so the next stall gets a fresh ladder.
         return (Presenting::Presenting, PresentingWatch::default());
+    }
+    if presenting_without_live_sources(snapshot) {
+        return (
+            Presenting::Observing {
+                reason: blocked_reason(snapshot),
+            },
+            PresentingWatch::default(),
+        );
     }
     let mut next = watch.clone();
     next.broken_ticks += 1;
@@ -377,6 +404,7 @@ mod tests {
             elapsed_ms: 0,
             surface_live: true,
             native_presenting: true,
+            source_live: None,
             frames_advancing: true,
             presentation_advancing: true,
             renderer_scene_revision: Some(42),
@@ -384,6 +412,36 @@ mod tests {
             compositor_frame_scene_revision: Some(42),
             metal_target_present: true,
         }
+    }
+
+    #[test]
+    fn advancing_frames_with_missing_sources_keep_the_hint_for_thirty_seconds() {
+        let missing = Snapshot {
+            source_live: Some(false),
+            compositor_frame_scene_revision: None,
+            ..snapshot()
+        };
+        assert!(!contract_met(&missing));
+        let mut watch = PresentingWatch::default();
+        for _ in 0..(30_000 / TICK_MS) {
+            let (assessment, next) =
+                assess_presenting(&missing, &watch, TICK_MS, &PresentingWatchBudgets::DEFAULT);
+            assert_eq!(
+                assessment,
+                Presenting::Observing {
+                    reason: "Waiting for the Preview's capture sources.".to_string(),
+                },
+            );
+            watch = next;
+        }
+
+        // Capture may also be missing when the very first frame is shown.
+        let startup = Snapshot {
+            elapsed_ms: 30_000,
+            ..missing
+        };
+        let (assessment, _) = first(&startup, &Ledger::default());
+        assert!(matches!(assessment, Assessment::Pending { .. }));
     }
 
     fn first(snapshot: &Snapshot, ledger: &Ledger) -> (Assessment, Ledger) {

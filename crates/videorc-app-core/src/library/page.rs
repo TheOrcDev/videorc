@@ -25,8 +25,8 @@ use videorc_protocol::{
 use super::copy;
 use super::markers::{MarkersState, MarkersView};
 use super::noise::{
-    NoiseCleanupInput, NoiseCleanupView, active_source_ids, latest_job_for_session,
-    noise_cleanup_view, with_connection_state,
+    NoiseCleanupAction, NoiseCleanupInput, NoiseCleanupView, active_source_ids,
+    latest_job_for_session, noise_cleanup_view, with_connection_state,
 };
 use super::view::*;
 
@@ -335,6 +335,10 @@ pub struct RowView {
     pub poster: PosterView,
     pub selected: bool,
     pub selectable: bool,
+    /// Why this row can't be picked, in the ⋯ menu's words (Clean cut,
+    /// then noise cleanup, then the capture): the hover on its checkbox.
+    /// `None` when it can be picked, or when nothing here names the hold.
+    pub hold: Option<&'static str>,
     /// The row that holds the list's one Tab stop.
     pub active: bool,
     pub revealed: bool,
@@ -350,6 +354,12 @@ pub struct RowView {
     /// The row's noise cleanup button (`NoiseCleanupDirectAction`), when it
     /// has words to show.
     pub noise: Option<NoiseCleanupView>,
+    /// What the ⋯ menu's noise cleanup item does (`cleanupView.menuAction`):
+    /// a cleaned copy shows its source even with no button on the row.
+    pub noise_menu: Option<NoiseCleanupAction>,
+    /// The mode of this recording's finished cut: what Review clean cut
+    /// opens (`libraryCleanCutReviews`).
+    pub clean_cut_review: Option<CleanCutMode>,
 }
 
 /// `libraryCleanCutChip`, with its hint.
@@ -937,6 +947,20 @@ fn row_view(
         input.data.online,
     );
     let locked = active_cut.is_some() || cleanup.busy;
+    let selectable = !protected && !live && !locked;
+    // The row's own reason, in `row_menu`'s order, not the selection bar's
+    // (`bulk_hold` speaks only for the picked rows).
+    let hold = if selectable {
+        None
+    } else if active_cut.is_some() {
+        Some(copy::CLEAN_CUT_HOLD_REASON)
+    } else if cleanup.busy || cleanup.conflicts_with_file_actions {
+        Some(copy::NOISE_CLEANUP_HOLD_REASON)
+    } else if protected {
+        Some(copy::CAPTURE_HOLD_REASON)
+    } else {
+        None
+    };
     let review = clean_cut_reviews(input.clean_cuts, input.data.sessions).remove(&session.id);
     let (menu, can_rename, can_delete) = row_menu(
         session,
@@ -968,7 +992,8 @@ fn row_view(
         file,
         poster,
         selected: selected.contains(&session.id),
-        selectable: !protected && !live && !locked,
+        selectable,
+        hold,
         active: active == Some(session.id.as_str()),
         revealed: input.ui.revealed.as_deref() == Some(session.id.as_str()),
         play_reason: if live {
@@ -984,6 +1009,8 @@ fn row_view(
         can_rename,
         can_delete,
         clean_cut: active_cut.map(|job| clean_cut_chip(job, capture, input.clean_cut)),
+        noise_menu: cleanup.menu_action,
+        clean_cut_review: review,
         noise: cleanup.direct_label.is_some().then_some(cleanup),
     }
 }

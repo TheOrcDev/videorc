@@ -81,6 +81,40 @@ impl LibraryScreen {
             MenuId::Delete => self.ask_delete(vec![id], window, cx),
             MenuId::Play => self.external_recording(id, cx),
             MenuId::BuddyReport => cx.emit(OpenSidekickReport(id)),
+            // Sidekick → Clean cut: the card on this recording, or its
+            // finished cut's review (Electron's `openCleanCut`, origin
+            // Library).
+            MenuId::CleanCut => cx.emit(OpenSidekickCleanCut {
+                session_id: id,
+                review: None,
+            }),
+            MenuId::ReviewCleanCut => {
+                let review = self
+                    .view()
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.clean_cut_review);
+                if let Some(mode) = review {
+                    cx.emit(OpenSidekickCleanCut {
+                        session_id: id,
+                        review: Some(mode),
+                    });
+                }
+            }
+            // The same action as the row's own noise button; the menu adds
+            // Cancel and Show source.
+            MenuId::NoiseCleanup => {
+                let action = self
+                    .view()
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.noise_menu);
+                if let Some(action) = action {
+                    self.noise_action(&id, action, window, cx);
+                }
+            }
             MenuId::StreamManager => self.open_in_stream_manager(id, cx),
             MenuId::Markers => {
                 if let Some(session) = self
@@ -104,7 +138,7 @@ impl LibraryScreen {
                             if reveal {
                                 cx.reveal_path(&path)
                             } else {
-                                cx.open_with_system(&path)
+                                crate::app::menus::open_path_or_capture(&path, cx)
                             }
                         }
                         Err(_) => this.message = Some("Couldn't open the recording.".into()),
@@ -166,7 +200,6 @@ impl LibraryScreen {
                     cx,
                 );
             }
-            _ => {}
         }
         cx.notify();
     }
@@ -178,7 +211,7 @@ impl LibraryScreen {
         self.task(
             async move { files.path(&id).await },
             |this, result, cx| match result {
-                Ok(path) => cx.open_with_system(&path),
+                Ok(path) => crate::app::menus::open_path_or_capture(&path, cx),
                 Err(_) => this.message = Some("Couldn't open the recording.".into()),
             },
             cx,
@@ -226,7 +259,7 @@ impl LibraryScreen {
         self.delete_dialog.close(window, cx);
         let core = self.core.clone();
         let targets = ids.clone();
-        self.task(async move {core.delete(&targets).await.map_err(|_|"Couldn't move all the recordings to the Trash. The remaining files are still in Library.".into())},move |this,result,_| {for id in ids{this.busy.remove(&id);} this.ui.delete=None;this.ui.selection.selected.clear();this.message=result.err();},cx);
+        self.task(async move {core.delete(&targets).await.map_err(|_|format!("Couldn't move all the recordings to the {}. The remaining files are still in Library.", copy::trash_name()))},move |this,result,_| {for id in ids{this.busy.remove(&id);} this.ui.delete=None;this.ui.selection.selected.clear();this.message=result.err();},cx);
     }
     pub(super) fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rename) = self.ui.rename.as_ref() else {

@@ -868,7 +868,7 @@ pub fn render_community(
     // past streams being read (with their progress) and the remember offer.
     let mut summary = PanelSection::new("sidekick-your-community")
         .title(YOUR_COMMUNITY)
-        .description(community::community_header_line(state.summary.as_ref()));
+        .description_text(community::community_header_line(state.summary.as_ref()));
     if let (Some(backfill), Some(counts)) = (
         community::backfill_line(state.summary.as_ref()),
         state.summary.as_ref(),
@@ -932,7 +932,7 @@ pub fn render_community(
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(foreground)
-                        .child(person.name.clone())
+                        .child(videorc_kit::label::static_text(person.name.clone()))
                         .into_any_element(),
                 ]
             };
@@ -943,7 +943,12 @@ pub fn render_community(
                 .items_center()
                 .gap(px(6.))
                 .children(account(&suggestion.account_a, "a"))
-                .child(div().flex_none().text_color(muted).child(AND))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(muted)
+                        .child(videorc_kit::label::static_text(AND)),
+                )
                 .children(account(&suggestion.account_b, "b"))
                 .when(suggestion.reason == "link-cancelled", |names| {
                     names.child(Badge::new(LINK_CANCELLED).variant(BadgeVariant::Outline))
@@ -1017,7 +1022,7 @@ pub fn render_community(
         }
         PanelSection::new("sidekick-links")
             .title(LINKS_NEED_YOU)
-            .description(LINKS_DESCRIPTION)
+            .description_text(LINKS_DESCRIPTION)
             .child(list)
     });
 
@@ -1142,7 +1147,7 @@ pub fn render_community(
 
     let people = PanelSection::new("sidekick-people")
         .title(PEOPLE)
-        .description(PEOPLE_DESCRIPTION)
+        .description_text(PEOPLE_DESCRIPTION)
         .last(true)
         .child(
             div()
@@ -1197,13 +1202,15 @@ pub fn render_community(
     };
     let premium = PanelSection::new("sidekick-community-premium")
         .title(PREMIUM)
-        .description(PREMIUM_DESCRIPTION)
+        .description_text(PREMIUM_DESCRIPTION)
         .children(lock)
         .child(
             SettingsGroup::new()
                 .row(
                     SettingsRow::new("sidekick-remembers", SIDEKICK_REMEMBERS)
-                        .description(SIDEKICK_REMEMBERS_DESCRIPTION)
+                        .description(videorc_kit::label::static_text(
+                            SIDEKICK_REMEMBERS_DESCRIPTION,
+                        ))
                         .child(with_reason(
                             "sidekick-remembers-reason",
                             remember_reason,
@@ -1226,7 +1233,7 @@ pub fn render_community(
                 )
                 .row(
                     SettingsRow::new("community-sync", COMMUNITY_SYNC)
-                        .description(COMMUNITY_SYNC_DESCRIPTION)
+                        .description(videorc_kit::label::static_text(COMMUNITY_SYNC_DESCRIPTION))
                         .child(with_reason(
                             "community-sync-reason",
                             Some(if entitled {
@@ -1246,7 +1253,7 @@ pub fn render_community(
     // Import… with Forget everyone… at the far end.
     let data = PanelSection::new("sidekick-your-data")
         .title(YOUR_DATA)
-        .description(YOUR_DATA_DESCRIPTION)
+        .description_text(YOUR_DATA_DESCRIPTION)
         .child(
             div()
                 .flex()
@@ -1261,7 +1268,7 @@ pub fn render_community(
                             div()
                                 .type_scale(text::META)
                                 .text_color(muted)
-                                .child(DISCLOSURE_LEAD),
+                                .child(videorc_kit::label::static_text(DISCLOSURE_LEAD)),
                         )
                         .child(
                             div()
@@ -1271,7 +1278,7 @@ pub fn render_community(
                                 .py(px(8.))
                                 .type_scale(text::META)
                                 .text_color(foreground)
-                                .child(COMMUNITY_DISCLOSURE_LINE),
+                                .child(videorc_kit::label::static_text(COMMUNITY_DISCLOSURE_LINE)),
                         )
                         .child(
                             div().flex().child(
@@ -1358,7 +1365,7 @@ fn remember_offer(cx: &mut Context<SidekickScreen>) -> AnyElement {
     let entity = cx.entity();
     Alert::new("community-remember-offer")
         .title(REMEMBER_OFFER_TITLE)
-        .description(REMEMBER_OFFER_DESCRIPTION)
+        .description(videorc_kit::label::static_text(REMEMBER_OFFER_DESCRIPTION))
         .action(
             div()
                 .flex()
@@ -1456,7 +1463,7 @@ fn render_settings_section(
 
     PanelSection::new("sidekick-community-settings")
         .title(COMMUNITY_SETTINGS)
-        .description(COMMUNITY_SETTINGS_DESCRIPTION)
+        .description_text(COMMUNITY_SETTINGS_DESCRIPTION)
         .child(
             div()
                 .flex()
@@ -1466,7 +1473,9 @@ fn render_settings_section(
                     SettingsGroup::new()
                         .row(
                             SettingsRow::new("community-remember", REMEMBER_COMMUNITY)
-                                .description(REMEMBER_COMMUNITY_DESCRIPTION)
+                                .description(videorc_kit::label::static_text(
+                                    REMEMBER_COMMUNITY_DESCRIPTION,
+                                ))
                                 .child(
                                     Switch::new("community-remember")
                                         .accessibility_label(REMEMBER_COMMUNITY)
@@ -1486,7 +1495,9 @@ fn render_settings_section(
                         )
                         .row(
                             SettingsRow::new("community-welcome", WELCOME_REGULARS)
-                                .description(WELCOME_REGULARS_DESCRIPTION)
+                                .description(videorc_kit::label::static_text(
+                                    WELCOME_REGULARS_DESCRIPTION,
+                                ))
                                 .child(gated(
                                     "community-welcome-reason",
                                     off,
@@ -1511,7 +1522,9 @@ fn render_settings_section(
                         )
                         .row(
                             SettingsRow::new("community-milestones", MILESTONE_CARDS)
-                                .description(MILESTONE_CARDS_DESCRIPTION)
+                                .description(videorc_kit::label::static_text(
+                                    MILESTONE_CARDS_DESCRIPTION,
+                                ))
                                 .child(gated(
                                     "community-milestones-reason",
                                     off,
@@ -1531,7 +1544,9 @@ fn render_settings_section(
                         )
                         .row(
                             SettingsRow::new("community-regular-after", REGULAR_AFTER)
-                                .description(REGULAR_AFTER_DESCRIPTION)
+                                .description(videorc_kit::label::static_text(
+                                    REGULAR_AFTER_DESCRIPTION,
+                                ))
                                 .child(gated("community-regular-after-reason", off, regular_after)),
                         ),
                 )
@@ -1615,7 +1630,7 @@ fn card_label(label: &'static str, subtle: Hsla) -> impl IntoElement {
     div()
         .type_scale(text::LABEL)
         .text_color(subtle)
-        .child(label)
+        .child(videorc_kit::label::static_text(label))
 }
 
 fn render_person_card(
@@ -1661,7 +1676,7 @@ fn render_person_card(
                     AlertVariant::Destructive
                 })
                 .title(error.title.clone())
-                .description(error.description.clone()),
+                .description(videorc_kit::label::static_text(error.description.clone())),
         );
     }
 
@@ -1670,7 +1685,7 @@ fn render_person_card(
         div()
             .min_w(px(0.))
             .type_scale(text::SECTION)
-            .child(name.clone()),
+            .child(videorc_kit::label::static_text(name.clone())),
     );
     if person.regular {
         name_line = name_line.child(Badge::new(REGULAR).variant(BadgeVariant::Outline));
@@ -1685,12 +1700,9 @@ fn render_person_card(
         .min_w(px(0.))
         .child(name_line);
     if linked {
-        header = header.child(
-            div()
-                .type_scale(text::META)
-                .text_color(muted)
-                .child(linked_line(person.accounts.len())),
-        );
+        header = header.child(div().type_scale(text::META).text_color(muted).child(
+            videorc_kit::label::static_text(linked_line(person.accounts.len())),
+        ));
     }
     // `Avatar size="lg"` beside the name, 10 px apart (`gap-2.5`).
     body = body.child(
@@ -1707,15 +1719,18 @@ fn render_person_card(
     if !person.accounts.is_empty() {
         let mut accounts = div().flex().flex_col().gap(px(2.));
         for account in &person.accounts {
-            let mut row =
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_h(px(24.))
-                    .child(div().min_w(px(0.)).flex_1().type_scale(text::META).child(
-                        account_label(&account.platform, account.handle.as_deref(), &account.name),
-                    ));
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_h(px(24.))
+                .child(div().min_w(px(0.)).flex_1().type_scale(text::META).child(
+                    videorc_kit::label::static_text(account_label(
+                        &account.platform,
+                        account.handle.as_deref(),
+                        &account.name,
+                    )),
+                ));
             if linked {
                 let key = account.account_key.clone();
                 row = row.child(
@@ -1739,17 +1754,18 @@ fn render_person_card(
         body = body.child(accounts);
     }
 
-    let mut lines = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(div().type_scale(text::META).text_color(muted).child(stats));
+    let mut lines = div().flex().flex_col().gap(px(2.)).child(
+        div()
+            .type_scale(text::META)
+            .text_color(muted)
+            .child(videorc_kit::label::static_text(stats)),
+    );
     if let Some(support) = support {
         lines = lines.child(
             div()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(support),
+                .child(videorc_kit::label::static_text(support)),
         );
     }
     body = body.child(lines);
@@ -1773,13 +1789,12 @@ fn render_person_card(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .type_scale(text::META)
-                        .child(format!("{} — {}", other.name, suggestion.reason)),
-                )
+                .child(div().min_w(px(0.)).flex_1().type_scale(text::META).child(
+                    videorc_kit::label::static_text(format!(
+                        "{} — {}",
+                        other.name, suggestion.reason
+                    )),
+                ))
                 .child(
                     Button::new(format!("card-accept-{key}"))
                         .variant(ButtonVariant::Outline)
@@ -1815,12 +1830,9 @@ fn render_person_card(
                 .title(BUDDY_REMEMBERS_LOCK_REASON),
         );
     } else if person.memories.is_empty() {
-        memories = memories.child(
-            div()
-                .type_scale(text::META)
-                .text_color(muted)
-                .child(nothing_remembered_line(&name)),
-        );
+        memories = memories.child(div().type_scale(text::META).text_color(muted).child(
+            videorc_kit::label::static_text(nothing_remembered_line(&name)),
+        ));
     } else {
         for memory in &person.memories {
             let target = memory.clone();
@@ -1836,7 +1848,7 @@ fn render_person_card(
                             .min_w(px(0.))
                             .flex_1()
                             .type_scale(text::META)
-                            .child(memory.text.clone()),
+                            .child(videorc_kit::label::static_text(memory.text.clone())),
                     )
                     .child(
                         Button::new(format!("forget-memory-{}", memory.id))
@@ -1940,7 +1952,7 @@ fn render_person_card(
             div()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(X_SELF_LINK_REASON),
+                .child(videorc_kit::label::static_text(X_SELF_LINK_REASON)),
         );
     } else {
         actions = actions.child(

@@ -842,6 +842,25 @@ pub struct BackendProcess {
     exit_status: Option<ExitStatus>,
 }
 
+/// `CREATE_NO_WINDOW`: a console program the app starts gets no console
+/// window. The shipped app is a GUI-subsystem binary (W199), so Windows would
+/// otherwise open a console window for each console child it starts (the
+/// backend, `taskkill`, `tasklist`, PowerShell). Piped stdio still works, and
+/// the backend's own console children (FFmpeg) share its hidden console.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Starts a console child of the app with no console window on Windows
+/// ([`CREATE_NO_WINDOW`]); nothing elsewhere.
+pub fn hide_console_window(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn backend_command(launch: &BackendLaunch, ownership_token: &str) -> Result<Command> {
     std::fs::create_dir_all(&launch.data_dir)
         .with_context(|| format!("could not create {}", launch.data_dir.display()))?;
@@ -856,6 +875,8 @@ fn backend_command(launch: &BackendLaunch, ownership_token: &str) -> Result<Comm
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if STRIPPED_ENV.contains(&name_text.as_ref())
@@ -1423,7 +1444,7 @@ pub fn signal_pids(pids: impl IntoIterator<Item = u32>, signal: Signal) {
             // Windows has no graceful signal: both collapse into one hard
             // kill of that exact PID (Electron's Node does the same).
             let _ = signal;
-            let _ = std::process::Command::new("taskkill")
+            let _ = hide_console_window(&mut std::process::Command::new("taskkill"))
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1446,7 +1467,7 @@ pub fn process_is_alive(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        std::process::Command::new("tasklist")
+        hide_console_window(&mut std::process::Command::new("tasklist"))
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
             .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))

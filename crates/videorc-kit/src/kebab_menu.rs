@@ -249,6 +249,13 @@ impl RenderOnce for KebabMenu {
             .size(ButtonSize::Icon)
             .disabled(self.disabled)
             .accessibility_label(self.label)
+            // The menu opens on the press the popover hears, not on a click,
+            // so with no click listener the button's accessibility node had
+            // no default action: VoiceOver's "press" and Narrator's Invoke
+            // found nothing to do (Videorc #2786, #2542). An empty listener
+            // gives the node its Click action; GPUI answers that action with
+            // a pointer press at the button, which is what opens the menu.
+            .on_click(|_, _, _| {})
             .child(glyph);
         if let Some(appearance) = self.appearance {
             trigger = trigger.appearance(appearance);

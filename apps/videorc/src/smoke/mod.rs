@@ -8,8 +8,9 @@
 //!
 //! - [`UiThread`]: one hop from the server's tokio task to GPUI's
 //!   foreground, where every window command runs.
-//! - [`driver`]: `ui-tree`, `ui-find`, `ui-click`, `ui-focus`, `ui-type`, `ui-key`,
-//!   `ui-scroll`, `ui-set-value`, `ui-appearance`, `ui-toast` and
+//! - [`driver`]: `ui-tree`, `ui-find`, `ui-click`, `ui-drag`, `ui-focus`,
+//!   `ui-hover`, `ui-type`, `ui-key`, `ui-scroll`, `ui-set-value`,
+//!   `ui-appearance`, `ui-toast` and
 //!   `resize-window` over each window's AccessKit tree.
 //! - [`windows`]: the Notes and Stream Manager windows' commands and
 //!   `raise-window`.
@@ -42,6 +43,8 @@
 pub mod activate;
 pub mod capture;
 pub mod driver;
+#[cfg(test)]
+mod kit_accessibility_tests;
 pub mod obs_import;
 mod preview_drain;
 pub mod runtime_info;
@@ -148,6 +151,14 @@ pub trait ShellSmoke: 'static {
     /// Destinations -> Upcoming parity verification (`P842`, `P844`, `P846`-`P859`).
     #[cfg(debug_assertions)]
     fn destinations_upcoming_parity_seed(
+        &self,
+        params: &serde_json::Map<String, Value>,
+        cx: &mut App,
+    ) -> Result<Value, String>;
+    /// Debug-only parity seed (`health-alerts-parity-seed`) for Health's
+    /// Alerts group (`P082`): fake `watchdog-*` events for the log's session.
+    #[cfg(debug_assertions)]
+    fn health_alerts_parity_seed(
         &self,
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
@@ -277,6 +288,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
+            || (cfg!(debug_assertions) && command == "health-alerts-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -391,6 +403,13 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "health-alerts-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| shell(cx)?.health_alerts_parity_seed(&params, cx))
                     .await?;
             }
             #[cfg(debug_assertions)]

@@ -74,6 +74,32 @@ pub struct OpenLibrarySession(pub String);
 
 impl EventEmitter<OpenLibrarySession> for SidekickScreen {}
 
+/// Electron's `CleanCutFocus` with origin Library (`app-shell.tsx`'s
+/// `cleanCutRequest`): the Library's ⋯ menu asked for Clean cut on this
+/// recording, so a review of it goes back to the Library
+/// (`clean-cut-card.tsx:264`). Picking another recording in the card keeps
+/// it (that recording's reviews just don't go back); any other way to a
+/// page, a Sidekick report, or a Library row opening drops it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryFocus(Option<String>);
+
+impl LibraryFocus {
+    /// The Library's ⋯ → Make a clean cut… / Review clean cut.
+    pub fn ask(&mut self, session_id: &str) {
+        self.0 = Some(session_id.to_string());
+    }
+
+    /// `setCleanCutRequest(null)`.
+    pub fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    /// A review of `source_session_id` opened now goes back to the Library.
+    pub fn returns_to_library(&self, source_session_id: &str) -> bool {
+        self.0.as_deref() == Some(source_session_id)
+    }
+}
+
 pub struct CleanCutState {
     pub jobs: Vec<CleanCutJob>,
     /// Until the jobs are listed, a recording that already has its cut
@@ -93,6 +119,9 @@ pub struct CleanCutState {
     /// `None` follows the newest recording, so the next one that ends takes
     /// its place.
     pub picked: Option<String>,
+    /// The recording the Library's ⋯ menu opened Clean cut on: its review
+    /// goes back there.
+    pub library_focus: LibraryFocus,
     pub pending: bool,
     /// What asked for cloud AI consent while the dialog is open.
     pub ask: Option<ConsentAsk>,
@@ -118,6 +147,7 @@ impl CleanCutState {
             mode: CleanCutMode::Clean,
             target_minutes: CONDENSED_DEFAULT_TARGET_MINUTES,
             picked: None,
+            library_focus: LibraryFocus::default(),
             pending: false,
             ask: None,
             consent: DialogHandle::new(false),
@@ -290,7 +320,7 @@ impl SidekickScreen {
                     }
                 }
                 if let Ok(Err(error)) = &result {
-                    screen.clean_cut_failed("clean-cut-start", view::RENDER_FAILED_TITLE, error);
+                    screen.clean_cut_failed(view::START_TOAST_ID, view::RENDER_FAILED_TITLE, error);
                 }
                 cx.notify();
             });
@@ -308,7 +338,8 @@ impl SidekickScreen {
             .id(id)
             .description(view::error_reason(error))
             .finish();
-        self.studio.post_notices(vec![NoticeCommand::Show(toast)]);
+        self.studio
+            .post_press_answers(vec![NoticeCommand::Show(toast)]);
     }
 
     /// Show in Finder / Show in Explorer: the cut copy's file.
@@ -441,10 +472,12 @@ fn auto_section(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(t.foreground))
-                .child(status.label),
+                .child(videorc_kit::label::static_text(status.label)),
         );
     if let Some(reason) = status.reason {
-        line = line.child(div().child("·")).child(div().child(reason));
+        line = line
+            .child(div().child("·"))
+            .child(div().child(videorc_kit::label::static_text(reason)));
     }
     if status.allow_cloud_ai {
         let entity = entity.clone();
@@ -485,7 +518,7 @@ fn auto_section(
         );
     let mut section = PanelSection::new("sidekick-clean-cut")
         .title(CLEAN_CUT_TITLE)
-        .description(CLEAN_CUT_DESCRIPTION)
+        .description_text(CLEAN_CUT_DESCRIPTION)
         .child(field);
     let minutes_left = card
         .signed_in
@@ -507,13 +540,13 @@ fn recordings_section(
     let state = card.state;
     let section = PanelSection::new("sidekick-clean-cut-recordings")
         .title(RECORDINGS)
-        .description(view::RECORDINGS_DESCRIPTION);
+        .description_text(view::RECORDINGS_DESCRIPTION);
     let Some(selected) = state.selected() else {
         return section.child(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(CLEAN_CUT_NO_RECORDINGS),
+                .child(videorc_kit::label::static_text(CLEAN_CUT_NO_RECORDINGS)),
         );
     };
     let chosen = selected_recording(card, selected, t, cx);
@@ -571,12 +604,9 @@ fn recording_list(
         );
     }
     if rows.is_empty() {
-        list = list.child(
-            div()
-                .type_scale(text::META)
-                .text_color(muted)
-                .child(view::no_recordings_match(&query)),
-        );
+        list = list.child(div().type_scale(text::META).text_color(muted).child(
+            videorc_kit::label::static_text(view::no_recordings_match(&query)),
+        ));
     } else {
         let mut group = GroupedList::new();
         let mut chosen = Some(chosen);
@@ -664,6 +694,7 @@ fn recording_row(
     let mut row = ListRow::new(format!("clean-cut-rec-{}", session.id), title)
         .icon(posters::frame(POSTER_WIDTH, POSTER_HEIGHT, t).child(posters::picture(poster, t)))
         .context(view::recording_facts(session))
+        .tabular_context()
         .auto_height(true)
         .py(RECORDING_ROW_PADDING_Y)
         .gap(RECORDING_ROW_GAP)
@@ -746,7 +777,8 @@ fn selected_recording(
             .accessibility_label(CONDENSED_LENGTH)
             .value(Some(state.target_minutes.to_string()));
         for minutes in CONDENSED_TARGET_MINUTES {
-            length = length.option(Segment::new(minutes.to_string(), format!("{minutes} min")));
+            length = length
+                .option(Segment::new(minutes.to_string(), format!("{minutes} min")).tabular_nums());
         }
         let mut target = div()
             .flex()
@@ -826,7 +858,9 @@ fn selected_recording(
             .description(
                 div()
                     .type_scale(text::META)
-                    .child(status.detail.clone().unwrap_or_default()),
+                    .child(videorc_kit::label::static_text(
+                        status.detail.clone().unwrap_or_default(),
+                    )),
             )
             .action(actions)
             .into_any_element()
@@ -981,7 +1015,7 @@ fn consent_dialog(
             div()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(format!("• {line}")),
+                .child(videorc_kit::label::static_text(format!("• {line}"))),
         );
     }
     Dialog::new(
@@ -1000,7 +1034,7 @@ fn consent_dialog(
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(CLEAN_CUT_CONSENT_ALSO),
+                    .child(videorc_kit::label::static_text(CLEAN_CUT_CONSENT_ALSO)),
             )
             .child(uses),
     )
@@ -1008,7 +1042,7 @@ fn consent_dialog(
         div()
             .type_scale(text::META)
             .text_color(muted)
-            .child(CLOUD_AI_KEEPS),
+            .child(videorc_kit::label::static_text(CLOUD_AI_KEEPS)),
     )
     .footer(
         Button::new("clean-cut-consent-not-now")
@@ -1031,4 +1065,31 @@ fn consent_dialog(
             }),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LibraryFocus;
+
+    /// W184 review: the Library's ask holds only for the recording it named,
+    /// survives picking another recording (`clean-cut-card.tsx:264` compares
+    /// at review time), and is gone once forgotten (any page opened, a
+    /// report, Back to Library), so a later review goes back to Clean cut.
+    #[test]
+    fn the_library_ask_names_one_recording_until_it_is_forgotten() {
+        let mut focus = LibraryFocus::default();
+        assert!(!focus.returns_to_library("rec-1"));
+        focus.ask("rec-1");
+        assert!(focus.returns_to_library("rec-1"));
+        // Another recording picked in the card: its review stays in Sidekick.
+        assert!(!focus.returns_to_library("rec-2"));
+        assert!(focus.returns_to_library("rec-1"));
+        // A newer Library ask replaces it.
+        focus.ask("rec-2");
+        assert!(!focus.returns_to_library("rec-1"));
+        assert!(focus.returns_to_library("rec-2"));
+        focus.forget();
+        assert!(!focus.returns_to_library("rec-2"));
+        assert_eq!(focus, LibraryFocus::default());
+    }
 }

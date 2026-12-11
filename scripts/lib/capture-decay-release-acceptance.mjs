@@ -81,6 +81,8 @@ const CAPTURE_DECAY_D3_SENSITIVE_EXACT_PATHS = new Set([
   '.github/workflows/promote-macos-capture-decay-d3.yml',
   '.github/workflows/release-macos.yml',
   'scripts/build-ffmpeg-macos.sh',
+  // Plan 255: libsrt ships inside the signed macOS bundle.
+  'scripts/build-libsrt-macos.sh',
   'scripts/patches/avfoundation-capture-clock.patch'
 ])
 const CAPTURE_DECAY_D3_SENSITIVE_PREFIXES = Object.freeze([
@@ -137,6 +139,7 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/lib/host-lock.mjs',
   'scripts/lib/process-group.mjs',
   'scripts/lib/smoke-env.mjs',
+  'scripts/lib/smoke-fixture-devices.mjs',
   'scripts/lib/av-sync-stimulus.mjs',
   'scripts/lib/beta-release-manifest.mjs',
   'scripts/lib/camera-extension-identifiers.mjs',

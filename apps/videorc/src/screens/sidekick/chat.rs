@@ -15,6 +15,7 @@ use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 use videorc_protocol::cohost::CohostAutoChat;
@@ -245,6 +246,7 @@ fn cooldown_field(
                         .flex_none()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
+                        .tabular_nums()
                         .child(format!("{} cooldown", chat::cooldown_label(seconds))),
                 ),
         )
@@ -376,7 +378,7 @@ pub fn render_chat(
                     theme,
                 )),
         )
-        .children(save_error_line(replies_error, theme));
+        .children(save_error_line(replies_error));
 
     let rules: Vec<String> = settings
         .and_then(|s| s.raw.get("rules"))
@@ -465,6 +467,7 @@ pub fn render_chat(
         div()
             .type_scale(text::META)
             .text_color(muted)
+            .tabular_nums()
             .child(format!("{}/{}", rules.len(), RULES_MAX))
             .into_any_element(),
     );
@@ -558,7 +561,7 @@ pub fn render_chat(
                     theme,
                 )),
         )
-        .children(save_error_line(moderation_error, theme));
+        .children(save_error_line(moderation_error));
 
     div()
         .flex()

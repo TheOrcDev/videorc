@@ -451,6 +451,9 @@ use crate::audio::{
     NativeAudioInputState, NativeAudioSource, VoiceFold, fold_interleaved_f32,
     fold_interleaved_f32_into,
 };
+use crate::microphone_reference::{
+    MicrophoneReference, ReferenceHearing, microphone_reference_window,
+};
 use crate::sound_mix::{SoundVoices, VoiceStart};
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -777,7 +780,7 @@ impl ProducerSource {
     /// Windows) for [`SystemAudioHandle::prepare`]. The bus never retires it
     /// for silence; it retires only when `failure` is filled or the receiver
     /// disconnects.
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
     pub fn system(
         device_id: String,
         device_name: String,
@@ -1544,13 +1547,27 @@ pub struct MicrophoneDenoiseSilencedEvent {
 pub(crate) const MICROPHONE_DENOISE_EPISODE_RECOVERY: Duration = Duration::from_secs(1);
 
 /// Issue 1064: captured microphone samples under this peak are digital
-/// silence (-80 dBFS: three 16-bit steps). A real room, however quiet, sits
-/// far above it; a 1-LSB DirectShow device sits 10 dB under it.
+/// silence (-80 dBFS: three 16-bit steps); a 1-LSB DirectShow device sits
+/// 10 dB under it. Most rooms sit far above it, but not every microphone: a
+/// Logitech C920 holds a quiet room at one or two steps through every path.
+/// On Windows the watchdog suppresses a report while WASAPI also hears a
+/// quiet floor (`microphone_reference`), but only once this microphone has
+/// carried real sound in the session ([`MICROPHONE_HEARD_SOUND`]).
 pub(crate) const MICROPHONE_SILENCE_FLOOR: f32 = 1.0e-4;
 /// How long the captured microphone stays under the floor before it is
 /// reported, and how long sound must stay above it before the report ends.
 pub(crate) const MICROPHONE_SILENCE_HOLD: Duration = Duration::from_secs(3);
 const MICROPHONE_SILENCE_RECOVERY_HOLD: Duration = Duration::from_millis(500);
+/// Q229 (owner: "mitigate"): how much real sound (captured frames above the
+/// floor, in eligible chunks, not necessarily in one run) a microphone must
+/// carry in this session before a quiet WASAPI reference may hide the silence
+/// report. Before that, faint hiss still warns, so a microphone muted at the
+/// source or turned to 0 % from the start is caught; true zeros always warn.
+const MICROPHONE_HEARD_SOUND: Duration = MICROPHONE_SILENCE_RECOVERY_HOLD;
+
+fn hold_frames(hold: Duration) -> u64 {
+    (hold.as_secs_f64() * f64::from(NATIVE_AUDIO_SAMPLE_RATE)).round() as u64
+}
 
 /// A silence verdict for one chunk of captured microphone PCM, with the length
 /// of the silent run it reports.
@@ -1584,14 +1601,36 @@ impl MicrophoneSilenceVerdict {
 pub(crate) struct MicrophoneSilenceWatchdog {
     /// Captured frames under the floor in the current run.
     silent_frames: u64,
+    /// Bus position of the first chunk of that run.
+    silent_start_frame: u64,
     /// Captured frames above the floor since the run, while reported silent.
     sounding_frames: u64,
     silent: bool,
+    /// The capture generation being judged (a switch is a new generation).
+    microphone: Option<u64>,
+    /// Captured frames above the floor that microphone has delivered in
+    /// eligible chunks this session ([`MICROPHONE_HEARD_SOUND`]).
+    heard_frames: u64,
 }
 
 impl MicrophoneSilenceWatchdog {
     pub(crate) fn is_silent(&self) -> bool {
         self.silent
+    }
+
+    /// The microphone now captured, by its generation (`None`: none or the
+    /// bus is draining). A different one has carried no sound yet; a mute
+    /// keeps the generation, so it keeps what was heard.
+    pub(crate) fn select_microphone(&mut self, generation: Option<u64>) {
+        if self.microphone != generation {
+            self.microphone = generation;
+            self.heard_frames = 0;
+        }
+    }
+
+    /// Whether this microphone has carried real sound in this session.
+    pub(crate) fn heard_sound(&self) -> bool {
+        self.heard_frames >= hold_frames(MICROPHONE_HEARD_SOUND)
     }
 
     /// The current run of silence, in milliseconds.
@@ -1600,25 +1639,43 @@ impl MicrophoneSilenceWatchdog {
     }
 
     /// One chunk: `peak` is its loudest captured sample and `captured_frames`
-    /// how many frames the device really delivered.
+    /// how many frames the device really delivered. `reference` is asked,
+    /// only when a run has held long enough to report, what WASAPI heard of
+    /// the same microphone since the run's first chunk on the bus timeline.
     pub(crate) fn observe(
         &mut self,
         peak: f32,
         captured_frames: u64,
         eligible: bool,
+        chunk_start_frame: u64,
+        reference: impl FnOnce(u64) -> ReferenceHearing,
     ) -> Option<MicrophoneSilenceVerdict> {
         if !eligible || captured_frames == 0 {
             self.silent_frames = 0;
             self.sounding_frames = 0;
             return None;
         }
-        let hold_frames = |hold: Duration| {
-            (hold.as_secs_f64() * f64::from(NATIVE_AUDIO_SAMPLE_RATE)).round() as u64
-        };
+        if peak >= MICROPHONE_SILENCE_FLOOR {
+            self.heard_frames = self.heard_frames.saturating_add(captured_frames);
+        }
         if peak < MICROPHONE_SILENCE_FLOOR {
+            if self.silent_frames == 0 {
+                self.silent_start_frame = chunk_start_frame;
+            }
             self.sounding_frames = 0;
             self.silent_frames += captured_frames;
             if !self.silent && self.silent_frames >= hold_frames(MICROPHONE_SILENCE_HOLD) {
+                // WASAPI heard nothing either: a quiet room, not a silent
+                // microphone, but only for a microphone that has already
+                // carried real sound this session (Q229); before that, faint
+                // hiss may be a microphone muted at the source. The run keeps
+                // counting and asks again with the next chunk, so sound the
+                // recording misses still raises it.
+                if self.heard_sound()
+                    && reference(self.silent_start_frame) == ReferenceHearing::Quiet
+                {
+                    return None;
+                }
                 self.silent = true;
                 return Some(MicrophoneSilenceVerdict::Silent {
                     silent_ms: self.silent_ms(),
@@ -1862,6 +1919,29 @@ fn handoff_budget(microphone_delay_frames: u64, playout_delay: Duration) -> Dura
                 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
         )
         + playout_delay
+}
+
+/// The reference follows microphone ownership even while watchdog sampling
+/// is ineligible. A muted microphone keeps its reader only for the same
+/// capture generation; a failed start is attempted once per generation.
+fn sync_microphone_reference<T>(
+    reference: &mut Option<(u64, Option<T>)>,
+    active_generation: Option<u64>,
+    eligible: bool,
+    start: impl FnOnce() -> Option<T>,
+) {
+    if reference
+        .as_ref()
+        .is_some_and(|(generation, _)| Some(*generation) != active_generation)
+    {
+        *reference = None;
+    }
+    if reference.is_none()
+        && eligible
+        && let Some(generation) = active_generation
+    {
+        *reference = Some((generation, start()));
+    }
 }
 
 enum HandoffPurpose {
@@ -2548,28 +2628,15 @@ impl AudioSwitchHandle {
                 .map_err(|_| {
                     anyhow::anyhow!("Previous microphone release was not acknowledged.")
                 })??;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            for mut receipt in receipts {
-                loop {
-                    self.ensure_switch_current(&request, &coordinator, &cancelled)?;
-                    match *receipt.borrow() {
-                        ProducerCompletion::Closed => break,
-                        ProducerCompletion::Panicked => anyhow::bail!(
-                            "Previous microphone owner failed during cleanup; capture remains unavailable."
-                        ),
-                        ProducerCompletion::Running => {}
-                    }
-                    tokio::select! {
-                        changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
-                        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                    }
-                }
-            }
+            self.wait_for_retired_close(&request, &coordinator, &cancelled, receipts)
+                .await?;
         }
         let prepared = match request.device_id.clone() {
             None => Ok(None),
-            Some(id) => open(id).await.map(Some),
+            Some(id) => self
+                .open_after_retired_close(&request, &coordinator, &cancelled, &mut open, id)
+                .await
+                .map(Some),
         };
         self.ensure_switch_current(&request, &coordinator, &cancelled)?;
         let result = match prepared {
@@ -2625,6 +2692,83 @@ impl AudioSwitchHandle {
                 "{target_failure} Restoring the previous microphone also failed: {error}"
             )),
         }
+    }
+
+    /// Opens the switch target. A committed switch acknowledges before the
+    /// microphone it replaced has closed: that owner releases its pool slot
+    /// on its own thread a little later. A further switch in that window
+    /// (A to B, then straight on to C) found both slots taken and failed with
+    /// "still opening or closing" although only this session's own retired
+    /// microphone was closing. When the pool is full, wait for the completion
+    /// receipts of this session's retired microphones still closing (the
+    /// owner frees its slot before it reports Closed) and always open once
+    /// more: a retired owner may have closed between the busy open and the
+    /// receipt check, leaving nothing to wait for but a free slot. A second
+    /// busy open (a quarantined owner, another session) fails as is.
+    async fn open_after_retired_close<F, Fut>(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        open: &mut F,
+        id: String,
+    ) -> anyhow::Result<ManagedProducer>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<ManagedProducer>>,
+    {
+        match open(id.clone()).await {
+            Err(error) if error.is::<ProducerPoolBusy>() => {
+                let closing = self.closing_retired_microphones();
+                self.wait_for_retired_close(request, coordinator, cancelled, closing)
+                    .await?;
+                open(id).await
+            }
+            opened => opened,
+        }
+    }
+
+    /// Completion receipts of the microphones this session retired that are
+    /// still closing.
+    fn closing_retired_microphones(&self) -> Vec<tokio::sync::watch::Receiver<ProducerCompletion>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retiring
+            .iter()
+            .filter(|(_, completion)| *completion.borrow() == ProducerCompletion::Running)
+            .map(|(_, completion)| completion.clone())
+            .collect()
+    }
+
+    /// Waits up to 5 s for each retired microphone owner to report Closed,
+    /// giving up at once if the switch is cancelled or superseded.
+    async fn wait_for_retired_close(
+        &self,
+        request: &crate::live_source_switch::SourceSwitchParams,
+        coordinator: &Arc<std::sync::Mutex<crate::live_source_switch::SourceSwitchCoordinator>>,
+        cancelled: &AtomicBool,
+        receipts: Vec<tokio::sync::watch::Receiver<ProducerCompletion>>,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut receipt in receipts {
+            loop {
+                self.ensure_switch_current(request, coordinator, cancelled)?;
+                match *receipt.borrow() {
+                    ProducerCompletion::Closed => break,
+                    ProducerCompletion::Panicked => anyhow::bail!(
+                        "Previous microphone owner failed during cleanup; capture remains unavailable."
+                    ),
+                    ProducerCompletion::Running => {}
+                }
+                tokio::select! {
+                    changed = receipt.changed() => { changed.map_err(|_| anyhow::anyhow!("Previous microphone cleanup receipt closed unexpectedly."))?; },
+                    _ = tokio::time::sleep_until(deadline) => anyhow::bail!("Previous microphone did not close within 5s; its owner remains quarantined."),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_switch_current(
@@ -3629,6 +3773,25 @@ impl MixWindowTrace {
         } else {
             self.excluded_writes += 1;
         }
+    }
+
+    /// Frames of the window the bus wrote as silence because the FIFO held
+    /// that chunk's write for 100 ms (`stale_written`), or `None` while a
+    /// write in the window is untraced or the bus has not written past it.
+    fn stale_written_frames(&self) -> Option<u64> {
+        if self.omitted_writes > 0 || !self.write_successor {
+            return None;
+        }
+        let (from, to) = self.window;
+        Some(
+            self.writes
+                .iter()
+                .filter_map(|(_, write)| {
+                    let stale = write.stale_from_frame?;
+                    Some(write.after.cursor.min(to).saturating_sub(stale.max(from)))
+                })
+                .sum(),
+        )
     }
 
     // Called only after bus.finish(), borrowing the original finished PCM.
@@ -5855,6 +6018,20 @@ fn cancel_drain_observation(observe: &mut Option<OutputObservation>) {
     }
 }
 
+/// Retires a microphone owner: it closes on its own thread and holds its
+/// pool slot until then. Its receipt goes to `retiring`, so the next switch
+/// waits for it, and to the bus's retired list.
+fn retire_microphone(
+    owner: ManagedProducer,
+    retiring: &mut Vec<(String, tokio::sync::watch::Receiver<ProducerCompletion>)>,
+    retired: &mut Vec<CompletionTicket>,
+) {
+    let id = owner.device_id.clone();
+    let completion = owner.retire();
+    retiring.push((id, completion.state.clone()));
+    retired.push(completion);
+}
+
 fn retire_draining_sources(
     producer: &mut Option<ManagedProducer>,
     receiver: &mut Option<mpsc::Receiver<AudioFrame>>,
@@ -5864,14 +6041,8 @@ fn retire_draining_sources(
     retired: &mut Vec<CompletionTicket>,
 ) {
     let mut retire = |owner: ManagedProducer| {
-        let id = owner.device_id.clone();
-        let completion = owner.retire();
-        shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retiring
-            .push((id, completion.state.clone()));
-        retired.push(completion);
+        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+        retire_microphone(owner, &mut shared.retiring, retired);
     };
     // A silent drain ends capture here; a carried microphone (#1068) leaves
     // with its receiver for the next session instead.
@@ -5941,8 +6112,10 @@ fn run_bus_owned(
     // Plan 189: the soundboard's voices. Idle, they render nothing and the
     // chunk takes the same microphone-only path.
     let mut sound_voices = SoundVoices::new();
-    // Issue 1064: digital silence from a live microphone, across chunks.
+    // Issue 1064: digital silence from a live microphone, across chunks, and
+    // what WASAPI hears of the same microphone (Windows), per generation.
     let mut silence_watchdog = MicrophoneSilenceWatchdog::default();
+    let mut microphone_reference = None;
     let system_stats = shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6178,10 +6351,7 @@ fn run_bus_owned(
                     let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                     shared.owner_present = false;
                     if let Some(old) = producer.take() {
-                        let id = old.device_id.clone();
-                        let completion = old.retire();
-                        shared.retiring.push((id, completion.state.clone()));
-                        retired.push(completion);
+                        retire_microphone(old, &mut shared.retiring, retired);
                     }
                     stats.mark_source_lost_at(Instant::now());
                 }
@@ -6314,17 +6484,13 @@ fn run_bus_owned(
                 HandoffAction::Cancel => {
                     let mut handoff = pending.take().expect("pending handoff");
                     ramp_in = handoff.old_ramped_down;
-                    if draining.load(Ordering::Acquire)
-                        && let Some(owner) = handoff.command.candidate.take()
-                    {
-                        let id = owner.device_id.clone();
-                        let completion = owner.retire();
-                        shared
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .retiring
-                            .push((id, completion.state.clone()));
-                        retired.push(completion);
+                    // A cancelled candidate closes on its own thread like a
+                    // replaced microphone, holding its pool slot until then.
+                    // Its receipt goes to `retiring` so the next switch waits
+                    // for it instead of failing "still opening or closing".
+                    if let Some(owner) = handoff.command.candidate.take() {
+                        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        retire_microphone(owner, &mut shared.retiring, retired);
                     }
                     let _ = handoff.command.acknowledgement.send(Err(anyhow::anyhow!("The prepared microphone became unavailable or the source change was cancelled before cutover.")));
                 }
@@ -6353,6 +6519,11 @@ fn run_bus_owned(
                         });
                     if let Err(error) = validated {
                         ramp_in = handoff.old_ramped_down;
+                        // A superseded candidate closes like a cancelled one.
+                        if let Some(owner) = handoff.command.candidate.take() {
+                            let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            retire_microphone(owner, &mut shared.retiring, retired);
+                        }
                         let _ = handoff
                             .command
                             .acknowledgement
@@ -6361,10 +6532,7 @@ fn run_bus_owned(
                         let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                         if draining.load(Ordering::Acquire) {
                             if let Some(owner) = handoff.command.candidate.take() {
-                                let id = owner.device_id.clone();
-                                let completion = owner.retire();
-                                shared.retiring.push((id, completion.state.clone()));
-                                retired.push(completion);
+                                retire_microphone(owner, &mut shared.retiring, retired);
                             }
                             let _ = handoff.command.acknowledgement.send(Err(anyhow::anyhow!(
                                 "Session audio is draining after Stop."
@@ -6387,10 +6555,7 @@ fn run_bus_owned(
                             *completion.borrow() != ProducerCompletion::Closed
                         });
                         if let Some(old) = producer.take() {
-                            let id = old.device_id.clone();
-                            let completion = old.retire();
-                            shared.retiring.push((id, completion.state.clone()));
-                            retired.push(completion);
+                            retire_microphone(old, &mut shared.retiring, retired);
                         }
                         *producer = handoff.command.candidate.take();
                         *receiver = producer
@@ -6598,13 +6763,48 @@ fn run_bus_owned(
         // the rest.
         {
             let (peak, captured_frames) = captured_peak(&raw);
-            let eligible = producer.is_some()
+            let active_generation =
+                (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
+            let eligible = active_generation.is_some()
                 && !ramp_in
                 && !ramp_old
-                && !draining.load(Ordering::Acquire)
                 && !settings.load().muted
                 && stats.input_state() == NativeAudioInputState::Live;
-            if let Some(verdict) = silence_watchdog.observe(peak, captured_frames, eligible) {
+            sync_microphone_reference(
+                &mut microphone_reference,
+                active_generation,
+                eligible,
+                || {
+                    let device_name = shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .status
+                        .device_name
+                        .clone();
+                    MicrophoneReference::start(&device_name)
+                },
+            );
+            let reference = |run_start_frame| {
+                let Some(reference) = microphone_reference
+                    .as_ref()
+                    .and_then(|(_, reference)| reference.as_ref())
+                else {
+                    return ReferenceHearing::Unknown;
+                };
+                microphone_reference_window(
+                    epoch,
+                    run_start_frame,
+                    start,
+                    timing.microphone_delay_frames,
+                )
+                .map_or(ReferenceHearing::Unknown, |window| {
+                    reference.hearing(Instant::now(), window)
+                })
+            };
+            silence_watchdog.select_microphone(active_generation);
+            if let Some(verdict) =
+                silence_watchdog.observe(peak, captured_frames, eligible, start, reference)
+            {
                 let after_ms =
                     (stats.recording_window_elapsed_secs().unwrap_or_default() * 1_000.0) as u64;
                 let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -7644,23 +7844,264 @@ fn write_rendered_chunk(
 mod tests {
     use super::{
         MICROPHONE_SILENCE_FLOOR, MICROPHONE_SILENCE_HOLD, MicrophoneSilenceVerdict,
-        MicrophoneSilenceWatchdog,
+        MicrophoneSilenceWatchdog, ReferenceHearing,
     };
 
     /// Feeds the watchdog `seconds` of eligible chunks at `peak`, returning
-    /// the verdicts it raised.
+    /// the verdicts it raised. No reference answers, as off Windows.
     fn feed(
         watchdog: &mut MicrophoneSilenceWatchdog,
         peak: f32,
         seconds: f64,
         eligible: bool,
     ) -> Vec<MicrophoneSilenceVerdict> {
+        feed_hearing(watchdog, peak, seconds, eligible, ReferenceHearing::Unknown)
+    }
+
+    /// [`feed`] with WASAPI's reference answering `hearing` throughout.
+    fn feed_hearing(
+        watchdog: &mut MicrophoneSilenceWatchdog,
+        peak: f32,
+        seconds: f64,
+        eligible: bool,
+        hearing: ReferenceHearing,
+    ) -> Vec<MicrophoneSilenceVerdict> {
         let chunks = (seconds * f64::from(super::NATIVE_AUDIO_SAMPLE_RATE)
             / super::CHUNK_FRAMES as f64)
             .round() as usize;
         (0..chunks)
-            .filter_map(|_| watchdog.observe(peak, super::CHUNK_FRAMES as u64, eligible))
+            .filter_map(|chunk| {
+                let frames = super::CHUNK_FRAMES as u64;
+                watchdog.observe(peak, frames, eligible, chunk as u64 * frames, |_| hearing)
+            })
             .collect()
+    }
+
+    #[test]
+    fn a_muted_microphone_swap_drops_the_old_reader_before_unmute() {
+        use super::sync_microphone_reference;
+        use std::sync::Arc;
+
+        let mut reference = None;
+        let reader = Arc::new(());
+        let retired = Arc::downgrade(&reader);
+        sync_microphone_reference(&mut reference, Some(1), true, || Some(reader));
+        sync_microphone_reference(&mut reference, Some(1), false, || panic!("still owns A"));
+        assert!(retired.upgrade().is_some());
+
+        sync_microphone_reference(&mut reference, Some(2), false, || panic!("B is muted"));
+        assert!(retired.upgrade().is_none());
+        assert!(reference.is_none());
+
+        sync_microphone_reference(&mut reference, Some(2), true, || Some(Arc::new(())));
+        assert_eq!(
+            reference.as_ref().map(|(generation, _)| *generation),
+            Some(2)
+        );
+        sync_microphone_reference(&mut reference, None, false, || panic!("bus stopped"));
+        assert!(reference.is_none());
+    }
+
+    /// A C920 in a quiet room sits at one 16-bit step through DirectShow and
+    /// WASAPI alike: no report while WASAPI hears nothing either. Sound only
+    /// WASAPI hears is reported at once, with the whole run's length; no
+    /// answer from WASAPI judges as before.
+    #[test]
+    fn silence_watchdog_asks_wasapi_before_calling_a_quiet_room_silent() {
+        let lsb = 1.0 / 32_768.0;
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        // The microphone has carried the room this session (Q229).
+        assert!(feed(&mut watchdog, 0.01, 1.0, true).is_empty());
+        assert!(feed_hearing(&mut watchdog, lsb, 30.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(!watchdog.is_silent());
+        // WASAPI hears a word the recording does not: reported, once.
+        let verdicts = feed_hearing(&mut watchdog, lsb, 0.1, true, ReferenceHearing::Sound);
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        assert!(matches!(
+            verdicts[0],
+            MicrophoneSilenceVerdict::Silent { silent_ms } if silent_ms >= 30_000
+        ));
+        assert!(watchdog.is_silent());
+        // A quiet room after the report keeps it: only captured sound ends it.
+        assert!(feed_hearing(&mut watchdog, lsb, 5.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(watchdog.is_silent());
+        assert_eq!(feed(&mut watchdog, 0.01, 0.6, true).len(), 1);
+        assert!(!watchdog.is_silent());
+        // A mute switch (exact zeros through WASAPI too) is reported after
+        // the usual hold: it is the silence the report names.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        assert_eq!(
+            feed_hearing(&mut watchdog, 0.0, 3.2, true, ReferenceHearing::Zero).len(),
+            1
+        );
+        assert!(watchdog.is_silent());
+        // A reference that stopped answering leaves the watchdog to judge
+        // alone, after the usual hold.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        let hold = MICROPHONE_SILENCE_HOLD.as_secs_f64();
+        assert!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold - 0.1,
+                true,
+                ReferenceHearing::Unknown
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            feed_hearing(&mut watchdog, lsb, 0.2, true, ReferenceHearing::Unknown).len(),
+            1
+        );
+        // The reference is only asked once a run could be reported.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        let mut asked = 0;
+        for chunk in 0..10 {
+            let frames = super::CHUNK_FRAMES as u64;
+            watchdog.observe(lsb, frames, true, chunk * frames, |_| {
+                asked += 1;
+                ReferenceHearing::Quiet
+            });
+        }
+        assert_eq!(asked, 0);
+    }
+
+    /// Q229 (owner: "mitigate"): faint hiss that WASAPI also hears as a quiet
+    /// room hides the report only after this microphone has carried real
+    /// sound in this session. Before the first real sound it still warns, so
+    /// a microphone muted at the source from the start is caught.
+    #[test]
+    fn quiet_hiss_before_the_first_real_sound_still_warns() {
+        let lsb = 1.0 / 32_768.0;
+        let hold = MICROPHONE_SILENCE_HOLD.as_secs_f64();
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert!(!watchdog.heard_sound());
+        assert!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold - 0.1,
+                true,
+                ReferenceHearing::Quiet
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            feed_hearing(&mut watchdog, lsb, 0.2, true, ReferenceHearing::Quiet),
+            vec![MicrophoneSilenceVerdict::Silent { silent_ms: 3_000 }]
+        );
+        assert!(watchdog.is_silent());
+        // A click is not the microphone carrying sound: still not heard.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert!(feed(&mut watchdog, 0.3, 0.1, true).is_empty());
+        assert!(!watchdog.heard_sound());
+        assert_eq!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold + 0.1,
+                true,
+                ReferenceHearing::Quiet
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quiet_hiss_after_real_sound_does_not_warn() {
+        let lsb = 1.0 / 32_768.0;
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        // Speech with gaps: the sound need not come in one run.
+        for _ in 0..3 {
+            assert!(feed(&mut watchdog, 0.2, 0.2, true).is_empty());
+            assert!(feed(&mut watchdog, lsb, 0.3, true).is_empty());
+        }
+        assert!(watchdog.heard_sound());
+        assert!(feed_hearing(&mut watchdog, lsb, 30.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(!watchdog.is_silent());
+        // Muted chunks are ineligible and keep what was heard: the same
+        // microphone unmuted into a quiet room still does not warn.
+        assert!(feed(&mut watchdog, 0.0, 5.0, false).is_empty());
+        watchdog.select_microphone(Some(1));
+        assert!(watchdog.heard_sound());
+        assert!(feed_hearing(&mut watchdog, lsb, 30.0, true, ReferenceHearing::Quiet).is_empty());
+        assert!(!watchdog.is_silent());
+    }
+
+    #[test]
+    fn true_zeros_always_warn_before_and_after_real_sound() {
+        let hold = MICROPHONE_SILENCE_HOLD.as_secs_f64();
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert_eq!(
+            feed_hearing(&mut watchdog, 0.0, hold + 0.1, true, ReferenceHearing::Zero).len(),
+            1
+        );
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert!(feed(&mut watchdog, 0.2, 1.0, true).is_empty());
+        assert!(watchdog.heard_sound());
+        // Windows mute or a privacy block: exact zeros through WASAPI too.
+        assert_eq!(
+            feed_hearing(&mut watchdog, 0.0, hold + 0.1, true, ReferenceHearing::Zero),
+            vec![MicrophoneSilenceVerdict::Silent { silent_ms: 3_000 }]
+        );
+        // And with no reference at all (off Windows), as before.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        assert!(feed(&mut watchdog, 0.2, 1.0, true).is_empty());
+        assert_eq!(feed(&mut watchdog, 0.0, hold + 0.1, true).len(), 1);
+    }
+
+    /// What a microphone carried belongs to that microphone in that session:
+    /// a switch (a new capture generation, also back to the same device) and
+    /// a new session (a new bus, a new watchdog) start without it.
+    #[test]
+    fn heard_sound_resets_per_microphone_switch_and_per_session() {
+        let lsb = 1.0 / 32_768.0;
+        let hold = MICROPHONE_SILENCE_HOLD.as_secs_f64();
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert!(feed(&mut watchdog, 0.2, 1.0, true).is_empty());
+        assert!(watchdog.heard_sound());
+        // Switched to another microphone: its hiss warns again.
+        watchdog.select_microphone(Some(2));
+        assert!(!watchdog.heard_sound());
+        assert_eq!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold + 0.1,
+                true,
+                ReferenceHearing::Quiet
+            )
+            .len(),
+            1
+        );
+        // None, then the first microphone again: a new generation, not heard.
+        let mut watchdog = MicrophoneSilenceWatchdog::default();
+        watchdog.select_microphone(Some(1));
+        assert!(feed(&mut watchdog, 0.2, 1.0, true).is_empty());
+        watchdog.select_microphone(None);
+        watchdog.select_microphone(Some(3));
+        assert!(!watchdog.heard_sound());
+        assert_eq!(
+            feed_hearing(
+                &mut watchdog,
+                lsb,
+                hold + 0.1,
+                true,
+                ReferenceHearing::Quiet
+            )
+            .len(),
+            1
+        );
+        // A new session starts with a new watchdog: nothing heard.
+        let watchdog = MicrophoneSilenceWatchdog::default();
+        assert!(!watchdog.heard_sound());
     }
 
     /// Issue 1064: a 1-LSB DirectShow microphone (-90 dBFS) is reported after
@@ -7721,7 +8162,10 @@ mod tests {
         assert!(!watchdog.is_silent());
         // Timeline fill (no captured frames) counts for nothing either way.
         for _ in 0..1_000 {
-            assert_eq!(watchdog.observe(0.0, 0, true), None);
+            assert_eq!(
+                watchdog.observe(0.0, 0, true, 0, |_| ReferenceHearing::Unknown),
+                None
+            );
         }
         assert!(!watchdog.is_silent());
         // A mute in the middle of a run restarts the hold.
@@ -9548,6 +9992,18 @@ mod tests {
         controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
         packet_frames: usize,
     ) -> ManagedProducer {
+        try_paced_test_producer(id, value, count, controls, packet_frames)
+            .await
+            .unwrap()
+    }
+
+    async fn try_paced_test_producer(
+        id: &str,
+        value: f32,
+        count: Arc<AtomicU64>,
+        controls: Option<(AudioProcessingSettingsHandle, AudioProcessingSettings)>,
+        packet_frames: usize,
+    ) -> anyhow::Result<ManagedProducer> {
         let id = id.to_string();
         prepare_producer_with(
             move || {
@@ -9604,7 +10060,6 @@ mod tests {
             true,
         )
         .await
-        .unwrap()
     }
 
     async fn send_test_switch(
@@ -9628,15 +10083,29 @@ mod tests {
             coordinator.admit(&request).unwrap();
             coordinator.cancellation(&request).unwrap()
         };
+        // Open as a real switch does: the microphone the previous switch
+        // retired may still hold its pool slot while its owner closes.
+        let controls = controls.map(|settings| (session.processing_settings.clone(), settings));
+        let count = session.handle.producer_count.clone();
         let candidate = match target {
             Some(id) => Some(
-                paced_test_producer(
-                    id,
-                    value,
-                    session.handle.producer_count.clone(),
-                    controls.map(|settings| (session.processing_settings.clone(), settings)),
-                )
-                .await,
+                session
+                    .handle
+                    .open_after_retired_close(
+                        &request,
+                        coordinator,
+                        &cancelled,
+                        &mut |id: String| {
+                            let count = count.clone();
+                            let controls = controls.clone();
+                            async move {
+                                try_paced_test_producer(&id, value, count, controls, 480).await
+                            }
+                        },
+                        id.to_string(),
+                    )
+                    .await
+                    .unwrap(),
             ),
             None => None,
         };
@@ -12010,6 +12479,39 @@ mod mix_tests {
             .count()
     }
 
+    /// The fixture microphone (left sample `value`) fills `from..to`, except
+    /// the frames the bus wrote as silence because the FIFO held a chunk for
+    /// 100 ms (`stale_written`, plan 076: an output stall, never a source
+    /// loss). A busy host that starves the fixture reader can hold a write
+    /// anywhere, not only in the staged stall (a macOS runner wrote 64 frames
+    /// of a chunk and silenced the other 416). Every other frame must still
+    /// be the microphone, and at most two chunks (the Linux branch's
+    /// tolerance for the stalled stretch) may be silenced this way. A retired
+    /// microphone gives generated silence, never stale-written frames, so it
+    /// still fails here.
+    fn assert_microphone_window(
+        samples: &[f32],
+        from: usize,
+        to: usize,
+        value: f32,
+        stale_written: u64,
+        what: &str,
+    ) {
+        let frames = to - from;
+        let heard = frames_at(samples, from, to, value);
+        let held = usize::try_from(stale_written).unwrap();
+        assert_eq!(
+            heard + held,
+            frames,
+            "{what}: {heard} microphone frames and {held} written as silence for a held \
+             output, of {frames}"
+        );
+        assert!(
+            held <= 2 * CHUNK_FRAMES,
+            "{what}: {held} frames written as silence for a held output, more than two chunks"
+        );
+    }
+
     fn record_mix_boundary(session: &SessionAudio, name: &'static str) {
         let shared = session.handle.shared.lock().unwrap();
         if let Some(observation) = &shared.mix_observation {
@@ -12075,12 +12577,15 @@ mod mix_tests {
         for options in [SessionAudioOptions::default(), system_options()] {
             let epoch = Instant::now() + Duration::from_millis(100);
             let microphone = signal_packets(epoch, 0, 48_000 * 30, 480, |_| (0.2, 0.2));
-            let (bus, evidence) = start_observed_bus(
+            // The trace covers the "before" window, so a write the host held
+            // there is read from the bus's own accounting.
+            let (bus, evidence) = start_observed_bus_with_trace(
                 epoch,
                 Some(microphone),
                 AudioProcessingSettings::default(),
                 options,
                 Some((72_000, Duration::from_secs(3))),
+                Some((24_000, STALL_AT as u64)),
             )
             .await;
             let (losses, stalls, input_state, caught_up) =
@@ -12102,6 +12607,14 @@ mod mix_tests {
                 (0.2, 0.2),
                 0.0,
             );
+            let (held_before, held_after) = {
+                let evidence = evidence.lock().unwrap();
+                let traced = evidence.trace.as_ref().unwrap().stale_written_frames();
+                (
+                    traced.expect("every write before the stall was traced"),
+                    evidence.window_stale_frames,
+                )
+            };
             assert_eq!(losses, vec![], "not a source loss");
             assert_eq!(input_state, NativeAudioInputState::Live);
             if cfg!(target_os = "linux") {
@@ -12123,11 +12636,14 @@ mod mix_tests {
                 let lost: u64 = stalls.iter().map(|stall| stall.lost_ms).sum();
                 assert!(lost >= 1_000, "{stalls:?}");
             }
-            assert_eq!(frames_at(&samples, 24_000, 72_000, 0.2), 48_000, "before");
-            assert_eq!(
-                frames_at(&samples, caught_up + 48_000, caught_up + 96_000, 0.2),
-                48_000,
-                "the microphone is back after the stall"
+            assert_microphone_window(&samples, 24_000, STALL_AT, 0.2, held_before, "before");
+            assert_microphone_window(
+                &samples,
+                caught_up + 48_000,
+                caught_up + 96_000,
+                0.2,
+                held_after,
+                "the microphone is back after the stall",
             );
         }
     }
@@ -14029,6 +14545,288 @@ mod mix_tests {
                 );
             }
         }
+    }
+
+    /// Holds a retired microphone's owner open, with its pool slot, until the
+    /// test releases it.
+    struct HeldClose {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        release: mpsc::Receiver<()>,
+        _source: Box<dyn Send>,
+    }
+    impl Drop for HeldClose {
+        fn drop(&mut self) {
+            if let Some(started) = self.started.take() {
+                let _ = started.send(());
+            }
+            // A deterministic close barrier, with its own failure bound.
+            let _ = self.release.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// A live microphone whose owner, once it closes, keeps its pool slot
+    /// until the test sends on `release`; `started` fires when it begins.
+    async fn open_held_close_microphone(
+        id: String,
+        count: Arc<AtomicU64>,
+        started: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+        level: f32,
+    ) -> anyhow::Result<ManagedProducer> {
+        prepare_producer_with(
+            move || {
+                let mut source = timed_source(
+                    &id,
+                    signal_packets(Instant::now(), 0, 480_000, 480, move |_| (level, level)),
+                    None,
+                );
+                let inner: Box<dyn Send> =
+                    std::mem::replace(&mut source._owner, Box::new(()) as Box<dyn Send>);
+                source._owner = Box::new(HeldClose {
+                    started: Some(started),
+                    release,
+                    _source: inner,
+                });
+                Ok(source)
+            },
+            Arc::new(AtomicBool::new(false)),
+            count,
+            spawn_owner,
+            |_| {},
+            true,
+        )
+        .await
+    }
+
+    /// A live bus on which microphone A was replaced by B and A's owner is
+    /// still closing (holding its pool slot) until `release` is sent. The pool
+    /// is full: closing A and live B.
+    async fn bus_with_replaced_microphone_closing() -> (Bus, AudioSwitchHandle, mpsc::Sender<()>) {
+        let bus = start_bus(
+            Instant::now(),
+            None,
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                ..SessionAudioOptions::default()
+            },
+        )
+        .await;
+        bus.wait_for_frames(4_800).await;
+        let handle = bus.session.switch_handle();
+        let count = bus.session.handle.producer_count.clone();
+
+        let (close_started_tx, close_started) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Mutex::new(Some((close_started_tx, release_rx)));
+        let (request, coordinator, cancelled) = microphone_switch("a", "microphone:coreaudio:7");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                let (started, release) = held.lock().unwrap().take().expect("A opens once");
+                open_held_close_microphone(id, open_count.clone(), started, release, 0.1)
+            })
+            .await
+            .expect("A commits");
+
+        let (request, coordinator, cancelled) = microphone_switch("b", "microphone:coreaudio:8");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                open_live_microphone(id, open_count.clone(), 0.2)
+            })
+            .await
+            .expect("B commits");
+        // B's commit retired A; A's owner is now closing and holds its slot.
+        tokio::time::timeout(Duration::from_secs(5), close_started)
+            .await
+            .expect("A's owner started closing")
+            .unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2, "closing A and live B");
+        (bus, handle, release_tx)
+    }
+
+    /// Switches to microphone C (level 0.3) on its own task. Each open
+    /// attempt reports whether it found the pool full.
+    fn spawn_switch_to_c(
+        handle: &AudioSwitchHandle,
+        count: Arc<AtomicU64>,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<AudioCommitReceipt>>,
+        tokio::sync::mpsc::UnboundedReceiver<bool>,
+    ) {
+        let (attempt_tx, attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (request, coordinator, cancelled) = microphone_switch("c", "microphone:coreaudio:9");
+        let handle = handle.clone();
+        let task = tokio::spawn(async move {
+            handle
+                .replace_with(request, coordinator, cancelled, move |id| {
+                    let count = count.clone();
+                    let attempt_tx = attempt_tx.clone();
+                    async move {
+                        let opened = open_live_microphone(id, count, 0.3).await;
+                        let busy = opened
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| error.is::<ProducerPoolBusy>());
+                        let _ = attempt_tx.send(busy);
+                        opened
+                    }
+                })
+                .await
+        });
+        (task, attempts)
+    }
+
+    /// A switch acknowledges at its commit, before the microphone it replaced
+    /// has closed. A second switch to a third microphone in that window found
+    /// both pool slots taken (the closing one and the live one) and failed
+    /// with "still opening or closing" (CI run 47072393681). It now waits for
+    /// the retired owner's completion receipt and opens once more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_right_after_a_switch_waits_for_the_replaced_microphone_to_close() {
+        let (bus, handle, release_a) = bus_with_replaced_microphone_closing().await;
+        let (switch_c, mut attempts) =
+            spawn_switch_to_c(&handle, bus.session.handle.producer_count.clone());
+        // C's first open ran while A still held its slot: the pool was full.
+        let first_busy = tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("C tried to open")
+            .unwrap();
+        assert!(first_busy, "C's first open finds the pool full");
+        release_a.send(()).unwrap();
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("C finished")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("C failed instead of waiting for A: {error}"));
+        assert_eq!(receipt.device_id.as_deref(), Some("microphone:coreaudio:9"));
+        assert_eq!(attempts.recv().await, Some(false), "C opened once A closed");
+        let cutover = receipt.cutover_sample as usize;
+        bus.wait_for_frames(cutover + 9_600).await;
+        drop(handle);
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        assert!(
+            samples[(cutover + RAMP_FRAMES as usize) * 2..(cutover + 9_600) * 2]
+                .iter()
+                .all(|sample| (*sample - 0.3).abs() < 1.0e-6),
+            "C plays from its cutover"
+        );
+    }
+
+    /// The wait for a retired microphone is bounded: if its owner never
+    /// reports Closed, the switch fails in words at the 5 s deadline (never
+    /// hangs), and the live microphone stays on air.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_behind_a_retired_microphone_that_never_closes_fails_in_words_at_its_deadline()
+    {
+        let (bus, handle, release_a) = bus_with_replaced_microphone_closing().await;
+        let started = Instant::now();
+        let (switch_c, mut attempts) =
+            spawn_switch_to_c(&handle, bus.session.handle.producer_count.clone());
+        let error = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("the switch never hangs behind a stuck close")
+            .unwrap()
+            .expect_err("C cannot open while A never closes");
+        let took = started.elapsed();
+        assert!(
+            error.to_string().contains("did not close within 5s"),
+            "the failure names the stuck close: {error}"
+        );
+        assert!(
+            took >= Duration::from_secs(5) && took < Duration::from_secs(8),
+            "the switch gives up at its 5 s deadline: {took:?}"
+        );
+        assert_eq!(attempts.recv().await, Some(true), "one open, pool full");
+        assert_eq!(attempts.recv().await, None, "no second open");
+        assert_eq!(
+            handle.shared.lock().unwrap().status.device_id.as_deref(),
+            Some("microphone:coreaudio:8"),
+            "B stays on air"
+        );
+        release_a.send(()).unwrap();
+        drop(handle);
+        let _ = bus.finish();
+    }
+
+    /// A cancelled switch's candidate closes on its own thread and holds its
+    /// pool slot until then, like a replaced microphone. The next switch to a
+    /// third microphone waits for its completion receipt instead of failing
+    /// with "still opening or closing".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_switch_right_after_a_cancelled_switch_waits_for_the_cancelled_microphone_to_close() {
+        let bus = start_bus(
+            Instant::now(),
+            None,
+            AudioProcessingSettings::default(),
+            SessionAudioOptions {
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                ..SessionAudioOptions::default()
+            },
+        )
+        .await;
+        bus.wait_for_frames(4_800).await;
+        let handle = bus.session.switch_handle();
+        let count = bus.session.handle.producer_count.clone();
+
+        let (request, coordinator, cancelled) = microphone_switch("a", "microphone:coreaudio:7");
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                open_live_microphone(id, open_count.clone(), 0.1)
+            })
+            .await
+            .expect("A commits");
+
+        // X is prepared, then cancelled once the old route has ramped down.
+        let (close_started_tx, close_started) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Mutex::new(Some((close_started_tx, release_rx)));
+        let (request, coordinator, cancelled) = microphone_switch("x", "microphone:coreaudio:8");
+        let cancel = cancelled.clone();
+        bus.session.handle.shared.lock().unwrap().after_ramp = Some(Arc::new(move |_| {
+            cancel.store(true, Ordering::Release);
+        }));
+        let open_count = count.clone();
+        handle
+            .replace_with(request, coordinator, cancelled, move |id| {
+                let (started, release) = held.lock().unwrap().take().expect("X opens once");
+                open_held_close_microphone(id, open_count.clone(), started, release, 0.2)
+            })
+            .await
+            .expect_err("X is cancelled before its cutover");
+        bus.session.handle.shared.lock().unwrap().after_ramp = None;
+        // X's owner is now closing and holds its slot beside live A.
+        tokio::time::timeout(Duration::from_secs(5), close_started)
+            .await
+            .expect("X's owner started closing")
+            .unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2, "live A and closing X");
+        assert_eq!(
+            handle.shared.lock().unwrap().status.device_id.as_deref(),
+            Some("microphone:coreaudio:7"),
+            "A stays on air"
+        );
+
+        let (switch_c, mut attempts) = spawn_switch_to_c(&handle, count.clone());
+        let first_busy = tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+            .await
+            .expect("C tried to open")
+            .unwrap();
+        assert!(first_busy, "C's first open finds the pool full");
+        release_tx.send(()).unwrap();
+        let receipt = tokio::time::timeout(Duration::from_secs(10), switch_c)
+            .await
+            .expect("C finished")
+            .unwrap()
+            .unwrap_or_else(|error| panic!("C failed instead of waiting for X: {error}"));
+        assert_eq!(receipt.device_id.as_deref(), Some("microphone:coreaudio:9"));
+        assert_eq!(attempts.recv().await, Some(false), "C opened once X closed");
+        drop(handle);
+        let _ = bus.finish();
     }
 
     /// Finding 3: a system-audio start may take its 12 s start budget plus a

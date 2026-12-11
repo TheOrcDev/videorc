@@ -19,6 +19,7 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::select::{Select, SelectSize};
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 use videorc_protocol::buddy_pet::{BuddyMotionSettings, BuddyTrigger};
@@ -229,7 +230,7 @@ pub(super) fn render_reactions(
     let mut section = PanelSection::new("avatar-reactions")
         .last(last)
         .title("Reactions")
-        .description(format!(
+        .description_text(format!(
             "What {} does on stream when something happens. Try plays it here.",
             persona.name
         ));
@@ -373,7 +374,7 @@ pub(super) fn render_motion(
                 .justify_between()
                 .gap(px(12.))
                 .child(label_text("Motion", t))
-                .child(meta(format!("{}%", (shown * 100.0).round() as i32), t)),
+                .child(meta(format!("{}%", (shown * 100.0).round() as i32), t).tabular_nums()),
         )
         .child(
             div()
@@ -408,7 +409,7 @@ pub(super) fn render_motion(
     let mut section = PanelSection::new("avatar-motion")
         .last(true)
         .title("Motion")
-        .description(format!(
+        .description_text(format!(
             "How {} moves on stream and here. Off keeps its poses and drops the bounce.",
             persona.name
         ))
@@ -467,19 +468,20 @@ fn label_text(label: &'static str, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(label)
+        // Text nodes, so a screen reader hears the labels, lines and errors.
+        .child(videorc_kit::label::static_text(label))
 }
 
 fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        .child(videorc_kit::label::static_text(line))
 }
 
 fn error_line(line: String, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.destructive))
-        .child(line)
+        .child(videorc_kit::label::static_text(line))
 }

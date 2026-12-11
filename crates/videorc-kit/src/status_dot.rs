@@ -9,7 +9,14 @@
 //!
 //! The pulse is Tailwind's `animate-ping`: a ring of the tone grows to
 //! twice the dot and fades out, once a second, on GPUI's animation clock at
-//! 60 fps at most. Reduce Motion stills it.
+//! [`PING_FPS`]. Reduce Motion stills it.
+//!
+//! The ping is capped well below the display's rate: GPUI has no compositor
+//! animation, so each step of it redraws the whole window, and a dot that
+//! pulses for as long as a recording runs kept the Videorc window at 60 full
+//! redraws a second (G9cbo's recording profile: the app's main thread from
+//! 4.3 % to 12.4 % of a core). At 15 a second the 6 px ring still reads as a
+//! pulse.
 
 use std::time::Duration;
 
@@ -19,12 +26,15 @@ use gpui::{
 
 use crate::{
     badge::dot,
+    label::static_text_with_id,
     theme::{Appearance, hsla, motion, resolve},
     tokens::{Color, Theme},
 };
 
 /// One ping.
 pub const PING: Duration = Duration::from_secs(1);
+/// The ping's steps a second (see the module header).
+pub const PING_FPS: f32 = 15.0;
 const DOT: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,8 +154,8 @@ impl RenderOnce for StatusDot {
                     .rounded_full()
                     .bg(hsla(tone))
                     .with_animation(
-                        self.id,
-                        Animation::new(PING).repeat().with_max_fps(60.0),
+                        "pulse",
+                        Animation::new(PING).repeat().with_max_fps(PING_FPS),
                         |element, delta| {
                             let (size, opacity) = ping(delta);
                             let inset = (DOT - size) / 2.0;
@@ -160,6 +170,7 @@ impl RenderOnce for StatusDot {
         }
         mark = mark.child(dot(tone, glow));
         div()
+            .id(self.id)
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -167,10 +178,12 @@ impl RenderOnce for StatusDot {
             .line_height(px(16.0))
             .text_color(hsla(t.muted_foreground))
             .child(mark)
-            .children(
-                self.label
-                    .map(|label| div().min_w(px(0.0)).truncate().child(label)),
-            )
+            .children(self.label.map(|label| {
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(static_text_with_id("label", label))
+            }))
     }
 }
 

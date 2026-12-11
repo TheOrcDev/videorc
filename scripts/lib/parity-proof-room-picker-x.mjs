@@ -140,6 +140,14 @@ const CLEAR_X = [
   DISABLE_X_TARGET
 ]
 
+// Stream details → Details for each destination (P738): X's row starts closed and
+// builds its category picker only once open. Its name carries the summary, so by id.
+const OPEN_X_DETAILS = {
+  cmd: ['ui-click', { id: 'stream-details-x', role: 'button' }],
+  wait: 400
+}
+const CLOSE_X_DETAILS = { ...OPEN_X_DETAILS, optional: true }
+
 export const SCENARIOS = [
   // Group A: Studio Room sounds & room audio routing (P347, P348, P350-P356)
   {
@@ -305,6 +313,7 @@ export const SCENARIOS = [
 
   {
     id: 'scene-picker-screen-alert',
+    platforms: ['darwin'],
     open: SCENE_TAB,
     steps: [
       {
@@ -322,6 +331,7 @@ export const SCENARIOS = [
 
   {
     id: 'scene-picker-apps-loading',
+    platforms: ['darwin'],
     open: SCENE_TAB,
     steps: [
       {
@@ -356,6 +366,7 @@ export const SCENARIOS = [
 
   {
     id: 'scene-picker-nothing-matches',
+    platforms: ['darwin'],
     open: SCENE_TAB,
     steps: [
       {
@@ -380,8 +391,30 @@ export const SCENARIOS = [
 
   // P493 ("A specific window" collapsible + window list) and P497 (layout note when
   // scene uses Camera only and user picks a screen/window).
+  // P497 off macOS: no "A specific window" and no app cards there (picker.rs), so Change screen… picks
+  // the display card.
+  {
+    id: 'scene-picker-layout-note-display',
+    platforms: ['win32', 'linux'],
+    open: SCENE_TAB,
+    steps: [
+      {
+        cmd: [
+          'studio-room-picker-parity-seed',
+          { clear: true, devices: { known: true, items: MAC_PICKER_DEVICES } }
+        ],
+        wait: 350
+      },
+      { click: { name: 'Actions for Camera only', role: 'button' }, wait: 300 },
+      { click: { name: 'Change screen…', role: 'menu-item' }, wait: 400 },
+      { click: { name: 'Built-in Retina Display, 2560 × 1600' }, wait: 300 }
+    ],
+    close: CLOSE_DIALOG,
+    finally: [...CLOSE_DIALOG, ...CLEAR_ROOM_PICKER, SCROLL_TOP]
+  },
   {
     id: 'scene-picker-specific-window-and-layout-note',
+    platforms: ['darwin'],
     open: SCENE_TAB,
     steps: [
       {
@@ -488,8 +521,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
@@ -511,8 +547,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
@@ -533,8 +572,11 @@ export const SCENARIOS = [
         ],
         wait: 350
       },
-      { scroll: { dy: 650 }, wait: 300 }
+      { scroll: { dy: 650 }, wait: 300 },
+      OPEN_X_DETAILS
     ],
+    // The next look replays the steps: close X's row again first.
+    close: [CLOSE_X_DETAILS],
     finally: [...CLEAR_X, SCROLL_TOP]
   },
 
@@ -877,7 +919,8 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-picker-screen-alert'],
     label: 'Screen Recording|Reopen Videorc to record your screen\\.',
-    role: 'status'
+    role: 'status',
+    platforms: ['darwin']
   },
   {
     row: 'P488',
@@ -885,21 +928,24 @@ export const ROWS = [
     kind: 'control',
     states: ['scene-picker-screen-alert'],
     label: 'Open System Settings|Allow Screen Recording|Reopen Videorc|Quit and reopen',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P489',
     title: 'Empty "Nothing matches “{q}”." in Scene picker search',
     kind: 'text',
     states: ['scene-picker-nothing-matches'],
-    label: 'Nothing matches “zzz-no-match”\\.'
+    label: 'Nothing matches “zzz-no-match”\\.',
+    platforms: ['darwin']
   },
   {
     row: 'P491',
     title: 'Apps loading "Finding your open apps…" in Scene picker',
     kind: 'text',
     states: ['scene-picker-apps-loading'],
-    label: '^Finding your open apps…$'
+    label: '^Finding your open apps…$',
+    platforms: ['darwin']
   },
   {
     row: 'P492',
@@ -907,7 +953,8 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-picker-empty-apps-displays'],
     label: '^No app windows found$',
-    role: 'status'
+    role: 'status',
+    platforms: ['darwin']
   },
   {
     row: 'P492',
@@ -915,7 +962,8 @@ export const ROWS = [
     kind: 'control',
     states: ['scene-picker-empty-apps-displays'],
     label: '^Refresh$',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P493',
@@ -923,7 +971,8 @@ export const ROWS = [
     kind: 'control',
     states: ['scene-picker-specific-window-and-layout-note'],
     label: '^A specific window$',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P493',
@@ -931,7 +980,8 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-picker-specific-window-and-layout-note'],
     label: '^Windows$',
-    role: 'list'
+    role: 'list',
+    platforms: ['darwin']
   },
   {
     row: 'P495',
@@ -946,7 +996,16 @@ export const ROWS = [
     title: 'Layout note "…uses Camera only, which shows no screen…"',
     kind: 'text',
     states: ['scene-picker-specific-window-and-layout-note'],
-    label: 'uses Camera only, which shows no screen'
+    label: 'uses Camera only, which shows no screen',
+    platforms: ['darwin']
+  },
+  {
+    row: 'P497',
+    title: 'Layout note "…uses Camera only, which shows no screen…" (a display card, off macOS)',
+    kind: 'text',
+    states: ['scene-picker-layout-note-display'],
+    label: 'uses Camera only, which shows no screen',
+    platforms: ['win32', 'linux']
   },
 
   // Group C: Destinations X Category & Live X Edit (P1562 left honestly unticked)

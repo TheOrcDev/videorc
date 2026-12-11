@@ -16,7 +16,9 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private let relayQueue = DispatchQueue(label: "\(VideorcCameraIdentifiers.extensionBundleID).relay")
     private var relay = RelayState()
     private var sinkClient: CMIOExtensionClient?
-    private var stillTimer: DispatchSourceTimer?
+    private var frameTimer: DispatchSourceTimer?
+    /// The newest sink buffer, sent on `frameTimer` (see `NewestFrameSlot`).
+    private var newest = NewestFrameSlot<CMSampleBuffer>()
     private let stills = StillRenderer(format: .program)
     private let frameDuration = CMTime(
         value: 1,
@@ -148,7 +150,7 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         relayQueue.async {
             let count = self.relay.sourceClients.clientStarted()
             self.publishClientCount(count)
-            self.ensureStillTimer()
+            self.ensureFrameTimer()
         }
     }
 
@@ -157,7 +159,7 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             let count = self.relay.sourceClients.clientStopped()
             self.publishClientCount(count)
             if count == 0 {
-                self.stopStillTimer()
+                self.stopFrameTimer()
             }
         }
     }
@@ -197,6 +199,9 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         relayQueue.async {
             self.relay.sinkStopped()
             self.sinkClient = nil
+            let counters = self.newest.takeCounters()
+            cameraLog.info("relay: \(counters.ticks) ticks, \(counters.repeats) repeats, \(counters.superseded) superseded")
+            self.newest.reset()
             // The word reset to `unknown` with the sink: say so, or a client
             // keeps reading the producer's last word.
             self.publishProducerWord()
@@ -204,25 +209,29 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     }
 
     /// Runs on `relayQueue`. Re-arms itself after every buffer while the sink
-    /// streams; the newest pushed buffer goes straight to the source stream.
+    /// streams; the newest pushed buffer waits in `newest` for the next tick
+    /// of the frame clock, so bunched hand-offs never reach a reader bunched.
     private func consumeNextSinkBuffer() {
         guard relay.sinkStreaming, let client = sinkClient else {
             return
         }
+        let session = relay.sinkSession
         sinkStreamSource.stream.consumeSampleBuffer(from: client) { [weak self] sampleBuffer, sequenceNumber, _, _, error in
             guard let self else {
                 return
             }
             self.relayQueue.async {
+                // A completion still in flight when the producer let go (or
+                // after it came back, which armed its own loop) changes
+                // nothing: no live picture, no held buffer, no second loop.
+                guard self.relay.accepts(session: session) else {
+                    return
+                }
                 if let sampleBuffer {
                     let now = CMClockGetTime(CMClockGetHostTimeClock())
-                    self.relay.pushed(at: now.seconds)
+                    self.relay.pushed(at: now.seconds, session: session)
                     if self.relay.sourceClients.isStreaming {
-                        self.sourceStreamSource.stream.send(
-                            sampleBuffer,
-                            discontinuity: [],
-                            hostTimeInNanoseconds: UInt64(sampleBuffer.presentationTimeStamp.seconds * Double(NSEC_PER_SEC))
-                        )
+                        self.newest.arrived(sampleBuffer)
                     }
                     self.sinkStreamSource.stream.notifyScheduledOutputChanged(
                         CMIOExtensionScheduledOutput(
@@ -237,6 +246,9 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                     }
                     // A failed consume without a buffer must not spin.
                     self.relayQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                        guard self.relay.accepts(session: session) else {
+                            return
+                        }
                         self.consumeNextSinkBuffer()
                     }
                 }
@@ -244,48 +256,84 @@ final class VideorcCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         }
     }
 
-    // MARK: - Stills (D12)
+    // MARK: - The frame clock (stills, D12, and the relay)
 
     /// Runs on `relayQueue`. Ticks at the frame rate while any app watches;
-    /// each tick draws the still only when the sink has gone quiet.
-    private func ensureStillTimer() {
-        guard stillTimer == nil else {
+    /// each tick sends one frame: the newest sink buffer while the producer
+    /// is live, else the still.
+    private func ensureFrameTimer() {
+        guard frameTimer == nil else {
             return
         }
-        let timer = DispatchSource.makeTimerSource(queue: relayQueue)
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: relayQueue)
         timer.schedule(
             deadline: .now(),
             repeating: CameraFormat.program.frameDurationSeconds,
             leeway: .milliseconds(2)
         )
         timer.setEventHandler { [weak self] in
-            self?.stillTick()
+            self?.frameTick()
         }
         timer.resume()
-        stillTimer = timer
+        frameTimer = timer
     }
 
-    private func stopStillTimer() {
-        stillTimer?.cancel()
-        stillTimer = nil
+    private func stopFrameTimer() {
+        frameTimer?.cancel()
+        frameTimer = nil
+        // Nobody watches: the next viewer starts from the next push.
+        newest.reset()
     }
 
-    private func stillTick() {
+    private func frameTick() {
         guard relay.sourceClients.isStreaming else {
             return
         }
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        guard case .still(let still) = relay.picture(now: now.seconds) else {
-            return
-        }
-        guard let sampleBuffer = stills.sampleBuffer(for: still, presentationTime: now, duration: frameDuration) else {
-            cameraLog.error("could not render the \(String(describing: still), privacy: .public) still")
-            return
+        let sampleBuffer: CMSampleBuffer
+        switch relay.picture(now: now.seconds) {
+        case .live:
+            guard let pushed = newest.tick() else {
+                return
+            }
+            guard let retimed = retimed(pushed, presentationTime: now) else {
+                cameraLog.error("could not retime a sink buffer")
+                return
+            }
+            sampleBuffer = retimed
+        case .still(let still):
+            // The producer went quiet: let its last buffer go now rather
+            // than hold the surface until it pushes again or viewers leave.
+            newest.reset()
+            guard let rendered = stills.sampleBuffer(for: still, presentationTime: now, duration: frameDuration) else {
+                cameraLog.error("could not render the \(String(describing: still), privacy: .public) still")
+                return
+            }
+            sampleBuffer = rendered
         }
         sourceStreamSource.stream.send(
             sampleBuffer,
             discontinuity: [],
             hostTimeInNanoseconds: UInt64(now.seconds * Double(NSEC_PER_SEC))
         )
+    }
+
+    /// The same pixels stamped with this tick's time: a repeated frame must
+    /// not carry the previous tick's time, or readers drop it as a duplicate.
+    private func retimed(_ sampleBuffer: CMSampleBuffer, presentationTime: CMTime) -> CMSampleBuffer? {
+        var timing = CMSampleTimingInfo(
+            duration: frameDuration,
+            presentationTimeStamp: presentationTime,
+            decodeTimeStamp: .invalid
+        )
+        var copy: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleBufferOut: &copy
+        )
+        return status == noErr ? copy : nil
     }
 }

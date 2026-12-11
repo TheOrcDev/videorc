@@ -367,6 +367,64 @@ async fn an_unknown_event_is_logged_never_fatal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_levels_take_their_own_typed_channel_and_never_the_broadcast() {
+    let mut fake = FakeBackend::start().await;
+    let (_backend_tx, backend) = watch::channel(ready_state(&fake, 1));
+    let logger = Logger::silent();
+    let (client, mut events) =
+        BackendClient::start(backend, config(EventFilter::All, logger.clone()));
+    let mut levels = client.levels();
+    client.wait_connected(WAIT).await.unwrap();
+    assert!(matches!(
+        next_event(&mut events).await,
+        BackendEvent::Ready(_)
+    ));
+    let _ = fake.next_command().await;
+
+    // Two readings, then a marker: the broadcast sees only the marker, the
+    // channel holds the newest reading (coalesced, typed).
+    fake.send_event(
+        AUDIO_LEVELS_EVENT,
+        json!({"sessionId": "s1", "microphone": {"peakDb": -40.0, "rmsDb": -50.0}}),
+    );
+    fake.send_event(
+        AUDIO_LEVELS_EVENT,
+        json!({"sessionId": "s1", "microphone": {"peakDb": -12.5, "rmsDb": -18.0}}),
+    );
+    fake.send_event("totally.new", json!({"x": 1}));
+    match next_event(&mut events).await {
+        BackendEvent::Untyped { event, .. } => assert_eq!(event, "totally.new"),
+        other => panic!("expected the marker, got {other:?}"),
+    }
+    let reading = levels
+        .wait_for(|reading| reading.is_some())
+        .await
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(reading.event.session_id.as_deref(), Some("s1"));
+    assert_eq!(reading.event.microphone.map(|m| m.peak_db), Some(-12.5));
+
+    // A payload that does not read as levels still reaches the broadcast,
+    // and says so once.
+    fake.send_event(AUDIO_LEVELS_EVENT, json!({"microphone": "loud"}));
+    fake.send_event(AUDIO_LEVELS_EVENT, json!({"microphone": "louder"}));
+    for _ in 0..2 {
+        match next_event(&mut events).await {
+            BackendEvent::Untyped { event, .. } => assert_eq!(event, AUDIO_LEVELS_EVENT),
+            other => panic!("expected the untyped fallback, got {other:?}"),
+        }
+    }
+    let warnings = logger
+        .recent()
+        .into_iter()
+        .filter(|line| line.message.contains("did not read as levels"))
+        .count();
+    assert_eq!(warnings, 1);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_fail_at_once_without_a_backend_and_work_once_it_is_ready() {
     let fake = FakeBackend::start().await;
     let (backend_tx, backend) = watch::channel(BackendState::Starting {

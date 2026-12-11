@@ -28,12 +28,15 @@ use videorc_app_core::library::page::reveal_in_file_manager_label;
 use videorc_app_core::livestream::cloud_status::CloudStatus;
 use videorc_app_core::livestream::watchdog::{top_watchdog_alert, watchdog_chip_label};
 use videorc_app_core::nav::PageId;
+use videorc_app_core::stream_manager::buddy::{CohostState, apply_cohost_state};
 use videorc_app_core::studio::inspector::{
-    AgentsState, FactRow, RuntimeAlertView, SessionInputs, SessionSectionView, StartFailureAlert,
+    AgentsState, FactRow, RuntimeAlertView, SessionInputs, SessionSectionView, SidekickFact,
+    StartFailureAlert,
     copy::{CAMERA_SHARED_TITLE, DISMISS, OPEN_AUDIO, OPEN_LIBRARY, RETRY},
     session_cloud_show,
 };
 use videorc_app_core::studio::screen_views::{GUESTS_ROW_LABEL, guests_session_row};
+use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::studio::watchdog_alerts::WatchdogState;
 use videorc_app_core::studio::{HealthTelemetry, StudioBackend};
 use videorc_app_core::user_error::{UserErrorContext, backend_error_toast};
@@ -42,8 +45,15 @@ use videorc_kit::label::static_text_with_id;
 
 /// `agents.status`: the answer and the event (`useAgents`).
 const AGENTS_STATUS: &str = "agents.status";
+/// Sidekick's state, pushed (P164, `useStudioChat().cohostState`).
+const COHOST_STATE: &str = "cohost.state";
+/// Sidekick's state, read on every connection (`cohost.status`).
+const COHOST_STATUS: &str = "cohost.status";
+/// How often the Sidekick row reads its ages and expiries again
+/// (`CohostSessionRow`'s 5 s clock).
+const SIDEKICK_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 /// The backend events the session section reads, for the app's event filter.
-pub const EVENTS: [&str; 1] = [AGENTS_STATUS];
+pub const EVENTS: [&str; 2] = [AGENTS_STATUS, COHOST_STATE];
 /// The agents line's button and its name (`agents-session-row.tsx:50`,
 /// `STOP_AGENTS_COMMAND` in `lib/agents-view.ts:43`).
 const STOP_LABEL: &str = "Stop";
@@ -57,6 +67,12 @@ use videorc_kit::{
 
 use super::alerts::{StudioRequest, WatchdogCards};
 use super::transport::{AppStudio, OpenPage};
+
+/// The Sidekick row's 5 s clock runs while the row can show (on air) and
+/// the Studio is on screen; a recording alone has no Sidekick row.
+fn sidekick_tick_runs(live: bool, shown: bool) -> bool {
+    live && shown
+}
 
 /// The Electron row's `pl-9.5`: a destination under the Destinations row.
 const NESTED_INDENT_PX: f32 = 38.;
@@ -76,22 +92,25 @@ pub fn fact_tone(tone: &str) -> Option<StatusTone> {
 
 /// The section's view now. The Stream row names the watchdog's top alert
 /// (`watchdogChipLabel(topWatchdogAlert(watchdogAlerts))`) and the cloud
-/// show carrying this session (`useSessionCloud`); the other areas' facts
-/// (Sidekick, the on-air encode) join as their lanes hand them over; each
-/// `None` leaves its row or reading out. The agents line and the Guests row
-/// are the section's own (see [`SessionSection`]).
+/// show carrying this session (`useSessionCloud`); the Sidekick row (P164)
+/// reads Sidekick's state as the Stream Manager's pane does; the on-air
+/// encode joins as its lane hands it over. The agents line and the Guests
+/// row are the section's own (see [`SessionSection`]).
 pub fn section_view(
     snapshot: &StudioSnapshot,
     telemetry: &HealthTelemetry,
     watchdog: &WatchdogState,
     cloud: Option<&CloudStatus>,
+    cohost: Option<&CohostState>,
 ) -> SessionSectionView {
+    let now = Utc::now();
     let inputs = SessionInputs {
         watchdog_chip: top_watchdog_alert(&watchdog.alerts).map(watchdog_chip_label),
         cloud: session_cloud_show(cloud, snapshot.session.status.session_id.as_deref()),
+        sidekick: Some(SidekickFact::of(cohost, now)),
         ..SessionInputs::default()
     };
-    SessionSectionView::from_snapshot(snapshot, telemetry, &inputs, Utc::now(), Instant::now())
+    SessionSectionView::from_snapshot(snapshot, telemetry, &inputs, now, Instant::now())
 }
 
 /// The Guests row (P165) as a fact: it opens the Guests page, the room's one
@@ -119,6 +138,14 @@ pub struct SessionSection {
     agents: AgentsState,
     /// Stop's request is out (`stopping`).
     agents_stopping: bool,
+    /// P164: Sidekick's state (`cohost.status`, then `cohost.state`).
+    cohost: Option<CohostState>,
+    /// Reads the view again every 5 s while on air (ages, alert expiry).
+    _sidekick_tick: Option<gpui::Task<()>>,
+    /// The session is on air (the Sidekick row's own condition).
+    live: bool,
+    /// The Studio is the page on screen.
+    shown: bool,
 }
 
 impl EventEmitter<OpenPage> for SessionSection {}
@@ -143,6 +170,7 @@ impl SessionSection {
             &telemetry.borrow(),
             &alerts.borrow(),
             cloud_status.as_ref(),
+            None,
         );
         let guests = guests_session_row(cloud_status.as_ref());
         let watchdog = cx.new(|cx| WatchdogCards::new(studio.clone(), runtime.clone(), cx));
@@ -164,16 +192,25 @@ impl SessionSection {
                 if !open {
                     break;
                 }
-                let snap = snapshot.borrow_and_update().clone();
+                // The telemetry wakes this ~12 times a second at idle: the
+                // snapshot is read through a borrow, not deep-cloned.
                 let cloud_status = cloud.borrow_and_update().status.clone();
-                let next = section_view(
-                    &snap,
-                    &telemetry.borrow_and_update(),
-                    &alerts.borrow_and_update(),
-                    cloud_status.as_ref(),
-                );
                 let guests = guests_session_row(cloud_status.as_ref());
                 let alive = this.update(cx, |section, cx| {
+                    // The borrows end before anything else runs on the section.
+                    let (next, live) = {
+                        let snap = snapshot.borrow_and_update();
+                        let next = section_view(
+                            &snap,
+                            &telemetry.borrow_and_update(),
+                            &alerts.borrow_and_update(),
+                            cloud_status.as_ref(),
+                            section.cohost.as_ref(),
+                        );
+                        (next, session_is_live(&snap.session.status))
+                    };
+                    section.live = live;
+                    section.arm_sidekick_tick(cx);
                     if section.view != next || section.guests != guests {
                         section.view = next;
                         section.guests = guests;
@@ -195,6 +232,10 @@ impl SessionSection {
                     Err(RecvError::Lagged(skipped)) => BackendEvent::ClientLagged { skipped },
                     Err(RecvError::Closed) => break,
                 };
+                // Only what `on_event` reads hops to the UI thread.
+                if !crate::app::backend_events::wants(&event, &EVENTS) {
+                    continue;
+                }
                 if this
                     .update(cx, |section, cx| section.on_event(event, cx))
                     .is_err()
@@ -213,9 +254,95 @@ impl SessionSection {
             guests,
             agents: AgentsState::default(),
             agents_stopping: false,
+            cohost: None,
+            _sidekick_tick: None,
+            live: session_is_live(&snap.session.status),
+            shown: true,
         };
         section.read_agents(cx);
+        section.read_cohost(cx);
+        section.arm_sidekick_tick(cx);
         section
+    }
+
+    /// The view again from the Studio's latest, with Sidekick's state.
+    fn reread_view(&mut self, cx: &mut Context<Self>) {
+        let snap = self.studio.snapshot();
+        let cloud_status = self.studio.cloud_now().status;
+        let next = section_view(
+            &snap,
+            &self.studio.telemetry_now(),
+            &self.studio.watchdog().borrow(),
+            cloud_status.as_ref(),
+            self.cohost.as_ref(),
+        );
+        if self.view != next {
+            self.view = next;
+            cx.notify();
+        }
+    }
+
+    /// The Studio page is on screen (`StudioPage::set_active`): the
+    /// Sidekick row's clock runs only while someone can see it.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown != shown {
+            self.shown = shown;
+            self.arm_sidekick_tick(cx);
+            if shown {
+                self.reread_view(cx);
+            }
+        }
+    }
+
+    /// `CohostSessionRow`'s 5 s clock, only while its row shows (on air, not
+    /// a recording alone) and the Studio is the page on screen.
+    fn arm_sidekick_tick(&mut self, cx: &mut Context<Self>) {
+        if !sidekick_tick_runs(self.live, self.shown) {
+            self._sidekick_tick = None;
+            return;
+        }
+        if self._sidekick_tick.is_some() {
+            return;
+        }
+        self._sidekick_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SIDEKICK_TICK).await;
+                if this
+                    .update(cx, |section, cx| section.reread_view(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// A `cohost.state`, pushed or read: an older tick never wins
+    /// (`applyCohostState`).
+    fn set_cohost(&mut self, next: CohostState, cx: &mut Context<Self>) {
+        let merged = apply_cohost_state(self.cohost.as_ref(), next);
+        if self.cohost.as_ref() != Some(&merged) {
+            self.cohost = Some(merged);
+            self.reread_view(cx);
+        }
+    }
+
+    /// `cohost.status` on every connection; a failed read leaves the row.
+    fn read_cohost(&mut self, cx: &mut Context<Self>) {
+        let client = self.studio.backend().clone();
+        let job = self
+            .runtime
+            .spawn(async move { client.request(COHOST_STATUS, json!({})).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(status)) = job.await else {
+                return;
+            };
+            let Ok(state) = serde_json::from_value::<CohostState>(status) else {
+                return;
+            };
+            let _ = this.update(cx, |section, cx| section.set_cohost(state, cx));
+        })
+        .detach();
     }
 
     fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
@@ -223,10 +350,22 @@ impl SessionSection {
             BackendEvent::Untyped { event, payload } if event == AGENTS_STATUS => {
                 self.set_agents(AgentsState::read(&payload), cx);
             }
-            BackendEvent::ConnectionClosed { .. } => self.set_agents(AgentsState::default(), cx),
+            BackendEvent::Untyped { event, payload } if event == COHOST_STATE => {
+                if let Ok(state) = serde_json::from_value::<CohostState>(payload) {
+                    self.set_cohost(state, cx);
+                }
+            }
+            BackendEvent::ConnectionClosed { .. } => {
+                self.set_agents(AgentsState::default(), cx);
+                self.cohost = None;
+                self.reread_view(cx);
+            }
             BackendEvent::Ready(_)
             | BackendEvent::EventsLagged(_)
-            | BackendEvent::ClientLagged { .. } => self.read_agents(cx),
+            | BackendEvent::ClientLagged { .. } => {
+                self.read_agents(cx);
+                self.read_cohost(cx);
+            }
             _ => {}
         }
     }
@@ -273,7 +412,7 @@ impl SessionSection {
                     object: "the agents",
                 };
                 if let Some(command) = backend_error_toast(&error, studio.is_connected(), context) {
-                    studio.post_notices(vec![command]);
+                    studio.post_press_answers(vec![command]);
                 }
             }
         });
@@ -332,7 +471,9 @@ impl SessionSection {
                     .gap(px(6.))
                     .child(StatusDot::new((fact.id, 0usize)).tone(tone))
                     .child(div().min_w_0().truncate().child(fact.value.clone())),
-            ),
+            )
+            // The dot's words, said after the label as a word value is.
+            .spoken_value(fact.value.clone()),
             None => NavigableRow::new(fact.id, fact.label.clone(), fact.value.clone()),
         };
         // Electron's NavigableRow leading icon: 16 px, secondary gray.
@@ -344,6 +485,14 @@ impl SessionSection {
             row = row.on_navigate(move |_, _, cx| {
                 this.update(cx, |_, cx| cx.emit(OpenPage::of(page))).ok();
             });
+        }
+        // P164: the Sidekick row is Sidekick's door, the Stream Manager
+        // window (`openCommentsWindow`), and its hint says so.
+        if fact.id == "sidekick" {
+            let now = Utc::now();
+            row = row
+                .hint(SidekickFact::of(self.cohost.as_ref(), now).hint)
+                .on_navigate(|_, _, cx| crate::screens::stream_manager::window::show(cx));
         }
         row
     }
@@ -454,8 +603,8 @@ fn actions() -> gpui::Div {
 
 /// The Session row's leading icon (`session-panel.tsx`): Livestream and
 /// Destinations share Broadcast, Output is FrameCorners, Stream is
-/// WarningCircle. Nested destination problems and Sidekick have none here
-/// (Electron's problem rows have no icon; Sidekick waits for Buddy).
+/// WarningCircle, Sidekick is UserSound. Nested destination problems have
+/// none here (Electron's problem rows have no icon).
 fn row_icon(id: &str) -> Option<IconName> {
     match id {
         "livestream" | "destinations" => Some(IconName::Broadcast),
@@ -463,6 +612,8 @@ fn row_icon(id: &str) -> Option<IconName> {
         "stream" => Some(IconName::WarningCircle),
         // `GuestsSessionRow`'s AccountIcon (Phosphor's UserCircle).
         "guests" => Some(IconName::UserCircle),
+        // `CohostSessionRow`'s BuddyPageIcon (Phosphor's UserSound).
+        "sidekick" => Some(IconName::UserSound),
         _ => None,
     }
 }
@@ -480,7 +631,7 @@ impl Render for SessionSection {
             Alert::new("session-camera-shared")
                 .variant(AlertVariant::Warning)
                 .title(CAMERA_SHARED_TITLE)
-                .description(notice)
+                .description(notice_body("session-camera-shared-message", &notice))
         });
         let runtime_alert = self
             .view
@@ -538,6 +689,16 @@ mod tests {
     }
 
     #[test]
+    fn the_sidekick_clock_runs_only_on_air_with_the_studio_shown() {
+        assert!(sidekick_tick_runs(true, true));
+        // A recording alone has no Sidekick row.
+        assert!(!sidekick_tick_runs(false, true));
+        // Another page is on screen.
+        assert!(!sidekick_tick_runs(true, false));
+        assert!(!sidekick_tick_runs(false, false));
+    }
+
+    #[test]
     fn the_session_rows_keep_electron_s_icons() {
         assert_eq!(row_icon("livestream"), Some(IconName::Broadcast));
         assert_eq!(row_icon("destinations"), Some(IconName::Broadcast));
@@ -545,6 +706,7 @@ mod tests {
         assert_eq!(row_icon("stream"), Some(IconName::WarningCircle));
         assert_eq!(row_icon("guests"), Some(IconName::UserCircle));
         assert_eq!(row_icon("destination"), None);
-        assert_eq!(row_icon("sidekick"), None);
+        // P164: `CohostSessionRow`'s BuddyPageIcon.
+        assert_eq!(row_icon("sidekick"), Some(IconName::UserSound));
     }
 }

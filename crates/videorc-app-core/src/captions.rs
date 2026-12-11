@@ -14,8 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::account::entitlements::EntitlementGate;
-use crate::livestream::captions_preflight::{self as preflight, BurnTarget};
-use crate::livestream::plan;
+use crate::livestream::captions_preflight as preflight;
 
 // --- the words ---
 
@@ -47,6 +46,10 @@ pub const TEXT_SIZE: &str = "Text size";
 pub const TEXT_SIZE_LABEL: &str = "Caption text size";
 pub const LANGUAGE: &str = "Spoken language";
 pub const LANGUAGE_HINT: &str = "Auto-detect works for most conversations.";
+/// Captions already listen to the Clips ring: a new language reaches them
+/// only at their next start, so the picker holds the language they hear.
+pub const LISTENING_LANGUAGE_LOCK_REASON: &str =
+    "Captions are listening in this language. Turn Live captions off to change it.";
 pub const LISTENING: &str = "Listening…";
 pub const PRIVACY_NOTE: &str = "When Live captions is on, Videorc sends your microphone audio to its transcription service only while you record or go live.";
 /// The reader window's name (`WINDOW_NAMES.captions`).
@@ -575,8 +578,12 @@ pub fn placement_bottom(layout: &Value, vertical: bool) -> Option<bool> {
 pub struct PageInputs<'a> {
     pub capture: &'a Value,
     pub status: &'a Status,
-    /// A recording or livestream runs.
+    /// A recording or livestream runs (`isSessionActive`; never the Clips
+    /// ring alone).
     pub session_active: bool,
+    /// `captionsCaptureActive`: something captions listen to runs, the Clips
+    /// ring included.
+    pub capture_active: bool,
     /// A talk-show room is open (Guests).
     pub room_open: bool,
     pub gate: &'a EntitlementGate,
@@ -637,13 +644,21 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         !inputs.room_open && preflight::platform_unavailable_reason(inputs.platform).is_some();
     let outputs = text("burnTarget", "stream");
     let livestream_blocker = if enabled && !platform_unavailable && !inputs.room_open {
-        livestream_blocker(capture, &outputs)
+        preflight::livestream_blocker_for(capture).map(preflight::OutputRule::description)
     } else {
         None
     };
     let can_toggle = (inputs.gate.allowed() && !platform_unavailable) || enabled;
-    let show_retry =
-        enabled && speech_active && matches!(inputs.status.state.as_str(), "blocked" | "error");
+    // Captions start with the capture, the Clips ring included, and the feed
+    // tries once per capture: a start that failed over the ring alone needs
+    // the Retry as much as one that failed over a recording.
+    let show_retry = enabled
+        && (speech_active || inputs.capture_active)
+        && matches!(inputs.status.state.as_str(), "blocked" | "error");
+    // Captions listening to the ring keep the language they started with
+    // (the feed sends it only at a start): the picker holds it until they
+    // stop, or it would show one language while they transcribe another.
+    let listening_on_ring = !speech_active && inputs.capture_active && inputs.status.is_active();
     let switch_line = if enabled {
         inputs.status.detail(speech_active)
     } else {
@@ -685,39 +700,17 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         style_id: text("styleId", "classic"),
         text_size: text("textSize", "m"),
         language: text("language", "auto"),
-        language_locked: speech_active,
+        language_locked: speech_active || listening_on_ring,
         language_description: if speech_active {
             SESSION_LOCK_REASON
+        } else if listening_on_ring {
+            LISTENING_LANGUAGE_LOCK_REASON
         } else {
             LANGUAGE_HINT
         },
         show_strip: inputs.status.is_active(),
         position_top: captions["position"].as_str() == Some("top"),
     }
-}
-
-/// `livestreamCaptionsBlockerFor`: the rule today's setup would break.
-fn livestream_blocker(capture: &Value, outputs: &str) -> Option<&'static str> {
-    let recording = plan::recording_video(capture);
-    let go_live = plan::go_live_plan(capture, &recording, false);
-    let streams: Vec<plan::Video> = go_live
-        .targets
-        .iter()
-        .map(|(.., video)| video.clone())
-        .collect();
-    let burn = if outputs == "both" {
-        BurnTarget::Both
-    } else {
-        BurnTarget::Stream
-    };
-    preflight::livestream_blocker(
-        true,
-        burn,
-        capture["recordEnabled"].as_bool().unwrap_or(false),
-        &recording,
-        &streams,
-    )
-    .map(|rule| rule.description())
 }
 
 /// `cloud.speech.transcript`'s rows, newest first: `12.3s` and the words.
@@ -791,6 +784,50 @@ mod tests {
 
     fn status(value: Value) -> Status {
         Status::of(Some(&value))
+    }
+
+    #[test]
+    fn over_the_clips_ring_alone_retry_shows_and_a_listening_language_holds() {
+        let capture = json!({ "captions": { "enabled": true, "language": "en" } });
+        let gate = EntitlementGate::Allowed;
+        let view = |state: &str, session_active: bool, capture_active: bool| {
+            let status = status(json!({ "state": state }));
+            page(&PageInputs {
+                capture: &capture,
+                status: &status,
+                session_active,
+                capture_active,
+                room_open: false,
+                gate: &gate,
+                platform: "win32",
+                microphone_device: None,
+                placement_bottom: None,
+            })
+        };
+
+        // The ring alone: a failed start keeps its Retry.
+        assert!(view("error", false, true).show_retry);
+        assert!(view("blocked", false, true).show_retry);
+        // Nothing captures: nothing to retry.
+        assert!(!view("error", false, false).show_retry);
+
+        // Captions listening to the ring hold their language.
+        let listening = view("listening", false, true);
+        assert!(listening.language_locked);
+        assert_eq!(
+            listening.language_description,
+            LISTENING_LANGUAGE_LOCK_REASON
+        );
+        // The ring with captions not listening: the language is free, and
+        // the outputs too (no session is running).
+        let waiting = view("error", false, true);
+        assert!(!waiting.language_locked);
+        assert!(!waiting.outputs_locked);
+        assert_eq!(waiting.language_description, LANGUAGE_HINT);
+        // A recording keeps its own lock and words.
+        let recording = view("listening", true, true);
+        assert!(recording.language_locked);
+        assert_eq!(recording.language_description, SESSION_LOCK_REASON);
     }
 
     fn line(session: &str, seq: u64, kind: &str, text: &str) -> Value {

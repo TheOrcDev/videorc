@@ -1,0 +1,224 @@
+// Windows parity proof for the Guests page (docs/gpui/parity.md P896-P901, P906-P916, P918-P927, P930, P931, P939):
+// the Room section (its row, counts, Open and Close the room with its question, what the room sends, the room's
+// message, the locks), the Invite link (field, Copy, New link with its question, the door switch, the consent line, the
+// limits) and Who's here (full, empty, the groups, a join request, each person's connection, badges, mic and screen
+// toggles and ⋯ menu with Rename, Remove and Ban).
+//
+//   pnpm proof:parity --mitm --keywalk --build target/debug --area guests-page \
+//     --scenarios scripts/lib/parity-proof-guests-page.mjs \
+//     --rows scripts/lib/parity-proof-guests-page.mjs
+//
+// Fake data only: the debug `gallery-seed-show-stage` opens a synthetic room (no LiveKit, no network), and states it
+// doesn't have (a join request, the room's message, a full room, nobody in it, an account with no plan) are
+// `cloud.state` events the backend proxy pushes (`--mitm`), each the gallery's room with one thing changed. A running
+// session is a pushed `recording.status`. Every question and menu is opened and cancelled: nobody is let in, declined,
+// muted, renamed, removed or banned, no link is made or copied, the door is not touched and View Premium is never
+// pressed. Nothing plays.
+
+import { push, room } from './parity-proof-show-stage.mjs'
+
+const GUESTS = { tab: 'guests' }
+const seed = (kind) => ({ cmd: ['gallery-seed-show-stage', { kind }], wait: 2000 })
+const UNSEED = { cmd: ['gallery-seed-show-stage', { kind: 'none' }], wait: 600 }
+const SCROLL_TOP = { scroll: { dy: -5000 }, wait: 300 }
+const CANCEL = [
+  { click: { name: 'Cancel', role: 'button' }, opt: true, wait: 400 },
+  { key: 'Escape', wait: 300 }
+]
+const ESC = { key: 'Escape', wait: 400 }
+const HAS = (...has) => ({ check: { has, timeoutMs: 6000 } })
+
+const MESSAGE = 'Proof: the room lost its link to YouTube for a moment.'
+const request = (n, name) => ({
+  requestId: `r_${n}`,
+  name,
+  askedAt: `2026-11-25T12:0${n}:00Z`,
+  device: 'laptop'
+})
+const WITH_REQUEST = room({ requests: [request(1, 'Lin')], message: MESSAGE })
+// Three people in a room for three.
+const FULL = (() => {
+  const r = room()
+  r.room.limits = { ...r.room.limits, roomSize: 3 }
+  return r
+})()
+// Only the host.
+const EMPTY = (() => {
+  const r = room()
+  r.room.guests = []
+  r.room.participants = r.room.participants.filter((p) => p.role === 'host')
+  r.room.stage = { ...r.room.stage, onStage: r.room.participants.map((p) => p.identity) }
+  return r
+})()
+
+// No plan, an allowance with talk shows (so the page shows) and the room closed: the Premium lock.
+const LOCKED = (() => {
+  const r = room()
+  r.entitled = false
+  r.plan = null
+  r.allowance = { enabled: true, talkShows: true }
+  r.room.phase = 'closed'
+  return r
+})()
+
+const NOW = '2026-12-11T10:00:00.000Z'
+const RECORDING = {
+  event: 'recording.status',
+  payload: { state: 'recording', sessionId: 'proof-guests', startedAt: NOW, durationMs: 0 },
+  wait: 1000
+}
+const IDLE = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
+const MORE_ADA = { click: { name: 'More for Ada', role: 'button' }, wait: 700 }
+
+const state = (id, steps, close = [], fin = []) => ({
+  id,
+  open: GUESTS,
+  steps: [SCROLL_TOP, ...steps],
+  close,
+  finally: [...fin, ESC, UNSEED, SCROLL_TOP]
+})
+
+export const SCENARIOS = [
+  // The open room with a join request and the room's message.
+  state('gp-open', [seed('open'), ...push(WITH_REQUEST)]),
+  // P911: New link asks first while people are in.
+  state(
+    'gp-new-link',
+    [seed('open'), { click: { name: 'New link', role: 'button' }, wait: 800 }],
+    CANCEL,
+    CANCEL
+  ),
+  // P922-P925: Ada's ⋯ menu.
+  { ...state('gp-menu', [seed('open'), MORE_ADA], [ESC], [ESC]), menuWalk: 4 },
+  // P926: Rename guest.
+  state(
+    'gp-rename',
+    [seed('open'), MORE_ADA, { click: { name: 'Rename…', role: 'menu-item' }, wait: 800 }],
+    CANCEL,
+    CANCEL
+  ),
+  // P927: Remove Ada?
+  state(
+    'gp-remove',
+    [seed('open'), MORE_ADA, { click: { name: 'Remove…', role: 'menu-item' }, wait: 800 }],
+    CANCEL,
+    CANCEL
+  ),
+  // P925: Ban Ada?
+  state(
+    'gp-ban',
+    [seed('open'), MORE_ADA, { click: { name: 'Ban…', role: 'menu-item' }, wait: 800 }],
+    CANCEL,
+    CANCEL
+  ),
+  // P931: Close the room asks first.
+  state(
+    'gp-close-question',
+    [seed('open'), { click: { name: 'Close the room', role: 'button' }, wait: 800 }],
+    CANCEL,
+    CANCEL
+  ),
+  // P913: the room is full.
+  state('gp-full', [seed('open'), ...push(FULL)]),
+  // P914: nobody has joined.
+  state('gp-empty', [seed('open'), ...push(EMPTY)]),
+  // P899: the room closed.
+  state('gp-closed', [seed('closed')]),
+  // P896: no plan (Talk shows with guests come with Videorc Premium.), with View Premium; the room closed.
+  state('gp-locked', [seed('closed'), ...push(LOCKED)]),
+  // P939: recording holds a closed room.
+  state('gp-session', [seed('closed'), RECORDING], [], [IDLE])
+]
+
+const control = (row, title, states, label, role) => ({
+  row,
+  title,
+  kind: 'control',
+  states,
+  label,
+  role
+})
+const text = (row, title, states, label, role = null) => ({
+  row,
+  title,
+  kind: 'text',
+  states,
+  label,
+  ...(role ? { role } : {})
+})
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const OPEN = ['gp-open']
+
+export const ROWS = [
+  text('P897', 'Room row', OPEN, '^Room open'),
+  text(
+    'P897',
+    '"Backstage time counts after 30 min"',
+    OPEN,
+    '^Backstage time counts after 30 min$'
+  ),
+  text('P898', '"1 wants to join"', OPEN, '^1 wants? to join$'),
+  text('P898', '"N on stage"', OPEN, '^\\d+ on stage$'),
+  text('P898', '"N backstage"', OPEN, '^\\d+ backstage$'),
+  text(
+    'P896',
+    'The Premium lock',
+    ['gp-locked'],
+    '^Talk shows with guests come with Videorc Premium\\.$'
+  ),
+  control('P896', 'Its "View Premium"', ['gp-locked'], '^View Premium$', 'button'),
+  text(
+    'P896',
+    'The session lock',
+    ['gp-session'],
+    '^The room opens once your recording or livestream ends\\.$'
+  ),
+  control('P899', '"Open the room"', ['gp-closed'], '^Open the room$', 'button'),
+  text('P900', 'What the room will send', ['gp-closed'], '^Horizontal \\d+×\\d+, \\d+ fps picture'),
+  text('P901', "The room's message", OPEN, `^${esc(MESSAGE)}$`),
+  control('P906', '"Invite link" field', OPEN, '^Invite link$', 'text-input'),
+  control('P907', '"Copy"', OPEN, '^Copy$', 'button'),
+  control('P908', '"New link"', OPEN, '^New link$', 'button'),
+  control('P909', 'Door switch', OPEN, '^Let anyone with the link in backstage$', 'switch'),
+  text('P910', 'Consent line', OPEN, '^Guests read this before they ask to join: “'),
+  text('P911', 'Dialog "Make a new link?"', ['gp-new-link'], '^Make a new link\\?$'),
+  text(
+    'P912',
+    'Limits',
+    OPEN,
+    '^Up to \\d+ guests? on stage, \\d+ (people|person) in the room\\.$'
+  ),
+  text('P913', '"The room is full…"', ['gp-full'], '^The room is full\\.'),
+  text(
+    'P914',
+    '"Nobody has joined yet. Share the link."',
+    ['gp-empty'],
+    '^Nobody has joined yet\\. Share the link\\.$'
+  ),
+  text('P915', '"Wants to join · 1"', OPEN, '^Wants to join · 1$'),
+  text('P915', '"On stage · N"', OPEN, '^On stage · \\d+$'),
+  text('P915', '"Backstage · N"', OPEN, '^Backstage · \\d+$'),
+  text('P916', 'The request row', OPEN, '^Lin'),
+  control('P916', '"Let in"', OPEN, '^Let in$', 'button'),
+  control('P916', '"Decline"', OPEN, '^Decline$', 'button'),
+  text('P918', 'Connection', OPEN, '(Excellent|Good|Weak|Poor) connection'),
+  text('P919', 'Mic badge', OPEN, '(Muted|Mic off|Mic held)'),
+  control('P920', 'Mic toggle', OPEN, '^(Mute Ada|Let Grace unmute)$', 'button'),
+  control('P921', 'Screen-share toggle', OPEN, '(screen|Screen)', 'button'),
+  control('P922', '"More for Ada"', OPEN, '^More for Ada$', 'button'),
+  control('P923', '"Rename…"', ['gp-menu'], '^Rename…$', 'menu-item'),
+  control('P924', '"Remove…"', ['gp-menu'], '^Remove…$', 'menu-item'),
+  control('P925', '"Ban…"', ['gp-menu'], '^Ban…$', 'menu-item'),
+  text('P926', 'Dialog "Rename guest"', ['gp-rename'], '^Rename guest$'),
+  control('P926', 'Its "Name"', ['gp-rename'], '^Name$', 'text-input'),
+  text('P927', 'Dialog "Remove Ada?"', ['gp-remove'], '^Remove Ada\\?$'),
+  text('P928', 'Dialog "Ban Ada?"', ['gp-ban'], '^Ban Ada\\?$'),
+  control('P930', '"Close the room"', OPEN, '^Close the room$', 'button'),
+  text('P931', 'Dialog "Close the room?"', ['gp-close-question'], '^Close the room\\?$'),
+  text(
+    'P939',
+    '"The room opens once your recording or livestream ends."',
+    ['gp-session'],
+    '^The room opens once your recording or livestream ends\\.$'
+  )
+]

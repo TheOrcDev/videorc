@@ -446,6 +446,31 @@ pub fn category_status(
     (results == 0).then(|| copy::NO_CATEGORIES.to_string())
 }
 
+/// `patchStreamTargetMetadataDraft`'s edit: one destination's override,
+/// made (with the shared privacy) when the draft has none yet. Every other
+/// destination's override is left as it was.
+pub fn patch_target(
+    draft: &mut MetadataDraft,
+    platform: &str,
+    edit: impl FnOnce(&mut TargetDraft),
+) {
+    if let Some(target) = draft
+        .target_overrides
+        .iter_mut()
+        .find(|t| t.platform == platform)
+    {
+        edit(target);
+    } else {
+        let mut target = TargetDraft {
+            platform: platform.to_string(),
+            privacy: draft.default_privacy,
+            ..TargetDraft::default()
+        };
+        edit(&mut target);
+        draft.target_overrides.push(target);
+    }
+}
+
 /// `customTextHint`.
 pub fn custom_text_hint(customize: bool, youtube: bool, label: &str) -> String {
     match (customize, youtube) {
@@ -466,6 +491,39 @@ mod tests {
             platform: platform.into(),
             ..TargetDraft::default()
         }
+    }
+
+    /// P740/P746: the custom switch and Twitch's language patch only their
+    /// own destination's draft.
+    #[test]
+    fn a_patch_changes_only_its_own_destination() {
+        let mut metadata = MetadataDraft {
+            default_privacy: Privacy::Unlisted,
+            target_overrides: vec![draft("youtube"), draft("twitch")],
+            ..MetadataDraft::default()
+        };
+        let before = metadata.clone();
+        patch_target(&mut metadata, "youtube", |d| d.customize = true);
+        assert!(metadata.target_overrides[0].customize);
+        assert_eq!(metadata.target_overrides[1], before.target_overrides[1]);
+
+        patch_target(&mut metadata, "twitch", |d| {
+            d.twitch_language = Some("ar".into())
+        });
+        assert_eq!(
+            metadata.target_overrides[1].twitch_language.as_deref(),
+            Some("ar")
+        );
+        assert_eq!(metadata.target_overrides[0].twitch_language, None);
+
+        // A destination without an override gets one, with the shared privacy.
+        patch_target(&mut metadata, "kick", |d| d.kick_category_id = Some(15));
+        let kick = metadata.target_overrides.last().unwrap();
+        assert_eq!(
+            (kick.platform.as_str(), kick.privacy, kick.kick_category_id),
+            ("kick", Privacy::Unlisted, Some(15))
+        );
+        assert_eq!(metadata.target_overrides.len(), 3);
     }
 
     #[test]

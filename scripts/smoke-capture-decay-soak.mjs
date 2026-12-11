@@ -95,6 +95,7 @@ import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { sha256File } from './lib/beta-release-manifest.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 // Electron: the soak creates and destroys the backend's native surface. GPUI:
 // the app owns its surface (see soakPreviewOwnership).
@@ -229,11 +230,15 @@ try {
     }
   }
 
+  // Before the launch: the real-source soak opens a real camera and microphone.
+  if (config.realSources)
+    requireRealDevicesOptIn('smoke:capture-decay-soak (a real camera, screen and microphone)')
   const launch = await launchDevApp({
     spawnSpec: packagedAppExecutable ? { command: packagedAppExecutable, args: [] } : undefined,
     launchViaMacosLaunchServices: Boolean(packagedAppExecutable),
     packagedSmokeCommandCapability: packagedSmokeCapability,
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_USER_DATA_DIR: userDataDir,

@@ -22,6 +22,18 @@ const TWITCH_ACCOUNT = [
   }
 ]
 
+// The thumbnail field shows only while a YouTube destination is on, and takes a file only once the YouTube account
+// is signed in (Electron's `ThumbnailField`, `disabled={disabled || !youtubeSignedIn}`).
+const YOUTUBE_ACCOUNT = [
+  {
+    id: 'smoke-youtube-acc',
+    platform: 'youtube',
+    accountId: 'smoke-youtube-1',
+    accountLabel: 'SmokeYouTube',
+    status: 'connected'
+  }
+]
+
 const CATEGORY_RESULTS = [
   { id: '509658', name: 'Just Chatting' },
   { id: '1469308723', name: 'Software and Game Development' }
@@ -53,6 +65,14 @@ const YOUTUBE_OAUTH_TARGET = {
     }
   ],
   wait: 300
+}
+
+// The category picker is inside Twitch's own details row, which opens by itself only when the row has an issue: open
+// it unless the picker is already showing.
+const OPEN_TWITCH_DETAILS = {
+  cmd: ['ui-click', { id: 'stream-details-twitch', role: 'button' }],
+  unless: 'Choose a category…',
+  wait: 400
 }
 
 const ENABLE_TWITCH_TARGET = {
@@ -169,6 +189,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 }
     ],
     close: closeCategoryPopover,
@@ -192,6 +213,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'co' }],
@@ -219,6 +241,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      OPEN_TWITCH_DETAILS,
       { click: { name: 'Choose a category…', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'zzzz' }],
@@ -247,6 +270,7 @@ export const SCENARIOS = [
         wait: 350
       },
       { scroll: { dy: 600 }, wait: 350 },
+      { ...OPEN_TWITCH_DETAILS, unless: 'Just Chatting' },
       { click: { name: 'Just Chatting', role: 'button' }, wait: 400 },
       {
         cmd: ['ui-set-value', { role: 'text-input', label: 'Search categories…', value: 'dev' }],
@@ -261,10 +285,11 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: null, thumbnailError: null }
+          { clear: true, accounts: YOUTUBE_ACCOUNT, thumbnailAssetId: null, thumbnailError: null }
         ],
         wait: 350
       },
@@ -277,10 +302,16 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: 'smoke-thumb-16x9', thumbnailError: null }
+          {
+            clear: true,
+            accounts: YOUTUBE_ACCOUNT,
+            thumbnailAssetId: 'smoke-thumb-16x9',
+            thumbnailError: null
+          }
         ],
         wait: 400
       },
@@ -293,10 +324,16 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: 'smoke-thumb-square', thumbnailError: null }
+          {
+            clear: true,
+            accounts: YOUTUBE_ACCOUNT,
+            thumbnailAssetId: 'smoke-thumb-square',
+            thumbnailError: null
+          }
         ],
         wait: 400
       },
@@ -329,8 +366,12 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
-        cmd: ['studio-destinations-parity-seed', { clear: true, clearChatCommands: true }],
+        cmd: [
+          'studio-destinations-parity-seed',
+          { clear: true, accounts: YOUTUBE_ACCOUNT, clearChatCommands: true }
+        ],
         wait: 300
       },
       { scroll: { dy: 600 }, wait: 350 },

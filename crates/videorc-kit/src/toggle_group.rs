@@ -24,7 +24,8 @@ use smallvec::SmallVec;
 use crate::{
     badge::plate_shadows,
     icon::{IconName, icon},
-    theme::{Appearance, faded_over, hsla, resolve, with_alpha},
+    tabular_nums::TabularNums,
+    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius, size},
     tooltip::tooltip,
 };
@@ -43,6 +44,7 @@ pub struct ToggleItem {
     /// The child is a chip's content (a leading mark, words, a badge), not
     /// a card: drawn at the control height in a row.
     chip: bool,
+    tabular_nums: bool,
 }
 
 impl ToggleItem {
@@ -54,7 +56,15 @@ impl ToggleItem {
             tooltip: None,
             disabled: false,
             chip: false,
+            tabular_nums: false,
         }
+    }
+
+    /// The label's digits at one width (`tabular-nums`): a chip that ends
+    /// in a count (the Activity pane's "Follows 12") keeps its width.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
+        self
     }
 
     /// Custom chip body (a style swatch, title and description). The item's
@@ -241,7 +251,7 @@ pub fn next_values(
 impl RenderOnce for ToggleGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let height = if self.xs { 24.0 } else { size::CONTROL };
         let text_size = if self.xs { 12.0 } else { 14.0 };
         let order: Vec<SharedString> = self.items.iter().map(|item| item.value.clone()).collect();
@@ -264,9 +274,17 @@ impl RenderOnce for ToggleGroup {
                 let custom = item.child.is_some() && !item.chip;
                 let inline_chip = item.child.is_some() && item.chip;
                 let tip = item.tooltip.clone();
-                let body = item
-                    .child
-                    .unwrap_or_else(|| item.label.clone().into_any_element());
+                let tabular = item.tabular_nums;
+                let body = item.child.unwrap_or_else(|| {
+                    if tabular {
+                        div()
+                            .tabular_nums()
+                            .child(item.label.clone())
+                            .into_any_element()
+                    } else {
+                        item.label.clone().into_any_element()
+                    }
+                });
 
                 let mut chip = gpui_base::Toggle::new(chip_id)
                     .pressed(pressed)
@@ -529,7 +547,7 @@ impl Toggle {
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let (pressed, disabled) = (self.pressed, self.disabled);
         let fade = |color: Color| {
             if disabled {

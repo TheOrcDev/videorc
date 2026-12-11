@@ -4,7 +4,10 @@
 //! and the backend's D3D11 presenter path. Follow's front-app watcher is
 //! [`front_app`]. Smoke place/raise use `SetWindowPos` without activation.
 
+pub mod contrast;
 pub mod front_app;
+mod power;
+pub mod window_capture;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -15,8 +18,9 @@ use windows_sys::Win32::Globalization::{
     GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_STIMEFORMAT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    GetWindowDisplayAffinity, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
+    WDA_MONITOR, WDA_NONE,
 };
 
 use super::{OsResult, Platform, ScreenFrame, SmokeWindowLevel};
@@ -34,6 +38,56 @@ pub fn set_app_user_model_id(app_id: &str) {
             "[videorc-app] SetCurrentProcessExplicitAppUserModelID({app_id}) failed: 0x{:08x}",
             hr as u32
         );
+    }
+}
+
+/// How long this process has existed, in milliseconds: from its creation
+/// (`GetProcessTimes`) to now (`GetSystemTimePreciseAsFileTime`), so the
+/// loader's time before `main` counts. `None` when Windows does not answer.
+pub fn process_age_ms() -> Option<f64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: the current-process pseudo handle needs no closing, and every
+    // pointer is to a local FILETIME.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: writes one FILETIME.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    // FILETIME counts 100 ns ticks.
+    Some(ticks(now).checked_sub(ticks(created))? as f64 / 10_000.0)
+}
+
+/// The second launch grants foreground access to the primary before sending
+/// the handoff so the primary can focus its main window on receipt.
+pub fn allow_handoff_focus(pid: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+
+    if pid == 0 || pid == ASFW_ANY {
+        return;
+    }
+    // SAFETY: this is a specific process ID from the instance descriptor.
+    if unsafe { AllowSetForegroundWindow(pid) } == 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("[videorc-app] could not grant foreground access to pid {pid}: {error}");
     }
 }
 
@@ -62,10 +116,11 @@ pub fn os_release() -> Option<String> {
 /// `VIDEORC_ALLOW_UNSUPPORTED_WINDOWS=1` lets a dev or lab box through.
 ///
 /// The dialog is the native message box (Electron's `showMessageBoxSync`), with
-/// Electron's title, message and detail. Its one button reads "OK" rather
-/// than Electron's "Quit": a labelled button needs `TaskDialogIndirect`, which
-/// needs a common-controls v6 manifest the app does not embed (and a missing
-/// import would stop the app from starting at all).
+/// Electron's title, message, detail and one "Quit" button. `MessageBoxW` has
+/// no labelled buttons, and `TaskDialogIndirect` needs a common-controls v6
+/// manifest the app does not embed (a missing import would stop the app from
+/// starting at all), so a CBT hook on this thread relabels the box's OK button
+/// as the box activates ([`floor_button_hook`]). The box still returns `IDOK`.
 pub fn enforce_windows_floor() -> bool {
     use videorc_app_core::desktop::windows_floor::{
         ALLOW_UNSUPPORTED_ENV, DIALOG_MESSAGE, DIALOG_TITLE, WindowsFloor, dialog_detail, verdict,
@@ -84,11 +139,15 @@ pub fn enforce_windows_floor() -> bool {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
             };
-            let wide = |text: &str| -> Vec<u16> {
-                text.encode_utf16().chain(std::iter::once(0)).collect()
-            };
             let text = wide(&format!("{DIALOG_MESSAGE}\n\n{}", dialog_detail(&release)));
             let title = wide(DIALOG_TITLE);
+            // Removed when it drops, once the modal box has returned.
+            let hook = FloorButtonHook::install();
+            if hook.is_none() {
+                eprintln!(
+                    "[videorc-app] the Windows 11 dialog's Quit label hook failed; it shows OK"
+                );
+            }
             // SAFETY: both strings are NUL-terminated UTF-16; no owner window.
             unsafe {
                 MessageBoxW(
@@ -98,9 +157,69 @@ pub fn enforce_windows_floor() -> bool {
                     MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
                 )
             };
+            drop(hook);
             true
         }
     }
+}
+
+/// The Windows 11 dialog's CBT hook on this thread ([`floor_button_hook`]),
+/// removed when this guard drops.
+struct FloorButtonHook(windows_sys::Win32::UI::WindowsAndMessaging::HHOOK);
+
+impl FloorButtonHook {
+    /// Installs the hook on this thread, or `None` when Windows refuses it.
+    fn install() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_CBT};
+        // SAFETY: a hook on this thread only (no module handle) with a
+        // `'static` procedure; `Drop` removes it.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_CBT,
+                Some(floor_button_hook),
+                std::ptr::null_mut(),
+                GetCurrentThreadId(),
+            )
+        };
+        (!hook.is_null()).then_some(Self(hook))
+    }
+}
+
+impl Drop for FloorButtonHook {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+        // SAFETY: the live hook `install` put in, removed once.
+        unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// `text` as NUL-terminated UTF-16.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The Windows 11 dialog's CBT hook: as the message box activates
+/// (`HCBT_ACTIVATE`, its `HWND` in `wparam`), its OK button takes Electron's
+/// "Quit" label. Every call is passed on unchanged.
+unsafe extern "system" fn floor_button_hook(
+    code: i32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use videorc_app_core::desktop::windows_floor::DIALOG_BUTTON;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HCBT_ACTIVATE, IDOK, SetDlgItemTextW,
+    };
+    if code == HCBT_ACTIVATE as i32 {
+        let label = wide(DIALOG_BUTTON);
+        // SAFETY: `wparam` is the activating window: the message box, the
+        // only window this thread has before the app starts. `label` is
+        // NUL-terminated UTF-16 that outlives the call.
+        unsafe { SetDlgItemTextW(wparam as _, IDOK, label.as_ptr()) };
+    }
+    // SAFETY: the hook's own arguments, passed on as a CBT hook must.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 /// The user's way of writing a day and a time (`format::day_label`): the
@@ -132,6 +251,31 @@ pub fn date_style() -> Option<videorc_app_core::format::DateStyle> {
         &locale,
         twenty_four_hour,
     ))
+}
+
+/// Whether a Windows contrast theme is on now (`SPI_GETHIGHCONTRAST`'s
+/// `HCF_HIGHCONTRASTON`), what Chromium's `prefers-contrast: more` follows.
+/// Read at start, and again by [`contrast::watch`] when a setting changes
+/// (gpui-pre-windows keeps `SPI_SETHIGHCONTRAST` to itself, #2990).
+pub fn high_contrast_on() -> bool {
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+    let mut high_contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `high_contrast` is ours, its `cbSize` set as the call asks;
+    // nothing is written back to the user's settings (`fWinIni` 0).
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            high_contrast.cbSize,
+            (&raw mut high_contrast).cast(),
+            0,
+        )
+    };
+    read != 0 && high_contrast.dwFlags & HCF_HIGHCONTRASTON != 0
 }
 
 /// The window's `HWND`, from the handle GPUI hands out.
@@ -171,6 +315,96 @@ pub fn set_title_bar_dark_mode(window: &Window, dark: bool) -> OsResult<()> {
     Ok(())
 }
 
+/// The smoke read of `window`'s display affinity (P1547, P1548):
+/// `exclude-from-capture` while Hide from stream protects it, `none` when
+/// every capture app sees it, `monitor` for the older black-box affinity.
+pub fn display_affinity(window: &Window) -> &'static str {
+    let Ok(hwnd) = hwnd(window) else {
+        return "unknown";
+    };
+    let mut affinity = 0u32;
+    // SAFETY: live HWND from this process's window; affinity out-param.
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } == 0 {
+        return "unknown";
+    }
+    match affinity {
+        WDA_NONE => "none",
+        WDA_EXCLUDEFROMCAPTURE => "exclude-from-capture",
+        WDA_MONITOR => "monitor",
+        _ => "unknown",
+    }
+}
+
+/// The smoke read of whether `window` is minimized (`IsIconic`), as
+/// macOS's `isMiniaturized`: P1521's second launch must bring it back.
+pub fn is_window_minimized(window: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    // SAFETY: live HWND from this process's window.
+    hwnd(window).is_ok_and(|hwnd| unsafe { IsIconic(hwnd) } != 0)
+}
+
+/// The smokes' read of `window`'s frame as Windows holds it (P043, P045,
+/// P046): its title, the DWM system backdrop (`mica` is
+/// `DWMSBT_MAINWINDOW`, which GPUI sets for `MicaBackdrop`) and the height
+/// of the title bar the OS draws above the client area, in physical pixels.
+pub fn smoke_frame(window: &Window) -> serde_json::Value {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    };
+    let hwnd = match hwnd(window) {
+        Ok(hwnd) => hwnd,
+        Err(error) => return serde_json::json!({ "error": error }),
+    };
+    // SAFETY: live HWND from this process's window; the buffer holds the
+    // title's length plus its NUL.
+    let title = unsafe {
+        let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32).max(0);
+        String::from_utf16_lossy(&buffer[..copied as usize])
+    };
+    let mut backdrop: i32 = -1;
+    // SAFETY: live HWND; `backdrop` is the `DWM_SYSTEMBACKDROP_TYPE` (an
+    // `i32`) the attribute reads into.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&raw mut backdrop).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let backdrop = match (read >= 0, backdrop) {
+        (false, _) => "unreadable",
+        (true, 0) => "auto",
+        (true, 1) => "none",
+        (true, 2) => "mica",
+        (true, 3) => "acrylic",
+        (true, 4) => "mica-alt",
+        (true, _) => "other",
+    };
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut client = POINT { x: 0, y: 0 };
+    // SAFETY: live HWND; both out-parameters are stack values.
+    let title_bar = unsafe {
+        (GetWindowRect(hwnd, &raw mut frame) != 0 && ClientToScreen(hwnd, &raw mut client) != 0)
+            .then(|| client.y - frame.top)
+    };
+    serde_json::json!({
+        "title": title,
+        "backdrop": backdrop,
+        "titleBarHeight": title_bar,
+    })
+}
+
 /// Use native monitor coordinates for remote placement, including mixed-DPI
 /// desktops. GPUI's per-display logical coordinates cannot be passed directly
 /// to SetWindowPos. IDs and enumeration order still come from GPUI.
@@ -200,6 +434,35 @@ pub fn remote_display(id: u64) -> Option<videorc_app_core::studio::remote_screen
         work_area: rect(info.rcWork),
         primary: info.dwFlags & 1 != 0,
     })
+}
+
+/// What GPUI adds around a window's bounds on Windows: a standard window's
+/// title bar and resize borders (`WS_OVERLAPPEDWINDOW`), measured at 96 DPI
+/// so they are in the logical pixels GPUI's display bounds use, split as
+/// GPUI splits them ([`FrameInsets::split_evenly`]). W199: the first window
+/// opened under the screen's top edge and behind the taskbar on 1280×800.
+///
+/// [`FrameInsets::split_evenly`]: videorc_app_core::desktop::window_frames::FrameInsets::split_evenly
+pub fn window_frame_insets() -> videorc_app_core::desktop::window_frames::FrameInsets {
+    use videorc_app_core::desktop::window_frames::FrameInsets;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `rect` is a valid, writable RECT for the call's duration.
+    if unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, 96) } == 0 {
+        // Windows 10 and 11's frame at 96 DPI.
+        return FrameInsets::split_evenly(16.0, 39.0);
+    }
+    FrameInsets::split_evenly(
+        f64::from(rect.right - rect.left),
+        f64::from(rect.bottom - rect.top),
+    )
 }
 
 pub struct WindowsOs;
@@ -247,29 +510,26 @@ impl Platform for WindowsOs {
     }
 
     /// Electron's `setBounds` on Windows: top-left screen points, shown
-    /// without taking focus (`SWP_NOACTIVATE`).
+    /// without taking focus (`SWP_NOACTIVATE`). `SetWindowPos` takes
+    /// physical pixels, so the points are scaled by the window's own factor
+    /// (a 1120-point Stream Manager on a 125 % display is 1400 pixels wide).
     fn set_window_frame(&self, window: &Window, frame: ScreenFrame) -> OsResult<()> {
-        let hwnd = hwnd(window)?;
-        let x = frame.x.round() as i32;
-        let y = frame.y.round() as i32;
-        let cx = frame.width.round().max(1.0) as i32;
-        let cy = frame.height.round().max(1.0) as i32;
-        // SAFETY: live HWND; flags keep Z-order and skip activation.
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                x,
-                y,
-                cx,
-                cy,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        };
-        if ok == 0 {
-            return Err("SetWindowPos(place) failed".into());
-        }
-        Ok(())
+        let scale = f64::from(window.scale_factor());
+        set_native_frame(
+            window,
+            ScreenFrame {
+                x: frame.x * scale,
+                y: frame.y * scale,
+                width: frame.width * scale,
+                height: frame.height * scale,
+            },
+        )
+    }
+
+    /// The Screen key's placement takes `window_frame`'s own coordinates,
+    /// which are already physical pixels (`GetWindowRect`).
+    fn set_remote_window_frame(&self, window: &Window, frame: ScreenFrame) -> OsResult<()> {
+        set_native_frame(window, frame)
     }
 
     fn window_frame(
@@ -299,11 +559,23 @@ impl Platform for WindowsOs {
 
     fn show_window(&self, window: &Window, focus: bool) -> OsResult<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+            IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow,
+            ShowWindow,
         };
         let hwnd = hwnd(window)?;
+        // SAFETY: hwnd is a live window on this process's UI thread.
         unsafe {
-            ShowWindow(hwnd, if focus { SW_RESTORE } else { SW_SHOWNOACTIVATE });
+            if focus {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else if IsWindowVisible(hwnd) == 0 {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                // A visible window can already be snapped or maximized.
+                SetForegroundWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         Ok(())
     }
@@ -360,16 +632,37 @@ impl Platform for WindowsOs {
         Ok(())
     }
 
-    fn set_keep_on_top(&self, _: &Window, _: bool) -> OsResult<()> {
-        Err("Keep on top isn't written for windows yet (plan 260 S2.6)".into())
+    fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()> {
+        let hwnd = hwnd(window)?;
+        let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // SAFETY: a live window on this process's UI thread. The flags
+        // change its Z-order without moving, resizing or activating it.
+        let changed = unsafe {
+            SetWindowPos(
+                hwnd,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if changed == 0 {
+            return Err(format!(
+                "SetWindowPos(Keep on top): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 
-    fn keep_display_awake(&self, _: &str) -> OsResult<u32> {
-        Err("The display sleep guard isn't written for windows yet (plan 260 S2.6)".into())
+    fn keep_display_awake(&self, reason: &str) -> OsResult<u32> {
+        power::hold(reason)
     }
 
-    fn release_display(&self, _: u32) -> OsResult<()> {
-        Err("The display sleep guard isn't written for windows yet (plan 260 S2.6)".into())
+    fn release_display(&self, blocker: u32) -> OsResult<()> {
+        power::release(blocker)
     }
 
     fn bundle_id(&self) -> Option<String> {
@@ -403,6 +696,31 @@ fn media_access_status(status: DeviceAccessStatus) -> MediaAccessStatus {
         DeviceAccessStatus::DeniedByUser => MediaAccessStatus::Denied,
         _ => MediaAccessStatus::Unknown,
     }
+}
+
+/// `SetWindowPos` in physical pixels, shown without taking focus.
+fn set_native_frame(window: &Window, frame: ScreenFrame) -> OsResult<()> {
+    let hwnd = hwnd(window)?;
+    let x = frame.x.round() as i32;
+    let y = frame.y.round() as i32;
+    let cx = frame.width.round().max(1.0) as i32;
+    let cy = frame.height.round().max(1.0) as i32;
+    // SAFETY: live HWND; flags keep Z-order and skip activation.
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            x,
+            y,
+            cx,
+            cy,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        return Err("SetWindowPos(place) failed".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

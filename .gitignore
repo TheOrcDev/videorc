@@ -11,10 +11,15 @@ vendor/ffmpeg/current/
 vendor/ffmpeg/macos-*/
 vendor/ffmpeg/windows-x64/
 vendor/ffmpeg/linux-x64/
+vendor/libsrt/_build/
+vendor/libsrt/_src/
+vendor/libsrt/current/
 docs/acceptance/artifacts/
 
 .DS_Store
 *.log
+# A real Chromium localStorage LevelDB (its write-ahead log is data).
+!crates/videorc-app-core/tests/fixtures/electron-0371-local-storage/*.log
 *.tmp
 
 .env

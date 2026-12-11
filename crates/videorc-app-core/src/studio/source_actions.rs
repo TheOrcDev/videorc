@@ -335,8 +335,8 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// Electron's `refreshPreview` at launch (`ensureNativePreviewCamera`,
-    /// then `ensureNativePreviewScreen`) where no preview element starts
-    /// the scene's captures (Windows until plan 260 S2.3b). Without them
+    /// then `ensureNativePreviewScreen`): the scene load (the preview
+    /// element's, or Windows' follower's) starts no capture. Without them
     /// the Clips ring refused to start (`replay-sources-not-ready`: no
     /// camera frame) and a camera scene's Record waited on a camera nobody
     /// opened. Each start is the one an idle pick sends, so a capture that
@@ -1084,6 +1084,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         let options = ReconcileOptions {
             withhold_defaults: self.config.withhold_device_defaults,
+            allow_default_screen: self.config.allow_default_screen,
             disconnected_camera_id,
             ..ReconcileOptions::default()
         };

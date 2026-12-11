@@ -14,7 +14,9 @@
 //!   launch). Smoke and probe runs neither read nor write them
 //!   ([`persistence_enabled`]).
 //! - [`PreviewWindowPrefs`] and [`close_prefs`]: the detached Preview's
-//!   remembered state, for its window (L1).
+//!   remembered state, for its window (L1); [`electron_preview_crossover_patch`]:
+//!   Electron's mode-less state read as docked once, at the crossover on every
+//!   platform (plan 260 Q251).
 //! - [`conform_content_to_aspect`] and [`preview_min_content_size`]: the
 //!   floating Preview follows the output's aspect (a vertical preset makes
 //!   it portrait), as Electron's `applyPreviewWindowAspect` does.
@@ -185,6 +187,46 @@ pub fn centered_frame_in_work_area(
         y: work_area.y + ((work_area.height - height) / 2.0).max(0.0),
         width,
         height,
+    }
+}
+
+/// What a window's frame (title bar and borders) takes around its content,
+/// in the same logical pixels as a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameInsets {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl FrameInsets {
+    /// GPUI on Windows (gpui-pre-windows 0.3.14, `calculate_window_rect`)
+    /// takes a window's bounds as its client area and grows the window
+    /// rectangle by the frame's whole width and height split in half: half
+    /// to the left and top, the rest to the right and bottom. So content
+    /// placed at the work area's top edge put the title bar above the screen
+    /// and the bottom edge behind the taskbar (W199, a 1280×800 display).
+    pub fn split_evenly(width: f64, height: f64) -> Self {
+        let left = (width / 2.0).floor();
+        let top = (height / 2.0).floor();
+        Self {
+            left,
+            top,
+            right: width - left,
+            bottom: height - top,
+        }
+    }
+}
+
+/// The part of `work_area` a window's content may fill when its frame
+/// (`insets`) must stay inside `work_area` too.
+pub fn content_area_inside_frame(work_area: Rect, insets: FrameInsets) -> Rect {
+    Rect {
+        x: work_area.x + insets.left,
+        y: work_area.y + insets.top,
+        width: (work_area.width - insets.left - insets.right).max(1.0),
+        height: (work_area.height - insets.top - insets.bottom).max(1.0),
     }
 }
 
@@ -378,6 +420,41 @@ impl PreviewWindowPrefs {
     }
 }
 
+/// The GPUI app's mark in `preview-window.json` (plan 260 S5.0-X-LINUX, Q251):
+/// every write of this app carries it, so a file without it was written by
+/// Electron only, and [`electron_preview_crossover_patch`] runs once per
+/// profile on every platform. Electron merges the file the same way
+/// (`{ ...load(), ...patch }`), so a rollback to Electron keeps the mark.
+pub const PREVIEW_GPUI_MARK_KEY: &str = "gpuiAdopted";
+
+/// What the GPUI app writes the first time it opens an Electron profile's
+/// `preview-window.json` (macOS, Windows, and Linux alike; plan 260 Q251), or
+/// `None` when the file is not Electron's: absent or empty (a new install), or
+/// already carrying [`PREVIEW_GPUI_MARK_KEY`] (a state this app wrote itself,
+/// never touched).
+///
+/// Electron saves the mode only when the streamer presses Pop out or Show
+/// here (`setPreviewWindowMode`); a new install opens its Preview docked and
+/// writes just `{"open":true}` (measured on Warchief, 2026-12-05). Without
+/// a mode, `initialPreviewWindowMode` reads any remembered state as an
+/// install from before docking and floats it, so the GPUI app (on the same
+/// rule, [`PreviewWindowPrefs::existing_install`]) popped the Preview out of
+/// a Studio where the streamer last saw it docked. So the crossover reads a
+/// missing (or unknown) mode as docked and saves that choice. A mode
+/// Electron saved is the streamer's own and stays as it is.
+pub fn electron_preview_crossover_patch(prefs: &Map<String, Value>) -> Option<Map<String, Value>> {
+    if prefs.is_empty() || prefs.contains_key(PREVIEW_GPUI_MARK_KEY) {
+        return None;
+    }
+    let mut patch = Map::new();
+    patch.insert(PREVIEW_GPUI_MARK_KEY.into(), Value::Bool(true));
+    let saved = prefs.get("mode").and_then(Value::as_str);
+    if !matches!(saved, Some("docked" | "floating")) {
+        patch.insert("mode".into(), Value::from("docked"));
+    }
+    Some(patch)
+}
+
 /// `previewWindowClosePrefs`: the frame the window had, and `open: false`
 /// unless quitting closed it (a window quitting closes comes back).
 pub fn close_prefs(frame: Option<Rect>, app_quitting: bool) -> Map<String, Value> {
@@ -400,6 +477,60 @@ mod tests {
             bounds: Rect::new(x, y, width, height),
             work_area: Rect::new(x, y + menu, width, height - menu),
         }
+    }
+
+    /// W199: a 1280×800 display with a 48 px taskbar. The main window's
+    /// content (1180×780 wanted, 960×660 at least) and GPUI's frame around it
+    /// (16 × 39 at 96 DPI, split in half) both stay inside the work area.
+    #[test]
+    fn the_first_window_and_its_frame_fit_a_small_work_area() {
+        let work_area = Rect::new(0.0, 0.0, 1280.0, 752.0);
+        let insets = FrameInsets::split_evenly(16.0, 39.0);
+        assert_eq!(
+            insets,
+            FrameInsets {
+                left: 8.0,
+                top: 19.0,
+                right: 8.0,
+                bottom: 20.0
+            }
+        );
+        let content_area = content_area_inside_frame(work_area, insets);
+        let content = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), content_area);
+        assert_eq!(content, Rect::new(50.0, 19.0, 1180.0, 713.0));
+        let window = Rect::new(
+            content.x - insets.left,
+            content.y - insets.top,
+            content.width + insets.left + insets.right,
+            content.height + insets.top + insets.bottom,
+        );
+        assert!(
+            window.x >= work_area.x && window.y >= work_area.y,
+            "{window:?}"
+        );
+        assert!(window.right() <= work_area.right(), "{window:?}");
+        assert!(window.bottom() <= work_area.bottom(), "{window:?}");
+        // Without the frame the content alone filled the work area: GPUI then
+        // put the title bar 19 px above the screen's top edge.
+        let unclamped = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), work_area);
+        assert_eq!(unclamped.y - insets.top, -19.0);
+    }
+
+    /// A display with room keeps the wanted size, centred, and a work area
+    /// smaller than the frame still leaves a positive content area.
+    #[test]
+    fn a_large_work_area_keeps_the_wanted_size_and_a_tiny_one_stays_positive() {
+        let insets = FrameInsets::split_evenly(16.0, 39.0);
+        let content_area = content_area_inside_frame(Rect::new(0.0, 0.0, 1920.0, 1032.0), insets);
+        let content = centered_frame_in_work_area((1180.0, 780.0), (960.0, 660.0), content_area);
+        assert_eq!((content.width, content.height), (1180.0, 780.0));
+        assert_eq!(content.x, 8.0 + (1904.0 - 1180.0) / 2.0);
+        let tiny = content_area_inside_frame(Rect::new(0.0, 0.0, 10.0, 20.0), insets);
+        assert_eq!((tiny.width, tiny.height), (1.0, 1.0));
+        assert_eq!(
+            content_area_inside_frame(content_area, FrameInsets::default()),
+            content_area
+        );
     }
 
     #[test]
@@ -552,6 +683,96 @@ mod tests {
         // `alwaysOnTop` counts only when exactly true.
         let forged = patch(json!({"alwaysOnTop": "true"}));
         assert!(!PreviewWindowPrefs::from_json(&forged).always_on_top);
+    }
+
+    #[test]
+    fn electrons_mode_less_preview_state_reads_as_docked_once() {
+        let object = |value: Value| match value {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let patch = |value: Value| electron_preview_crossover_patch(&object(value));
+        // What a new Electron install leaves while its Preview is docked.
+        assert_eq!(
+            patch(json!({"open": true})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // Closed in Electron, or with a frame: still no mode, still docked.
+        assert_eq!(
+            patch(json!({"open": false, "frame": {"x": 1, "y": 2, "width": 640, "height": 360}})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // A mode Electron never writes reads as no mode.
+        assert_eq!(
+            patch(json!({"open": true, "mode": "attached"})),
+            Some(object(json!({"gpuiAdopted": true, "mode": "docked"})))
+        );
+        // A mode the streamer chose in Electron stays; only the mark is added.
+        for mode in ["floating", "docked"] {
+            assert_eq!(
+                patch(json!({"open": true, "mode": mode})),
+                Some(object(json!({"gpuiAdopted": true})))
+            );
+        }
+        // A new install, and every state this app wrote: never touched.
+        assert_eq!(patch(json!({})), None);
+        assert_eq!(patch(json!({"open": false, "gpuiAdopted": true})), None);
+        assert_eq!(
+            patch(json!({"open": true, "mode": "docked", "gpuiAdopted": true})),
+            None
+        );
+        assert_eq!(
+            patch(json!({"open": true, "mode": "floating", "gpuiAdopted": true})),
+            None
+        );
+    }
+
+    #[test]
+    fn crossover_adoption_runs_once_and_keeps_floating_chosen_afterward() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = WindowPrefsFile::new(dir.path(), PREVIEW_WINDOW_PREFS_FILE, true);
+        let object = |value: Value| match value {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+
+        // Electron profile where the streamer never popped Preview out, with a
+        // saved frame and Keep on top flag intact.
+        file.save(object(json!({
+            "open": true,
+            "alwaysOnTop": true,
+            "frame": {"x": 120, "y": 80, "width": 800, "height": 478}
+        })))
+        .expect("seed electron prefs");
+
+        // First launch: docks once and marks gpuiAdopted, keeping other keys.
+        let first_patch = electron_preview_crossover_patch(&file.load())
+            .expect("first launch adopts mode-less Electron prefs");
+        file.save(first_patch).expect("apply adoption patch");
+        let adopted = file.load();
+        assert_eq!(adopted.get("mode"), Some(&json!("docked")));
+        assert_eq!(adopted.get(PREVIEW_GPUI_MARK_KEY), Some(&json!(true)));
+        assert_eq!(adopted.get("alwaysOnTop"), Some(&json!(true)));
+        assert_eq!(
+            PreviewWindowPrefs::from_json(&adopted).frame,
+            Some(Rect::new(120.0, 80.0, 800.0, 478.0))
+        );
+
+        // Second launch: already adopted, never touched again.
+        assert_eq!(electron_preview_crossover_patch(&file.load()), None);
+
+        // Streamer pops Preview out after adoption; subsequent launch keeps floating.
+        file.save(object(json!({
+            "open": true,
+            "mode": "floating",
+            "gpuiAdopted": true
+        })))
+        .expect("save floating choice");
+        assert_eq!(electron_preview_crossover_patch(&file.load()), None);
+        let prefs = PreviewWindowPrefs::from_json(&file.load());
+        assert_eq!(prefs.mode.as_deref(), Some("floating"));
+        assert!(prefs.restore_on_launch());
+        assert_eq!(prefs.frame, Some(Rect::new(120.0, 80.0, 800.0, 478.0)));
     }
 
     #[test]

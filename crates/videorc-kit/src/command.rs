@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, IntoElement, ParentElement, ScrollHandle,
     SharedString, Window, div, prelude::*, px,
 };
-use gpui_base::input::InputEditorStyle;
+use gpui_base::input::{InputAccessibility, InputEditorStyle};
 pub use gpui_base::input::{InputEvent, InputState};
 
 pub fn command_dialog(id: impl Into<ElementId>, handle: &DialogHandle) -> Dialog {
@@ -34,6 +34,10 @@ impl RenderOnce for CommandInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = current(window, cx).theme();
         self.state.update(cx, |state, _cx| {
+            state.set_accessibility(
+                InputAccessibility::new(Some(gpui::Role::TextInput))
+                    .with_label(Some("Search".into())),
+            );
             state.set_editor_style(InputEditorStyle {
                 foreground: hsla(t.foreground),
                 muted_foreground: hsla(t.muted_foreground),
@@ -78,6 +82,7 @@ pub struct CommandItem {
     selected: bool,
     disabled: bool,
     leading_icon: Option<IconName>,
+    accessibility_description: Option<SharedString>,
     children: Vec<AnyElement>,
     on_click: Option<ClickHandler>,
 }
@@ -89,6 +94,7 @@ impl CommandItem {
             selected: false,
             disabled: false,
             leading_icon: None,
+            accessibility_description: None,
             children: Vec::new(),
             on_click: None,
         }
@@ -99,6 +105,12 @@ impl CommandItem {
     }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// What a screen reader reads after the row's name (`aria-describedby`):
+    /// a disabled row's reason, which cmdk reads as part of the row's text.
+    pub fn accessibility_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessibility_description = Some(description.into());
         self
     }
     /// Leading 16 px glyph before the title (muted; foreground when selected).
@@ -136,6 +148,9 @@ impl RenderOnce for CommandItem {
         gpui_base::Button::new(self.id)
             .disabled(self.disabled)
             .accessibility_label(self.title.clone())
+            .when_some(self.accessibility_description, |row, description| {
+                row.aria_description(description)
+            })
             .w_full()
             // `CommandItem` never shrinks: `CommandList` is a capped scroll
             // column, and a shrinkable row there was squeezed to its text
@@ -193,7 +208,11 @@ impl RenderOnce for CommandGroup {
             .line_height(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(hsla(t.subtle))
-            .child(self.heading)
+            // A text node, so a screen reader can read the heading.
+            .child(crate::label::static_text_with_id(
+                SharedString::from(format!("command-group:{}", self.heading)),
+                self.heading,
+            ))
     }
 }
 
@@ -318,7 +337,10 @@ impl RenderOnce for CommandEmpty {
             .justify_center()
             .text_size(px(14.))
             .text_color(hsla(t.muted_foreground))
-            .child(self.text)
+            .child(crate::label::static_text_with_id(
+                "command-empty",
+                self.text,
+            ))
     }
 }
 

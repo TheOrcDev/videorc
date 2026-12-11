@@ -14,6 +14,8 @@ use gpui::{
     ImageFormat, ObjectFit, SharedString, Subscription, Window, WindowControlArea, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
+use serde_json::json;
+use videorc_app_core::accounts::{connect_scopes, needs_consent};
 use videorc_app_core::assets;
 use videorc_app_core::desktop::permissions::{
     MediaAccessStatus, PermissionPlatform, SystemPermissionPane,
@@ -24,17 +26,27 @@ use videorc_app_core::desktop::system_access::{
     system_access_rows, system_access_status, system_access_visible_detail,
 };
 use videorc_app_core::first_run::backdrop::{self as backdrop_rules, StillReason};
+use videorc_app_core::first_run::destinations::{
+    self as fr_destinations, RowAction, SetupSignIns, TurnOn, x_live_needs_authorizing,
+};
 use videorc_app_core::first_run::{self as fr, Goal, Leave, SetupMode, Step};
 use videorc_app_core::format::device_noun;
 use videorc_app_core::livestream::accounts::{
     AccountStatus, oauth_unavailable_reason, platform_label,
 };
+use videorc_app_core::livestream::copy as page_copy;
+use videorc_app_core::livestream::setup::{account_version, pending_view};
+use videorc_app_core::livestream::targets::TargetPatch;
+use videorc_kit::dialog::DialogHandle;
+
+use crate::app::accounts as app_accounts;
+use crate::screens::destinations::{ConsentHandlers, consent_dialog};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::protocol::DeviceKind;
 use videorc_app_core::scenes::thumb::{ThumbCorner, ThumbPart, ThumbSize, card_frame, thumb_areas};
 use videorc_app_core::scenes::v2::LAYOUT_PRESET_LABELS;
 use videorc_app_core::studio::audio_mixer::{
-    MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, format_db,
+    MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
@@ -50,7 +62,6 @@ use videorc_kit::icon::{IconName, icon};
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::motion::{Glass, floating};
 use videorc_kit::platform_glyph::PlatformGlyph;
-use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
@@ -69,7 +80,8 @@ use crate::screens::studio::audio::meter::segmented_meter;
 
 pub type AppStudio = Studio<BackendClient>;
 
-const SETUP_PLATFORMS: [&str; 4] = ["youtube", "twitch", "kick", "x"];
+use fr_destinations::SETUP_PLATFORMS;
+
 const METER_TICK: Duration = Duration::from_millis(33);
 const ROWS_FALLBACK_MS: u64 = 5_000;
 
@@ -292,6 +304,16 @@ pub struct FirstRunScreen {
     /// The step that already took the keyboard (`shownStep`), so a step
     /// focuses its control once, when it appears.
     focused_step: Option<Step>,
+    /// Destinations (P1484, D10): each browser sign-in waiting, by
+    /// platform, for the account as it was at the click (`SignInPending`),
+    /// and the sign-ins started here, whose destination turns on when their
+    /// account lands. Nothing else here changes a destination.
+    sign_ins: SetupSignIns,
+    /// Authorize X Live…'s request is out: a second click waits for it.
+    x_live_pending: bool,
+    /// P1485: YouTube's consent, asked before its sign-in.
+    youtube_consent: DialogHandle,
+    youtube_consent_accepted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,12 +344,15 @@ impl FirstRunScreen {
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
             let mut levels_rx = levels;
+            let mut platforms_rx = studio_watch.platforms();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
                     changed = levels_rx.changed() => if changed.is_err() { break },
+                    changed = platforms_rx.changed() => if changed.is_err() { break },
                 }
                 let _ = this.update(cx, |screen, cx| {
+                    screen.turn_on_signed_in(cx);
                     screen.on_tick(cx);
                 });
             }
@@ -390,9 +415,153 @@ impl FirstRunScreen {
             body_focus: cx.focus_handle(),
             primary_focus: cx.focus_handle(),
             focused_step: None,
+            sign_ins: SetupSignIns::default(),
+            x_live_pending: false,
+            youtube_consent: DialogHandle::new(false),
+            youtube_consent_accepted: false,
         };
         screen.try_auto_show(cx);
         screen
+    }
+
+    /// Sign in… (P1482): YouTube's consent comes first, exactly as on the
+    /// Destinations page; the others go straight to the browser.
+    fn begin_sign_in(&mut self, platform: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if needs_consent(platform) {
+            self.youtube_consent_accepted = false;
+            self.youtube_consent.open(window, cx);
+            cx.notify();
+            return;
+        }
+        self.connect_platform(platform, cx);
+    }
+
+    fn close_youtube_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.youtube_consent_accepted = false;
+        if self.youtube_consent.is_open() {
+            self.youtube_consent.close(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `connectPlatformAccount(platform, options, { showsBrowserStep: true })`:
+    /// the row shows the browser wait itself (P1484), and the sign-in counts
+    /// as started here, so its destination turns on when it lands.
+    fn connect_platform(&mut self, platform: &str, cx: &mut Context<Self>) {
+        let from = account_version(self.studio.platforms_now().account(platform));
+        self.sign_ins.start(platform, from.clone());
+        cx.notify();
+        let platform_owned = platform.to_string();
+        let entity = cx.entity();
+        app_accounts::connect_provider(
+            cx,
+            platform,
+            connect_scopes(platform),
+            true,
+            move |page, cx| {
+                entity.update(cx, |this, cx| {
+                    this.sign_ins.page(&platform_owned, &from, page);
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    /// The wait's Cancel: the row's button comes back. As in Electron, the
+    /// sign-in still counts as started (`SetupSignIns::cancel`).
+    fn cancel_sign_in(&mut self, platform: &str, cx: &mut Context<Self>) {
+        self.sign_ins.cancel(platform);
+        cx.notify();
+    }
+
+    /// The wait's Copy link: the sign-in page, for another browser.
+    fn copy_sign_in_link(&mut self, platform: &str, cx: &mut Context<Self>) {
+        let Some(url) = self.sign_ins.copy_link(platform) else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        cx.notify();
+    }
+
+    /// Authorize X Live… (P1483): `authorizeXLive`, its page opened in the
+    /// browser (the approval toast says so).
+    /// One request at a time: a second click while one is out does nothing,
+    /// and the button stays off until it answers.
+    fn authorize_x_live(&mut self, cx: &mut Context<Self>) {
+        if self.x_live_pending {
+            return;
+        }
+        self.x_live_pending = true;
+        cx.notify();
+        let studio = self.studio.clone();
+        let job = self
+            .runtime
+            .spawn(async move { studio.start_x_live_authorization().await });
+        cx.spawn(async move |this, cx| {
+            let page = job.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.x_live_pending = false;
+                if let Some(url) = &page {
+                    // A debug smoke can capture the page instead of opening it.
+                    crate::app::menus::open_url_or_capture(url, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// D10: a sign-in started here that has landed switches its destination
+    /// to Sign in and on (inside the cap), and reads X Live's state for X.
+    fn turn_on_signed_in(&mut self, cx: &mut Context<Self>) {
+        if self.sign_ins.started().is_empty() {
+            return;
+        }
+        let snapshot = self.studio.snapshot();
+        let platforms = self.studio.platforms_now();
+        let targets: Vec<(String, bool)> = snapshot
+            .settings
+            .capture
+            .streaming
+            .as_ref()
+            .map(|streaming| {
+                streaming
+                    .targets
+                    .iter()
+                    .map(|target| (target.id.clone(), target.enabled))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let turn_on = fr_destinations::setup_destinations_to_turn_on(
+            self.sign_ins.started(),
+            &platforms.accounts,
+            &targets,
+            snapshot.entitlements.as_ref(),
+        );
+        for TurnOn {
+            platform,
+            target_id,
+            account_id,
+            enabled,
+        } in turn_on
+        {
+            self.sign_ins.landed(platform);
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                studio
+                    .patch_stream_target(
+                        target_id,
+                        TargetPatch::default()
+                            .set("authMode", json!("oauth"))
+                            .set("enabled", json!(enabled)),
+                    )
+                    .await;
+                if platform == "x" {
+                    studio.refresh_x_capability(Some(account_id)).await;
+                }
+            });
+            cx.notify();
+        }
     }
 
     // Used by macOS preview restoration, the Linux overlay cover probe and
@@ -409,12 +578,19 @@ impl FirstRunScreen {
         shell_surface_for(self.open, self.auto_decided, first_run_suppressed())
     }
 
+    /// Every Studio change and every `audio.levels` reading (about 20 a
+    /// second) lands here. Closed, the screen draws nothing and the Shell
+    /// reads only whether it is open, so it notifies (and the Shell redraws
+    /// the whole window) only when that changes.
     fn on_tick(&mut self, cx: &mut Context<Self>) {
+        let before = (self.open, self.auto_decided);
         self.try_auto_show(cx);
         if self.open {
             self.sample_mic(cx);
+            cx.notify();
+        } else if (self.open, self.auto_decided) != before {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn try_auto_show(&mut self, cx: &mut Context<Self>) {
@@ -1110,6 +1286,36 @@ fn card_width(step: Step) -> f32 {
 /// The card's `p-5` (`DIALOG_SURFACE_CLASS`).
 const CARD_PADDING: f32 = 20.;
 
+/// The card's column, the kit `Dialog`'s recipe: the head and the foot keep
+/// their height, and the body between them is the scroller itself, taking
+/// what is left. A `ScrollArea` there filled its parent by percentage, which
+/// a card only as tall as its content never resolves: it kept its content's
+/// height, so on a short window (Your look at 1280x800, W200) Back and
+/// Continue sat on the card's bottom edge, or the body ran under them.
+fn card_column(
+    head: impl IntoElement,
+    body: impl IntoElement,
+    foot: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .child(head)
+        .child(
+            div()
+                .id("first-run-body")
+                .debug_selector(|| "first-run-body".into())
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .child(foot)
+}
+
 /// Your look's content width (the `xl` card less its padding) and one of its
 /// two columns (`grid gap-5 sm:grid-cols-2`).
 const LOOK_WIDTH: f32 = 728.;
@@ -1132,7 +1338,7 @@ fn row_title(words: impl Into<SharedString>, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(words.into())
+        .child(videorc_kit::label::static_text(words))
 }
 
 /// 12 px secondary words (`text-meta text-muted-foreground`).
@@ -1140,7 +1346,7 @@ fn meta_line(words: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words.into())
+        .child(videorc_kit::label::static_text(words))
 }
 
 /// `systemAccessStatus`'s tone as `StatusBadge`'s: the colour lives in the
@@ -1573,29 +1779,18 @@ impl Render for FirstRunScreen {
             drop: t.glass_float_dialog_drop,
             radius: radius::PANEL,
         };
-        let card = floating(
-            glass,
-            1.0,
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(20.))
-                .child(head)
-                .child(ScrollArea::new("first-run-body").child(body))
-                .child(foot),
-        )
-        .id("first-run-card")
-        .aria_label(live)
-        .w(relative(1.))
-        .max_w(px(card_width(self.step)))
-        .max_h(relative(1.))
-        .flex()
-        .flex_col()
-        .p(px(CARD_PADDING))
-        .text_size(px(14.))
-        .text_color(hsla(t.popover_foreground));
+        let card = floating(glass, 1.0, card_column(head, body, foot))
+            .id("first-run-card")
+            .role(gpui::Role::Group)
+            .aria_label(live)
+            .w(relative(1.))
+            .max_w(px(card_width(self.step)))
+            .max_h(relative(1.))
+            .flex()
+            .flex_col()
+            .p(px(CARD_PADDING))
+            .text_size(px(14.))
+            .text_color(hsla(t.popover_foreground));
 
         // Liquid Chrome's poster edge to edge (the backdrop's still): dimmed
         // under dark, turned around under light. Decoration only. Once the
@@ -1668,6 +1863,26 @@ impl Render for FirstRunScreen {
                     .p(px(16.))
                     .child(card),
             )
+            // P1485: YouTube's consent before its sign-in, as on the
+            // Destinations page.
+            .child(consent_dialog(
+                cx.entity(),
+                &self.youtube_consent,
+                self.youtube_consent_accepted,
+                ConsentHandlers {
+                    agree: |this: &mut Self, on, cx| {
+                        this.youtube_consent_accepted = on;
+                        cx.notify();
+                    },
+                    cancel: |this, window, cx| this.close_youtube_consent(window, cx),
+                    proceed: |this, window, cx| {
+                        this.close_youtube_consent(window, cx);
+                        this.connect_platform("youtube", cx);
+                    },
+                },
+                window,
+                cx,
+            ))
     }
 }
 
@@ -1759,7 +1974,11 @@ fn permissions_body(
                     .items_center()
                     .gap(px(8.))
                     .child(row_title(row.label, t))
-                    .child(StatusBadge::new(status).tone(status_tone(tone)))
+                    .child(
+                        StatusBadge::new(status)
+                            .id(("first-run-access-status", index))
+                            .tone(status_tone(tone)),
+                    )
                     .children(checking.then(|| {
                         Spinner::new(("first-run-checking", index))
                             .accessibility_label("Checking permission…")
@@ -1775,7 +1994,7 @@ fn permissions_body(
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(segmented_meter(screen.mic_view, false, t))
+                    .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
                     .child(meta_line(
                         "Say something. The bar moves when Videorc hears you.",
                         t,
@@ -2034,7 +2253,9 @@ fn look_body(
                 .text_center()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child("Your camera and screen show here once Videorc can use them."),
+                .child(videorc_kit::label::static_text(
+                    "Your camera and screen show here once Videorc can use them.",
+                )),
         );
     } else if let Some(preset) = preset.as_deref() {
         let stroke = hsla(with_alpha(t.foreground, 0.4));
@@ -2472,7 +2693,7 @@ fn sound_body(
                     .child(format_db(gain)),
             );
         microphone = microphone
-            .child(segmented_meter(screen.mic_view, false, t))
+            .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
             .child(gain_row)
             .child(
                 div()
@@ -2485,7 +2706,10 @@ fn sound_body(
                             .min_w(px(0.))
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(reading.verdict.copy()),
+                            .child(videorc_kit::label::static_text_with_id(
+                                "first-run-sound-verdict",
+                                reading.verdict.copy(),
+                            )),
                     )
                     .child(
                         Button::new("first-run-set-level")
@@ -2552,6 +2776,59 @@ fn sound_body(
         .into_any_element()
 }
 
+/// "Authorize X Live…" (`destinations-step.tsx:142`).
+const AUTHORIZE_X_LIVE: &str = "Authorize X Live…";
+
+/// `SignInPending` (P1484): the browser step, with Copy link once the page
+/// is known and Cancel, the Destinations page's own words.
+fn sign_in_pending(
+    id: &'static str,
+    pending: &videorc_app_core::livestream::setup::PendingView,
+    entity: &Entity<FirstRunScreen>,
+    t: &Theme,
+) -> gpui::Div {
+    let words = if pending.has_url {
+        page_copy::WAITING_FOR_BROWSER.to_string()
+    } else {
+        pending.other_browser.clone()
+    };
+    let mut actions = div().flex().items_center().gap(px(8.));
+    if pending.has_url {
+        actions = actions.child(
+            Button::new(format!("first-run-copy-link-{id}"))
+                .label(pending.copy_label.clone())
+                .variant(ButtonVariant::Outline)
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, _, cx| entity.update(cx, |this, cx| this.copy_sign_in_link(id, cx))
+                }),
+        );
+    }
+    actions = actions.child(
+        Button::new(format!("first-run-cancel-sign-in-{id}"))
+            .label(page_copy::CANCEL)
+            .variant(ButtonVariant::Ghost)
+            .on_click({
+                let entity = entity.clone();
+                move |_, _, cx| entity.update(cx, |this, cx| this.cancel_sign_in(id, cx))
+            }),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(videorc_kit::label::static_text_with_id(
+                    format!("first-run-sign-in-pending-{id}"),
+                    words,
+                )),
+        )
+        .child(actions)
+}
+
 fn destinations_body(
     screen: &FirstRunScreen,
     entity: &Entity<FirstRunScreen>,
@@ -2561,10 +2838,14 @@ fn destinations_body(
     t: &Theme,
 ) -> AnyElement {
     let platforms = screen.studio.platforms_now();
+    let x_needs = x_live_needs_authorizing(platforms.x_capability.as_ref());
     let mut list = GroupedList::new();
     for id in SETUP_PLATFORMS {
         let name = platform_label(id);
         let account = platforms.account(id);
+        // P1484: the browser wait belongs to the account as it was at the
+        // click, so a sign-in that lands ends it.
+        let pending = pending_view(screen.sign_ins.wait(id), &account_version(account), name);
         let connected = account.is_some_and(|a| a.status == AccountStatus::Connected);
         let unavailable = oauth_unavailable_reason(id).is_some()
             || platforms.credentials(id).is_some_and(|c| !c.ready);
@@ -2591,6 +2872,7 @@ fn destinations_body(
                         } else {
                             "Not connected"
                         })
+                        .id(SharedString::from(format!("first-run-dest-status-{id}")))
                         .tone(if connected {
                             StatusTone::Good
                         } else {
@@ -2604,22 +2886,48 @@ fn destinations_body(
                     format!("Signing in to {name} isn't available in this build."),
                     t,
                 )
-            }));
-        let shows_sign_in = !connected && !unavailable;
-        let sign_in_focus = (shows_sign_in && !(locked || offline))
+            }))
+            .children(
+                pending
+                    .as_ref()
+                    .map(|pending| sign_in_pending(id, pending, entity, t)),
+            );
+        let action =
+            fr_destinations::row_action(id, connected, unavailable, pending.is_some(), x_needs);
+        let action_focus = (action != RowAction::None && !(locked || offline))
             .then(|| first_control.take())
             .flatten();
-        let sign_in = shows_sign_in.then(|| {
-            Button::new(format!("first-run-signin-{id}"))
-                .label("Sign in…")
-                .variant(ButtonVariant::Outline)
-                .accessibility_label(format!("{name}: Sign in…"))
-                .disabled(locked || offline)
-                .tooltip("Finish sign-in in Destinations.")
-                .when_some(sign_in_focus, |button, handle| button.track_focus(&handle))
-        });
+        let sign_in = match action {
+            RowAction::SignIn => Some(
+                Button::new(format!("first-run-signin-{id}"))
+                    .label("Sign in…")
+                    .variant(ButtonVariant::Outline)
+                    .accessibility_label(format!("{name}: Sign in…"))
+                    .disabled(locked || offline)
+                    .when_some(action_focus, |button, handle| button.track_focus(&handle))
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.begin_sign_in(id, window, cx))
+                        }
+                    }),
+            ),
+            RowAction::AuthorizeXLive => Some(
+                Button::new("first-run-authorize-x-live")
+                    .label(AUTHORIZE_X_LIVE)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(locked || offline || screen.x_live_pending)
+                    .when_some(action_focus, |button, handle| button.track_focus(&handle))
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| entity.update(cx, |this, cx| this.authorize_x_live(cx))
+                    }),
+            ),
+            RowAction::None => None,
+        };
         list = list.item(
             div()
+                .id(SharedString::from(format!("first-run-dest-row-{id}")))
                 .flex()
                 .items_start()
                 .gap(px(12.))
@@ -2683,7 +2991,96 @@ fn destinations_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{ShellSurface, shell_surface_for};
+    use super::{CARD_PADDING, ShellSurface, card_column, shell_surface_for};
+    use gpui::{Bounds, Pixels, TestAppContext, div, prelude::*, px, relative};
+
+    /// A window `height` tall holding the card as `render` builds it (no
+    /// more than the space it is given, `CARD_PADDING` inside), with a
+    /// head, a body `body` tall and Back / Continue's row.
+    struct Card {
+        height: f32,
+        body: f32,
+    }
+
+    impl Render for Card {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .w(px(800.))
+                .h(px(self.height))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .debug_selector(|| "card".into())
+                                .w(px(768.))
+                                .max_h(relative(1.))
+                                .flex()
+                                .flex_col()
+                                .p(px(CARD_PADDING))
+                                .child(card_column(
+                                    div().flex_none().h(px(60.)),
+                                    div().h(px(self.body)),
+                                    div()
+                                        .debug_selector(|| "foot".into())
+                                        .flex_none()
+                                        .h(px(36.)),
+                                )),
+                        ),
+                )
+        }
+    }
+
+    /// The card's, the body scroller's and the footer's bounds.
+    fn card_body_foot(cx: &mut TestAppContext, height: f32, body: f32) -> [Bounds<Pixels>; 3] {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| Card { height, body });
+        window.run_until_parked();
+        ["card", "first-run-body", "foot"]
+            .map(|selector| window.debug_bounds(selector).expect(selector))
+    }
+
+    /// W200: Your look at 1280x800 is taller than the card's room. The body
+    /// scrolls in what is left, ending above the footer, and Back /
+    /// Continue stay inside the card, above its padding.
+    #[gpui::test]
+    fn a_tall_step_keeps_its_footer_inside_the_card(cx: &mut TestAppContext) {
+        let [card, body, foot] = card_body_foot(cx, 600., 1000.);
+        assert!(card.size.height <= px(600.), "{card:?}");
+        assert!(body.size.height < px(1000.), "the body scrolls: {body:?}");
+        assert!(
+            body.bottom() <= foot.top() - px(20.) + px(0.5),
+            "the body ends above the footer, never under it: {body:?}, {foot:?}"
+        );
+        assert!(
+            foot.bottom() <= card.bottom() - px(CARD_PADDING) + px(0.5),
+            "the footer sits inside the card: {foot:?} in {card:?}"
+        );
+        assert_eq!(foot.size.height, px(36.), "the footer keeps its height");
+    }
+
+    /// A short step's card is as tall as its content, not the window.
+    #[gpui::test]
+    fn a_short_step_keeps_its_card_to_its_content(cx: &mut TestAppContext) {
+        let [card, body, foot] = card_body_foot(cx, 600., 100.);
+        assert_eq!(body.size.height, px(100.), "{body:?}");
+        let content = 2. * CARD_PADDING + 60. + 20. + 100. + 20. + 36.;
+        assert!(
+            (f32::from(card.size.height) - content).abs() < 1.,
+            "{card:?} should be {content} px tall"
+        );
+        assert!(foot.bottom() <= card.bottom() - px(CARD_PADDING) + px(0.5));
+    }
 
     #[test]
     fn shell_surface_holds_placeholder_before_hydration_and_hides_workspace_during_setup() {

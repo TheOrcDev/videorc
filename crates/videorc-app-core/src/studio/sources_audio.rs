@@ -18,8 +18,15 @@
 //!
 //! "Open Sources" on an audio notification lands on its row
 //! ([`MICROPHONE_FOCUS`], [`SYSTEM_AUDIO_FOCUS`]); the doors are the shell's.
-//! Rooms (the room microphone mode and its Alert, plan 249) don't exist in
-//! app-core.
+//!
+//! While the talk-show room is open the column leads with the "Room
+//! microphone" Alert (plan 249, `processingDetail`): what the room hears of
+//! this microphone ([`room_microphone_alert`]). Electron's words are about
+//! its browser lane (echo cancellation, RNNoise and the offset not applied);
+//! the GPUI app's room is the backend's, which sends the Sources microphone
+//! natively with its gain, mute, noise reduction and sync offset and no echo
+//! cancellation (`room_media::microphone_params`, the backend's
+//! `room_media::run_microphone`), so the words say that.
 
 use std::time::Instant;
 
@@ -76,6 +83,29 @@ pub mod copy {
     pub const TAB_NOTE: &str = "Your own stream open in a browser tab is captured too. Mute that tab: headphones don't stop it.";
     pub const HEADPHONES_NOTE: &str =
         "Use headphones so your microphone doesn't pick up your speakers.";
+    /// The room microphone Alert's title (`<AlertTitle>Room microphone`).
+    pub const ROOM_MICROPHONE: &str = "Room microphone";
+    /// Its detail: GPUI-true (the backend's native lane), in the voice of
+    /// Electron's "Browser echo cancellation. Native RNNoise and sync offset
+    /// are not applied in this mode."
+    pub const ROOM_MICROPHONE_DETAIL: &str = "Sent natively. Gain, mute, noise reduction and sync offset apply as set here. No echo cancellation: use headphones.";
+}
+
+/// The "Room microphone" Alert above the channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMicrophoneAlert {
+    pub title: &'static str,
+    pub detail: &'static str,
+}
+
+/// `microphone.processingDetail ? <Alert>… : null`: the Alert stands while
+/// the talk-show room is open (`cloudStatus.room.phase === 'open'`), and
+/// only then.
+pub fn room_microphone_alert(room_open: bool) -> Option<RoomMicrophoneAlert> {
+    room_open.then_some(RoomMicrophoneAlert {
+        title: copy::ROOM_MICROPHONE,
+        detail: copy::ROOM_MICROPHONE_DETAIL,
+    })
 }
 
 /// `platformCopy(platform).deviceNoun`.
@@ -258,6 +288,8 @@ pub struct SoundsChannelView {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SourcesAudioView {
     pub description: &'static str,
+    /// The room microphone Alert, while the room is open.
+    pub room_microphone: Option<RoomMicrophoneAlert>,
     pub microphone: MicrophoneChannelView,
     pub system_audio: Option<SystemAudioChannelView>,
     pub sounds: SoundsChannelView,
@@ -319,8 +351,7 @@ impl SourcesAudioView {
             .cloned()
             .unwrap_or(Value::Null);
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let bus_active = snapshot.system_audio.audio_bus_active;
         let live = levels.live_at(now);
         let platform = inputs.platform;
@@ -456,6 +487,7 @@ impl SourcesAudioView {
 
         Self {
             description: copy::AUDIO_DESCRIPTION,
+            room_microphone: room_microphone_alert(inputs.audio.room_open),
             microphone,
             system_audio,
             sounds,
@@ -564,6 +596,20 @@ mod tests {
                 .map(|chip| chip.label),
             Some("Switching".into())
         );
+    }
+
+    #[test]
+    fn the_room_microphone_alert_stands_only_while_the_room_is_open() {
+        assert_eq!(room_microphone_alert(false), None);
+        let alert = room_microphone_alert(true).expect("an open room shows the Alert");
+        assert_eq!(alert.title, "Room microphone");
+        // GPUI-true: the backend's native lane, never Electron's browser
+        // echo-cancellation words.
+        assert_eq!(
+            alert.detail,
+            "Sent natively. Gain, mute, noise reduction and sync offset apply as set here. No echo cancellation: use headphones."
+        );
+        assert!(!alert.detail.contains("Browser"));
     }
 
     #[test]

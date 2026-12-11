@@ -91,7 +91,7 @@ impl Canvases {
 pub fn on_air(snapshot: &StudioSnapshot) -> bool {
     let connected = matches!(snapshot.connection, Connection::Connected { .. });
     let status = &snapshot.session.status;
-    let owns = snapshot.session.phase.is_active() && !status.replay_only;
+    let owns = snapshot.session.owns_transport();
     let recording = owns && status.state == RecordingState::Recording;
     let live = !status.replay_only && session_is_live(status);
     connected && (live || recording)

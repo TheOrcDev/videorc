@@ -61,6 +61,7 @@ import {
   windowsStreamSelectionEnvironmentOverlay,
   windowsStreamCaptureProtectionPlacement
 } from './lib/windows-stream-performance.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 class BlockedRunError extends Error {
   constructor(message) {
@@ -145,6 +146,11 @@ let runtime
 try {
   runtime = await loadRuntime()
   assertWindowsStreamSelectionEnvironmentIsRunnerOwned(process.env)
+  // Before any launch: every scenario opens a real DirectShow microphone
+  // (and a camera for screen-camera).
+  requireRealDevicesOptIn(
+    'The Windows stream performance smoke (a real DirectShow microphone and camera)'
+  )
   const candidateExecutable =
     process.env.VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE?.trim() ||
     process.env.VIDEORC_PERF_APP_EXECUTABLE?.trim()
@@ -603,7 +609,7 @@ async function runScenario({
       timeoutMs: timeoutMs(),
       requiredMarkers: ['backend-ready', 'preview-motion-ready'],
       packagedSmokeCommandCapability: capability,
-      env: appEnvironment
+      env: { ...appEnvironment, ...realDevicesLaunchEnv() }
     })
     smoke = launched.connections['preview-motion-ready']
     ws = await runtime.connectBackend(launched.connections['backend-ready'], timeoutMs())
@@ -2120,6 +2126,7 @@ async function preparePremiumProfile({
     requiredMarkers: ['backend-ready'],
     env: {
       ...acceptanceEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1'
     }

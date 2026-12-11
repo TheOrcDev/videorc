@@ -10,12 +10,13 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::field::FieldGroup;
 use videorc_kit::icon::{IconName, icon};
-use videorc_kit::label::static_text;
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::page::PageStack;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, size, text};
 use videorc_kit::tooltip::tooltip;
@@ -76,15 +77,24 @@ pub fn render_overview(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(foreground)
-                .child(view.status.label),
+                .child(static_text_with_id(
+                    "sidekick-live-status-label",
+                    view.status.label,
+                )),
         );
     if let Some(reason) = view.status.reason.as_ref() {
         status_words = status_words
             .child("·")
-            .child(div().min_w_0().child(reason.clone()));
+            .child(div().min_w_0().child(static_text_with_id(
+                "sidekick-live-status-reason",
+                reason.clone(),
+            )));
     }
     if let Some(detail) = view.status.detail.as_ref() {
-        status_words = status_words.child(div().w_full().child(detail.clone()));
+        status_words = status_words.child(div().w_full().child(static_text_with_id(
+            "sidekick-live-status-detail",
+            detail.clone(),
+        )));
     }
 
     // `SidekickMark` (lg): the page glyph on a quiet tile, monochrome.
@@ -207,8 +217,13 @@ pub fn render_overview(
     let mut listen_words =
         field_text_xs(words::LISTEN_LABEL, words::listen_consent_sentence(), theme);
     if let Some(line) = state.allowance {
-        listen_words =
-            listen_words.child(div().type_scale(text::META).text_color(muted).child(line));
+        listen_words = listen_words.child(
+            div()
+                .type_scale(text::META)
+                .text_color(muted)
+                .tabular_nums()
+                .child(line),
+        );
     }
     let live_section = PanelSection::new("sidekick-live-section")
         .title(words::LIVE_SECTION_TITLE)
@@ -232,7 +247,7 @@ pub fn render_overview(
                 )),
             ),
         )
-        .children(save_error_line(state.listen_error, theme));
+        .children(save_error_line(state.listen_error));
 
     // `BuddyLivePowers`: each power with the way to the tab that holds its
     // settings (a ghost button with its chevron, on the title line).
@@ -260,7 +275,7 @@ pub fn render_overview(
                                 .line_height(px(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(foreground)
-                                .child(title),
+                                .child(static_text(title)),
                         )
                         .child(field_description(description, theme)),
                 )

@@ -37,13 +37,14 @@ use videorc_app_core::studio::camera_background_frames::poll_camera_frame;
 use videorc_app_core::studio::preview_scene::studio_scene_params;
 use videorc_app_core::studio::room_background::{self, LiveClockMemory};
 use videorc_app_core::studio::room_frames::{
-    self, FrameCursor, FramePoll, RemoteSource, bgra_from_room_bmp,
+    self, FrameCursor, FramePoll, RemoteSource, TilePace, bgra_from_room_bmp, poll_is_live,
 };
 use videorc_app_core::studio::room_media::{
     self, AVATAR_SET, CAMERA_SET, HTML_SET, MICROPHONE_SET, MONITOR_SET, PRESENTATION_EVENT,
     PRESENTATION_SET, RETURN_SET, RoomMedia, SCREEN_SET, STAGE_SET, host_shape_for_camera,
     stage_has_screen, stage_set_params,
 };
+use videorc_app_core::studio::room_presentation::{RoomPresentation, presentation_topics};
 use videorc_app_core::studio::room_scene::{
     self, BACKEND_SCENE_COMMIT_WAIT, PreparedBackgroundAsset, RoomSceneCommit, SCENE_COMMIT,
     SCENE_RESOLVE, SceneCommitAnswer, SceneCommitSettle, SceneContent,
@@ -61,9 +62,23 @@ use super::room_picture::{self, background_with_encoded};
 use super::transport::AppStudio;
 use crate::app::bridge::Mirror;
 
-/// The tiles' polling pace: half the renderer's 30 fps until the Show
-/// stage's cost is measured (each picture is a whole BMP decoded here).
-const TILE_INTERVAL: Duration = Duration::from_millis(66);
+/// Waits `wait` before a tile poller's next round, or less when the room
+/// changes (`wake`): true when it did, so the poller takes the fastest pace
+/// again ([`TilePace::on_room_change`]).
+async fn tile_wait(
+    cx: &gpui::AsyncApp,
+    wait: Duration,
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    // `tokio::select!` only polls the two futures: it needs no tokio
+    // runtime under GPUI's executor.
+    tokio::select! {
+        _ = cx.background_executor().timer(wait) => false,
+        // An error is the host gone: the poller ends at its next update.
+        changed = wake.changed() => changed.is_ok(),
+    }
+}
+
 /// One tile poll, its picture already decoded.
 enum HostPoll {
     Frame(FrameCursor, Arc<RenderImage>),
@@ -116,6 +131,9 @@ fn host_poll(poll: FramePoll) -> HostPoll {
             ),
         FramePoll::Empty => HostPoll::Empty,
         FramePoll::Unchanged => HostPoll::Unchanged,
+        // Named once in the log (a stale token reads as a 401); the tile keeps
+        // what it has and its poller slows down.
+        FramePoll::Refused { status } => HostPoll::Undecodable(format!("refused: HTTP {status}")),
     }
 }
 
@@ -151,6 +169,12 @@ pub struct TalkShowRoomHost {
     /// What the backend's room publishes and who is in it, for the open
     /// room's show (S1.8; `None` until it says, and after the room closes).
     room_media: Option<RoomMedia>,
+    /// What the room's program pages draw of the avatar, the graphics and
+    /// the scene (`cloud.room.presentation`'s topics, each kept until the
+    /// next report of it), for the open room's show. Empty after it closes.
+    room_presentation: RoomPresentation,
+    /// The presentation came from the gallery seed, not the room.
+    gallery_presentation: bool,
     /// The takeover hold the streamer last turned the devices on for.
     enabled_epoch: u64,
     /// The cloud-controller entry last asked for (what else stays off), so a
@@ -175,6 +199,9 @@ pub struct TalkShowRoomHost {
     /// leaves the GPU (an `Image` source would keep every frame's decode in
     /// the asset cache and its texture in the atlas for good).
     frames: HashMap<(String, RemoteSource), (FrameCursor, Arc<RenderImage>)>,
+    /// Gallery/smoke only (`kind=portrait`): a synthetic camera picture for
+    /// one identity, drawn when the room has none for them.
+    gallery_frame: Option<(String, Arc<RenderImage>)>,
     /// Each feed's last poll outcome, logged when it changes (a tile that
     /// stays empty names its cause once, not 15 times a second).
     poll_outcomes: HashMap<(String, RemoteSource), String>,
@@ -207,6 +234,12 @@ pub struct TalkShowRoomHost {
     /// wakeups while no talk-show room is open and no synthetic gallery media
     /// is seeded.
     polling_active: tokio::sync::watch::Sender<bool>,
+    /// Gates the own-camera poller: only while the room is open and the
+    /// host's camera is on in it; otherwise it asks nothing at all.
+    own_camera_active: tokio::sync::watch::Sender<bool>,
+    /// Bumped when the room changes (who is in it, what they publish): the
+    /// tile pollers go back to their fastest pace ([`TilePace`]).
+    tile_wake: tokio::sync::watch::Sender<u64>,
 }
 
 impl TalkShowRoomHost {
@@ -247,10 +280,20 @@ impl TalkShowRoomHost {
         cx.spawn(async move |this, cx| {
             let mut watch = clouds.cloud();
             loop {
-                let state = watch.borrow().clone();
+                // Only the three gallery seeds, not the whole state.
+                let (media, presentation, portrait) = {
+                    let state = watch.borrow();
+                    (
+                        state.gallery_room_media.clone(),
+                        state.gallery_room_presentation.clone(),
+                        state.gallery_portrait.clone(),
+                    )
+                };
                 if this
                     .update(cx, |host, cx| {
-                        host.apply_gallery_room_media(state.gallery_room_media.clone(), cx);
+                        host.apply_gallery_room_media(media, cx);
+                        host.apply_gallery_room_presentation(presentation, cx);
+                        host.apply_gallery_portrait(portrait, cx);
                         host.sync_room(cx);
                     })
                     .is_err()
@@ -279,13 +322,23 @@ impl TalkShowRoomHost {
                     continue;
                 }
                 let media = room_media::presentation_media(&payload);
+                let topics = presentation_topics(&payload);
                 let alive = this.update(cx, |host, cx| {
+                    // The topics are this show's only (`event.showId`).
+                    if let Some((show, topics)) = topics
+                        && host.room_open()
+                        && host.show_id().as_deref() == Some(show.as_str())
+                        && host.room_presentation.merge(topics)
+                    {
+                        cx.notify();
+                    }
                     if let Some((_, media)) = media
                         && host.room_open()
                         && host.room_media.as_ref() != Some(&media)
                     {
                         host.room_media = Some(media);
                         host.sync_polling_active();
+                        host.wake_tile_pollers();
                         cx.notify();
                     }
 
@@ -313,48 +366,77 @@ impl TalkShowRoomHost {
         // R3: the people's pictures and the monitor's, polled one at a time
         // on the backend's loopback server while the room publishes them.
         let (polling_active, mut remote_polling_rx) = tokio::sync::watch::channel(false);
-        let mut own_camera_polling_rx = polling_active.subscribe();
+        let (own_camera_active, mut own_camera_polling_rx) = tokio::sync::watch::channel(false);
+        let (tile_wake, mut remote_wake_rx) = tokio::sync::watch::channel(0u64);
+        let mut own_wake_rx = tile_wake.subscribe();
         let poll_studio = studio.clone();
         let poll_runtime = runtime.clone();
         let studio_for_own_camera = studio.clone();
         let runtime_for_own_camera = runtime.clone();
+        // The pollers ask through one pooled HTTP client, so each keeps its
+        // connection to the backend ([`room_tile_http`]); without one (it
+        // failed to build), each poll connects afresh as before. Each poller
+        // keeps its own pace: every 66 ms while a picture comes, out to 500 ms
+        // while none does, back to 66 ms on a frame or a room change.
+        let tile_client = super::room_tile_http::tile_client()
+            .map_err(|error| {
+                eprintln!(
+                    "[videorc-app] room tiles: no pooled client ({error:#}); each poll connects"
+                )
+            })
+            .ok();
+        let own_tile_client = tile_client.clone();
         cx.spawn(async move |this, cx| {
+            let mut pace = TilePace::default();
             loop {
                 if !*remote_polling_rx.borrow_and_update() {
+                    // Parked: the pace starts afresh.
+                    pace = TilePace::default();
                     if remote_polling_rx.changed().await.is_err() {
                         break;
                     }
                     continue;
                 }
-                cx.background_executor().timer(TILE_INTERVAL).await;
+                if tile_wait(cx, pace.interval(), &mut remote_wake_rx).await {
+                    pace.on_room_change();
+                    continue;
+                }
                 let Ok(wanted) = this.update(cx, |host, cx| host.wanted_feeds(cx)) else {
                     break;
                 };
-                if wanted.is_empty() {
-                    continue;
-                }
                 let ConnectionState::Connected { ready, .. } =
                     poll_studio.backend().current_state()
                 else {
+                    pace.after_round(false);
                     continue;
                 };
+                let mut live = false;
                 for (identity, source, after) in wanted {
                     let (port, token) = (ready.port, ready.token.clone());
                     let asked = identity.clone();
+                    let client = tile_client.clone();
                     let job = poll_runtime.spawn(async move {
-                        let poll = room_frames::poll_remote_frame(
-                            port,
-                            &token,
-                            &asked,
-                            source,
-                            after.as_ref(),
-                        )
-                        .await;
+                        let after = after.as_ref();
+                        let poll = match &client {
+                            Some(client) => {
+                                super::room_tile_http::poll_remote(
+                                    client, port, &token, &asked, source, after,
+                                )
+                                .await
+                            }
+                            None => {
+                                room_frames::poll_remote_frame(port, &token, &asked, source, after)
+                                    .await
+                            }
+                        };
                         // The decode runs here, off the main thread.
-                        poll.map(host_poll)
+                        poll.map(|poll| (poll_is_live(&poll), host_poll(poll)))
                     });
                     let poll = match job.await {
-                        Ok(Ok(poll)) => poll,
+                        Ok(Ok((alive, poll))) => {
+                            live |= alive;
+                            poll
+                        }
                         Ok(Err(error)) => HostPoll::Undecodable(format!("poll failed: {error:#}")),
                         Err(error) => HostPoll::Undecodable(format!("poll task failed: {error}")),
                     };
@@ -365,23 +447,39 @@ impl TalkShowRoomHost {
                         return;
                     }
                 }
+                pace.after_round(live);
             }
         })
         .detach();
         // The host's own camera for their tile: the camera's frames the app
         // already has (the route the Background popover polls), at the tiles'
-        // pace, only while the room is open and the host's camera is on.
+        // pace, and only while the room is open and the host's camera is on
+        // in it; otherwise nothing is asked at all.
         let own_studio = studio_for_own_camera.clone();
         let own_runtime = runtime_for_own_camera.clone();
         cx.spawn(async move |this, cx| {
+            let mut pace = TilePace::default();
             loop {
                 if !*own_camera_polling_rx.borrow_and_update() {
+                    // Not wanted: the picture goes (it leaves the GPU).
+                    if this
+                        .update(cx, |host, cx| {
+                            host.own_camera_wanted(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pace = TilePace::default();
                     if own_camera_polling_rx.changed().await.is_err() {
                         break;
                     }
                     continue;
                 }
-                cx.background_executor().timer(TILE_INTERVAL).await;
+                if tile_wait(cx, pace.interval(), &mut own_wake_rx).await {
+                    pace.on_room_change();
+                    continue;
+                }
                 let Ok(wanted) = this.update(cx, |host, cx| host.own_camera_wanted(cx)) else {
                     break;
                 };
@@ -390,20 +488,31 @@ impl TalkShowRoomHost {
                 };
                 let ConnectionState::Connected { ready, .. } = own_studio.backend().current_state()
                 else {
+                    pace.after_round(false);
                     continue;
                 };
                 let (port, token) = (ready.port, ready.token.clone());
+                let client = own_tile_client.clone();
                 let job = own_runtime.spawn(async move {
-                    poll_camera_frame(port, &token, after.as_ref())
-                        .await
-                        .map(|poll| viewer_poll(poll, mirror))
+                    let after = after.as_ref();
+                    let poll = match &client {
+                        Some(client) => {
+                            super::room_tile_http::poll_own_camera(client, port, &token, after)
+                                .await
+                        }
+                        None => poll_camera_frame(port, &token, after).await,
+                    };
+                    // Live is read from the route's answer, before the
+                    // viewer folds a refused poll into "unchanged".
+                    poll.map(|poll| (poll_is_live(&poll), viewer_poll(poll, mirror)))
                 });
-                // A failed poll is asked again on the next tick.
-                let poll = match job.await {
-                    Ok(Ok(poll)) => Ok(poll),
-                    Ok(Err(error)) => Err(format!("poll failed: {error:#}")),
-                    Err(error) => Err(format!("poll task failed: {error}")),
+                // A failed poll is asked again on the next round.
+                let (live, poll) = match job.await {
+                    Ok(Ok((live, poll))) => (live, Ok(poll)),
+                    Ok(Err(error)) => (false, Err(format!("poll failed: {error:#}"))),
+                    Err(error) => (false, Err(format!("poll task failed: {error}"))),
                 };
+                pace.after_round(live);
                 if this
                     .update(cx, |host, cx| host.take_own_camera_poll(poll, cx))
                     .is_err()
@@ -441,6 +550,8 @@ impl TalkShowRoomHost {
             last_host_identity: None,
             last_recording_active: false,
             room_media: None,
+            room_presentation: RoomPresentation::default(),
+            gallery_presentation: false,
             enabled_epoch: 0,
             controller_notice: None,
             sent: Default::default(),
@@ -449,6 +560,7 @@ impl TalkShowRoomHost {
             room_avatar: None,
             avatar_guests: false,
             frames: HashMap::new(),
+            gallery_frame: None,
             poll_outcomes: HashMap::new(),
             own_camera: None,
             own_camera_outcome: String::new(),
@@ -461,6 +573,8 @@ impl TalkShowRoomHost {
             pending_scene: None,
             live_background: None,
             polling_active,
+            own_camera_active,
+            tile_wake,
         };
         host.on_talk_show(&initial);
         host.sync_polling_active();
@@ -468,36 +582,50 @@ impl TalkShowRoomHost {
     }
 
     fn sync_polling_active(&self) {
-        let active = self.room_open() || self.room_media.is_some();
-        self.polling_active.send_if_modified(|current| {
-            if *current != active {
-                *current = active;
-                true
-            } else {
-                false
-            }
-        });
+        let set = |sender: &tokio::sync::watch::Sender<bool>, value: bool| {
+            sender.send_if_modified(|current| {
+                let changed = *current != value;
+                *current = value;
+                changed
+            });
+        };
+        let room_open = self.room_open();
+        set(&self.polling_active, room_open || self.room_media.is_some());
+        set(
+            &self.own_camera_active,
+            room_open && self.room_media.as_ref().is_some_and(|media| media.camera),
+        );
     }
 
-    /// Whether the talk-show room is open for this show.
+    /// The room changed (who is in it, what they publish): the tile pollers
+    /// take their fastest pace again, so a guest who just joined shows at once.
+    fn wake_tile_pollers(&self) {
+        self.tile_wake
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    /// Whether the talk-show room is open for this show. Read in place: the
+    /// tile loops ask it on every tick.
     pub fn room_open(&self) -> bool {
-        self.studio
-            .cloud_now()
-            .status
-            .as_ref()
-            .and_then(|status| status.room.as_ref())
-            .and_then(|room| room.get("phase"))
-            .and_then(Value::as_str)
-            == Some("open")
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.room.as_ref())
+                .and_then(|room| room.get("phase"))
+                .and_then(Value::as_str)
+                == Some("open")
+        })
     }
 
     fn show_id(&self) -> Option<String> {
-        self.studio
-            .cloud_now()
-            .status
-            .as_ref()
-            .and_then(|status| status.show.as_ref())
-            .map(|show| show.id.clone())
+        self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.id.clone())
+        })
     }
 
     /// Per-room opt-in for Studio scenes on the program (default off).
@@ -589,14 +717,55 @@ impl TalkShowRoomHost {
     }
 
     fn controller(&self) -> Option<ControllerFacts> {
-        let status = self.studio.cloud_now().status?;
-        serde_json::from_value(status.controller?).ok()
+        let controller = self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.controller.clone())
+        })?;
+        serde_json::from_value(controller).ok()
     }
 
     /// What the backend's room publishes and who is in it, while the room
     /// is open: the Show stage's people and the Program monitor read it.
     pub fn room_media(&self) -> Option<&RoomMedia> {
         self.room_media.as_ref()
+    }
+
+    /// The app's data folder (the managed `Screens` and `Banners` live in it).
+    pub fn user_data_dir(&self) -> &std::path::Path {
+        &self.user_data_dir
+    }
+
+    /// What the room's program pages draw of the avatar, the graphics and the
+    /// scene: the Program's lines and chips, and the Guests page's switches.
+    pub fn room_presentation(&self) -> &RoomPresentation {
+        &self.room_presentation
+    }
+
+    /// Gallery/smoke seed (`gallery-seed-show-stage kind=program`): the
+    /// presentation topics a managed show's program pages would report.
+    fn apply_gallery_room_presentation(
+        &mut self,
+        presentation: Option<RoomPresentation>,
+        cx: &mut Context<Self>,
+    ) {
+        match presentation {
+            Some(presentation) => {
+                self.gallery_presentation = true;
+                if self.room_presentation != presentation {
+                    self.room_presentation = presentation;
+                    cx.notify();
+                }
+            }
+            // Another seed (or none): the seeded topics go; a real room's
+            // stay.
+            None if std::mem::take(&mut self.gallery_presentation) => {
+                self.room_presentation = RoomPresentation::default();
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     /// Gallery/smoke seed (`gallery-seed-show-stage`): synthetic media so
@@ -606,6 +775,7 @@ impl TalkShowRoomHost {
             Some(media) if self.room_media.as_ref() != Some(&media) => {
                 self.room_media = Some(media);
                 self.sync_polling_active();
+                self.wake_tile_pollers();
                 cx.notify();
             }
             None if !self.room_open() && self.room_media.take().is_some() => {
@@ -627,6 +797,40 @@ impl TalkShowRoomHost {
         self.frames
             .get(&(key.to_string(), source))
             .map(|(_, image)| image.clone())
+            .or_else(|| {
+                self.gallery_frame
+                    .as_ref()
+                    .filter(|(identity, _)| source == RemoteSource::Camera && identity == key)
+                    .map(|(_, image)| image.clone())
+            })
+    }
+
+    /// Gallery/smoke seed (`gallery-seed-show-stage kind=portrait`): an
+    /// upright synthetic camera for one identity; another seed takes it away.
+    fn apply_gallery_portrait(&mut self, identity: Option<String>, cx: &mut Context<Self>) {
+        if self.gallery_frame.as_ref().map(|(id, _)| id) == identity.as_ref() {
+            return;
+        }
+        if let Some((_, old)) = self.gallery_frame.take() {
+            cx.drop_image(old, None);
+        }
+        if let Some(identity) = identity {
+            let (w, h, bgra) =
+                videorc_app_core::studio::gallery_show_stage::gallery_portrait_frame();
+            if let Some(pixels) = image::RgbaImage::from_raw(w, h, bgra) {
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                self.gallery_frame = Some((identity, image));
+            }
+        }
+        cx.notify();
+    }
+
+    /// A person's camera on their row (`PersonThumb`'s track): the room's
+    /// published picture, or for the host their own camera preview, since a
+    /// backend-held room publishes no track for them ([`Self::own_camera_frame`]).
+    pub fn person_picture(&self, identity: &str, host: bool) -> Option<Arc<RenderImage>> {
+        self.remote_frame(identity, RemoteSource::Camera)
+            .or_else(|| host.then(|| self.own_camera_frame()).flatten())
     }
 
     /// The host's own camera picture, while the room is open and their camera
@@ -789,10 +993,13 @@ impl TalkShowRoomHost {
     fn sync_controller_notice(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.room_open() && self.devices_held()).then(|| {
             self.studio
-                .cloud_now()
-                .status
-                .and_then(|status| status.controller)
-                .and_then(|controller| controller.get("needsEnable").cloned())
+                .with_cloud(|state| {
+                    state
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.controller.as_ref())
+                        .and_then(|controller| controller.get("needsEnable").cloned())
+                })
                 .and_then(|needs| serde_json::from_value::<Vec<String>>(needs).ok())
                 .unwrap_or_default()
         });
@@ -871,10 +1078,13 @@ impl TalkShowRoomHost {
         &self,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<(), String>> {
-        let Some(status) = self.studio.cloud_now().status else {
-            return gpui::Task::ready(Err("The room is not open.".into()));
-        };
-        let Some(room) = status.room.as_ref().and_then(RoomStatus::from_value) else {
+        let Some(room) = self.studio.with_cloud(|state| {
+            state
+                .status
+                .as_ref()
+                .and_then(|status| status.room.as_ref())
+                .and_then(RoomStatus::from_value)
+        }) else {
             return gpui::Task::ready(Err("The room is not open.".into()));
         };
         let Some(host) = self
@@ -926,13 +1136,14 @@ impl TalkShowRoomHost {
     }
 
     fn managed_show(&self) -> bool {
-        let node = self
-            .studio
-            .cloud_now()
-            .status
-            .and_then(|status| status.show)
-            .map(|show| show.node_id);
-        videorc_app_core::guests::program::is_managed_show(node.as_deref())
+        self.studio.with_cloud(|state| {
+            let node = state
+                .status
+                .as_ref()
+                .and_then(|status| status.show.as_ref())
+                .map(|show| show.node_id.as_str());
+            videorc_app_core::guests::program::is_managed_show(node)
+        })
     }
 
     /// One room request on the core's runtime; the answer, or why not.
@@ -980,6 +1191,10 @@ impl TalkShowRoomHost {
             self.refused = [false; SLOTS];
             self.pending_scene = None;
             let mut dropped = self.room_media.take().is_some();
+            if self.room_presentation != RoomPresentation::default() {
+                self.room_presentation = RoomPresentation::default();
+                dropped = true;
+            }
             if !self.frames.is_empty() {
                 for (_, (_, frame)) in self.frames.drain() {
                     cx.drop_image(frame, None);
@@ -1068,6 +1283,10 @@ impl TalkShowRoomHost {
         if avatar.is_some() {
             self.room_avatar = avatar;
         }
+        eprintln!(
+            "[videorc-app] Room presentation switches: graphics {:?}, avatar {:?}",
+            self.room_graphics, self.room_avatar
+        );
         self.sync_room(cx);
         cx.notify();
     }
@@ -1075,6 +1294,7 @@ impl TalkShowRoomHost {
     /// The host's opt-in to show the avatar to guest pages.
     pub fn set_avatar_guests(&mut self, guests: bool, cx: &mut Context<Self>) {
         self.avatar_guests = guests;
+        eprintln!("[videorc-app] Room avatar shown to guests: {guests}");
         self.sync_room(cx);
         cx.notify();
     }
@@ -1411,14 +1631,14 @@ impl TalkShowRoomHost {
                         let screen_published = media
                             .and_then(|media| media.screen.as_ref())
                             .is_some_and(|screen| screen.published);
-                        let on_stage = host
-                            .studio
-                            .cloud_now()
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.room.as_ref())
-                            .and_then(RoomStatus::from_value)
-                            .is_some_and(|room| stage_has_screen(&room.stage));
+                        let on_stage = host.studio.with_cloud(|state| {
+                            state
+                                .status
+                                .as_ref()
+                                .and_then(|status| status.room.as_ref())
+                                .and_then(RoomStatus::from_value)
+                                .is_some_and(|room| stage_has_screen(&room.stage))
+                        });
                         room_sources_ready(
                             translation.needs.camera,
                             translation.needs.screen,
@@ -1453,13 +1673,13 @@ impl TalkShowRoomHost {
             if translation.needs.screen {
                 let uplift = this
                     .update(cx, |host, _| {
-                        let room = host
-                            .studio
-                            .cloud_now()
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.room.as_ref())
-                            .and_then(RoomStatus::from_value);
+                        let room = host.studio.with_cloud(|state| {
+                            state
+                                .status
+                                .as_ref()
+                                .and_then(|status| status.room.as_ref())
+                                .and_then(RoomStatus::from_value)
+                        });
                         let screen_published = host
                             .room_media
                             .as_ref()

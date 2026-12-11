@@ -37,12 +37,23 @@ use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 
 use super::transport::{AppStudio, OpenPage};
 
-use meter::{meta_line, segmented_meter};
+use meter::{meta_line, meta_line_with_id, segmented_meter};
+use videorc_app_core::studio::live_sources::SwitchStatusLine;
+
+/// The microphone picker's reason line: only when it says something its
+/// status line (which already carries the switch reason) does not.
+fn mic_reason_line<'a>(
+    status: Option<&SwitchStatusLine>,
+    reason: Option<&'a str>,
+) -> Option<&'a str> {
+    reason.filter(|reason| status.is_none_or(|status| status.message != *reason))
+}
 
 actions!(studio_audio, [FocusPreviousStrip, FocusNextStrip]);
 
@@ -181,9 +192,13 @@ impl AudioSection {
                 let alive = this.update(cx, |section, cx| {
                     section.room_open =
                         talk_show_room(cloud.borrow_and_update().status.as_ref()).open;
-                    let snap = snapshot.borrow_and_update().clone();
-                    let levels_now = levels.borrow_and_update().clone();
-                    section.apply_snapshot(&snap, &levels_now, cx);
+                    // `audio.levels` wakes this ~20 times a second: borrows,
+                    // not deep clones of the snapshot.
+                    section.apply_snapshot(
+                        &snapshot.borrow_and_update(),
+                        &levels.borrow_and_update(),
+                        cx,
+                    );
                 });
                 if alive.is_err() {
                     break;
@@ -230,10 +245,18 @@ impl AudioSection {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        self.view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
-        self.meters_view = self.meters.step(snapshot, levels, now);
+        let view = AudioSectionView::from_snapshot(snapshot, levels, now, self.inputs());
+        let meters_view = self.meters.step(snapshot, levels, now);
+        // `audio.levels` arrives about 20 times a second, also with the
+        // microphone Off; the whole window redraws on a notify, so only a
+        // section that looks different notifies.
+        let changed = view != self.view || meters_view != self.meters_view;
+        self.view = view;
+        self.meters_view = meters_view;
         self.ensure_meter_ticks(cx);
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn sync_gains_on_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -266,14 +289,23 @@ impl AudioSection {
             loop {
                 cx.background_executor().timer(METER_TICK).await;
                 let cont = this.update(cx, |section, cx| {
-                    let snapshot = section.studio.watch().borrow().clone();
-                    let levels = section.studio.mic_levels().borrow().clone();
-                    section.meters_view = section.meters.step(&snapshot, &levels, Instant::now());
+                    // Every 33 ms while a meter moves, and a steady level
+                    // never settles: read through borrows (no snapshot
+                    // clone) and redraw only when the meter looks different.
+                    let snapshot = section.studio.watch();
+                    let levels = section.studio.mic_levels();
+                    let view =
+                        section
+                            .meters
+                            .step(&snapshot.borrow(), &levels.borrow(), Instant::now());
                     let done = section.meters.settled();
                     if done {
                         section.settling = false;
                     }
-                    cx.notify();
+                    if view != section.meters_view {
+                        section.meters_view = view;
+                        cx.notify();
+                    }
                     !done
                 });
                 if !cont.unwrap_or(false) {
@@ -500,6 +532,7 @@ fn gain_row(
                 .whitespace_nowrap()
                 .font_family(videorc_kit::FONT_MONO)
                 .type_scale(text::META)
+                .tabular_nums()
                 .text_color(value_ink)
                 .child(value),
         )
@@ -597,14 +630,23 @@ impl AudioSection {
                     });
                 }),
         );
-        // The picker's description (the live switch status) under it.
+        // The picker's description (the live switch status) under it, as
+        // Electron's `DevicePicker description`. The status already carries
+        // the switch reason, so the reason gets its own line only when it says
+        // something else ("Checking the current session…" twice was one a11y
+        // node twice: a debug panic on the first Studio frame, 2026-12-03).
         if let Some(status) = mic.status.as_ref() {
-            body = body.child(meta_line(theme, status.message.clone()));
+            body = body.child(meta_line_with_id(
+                theme,
+                "studio-mic-status",
+                status.message.clone(),
+            ));
         }
-        if let Some(reason) = mic.disabled_reason.as_ref() {
-            body = body.child(meta_line(theme, reason.clone()));
+        if let Some(reason) = mic_reason_line(mic.status.as_ref(), mic.disabled_reason.as_deref()) {
+            body = body.child(meta_line_with_id(theme, "studio-mic-reason", reason));
         }
         body = body.child(segmented_meter(
+            words::MICROPHONE_LEVEL,
             self.meters_view.microphone,
             muted || mic.takeover_hold.is_some(),
             theme,
@@ -680,7 +722,12 @@ impl AudioSection {
         // then the issue with its one action.
         let mut body = source_body("studio-system-audio-row");
         if row.show_level {
-            body = body.child(segmented_meter(self.meters_view.system_audio, false, theme));
+            body = body.child(segmented_meter(
+                words::SYSTEM_AUDIO_LEVEL,
+                self.meters_view.system_audio,
+                false,
+                theme,
+            ));
         }
         if row.idle_line {
             body = body.child(meta_line(theme, words::IDLE_LINE));
@@ -787,5 +834,34 @@ impl Render for AudioSection {
             channels.child(list).into_any_element()
         };
         PanelSection::new(STUDIO_AUDIO_FOCUS).child(body)
+    }
+}
+
+#[cfg(test)]
+mod reason_line_tests {
+    use super::*;
+
+    fn status(message: &str) -> SwitchStatusLine {
+        SwitchStatusLine {
+            message: message.into(),
+            check_again: false,
+        }
+    }
+
+    #[test]
+    fn the_reason_line_never_repeats_the_status_line() {
+        let checking = "Checking the current session…";
+        // During bootstrap both read alike: one line, one a11y node.
+        assert_eq!(
+            mic_reason_line(Some(&status(checking)), Some(checking)),
+            None
+        );
+        // A reason the status doesn't carry still shows.
+        assert_eq!(
+            mic_reason_line(Some(&status("Switching to Studio Mic…")), Some(checking)),
+            Some(checking)
+        );
+        assert_eq!(mic_reason_line(None, Some(checking)), Some(checking));
+        assert_eq!(mic_reason_line(Some(&status(checking)), None), None);
     }
 }

@@ -75,7 +75,12 @@ actions!(
 );
 
 /// P061: shell chords do nothing while a dialog, popover, select or menu is open.
-pub const SHELL_GATE: &str = "!Dialog && !Popover && !Select && !Menu";
+/// An open popover is `PopoverContent` and an open select's list
+/// `SelectContent` (the kit's): gpui-base keys every popover trigger `Popover`
+/// and every select `Select` whether open or not, and a negated name fails
+/// anywhere in the context stack, so gating on those silenced the page chords
+/// while a closed trigger or select held the focus.
+pub const SHELL_GATE: &str = "!Dialog && !PopoverContent && !SelectContent && !Menu";
 
 /// The app's name in its menus.
 pub const APP_NAME: &str = "Videorc";
@@ -356,7 +361,7 @@ pub fn window_enabled(window: WindowId) -> bool {
 /// `screens::captions::reader::install`, and the Preview's in `main.rs`).
 /// Listing one gives it its Window menu item and its chord, bound in every
 /// window: ⇧⌘C for the Captions reader (P1506, P1559).
-fn windows() -> Vec<WindowId> {
+pub(crate) fn windows() -> Vec<WindowId> {
     [
         WindowId::Preview,
         WindowId::StreamManager,
@@ -420,6 +425,22 @@ pub fn open_url_or_capture(url: &str, cx: &App) {
     cx.open_url(url);
 }
 
+/// Opens `path` with the system's default app, or records it (as a
+/// `file://` URL) in `SmokeOpenedUrls` when debug URL interception is armed:
+/// the Library's double-click and Play (P1334, P1336) are proven without
+/// launching a player.
+pub fn open_path_or_capture(path: &std::path::Path, cx: &App) {
+    #[cfg(debug_assertions)]
+    {
+        let mut slot = smoke_url_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if slot.intercept {
+            slot.urls.push(format!("file://{}", path.display()));
+            return;
+        }
+    }
+    cx.open_with_system(path);
+}
+
 #[cfg(debug_assertions)]
 fn smoke_os_release_slot() -> &'static std::sync::Mutex<Option<String>> {
     static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
@@ -467,13 +488,9 @@ pub fn refresh_page_menu(guests_shown: bool, cx: &mut App) {
     }
 }
 
-/// The roles' handlers, and the commands that work now. Pages and windows
-/// get theirs as they are ported.
-pub fn install(cx: &mut App) {
-    // Before any window: Start Speaking reads the text fields it follows.
-    #[cfg(target_os = "macos")]
-    super::speech::install(cx);
-    cx.bind_keys([
+/// The shell's own chords, beside the menus' page and window items.
+pub(crate) fn shell_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new(secondary!("k"), ToggleSearch, Some(SHELL_GATE)),
         KeyBinding::new(secondary!("k"), ToggleSearch, Some("CommandPalette")),
         KeyBinding::new(secondary!(","), ShowSettings, Some(SHELL_GATE)),
@@ -485,9 +502,18 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(
             "d",
             ToggleTheme,
-            Some("!Dialog && !Popover && !Select && !Menu && !Input"),
+            Some("!Dialog && !PopoverContent && !Select && !Menu && !Input"),
         ),
-    ]);
+    ]
+}
+
+/// The roles' handlers, and the commands that work now. Pages and windows
+/// get theirs as they are ported.
+pub fn install(cx: &mut App) {
+    // Before any window: Start Speaking reads the text fields it follows.
+    #[cfg(target_os = "macos")]
+    super::speech::install(cx);
+    cx.bind_keys(shell_bindings());
     if let Some(bar) = menu_bar(cx, &windows(), true) {
         cx.bind_keys(bar.bindings);
         refresh_page_menu(false, cx);
@@ -565,7 +591,50 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static)
 
 #[cfg(test)]
 mod tests {
-    use super::keystroke;
+    use super::{SHELL_GATE, ShowPage1, keystroke};
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+
+    /// Whether ctrl-1 under `SHELL_GATE` fires with `stack` (outermost
+    /// first) as the focused element's key contexts.
+    fn page_chord_fires(stack: &[&str]) -> bool {
+        let keymap = Keymap::new(vec![KeyBinding::new("ctrl-1", ShowPage1, Some(SHELL_GATE))]);
+        let contexts: Vec<KeyContext> = stack
+            .iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect();
+        let (found, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("ctrl-1").unwrap()], &contexts);
+        !found.is_empty()
+    }
+
+    #[test]
+    fn page_chords_fire_from_a_closed_trigger_or_select_but_not_an_open_one() {
+        // The window root (`tab_root`), then a focused plain control.
+        assert!(page_chord_fires(&["TabRoot", "Button"]));
+        // A closed trigger ("Sign in", a ⋯ menu): gpui-base keys it
+        // `Popover` whether or not it is open. Its chords must still fire.
+        assert!(page_chord_fires(&["TabRoot", "Popover"]));
+        // A closed select: gpui-base keys it `Select` open or not.
+        assert!(page_chord_fires(&["TabRoot", "Select"]));
+        // An open popover, an open select's list (or the field in either), a
+        // dialog or a menu holds them.
+        assert!(!page_chord_fires(&["TabRoot", "Popover", "PopoverContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Popover",
+            "PopoverContent",
+            "Input"
+        ]));
+        assert!(!page_chord_fires(&["TabRoot", "Select", "SelectContent"]));
+        assert!(!page_chord_fires(&[
+            "TabRoot",
+            "Select",
+            "SelectContent",
+            "Input"
+        ]));
+        assert!(!page_chord_fires(&["TabRoot", "Dialog"]));
+        assert!(!page_chord_fires(&["TabRoot", "Menu"]));
+    }
 
     #[test]
     fn electron_accelerators_read_as_gpui_keystrokes() {

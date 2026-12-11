@@ -67,6 +67,9 @@ pub struct HealthTelemetry {
     /// ([`super::camera_frame_rate`]), and the clock it counts from.
     camera_rate: CameraFrameRateWatch,
     camera_rate_origin: Option<Instant>,
+    /// Counts `diagnostics.stats` arrivals, so a reader can judge the checks
+    /// once per new stats (#2786) instead of on every telemetry change.
+    diagnostics_revision: u64,
 }
 
 impl HealthTelemetry {
@@ -77,6 +80,7 @@ impl HealthTelemetry {
             DIAGNOSTICS_STATS_EVENT => {
                 self.advance_drops(&payload, now);
                 self.diagnostics = Some(payload);
+                self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
             }
             STREAM_HEALTH_EVENT => {
                 self.stream_health = Some(merge_stream_health(self.stream_health.take(), payload));
@@ -176,6 +180,11 @@ impl HealthTelemetry {
     fn dropped_recently(&self, stage: usize, now: Instant) -> bool {
         self.drops.last_increase[stage]
             .is_some_and(|at| now.saturating_duration_since(at) <= RECENT_DROP_WINDOW)
+    }
+
+    /// How many `diagnostics.stats` have arrived (wrapping).
+    pub fn diagnostics_revision(&self) -> u64 {
+        self.diagnostics_revision
     }
 
     /// Whether the camera or the screen dropped within the window.

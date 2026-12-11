@@ -119,7 +119,7 @@ pub(crate) fn driver_for_node(sysfs_drm_directory: &Path, node_name: &str) -> Op
 
 /// The PCI address behind a render node, read from sysfs
 /// (`/sys/class/drm/<node>/device` → `.../0000:01:00.0`). `None` when sysfs
-/// is unreadable; the quarantine then falls back to the driver.
+/// is unreadable; the quarantine can then use the render node name.
 pub(crate) fn device_for_node(sysfs_drm_directory: &Path, node_name: &str) -> Option<String> {
     let link = sysfs_drm_directory.join(node_name).join("device");
     std::fs::read_link(link)
@@ -239,14 +239,17 @@ impl QuarantineEntry {
             .unwrap_or(&self.node)
     }
 
-    /// Whether this entry quarantines `candidate`. The node number is not an
-    /// identity: ogre has booted with renderD128 and renderD129 swapped
-    /// between its Intel and AMD GPUs, and a list matched by number then
-    /// blocked the healthy Intel node and let the AMD node that hangs the
-    /// host be probed. So the GPU is matched by what it is: the PCI address
-    /// when both sides know it, else the driver when both sides know it,
-    /// else (an entry planted by hand without a driver) the node name.
+    /// Probe order and live backgrounds check one candidate at a time. Keep
+    /// their conservative driver fallback when either PCI address is missing
+    /// so a legacy entry can still protect a GPU whose render node moved.
     pub(crate) fn matches(&self, candidate: &RenderNodeCandidate) -> bool {
+        self.matches_identity(candidate)
+            || ((self.device.is_none() || candidate.device.is_none())
+                && self.driver.is_some()
+                && self.driver == candidate.driver)
+    }
+
+    fn matches_identity(&self, candidate: &RenderNodeCandidate) -> bool {
         same_gpu(
             (
                 self.node_name(),
@@ -262,10 +265,8 @@ impl QuarantineEntry {
     }
 
     /// Whether `newer` makes this entry redundant: the same PCI address, or
-    /// (neither knowing one) the same node and driver. Anything wider is kept:
-    /// a legacy driver-only entry also keeps out GPUs a newer, precise entry
-    /// for another address does not, and dropping it would let the GPU that
-    /// hung be probed again.
+    /// (neither knowing one) the same node and driver. Keep older entries
+    /// whose identity cannot be confirmed from the newer entry.
     fn superseded_by(&self, newer: &QuarantineEntry) -> bool {
         match (self.device.as_deref(), newer.device.as_deref()) {
             (Some(old), Some(new)) => old == new,
@@ -284,10 +285,7 @@ fn same_gpu(
     if let (Some(a), Some(b)) = (device_a, device_b) {
         return a == b;
     }
-    if let (Some(a), Some(b)) = (driver_a, driver_b) {
-        return a == b;
-    }
-    node_a == node_b
+    node_a == node_b && !matches!((driver_a, driver_b), (Some(a), Some(b)) if a != b)
 }
 
 /// Write via a sibling temp file and rename so a crash mid-write never leaves
@@ -1089,12 +1087,108 @@ mod tests {
         assert_eq!(to_probe, vec![second_amd]);
         assert_eq!(reports[0].node, "renderD128");
 
-        // Without sysfs on the candidate's side the driver decides, and
-        // without a driver on either side the node name does.
+        // The hung GPU moved and lost its sysfs PCI link. Its driver still
+        // identifies it on a machine with only one AMD GPU.
+        let moved_amd = candidate("renderD140", Some("amdgpu"));
+        let intel = candidate("renderD129", Some("i915"));
+        let (to_probe, reports) = plan_probe_order(
+            &[intel.clone(), moved_amd],
+            None,
+            std::slice::from_ref(&entry),
+        )
+        .expect("plan");
+        assert_eq!(to_probe, vec![intel]);
+        assert_eq!(reports[0].node, "renderD140");
+
+        // The single-candidate live-background check takes the conservative
+        // driver fallback without PCI information.
         assert!(entry.matches(&candidate("renderD140", Some("amdgpu"))));
         assert!(!entry.matches(&candidate("renderD129", Some("i915"))));
         assert!(entry.matches(&candidate("renderD129", None)));
         assert!(!entry.matches(&candidate("renderD128", None)));
+    }
+
+    #[test]
+    fn distinct_pci_addresses_keep_two_amd_gpus_isolated() {
+        let rx_6600m = gpu("renderD128", "amdgpu", "0000:03:00.0");
+        let renoir = gpu("renderD129", "amdgpu", "0000:05:00.0");
+        let entry = QuarantineEntry {
+            node: rx_6600m.node_name(),
+            driver: rx_6600m.driver.clone(),
+            device: rx_6600m.device.clone(),
+            ffmpeg_path: "/opt/ffmpeg".to_string(),
+            probe_started_at_unix_secs: 1,
+            quarantined_at_unix_secs: 2,
+            timed_out_after_secs: None,
+        };
+
+        let (to_probe, reports) = plan_probe_order(
+            &[rx_6600m.clone(), renoir.clone()],
+            None,
+            std::slice::from_ref(&entry),
+        )
+        .expect("plan");
+        assert_eq!(to_probe, vec![renoir.clone()]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].node, "renderD128");
+        assert_eq!(reports[0].state, LinuxRenderNodeState::Quarantined);
+
+        let swapped_renoir = gpu("renderD128", "amdgpu", "0000:05:00.0");
+        let swapped_rx_6600m = gpu("renderD129", "amdgpu", "0000:03:00.0");
+        let (to_probe, reports) = plan_probe_order(
+            &[swapped_renoir.clone(), swapped_rx_6600m],
+            None,
+            std::slice::from_ref(&entry),
+        )
+        .expect("plan");
+        assert_eq!(to_probe, vec![swapped_renoir]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].node, "renderD129");
+        assert_eq!(reports[0].state, LinuxRenderNodeState::Quarantined);
+    }
+
+    #[test]
+    fn a_missing_pci_address_fails_safe_across_same_driver_gpus() {
+        let rx_6600m = gpu("renderD128", "amdgpu", "0000:03:00.0");
+        let renoir = gpu("renderD129", "amdgpu", "0000:05:00.0");
+        let precise = QuarantineEntry {
+            node: rx_6600m.node_name(),
+            driver: rx_6600m.driver.clone(),
+            device: rx_6600m.device.clone(),
+            ffmpeg_path: "/opt/ffmpeg".to_string(),
+            probe_started_at_unix_secs: 1,
+            quarantined_at_unix_secs: 2,
+            timed_out_after_secs: None,
+        };
+        let legacy = QuarantineEntry {
+            device: None,
+            ..precise.clone()
+        };
+
+        let (to_probe, reports) =
+            plan_probe_order(&[rx_6600m, renoir], None, &[legacy]).expect("plan");
+        assert!(to_probe.is_empty());
+        assert_eq!(reports.len(), 2);
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.state == LinuxRenderNodeState::Quarantined)
+        );
+
+        // The GPUs swapped node numbers, and the quarantined GPU lost its
+        // sysfs PCI link. The other GPU still has a distinct PCI address.
+        let swapped_renoir = gpu("renderD128", "amdgpu", "0000:05:00.0");
+        let swapped_rx_without_pci = candidate("renderD129", Some("amdgpu"));
+        let (to_probe, reports) = plan_probe_order(
+            &[swapped_renoir.clone(), swapped_rx_without_pci],
+            None,
+            &[precise],
+        )
+        .expect("plan");
+        assert_eq!(to_probe, vec![swapped_renoir]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].node, "renderD129");
+        assert_eq!(reports[0].state, LinuxRenderNodeState::Quarantined);
     }
 
     #[test]

@@ -365,6 +365,8 @@ pub const UNTITLED: &str = "Untitled livestream";
 pub const TWITCH_SUPPORTS: &str = "Twitch supports title, category, and language.";
 pub const X_TITLE_ONLY: &str =
     "X broadcasts carry a title only; it doubles as the announcement post text.";
+/// Under a custom X title (`MetadataOverride`).
+pub const X_TITLE_IS_POST: &str = "On X the title is also the announcement post's text.";
 pub const DESCRIPTION: &str = "Description";
 pub const OPTIONAL: &str = "Optional";
 pub const PRIVACY: &str = "Privacy";

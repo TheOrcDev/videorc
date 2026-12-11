@@ -29,6 +29,12 @@ use videorc_protocol::ui_settings::{
 /// The backend, as the Studio uses it. Every method is one request; the
 /// deadlines are the client's per-method ones.
 pub trait StudioBackend: Send + Sync + 'static {
+    /// The meters' own channel ([`BackendClient::levels`]): the latest
+    /// `audio.levels`, typed. `None` for a backend without one (the tests'
+    /// fakes), whose levels arrive as untyped events instead.
+    fn levels(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::client::LevelsReading>>> {
+        None
+    }
     fn health(&self) -> impl Future<Output = Result<BackendHealth, RpcError>> + Send;
     fn devices(&self) -> impl Future<Output = Result<DeviceList, RpcError>> + Send;
     fn recording_status(&self) -> impl Future<Output = Result<RecordingStatus, RpcError>> + Send;
@@ -230,6 +236,17 @@ pub trait StudioBackend: Send + Sync + 'static {
         let _ = params;
         async move { Err(RpcError::not_connected(method)) }
     }
+    /// The standing-by microphone (`audio.mic.arm`, `audio.mic.disarm`), as
+    /// the backend's JSON. A backend without it (a test fake) answers
+    /// nothing.
+    fn microphone_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send {
+        let _ = params;
+        async move { Err(RpcError::not_connected(method)) }
+    }
     /// Plan 220 S3.1c: the session's sources (`session.sources.get`,
     /// `session.source.switch`), as the backend's JSON. A backend without
     /// them (a test fake) answers nothing.
@@ -315,6 +332,10 @@ pub trait StudioBackend: Send + Sync + 'static {
 }
 
 impl StudioBackend for BackendClient {
+    fn levels(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::client::LevelsReading>>> {
+        Some(BackendClient::levels(self))
+    }
+
     async fn health(&self) -> Result<BackendHealth, RpcError> {
         self.call::<HealthPing>(&()).await
     }
@@ -498,6 +519,14 @@ impl StudioBackend for BackendClient {
     }
 
     async fn sources_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.request(method, params).await
+    }
+
+    async fn microphone_request(
         &self,
         method: &'static str,
         params: Value,

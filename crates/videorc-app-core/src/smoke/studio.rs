@@ -15,7 +15,9 @@
 //! - `select-screen-device {sourceId?}`, `select-camera-device {cameraId?,
 //!   off?}`: the Sources page's pickers (`__videorcSmokeSelectScreen`,
 //!   `__videorcSmokeSelectFirstCamera`); without an id, the first available
-//!   ScreenCaptureKit screen or window, or the first available camera.
+//!   ScreenCaptureKit screen or window, or the first available fixture
+//!   camera. Cameras and microphones are fixtures only unless the run sets
+//!   `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1` ([`super::fixture_devices`]).
 //! - `select-layout-preset {preset}`: the Scene page's layout button.
 //! - The saved scenes (`__videorcSmokeScenePresets`): `studio-scenes-state`,
 //!   `studio-scene-save {name, updateId?}` (the look on stream, then on
@@ -30,6 +32,14 @@
 //!   `studio-screen-privacy {hidden}` (Hide screen as the streamer's own).
 //!   `studio-scene-apply {id, wait: false}` answers at once.
 //!
+//! - `studio-live-audio-hold {held?}`: `smoke:rnnoise`'s hold on the live
+//!   audio sync, so a session it starts on the backend gets no
+//!   `audio.processing.update` from the app (what it does to Electron's
+//!   renderer socket); answers `{held, blockedUpdates}`. Debug builds only.
+//! - `windows-live-audio-harness {action, …}`: the Windows live microphone
+//!   smoke's actions on the Studio, while `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE=1`
+//!   ([`super::windows_live_audio`]).
+//!
 //! The rest of [`STUDIO_COMMANDS`](super::STUDIO_COMMANDS) answer "not
 //! supported" by name until they land here.
 
@@ -39,6 +49,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use super::fixture_devices;
+use super::windows_live_audio::{self, Request as LiveAudioRequest};
 use super::{CommandFuture, SmokeCommandHandler};
 use crate::desktop::global_shortcuts::scene_for_action;
 use crate::editor::inspector::camera_shape_patch;
@@ -63,6 +75,8 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "scheduled-state",
     "scheduled-mutate",
     "studio-go-live",
+    #[cfg(debug_assertions)]
+    "studio-live-audio-hold",
     "studio-microphone-mute",
     "select-camera-device",
     "select-camera-shape",
@@ -120,6 +134,7 @@ pub const STUDIO_SMOKE_COMMANDS: &[&str] = &[
     "studio-avatar-parity-seed",
     #[cfg(debug_assertions)]
     "studio-scene-banners-parity-seed",
+    "windows-live-audio-harness",
 ];
 
 /// The concrete Studio the app runs (`Studio<BackendClient>`).
@@ -131,18 +146,37 @@ const DEFAULT_SETTLE_MS: u64 = 600;
 const SWITCH_WAIT: Duration = Duration::from_secs(5);
 /// How long a settings write waits for the first `ui.settings.get`.
 const SETTINGS_WAIT: Duration = Duration::from_secs(30);
+/// How long `studio-capture-configure` waits for the device list it checks a
+/// configured camera or microphone against.
+const DEVICE_LIST_WAIT: Duration = Duration::from_secs(15);
 /// How long a take may take to start or stop by default.
 const DEFAULT_SESSION_WAIT_MS: u64 = 30_000;
 /// The longest wait a smoke may ask for.
 const MAX_WAIT_MS: u64 = 5 * 60_000;
+/// How long the live audio harness's Record or Stop may take (the Windows
+/// smoke's own command timeout is longer).
+const LIVE_AUDIO_SESSION_WAIT: Duration = Duration::from_secs(120);
 
 pub struct StudioSmoke {
     studio: Arc<AppStudio>,
+    /// `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE=1`: `windows-live-audio-harness`
+    /// answers ([`super::windows_live_audio`]).
+    windows_live_audio: bool,
 }
 
 impl StudioSmoke {
     pub fn new(studio: Arc<AppStudio>) -> Self {
-        Self { studio }
+        Self {
+            studio,
+            windows_live_audio: false,
+        }
+    }
+
+    /// The Windows live microphone smoke's harness on (the app's
+    /// `VIDEORC_WINDOWS_LIVE_AUDIO_SMOKE` switch).
+    pub fn with_windows_live_audio(mut self, on: bool) -> Self {
+        self.windows_live_audio = on;
+        self
     }
 }
 
@@ -479,6 +513,24 @@ impl StudioSmoke {
             .filter(|config| config.is_object())
             .cloned()
             .ok_or_else(|| "studio-capture-configure needs a config object.".to_string())?;
+        // A camera or microphone this patch picks is a fixture
+        // ([`fixture_devices`]); a name needs the device list to tell.
+        let allow_real = fixture_devices::real_devices_allowed_by_env();
+        if !allow_real {
+            let fixture_names = if fixture_devices::names_need_device_list(&patch) {
+                let snapshot = wait_for(
+                    self.studio.watch(),
+                    DEVICE_LIST_WAIT,
+                    "the device list to check a configured camera or microphone name",
+                    |snapshot| snapshot.sources.devices_known,
+                )
+                .await?;
+                fixture_devices::fixture_device_names(&snapshot.sources.devices.devices)
+            } else {
+                Vec::new()
+            };
+            fixture_devices::check_configured_sources(&patch, &fixture_names, allow_real)?;
+        }
         self.studio
             .update_capture_config(|config| merge_json(config, &patch))
             .await
@@ -573,7 +625,7 @@ impl StudioSmoke {
         let kind = crate::studio::gallery_show_stage::GalleryShowStage::parse(kind)
             .ok_or_else(|| {
                 format!(
-                    "gallery-seed-show-stage kind must be none, closed, open, screens or host-camera-off (got {kind})."
+                    "gallery-seed-show-stage kind must be none, closed, open, screens, host-camera-off, joining, reconnecting, away, program, program-confirmed, program-updating, program-stale, portrait or host-circle (got {kind})."
                 )
             })?;
         self.studio.seed_gallery_show_stage(kind).await;
@@ -693,6 +745,33 @@ impl StudioSmoke {
         pick(&snapshot.sources.devices.devices).ok_or_else(|| format!("{what}: none."))
     }
 
+    /// A camera or microphone for a smoke ([`fixture_devices`]): a fixture
+    /// only, unless the run sets `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1`. An
+    /// explicit real id is refused at once; with no id, the wait ends with
+    /// the opt-in named.
+    async fn wait_for_smoke_device(
+        &self,
+        wait: Duration,
+        kind: DeviceKind,
+        wanted: Option<&str>,
+    ) -> Result<Device, String> {
+        let allow_real = fixture_devices::real_devices_allowed_by_env();
+        if let Some(refusal) =
+            wanted.and_then(|id| fixture_devices::refuse_explicit_id(&kind, id, allow_real))
+        {
+            return Err(refusal);
+        }
+        let what = match wanted {
+            Some(id) => format!("{kind:?} {id} is not available to select."),
+            None => fixture_devices::no_device_error(&kind, allow_real),
+        };
+        self.wait_for_device(wait, &what, |devices| {
+            fixture_devices::pick_smoke_device(devices, &kind, wanted, allow_real).cloned()
+        })
+        .await
+        .map_err(|_| what.clone())
+    }
+
     async fn select_screen(&self, params: Map<String, Value>) -> Result<Value, String> {
         let wait = Duration::from_millis(millis(&params, "timeoutMs", 15_000));
         let settle = Duration::from_millis(millis(&params, "settleMs", 1000));
@@ -744,11 +823,8 @@ impl StudioSmoke {
         }
         let wanted = text_param(&params, "cameraId").map(str::to_string);
         let device = self
-            .wait_for_device(wait, "No camera device available to select", |devices| {
-                pick_device(devices, &[DeviceKind::Camera], wanted.as_deref(), |_| true).cloned()
-            })
-            .await
-            .map_err(|_| "No camera device available to select.".to_string())?;
+            .wait_for_smoke_device(wait, DeviceKind::Camera, wanted.as_deref())
+            .await?;
         self.studio
             .select_source_device(SourceKind::Camera, Some(&device.id))
             .await?;
@@ -758,8 +834,8 @@ impl StudioSmoke {
 
     /// The microphone switched the way its picker switches it, live in a
     /// session (Electron's `roomMicrophoneSelect`: `switchSourceDeviceLive`).
-    /// `{microphoneId?}` picks that one, else the first; `{off: true}` picks
-    /// none.
+    /// `{microphoneId?}` picks that one, else the first fixture microphone;
+    /// `{off: true}` picks none.
     async fn select_microphone(&self, params: Map<String, Value>) -> Result<Value, String> {
         let wait = Duration::from_millis(millis(&params, "timeoutMs", 10_000));
         let settle = Duration::from_millis(millis(&params, "settleMs", 600));
@@ -772,17 +848,8 @@ impl StudioSmoke {
         }
         let wanted = text_param(&params, "microphoneId").map(str::to_string);
         let device = self
-            .wait_for_device(wait, "No microphone available to select", |devices| {
-                pick_device(
-                    devices,
-                    &[DeviceKind::Microphone],
-                    wanted.as_deref(),
-                    |_| true,
-                )
-                .cloned()
-            })
-            .await
-            .map_err(|_| "No microphone available to select.".to_string())?;
+            .wait_for_smoke_device(wait, DeviceKind::Microphone, wanted.as_deref())
+            .await?;
         self.studio
             .select_source_device(SourceKind::Microphone, Some(&device.id))
             .await?;
@@ -805,6 +872,20 @@ impl StudioSmoke {
             ));
         }
         Ok(json!({ "muted": muted }))
+    }
+
+    /// `studio-live-audio-hold {held?}`: the live audio sync held off the
+    /// sessions `smoke:rnnoise` starts on the backend
+    /// ([`Studio::hold_live_audio`]). Without `held` it only reads. A
+    /// debug build's own.
+    #[cfg(debug_assertions)]
+    fn live_audio_hold(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        match params.get("held") {
+            None => {}
+            Some(Value::Bool(held)) => self.studio.hold_live_audio(*held),
+            Some(_) => return Err("studio-live-audio-hold takes held: true or false.".into()),
+        }
+        Ok(live_audio_hold_json(self.studio.live_audio_hold()))
     }
 
     async fn select_camera_shape(&self, params: Map<String, Value>) -> Result<Value, String> {
@@ -1416,6 +1497,19 @@ impl StudioSmoke {
             }
         }
 
+        if let Some(value) = params.get("oauthStartUrl") {
+            seed.oauth_start_url = Some(value.as_str().map(str::to_string));
+        }
+        if let Some(value) = params.get("xCapability") {
+            seed.x_capability = Some(if value.is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(value.clone())
+                        .map_err(|error| format!("xCapability did not read: {error}"))?,
+                )
+            });
+        }
         if let Some(value) = params.get("xLiveCategories") {
             let categories: Vec<crate::livestream::x_categories::XLiveCategory> =
                 serde_json::from_value(value.clone()).map_err(|error| {
@@ -1544,11 +1638,66 @@ impl StudioSmoke {
             }
         }
 
+        // The Go Live panel's "Stream settings" row without a Go Live press:
+        // `"ready"` (Checked), `{ "failed": "<why>" }` (Couldn't check, with
+        // Retry) or `null` (Not checked yet).
+        if let Some(value) = params.get("outputCheck") {
+            seed.output_check = Some(match value {
+                Value::Null => crate::livestream::ready::Topology::NotRequested,
+                Value::String(word) if word == "ready" => {
+                    crate::livestream::ready::Topology::Ready {
+                        key: String::new(),
+                        result: Value::Null,
+                    }
+                }
+                Value::Object(map) if map.get("failed").and_then(Value::as_str).is_some() => {
+                    crate::livestream::ready::Topology::Failed {
+                        key: String::new(),
+                        message: map["failed"].as_str().unwrap_or_default().to_string(),
+                    }
+                }
+                _ => {
+                    return Err(
+                        "studio-destinations-parity-seed outputCheck must be \"ready\", { failed } or null."
+                            .into(),
+                    );
+                }
+            });
+        }
+
+        if let Some(value) = params.get("livestreamingLocked") {
+            if value.is_null() {
+                seed.livestreaming_locked = Some(None);
+            } else if let Some(reason) = value.as_str() {
+                seed.livestreaming_locked = Some(Some(reason.to_string()));
+            } else {
+                return Err(
+                    "studio-destinations-parity-seed livestreamingLocked must be a string or null."
+                        .into(),
+                );
+            }
+        }
+
         let refresh_accounts = clear && seed.accounts.is_none() && seed.credentials.is_none();
         self.studio.seed_destinations_parity_for_smoke(seed);
 
         if refresh_accounts {
             self.studio.refresh_platform_accounts().await;
+        }
+        if let Some(offline) = params
+            .get("chatCommandsOffline")
+            .and_then(Value::as_bool)
+            .or(clear.then_some(false))
+        {
+            self.studio.seed_chat_commands_offline_for_smoke(offline);
+        }
+        if let Some(delay_ms) = params
+            .get("chatCommandsDeleteDelayMs")
+            .and_then(Value::as_u64)
+            .or(clear.then_some(0))
+        {
+            self.studio
+                .seed_chat_commands_delete_delay_for_smoke(delay_ms);
         }
         if clear_chat_commands {
             let existing = self
@@ -1953,6 +2102,130 @@ impl StudioSmoke {
     }
 }
 
+impl StudioSmoke {
+    /// `windows-live-audio-harness` ([`windows_live_audio`]): one checked
+    /// action, answered with the harness's state.
+    async fn windows_live_audio(&self, params: Map<String, Value>) -> Result<Value, String> {
+        if !self.windows_live_audio {
+            return Err(windows_live_audio::UNAVAILABLE.to_string());
+        }
+        let request = windows_live_audio::validate(&params).ok_or(windows_live_audio::INVALID)?;
+        match request {
+            LiveAudioRequest::Configure {
+                screen_id,
+                camera_id,
+                microphone_id,
+            } => {
+                self.settings_ready().await?;
+                let snapshot = self.studio.snapshot();
+                let devices = &snapshot.sources.devices.devices;
+                let screen =
+                    windows_live_audio::available_device(devices, &screen_id, DeviceKind::Screen)?
+                        .clone();
+                let camera =
+                    windows_live_audio::available_device(devices, &camera_id, DeviceKind::Camera)?
+                        .clone();
+                let microphone = windows_live_audio::available_device(
+                    devices,
+                    &microphone_id,
+                    DeviceKind::Microphone,
+                )?
+                .clone();
+                // A new, controlled scenario: an earlier warning is not its
+                // baseline (the start is the readiness gate).
+                self.studio.reset_live_audio_smoke();
+                self.studio
+                    .update_capture_config(|config| {
+                        windows_live_audio::configure_capture(config, &screen, &camera, &microphone)
+                    })
+                    .await
+                    .map_err(|error| format!("The capture config was not saved: {error}"))?;
+            }
+            LiveAudioRequest::Start => {
+                match self.studio.start_recording().await {
+                    StartOutcome::Started => {}
+                    StartOutcome::Refused { message } => {
+                        return Err(format!("Record was refused: {message}"));
+                    }
+                    StartOutcome::Busy => {
+                        return Err(
+                            "Record: a session is active or a start is in flight.".to_string()
+                        );
+                    }
+                }
+                wait_for(
+                    self.studio.watch(),
+                    LIVE_AUDIO_SESSION_WAIT,
+                    "the take to run",
+                    |snapshot| {
+                        snapshot.session.phase == SessionPhase::Recording
+                            && snapshot.session.status.session_id.is_some()
+                    },
+                )
+                .await?;
+            }
+            LiveAudioRequest::SetAudio {
+                microphone_gain_db,
+                microphone_muted,
+            } => {
+                self.stage_microphone(microphone_gain_db, microphone_muted)?;
+                self.flush_microphone().await;
+            }
+            LiveAudioRequest::RapidBurst => {
+                for (index, (gain_db, muted)) in windows_live_audio::BURST.into_iter().enumerate() {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(
+                            windows_live_audio::BURST_STEP_MS,
+                        ))
+                        .await;
+                    }
+                    self.stage_microphone(gain_db, muted)?;
+                }
+                self.flush_microphone().await;
+            }
+            LiveAudioRequest::Stop => {
+                if !self.studio.stop().await {
+                    return Err(format!(
+                        "Stop failed: {}",
+                        state_json(&self.studio.snapshot())
+                    ));
+                }
+                wait_for(
+                    self.studio.watch(),
+                    LIVE_AUDIO_SESSION_WAIT,
+                    "the session to end",
+                    |snapshot| !session_active(snapshot.session.phase),
+                )
+                .await?;
+            }
+            LiveAudioRequest::State => {}
+        }
+        Ok(windows_live_audio::state_json(
+            &self.studio.snapshot(),
+            &self.studio.live_audio_telemetry(),
+        ))
+    }
+
+    fn stage_microphone(&self, gain_db: f32, muted: bool) -> Result<(), String> {
+        self.studio
+            .stage_microphone_values(gain_db, muted)
+            .map_err(|error| format!("The microphone settings were not saved: {}", error.message))
+    }
+
+    /// The store takes the staged write; one it keeps in the journal (the
+    /// engine away) still counts, as for the Studio's own controls.
+    async fn flush_microphone(&self) {
+        if let Err(error) = self.studio.flush_settings().await
+            && !crate::studio::settings_write_kept(&error)
+        {
+            eprintln!(
+                "[smoke] windows-live-audio-harness: the microphone write was not saved: {}",
+                error.message
+            );
+        }
+    }
+}
+
 impl SmokeCommandHandler for StudioSmoke {
     fn handles(&self, command: &str) -> bool {
         STUDIO_SMOKE_COMMANDS.contains(&command)
@@ -1962,6 +2235,7 @@ impl SmokeCommandHandler for StudioSmoke {
         Box::pin(async move {
             match command {
                 "enable-synthetic-source" => self.enable_synthetic_source(params).await,
+                windows_live_audio::COMMAND => self.windows_live_audio(params).await,
                 "gallery-seed-show-stage" => self.gallery_seed_show_stage(params).await,
                 "gallery-seed-vertical-stream" => self.gallery_seed_vertical_stream(params).await,
                 "scheduled-state" => Ok(scheduled_state_json(&self.studio.scheduled_now())),
@@ -1989,16 +2263,53 @@ impl SmokeCommandHandler for StudioSmoke {
                         "open" => self.studio.open_go_live().await,
                         "confirm" => self.studio.confirm_go_live().await,
                         "cancel" => self.studio.cancel_go_live().await,
+                        // Debug-only: the dialog open on a fake preflight and
+                        // output check (no platform call), for the per-line
+                        // proofs of its seeded states.
+                        #[cfg(debug_assertions)]
+                        "seed" => {
+                            let preflight =
+                                serde_json::from_value::<crate::livestream::golive::Preflight>(
+                                    params.get("preflight").cloned().unwrap_or(Value::Null),
+                                )
+                                .map_err(|error| {
+                                    format!("studio-go-live seed preflight did not read: {error}")
+                                })?;
+                            self.studio.seed_go_live_for_smoke(
+                                preflight,
+                                params.get("outputCheck").cloned().filter(|v| !v.is_null()),
+                                params
+                                    .get("overlayLayout")
+                                    .cloned()
+                                    .filter(|v| !v.is_null()),
+                                params.get("banners").filter(|v| !v.is_null()),
+                                match params.get("performance").filter(|v| !v.is_null()) {
+                                    Some(state) => Some(
+                                        serde_json::from_value(state.clone()).map_err(|error| {
+                                            format!(
+                                                "studio-go-live seed performance did not read: {error}"
+                                            )
+                                        })?,
+                                    ),
+                                    None => None,
+                                },
+                            );
+                        }
                         "state" => {}
                         _ => {
-                            return Err(
-                                "studio-go-live action must be open, confirm, cancel or state."
-                                    .into(),
-                            );
+                            // `seed` is a debug build's only.
+                            let actions = if cfg!(debug_assertions) {
+                                "open, confirm, cancel, seed or state"
+                            } else {
+                                "open, confirm, cancel or state"
+                            };
+                            return Err(format!("studio-go-live action must be {actions}."));
                         }
                     }
                     let state = self.studio.go_live_now();
                     Ok(json!({ "open": state.open, "pending": state.pending,
+                        "reconnected": state.reconnected,
+                        "outputCheck": state.output_check,
                         "session": state_json(&self.studio.snapshot()),
                         "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
                 }
@@ -2015,6 +2326,8 @@ impl SmokeCommandHandler for StudioSmoke {
                 "select-camera-device" => self.select_camera(params).await,
                 "select-microphone-device" => self.select_microphone(params).await,
                 "studio-microphone-mute" => self.microphone_mute(params).await,
+                #[cfg(debug_assertions)]
+                "studio-live-audio-hold" => self.live_audio_hold(&params),
                 "select-camera-shape" => self.select_camera_shape(params).await,
                 "select-layout-preset" => self.select_layout_preset(params).await,
                 "studio-scenes-state" => Ok(scenes_json(&self.studio.snapshot())),
@@ -2082,6 +2395,22 @@ fn scheduled_selection_json(capture: &Value) -> Value {
         "enabled": capture["streaming"]["enabled"], "targets": targets } })
 }
 
+/// The hold's answer: whether it holds, and the requests it kept (Electron's
+/// `blockedRendererUpdates`, as the sync would have sent them).
+#[cfg(debug_assertions)]
+fn live_audio_hold_json(
+    (held, kept): (bool, Vec<videorc_protocol::AudioProcessingUpdateParams>),
+) -> Value {
+    let blocked: Vec<Value> = kept
+        .iter()
+        .map(|params| {
+            json!({ "method": "audio.processing.update",
+                "params": serde_json::to_value(params).unwrap_or(Value::Null) })
+        })
+        .collect();
+    json!({ "held": held, "blockedUpdates": blocked })
+}
+
 /// The renderer hook's fields, read from the same owner as Upcoming.
 fn scheduled_state_json(state: &crate::studio::scheduled::ScheduledState) -> Value {
     json!({ "events": state.events, "capabilities": state.capabilities,
@@ -2127,6 +2456,71 @@ mod tests {
             state, before,
             "a smoke read must not refresh or mutate Upcoming"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_hold_answers_its_kept_requests_as_the_renderer_messages() {
+        let kept: videorc_protocol::AudioProcessingUpdateParams = serde_json::from_value(json!({
+            "sessionId": "s1", "microphoneGainDb": 0.0, "microphoneMuted": false,
+            "microphoneNoiseSuppression": "rnnoise"
+        }))
+        .expect("update params");
+        let answer = live_audio_hold_json((true, vec![kept]));
+        assert_eq!(answer["held"], true);
+        let blocked = answer["blockedUpdates"].as_array().expect("a list");
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["method"], "audio.processing.update");
+        assert_eq!(blocked[0]["params"]["sessionId"], "s1");
+        assert_eq!(
+            blocked[0]["params"]["microphoneNoiseSuppression"],
+            "rnnoise"
+        );
+        assert_eq!(
+            live_audio_hold_json((false, Vec::new())),
+            json!({ "held": false, "blockedUpdates": [] })
+        );
+    }
+
+    /// `studio-live-audio-hold` through the handler: without `held` it only
+    /// reads, and anything but a bool is refused without touching the hold.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn the_hold_command_reads_without_held_and_refuses_a_non_bool() {
+        let (_backend_state, backend) = watch::channel(crate::supervisor::BackendState::Stopped {
+            stray_pids: Vec::new(),
+        });
+        let (client, _events) = BackendClient::start(backend, Default::default());
+        let studio = Arc::new(Studio::new(
+            Arc::new(client),
+            crate::studio::StudioConfig {
+                logger: crate::Logger::silent(),
+                ..Default::default()
+            },
+        ));
+        let smoke = StudioSmoke::new(studio.clone());
+        let run = async |params: Value| {
+            smoke
+                .run(
+                    "studio-live-audio-hold",
+                    params.as_object().cloned().unwrap(),
+                )
+                .await
+        };
+
+        let off = json!({ "held": false, "blockedUpdates": [] });
+        assert_eq!(run(json!({})).await.unwrap(), off, "off until asked");
+        let on = json!({ "held": true, "blockedUpdates": [] });
+        assert_eq!(run(json!({ "held": true })).await.unwrap(), on);
+        assert_eq!(run(json!({})).await.unwrap(), on, "a read keeps it on");
+        for bad in [json!("true"), json!(1), json!(null), json!({})] {
+            assert_eq!(
+                run(json!({ "held": bad })).await.unwrap_err(),
+                "studio-live-audio-hold takes held: true or false."
+            );
+        }
+        assert_eq!(studio.live_audio_hold(), (true, Vec::new()));
+        assert_eq!(run(json!({ "held": false })).await.unwrap(), off);
     }
 
     #[test]

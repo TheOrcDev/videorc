@@ -66,6 +66,9 @@ use videorc_app_core::client::methods::{
 };
 use videorc_app_core::client::{BackendSocket, RpcError};
 use videorc_app_core::process::BackendBootstrap;
+use videorc_app_core::studio::scene_switch::{
+    is_scene_reload_superseded, scene_reload_retry_delay,
+};
 use videorc_app_core::supervisor::BackendState;
 use videorc_app_core::{Level, Logger};
 use videorc_protocol::{
@@ -231,7 +234,8 @@ pub const fn cpu_route_words() -> &'static str {
 }
 
 /// Plan 220 S4.2c: the words for the backing that shows the CPU frames,
-/// and the named reason when the surface route is the fallback.
+/// and the named reason when it is the fallback (plan 260 P143: Linux's
+/// GPUI image where the window system took no child).
 pub fn cpu_route_message(
     backing: videorc_protocol::PreviewSurfaceBacking,
     fallback_reason: Option<&str>,
@@ -253,7 +257,7 @@ pub fn cpu_route_message(
                 Backing::WlShmSubsurface | Backing::X11ShmChildWindow
             ) =>
         {
-            format!("{base} Texture route fallback: {reason}")
+            format!("{base} No child surface: {reason}")
         }
         _ => base.to_string(),
     }
@@ -340,6 +344,15 @@ pub enum FeedCommand {
     /// (false) creates the surface again and the first-frame contract starts
     /// from the top.
     Park(bool),
+    /// No Preview is on screen (true): the docked slot's page is away and no
+    /// Preview window is open. The surface goes down as for a park, so the
+    /// backend renders no preview frames for nobody (idle CPU, plan 260);
+    /// recording and streaming have their own legs and never depend on it.
+    /// Unlike a park, the element's phase stays (the watchdog treats it as
+    /// a hidden page): a Preview that shows again says nothing while its
+    /// first frame comes back. The element sends it after a hold, so a
+    /// quick page flip never stops the feed.
+    Rest(bool),
     /// S3.1b: take the backend's native host commands
     /// (`preview.surface.take_native_host_commands`): the element places
     /// its own layer, so they are read, logged and dropped.
@@ -398,8 +411,12 @@ pub struct Telemetry {
     /// S4.1d: the CPU ring is mapped and read.
     pub cpu_ring_open: bool,
     pub cpu_ring_generation: u64,
-    /// S4.1d: the compositor sequence of the frame presented last.
+    /// The producer's sequence of the frame presented last.
     pub cpu_last_source_sequence: Option<u64>,
+    /// Source evidence for the last shown D3D11 read-back frame.
+    pub cpu_source_live: Option<bool>,
+    /// The most recent frame ID known by the surface before our next CPU report.
+    cpu_presentation_id_floor: u64,
     /// S4.1d: the last frame's upload to the UI's bind, ms.
     pub cpu_upload_to_bind_ms: f64,
     /// S4.2c: what shows the CPU frames now (the presenter's surface, or
@@ -413,7 +430,7 @@ pub struct Telemetry {
     pub cpu_fallback_reason: Option<String>,
     /// The compositor's `framesRendered` on the latest `preview.frameReady`.
     pub frames_rendered: u64,
-    /// The last frame id the presenter committed to the layer.
+    /// The native frame ID or the CPU presenter's monotonic report ID.
     pub presented_frame_id: u64,
     /// Frames presented since the feed started.
     pub presented: u64,
@@ -429,6 +446,9 @@ pub struct Telemetry {
     pub frame_width: u32,
     pub frame_height: u32,
     pub last_error: Option<String>,
+    /// Feed sessions that failed (the surface or its sockets didn't open):
+    /// the watchdog's "Preview failed" while the feed keeps retrying.
+    pub failed_sessions: u64,
     /// When the presenter last committed a frame (S2.3b: the placement
     /// authority decays without presents, as Electron's does).
     pub last_commit_at: Option<Instant>,
@@ -453,6 +473,10 @@ pub struct Telemetry {
     /// The Preview is closed: the surface is down until it opens
     /// ([`FeedCommand::Park`]).
     pub parked: bool,
+    /// No Preview is on screen: the surface is down until one shows
+    /// ([`FeedCommand::Rest`]). The watchdog stands down, as for
+    /// [`Self::hidden_by_host`].
+    pub resting: bool,
     /// The host hid the video on purpose (its page is away, or a dialog is
     /// over the slot): the watchdog doesn't judge it until it shows again.
     /// The surface stays up, unlike [`Self::parked`].
@@ -709,9 +733,9 @@ impl Telemetry {
             frames_rendered: self
                 .frames_rendered
                 .saturating_sub(measurement.frames_rendered_before),
-            compositor_frame_lag: self.frames_rendered.saturating_sub(self.presented_frame_id),
+            compositor_frame_lag: self.compositor_frame_lag().unwrap_or_default(),
             presented_frame_id: self.presented_frame_id,
-            source_pixels_present: self.presented > 0,
+            source_pixels_present: self.source_pixels_present(),
             frame_width: self.frame_width,
             frame_height: self.frame_height,
         }
@@ -742,6 +766,48 @@ impl Telemetry {
         Series::of(&self.intervals_ms())
     }
 
+    pub(crate) fn note_cpu_frame(
+        &mut self,
+        source_sequence: u64,
+        scene_revision: Option<u64>,
+        source_live: Option<bool>,
+        new_frame: bool,
+    ) {
+        self.presented += 1;
+        if new_frame {
+            // Producer sequences can restart across rings or on hand-off.
+            // The backend orders reports by this presenter-owned ID.
+            self.presented_frame_id = self
+                .presented_frame_id
+                .max(self.cpu_presentation_id_floor)
+                .saturating_add(1);
+        }
+        self.cpu_last_source_sequence = Some(source_sequence);
+        self.cpu_source_live = source_live;
+        self.presented_scene_revision = scene_revision;
+    }
+
+    fn compositor_frame_lag(&self) -> Option<u64> {
+        if self.cpu_route {
+            // A D3D11 sequence and the idle compositor's count are unrelated.
+            if self.cpu_source_live.is_some() {
+                return None;
+            }
+            return self
+                .cpu_last_source_sequence
+                .map(|sequence| self.frames_rendered.saturating_sub(sequence));
+        }
+        Some(self.frames_rendered.saturating_sub(self.presented_frame_id))
+    }
+
+    fn source_pixels_present(&self) -> bool {
+        if self.cpu_route {
+            self.cpu_last_source_sequence.is_some() && self.cpu_source_live != Some(false)
+        } else {
+            self.presented > 0
+        }
+    }
+
     /// `preview.surface.present`'s params from the telemetry.
     pub fn present_params(&self) -> PreviewSurfacePresentParams {
         let interval = self.commit_interval();
@@ -770,9 +836,7 @@ impl Telemetry {
             transport: Some(transport),
             backing: Some(backing),
             presented_frame_id: (self.presented_frame_id > 0).then_some(self.presented_frame_id),
-            compositor_frame_lag: Some(
-                self.frames_rendered.saturating_sub(self.presented_frame_id),
-            ),
+            compositor_frame_lag: self.compositor_frame_lag(),
             dropped_frames: self.dropped,
             // S3.1b: source to present (the frame's age at the lease, plus
             // the lease to the commit), as main's pump reports it.
@@ -798,7 +862,7 @@ impl Telemetry {
             ),
             message,
             frame_polling_suppressed: false,
-            source_pixels_present: self.presented > 0,
+            source_pixels_present: self.source_pixels_present(),
         }
     }
 }
@@ -897,6 +961,8 @@ struct Carried {
     suspended: bool,
     /// A closed Preview's park outlives a reconnect too.
     parked: bool,
+    /// So does a rest (no Preview on screen).
+    resting: bool,
     #[cfg(target_os = "macos")]
     presenter: Option<PresenterClient>,
     /// S4.2c, B1: the presenter the CPU frames go to (Linux, Windows).
@@ -928,6 +994,7 @@ async fn run(
         bounds: None,
         suspended: false,
         parked: false,
+        resting: false,
         #[cfg(target_os = "macos")]
         presenter,
         cpu_presenter: None,
@@ -982,6 +1049,7 @@ async fn run(
                     .log(Level::Error, &format!("[preview] feed failed: {error:#}"));
                 if let Ok(mut t) = telemetry.lock() {
                     t.last_error = Some(format!("{error:#}"));
+                    t.failed_sessions += 1;
                 }
             }
         }
@@ -1088,17 +1156,22 @@ impl Carried {
         Ok(texture)
     }
 
-    /// The surface is held down: the smokes' suspend or a closed Preview.
+    /// The surface is held down: the smokes' suspend, a closed Preview, or
+    /// no Preview on screen.
     fn held(&self) -> bool {
-        self.suspended || self.parked
+        self.suspended || self.parked || self.resting
     }
 
     /// Why the surface is held down, for the log.
     fn held_why(&self) -> &'static str {
-        match (self.suspended, self.parked) {
-            (true, _) => "suspended",
-            (false, true) => "parked (the Preview is closed)",
-            (false, false) => "held",
+        if self.suspended {
+            "suspended"
+        } else if self.parked {
+            "parked (the Preview is closed)"
+        } else if self.resting {
+            "resting (no Preview is on screen)"
+        } else {
+            "held"
         }
     }
 
@@ -1107,7 +1180,8 @@ impl Carried {
         match (self.suspended, self.parked) {
             (true, true) => "the resume and the Preview opening",
             (true, false) => "the resume",
-            (false, _) => "the Preview opens",
+            (false, true) => "the Preview opens",
+            (false, false) => "a Preview shows",
         }
     }
 
@@ -1169,6 +1243,12 @@ impl Carried {
                     t.parked = on;
                 }
             }
+            FeedCommand::Rest(on) => {
+                self.resting = on;
+                if let Ok(mut t) = telemetry.lock() {
+                    t.resting = on;
+                }
+            }
             FeedCommand::Stop => {}
         }
     }
@@ -1184,19 +1264,102 @@ struct FrameReady {
     received_at: Instant,
 }
 
+/// What a [`Lease`] asks of its socket (the backend's lease socket; a
+/// scripted one in the tests).
+trait LeaseSocket {
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl std::future::Future<Output = std::result::Result<Value, RpcError>> + Send;
+    fn close(&self) -> impl std::future::Future<Output = ()> + Send;
+    fn is_open(&self) -> bool;
+}
+
+impl LeaseSocket for BackendSocket {
+    async fn request(&self, method: &str, params: Value) -> std::result::Result<Value, RpcError> {
+        BackendSocket::request(self, method, params).await
+    }
+    async fn close(&self) {
+        BackendSocket::close(self).await;
+    }
+    fn is_open(&self) -> bool {
+        BackendSocket::is_open(self)
+    }
+}
+
 /// The lease socket and its one outstanding lease.
-struct Lease {
-    socket: BackendSocket,
+struct Lease<S: LeaseSocket = BackendSocket> {
+    socket: S,
     outstanding: Option<String>,
     /// This side closed the socket to free a lease whose outcome was lost
     /// (the socket's own state may not say so until its reader ends).
     abandoned: bool,
+    /// The backend takes the presented frame's lease back inside the next
+    /// acquire (`release`), so a frame costs one message pair, not two.
+    /// Cleared at the first acquire that refuses it: an older backend reads
+    /// `release` as an unknown field (`invalid-params`), and one out of step
+    /// answers `preview-frame-busy`. From then on, this socket releases each
+    /// lease separately, as before. A new socket (a new engine, an adopted
+    /// one) tries again.
+    fold_release: bool,
 }
 
-impl Lease {
+/// The backend refused an acquire that carried a `release`, and so did
+/// nothing with it: the carried lease is still held.
+fn refuses_carried_release(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| error.code == "invalid-params" || error.code == "preview-frame-busy")
+}
+
+impl<S: LeaseSocket> Lease<S> {
+    fn new(socket: S) -> Self {
+        Self {
+            socket,
+            outstanding: None,
+            abandoned: false,
+            fold_release: true,
+        }
+    }
+
     /// Retains `ready`'s frame. `Ok(None)`: the backend had no frame for that
-    /// run and scene revision (it moved on).
+    /// run and scene revision (it moved on). A lease the last present kept
+    /// ([`Self::done_presenting`]) goes back with this acquire, or, on a
+    /// backend that cannot take it there, is released first.
     async fn acquire(&mut self, ready: &CompositorFrameReady) -> Result<Option<Leased>> {
+        if let Some(carried) = self.outstanding.take() {
+            if self.fold_release {
+                match self.acquire_once(ready, Some(carried.clone())).await {
+                    Err(error) if refuses_carried_release(&error) => {
+                        self.fold_release = false;
+                        self.outstanding = Some(carried);
+                        self.release().await?;
+                    }
+                    answer => return answer,
+                }
+            } else {
+                self.outstanding = Some(carried);
+                self.release().await?;
+            }
+        }
+        self.acquire_once(ready, None).await
+    }
+
+    /// The end of a present: the frame's lease is kept for the next acquire
+    /// to give back, or released now on a backend that cannot take it there.
+    async fn done_presenting(&mut self) -> Result<()> {
+        if self.fold_release {
+            return Ok(());
+        }
+        self.release().await
+    }
+
+    async fn acquire_once(
+        &mut self,
+        ready: &CompositorFrameReady,
+        release: Option<String>,
+    ) -> Result<Option<Leased>> {
         if let Some(id) = &self.outstanding {
             bail!("lease {id} is still outstanding");
         }
@@ -1205,6 +1368,9 @@ impl Lease {
         params["runId"] = json!(ready.run_id.clone().unwrap_or_default());
         if let Some(revision) = ready.scene_revision {
             params["sceneRevision"] = json!(revision);
+        }
+        if let Some(release) = &release {
+            params["release"] = json!(release);
         }
         // The id is outstanding from the moment the request goes out: when
         // its answer is lost (the reply missed its deadline), the backend may
@@ -1221,9 +1387,17 @@ impl Lease {
             Err(error) => {
                 if error.is_outcome_unknown() {
                     self.give_back_unknown().await;
+                    // It may have given the carried lease back, or not:
+                    // release it by id too (a backend that no longer holds it
+                    // answers so).
+                    if let Some(release) = release {
+                        self.give_back(release).await;
+                    }
                 } else {
-                    // The backend answered: it holds nothing.
-                    self.outstanding = None;
+                    // The backend answered: it did nothing with this acquire,
+                    // so it holds nothing new, and a carried lease is still
+                    // held.
+                    self.outstanding = release;
                 }
                 return Err(error.into());
             }
@@ -1267,6 +1441,12 @@ impl Lease {
         let Some(lease_id) = self.outstanding.take() else {
             return;
         };
+        self.give_back(lease_id).await;
+    }
+
+    /// Releases `lease_id` whatever the backend holds; when that answer is
+    /// lost too, closes the socket (see [`Self::give_back_unknown`]).
+    async fn give_back(&mut self, lease_id: String) {
         let released = self
             .socket
             .request(
@@ -1394,6 +1574,13 @@ fn set_surface(telemetry: &Arc<Mutex<Telemetry>>, status: &PreviewSurfaceStatus)
     if let Ok(mut t) = telemetry.lock() {
         t.backend_status = Some(status.clone());
         t.surface_live = status.state == PreviewSurfaceState::Live;
+        if t.cpu_route && t.surface_live {
+            // An adopted surface retains the previous feed's report ID. Seed
+            // the next report without counting the previous feed's frame as ours.
+            t.cpu_presentation_id_floor = t
+                .cpu_presentation_id_floor
+                .max(status.presented_frame_id.unwrap_or(0));
+        }
         t.surface_message = status.message.clone();
         t.surface_transport = Some(status.transport);
         t.surface_backing = Some(status.backing);
@@ -1622,12 +1809,9 @@ async fn session(
         t.scene_commit_in_flight = false;
         t.suspended = carried.suspended;
         t.parked = carried.parked;
+        t.resting = carried.resting;
     }
-    let mut lease = Lease {
-        socket: lease_socket,
-        outstanding: None,
-        abandoned: false,
-    };
+    let mut lease = Lease::new(lease_socket);
 
     // Subscribe before the surface exists so the first frame is not lost.
     let mut events = control.subscribe();
@@ -1763,6 +1947,10 @@ struct ScenePolicy {
     /// S3.1e: the Studio's transaction commit last adopted (each is
     /// adopted once).
     adopted: Option<u64>,
+    /// #1639: the commits the engine refused in a row because a session
+    /// still held its slot (`scene-reload-superseded`): each is tried again
+    /// after `scene_reload_retry_delay`, as the renderer's reload effect does.
+    superseded: u32,
 }
 
 impl ScenePolicy {
@@ -1799,7 +1987,48 @@ impl ScenePolicy {
     fn committed(&mut self, params: SceneConfigParams) {
         self.committed = Some(params);
         self.held = false;
+        self.superseded = 0;
     }
+
+    /// #1639: the engine refused the commit because a session still held its
+    /// slot (a stop still finalizing, a Clips ring, a performance check's
+    /// hidden session). Nothing failed: the same scene is tried again after
+    /// the backoff (1 s, doubling, at most 15 s), and a change in between
+    /// takes over as any change does. Returns the wait.
+    fn superseded(&mut self) -> Duration {
+        let wait = scene_reload_retry_delay(self.superseded);
+        self.superseded = self.superseded.saturating_add(1);
+        self.due = Some(tokio::time::Instant::now() + wait);
+        wait
+    }
+}
+
+/// #1639: whether a failed commit is the engine's "a session took the slot
+/// first" refusal, which the policy retries instead of dropping.
+fn scene_reload_was_superseded(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RpcError>()
+            .is_some_and(is_scene_reload_superseded)
+    })
+}
+
+/// The commit was refused because a session still held the engine's slot:
+/// schedule the retry, and say so once per streak (an Info, not a warning:
+/// nothing failed; a Clips ring can hold the slot for long, and its retries
+/// stay quiet; the commit's own line says when it lands).
+fn retry_superseded_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
+    let wait = policy.superseded();
+    if policy.superseded > 1 {
+        return;
+    }
+    config.logger.log(
+        Level::Info,
+        &format!(
+            "[preview] the Studio's scene waits: a session still holds the engine (scene-reload-superseded); trying again in {} ms",
+            wait.as_millis()
+        ),
+    );
 }
 
 /// S4.1d: the CPU route's reader and its requests to the session.
@@ -1957,6 +2186,7 @@ async fn session_body(
     match first {
         Some(params) => match commit_scene(control, &params, config, telemetry, "connected").await {
             Ok(_) => policy.committed(params),
+            Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
             Err(error) => config.logger.log(
                 Level::Warn,
                 &format!("[preview] the Studio's scene was not committed: {error:#}"),
@@ -2073,6 +2303,7 @@ async fn session_body(
                 if let Some(params) = policy.due(request, adopted.as_ref()) {
                     match commit_scene(control, &params, config, telemetry, "the Studio's scene changed").await {
                         Ok(_) => policy.committed(params),
+                        Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
                         Err(error) => config.logger.log(Level::Warn, &format!("[preview] the Studio's scene was not committed: {error:#}")),
                     }
                 }
@@ -2169,10 +2400,10 @@ async fn session_body(
                     drain_if_pending(lease, config, telemetry).await;
                     last_presented = None;
                 }
-                Some(command @ (FeedCommand::Suspend(_) | FeedCommand::Park(_))) => {
-                    // The smokes' suspend and a closed Preview's park hold the
-                    // surface down for their own reasons: down while either
-                    // holds, back when neither does.
+                Some(command @ (FeedCommand::Suspend(_) | FeedCommand::Park(_) | FeedCommand::Rest(_))) => {
+                    // The smokes' suspend, a closed Preview's park and a rest
+                    // (no Preview on screen) hold the surface down for their
+                    // own reasons: down while any holds, back when none does.
                     let why = carried.held_why();
                     carried.idle_command(command, telemetry);
                     let held = carried.held();
@@ -2476,7 +2707,9 @@ async fn present_one(
         }
     }
     let release_started = Instant::now();
-    lease.release().await?;
+    // The lease goes back with the next acquire (or now, on a backend that
+    // cannot take it there).
+    lease.done_presenting().await?;
     let held_ms = release_started
         .saturating_duration_since(leased.acquired_at)
         .as_secs_f64()
@@ -2706,6 +2939,167 @@ fn finish_present(
 mod tests {
     use super::*;
 
+    /// A lease socket that answers like the backend's lease control
+    /// (`handle_preview_frame_lease_control`): one lease per socket, busy
+    /// while it is held. A `new_backend` takes a held lease back inside an
+    /// acquire (`release`); an older one refuses that field as unknown
+    /// (`deny_unknown_fields`: `invalid-params`).
+    struct ScriptedLeaseSocket {
+        new_backend: bool,
+        held: std::sync::Mutex<Option<String>>,
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ScriptedLeaseSocket {
+        fn new(new_backend: bool) -> Self {
+            Self {
+                new_backend,
+                held: std::sync::Mutex::new(None),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    fn leasable_frame() -> CompositorFrameReady {
+        CompositorFrameReady {
+            target_fps: 30,
+            width: 64,
+            height: 36,
+            run_id: Some("run".to_string()),
+            scene_revision: Some(1),
+            frame_scene_revision: None,
+            frames_rendered: 1,
+            frame_age_ms: None,
+            metal_target_iosurface_id: Some(7),
+            metal_target_width: Some(64),
+            metal_target_height: Some(36),
+            updated_at: "now".to_string(),
+        }
+    }
+
+    impl LeaseSocket for ScriptedLeaseSocket {
+        async fn request(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> std::result::Result<Value, RpcError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params.clone()));
+            let mut held = self.held.lock().unwrap();
+            match method {
+                "preview.surface.frame.acquire" => {
+                    if let Some(release) = params.get("release") {
+                        if !self.new_backend {
+                            return Err(RpcError::new(
+                                method,
+                                "invalid-params",
+                                "Invalid preview frame acquire parameters.",
+                            ));
+                        }
+                        if held.as_deref() == release.as_str() {
+                            *held = None;
+                        }
+                    }
+                    if held.is_some() {
+                        return Err(RpcError::new(
+                            method,
+                            "preview-frame-busy",
+                            "Release the outstanding preview frame first.",
+                        ));
+                    }
+                    *held = params["leaseId"].as_str().map(str::to_string);
+                    Ok(serde_json::to_value(leasable_frame()).unwrap())
+                }
+                "preview.surface.frame.release" => {
+                    let matches = held.as_deref() == params["leaseId"].as_str();
+                    if matches {
+                        *held = None;
+                    }
+                    Ok(json!(matches))
+                }
+                _ => Err(RpcError::new(method, "unknown-method", "")),
+            }
+        }
+
+        async fn close(&self) {}
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn methods(calls: &[(String, Value)]) -> Vec<&str> {
+        calls
+            .iter()
+            .map(|(method, params)| match method.as_str() {
+                "preview.surface.frame.acquire" if params.get("release").is_some() => {
+                    "acquire+release"
+                }
+                "preview.surface.frame.acquire" => "acquire",
+                "preview.surface.frame.release" => "release",
+                other => other,
+            })
+            .collect()
+    }
+
+    /// On a backend that takes it, each presented frame's lease goes back
+    /// inside the next acquire: one message per frame, never busy.
+    #[tokio::test]
+    async fn a_new_backend_takes_each_lease_back_inside_the_next_acquire() {
+        let mut lease = Lease::new(ScriptedLeaseSocket::new(true));
+        let ready = leasable_frame();
+        for _ in 0..10 {
+            assert!(lease.acquire(&ready).await.unwrap().is_some());
+            lease.done_presenting().await.unwrap();
+        }
+        let calls = lease.socket.calls();
+        let mut expected = vec!["acquire"];
+        expected.extend(std::iter::repeat_n("acquire+release", 9));
+        assert_eq!(methods(&calls), expected);
+        // Each carried release names the lease the acquire before took.
+        for pair in calls.windows(2) {
+            assert_eq!(pair[1].1["release"], pair[0].1["leaseId"]);
+        }
+        // Stopping gives the last one back the plain way.
+        lease.release().await.unwrap();
+        assert_eq!(lease.socket.held.lock().unwrap().clone(), None);
+        assert!(lease.fold_release);
+    }
+
+    /// An older backend refuses `release` inside an acquire: the lease it
+    /// still holds is released the old way, the acquire goes again, and the
+    /// socket releases each lease separately from then on.
+    #[tokio::test]
+    async fn an_older_backend_gets_a_separate_release_after_the_first_refusal() {
+        let mut lease = Lease::new(ScriptedLeaseSocket::new(false));
+        let ready = leasable_frame();
+        for _ in 0..3 {
+            assert!(lease.acquire(&ready).await.unwrap().is_some());
+            lease.done_presenting().await.unwrap();
+        }
+        assert!(!lease.fold_release);
+        assert_eq!(
+            methods(&lease.socket.calls()),
+            [
+                "acquire",
+                // Refused (`invalid-params`), then the old way.
+                "acquire+release",
+                "release",
+                "acquire",
+                "release",
+                "acquire",
+                "release",
+            ]
+        );
+        assert_eq!(lease.socket.held.lock().unwrap().clone(), None);
+    }
+
     #[test]
     fn telemetry_reports_the_native_route_and_its_cadence() {
         let mut t = Telemetry::default();
@@ -2732,6 +3126,68 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    #[test]
+    fn cpu_reports_advance_across_producer_handoffs_and_keep_exact_source_evidence() {
+        let mut t = Telemetry {
+            cpu_route: true,
+            frames_rendered: 2003,
+            ..Telemetry::default()
+        };
+        t.note_cpu_frame(2000, Some(41), None, true);
+        let idle = t.present_params();
+        assert_eq!(idle.compositor_frame_lag, Some(3));
+        assert!(idle.source_pixels_present);
+
+        t.note_cpu_frame(2, None, Some(false), true);
+        let session = t.present_params();
+        assert!(session.presented_frame_id > idle.presented_frame_id);
+        assert!(session.compositor_frame_lag.is_none());
+        assert!(!session.source_pixels_present);
+        assert_eq!(t.presented_scene_revision, None);
+
+        // A kick re-presents the same lease without producing another frame.
+        t.note_cpu_frame(2, None, Some(false), false);
+        assert_eq!(
+            t.present_params().presented_frame_id,
+            session.presented_frame_id
+        );
+        t.note_cpu_frame(2, Some(42), None, true);
+        let resumed = t.present_params();
+        assert!(resumed.presented_frame_id > session.presented_frame_id);
+        assert!(resumed.source_pixels_present);
+        assert_eq!(t.presented_scene_revision, Some(42));
+
+        let wire = serde_json::to_value(&resumed).unwrap();
+        let reported: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
+        assert_eq!(reported.presented_frame_id, resumed.presented_frame_id);
+    }
+
+    #[test]
+    fn the_first_cpu_report_is_newer_than_the_adopted_surfaces_last_frame() {
+        let telemetry = Arc::new(Mutex::new(Telemetry {
+            cpu_route: true,
+            ..Telemetry::default()
+        }));
+        let surface: PreviewSurfaceStatus = serde_json::from_value(json!({
+            "state": "live",
+            "source": "screen",
+            "transport": "cpu-shared-memory",
+            "targetFps": 30,
+            "width": 640,
+            "height": 360,
+            "framesRendered": 855,
+            "presentedFrameId": 8000,
+            "updatedAt": "2026-12-02T00:00:00Z",
+        }))
+        .unwrap();
+        set_surface(&telemetry, &surface);
+        let mut t = telemetry.lock().unwrap();
+        assert_eq!(t.present_params().presented_frame_id, None);
+        t.note_cpu_frame(1, Some(41), Some(true), true);
+        let report = t.present_params();
+        assert_eq!(report.presented_frame_id, Some(8001));
     }
 
     #[test]
@@ -2783,6 +3239,69 @@ mod tests {
         .unwrap();
         params.layout.layout_preset = preset;
         params
+    }
+
+    /// #1639, as the renderer's reload effect: a session stops and the
+    /// Studio's scene comes back, but the engine refuses the commit while the
+    /// stopping session still holds its slot (`scene-reload-superseded`).
+    /// The same scene is tried again (1 s, then 2 s, ...) and commits once the
+    /// slot is free; it was dropped before, so the engine kept the session's
+    /// scene until the Studio's next change.
+    #[test]
+    fn a_commit_refused_while_a_stop_finishes_is_tried_again_until_it_lands() {
+        use videorc_protocol::LayoutPreset::{ScreenCamera, ScreenOnly};
+        let mut policy = ScenePolicy::default();
+        let only = scene(ScreenOnly);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        policy.committed(only.clone());
+        // A recording runs, then stops: the Studio's scene comes back.
+        policy.changed(None);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        // Refused: the stopping session is still in the engine's slot.
+        let refused_at = tokio::time::Instant::now();
+        assert_eq!(policy.superseded(), Duration::from_secs(1));
+        let retry = policy.due.expect("the refused scene is due again");
+        assert!(retry >= refused_at + Duration::from_secs(1));
+        // Still refused: the wait doubles, and it is the same scene again.
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        assert_eq!(policy.superseded(), Duration::from_secs(2));
+        // The slot is free: it commits, and nothing is left to send.
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only.clone()), None), None);
+        // A success starts the backoff over; a change during a wait wins.
+        policy.changed(None);
+        policy.changed(Some(&only));
+        assert_eq!(policy.due(Some(only.clone()), None), Some(only.clone()));
+        assert_eq!(policy.superseded(), Duration::from_secs(1));
+        let camera = scene(ScreenCamera);
+        policy.changed(Some(&camera));
+        assert_eq!(policy.due(Some(camera.clone()), None), Some(camera));
+    }
+
+    /// #1639: only the engine's "a session took the slot first" refusal is
+    /// retried; any other failure stays a warning, as before.
+    #[test]
+    fn only_the_superseded_refusal_is_retried() {
+        let refused = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "scene-reload-superseded",
+            "Idle capture-config scene reload was superseded by session startup",
+        ))
+        .context("scene.load_from_capture_config");
+        assert!(scene_reload_was_superseded(&refused));
+        let failed = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "scene-commit-failed",
+            "the compositor is gone",
+        ))
+        .context("scene.load_from_capture_config");
+        assert!(!scene_reload_was_superseded(&failed));
+        assert!(!scene_reload_was_superseded(&anyhow!(
+            "the scene was not applied: idle"
+        )));
     }
 
     /// S3.1b: the renderer's reload effect: a change commits once its wait

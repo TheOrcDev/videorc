@@ -125,7 +125,7 @@ path, load release secrets, set `APPLE_TEAM_ID=C2PA37RB58`, set the exact Beta
 number, and normalize every origin endpoint to its host-only form before running:
 
 ```sh
-pnpm package:backend:macos && pnpm ffmpeg:build:macos \
+pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos \
   && pnpm package:preflight:macos \
   && pnpm --filter @videorc/desktop dist:release \
   && pnpm release:manifest:macos \
@@ -348,6 +348,15 @@ announcement (see section 6). Hold that post until then. Never print
   unset the secret to ship without the camera; that is a reviewed PR that
   removes the hook, the entitlements split and the validator checks together.
   A shipped camera problem rolls forward with a higher version.
+
+## GPUI release
+
+`gpui.md` in this folder is how the GPUI app (plan 260) is built, signed,
+notarised, published to `updates/gpui/*` and switched on: the bridge-version rule
+(review I7), its order against the Electron bridge release, and every owner-only
+step marked. The owner approved it on 7 December 2026 (Q210). Agents build, sign,
+notarise and staple GPUI candidates; uploads, the feed switch, workflow changes,
+the version bump, the Electron bridge release and announcements stay the owner's.
 
 ## Hard-won rules
 

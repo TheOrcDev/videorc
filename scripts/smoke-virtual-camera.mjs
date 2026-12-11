@@ -186,6 +186,7 @@ const run = {
   cameraTurnedOn: false,
   sessionActive: false,
   screenHidden: false,
+  capturePreviewStarted: false,
   bannersShown: false,
   agentsEnabled: false,
   agentId: null,
@@ -634,6 +635,39 @@ function startCodeTicker(bannerIds) {
   return ticker
 }
 
+/** The capture source as `sources` for preview.screen.start and session.start. */
+function captureSelection(source) {
+  return source.kind === 'window'
+    ? { windowId: source.id, testPattern: false }
+    : { screenId: source.id, testPattern: false }
+}
+
+function captureVideo() {
+  const { width, height, fps } = VIRTUAL_CAMERA
+  return { preset: 'custom', width, height, fps, bitrateKbps: 8000 }
+}
+
+/**
+ * The screen preview of the capture source, live with frames, as the app's
+ * Studio starts it before Record: session.start refuses a screen or window
+ * source that produced no preview frames. (An Electron fresh profile picked a
+ * display on its own, so some capture already ran; a GPUI one picks none.)
+ */
+async function startCapturePreview(source) {
+  await rpc('preview.screen.start', { sources: captureSelection(source), video: captureVideo() })
+  run.capturePreviewStarted = true
+  const deadline = Date.now() + 20_000
+  let status = null
+  while (Date.now() < deadline) {
+    status = await rpc('preview.screen.status', {}).catch(() => null)
+    if (status?.state === 'live' && status.framesCaptured > 0) return status
+    await sleep(250)
+  }
+  failRun(
+    `the screen preview of ${source.kind} "${source.name}" never went live with frames: ${JSON.stringify(status)}`
+  )
+}
+
 function sessionParams(source, background) {
   const transform = {
     x: 0,
@@ -646,12 +680,8 @@ function sessionParams(source, background) {
     cropBottom: 0
   }
   const kind = source.kind === 'window' ? 'window' : 'screen'
-  const { width, height, fps } = VIRTUAL_CAMERA
   return {
-    sources:
-      kind === 'window'
-        ? { windowId: source.id, testPattern: false }
-        : { screenId: source.id, testPattern: false },
+    sources: captureSelection(source),
     layout: {
       layoutPreset: 'screen-only',
       cameraTransformMode: 'preset',
@@ -671,7 +701,7 @@ function sessionParams(source, background) {
     output: {
       recordEnabled: true,
       streamEnabled: false,
-      video: { preset: 'custom', width, height, fps, bitrateKbps: 8000 },
+      video: captureVideo(),
       rtmp: { preset: 'custom', serverUrl: '', streamKey: '' }
     },
     scene: {
@@ -807,6 +837,9 @@ async function main() {
   // 3. The scene.
   const source = await findCaptureSource()
   report.captureSource = { id: source.id, kind: source.kind, name: source.name }
+  const preview = await startCapturePreview(source)
+  report.capturePreview = { state: preview.state, framesCaptured: preview.framesCaptured }
+  log(`screen preview live: ${source.kind} "${source.name}", ${preview.framesCaptured} frame(s)`)
   const bundled = await requestSmokeCommand(
     run.smoke,
     'inspect-packaged-bundled-background',
@@ -1197,6 +1230,12 @@ async function cleanup() {
       })
     }
     if (run.cameraTurnedOn) await attempt('turning Videorc Camera off', () => turnCameraOff())
+    if (run.capturePreviewStarted) {
+      await attempt('stopping the screen preview', async () => {
+        await rpc('preview.screen.stop', {}, 10_000)
+        run.capturePreviewStarted = false
+      })
+    }
     if (run.bannersShown) await attempt('hiding the banners', () => rpc('banners.hide', {}, 10_000))
     if (run.agentsEnabled) {
       await attempt('turning Agents off', async () => {

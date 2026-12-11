@@ -33,6 +33,9 @@ enum Source {
 #[derive(IntoElement)]
 pub struct ShortcutKeys {
     source: Source,
+    /// Scopes the chip in the accessibility tree ([`Kbd::id`]): the same
+    /// shortcut shown twice under one parent needs an id for each.
+    id: Option<gpui::ElementId>,
     style: ShortcutStyle,
     mac: bool,
     on_filled: Option<Color>,
@@ -83,11 +86,18 @@ impl ShortcutKeys {
     fn from_source(source: Source) -> Self {
         ShortcutKeys {
             source,
+            id: None,
             style: ShortcutStyle::Chip,
             mac: cfg!(target_os = "macos"),
             on_filled: None,
             appearance: None,
         }
+    }
+
+    /// Scopes the chip in the accessibility tree ([`Kbd::id`]).
+    pub fn id(mut self, id: impl Into<gpui::ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     pub fn style(mut self, style: ShortcutStyle) -> Self {
@@ -150,6 +160,9 @@ impl RenderOnce for ShortcutKeys {
                 .into_any_element(),
             ShortcutStyle::Chip => {
                 let mut chip = Kbd::new(text);
+                if let Some(id) = self.id {
+                    chip = chip.id(id);
+                }
                 if let Some(ink) = self.on_filled {
                     chip = chip.on_filled(ink);
                 }

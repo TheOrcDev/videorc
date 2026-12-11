@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -18,6 +19,7 @@ import {
 import { MIRROR_UPDATE_FEED_URL, PRIMARY_UPDATE_FEED_URL, UPDATE_FEED_URLS } from './updater-mirror'
 
 const NO_FILES = () => false
+const BRIDGE_BUILD_CONFIG = 'apps/desktop/electron-builder.bridge.cjs'
 const MARKED = (path: string) => path.endsWith(BRIDGE_MARKER_FILE)
 
 describe('the bridge build', () => {
@@ -247,20 +249,23 @@ describe('a normal Electron release build', () => {
     expect(updaterFeed(bridge, false).pinned).toBe(true)
   })
 
-  it('has nothing in the repo that adds the marker or turns the bridge on', () => {
-    // The marker is the bridge release's to add (S5.5). Until it does, no build
-    // step, release script, workflow or package script may write it or set the
-    // variable: this fails the day one does, so that day is a decision.
+  it('has nothing in the repo that adds the marker or turns the bridge on, but the bridge build config', () => {
+    // The marker is the bridge release's to add (S5.5), and exactly one file adds
+    // it: `electron-builder.bridge.cjs`, used only by `dist:release:bridge` (the
+    // tests below pin both). No other build step, release script, workflow or
+    // package script may write it, and nothing may set the variable: this fails
+    // the day one does, so that day is a decision.
     // fileURLToPath, not URL#pathname: on Windows the pathname is '/D:/...' and
     // finds no files, and any checkout path with a space reads as '%20'.
     const root = fileURLToPath(new URL('../../../../', import.meta.url))
     const roots = [
       'scripts',
       '.github',
-      'apps/desktop/electron-builder.yml',
-      // Every other place a build can put a file in the app's resources.
-      'apps/desktop/electron-builder.windows-unsigned.cjs',
-      'apps/desktop/electron-builder.windows-signed.cjs',
+      // Every electron-builder config, present and future: each is a place a
+      // build can put a file in the app's resources.
+      ...readdirSync(join(root, 'apps/desktop'))
+        .filter((name) => name.startsWith('electron-builder'))
+        .map((name) => `apps/desktop/${name}`),
       'apps/desktop/scripts',
       'apps/desktop/package.json',
       'apps/desktop/build-resources',
@@ -286,15 +291,71 @@ describe('a normal Electron release build', () => {
     }
     for (const entry of roots) walk(join(root, entry))
     expect(files.length).toBeGreaterThan(100)
-    const offenders = files.filter((file) => {
-      let text: string
+    // Forward slashes on every OS, so the comparisons below hold on Windows too.
+    const repoPath = (file: string): string => relative(root, file).split('\\').join('/')
+    const textOf = (file: string): string | null => {
       try {
-        text = readFileSync(file, 'utf8')
+        return readFileSync(file, 'utf8')
       } catch {
-        return false
+        return null
       }
-      return text.includes(BRIDGE_MARKER_FILE) || text.includes(BRIDGE_ENV_NAME)
+    }
+    const offenders = files.filter((file) => {
+      const text = textOf(file)
+      if (text === null) return false
+      if (text.includes(BRIDGE_ENV_NAME)) return true
+      return text.includes(BRIDGE_MARKER_FILE) && repoPath(file) !== BRIDGE_BUILD_CONFIG
     })
-    expect(offenders.map((file) => relative(root, file))).toEqual([])
+    expect(offenders.map(repoPath)).toEqual([])
+    expect(files.map(repoPath)).toContain(BRIDGE_BUILD_CONFIG)
+    // No script or workflow builds the bridge: only the owner runs
+    // dist:release:bridge, by hand, for the bridge release.
+    const bridgeBuilders = files
+      .filter((file) => /^(scripts|\.github)\//.test(repoPath(file)))
+      .filter((file) => {
+        const text = textOf(file)
+        return (
+          text !== null &&
+          (text.includes('electron-builder.bridge.cjs') || text.includes('dist:release:bridge'))
+        )
+      })
+    expect(bridgeBuilders.map(repoPath)).toEqual([])
+  })
+
+  it('the bridge build config is electron-builder.yml plus the marker in the macOS resources', () => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const require = createRequire(import.meta.url)
+    const yaml = require('js-yaml') as { load: (text: string) => Record<string, unknown> }
+    const base = yaml.load(readFileSync(join(root, 'apps/desktop/electron-builder.yml'), 'utf8'))
+    const bridge = structuredClone(require(join(root, BRIDGE_BUILD_CONFIG))) as Record<
+      string,
+      unknown
+    > & { mac: { extraResources: Array<{ from: string; to: string }> } }
+    const added = bridge.mac.extraResources.pop()
+    expect(added?.to).toBe(BRIDGE_MARKER_FILE)
+    expect(added?.from.endsWith(BRIDGE_MARKER_FILE)).toBe(true)
+    expect(existsSync(added!.from)).toBe(true)
+    expect(readFileSync(added!.from, 'utf8')).toBe('')
+    // Everything else, every platform, is the ordinary release's config.
+    expect(bridge).toEqual(base)
+  })
+
+  it('only dist:release:bridge builds with the bridge config', () => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const { scripts } = JSON.parse(
+      readFileSync(join(root, 'apps/desktop/package.json'), 'utf8')
+    ) as { scripts: Record<string, string> }
+    const users = Object.entries(scripts)
+      .filter(([, command]) => command.includes('electron-builder.bridge.cjs'))
+      .map(([name]) => name)
+    expect(users).toEqual(['dist:release:bridge'])
+    // The bridge release is the ordinary release with the bridge config: signed,
+    // notarised, never published by electron-builder.
+    expect(scripts['dist:release:bridge']).toBe(
+      scripts['dist:release'].replace(
+        'electron-builder --publish never',
+        'electron-builder --config electron-builder.bridge.cjs --publish never'
+      )
+    )
   })
 })

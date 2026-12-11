@@ -296,5 +296,5 @@ fn meta(line: impl Into<SharedString>, t: &videorc_kit::tokens::Theme) -> gpui::
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        .child(videorc_kit::label::static_text(line.into()))
 }

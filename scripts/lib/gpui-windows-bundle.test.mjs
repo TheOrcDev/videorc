@@ -16,7 +16,14 @@ import {
   INSTALL_REG_KEY,
   LEGACY_ELECTRON_DIRS,
   LEGACY_ELECTRON_FILES,
+  NSIS_SCRIPT_BOM,
+  OWN_BINARIES,
+  PRODUCT_NAME,
   PROTECTED_INSTALL_ROOTS,
+  UNINSTALLER_DIR,
+  UNINSTALLER_EXE,
+  UNINSTALLER_GENERATOR_EXE,
+  UNINSTALLER_GENERATOR_NSI,
   UNINSTALL_REG_KEY,
   URL_SCHEME,
   URL_SCHEME_REG_KEY,
@@ -160,7 +167,7 @@ test('NSIS script preserves Electron identity, uninstall GUID, URL scheme and us
   assert.ok(nsi.includes('WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "URL Protocol" ""'))
   assert.ok(
     nsi.includes(
-      'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\" \\"%1\\""'
+      'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\" $\\"%1$\\""'
     )
   )
 
@@ -227,21 +234,27 @@ test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers a
     year: 2026
   })
 
-  const installSection = nsi.slice(
-    nsi.indexOf('Section "Install"'),
-    nsi.indexOf('SectionEnd')
-  )
+  const installSection = nsi.slice(nsi.indexOf('Section "Install"'), nsi.indexOf('SectionEnd'))
   const fileCopyIndex = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
   const firstIfErrorsIndex = installSection.indexOf('${If} ${Errors}', fileCopyIndex)
-  const writeUninstallerIndex = installSection.indexOf('WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"')
+  const writeUninstallerIndex = installSection.indexOf(
+    'WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"'
+  )
   const secondIfErrorsIndex = installSection.indexOf('${If} ${Errors}', writeUninstallerIndex)
-  const firstLegacyDeleteIndex = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
-  const registryWriteIndex = installSection.indexOf('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"')
+  const firstLegacyDeleteIndex = installSection.indexOf(
+    `RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`
+  )
+  const registryWriteIndex = installSection.indexOf(
+    'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"'
+  )
 
   assert.ok(fileCopyIndex > 0)
   assert.ok(firstIfErrorsIndex > fileCopyIndex, 'must check IfErrors right after File /r')
   assert.ok(writeUninstallerIndex > firstIfErrorsIndex)
-  assert.ok(secondIfErrorsIndex > writeUninstallerIndex, 'must check IfErrors after WriteUninstaller')
+  assert.ok(
+    secondIfErrorsIndex > writeUninstallerIndex,
+    'must check IfErrors after WriteUninstaller'
+  )
   assert.ok(
     firstLegacyDeleteIndex > secondIfErrorsIndex,
     'must delete Electron leftovers ONLY after File /r and WriteUninstaller succeed'
@@ -276,11 +289,291 @@ test('NSIS script rejects unsafe control characters and escapes dollar signs in 
   )
 })
 
+// Splits one NSIS script line into tokens the way makensis does: whitespace
+// separates tokens, a token may be wrapped in ", ' or `, and inside a quoted
+// token the only escapes are `$\"`-style ($\ + char) and `$$`. A backslash is
+// NOT an escape, so `"\"x"` closes after the backslash and `x"` becomes a new
+// token, which is how makensis miscounted line 366 on main. Returns null for
+// blank and comment lines.
+function tokenizeNsisLine(line) {
+  const tokens = []
+  let i = 0
+  while (i < line.length) {
+    while (i < line.length && /\s/.test(line[i])) i += 1
+    if (i >= line.length || line[i] === ';' || line[i] === '#') break
+    const quote = `"'\``.includes(line[i]) ? line[i] : null
+    let value = ''
+    if (quote) {
+      i += 1
+      for (;;) {
+        if (i >= line.length) throw new Error(`unterminated ${quote} string: ${line}`)
+        if (line[i] === '$' && line[i + 1] === '\\' && i + 2 < line.length) {
+          value += line.slice(i, i + 3)
+          i += 3
+        } else if (line[i] === '$' && line[i + 1] === '$') {
+          value += '$$'
+          i += 2
+        } else if (line[i] === quote) {
+          i += 1
+          break
+        } else {
+          value += line[i]
+          i += 1
+        }
+      }
+    } else {
+      while (i < line.length && !/\s/.test(line[i])) {
+        value += line[i]
+        i += 1
+      }
+    }
+    tokens.push({ value, quote })
+  }
+  return tokens.length > 0 ? tokens : null
+}
+
+// makensis argument counts (excluding the command) for every registry and exec
+// instruction the generator emits.
+const NSIS_ARG_COUNTS = {
+  WriteRegStr: [4, 4],
+  WriteRegExpandStr: [4, 4],
+  WriteRegDWORD: [4, 4],
+  ReadRegStr: [4, 4],
+  DeleteRegKey: [2, 3],
+  Exec: [1, 1],
+  ExecWait: [1, 2],
+  CreateShortcut: [2, 9],
+  WriteUninstaller: [1, 1],
+  SetErrorLevel: [1, 1]
+}
+
+function checkNsisScriptTokens(nsi) {
+  const problems = []
+  nsi.split('\n').forEach((line, index) => {
+    let tokens
+    try {
+      tokens = tokenizeNsisLine(line)
+    } catch (error) {
+      problems.push(`line ${index + 1}: ${error.message}`)
+      return
+    }
+    if (!tokens) return
+    for (const token of tokens) {
+      if (!token.quote && /["'`]/.test(token.value)) {
+        problems.push(`line ${index + 1}: stray quote in unquoted token ${token.value}: ${line}`)
+      }
+      // `\"` inside a quoted NSIS string is the bug that broke makensis (W197):
+      // NSIS only knows `$\"`.
+      if (token.quote && /(^|[^$])\\"/.test(token.value.replaceAll('$\\"', ''))) {
+        problems.push(`line ${index + 1}: backslash-quote inside a quoted string: ${line}`)
+      }
+    }
+    const counts = NSIS_ARG_COUNTS[tokens[0].value]
+    if (counts) {
+      const args = tokens.length - 1
+      if (args < counts[0] || args > counts[1]) {
+        problems.push(
+          `line ${index + 1}: ${tokens[0].value} expects ${counts[0] === counts[1] ? counts[0] : counts.join('-')} parameters, got ${args}: ${line}`
+        )
+      }
+    }
+  })
+  return problems
+}
+
+test('NSIS tokenizer check rejects the backslash-quote line that broke makensis on main', () => {
+  const broken =
+    '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "\\"$INSTDIR\\${APP_EXECUTABLE}\\",0"'
+  const problems = checkNsisScriptTokens(broken)
+  assert.ok(problems.length > 0, 'old output must be flagged')
+  assert.ok(
+    problems.some((problem) => /WriteRegStr expects 4 parameters, got 5/.test(problem)),
+    problems.join('\n')
+  )
+  assert.ok(
+    problems.some((problem) => /stray quote/.test(problem)),
+    problems.join('\n')
+  )
+  assert.deepEqual(
+    checkNsisScriptTokens(
+      '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\DefaultIcon" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\",0"'
+    ),
+    []
+  )
+})
+
+test('every generated NSIS line tokenizes cleanly with the right argument counts', () => {
+  for (const stagingDir of [
+    'C:\\build\\win-unpacked',
+    'D:\\a\\videorc\\$weird "dir"\\win-unpacked'
+  ]) {
+    const nsi = renderNsisScript({
+      version: '0.38.0',
+      stagingDir,
+      outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+      iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+      year: 2026
+    })
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    // The registry lines that embed quotes use NSIS's `$\"` escape.
+    assert.ok(
+      nsi.includes(
+        'WriteRegStr HKCU "${URL_SCHEME_REG_KEY}\\shell\\open\\command" "" "$\\"$INSTDIR\\${APP_EXECUTABLE}$\\" $\\"%1$\\""'
+      )
+    )
+    assert.ok(
+      nsi.includes(
+        'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "QuietUninstallString" "$\\"$INSTDIR\\${UNINSTALLER_EXE}$\\" /S"'
+      )
+    )
+  }
+})
+
+const UNINSTALLER_OUT =
+  'D:\\a\\videorc\\target\\gpui-package\\windows\\uninstaller\\Uninstall Videorc.exe'
+const renderMode = (uninstaller) =>
+  renderNsisScript({
+    version: '0.38.0',
+    stagingDir: 'C:\\build\\win-unpacked',
+    outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+    iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+    uninstaller,
+    year: 2026
+  })
+
+test('W199: the script is UTF-8 with a BOM, so makensis reads the copyright sign as ©, not Â©', () => {
+  const nsi = renderMode(undefined)
+  assert.equal(NSIS_SCRIPT_BOM, '\uFEFF')
+  assert.ok(nsi.startsWith('\uFEFF; Generated by'))
+  assert.equal(nsi.indexOf('\uFEFF', 1), -1, 'one BOM, at the start only')
+  assert.ok(
+    nsi.includes('VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright © 2026 TheOrcDev"')
+  )
+  const bytes = Buffer.from(nsi, 'utf8')
+  assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
+})
+
+test('W199: the installer and Settings -> Apps say Videorc Beta; paths, shortcut and GUID keep Videorc', () => {
+  const nsi = renderMode(undefined)
+  assert.equal(PRODUCT_NAME, 'Videorc Beta')
+  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Beta"'))
+  assert.ok(nsi.includes('Name "${PRODUCT_NAME}"'))
+  assert.ok(nsi.includes('BrandingText "${PRODUCT_NAME} ${APP_VERSION}"'))
+  assert.ok(nsi.includes('VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"'))
+  assert.ok(
+    nsi.includes('VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} Installer"')
+  )
+  assert.ok(nsi.includes('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"'))
+  // Identity an update must find again is unchanged.
+  assert.ok(nsi.includes(`!define APP_NAME "${APP_NAME}"`))
+  assert.ok(nsi.includes(`InstallDir "${DEFAULT_INSTALL_DIR}"`))
+  assert.ok(nsi.includes('CreateShortcut "$SMPROGRAMS\\${APP_NAME}.lnk"'))
+  assert.ok(nsi.includes(`!define UNINSTALL_GUID "${ELECTRON_UNINSTALL_GUID}"`))
+  // DisplayIcon names Videorc.exe's own icon, which build.rs now embeds.
+  assert.ok(
+    nsi.includes(
+      'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\\${APP_EXECUTABLE},0"'
+    )
+  )
+  const buildRs = fs.readFileSync(path.join(root, 'apps/videorc/build.rs'), 'utf8')
+  assert.ok(buildRs.includes(`const WINDOWS_PRODUCT_NAME: &str = "${PRODUCT_NAME}";`))
+  assert.ok(buildRs.includes('1 ICON "{icon}"'))
+  assert.ok(buildRs.includes('../desktop/build-resources/icon.ico'))
+})
+
+test('W199: the uninstaller generator writes the uninstaller and quits, with no payload', () => {
+  const nsi = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  assert.deepEqual(checkNsisScriptTokens(nsi), [])
+  assert.ok(nsi.includes(`!define UNINSTALLER_OUT_FILE "${UNINSTALLER_OUT.replaceAll('$', '$$')}"`))
+  assert.ok(nsi.includes('SilentInstall silent'))
+  const onInit = nsi.slice(
+    nsi.indexOf('Function .onInit'),
+    nsi.indexOf('FunctionEnd', nsi.indexOf('Function .onInit'))
+  )
+  assert.ok(onInit.includes('WriteUninstaller "${UNINSTALLER_OUT_FILE}"'))
+  assert.ok(onInit.includes('SetErrorLevel 1'))
+  // Quit alone exits 2 ("aborted by script"); the signing job requires 0.
+  const setZero = onInit.indexOf('SetErrorLevel 0')
+  assert.ok(setZero > 0 && setZero < onInit.lastIndexOf('\n  Quit'))
+  assert.ok(onInit.trimEnd().endsWith('Quit'))
+  assert.equal((nsi.match(/Function \.onInit/g) ?? []).length, 1)
+  // No app payload, no install-time registry writes: only the uninstaller's code.
+  assert.equal(nsi.includes('File /r'), false)
+  assert.equal(nsi.includes('Section "Install"'), false)
+  assert.ok(nsi.includes('Section "Uninstall"'))
+  assert.ok(nsi.includes('!insertmacro MUI_UNPAGE_CONFIRM'))
+  assert.ok(nsi.includes('DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"'))
+})
+
+test('W199: the prebuilt installer carries the signed uninstaller and compiles no uninstaller of its own', () => {
+  const nsi = renderMode({ mode: 'prebuilt', file: UNINSTALLER_OUT })
+  assert.deepEqual(checkNsisScriptTokens(nsi), [])
+  assert.ok(nsi.includes(`!define SIGNED_UNINSTALLER "${UNINSTALLER_OUT}"`))
+  assert.equal(nsi.includes('WriteUninstaller'), false)
+  assert.equal(nsi.includes('Section "Uninstall"'), false)
+  assert.equal(nsi.includes('Function un.onInit'), false)
+  assert.equal(nsi.includes('MUI_UNPAGE'), false)
+  assert.equal(nsi.includes('SilentInstall silent'), false)
+  const installSection = nsi.slice(
+    nsi.indexOf('Section "Install"'),
+    nsi.indexOf('SectionEnd', nsi.indexOf('Section "Install"'))
+  )
+  const fileCopy = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
+  const uninstaller = installSection.indexOf(
+    'File "/oname=$INSTDIR\\${UNINSTALLER_EXE}" "${SIGNED_UNINSTALLER}"'
+  )
+  const errors = installSection.indexOf('${If} ${Errors}', uninstaller)
+  const legacy = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
+  assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is copied after the app files')
+  assert.ok(errors > uninstaller && legacy > errors, 'and checked before anything is deleted')
+})
+
+test('W199: the uninstaller modes refuse an unknown mode or a missing path', () => {
+  assert.throws(() => renderMode({ mode: 'sign' }), /unknown uninstaller mode "sign"/)
+  assert.throws(
+    () => renderMode({ mode: 'generate' }),
+    /uninstaller\.outFile must be a non-empty string/
+  )
+  assert.throws(
+    () => renderMode({ mode: 'prebuilt', file: '' }),
+    /uninstaller\.file must be a non-empty string/
+  )
+  assert.throws(() => renderMode({ mode: 'prebuilt', file: 'C:\\a\nb' }), /control characters/)
+  assert.equal(renderMode(undefined).includes('uninstaller: write'), true)
+})
+
+test('W199: the two-pass paths and the binaries the PE check holds to the static CRT', () => {
+  assert.equal(UNINSTALLER_DIR, 'uninstaller')
+  assert.equal(UNINSTALLER_EXE, 'Uninstall Videorc.exe')
+  assert.equal(UNINSTALLER_GENERATOR_NSI, 'uninstaller-generator.nsi')
+  assert.equal(UNINSTALLER_GENERATOR_EXE, 'uninstaller-generator.exe')
+  assert.deepEqual(OWN_BINARIES, [EXECUTABLE, BACKEND, BRIDGE, WER_HELPER])
+  const config = fs.readFileSync(path.join(root, '.cargo/config.toml'), 'utf8')
+  assert.match(
+    config,
+    /\[target\.x86_64-pc-windows-msvc\]\nrustflags = \["-C", "target-feature=\+crt-static"\]/
+  )
+  const packageScript = fs.readFileSync(path.join(root, 'scripts/package-gpui-windows.mjs'), 'utf8')
+  assert.ok(packageScript.includes('checkStagedPeFiles('))
+  assert.ok(
+    packageScript.indexOf('checkStagedPeFiles(') <
+      packageScript.indexOf('fs.renameSync(partial, stageDir)'),
+    'the check runs before the staging folder is published'
+  )
+  const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
+  assert.ok(
+    main.includes(
+      '#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]'
+    )
+  )
+})
+
 test('formatLatestYml produces a canonical single-installer Windows feed', () => {
   const yml = formatLatestYml({
     version: '0.39.0',
     filename: 'Videorc-0.39.0-win-x64.exe',
-    sha512: 'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==',
+    sha512:
+      'QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==',
     size: 12345678,
     releaseDate: '2026-11-28T18:00:00.000Z'
   })

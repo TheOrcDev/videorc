@@ -22,6 +22,7 @@
 #![allow(dead_code)]
 
 mod bus;
+pub mod contrast;
 pub mod desktop;
 pub mod front_app;
 mod inhibit;
@@ -57,7 +58,6 @@ pub const HIDE_FROM_STREAM_UNSUPPORTED: &str =
 
 const KEEP_ON_TOP_WAYLAND: &str =
     "Wayland doesn't let an app keep its window above other apps' windows.";
-const KEEP_ON_TOP_X11: &str = "Keep on top isn't written for X11 yet (plan 260 S2.6c).";
 const PLACE_WAYLAND: &str =
     "Placing a window isn't available on Wayland yet (plan 260 platform fill-ins).";
 /// What `perform_close` answers on Wayland: a client cannot press its own
@@ -152,6 +152,46 @@ fn x11_raise(window: u32, level: SmokeWindowLevel) -> OsResult<()> {
 
     conn.flush()
         .map_err(|error| format!("flush(raise): {error}"))?;
+    Ok(())
+}
+
+/// `_NET_WM_STATE_ABOVE` added to the window (`on`) or removed: the EWMH
+/// client message to the root window that every X11 window manager takes for
+/// "always on top". The window keeps it while mapped; GPUI maps a window
+/// before its first frame, so a new window asks on that frame.
+fn x11_set_above(window: u32, on: bool) -> OsResult<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+
+    let (conn, screen) =
+        x11rb::connect(None).map_err(|error| format!("the X connection: {error}"))?;
+    let intern = |name: &str| -> OsResult<u32> {
+        let reply = conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(|error| format!("intern_atom({name}): {error}"))?
+            .reply()
+            .map_err(|error| format!("intern_atom({name}) reply: {error}"))?;
+        Ok(reply.atom)
+    };
+    let state = intern("_NET_WM_STATE")?;
+    let above = intern("_NET_WM_STATE_ABOVE")?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen)
+        .map(|screen| screen.root)
+        .ok_or("the X server has no such screen")?;
+    // _NET_WM_STATE: action 1 adds, 0 removes; source 1 is an application.
+    let event = ClientMessageEvent::new(32, window, state, [u32::from(on), above, 0, 1, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|error| format!("send_event(_NET_WM_STATE): {error}"))?;
+    conn.flush()
+        .map_err(|error| format!("flush(keep on top): {error}"))?;
     Ok(())
 }
 
@@ -349,13 +389,17 @@ impl Platform for Linux {
         x11_raise(x11_window_id(window)?, level)
     }
 
-    fn set_keep_on_top(&self, _window: &Window, _on_top: bool) -> OsResult<()> {
-        Err(if wayland() {
-            KEEP_ON_TOP_WAYLAND
-        } else {
-            KEEP_ON_TOP_X11
+    /// X11: the window manager's `_NET_WM_STATE_ABOVE` (EWMH), what
+    /// Electron's `setAlwaysOnTop` asks for there. Wayland has no way.
+    fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()> {
+        if wayland() {
+            return Err(KEEP_ON_TOP_WAYLAND.to_string());
         }
-        .to_string())
+        x11_set_above(x11_window_id(window)?, on_top)
+    }
+
+    fn keep_on_top_unavailable(&self) -> Option<&'static str> {
+        wayland().then_some(KEEP_ON_TOP_WAYLAND)
     }
 
     /// The core's inhibitor picks the route (the portal, then ScreenSaver)

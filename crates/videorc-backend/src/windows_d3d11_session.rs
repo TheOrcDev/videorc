@@ -2827,6 +2827,10 @@ mod runtime {
         let mut previous_tick_started: Option<Instant> = None;
         // Due time of the coming tick; every pace below sleeps to the next one.
         let mut next_tick_due = Instant::now();
+        // #2786: `pace_render_tick` sleeps on the system timer, so hold the
+        // 1 ms period for the pump's life. Starting this session suspends the
+        // CPU compositor and its guard with it.
+        let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
         while !stop.load(Ordering::Relaxed) {
             let frame_started_at = Instant::now();
             next_tick_due = super::windows_d3d11_next_render_tick_due(
@@ -3383,9 +3387,11 @@ mod runtime {
             }
             let configured_preview_generation = preview_generation.load(Ordering::Acquire);
             // Plan 260 S0.2b: a process holding the preview hand-over needs
-            // the preview composed even with no presenter configured.
-            let preview_wanted =
-                configured_preview_generation != 0 || client.preview_handover_active();
+            // the preview composed even with no presenter configured; so
+            // does the CPU preview ring (D17/R2), which reads it back.
+            let preview_wanted = configured_preview_generation != 0
+                || client.preview_handover_active()
+                || crate::preview_cpu_readback::readback().wanted();
             let consumers = WindowsD3d11CompositionConsumers {
                 preview: preview_wanted
                     .then_some(WindowsD3d11MediaRole::Preview)
@@ -3439,11 +3445,21 @@ mod runtime {
                 && plan.camera_required
                 && composition.diagnostics.camera_upload_frames == 0
             {
+                // Which side was missing: no committed snapshot, or one with or
+                // without a live camera source.
+                let committed_camera = match committed.as_ref() {
+                    None => "no committed scene",
+                    Some(committed) if committed.camera.is_some() => {
+                        "a live camera source was committed"
+                    }
+                    Some(_) => "no live camera source was committed",
+                };
                 finish_with_error(
                     &snapshot,
                     &mut startup_tx,
-                    "D3D11 screen-camera composition did not report its measured camera upload"
-                        .to_string(),
+                    format!(
+                        "D3D11 screen-camera composition did not report its measured camera upload ({committed_camera})"
+                    ),
                 );
                 break;
             }

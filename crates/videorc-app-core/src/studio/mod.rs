@@ -106,10 +106,12 @@ pub mod health_page;
 pub mod inspector;
 pub mod js_value;
 pub mod latency;
+pub mod launch_captures;
 pub mod linux_desktop;
 pub mod live_audio;
 pub mod live_chat;
 pub mod live_sources;
+pub mod local_storage_import;
 pub mod moderation;
 pub mod output_quality;
 pub mod performance_check;
@@ -117,6 +119,8 @@ mod platform_lifecycle;
 mod platforms;
 pub mod preview_scene;
 pub mod preview_startup;
+pub mod program_avatar;
+pub mod program_graphics;
 pub mod recordings_folder;
 mod recordings_folder_actions;
 pub mod remote;
@@ -127,6 +131,7 @@ pub mod remote_screens;
 pub mod room_background;
 pub mod room_frames;
 pub mod room_media;
+pub mod room_presentation;
 pub mod room_scene;
 pub mod room_screen_source;
 pub mod scene_editor;
@@ -145,6 +150,7 @@ pub mod sources_audio;
 pub mod sources_page;
 pub mod sources_section;
 mod stream_details;
+pub mod warm_microphone;
 #[cfg(debug_assertions)]
 pub use stream_details::{SmokeDestinationsParitySeed, SmokeDiscordParitySeed};
 pub mod stream_report_store;
@@ -336,8 +342,12 @@ pub const STUDIO_EVENTS: [&str; 54] = [
 
 /// `agents.stop`, the Session line's Stop.
 pub const AGENTS_STOP_METHOD: &str = "agents.stop";
-/// The bus's levels, about 20 a second (`audio.levels`).
-pub const AUDIO_LEVELS_EVENT: &str = "audio.levels";
+/// The bus's levels, about 20 a second (`audio.levels`). The real client
+/// takes them off the broadcast into its own channel
+/// ([`crate::client::BackendClient::levels`]); the Studio still reads one
+/// that arrives as an untyped event (a test backend, or a payload the client
+/// could not type).
+pub const AUDIO_LEVELS_EVENT: &str = crate::client::AUDIO_LEVELS_EVENT;
 
 /// `requestRemoteMicrophoneMute`'s mode: a deck key's explicit mute or
 /// unmute, or its toggle.
@@ -358,6 +368,14 @@ pub struct StudioConfig {
     /// they land after a restart too (`AppPaths::ui_settings_journal_file`).
     /// `None` keeps them in memory only.
     pub settings_journal: Option<PathBuf>,
+    /// Electron's `localStorage` folder in this profile
+    /// ([`settings::electron_local_storage_dir`]). While it is there and the
+    /// store was never filled from it, the Studio fills the store from it
+    /// before reading the scenes ([`local_storage_import`]); until that
+    /// finishes, settings writes stay in memory
+    /// ([`settings::holds_writes_for_electron_migration`]). `None`: never
+    /// read, never held.
+    pub electron_local_storage: Option<PathBuf>,
     /// S3.0d: `new Date().toISOString()`, for the timestamps the capture
     /// config's loader gives the default stream cards (tests pin it).
     pub clock: fn() -> String,
@@ -369,6 +387,11 @@ pub struct StudioConfig {
     /// a harness never opens a real device on its own; the app turns it off
     /// except under the smoke command server.
     pub withhold_device_defaults: bool,
+    /// #2786: with defaults withheld, the reconcile still picks the first
+    /// display ([`source_selection::ReconcileOptions::allow_default_screen`]).
+    /// Off by default; the app turns it on where a display needs no OS
+    /// grant (Windows).
+    pub allow_default_screen: bool,
 }
 
 impl Default for StudioConfig {
@@ -377,9 +400,11 @@ impl Default for StudioConfig {
             logger: Logger::silent(),
             writer_id: format!("studio:{}", uuid::Uuid::new_v4()),
             settings_journal: None,
+            electron_local_storage: None,
             clock: now_iso,
             app_version: None,
             withhold_device_defaults: true,
+            allow_default_screen: false,
         }
     }
 }
@@ -443,6 +468,24 @@ pub struct SessionView {
     /// S3.1a: the destinations the last livestream start went to (the Go
     /// live sheet's are not saved), for the Session section's Livestream row.
     pub live_streaming: Option<StreamingSettings>,
+}
+
+impl SessionView {
+    /// `sessionOwnsTransport`: a recording or livestream runs. The Clips
+    /// ring that runs by default (`replay_only`, plan 181) is no session.
+    pub fn owns_transport(&self) -> bool {
+        self.phase.is_active() && !self.status.replay_only
+    }
+
+    /// Electron's `isSessionActive`: what the pages that lock "while you
+    /// record or stream" read. A recording or livestream, or Record, Go Live
+    /// or Stop pressed and not yet answered; never the Clips ring alone.
+    /// (Electron's talk-show room counts too; the pages that care read the
+    /// room themselves.) `phase.is_active()` stays for what the ring's
+    /// capture really holds (the captions feed, the audio bus).
+    pub fn is_session_active(&self) -> bool {
+        self.owns_transport() || self.start_pending || self.stop_pending
+    }
 }
 
 /// The persisted settings, as the pages read them (S3.0d).
@@ -604,6 +647,10 @@ pub struct StudioSnapshot {
     pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     /// S1.6b part 5b: the camera's low-light compensation (issue #1066).
     pub camera_low_light: camera_low_light::CameraLowLightView,
+    /// The standing-by microphone's last answer (`audio.mic.arm`), while a
+    /// meter page wants it: the Sources page's idle "Live level
+    /// unavailable" line reads its failed open (P436).
+    pub warm_microphone: Option<videorc_protocol::WarmMicrophoneStatus>,
     /// S1.6b part 5c: what the running session mixes for System audio, its
     /// issue, and its join.
     pub system_audio: audio_actions::SystemAudioFacts,
@@ -672,6 +719,10 @@ pub(crate) struct StartVia {
     /// waiting stop run (`platformLifecycleOwnerRef.current = { sessionId,
     /// streaming }` in `runStartSession`).
     pub(crate) owner: Option<Value>,
+    /// The recording profile Go Live settled for this session (P833, plan
+    /// 090): the stream's one shared encode, or the stepped-down profile.
+    /// `None` records at the saved Output (`sessionCaptureConfig.video`).
+    pub(crate) output_video: Option<VideoSettings>,
 }
 
 /// "Go live without captions this time": for the next start, then for the
@@ -797,6 +848,11 @@ struct Inner {
     journal: SettingsJournal,
     settings_retry_step: usize,
     settings_retry_due: Option<Instant>,
+    /// Electron's `localStorage` was on disk at start
+    /// ([`StudioConfig::electron_local_storage`]).
+    electron_local_storage: bool,
+    /// The held-settings notice was shown this run.
+    settings_hold_noticed: bool,
     /// The capture config as the Studio holds it.
     capture: CaptureMemory,
     /// The other settings views, read again only when the cache changed.
@@ -812,6 +868,11 @@ struct Inner {
     /// sheet's destination is not saved to the capture config), so the End
     /// livestream question names them.
     live_streaming: Option<StreamingSettings>,
+    /// The recording profile the last start sent (Go Live's settled output,
+    /// P833), so a Retry re-runs the exact start (`runStartSession`'s
+    /// `preparedOutput`) and never records at the saved Output beside a
+    /// stepped-down or shared stream.
+    live_output_video: Option<VideoSettings>,
     exclusion: Exclusion,
     /// The toasts' memory between events.
     notices: SessionNotices,
@@ -845,6 +906,9 @@ struct Inner {
     source_reasons: [Option<String>; 3],
     #[cfg(debug_assertions)]
     smoke_camera_reason_override: Option<String>,
+    /// Debug-only: the microphone's switch reason (`studio-camera-state-seed`).
+    #[cfg(debug_assertions)]
+    smoke_microphone_reason_override: Option<String>,
     announced_returns: Vec<String>,
     /// S1.6b part 5b: the caption service's status, and the camera's
     /// low-light compensation with its reads.
@@ -853,6 +917,8 @@ struct Inner {
     captions_skip: Option<CaptionsSkip>,
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
+    /// The standing-by microphone's effect (`audio.mic.arm`).
+    warm_mic: warm_microphone::WarmMicCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
     system_audio_issue: Option<(String, audio_mixer::SystemAudioIssue)>,
     system_audio_join: Option<audio_mixer::SystemAudioJoin>,
@@ -868,6 +934,14 @@ struct Inner {
     live_audio_applied: Option<(String, live_audio::MicValues)>,
     live_audio_waiters: live_audio::MicrophoneWaiters,
     live_audio_tokens: u64,
+    /// What the live queue sent and heard back, for the Windows live
+    /// microphone smoke ([`Studio::live_audio_telemetry`]).
+    live_audio_telemetry: live_audio::LiveAudioTelemetry,
+    /// `smoke:rnnoise`'s hold (`studio-live-audio-hold`): while it holds,
+    /// the live sync's requests are kept here, never sent
+    /// ([`Studio::hold_live_audio`]). Debug builds only.
+    #[cfg(debug_assertions)]
+    live_audio_hold: Option<Vec<videorc_protocol::AudioProcessingUpdateParams>>,
     /// S1.6a part 6b: the facts last read, for the folder at that path.
     recordings_folder_facts: Option<(PathBuf, recordings_folder::DirectoryFacts)>,
     /// S1.6a part 6c: the Clips ring's controller, its timer and queue.
@@ -1022,17 +1096,27 @@ impl Inner {
                 ));
             }
         }
+        // Held: in the cache only, never journaled, so nothing reaches the
+        // store this run or the next.
+        let held = self.settings_held();
         for write in writes {
             match write {
                 SettingWrite::Put { key, value } => {
                     self.settings.put_local(key, value.clone());
-                    self.journal.put(key, value.clone());
+                    if !held {
+                        self.journal.put(key, value.clone());
+                    }
                 }
                 SettingWrite::Delete { key } => {
                     self.settings.delete_local(key);
-                    self.journal.delete(key);
+                    if !held {
+                        self.journal.delete(key);
+                    }
                 }
             }
+        }
+        if held {
+            return Ok(());
         }
         if let Err(error) = self.journal.save() {
             logger.warn(format!(
@@ -1040,6 +1124,28 @@ impl Inner {
             ));
         }
         Ok(())
+    }
+
+    /// Settings writes stay in memory: the store was never filled from the
+    /// Electron `localStorage` still on disk
+    /// ([`settings::holds_writes_for_electron_migration`]).
+    fn settings_held(&self) -> bool {
+        self.settings.hydrated()
+            && settings::holds_writes_for_electron_migration(
+                self.settings.local_storage_migrated(),
+                self.electron_local_storage,
+            )
+    }
+
+    /// The held-settings notice, once a run.
+    fn take_settings_hold_notice(&mut self) -> Option<NoticeCommand> {
+        if self.settings_hold_noticed || !self.settings_held() {
+            return None;
+        }
+        self.settings_hold_noticed = true;
+        Some(NoticeCommand::Show(
+            crate::notices::earlier_settings_not_carried_over(),
+        ))
     }
 }
 
@@ -1118,6 +1224,9 @@ pub struct Studio<B: StudioBackend> {
     scheduled_tx: watch::Sender<scheduled::ScheduledState>,
     /// S1.6c: the Go Live dialog, apart from the snapshot.
     go_live_tx: watch::Sender<go_live::GoLiveState>,
+    /// P833: the split requests this backend rejected and the session-only
+    /// output checks (`rejectedStreamOutputSplitKeys`, `sessionResults`).
+    go_live_output: std::sync::Mutex<go_live::OutputMemory>,
     /// S1.6c: who owns the livestream's platform cleanup; the stop ends
     /// and completes it.
     platform: platform_lifecycle::PlatformLifecycle,
@@ -1174,6 +1283,10 @@ pub struct Studio<B: StudioBackend> {
     agent_intent_kick: Notify,
     /// A new connection wants `agent.intent.listen` and `agents.status`.
     agent_connect_kick: Notify,
+    /// The last `replay.state` the snapshot was published for: the backend
+    /// re-sends an unchanged one every second, and each publish wakes every
+    /// snapshot subscriber (Sidekick redraws the whole window for it).
+    last_replay_state: Mutex<Option<Value>>,
 }
 
 impl<B: StudioBackend> Studio<B> {
@@ -1189,12 +1302,18 @@ impl<B: StudioBackend> Studio<B> {
             journal: SettingsJournal::open(config.settings_journal.clone()),
             settings_retry_step: 0,
             settings_retry_due: None,
+            electron_local_storage: config
+                .electron_local_storage
+                .as_deref()
+                .is_some_and(std::path::Path::is_dir),
+            settings_hold_noticed: false,
             capture: CaptureMemory::new(config.clock),
             views: None,
             backgrounds: None,
             finalization: None,
             last_error: None,
             live_streaming: None,
+            live_output_video: None,
             exclusion: Exclusion::default(),
             notices: SessionNotices::new(),
             latency: latency::LatencyTracker::new(),
@@ -1222,11 +1341,14 @@ impl<B: StudioBackend> Studio<B> {
             source_reasons: [None, None, None],
             #[cfg(debug_assertions)]
             smoke_camera_reason_override: None,
+            #[cfg(debug_assertions)]
+            smoke_microphone_reason_override: None,
             announced_returns: Vec::new(),
             captions_status: None,
             captions_skip: None,
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
+            warm_mic: warm_microphone::WarmMicCore::default(),
             system_audio_issue: None,
             system_audio_join: None,
             live_audio: None,
@@ -1235,6 +1357,9 @@ impl<B: StudioBackend> Studio<B> {
             live_audio_applied: None,
             live_audio_waiters: live_audio::MicrophoneWaiters::default(),
             live_audio_tokens: 0,
+            live_audio_telemetry: live_audio::LiveAudioTelemetry::default(),
+            #[cfg(debug_assertions)]
+            live_audio_hold: None,
             recordings_folder_facts: None,
             clips: clips_actions::ClipsCore::default(),
             scene_edit_mode: false,
@@ -1309,6 +1434,7 @@ impl<B: StudioBackend> Studio<B> {
             chat_commands_tx,
             scheduled_tx,
             go_live_tx,
+            go_live_output: std::sync::Mutex::default(),
             platform: platform_lifecycle::PlatformLifecycle::default(),
             cloud_tx,
             watchdog_tx,
@@ -1339,6 +1465,7 @@ impl<B: StudioBackend> Studio<B> {
             agent_publish_kick: Notify::new(),
             agent_intent_kick: Notify::new(),
             agent_connect_kick: Notify::new(),
+            last_replay_state: Mutex::new(None),
         }
     }
 
@@ -1442,6 +1569,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn drive(self: Arc<Self>, events: broadcast::Receiver<BackendEvent>) {
         tokio::select! {
             () = self.drive_events(events) => {}
+            () = self.drive_levels() => {}
             () = self.drain_live_audio_when_kicked() => {}
             () = self.drain_vertical_leg_when_kicked() => {}
             () = self.publish_remote_surface_when_kicked() => {}
@@ -1455,6 +1583,24 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    /// The meters from the client's own levels channel
+    /// ([`StudioBackend::levels`]): the latest typed reading only, so a busy
+    /// moment skips to the current level instead of working through old
+    /// ones, and nothing else waits behind them. Never ends (a backend
+    /// without the channel feeds the untyped arm in `drive_events`).
+    async fn drive_levels(self: &Arc<Self>) {
+        if let Some(mut levels) = self.backend.levels() {
+            while levels.changed().await.is_ok() {
+                let reading = levels.borrow_and_update().clone();
+                if let Some(reading) = reading {
+                    self.levels
+                        .send_modify(|meters| meters.read_event(&reading.event, reading.at));
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+
     async fn drive_events(self: &Arc<Self>, mut events: broadcast::Receiver<BackendEvent>) {
         // Upcoming's provider check runs here beside the receiver, never
         // inside an event's handling; a reconnect's check replaces (drops)
@@ -1464,14 +1610,22 @@ impl<B: StudioBackend> Studio<B> {
         // way; a newer connection's attempt replaces (drops) the last one.
         let mut rejoin: Option<BoxFuture<'_, ()>> = None;
         loop {
-            let (due, live_due, low_light_due, clips_due) = {
+            let (due, live_due, low_light_due, clips_due, warm_due) = {
                 let inner = self.lock();
                 (
                     inner.settings_retry_due,
                     inner.live_due.map(|(at, ..)| at),
                     inner.low_light.due.as_ref().map(|read| read.at),
                     inner.clips.due,
+                    inner.warm_mic.due.as_ref().map(|due| due.at),
                 )
+            };
+            // The standing-by microphone's arm or disarm, and its retries.
+            let warm_request = async move {
+                match warm_due {
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
             };
             // S1.6a part 6c: the Clips ring's pass (`scheduleReplayReconcile`).
             let clips_pass = async move {
@@ -1534,6 +1688,7 @@ impl<B: StudioBackend> Studio<B> {
                 () = retry => self.retry_settings().await,
                 () = live_read => self.live_sources_due().await,
                 () = low_light_read => self.camera_low_light_due().await,
+                () = warm_request => self.warm_microphone_due().await,
                 () = clips_pass => self.spawn_clips_pass(),
                 () = self.settings_retry.notified() => {}
             }
@@ -1550,14 +1705,24 @@ impl<B: StudioBackend> Studio<B> {
                         pid: connection.pid,
                     };
                     inner.bootstrapped = false;
+                    // #2786: this backend's bootstrap reconciles again.
+                    inner.sources.working_sources_reconciled = false;
                     inner.bootstrap_generation += 1;
                     inner.bootstrap_generation
                 };
                 // The new backend holds no remote surface: the bootstrap's
                 // publish sends it again.
-                self.remote_lock().forget_connection();
+                self.forget_remote_connection();
                 self.agent_lock().forget_connection();
                 self.forget_chat_overlay_connection();
+                // A new backend's first `replay.state` publishes, even when
+                // it reads as the last one did before the reconnect.
+                *self
+                    .last_replay_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                // P833: a reconnect may be a different backend build.
+                self.forget_session_output_checks(false);
                 self.publish();
                 self.bootstrap(generation).await;
                 // The takeover on air on this backend: a relaunch reads none
@@ -1677,7 +1842,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.health.clear_backend();
                     inner.sources.forget_devices();
                 }
-                self.remote_lock().forget_connection();
+                self.forget_remote_connection();
                 self.agent_lock().forget_connection();
                 self.forget_chat_overlay_connection();
                 self.publish();
@@ -1796,7 +1961,19 @@ impl<B: StudioBackend> Studio<B> {
                 {
                     self.clips_preview_status(&event, &payload);
                 }
-                let replay = event == crate::client::names::REPLAY_STATE;
+                // An unchanged `replay.state` (sent every second) still reaches
+                // the notices and the ring, but publishes nothing new.
+                let replay = event == crate::client::names::REPLAY_STATE && {
+                    let mut last = self
+                        .last_replay_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let changed = last.as_ref() != Some(&payload);
+                    if changed {
+                        *last = Some(payload.clone());
+                    }
+                    changed
+                };
                 let commands = self.untyped_notices(&event, payload);
                 if !commands.is_empty() {
                     self.post(commands);
@@ -2051,6 +2228,7 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => {}
             }
+            commands.extend(inner.take_settings_hold_notice());
             inner.bootstrapped = true;
             (effects, commands)
         };
@@ -2059,6 +2237,28 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
         // Health's reads, as the renderer's bootstrap makes them.
         self.read_telemetry(generation).await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        // Land journaled writes and the camera background migration before
+        // allowing Preview to commit the first scene. The reconcile needs
+        // camera telemetry to retain a disconnected pick, but must be ready
+        // before account reads that can wait on the network.
+        let _ = self.flush_settings().await;
+        self.settle_camera_background_migration().await;
+        if self.lock().bootstrap_generation != generation {
+            return;
+        }
+        self.reconcile_working_sources().await;
+        {
+            let mut inner = self.lock();
+            if inner.bootstrap_generation != generation {
+                return;
+            }
+            // A reconcile that changed nothing (or was held) ends the wait.
+            inner.sources.working_sources_reconciled = true;
+        }
+        self.publish();
         // S1.6b part 5b: the caption service's status, for the Captions row.
         self.read_captions_status(generation).await;
         // The plan, for Record's and Go Live's entitlement gates.
@@ -2085,17 +2285,8 @@ impl<B: StudioBackend> Studio<B> {
         self.read_live_chat().await;
         // The other areas' first reads (the agents line, takeovers and the
         // soundboard, Sidekick, destinations, chat commands, scheduled
-        // streams, the performance check, Hide screen, captions, the working
-        // sources) land with them (S1.6b to S1.6e).
-        // The writes made while the engine was away (or journaled by a
-        // previous run) land now, after the snapshot.
-        let _ = self.flush_settings().await;
-        // S1.6b part 4: plan 258's D4 migration, once the scenes are read.
-        self.settle_camera_background_migration().await;
-        // S1.6b part 5a: the working sources against the first device list.
-        if self.lock().bootstrap_generation == generation {
-            self.reconcile_working_sources().await;
-        }
+        // streams, the performance check, Hide screen and captions) land
+        // with them (S1.6b to S1.6e).
     }
 
     /// S3.0g: `diagnostics.stats` and the four `preview.*.status` reads of
@@ -2240,8 +2431,94 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `ui.settings.get`, bounded by the renderer's hydrate deadline: past
     /// it the Studio carries on with the defaults (and takes no write) while
-    /// the snapshot is retried.
+    /// the snapshot is retried. When the store was never filled from the
+    /// Electron `localStorage` on disk (the hold), this app runs Electron's
+    /// one-time migration first and answers the store as it is after it; a
+    /// migration that does not finish leaves the hold (and its notice), and
+    /// the log says why.
     async fn settings_snapshot(&self) -> Result<UiSettingsSnapshot, RpcError> {
+        let snapshot = self.settings_snapshot_once().await?;
+        let folder = match &self.config.electron_local_storage {
+            Some(folder)
+                if self.lock().electron_local_storage
+                    && settings::holds_writes_for_electron_migration(
+                        snapshot.local_storage_migrated,
+                        true,
+                    ) =>
+            {
+                folder.clone()
+            }
+            _ => return Ok(snapshot),
+        };
+        if let Err(reason) = self.import_local_storage(folder, &snapshot).await {
+            self.config.logger.warn(format!(
+                "Studio: Electron's settings were not carried over ({reason}); settings stay held this run"
+            ));
+        }
+        // The store as the migration left it: marked migrated (the hold
+        // lifts before the scenes are read), or still unmarked with the keys
+        // that did copy.
+        match self.settings_snapshot_once().await {
+            Ok(after) => Ok(after),
+            Err(error) => {
+                self.config.logger.warn(format!(
+                    "Studio: the settings store could not be read again after the migration ({}); settings stay held this run",
+                    error.message
+                ));
+                Ok(snapshot)
+            }
+        }
+    }
+
+    /// The one-time `localStorage` migration Electron's renderer would run
+    /// (`local_storage_import`): Electron's folder read without changing it,
+    /// the keys the store lacks sent in its batches, the last marking the
+    /// migration done. `Err` names why the store was not marked.
+    async fn import_local_storage(
+        &self,
+        folder: PathBuf,
+        snapshot: &UiSettingsSnapshot,
+    ) -> Result<(), String> {
+        let shown = folder.display().to_string();
+        let storage =
+            tokio::task::spawn_blocking(move || local_storage_import::read_local_storage(&folder))
+                .await
+                .map_err(|error| format!("the read of {shown} stopped: {error}"))?
+                .map_err(|error| format!("{shown}: {error}"))?;
+        let pending = self.lock().journal.keys();
+        let plan = local_storage_import::plan_migration(&storage, |key| {
+            snapshot.entries.contains_key(key) || pending.contains(key)
+        });
+        let mut copied = 0;
+        for params in plan.sends(&self.config.writer_id) {
+            let change = self.backend.settings_set(params).await.map_err(|error| {
+                format!(
+                    "the store refused a batch after {copied} keys: {}",
+                    error.message
+                )
+            })?;
+            copied += change.put.len();
+        }
+        let found = storage.entries.len() + storage.unreadable.len();
+        if !plan.complete() {
+            let left = plan
+                .skipped
+                .iter()
+                .map(|(key, why)| format!("{key}: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "{copied} of {found} keys copied; left in Electron's storage: {left}"
+            ));
+        }
+        self.config.logger.info(format!(
+            "Studio: carried over Electron's settings: {copied} of {found} keys copied, the rest already stored"
+        ));
+        Ok(())
+    }
+
+    /// One `ui.settings.get`, bounded by the hydrate deadline.
+    async fn settings_snapshot_once(&self) -> Result<UiSettingsSnapshot, RpcError> {
         match tokio::time::timeout(
             settings::HYDRATE_TIMEOUT,
             self.backend.settings_get(UiSettingsGetParams::default()),
@@ -2296,8 +2573,14 @@ impl<B: StudioBackend> Studio<B> {
         self.read_live_chat().await;
     }
 
-    /// `refreshDevices` and the scene: the Sources page's Refresh.
+    /// `refreshDevices` and the scene: the Sources page's Refresh. A Linux
+    /// portal share whose dialog ended without a share (cancelled, closed
+    /// unexpectedly, unanswered) is asked again once the devices are read
+    /// (`screenShareNeedsAsking`, then `refreshPreview`'s screen start; P403):
+    /// re-picking the same row changes nothing, so Refresh is the way back.
     pub async fn refresh_sources(&self) -> Result<(), RpcError> {
+        // Judged before the read, as the renderer judges it at the click.
+        let ask_again = self.screen_share_needs_asking();
         let (devices, scene) = tokio::join!(self.backend.devices(), self.backend.scene());
         let result = {
             let mut inner = self.lock();
@@ -2315,7 +2598,31 @@ impl<B: StudioBackend> Studio<B> {
         self.flush_scene_writes().await;
         // S1.6b part 5a: the working sources against the list.
         self.reconcile_working_sources().await;
+        if ask_again && result.is_ok() {
+            self.start_picked_screen_capture().await;
+        }
         result
+    }
+
+    /// `screenShareNeedsAsking` for the selected screen or window (the
+    /// window first, as `windowId ?? screenId`) and the screen's last status.
+    fn screen_share_needs_asking(&self) -> bool {
+        let selected = {
+            let inner = self.lock();
+            let sources = &inner.capture.config["sources"];
+            sources["windowId"]
+                .as_str()
+                .or_else(|| sources["screenId"].as_str())
+                .map(str::to_owned)
+        };
+        let state = self
+            .telemetry_now()
+            .preview_screen
+            .as_ref()
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        sources_page::screen_share_needs_asking(selected.as_deref(), state.as_deref())
     }
 
     /// Record: a local take, never a stream.
@@ -2340,18 +2647,33 @@ impl<B: StudioBackend> Studio<B> {
         // destinations it went to, and the cloud's Resume as a resume again
         // (the same `rpc`). Go Live's preflight (which reopens the dialog)
         // arrives with S1.6c.
-        let (streaming, rpc) = match failure.kind {
-            SessionStartFailureKind::Record => (None, StartRpc::SessionStart),
-            SessionStartFailureKind::Live => {
-                (self.lock().live_streaming.clone(), StartRpc::SessionStart)
+        // A Go Live's settled recording profile (P833) goes again with it.
+        let (streaming, rpc, output_video) = {
+            let inner = self.lock();
+            match failure.kind {
+                SessionStartFailureKind::Record => (None, StartRpc::SessionStart, None),
+                SessionStartFailureKind::Live => (
+                    inner.live_streaming.clone(),
+                    StartRpc::SessionStart,
+                    inner.live_output_video.clone(),
+                ),
+                SessionStartFailureKind::Resume => (
+                    inner.live_streaming.clone(),
+                    StartRpc::CloudShowResume,
+                    inner.live_output_video.clone(),
+                ),
             }
-            SessionStartFailureKind::Resume => (
-                self.lock().live_streaming.clone(),
-                StartRpc::CloudShowResume,
-            ),
         };
-        self.start_via(failure.intent, streaming, StartVia { rpc, owner: None })
-            .await
+        self.start_via(
+            failure.intent,
+            streaming,
+            StartVia {
+                rpc,
+                output_video,
+                ..StartVia::default()
+            },
+        )
+        .await
     }
 
     /// `runStartSession` (`use-studio.tsx`): the optimistic
@@ -2529,6 +2851,7 @@ impl<B: StudioBackend> Studio<B> {
             };
         }
         let resuming = via.rpc == StartRpc::CloudShowResume;
+        let output_video = via.output_video.clone();
         let (params, attempted, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2557,6 +2880,7 @@ impl<B: StudioBackend> Studio<B> {
                 None
             };
             inner.live_streaming = streaming.clone();
+            inner.live_output_video = output_video.clone();
             let requested_at_ms =
                 inner
                     .latency
@@ -2611,6 +2935,11 @@ impl<B: StudioBackend> Studio<B> {
             (
                 build_start_params(&view.capture, &view.studio, intent, streaming).map(
                     |mut params| {
+                        // Go Live's settled output: the recording rides the
+                        // stream's one encode, or the stepped-down profile.
+                        if let Some(video) = output_video {
+                            params.output.video = video;
+                        }
                         params.requested_at_ms = Some(requested_at_ms);
                         params.scene = scene;
                         params.simulcast = simulcast;
@@ -3248,9 +3577,18 @@ impl<B: StudioBackend> Studio<B> {
     /// is in ([`SETTINGS_NOT_HYDRATED`]) or past the store's limits
     /// ([`SETTINGS_REFUSED`]).
     pub async fn write_settings(&self, writes: Vec<SettingWrite>) -> Result<(), RpcError> {
-        self.lock().stage_writes(&writes, &self.config.logger)?;
-        self.publish();
+        self.stage_settings(&writes)?;
         self.flush_settings().await
+    }
+
+    /// [`Self::write_settings`]'s first half, at once: the writes are in the
+    /// cache and the snapshot before this returns, so writes staged one
+    /// after another land in that order whatever task sends them. Send them
+    /// with [`Self::flush_settings`]. Refused as `write_settings` refuses.
+    pub fn stage_settings(&self, writes: &[SettingWrite]) -> Result<(), RpcError> {
+        self.lock().stage_writes(writes, &self.config.logger)?;
+        self.publish();
+        Ok(())
     }
 
     /// `flush()`: sends what is pending now and resolves when the store
@@ -3271,6 +3609,11 @@ impl<B: StudioBackend> Studio<B> {
                         SETTINGS_PENDING,
                         "The settings store has no snapshot yet; the change is saved once it answers.",
                     ));
+                }
+                if inner.settings_held() {
+                    // Writes a previous run journaled wait too: sent now,
+                    // they would beat Electron's migration to the store.
+                    return Ok(());
                 }
                 if !matches!(inner.connection, Connection::Connected { .. }) {
                     return Err(RpcError::new(
@@ -3345,7 +3688,7 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         let snapshot = self.settings_snapshot().await;
-        {
+        let notice = {
             let mut inner = self.lock();
             match snapshot {
                 Ok(snapshot) => {
@@ -3358,8 +3701,10 @@ impl<B: StudioBackend> Studio<B> {
                     self.schedule_settings_retry(&mut inner);
                 }
             }
-        }
+            inner.take_settings_hold_notice()
+        };
         self.publish();
+        self.post(notice.into_iter().collect());
         let _ = self.flush_settings().await;
     }
 
@@ -3534,6 +3879,9 @@ impl<B: StudioBackend> Studio<B> {
         let stop_in_flight = self.stop_in_flight_now();
         // S1.6a part 6c: the previews' status, read apart from the lock.
         let previews = self.clips_previews();
+        // The standing-by microphone stands down while a talk-show room is
+        // open (read apart from the lock: the cloud is its own watch).
+        let room_open = self.talk_show_room_open();
         let snapshot = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3586,6 +3934,32 @@ impl<B: StudioBackend> Studio<B> {
             // record block and the wait, the sources, the shape, the layout).
             let clips_woke =
                 inner.clips_note(&mut snapshot, start_in_flight, stop_in_flight, &previews);
+            // The standing-by microphone follows the pages, the grant, the
+            // microphone, and whatever bus owns it (`StudioMicVisualProvider`).
+            let session = &snapshot.session;
+            let warm = warm_microphone::WarmInputs {
+                connected,
+                // The grant as the app last read it (launch, and each time
+                // the main window comes to the front).
+                access_open: warm_microphone::access_open_of(inner.clips.media()),
+                room_open,
+                microphone_id: inner.capture.view.config.sources.microphone_id.clone(),
+                backend_metered: inner
+                    .capture
+                    .view
+                    .config
+                    .sources
+                    .microphone_id
+                    .as_deref()
+                    .is_some_and(audio_actions::is_backend_metered_microphone_id),
+                muted: snapshot.settings.capture.audio.microphone_muted,
+                gain_db: f64::from(snapshot.settings.capture.audio.microphone_gain_db),
+                keep_microphone_warm: snapshot.settings.studio.keep_microphone_warm(),
+                bus_owns: session.is_session_active() || snapshot.system_audio.audio_bus_active,
+            };
+            let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
+            snapshot.warm_microphone = inner.warm_mic.status.clone();
+            let clips_woke = clips_woke || warm_woke;
             (
                 snapshot,
                 std::mem::take(&mut inner.scenes.notices),
@@ -3638,6 +4012,20 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
     }
 
+    /// W189: toasts that answer a press, posted by that press's own handler
+    /// (a click, a key, a shortcut, a drop): each pops up as the press's
+    /// toast ([`Notice::answering_press`](crate::notices::Notice::answering_press)).
+    /// Never for what Videorc does on its own; that is [`Self::post_notices`]
+    /// and waits behind the bell.
+    pub fn post_press_answers(&self, commands: Vec<NoticeCommand>) {
+        self.post(
+            commands
+                .into_iter()
+                .map(NoticeCommand::answering_press)
+                .collect(),
+        );
+    }
+
     /// S3.0f: the toasts, in order.
     fn post(&self, commands: Vec<NoticeCommand>) {
         for command in commands {
@@ -3669,6 +4057,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut reasons = inner.source_reasons.clone();
             if let Some(reason) = inner.smoke_camera_reason_override.clone() {
                 reasons[1] = Some(reason);
+            }
+            if let Some(reason) = inner.smoke_microphone_reason_override.clone() {
+                reasons[2] = Some(reason);
             }
             reasons
         };
@@ -3765,6 +4156,7 @@ impl<B: StudioBackend> Studio<B> {
             },
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
+            warm_microphone: inner.warm_mic.status.clone(),
             system_audio,
             takeover_mute_ownership,
             recordings_folder,
@@ -3952,6 +4344,90 @@ pub fn build_start_params(
 mod tests {
     use super::*;
     use videorc_protocol::streaming::{StreamMode, StreamTargetSettings};
+
+    /// #2939: the Clips ring that runs at launch is not a session to the
+    /// pages; a recording, a livestream or a pressed Record or Stop is.
+    #[test]
+    fn the_clips_ring_alone_is_no_session_to_the_pages() {
+        use super::test_support::{ready_snapshot, set_status};
+        let mut snapshot = ready_snapshot();
+        let running = |replay_only: bool, stream: bool| RecordingStatus {
+            state: RecordingState::Recording,
+            session_id: Some("s".to_string()),
+            replay_only,
+            stream_url: stream.then(|| "rtmp://127.0.0.1/live".to_string()),
+            ..session::initial_status()
+        };
+
+        assert!(!snapshot.session.owns_transport());
+        assert!(!snapshot.session.is_session_active());
+
+        set_status(&mut snapshot, running(true, false));
+        assert!(snapshot.session.phase.is_active(), "the ring captures");
+        assert!(!snapshot.session.owns_transport());
+        assert!(!snapshot.session.is_session_active());
+
+        snapshot.session.start_pending = true;
+        assert!(
+            snapshot.session.is_session_active(),
+            "Record pressed over the ring"
+        );
+        assert!(!snapshot.session.owns_transport());
+        snapshot.session.start_pending = false;
+
+        set_status(&mut snapshot, running(false, false));
+        assert!(snapshot.session.owns_transport());
+        assert!(snapshot.session.is_session_active());
+
+        set_status(&mut snapshot, running(false, true));
+        assert!(snapshot.session.owns_transport());
+
+        set_status(&mut snapshot, running(true, false));
+        snapshot.session.stop_pending = true;
+        assert!(snapshot.session.is_session_active(), "Stop pressed");
+    }
+
+    /// The backend re-sends an unchanged `replay.state` every second: only a
+    /// changed one re-publishes the snapshot, and the first one after a
+    /// reconnect always does (the new backend's ring state must reach the
+    /// Output page's Clips section even when it equals the old one).
+    #[tokio::test]
+    async fn an_unchanged_replay_state_publishes_only_after_a_reconnect() {
+        let studio = Studio::new(
+            Arc::new(super::test_support::Silent),
+            StudioConfig::default(),
+        );
+        let mut snapshots = studio.watch();
+        snapshots.borrow_and_update();
+        let replay = || BackendEvent::Untyped {
+            event: crate::client::names::REPLAY_STATE.to_string(),
+            payload: serde_json::json!({ "state": "off" }),
+        };
+
+        studio.handle_event(replay()).await;
+        assert!(snapshots.has_changed().unwrap(), "the first one publishes");
+        snapshots.borrow_and_update();
+
+        studio.handle_event(replay()).await;
+        assert!(!snapshots.has_changed().unwrap(), "the same again does not");
+
+        studio
+            .handle_event(BackendEvent::Ready(crate::client::BackendConnection {
+                host: "127.0.0.1".into(),
+                port: 1,
+                token: "t".into(),
+                pid: 7,
+                parent_pid: None,
+            }))
+            .await;
+        snapshots.borrow_and_update();
+
+        studio.handle_event(replay()).await;
+        assert!(
+            snapshots.has_changed().unwrap(),
+            "after a reconnect the same one publishes again"
+        );
+    }
     use videorc_protocol::{SeparateSourceRecordingsSettings, VideoPreset};
 
     fn target(enabled: bool) -> StreamTargetSettings {

@@ -75,6 +75,19 @@ pub struct CloudState {
     /// LiveKit room. Cleared when the seed is `closed`. Never set from a
     /// real `cloud.room.presentation`.
     pub gallery_room_media: Option<crate::studio::room_media::RoomMedia>,
+    /// Gallery/smoke only: synthetic presentation topics (the avatar, the
+    /// graphics, the scene) for the `program` seed's Program lines and
+    /// chips. Never set from a real `cloud.room.presentation`.
+    pub gallery_room_presentation: Option<crate::studio::room_presentation::RoomPresentation>,
+    /// Gallery/smoke only (`kind=portrait`): the identity whose camera the
+    /// host draws from a synthetic upright picture. Never set by a real room.
+    pub gallery_portrait: Option<String>,
+    /// Gallery/smoke only: the `program` seed's graphics content, drawn in
+    /// place of `cloud.graphics.snapshot` (which needs a real room).
+    pub gallery_room_graphics: Option<crate::studio::program_graphics::GraphicsContent>,
+    /// Gallery/smoke only: the `program` seed's avatar content, drawn in
+    /// place of `cloud.room.avatar.get`'s (which needs a real room).
+    pub gallery_room_avatar: Option<serde_json::Value>,
     /// `heldRoomRef`: the show whose room this app has open, and the
     /// connection (the bootstrap generation) that held it.
     held_room: Option<(String, u64)>,
@@ -229,6 +242,14 @@ impl<B: StudioBackend> Studio<B> {
 
     pub fn cloud_now(&self) -> CloudState {
         self.cloud_tx.borrow().clone()
+    }
+
+    /// Reads the cloud state in place, without the clone `cloud_now` makes
+    /// (the whole status, the gallery seeds included). For readers on a
+    /// timer or a frame loop. `read` must not edit the cloud: the watch
+    /// stays borrowed while it runs.
+    pub fn with_cloud<R>(&self, read: impl FnOnce(&CloudState) -> R) -> R {
+        read(&self.cloud_tx.borrow())
     }
 
     fn edit_cloud(&self, edit: impl FnOnce(&mut CloudState) -> bool) {
@@ -673,7 +694,8 @@ impl<B: StudioBackend> Studio<B> {
             STOP_THE_CLOUD_RECORDING,
             CLOUD_TOAST_ID,
         ) {
-            self.post(vec![command]);
+            // Only Record's Stop (a press) asks: its answer pops (W189).
+            self.post_press_answers(vec![command]);
         }
     }
 
@@ -698,7 +720,8 @@ impl<B: StudioBackend> Studio<B> {
                 object: "the room",
             };
             if let Some(command) = toast_user_error(failure, context, CLOUD_TOAST_ID) {
-                self.post(vec![command]);
+                // Only Guests' Open room (a press) asks (W189).
+                self.post_press_answers(vec![command]);
             }
             return;
         }
@@ -706,6 +729,9 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
             params["title"] = json!(title);
         }
+        // The Clips ring steps aside first, held off until the open is
+        // answered (`talkShowClipsStepAside`).
+        let _ring_held = self.clips_step_aside_for_room().await;
         self.cloud_action("cloud.room.open", params, "open", "the room")
             .await;
     }
@@ -736,9 +762,22 @@ impl<B: StudioBackend> Studio<B> {
     ) {
         let status = crate::studio::gallery_show_stage::gallery_cloud_status(kind);
         let media = crate::studio::gallery_show_stage::gallery_room_media(kind);
+        let presentation = crate::studio::gallery_show_stage::gallery_room_presentation(kind);
+        let portrait =
+            crate::studio::gallery_show_stage::gallery_portrait_identity(kind).map(str::to_string);
+        let graphics = crate::studio::gallery_show_stage::gallery_room_graphics(kind);
+        let avatar = crate::studio::gallery_show_stage::gallery_room_avatar(kind);
         self.edit_cloud(|state| {
-            let changed = state.gallery_room_media != media;
+            let changed = state.gallery_room_media != media
+                || state.gallery_room_presentation != presentation
+                || state.gallery_portrait != portrait;
             state.gallery_room_media = media;
+            state.gallery_room_presentation = presentation;
+            state.gallery_portrait = portrait;
+            let changed = changed || state.gallery_room_graphics != graphics;
+            state.gallery_room_graphics = graphics;
+            let changed = changed || state.gallery_room_avatar != avatar;
+            state.gallery_room_avatar = avatar;
             changed
         });
         self.commit_cloud(status).await;
@@ -960,6 +999,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_cloud_reads_each_commit_in_place() {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        let phase = |studio: &Studio<Silent>| {
+            studio.with_cloud(|state| {
+                state
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.room.as_ref())
+                    .and_then(|room| room.get("phase"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        };
+        assert_eq!(phase(&studio), None);
+        studio
+            .commit_cloud(live_talk_show_status("show-1", true, "open"))
+            .await;
+        assert_eq!(phase(&studio).as_deref(), Some("open"));
+        assert_eq!(studio.with_cloud(CloudState::clone), studio.cloud_now());
+        studio
+            .commit_cloud(live_talk_show_status("show-1", false, "closed"))
+            .await;
+        assert_eq!(phase(&studio).as_deref(), Some("closed"));
+    }
+
+    #[tokio::test]
     async fn room_holds_camera_and_open_room_clip_target_follow_cloud_status() {
         let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
         assert!(!studio.clip_available_now());
@@ -1056,5 +1121,126 @@ mod tests {
 
         assert!(!studio.end_talk_show_livestream().await);
         assert!(backend.calls().is_empty());
+    }
+
+    /// Answers the ring's Stop with an idle status, refuses every cloud
+    /// request, and records the order they were asked in.
+    struct RoomOpenBackend {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl StudioBackend for RoomOpenBackend {
+        async fn health(&self) -> Result<videorc_protocol::BackendHealth, RpcError> {
+            Silent.health().await
+        }
+        async fn devices(&self) -> Result<videorc_protocol::DeviceList, RpcError> {
+            Silent.devices().await
+        }
+        async fn recording_status(&self) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+        async fn scene(&self) -> Result<videorc_protocol::Scene, RpcError> {
+            Silent.scene().await
+        }
+        async fn settings_get(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsGetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsSnapshot, RpcError> {
+            Silent.settings_get(params).await
+        }
+        async fn settings_set(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsSetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsChange, RpcError> {
+            Silent.settings_set(params).await
+        }
+        async fn session_start(
+            &self,
+            params: videorc_protocol::StartSessionParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+        async fn session_stop(
+            &self,
+            _params: videorc_protocol::SessionStopParams,
+        ) -> Result<videorc_protocol::RecordingStatus, RpcError> {
+            self.calls.lock().unwrap().push("session.stop".to_string());
+            Ok(crate::studio::session::initial_status())
+        }
+        async fn audio_processing_update(
+            &self,
+            params: videorc_protocol::AudioProcessingUpdateParams,
+        ) -> Result<videorc_protocol::AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+        async fn remote_intent_ack(
+            &self,
+            params: crate::client::methods::RemoteIntentAckParams,
+        ) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            Silent.remote_surface_publish(snapshot).await
+        }
+        async fn preview_screen_start(
+            &self,
+            params: videorc_protocol::PreviewScreenStartParams,
+        ) -> Result<videorc_protocol::PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+        async fn livestream_request(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, RpcError> {
+            self.calls.lock().unwrap().push(method.to_string());
+            Err(RpcError::not_connected(method))
+        }
+    }
+
+    #[tokio::test]
+    async fn open_the_room_stops_the_clips_ring_first_and_holds_it_until_answered() {
+        let backend = Arc::new(RoomOpenBackend {
+            calls: Mutex::new(Vec::new()),
+        });
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        connect_test_studio(&studio);
+        let run_the_ring = |studio: &Studio<RoomOpenBackend>| {
+            let ring = videorc_protocol::RecordingStatus {
+                state: videorc_protocol::RecordingState::Recording,
+                session_id: Some("ring".to_string()),
+                replay_only: true,
+                ..crate::studio::session::initial_status()
+            };
+            let _ = studio
+                .lock()
+                .session
+                .apply_reported_status(ring, std::time::Instant::now());
+        };
+        let calls = || backend.calls.lock().unwrap().clone();
+
+        // Only the Clips ring runs: it stops before the room is asked for.
+        run_the_ring(&studio);
+        studio.open_talk_room(None, Vec::new()).await;
+        assert_eq!(calls(), ["session.stop", "cloud.room.open"]);
+        assert!(
+            !studio.lock().clips_facts(false, false).room_holds_camera,
+            "a room that didn't open lets the ring come back"
+        );
+
+        // While the open is on its way, the ring stays off.
+        backend.calls.lock().unwrap().clear();
+        run_the_ring(&studio);
+        let held = studio.clips_step_aside_for_room().await;
+        assert_eq!(calls(), ["session.stop"]);
+        assert!(!studio.lock().session.is_active(), "the ring stepped aside");
+        assert!(studio.lock().clips_facts(false, false).room_holds_camera);
+        drop(held);
+        assert!(!studio.lock().clips_facts(false, false).room_holds_camera);
+
+        // Nothing runs: the open goes straight to the backend.
+        backend.calls.lock().unwrap().clear();
+        studio.open_talk_room(None, Vec::new()).await;
+        assert_eq!(calls(), ["cloud.room.open"]);
     }
 }

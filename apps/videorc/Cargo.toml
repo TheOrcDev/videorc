@@ -12,15 +12,23 @@ description = "Plan 260: The Videorc binary on GPUI: windows, screens, the previ
 name = "Videorc"
 path = "src/main.rs"
 
+[features]
+default = ["runtime-shaders"]
+# GPUI compiles its Metal shaders at launch from source, so a build needs no
+# Xcode Metal Toolchain: every development and CI build. A macOS release
+# build turns it off with `--no-default-features` (`pnpm
+# build:gpui:macos:release`) and ships the precompiled `shaders.metallib`;
+# `check:gpui-packaged-app --release` fails a bundle that still carries
+# GPUI's shader source. macOS and iOS only: Linux and Windows ignore it.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 anyhow = "1.0"
 # GPUI, pinned once in the root manifest (plan 260 D1). The platform's
-# features are the app's: `font-kit` on macOS, `wayland`/`x11` on Linux, and
-# `runtime_shaders`, which compiles the Metal shaders at run time so a build
-# needs no Metal Toolchain (development; CI's release build sets it aside
-# once the runner has the toolchain).
+# features are the app's: `font-kit` on macOS, `wayland`/`x11` on Linux;
+# `runtime_shaders` comes from this crate's `runtime-shaders` feature above.
 gpui = { workspace = true }
-gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 # InputEvent for Notes' TextareaState subscription (kit Textarea twin).
 gpui_base = { workspace = true }
 # The design system (plan 260 Phase 3): the kit synced from videorc-ui's
@@ -62,12 +70,20 @@ raw-window-handle = "0.6"
 # `async-io`, not `tokio`: gpui-pre-linux asks for ashpd with `async-io`, and
 # ashpd refuses both at once (a compile_error). zbus then runs its own
 # executor thread, so awaiting it on the app's tokio runtime still works.
+[dev-dependencies]
+# Headless GPUI rendering for component regression tests.
+gpui = { workspace = true, features = ["test-support"] }
+
 [build-dependencies]
 # build.rs reads the release version from apps/desktop/package.json.
 serde_json = "1.0"
+# build.rs compiles Videorc.exe's icon and VERSIONINFO on Windows (W199):
+# the resource compiler GPUI's manifest already uses, same version.
+embed-resource = "3.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+# `settings`: the desktop's contrast preference (`platform/linux/contrast.rs`).
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts", "settings"] }
 futures-util = "0.3"
 # Follow the app in front on X11 (`_NET_ACTIVE_WINDOW`); same crate the
 # preview's X11 child already uses. `screensaver`: the watchdog's
@@ -106,19 +122,38 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # locale and time format dates follow (`platform::system_date_style`).
 # `Wdk_System_SystemServices` + `Win32_System_SystemInformation`: the real
 # build (`RtlGetVersion`) for the Windows 11 floor (P1522).
+# `Win32_Storage_Xps`: the smokes' window picture (`PrintWindow`,
+# `platform::windows::window_capture`).
+# `Win32_System_LibraryLoader`: the module handle for the contrast
+# listener's window class (`platform::windows::contrast`, #2990).
+# `Win32_UI_HiDpi`: the window frame's size at 96 DPI
+# (`platform::windows::window_frame_insets`, W199).
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Power",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 # The camera and microphone grants (`media_access`): WinRT's
 # `DeviceAccessInformation`, what Electron's `getMediaAccessStatus` reads on
 # Windows. The backend already builds this version.
-windows = { version = "0.62", features = ["Devices_Enumeration", "Foundation"] }
+windows = { version = "0.62", features = [
+  "Devices_Enumeration",
+  "Foundation",
+  # The Library's Recycle Bin (`IFileOperation`, `screens/library/files.rs`).
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }
+# `#[implement]` for the Recycle Bin's progress sink names this crate.
+windows-core = "0.62.2"

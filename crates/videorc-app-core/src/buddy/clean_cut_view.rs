@@ -113,6 +113,17 @@ pub fn failed_title(mode: CleanCutMode) -> &'static str {
     }
 }
 
+/// The card's toast ids (`clean-cut-card.tsx`): a refused Make (or Retry's
+/// redo) and a refused Cancel. Each answers the press on the card, so it
+/// pops up rather than waiting behind the bell.
+pub const START_TOAST_ID: &str = "clean-cut-start";
+pub const CANCEL_TOAST_ID: &str = "clean-cut-cancel";
+
+/// Whether a toast is the answer to a press on the Clean cut card.
+pub fn is_press_answer(id: &str) -> bool {
+    id == START_TOAST_ID || id == CANCEL_TOAST_ID
+}
+
 /// The toast when `cleanCut.start` is refused.
 pub fn start_failed_title(mode: CleanCutMode) -> &'static str {
     match mode {
@@ -136,6 +147,19 @@ pub fn unsaved_label(changes: usize) -> String {
             "unsaved change",
             None
         )
+    )
+}
+
+/// The review header's count after its durations: " · 1 cut", " · 3 cuts";
+/// a Condensed review counts the parts it keeps (" · 1 part").
+pub fn review_count_label(cuts: usize, kept_parts: Option<usize>) -> String {
+    let (count, noun) = match kept_parts {
+        Some(parts) => (parts, "part"),
+        None => (cuts, "cut"),
+    };
+    format!(
+        " · {}",
+        crate::format::plural(i64::try_from(count).unwrap_or(i64::MAX), noun, None)
     )
 }
 
@@ -1619,5 +1643,14 @@ mod tests {
         assert_eq!(consent_title(&start), "Make a clean cut?");
         assert_eq!(consent_accept(&ConsentAsk::Auto), "Allow and turn on");
         assert_eq!(consent_accept(&start), "Allow and make it");
+    }
+
+    #[test]
+    fn review_count_label_says_one_cut_and_one_part() {
+        assert_eq!(review_count_label(0, None), " · 0 cuts");
+        assert_eq!(review_count_label(1, None), " · 1 cut");
+        assert_eq!(review_count_label(3, None), " · 3 cuts");
+        assert_eq!(review_count_label(5, Some(1)), " · 1 part");
+        assert_eq!(review_count_label(5, Some(4)), " · 4 parts");
     }
 }

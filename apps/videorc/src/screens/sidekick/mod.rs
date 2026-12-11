@@ -28,6 +28,7 @@ use videorc_app_core::stream_manager::buddy::{
 use videorc_app_core::studio::families::{
     self, clean_cut_auto, write_ai_consent, write_clean_cut_auto,
 };
+use videorc_app_core::studio::session::SessionPhase;
 use videorc_app_core::studio::ui_local::UiLocal;
 use videorc_app_core::user_error::{
     Failure, UserErrorContext, UserErrorKind, toast_user_error, user_error_message,
@@ -37,6 +38,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::balanced_text::BalancedText;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::DialogHandle;
+use videorc_kit::field::FieldError;
 use videorc_kit::page::ConfigGrid;
 use videorc_kit::page_tabs::PageTabs;
 use videorc_kit::theme::{FONT, TypeScale, hsla};
@@ -148,7 +150,7 @@ fn field_label(label: SharedString, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(label)
+        .child(videorc_kit::label::static_text(label))
 }
 
 /// `FieldDescription`: 12 px secondary text at `leading-normal` (18 px), so
@@ -159,7 +161,8 @@ pub(crate) fn field_description(description: impl Into<SharedString>, t: &Theme)
         .text_size(px(12.))
         .line_height(px(18.))
         .text_color(hsla(t.muted_foreground))
-        .child(description)
+        // A text node, so a screen reader reads it with its field.
+        .child(videorc_kit::label::static_text(description))
 }
 
 /// A Field's words beside its control: `FieldLabel` over a
@@ -245,22 +248,8 @@ pub(crate) fn field_stack(
 
 /// `FieldError`: a failed save under its card, monochrome text after the
 /// destructive icon.
-pub(crate) fn save_error_line(message: Option<&str>, t: &Theme) -> Option<gpui::Div> {
-    message.map(|message| {
-        div()
-            .flex()
-            .items_start()
-            .gap(px(6.))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(hsla(t.foreground))
-            .child(videorc_kit::icon::icon(
-                videorc_kit::icon::IconName::XCircleFill,
-                14.,
-                hsla(t.destructive),
-            ))
-            .child(div().min_w_0().child(message.to_string()))
-    })
+pub(crate) fn save_error_line(message: Option<&str>) -> Option<FieldError> {
+    message.map(|message| FieldError::new(message.to_owned()))
 }
 
 /// A Field whose control sits beside its words (`flex items-center
@@ -372,7 +361,12 @@ pub struct SidekickScreen {
     tab: Tab,
     settings: Option<CohostSettingsView>,
     state: CohostState,
+    /// The Videorc account is signed in. It follows the app's one account
+    /// store (`app::accounts`, the sidebar's and Electron's `account`) when
+    /// it is installed; only without it does `refresh` read `account.get`.
     signed_in: bool,
+    /// `signed_in` follows the account store.
+    follows_account: bool,
     entitled: bool,
     consented: bool,
     live: bool,
@@ -450,6 +444,7 @@ impl SidekickScreen {
             settings: None,
             state: CohostState::default(),
             signed_in: false,
+            follows_account: false,
             entitled: false,
             consented,
             live: false,
@@ -463,9 +458,46 @@ impl SidekickScreen {
             clean_cut: None,
             posters,
         };
+        screen.follow_account(cx);
+        // Subscribed before the first read (W187): a `Ready` that lands
+        // between a read refused before the connection and a later
+        // subscription was lost, and Sidekick stayed on what it read then.
+        let studio_rx = studio.watch();
+        let events = studio.backend().subscribe();
         screen.refresh(cx);
-        screen.watch(cx);
+        screen.watch(studio_rx, events, cx);
         screen
+    }
+
+    /// Signed in or out as the app's account store says, as it changes: the
+    /// store follows `account.get`, `account.changed` and every reconnect,
+    /// so Clean cut and Sidekick Live never lock on a stale read while the
+    /// sidebar shows the account (W186).
+    fn follow_account(&mut self, cx: &mut Context<Self>) {
+        let Some(accounts) = cx
+            .try_global::<crate::app::accounts::Shared>()
+            .map(|shared| shared.accounts.clone())
+        else {
+            return;
+        };
+        self.follows_account = true;
+        let mut account = accounts.watch();
+        self.signed_in = account.borrow_and_update().account.is_signed_in();
+        cx.spawn(async move |this, cx| {
+            while account.changed().await.is_ok() {
+                let signed_in = account.borrow_and_update().account.is_signed_in();
+                let updated = this.update(cx, |screen, cx| {
+                    if screen.signed_in != signed_in {
+                        screen.signed_in = signed_in;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn ensure_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -509,17 +541,21 @@ impl SidekickScreen {
         }
     }
 
-    fn watch(&self, cx: &mut Context<Self>) {
+    fn watch(
+        &self,
+        mut studio_rx: tokio::sync::watch::Receiver<videorc_app_core::studio::StudioSnapshot>,
+        mut events: tokio::sync::broadcast::Receiver<BackendEvent>,
+        cx: &mut Context<Self>,
+    ) {
         let studio = self.studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio.watch();
-            let mut events = studio.backend().subscribe();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => {
                         if changed.is_err() { break; }
                         let _ = this.update(cx, |screen, cx| {
-                            screen.live = studio_rx.borrow().session.phase.is_active();
+                            // `sessionIsLive`: Sidekick Live answers on air only.
+                            screen.live = studio_rx.borrow().session.phase == SessionPhase::Live;
                             screen.consented = studio.read_ui_settings(families::ai_consent);
                             cx.notify();
                         });
@@ -627,18 +663,25 @@ impl SidekickScreen {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let backend = self.studio.backend().clone();
+        let read_account = !self.follows_account;
         let read = self.runtime.spawn(async move {
             let settings = backend
                 .request("cohost.settings.get", json!({}))
                 .await
                 .ok()
                 .and_then(|value| CohostSettingsView::from_json(&value));
-            let account = backend.request("account.get", json!({})).await.ok();
-            let signed_in = account
-                .as_ref()
-                .and_then(|value| value.get("status"))
-                .and_then(|status| status.as_str())
-                == Some("signed-in");
+            let signed_in = if read_account {
+                let account = backend.request("account.get", json!({})).await.ok();
+                Some(
+                    account
+                        .as_ref()
+                        .and_then(|value| value.get("status"))
+                        .and_then(|status| status.as_str())
+                        == Some("signed-in"),
+                )
+            } else {
+                None
+            };
             // Premium comes from `entitlements.get` (`liveCohostGate`):
             // `account.get` carries no entitlements.
             let entitlements = backend
@@ -655,9 +698,11 @@ impl SidekickScreen {
             };
             let _ = this.update(cx, |screen, cx| {
                 screen.settings = settings;
-                screen.signed_in = signed_in;
+                if let Some(signed_in) = signed_in {
+                    screen.signed_in = signed_in;
+                }
                 screen.entitled = entitled;
-                screen.live = screen.studio.snapshot().session.phase.is_active();
+                screen.live = screen.studio.snapshot().session.phase == SessionPhase::Live;
                 screen.consented = screen.studio.read_ui_settings(families::ai_consent);
                 cx.notify();
             });
@@ -824,7 +869,7 @@ impl SidekickScreen {
                 }
                 if let Err(error) = &result {
                     screen.clean_cut_failed(
-                        "clean-cut-start",
+                        videorc_app_core::buddy::clean_cut_view::START_TOAST_ID,
                         videorc_app_core::buddy::clean_cut_view::start_failed_title(mode),
                         error,
                     );
@@ -847,7 +892,7 @@ impl SidekickScreen {
             let _ = this.update(cx, |screen, cx| {
                 if let Ok(Err(error)) = &result {
                     screen.clean_cut_failed(
-                        "clean-cut-cancel",
+                        videorc_app_core::buddy::clean_cut_view::CANCEL_TOAST_ID,
                         videorc_app_core::buddy::clean_cut_view::CANCEL_FAILED_TITLE,
                         error,
                     );
@@ -1273,7 +1318,7 @@ impl SidekickScreen {
                             "buddy-live-off"
                         };
                         if let Some(command) = toast_user_error(Failure::Rpc(&error), context, id) {
-                            studio.post_notices(vec![command]);
+                            studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -1348,7 +1393,7 @@ impl SidekickScreen {
                             SAVE_VOICE_SETTING,
                             "buddy-voice-setting",
                         ) {
-                            studio.post_notices(vec![command]);
+                            studio.post_press_answers(vec![command]);
                         }
                     }
                     (Ok(Err(error)), Some(section)) => {
@@ -1576,14 +1621,40 @@ impl Render for SidekickScreen {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window};
     use serde_json::json;
     use videorc_app_core::BackendEvent;
     use videorc_app_core::client::EventsLagged;
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
     use videorc_protocol::BackendConnection;
 
     use super::{
         ENTITLEMENTS_UPDATED, backend_event_invalidates_tabs, backend_event_triggers_refresh,
+        save_error_line,
     };
+
+    struct FailedSave;
+
+    impl Render for FailedSave {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            save_error_line(Some("Could not save your settings.")).unwrap()
+        }
+    }
+
+    #[gpui::test]
+    fn sidekick_save_error_is_a_named_alert(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        assert!(save_error_line(None).is_none());
+        let (_, window) = cx.add_window_view(|_, _| FailedSave);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let alert = UiSelector::label("Could not save your settings.")
+            .find(&tree)
+            .unwrap();
+        assert_eq!(alert.role, "alert");
+    }
 
     fn ready_event() -> BackendEvent {
         BackendEvent::Ready(BackendConnection {
@@ -1645,5 +1716,82 @@ mod tests {
         };
         assert!(!backend_event_triggers_refresh(&unrelated));
         assert!(!backend_event_invalidates_tabs(&unrelated));
+    }
+
+    /// W186 → W187: Clean cut read "Sign in to use Clean cut…" while the
+    /// sidebar showed the account. Sidekick's own read could miss the
+    /// backend's `Ready` and stay signed out; it now follows the app's one
+    /// account store, so whatever the store says, Clean cut says too. The
+    /// Studio's backend never starts, so no read of Sidekick's own runs.
+    #[gpui::test]
+    fn sidekick_follows_the_apps_account_store(cx: &mut TestAppContext) {
+        use gpui::AppContext as _;
+        use std::sync::Arc;
+        use videorc_app_core::buddy::clean_cut_view::{CLEAN_CUT_SIGNED_OUT_REASON, unlock};
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let handle = runtime.handle().clone();
+        let accounts =
+            crate::app::accounts::start(&handle, client, backend.clone(), studio.clone());
+        cx.update(|cx| {
+            crate::app::accounts::install(
+                cx,
+                crate::app::accounts::Shared {
+                    accounts: accounts.clone(),
+                    studio: studio.clone(),
+                    runtime: handle.clone(),
+                    web: crate::app::accounts::web_links(false),
+                    development: false,
+                },
+            )
+        });
+        let local_dir = std::env::temp_dir().join(format!(
+            "videorc-w187-sidekick-account-{}",
+            std::process::id()
+        ));
+        let sidekick =
+            cx.new(|cx| super::SidekickScreen::new(studio, handle, local_dir, backend, cx));
+        cx.run_until_parked();
+        let signed_in =
+            |cx: &mut TestAppContext| sidekick.read_with(cx, |screen, _| screen.signed_in);
+        assert!(!signed_in(cx), "the store starts signed out");
+
+        accounts.on_event(&BackendEvent::Untyped {
+            event: "account.changed".into(),
+            payload: json!({
+                "account": { "status": "signed-in", "username": "orc" },
+                "reason": "signed-in"
+            }),
+        });
+        cx.run_until_parked();
+        assert!(signed_in(cx), "Sidekick follows the store's sign-in");
+        let gate = videorc_app_core::account::entitlements::EntitlementGate::Allowed;
+        assert_ne!(
+            unlock(signed_in(cx), &gate, None).map(|unlock| unlock.reason),
+            Some(CLEAN_CUT_SIGNED_OUT_REASON.to_string()),
+            "Clean cut no longer asks a signed-in account to sign in"
+        );
+
+        accounts.on_event(&BackendEvent::Untyped {
+            event: "account.changed".into(),
+            payload: json!({
+                "account": { "status": "signed-out" },
+                "reason": "signed-out"
+            }),
+        });
+        cx.run_until_parked();
+        assert!(!signed_in(cx), "and its sign-out");
     }
 }

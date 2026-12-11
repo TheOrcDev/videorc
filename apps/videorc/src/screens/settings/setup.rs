@@ -62,7 +62,7 @@ impl SettingsScreen {
         cx.notify();
     }
     fn setup_pick_microphone(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.disabled() || self.studio.snapshot().session.phase.is_active() {
+        if self.disabled() || self.studio.snapshot().session.is_session_active() {
             return;
         }
         self.busy = true;
@@ -83,7 +83,7 @@ impl SettingsScreen {
             return div().into_any_element();
         }
         let snapshot = self.studio.snapshot();
-        let locked = self.disabled() || snapshot.session.phase.is_active();
+        let locked = self.disabled() || snapshot.session.is_session_active();
         let platform = Some(crate::app::hotkeys::node_platform());
         let (position, count) = f::step_position(self.setup.step, self.setup.goal, platform);
         let title = match self.setup.step {
@@ -112,7 +112,7 @@ impl SettingsScreen {
                 for scene in &snapshot.scenes.scenes {
                     let id = scene.id.clone();
                     choices = choices.item(ListRow::new(SharedString::from(id.clone()), scene.name.clone()).child(Button::new(SharedString::from(format!("setup-scene-{id}"))).label(scene.name.clone()).variant(ButtonVariant::Outline).disabled(locked || snapshot.scenes.transaction_pending).on_click(cx.listener(move |this, _, _, cx| {
-                        if this.disabled() || this.studio.snapshot().session.phase.is_active() { return; }
+                        if this.disabled() || this.studio.snapshot().session.is_session_active() { return; }
                         this.busy = true;
                         let studio = this.studio.clone(); let id = id.clone();
                         let job = this.runtime.spawn(async move { studio.apply_saved_scene_by_id(&id).await });
@@ -130,7 +130,7 @@ impl SettingsScreen {
                 let picker = picker.on_change(move |id, _, cx| entity.update(cx, |this, cx| this.setup_pick_microphone(id.to_string(), cx)));
                 let entity = cx.entity();
                 let system = Switch::new("setup-system-audio").accessibility_label("System audio").checked(snapshot.settings.capture.audio.system_audio_enabled).disabled(locked).on_change(move |enabled, _, cx| entity.update(cx, |this,cx| {
-                    if this.disabled() || this.studio.snapshot().session.phase.is_active() { return; }
+                    if this.disabled() || this.studio.snapshot().session.is_session_active() { return; }
                     this.busy = true;
                     let studio = this.studio.clone(); let job = this.runtime.spawn(async move { studio.set_system_audio_enabled(enabled).await; true }); this.finish_save(job,cx);
                 }));
@@ -146,8 +146,7 @@ impl SettingsScreen {
             .children(
                 snapshot
                     .session
-                    .phase
-                    .is_active()
+                    .is_session_active()
                     .then_some(f::REPLAY_LOCKED_REASON),
             )
             .children(self.error.clone())

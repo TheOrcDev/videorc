@@ -271,7 +271,8 @@ pub fn package_manager_for_os_release(text: &str) -> PackageManager {
             "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
                 return PackageManager::Dnf;
             }
-            "arch" | "archlinux" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "omarchy" => {
+            "arch" | "archlinux" | "artix" | "manjaro" | "endeavouros" | "cachyos" | "garuda"
+            | "omarchy" => {
                 return PackageManager::Pacman;
             }
             _ => {}
@@ -286,6 +287,8 @@ pub fn install_command(manager: PackageManager) -> Option<&'static str> {
         PackageManager::Apt => Some("sudo apt install v4l2loopback-dkms"),
         // The package lives in RPM Fusion free; the message says so.
         PackageManager::Dnf => Some("sudo dnf install v4l2loopback"),
+        // On Artix Linux, v4l2loopback-dkms comes from Arch's [extra]
+        // repository (via artix-archlinux-support).
         PackageManager::Pacman => Some("sudo pacman -S v4l2loopback-dkms"),
         PackageManager::Unknown => None,
     }
@@ -1127,6 +1130,10 @@ mod tests {
         );
         assert_eq!(
             package_manager_for_os_release("ID=manjaro\nID_LIKE=arch\n"),
+            PackageManager::Pacman
+        );
+        assert_eq!(
+            package_manager_for_os_release("ID=artix\n"),
             PackageManager::Pacman
         );
         assert_eq!(

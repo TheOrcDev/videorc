@@ -4,6 +4,7 @@
 //! paths) are checked on the snapshot and the effects.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -27,7 +28,8 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendConnection, BackendHealth,
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
-    RecordingState, RecordingStatus, Scene, SessionStopParams, StartSessionParams, ToolStatus,
+    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStopParams, StartSessionParams,
+    ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -38,6 +40,8 @@ struct Script {
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
     settings_set_fails: bool,
+    /// Every `ui.settings.set` the Studio sent, in order.
+    settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
     start_gate: Option<Arc<Semaphore>>,
     /// `session.stop` waits for a permit here when set.
@@ -61,6 +65,8 @@ struct Script {
     /// S1.6b: the device ids `devices.list` answers (the default: a camera
     /// and a display).
     device_ids: Option<Vec<String>>,
+    /// The bootstrap's `preview.camera.status` answer, when scripted.
+    preview_camera_status: Option<Value>,
     /// S1.6b part 3b: every scene commit (`scene.layout.apply_*`), with its
     /// params, and the revision the backend's scene is on.
     layout_commits: Vec<(String, Value)>,
@@ -130,6 +136,9 @@ struct Script {
     /// connected).
     cohost: Option<Value>,
     entitlements: Option<Value>,
+    /// The store was never filled from Electron's `localStorage`
+    /// (`localStorageMigrated: false`); every other test's store was.
+    local_storage_unmigrated: bool,
 }
 
 struct Scripted {
@@ -208,6 +217,15 @@ impl StudioBackend for Scripted {
         Ok(next.unwrap_or_else(|| status(RecordingState::Idle, None)))
     }
 
+    async fn telemetry_read(&self, method: &'static str) -> Result<Value, RpcError> {
+        if method == "preview.camera.status"
+            && let Some(status) = self.script.lock().unwrap().preview_camera_status.clone()
+        {
+            return Ok(status);
+        }
+        Err(RpcError::not_connected(method))
+    }
+
     async fn scene(&self) -> Result<Scene, RpcError> {
         self.note("scene.get");
         Ok(scene())
@@ -222,7 +240,7 @@ impl StudioBackend for Scripted {
         Ok(UiSettingsSnapshot {
             entries: script.settings.clone(),
             revision: script.revision,
-            local_storage_migrated: true,
+            local_storage_migrated: !script.local_storage_unmigrated,
         })
     }
 
@@ -232,6 +250,7 @@ impl StudioBackend for Scripted {
     ) -> Result<UiSettingsChange, RpcError> {
         self.note("ui.settings.set");
         let mut script = self.script.lock().unwrap();
+        script.settings_sent.push(params.clone());
         if script.settings_set_fails {
             return Err(RpcError::new(
                 "ui.settings.set",
@@ -239,16 +258,26 @@ impl StudioBackend for Scripted {
                 "That setting is too large to store.",
             ));
         }
-        for (key, value) in &params.put {
+        // The engine's `ifAbsent` keeps what it holds and answers only what
+        // landed; `localStorageMigrated` marks the store filled.
+        let mut put = BTreeMap::new();
+        for (key, value) in params.put {
+            if params.if_absent && script.settings.contains_key(&key) {
+                continue;
+            }
             script.settings.insert(key.clone(), value.clone());
+            put.insert(key, value);
         }
         for key in &params.delete {
             script.settings.remove(key);
         }
+        if params.local_storage_migrated {
+            script.local_storage_unmigrated = false;
+        }
         script.revision += 1;
         Ok(UiSettingsChange {
             revision: script.revision,
-            put: params.put,
+            put,
             delete: params.delete,
             writer: params.writer,
         })
@@ -852,6 +881,7 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     assert!(after.bootstrapped);
     assert_eq!(after.session.phase, SessionPhase::Idle);
     assert!(after.sources.devices_known);
+    assert!(after.sources.working_sources_reconciled);
     assert_eq!(after.sources.devices.devices.len(), 2);
     assert!(after.sources.scene.is_some());
     assert_eq!(after.health.tone(), HealthTone::Ok);
@@ -892,7 +922,429 @@ async fn the_bootstrap_reads_everything_in_one_go() {
     );
     assert!(!closed.bootstrapped);
     assert!(!closed.sources.devices_known);
+    assert!(!closed.sources.working_sources_reconciled);
     assert_eq!(closed.health.tone(), HealthTone::Unknown);
+}
+
+/// W131: an Electron release before 0.38 kept the scenes and theme only in
+/// its `localStorage`, and its migration into the store copies a key only
+/// when the store has none. So while the store is unmigrated and that
+/// folder is there, nothing is stored (the default scene library, a theme
+/// change, a journal for the next run) and a notice says so once; with the
+/// store migrated, or no Electron folder, writes land as before.
+#[tokio::test]
+async fn settings_writes_stay_in_memory_while_electron_local_storage_waits_to_migrate() {
+    for (migrated, electron_folder, held) in [
+        (false, true, true),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let case = format!("migrated {migrated}, Electron folder {electron_folder}");
+        let profile = tempfile::tempdir().unwrap();
+        let local_storage = profile.path().join("Local Storage").join("leveldb");
+        if electron_folder {
+            std::fs::create_dir_all(&local_storage).unwrap();
+        }
+        let journal = profile.path().join("ui-settings-journal.json");
+        let backend = Scripted::new();
+        backend.with(|script| script.local_storage_unmigrated = !migrated);
+        let studio = Arc::new(Studio::new(
+            backend.clone(),
+            StudioConfig {
+                logger: Logger::silent(),
+                writer_id: WRITER.to_string(),
+                settings_journal: Some(journal.clone()),
+                electron_local_storage: Some(local_storage),
+                ..StudioConfig::default()
+            },
+        ));
+        let mut notices = studio.notices();
+
+        studio.handle_event(ready()).await;
+        let after = studio.snapshot();
+        assert!(after.bootstrapped, "{case}");
+        assert!(after.scenes.loaded, "{case}: the library is there to use");
+        studio
+            .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+                keys::THEME,
+                "light",
+            )])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {}", error.message));
+        assert_eq!(
+            studio.snapshot().settings.theme.as_deref(),
+            Some("light"),
+            "{case}: the change applies in this run"
+        );
+
+        let stored = backend.script.lock().unwrap().settings.clone();
+        let shown: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok())
+            .filter_map(|command| command.notice().cloned())
+            .filter(|notice| {
+                notice.id.as_deref() == Some(videorc_app_core::notices::ids::EARLIER_SETTINGS)
+            })
+            .collect();
+        if held {
+            assert_eq!(backend.count("ui.settings.set"), 0, "{case}");
+            assert!(stored.is_empty(), "{case}: the store keeps nothing");
+            assert!(!journal.exists(), "{case}: nothing waits for the next run");
+            assert_eq!(shown.len(), 1, "{case}: said once");
+        } else {
+            assert!(backend.count("ui.settings.set") > 0, "{case}");
+            assert!(stored.contains_key(keys::SCENES), "{case}");
+            assert_eq!(
+                stored.get(keys::THEME),
+                Some(&Value::String("light".to_string())),
+                "{case}"
+            );
+            assert!(shown.is_empty(), "{case}");
+        }
+    }
+}
+
+/// The real Electron 0.37.1 `localStorage` folder (fixture data only) in a
+/// profile's `Local Storage/leveldb`, with `damage` done to the copy.
+fn electron_0371_profile(damage: impl Fn(&Path)) -> (tempfile::TempDir, PathBuf) {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/electron-0371-local-storage");
+    let profile = tempfile::tempdir().unwrap();
+    let folder = profile.path().join("Local Storage").join("leveldb");
+    std::fs::create_dir_all(&folder).unwrap();
+    for entry in std::fs::read_dir(&fixture).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+    }
+    damage(&folder);
+    (profile, folder)
+}
+
+fn folder_bytes(folder: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+fn earlier_settings_notices(
+    notices: &mut broadcast::Receiver<videorc_app_core::notices::NoticeCommand>,
+) -> usize {
+    std::iter::from_fn(|| notices.try_recv().ok())
+        .filter_map(|command| command.notice().cloned())
+        .filter(|notice| {
+            notice.id.as_deref() == Some(videorc_app_core::notices::ids::EARLIER_SETTINGS)
+        })
+        .count()
+}
+
+fn electron_studio(
+    backend: &Arc<Scripted>,
+    profile: &Path,
+    folder: PathBuf,
+    logger: &Logger,
+) -> Arc<Studio<Scripted>> {
+    Arc::new(Studio::new(
+        backend.clone(),
+        StudioConfig {
+            logger: logger.clone(),
+            writer_id: WRITER.to_string(),
+            settings_journal: Some(profile.join("ui-settings-journal.json")),
+            electron_local_storage: Some(folder),
+            ..StudioConfig::default()
+        },
+    ))
+}
+
+/// W133: a profile only Electron 0.37.1 used. Before the Studio reads its
+/// scenes it runs Electron's one-time migration itself: the folder is only
+/// read, the keys the store lacks are copied (`ifAbsent`, so a key the
+/// store holds stays), the store is marked migrated, and the Studio opens on
+/// the user's 5 scenes (one named with an emoji, stored as UTF-16) and light
+/// theme, with no notice and writes landing as usual.
+#[tokio::test]
+async fn electron_local_storage_is_carried_over_before_the_scenes_are_read() {
+    let (profile, folder) = electron_0371_profile(|_| {});
+    let before = folder_bytes(&folder);
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.local_storage_unmigrated = true;
+        script.settings.insert(
+            "videorc.whatsNewLastSeenVersion".to_string(),
+            json!("0.38.0"),
+        );
+    });
+    let logger = Logger::silent();
+    let studio = electron_studio(&backend, profile.path(), folder.clone(), &logger);
+    let mut notices = studio.notices();
+
+    studio.handle_event(ready()).await;
+    let after = studio.snapshot();
+    assert!(after.bootstrapped && after.scenes.loaded);
+    assert_eq!(
+        after
+            .scenes
+            .scenes
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Screen + camera",
+            "Screen only",
+            "Camera only",
+            "Side by side",
+            "Crossover scene 🎬"
+        ]
+    );
+    assert_eq!(after.settings.theme.as_deref(), Some("light"));
+    {
+        let script = backend.script.lock().unwrap();
+        assert!(!script.local_storage_unmigrated, "marked migrated");
+        assert_eq!(
+            script.settings.get("videorc.whatsNewLastSeenVersion"),
+            Some(&json!("0.38.0")),
+            "the store's own value stays"
+        );
+        assert_eq!(script.settings.len(), 9);
+        let import = &script.settings_sent[0];
+        assert!(import.if_absent && import.local_storage_migrated);
+        assert_eq!(
+            import.put.len(),
+            8,
+            "every key the store lacked, in one batch"
+        );
+        assert_eq!(import.writer.as_deref(), Some(WRITER));
+        let scenes = script.settings[keys::SCENES].as_str().unwrap();
+        assert!(scenes.contains("Crossover scene 🎬"), "{scenes}");
+        assert_eq!(script.settings[keys::THEME], json!("light"));
+        assert!(
+            script.settings_sent[1..]
+                .iter()
+                .all(|sent| !sent.put.contains_key(keys::SCENES)
+                    && !sent.put.contains_key(keys::THEME)),
+            "the Studio's own writes after it (the capture config) leave them"
+        );
+    }
+    assert_eq!(earlier_settings_notices(&mut notices), 0);
+    assert!(
+        logger.recent().iter().any(|line| line
+            .message
+            .contains("carried over Electron's settings: 8 of 9")),
+        "{:?}",
+        logger.recent()
+    );
+
+    studio
+        .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+            keys::THEME,
+            "dark",
+        )])
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(
+        backend.script.lock().unwrap().settings.get(keys::THEME),
+        Some(&json!("dark")),
+        "the hold is lifted"
+    );
+    assert_eq!(
+        before,
+        folder_bytes(&folder),
+        "Electron's folder is only read"
+    );
+}
+
+/// W133: a migration that cannot finish (the store refuses a batch, a key
+/// past the store's limits, a damaged table) leaves the store unmarked, so
+/// the hold stays: writes stay in memory, the notice shows once, and the
+/// log says why. What did copy is shown this run.
+#[tokio::test]
+async fn a_migration_that_cannot_finish_stays_held_and_says_why() {
+    let flip_table = |folder: &Path| {
+        let path = folder.join("000005.ldb");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[200] ^= 0x20;
+        std::fs::write(&path, bytes).unwrap();
+    };
+    let huge_key = |folder: &Path| {
+        // The fixture's database with one more key, a value past the
+        // store's 8 MiB limit (rewritten by rusty-leveldb).
+        use rusty_leveldb::env::Env;
+        let env: std::rc::Rc<Box<dyn Env>> =
+            std::rc::Rc::new(Box::new(rusty_leveldb::MemEnv::new()));
+        let root = Path::new("/db");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let mut file = env
+                .open_writable_file(&root.join(entry.file_name()))
+                .unwrap();
+            std::io::Write::write_all(&mut file, &std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+        {
+            let options = rusty_leveldb::Options {
+                env: std::rc::Rc::clone(&env),
+                create_if_missing: false,
+                ..rusty_leveldb::Options::default()
+            };
+            let mut db = rusty_leveldb::DB::open(root, options).unwrap();
+            let latin1 =
+                |text: &str| -> Vec<u8> { std::iter::once(1).chain(text.bytes()).collect() };
+            db.put(
+                b"_file://\x00\x01videorc.huge",
+                &latin1(&"x".repeat(8 * 1024 * 1024 + 1)),
+            )
+            .unwrap();
+            db.close().unwrap();
+        }
+        for entry in std::fs::read_dir(folder).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        for name in env.children(root).unwrap() {
+            let name = name.file_name().unwrap().to_owned();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut env.open_sequential_file(&root.join(&name)).unwrap(),
+                &mut bytes,
+            )
+            .unwrap();
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+    };
+    type Damage<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Damage, bool, &str); 3] = [
+        (
+            "the store refuses",
+            &|_| {},
+            true,
+            "the store refused a batch after 0 keys",
+        ),
+        (
+            "a key past the limits",
+            &huge_key,
+            false,
+            "videorc.huge: the value is",
+        ),
+        (
+            "a damaged table",
+            &flip_table,
+            false,
+            "\"000005.ldb\" is damaged",
+        ),
+    ];
+    for (case, damage, refuse, why) in cases {
+        let (profile, folder) = electron_0371_profile(damage);
+        let before = folder_bytes(&folder);
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.local_storage_unmigrated = true;
+            script.settings_set_fails = refuse;
+        });
+        let logger = Logger::silent();
+        let studio = electron_studio(&backend, profile.path(), folder.clone(), &logger);
+        let mut notices = studio.notices();
+
+        studio.handle_event(ready()).await;
+        let after = studio.snapshot();
+        assert!(after.bootstrapped && after.scenes.loaded, "{case}");
+        assert!(
+            backend.script.lock().unwrap().local_storage_unmigrated,
+            "{case}: never marked"
+        );
+        assert_eq!(earlier_settings_notices(&mut notices), 1, "{case}");
+        assert!(
+            logger.recent().iter().any(|line| {
+                line.message.contains("were not carried over") && line.message.contains(why)
+            }),
+            "{case}: {:?}",
+            logger.recent()
+        );
+        let copied = backend.script.lock().unwrap().settings.clone();
+        if case == "a key past the limits" {
+            assert_eq!(copied.len(), 9, "{case}: every other key copied");
+            assert_eq!(
+                after.settings.theme.as_deref(),
+                Some("light"),
+                "{case}: what copied shows"
+            );
+            assert!(
+                after
+                    .scenes
+                    .scenes
+                    .iter()
+                    .any(|scene| scene.name == "Crossover scene 🎬"),
+                "{case}"
+            );
+        } else {
+            assert!(copied.is_empty(), "{case}");
+        }
+
+        let sends = backend.count("ui.settings.set");
+        studio
+            .write_settings(vec![videorc_app_core::studio::SettingWrite::text(
+                keys::THEME,
+                "dark",
+            )])
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {}", error.message));
+        assert_eq!(backend.count("ui.settings.set"), sends, "{case}: held");
+        assert_eq!(before, folder_bytes(&folder), "{case}: only read");
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_reconciles_working_sources_while_platform_accounts_are_pending() {
+    let backend = Scripted::new();
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.livestream_held = Some(("platformAccounts.list".to_string(), gate.clone()));
+    });
+    let studio = new_studio(&backend);
+    let bootstrap = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.handle_event(ready()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !backend.script.lock().unwrap().held_reached {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bootstrap reaches the unanswered platform accounts read");
+
+    let while_pending = studio.snapshot();
+    gate.add_permits(1);
+    bootstrap.await.expect("bootstrap finishes");
+    assert!(
+        while_pending.sources.working_sources_reconciled,
+        "Preview can commit a scene while platform accounts are still pending"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_keeps_the_selected_disconnected_camera() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:2".to_string(),
+            "screen:screencapturekit:1".to_string(),
+        ]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+        script.preview_camera_status =
+            Some(json!({"state": "disconnected", "cameraId": "camera:1"}));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let after = studio.snapshot();
+    assert!(after.sources.working_sources_reconciled);
+    assert_eq!(
+        after.settings.capture_doc["sources"]["cameraId"],
+        "camera:1"
+    );
 }
 
 #[tokio::test]
@@ -1629,6 +2081,92 @@ async fn settings_write_through_skip_their_own_echo_and_a_failed_send_waits() {
     studio.delete_setting(keys::THEME).await.unwrap();
     assert_eq!(studio.snapshot().settings.theme, None);
     assert_eq!(studio.setting(keys::THEME), None);
+}
+
+// --- P403: Refresh asks a Linux portal share again ---
+
+/// A screen pick as the Sources page saves it, with a layout that draws it.
+fn capture_config_with_screen(screen_id: &str) -> Value {
+    json!({
+        "sources": {"screenId": screen_id},
+        "layout": {"layoutPreset": "screen-only"},
+        "video": {"preset": "custom", "width": 1280, "height": 720, "fps": 30, "bitrateKbps": 6000},
+        "recordEnabled": true
+    })
+}
+
+fn portal_screen_status(state: &str) -> BackendEvent {
+    BackendEvent::Untyped {
+        event: "preview.screen.status".to_string(),
+        payload: json!({"state": state, "source": "screen"}),
+    }
+}
+
+#[tokio::test]
+async fn refresh_asks_a_portal_share_again_only_when_it_ended_without_a_share() {
+    let backend = Scripted::new();
+    // Linux lists the portal's screen (and no native one) beside the cameras.
+    backend.script.lock().unwrap().device_ids = Some(
+        ["camera:1", "screen:portal:monitor"]
+            .map(String::from)
+            .to_vec(),
+    );
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(
+            keys::CAPTURE_CONFIG,
+            &capture_config_with_screen("screen:portal:monitor"),
+        )
+        .await
+        .unwrap();
+    let before = backend.count("preview.screen.start");
+
+    // The dialog closed without a share: Refresh starts the share again.
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), before + 1);
+    {
+        let script = backend.script.lock().unwrap();
+        let asked = script.screen_starts.last().expect("a screen start");
+        assert_eq!(
+            asked.sources.screen_id.as_deref(),
+            Some("screen:portal:monitor")
+        );
+    }
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "screen-pick");
+
+    // Live or still waiting on its dialog: Refresh reads the devices only.
+    for state in ["live", "starting"] {
+        studio.handle_event(portal_screen_status(state)).await;
+        let count = backend.count("preview.screen.start");
+        studio.refresh_sources().await.unwrap();
+        assert_eq!(backend.count("preview.screen.start"), count, "{state}");
+    }
+
+    // A screen that isn't a portal's is never asked again by Refresh.
+    backend.script.lock().unwrap().device_ids = Some(
+        ["camera:1", "screen:screencapturekit:1"]
+            .map(String::from)
+            .to_vec(),
+    );
+    studio.refresh_sources().await.unwrap();
+    studio
+        .put_setting(
+            keys::CAPTURE_CONFIG,
+            &capture_config_with_screen("screen:screencapturekit:1"),
+        )
+        .await
+        .unwrap();
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    let count = backend.count("preview.screen.start");
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), count);
 }
 
 // --- S2.6c: Hide from stream through the backend's capture filter ---
@@ -3218,6 +3756,113 @@ async fn a_capture_config_write_reaches_the_running_session() {
     assert_eq!(sent[0].system_audio_enabled, Some(on));
 }
 
+/// A connected Studio whose drive runs, for recordings it did not start (a
+/// smoke's `session.start` on the backend), heard through their status.
+async fn driven_studio(backend: &Arc<Scripted>) -> Arc<Studio<Scripted>> {
+    let studio = new_studio(backend);
+    let (keep_open, events) = broadcast::channel::<BackendEvent>(16);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move {
+            let _keep_open = keep_open;
+            studio.drive(events).await;
+        }
+    });
+    studio.handle_event(ready()).await;
+    studio
+}
+
+/// The backend says `session_id` records (the Studio adopts it), or that
+/// nothing does (its sync ends).
+async fn recording_status_is(studio: &Studio<Scripted>, session_id: Option<&str>) {
+    let state = if session_id.is_some() {
+        RecordingState::Recording
+    } else {
+        RecordingState::Idle
+    };
+    studio
+        .handle_event(BackendEvent::RecordingStatus(Box::new(status(
+            state, session_id,
+        ))))
+        .await;
+}
+
+/// Without the hold, the adopted session gets the capture config's audio:
+/// the update `smoke:rnnoise` must keep from repairing its startup probe.
+#[tokio::test]
+async fn an_adopted_recording_hears_the_capture_configs_audio() {
+    let backend = Scripted::new();
+    backend.with(|script| script.audio_answers.push_back(None));
+    let studio = driven_studio(&backend).await;
+    recording_status_is(&studio, Some("s9")).await;
+    eventually("the sync tells the adopted session", || {
+        backend.count("audio.processing.update") == 1
+    })
+    .await;
+    assert_eq!(
+        backend.script.lock().unwrap().audio_updates[0].session_id,
+        "s9"
+    );
+}
+
+/// The hold keeps that request and every later one: the session hears
+/// nothing from the app until it ends, and the hold reports what it kept.
+/// The stuck queue is that session's only: the next session's sync starts
+/// fresh, under a fresh hold and after the hold is off.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_rnnoise_smokes_hold_keeps_the_syncs_requests_from_the_session() {
+    let backend = Scripted::new();
+    let studio = driven_studio(&backend).await;
+    studio.hold_live_audio(true);
+    recording_status_is(&studio, Some("s9")).await;
+    eventually("the hold keeps the adopted session's update", || {
+        studio.live_audio_hold().1.len() == 1
+    })
+    .await;
+    let (held, kept) = studio.live_audio_hold();
+    assert!(held);
+    assert_eq!(kept[0].session_id, "s9");
+
+    // A later control change waits behind the kept request.
+    studio.set_microphone_gain(6.0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(backend.count("audio.processing.update"), 0);
+    assert_eq!(studio.live_audio_hold().1.len(), 1);
+
+    // Releasing never resends what was kept; a fresh hold starts empty.
+    studio.hold_live_audio(false);
+    assert_eq!(studio.live_audio_hold(), (false, Vec::new()));
+    studio.hold_live_audio(true);
+    assert_eq!(studio.live_audio_hold(), (true, Vec::new()));
+    assert_eq!(backend.count("audio.processing.update"), 0);
+
+    // s9 ends; s10 starts under the fresh hold: its sync drains again, and
+    // the hold keeps its request (s9's stuck one never blocks it).
+    recording_status_is(&studio, None).await;
+    recording_status_is(&studio, Some("s10")).await;
+    eventually("the fresh hold keeps the next session's update", || {
+        studio.live_audio_hold().1.len() == 1
+    })
+    .await;
+    assert_eq!(studio.live_audio_hold().1[0].session_id, "s10");
+    assert_eq!(backend.count("audio.processing.update"), 0);
+
+    // s10 ends; with the hold off, s11 hears the capture config's audio.
+    recording_status_is(&studio, None).await;
+    studio.hold_live_audio(false);
+    backend.with(|script| script.audio_answers.push_back(None));
+    recording_status_is(&studio, Some("s11")).await;
+    eventually("the next session is told once the hold is off", || {
+        backend.count("audio.processing.update") == 1
+    })
+    .await;
+    let sent = backend.script.lock().unwrap().audio_updates.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].session_id, "s11");
+    assert_eq!(sent[0].microphone_gain_db, 6.0, "the gain set during s9");
+}
+
 // S1.6b part 3c: the start races (#1643), apply-after-proof and the failure
 // reconciliation, the switch's progress (#1275), the manual-apply
 // listeners.
@@ -3562,6 +4207,82 @@ async fn the_ring_starts_with_the_working_background() {
     assert_eq!(sent.asset_id, "live-silk-satin");
     assert_eq!(sent.visibility_percent, 20.0);
     assert!(sent.live.is_some(), "the live background rides along");
+}
+
+/// Laptop report 2026-12-10: at launch the idle commit landed before the
+/// working camera, the ring started with that committed scene ("camera
+/// layers: none" with the camera selected and live), and the camera stayed
+/// out of the picture until a scene switch: the idle reloads that would
+/// bring it are refused while the ring runs. The ring reloads the scene
+/// first and sends the new commit, which holds the camera.
+#[tokio::test]
+async fn the_ring_reloads_a_committed_scene_that_left_out_its_camera() {
+    let (backend, studio, _) = clips_studio(capture_config_with_camera()).await;
+    let background = json!({
+        "assetId": "live-silk-satin",
+        "managedAssetPath": "videorc-asset://background/live-silk-satin.webp",
+        "fit": "fill",
+        "scale": 100,
+        "offsetX": 0,
+        "offsetY": 0,
+        "blurPx": 0,
+        "dimPercent": 0,
+        "saturationPercent": 100,
+        "vignettePercent": 0,
+        "visibilityPercent": 20
+    });
+    // The reload's commit: the fixture's screen, the selected camera and the
+    // working background.
+    let mut reloaded = serde_json::to_value(scene()).unwrap();
+    let mut camera = reloaded["sources"][0].clone();
+    camera["id"] = json!("source:camera");
+    camera["name"] = json!("Camera");
+    camera["kind"] = json!("camera");
+    camera["deviceId"] = json!("camera:1");
+    reloaded["sources"].as_array_mut().unwrap().push(camera);
+    reloaded["background"] = background.clone();
+    backend.with(|script| {
+        script.scene_load = Some(json!({"sceneRevision": 99, "scene": reloaded}));
+    });
+    assert!(studio.set_working_background(Some(&background)).await);
+    settled(&studio).await;
+    // The committed copy has the screen only (the fixture's scene).
+    let committed = studio.snapshot().sources.scene.expect("a committed scene");
+    assert!(
+        committed
+            .sources
+            .iter()
+            .all(|source| source.kind != SceneSourceKind::Camera),
+        "the stale commit holds no camera"
+    );
+    for _ in 0..40 {
+        if backend.count("session.start") > 0 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(backend.count("session.start"), 1);
+    let script = backend.script.lock().unwrap();
+    assert!(
+        !script.scene_loads.is_empty(),
+        "the stale scene is reloaded before the ring starts"
+    );
+    let sent = script.started_with[0]
+        .scene
+        .as_ref()
+        .expect("the ring's start carries the scene");
+    assert!(
+        sent.sources
+            .iter()
+            .any(|source| source.kind == SceneSourceKind::Camera
+                && source.device_id.as_deref() == Some("camera:1")),
+        "the ring starts with the selected camera"
+    );
+    assert!(
+        sent.background.is_some(),
+        "and keeps the working background"
+    );
 }
 
 /// L6's preview-check-invisible on c54b5bb6d: with no screen preview
@@ -6703,4 +7424,406 @@ async fn a_captions_skip_lasts_the_session_it_started_and_ends_with_it() {
     studio.set_captions_suppressed_for_session(true);
     studio.cancel_go_live().await;
     assert!(!studio.snapshot().captions_suppressed_for_session);
+}
+
+/// P833 (plan 088 S6): a host that can't encode the recording and the stream
+/// apart goes live on one shared encode instead of refusing. The rejected
+/// split is planned again at the destinations' profile, the recording
+/// follows it for this session (saved Output untouched), and `session.start`
+/// carries that profile.
+#[tokio::test]
+async fn a_rejected_split_goes_live_on_one_shared_encode_at_the_streams_profile() {
+    let mut config = capture_config_with_twitch();
+    config["streamEnabled"] = json!(true);
+    config["sources"] = capture_config_with_camera()["sources"].clone();
+    config["streaming"]["defaultOutputPreset"] = json!("stream-safe-1080p30");
+    config["video"] = json!({
+        "preset": "tutorial-1440p30", "width": 2560, "height": 1440, "fps": 30, "bitrateKbps": 8000
+    });
+    let (backend, studio) = scenes_studio(config).await;
+    let preflight = json!({
+        "valid": true,
+        "destinations": [{
+            "targetId": "twitch", "platform": "twitch", "label": "Twitch",
+            "authMode": "manual-rtmp", "ready": true, "message": "",
+            "chatRead": "unavailable", "chatWrite": "unavailable", "chatMessage": "",
+        }],
+        "issues": [],
+    });
+    let video = |w: u32, h: u32, kbps: u32, preset: &str| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    backend.with(|script| {
+        let probes = script
+            .livestream
+            .entry("stream.output.topology.probe".to_string())
+            .or_default();
+        // The split the plan asks for first: the raw-frame bridge has no
+        // second encoder.
+        probes.push_back(Ok(json!({
+            "streamProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "recordingProfile": video(2560, 1440, 8000, "tutorial-1440p30"),
+            "outputRoles": ["recording", "stream"],
+            "effectiveBridgeOutput": "raw-yuv420p",
+            "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "passed",
+        })));
+        // One shared encode at the stream's profile holds.
+        probes.push_back(Ok(json!({
+            "streamProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "recordingProfile": video(1920, 1080, 6000, "stream-safe-1080p30"),
+            "outputRoles": ["shared"],
+            "effectiveBridgeOutput": "raw-yuv420p",
+            "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "passed",
+        })));
+        let validate = script
+            .livestream
+            .entry("streamTargets.confirmation.validate".to_string())
+            .or_default();
+        validate.push_back(Ok(preflight.clone()));
+        validate.push_back(Ok(preflight.clone()));
+    });
+
+    studio.open_go_live().await;
+    let state = studio.go_live_now();
+    assert!(
+        state.open,
+        "the dialog opens instead of refusing: {state:?}"
+    );
+    let output = state.session_output.clone().expect("a settled output");
+    assert_eq!(output.reason, None);
+    let shared = output
+        .shared_fallback
+        .clone()
+        .expect("the recording follows");
+    assert_eq!(
+        (shared.width, shared.height, shared.bitrate_kbps),
+        (1920, 1080, 6000)
+    );
+
+    studio.confirm_go_live().await;
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 1, "one start");
+    let recording = &started[0].output.video;
+    assert_eq!(
+        (recording.width, recording.height, recording.bitrate_kbps),
+        (1920, 1080, 6000),
+        "the recording rides the stream's one encode"
+    );
+    // Asked twice in all: the split, then the shared plan (remembered for
+    // the confirm's settle).
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "stream.output.topology.probe")
+            .count(),
+        2
+    );
+    // The saved Output is untouched.
+    assert_eq!(studio.snapshot().settings.capture.video.height, 1440);
+}
+
+/// P833 (plan 090 D2): a CPU compositor with no measured room for the
+/// untouched default steps the stream down. The second check asks at the
+/// stepped profile, the platforms are prepared and `session.start` records
+/// and streams at it, the notice says so, and a Retry after a refused start
+/// sends that same stepped profile (never the saved Output).
+#[tokio::test]
+async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it() {
+    use videorc_app_core::livestream::golive::Preflight;
+
+    let mut config = capture_config_with_twitch();
+    config["streamEnabled"] = json!(true);
+    config["sources"] = capture_config_with_camera()["sources"].clone();
+    // The shipped default, never picked: a headroom step-down may move it.
+    config["streaming"]["defaultOutputPreset"] = json!("tutorial-1080p30");
+    config["video"] = json!({
+        "preset": "tutorial-1080p30", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000
+    });
+    let (backend, studio) = scenes_studio(config).await;
+    let video = |preset: &str, w: u32, h: u32, kbps: u32| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    // The check measured a CPU compositor that held 1080p30 as a Record,
+    // with no rung of the room going live needs.
+    let performance = serde_json::from_value(json!({
+        "running": false, "stale": false,
+        "result": {
+            "capabilityKey": "performance-check-v2:test", "checkedAt": "2026-12-03T00:00:00Z",
+            "appVersion": "0.0.0", "durationMs": 1, "belowFloor": false,
+            "recommended": video("tutorial-1080p30", 1920, 1080, 6000),
+            "rungs": [{ "video": video("tutorial-1080p30", 1920, 1080, 6000),
+                        "verdict": "passed", "compositorBackend": "cpu", "reasons": [] }],
+        },
+    }))
+    .unwrap();
+    studio.seed_go_live_for_smoke(Preflight::default(), None, None, None, Some(performance));
+    studio.cancel_go_live().await;
+
+    let preflight = json!({
+        "valid": true,
+        "destinations": [{
+            "targetId": "twitch", "platform": "twitch", "label": "Twitch",
+            "authMode": "manual-rtmp", "ready": true, "message": "",
+            "chatRead": "unavailable", "chatWrite": "unavailable", "chatMessage": "",
+        }],
+        "issues": [],
+    });
+    let shared = |profile: Value| {
+        json!({
+            "streamProfile": profile, "recordingProfile": profile, "outputRoles": ["shared"],
+            "effectiveBridgeOutput": "nv12", "effectiveEncodeBackend": "video-toolbox",
+            "probeState": "not-required",
+        })
+    };
+    backend.with(|script| {
+        let probes = script
+            .livestream
+            .entry("stream.output.topology.probe".to_string())
+            .or_default();
+        probes.push_back(Ok(shared(video("tutorial-1080p30", 1920, 1080, 6000))));
+        probes.push_back(Ok(shared(video("tutorial-720p30", 1280, 720, 4000))));
+        let validate = script
+            .livestream
+            .entry("streamTargets.confirmation.validate".to_string())
+            .or_default();
+        validate.push_back(Ok(preflight.clone()));
+        validate.push_back(Ok(preflight.clone()));
+        // The first start is refused; the Retry goes.
+        script.start_answers.push_back(Err(RpcError::new(
+            "session.start",
+            "session-start-failed",
+            "The encoder didn't start.",
+        )));
+    });
+
+    studio.open_go_live().await;
+    let state = studio.go_live_now();
+    assert!(state.open, "{state:?}");
+    let stepped = state
+        .session_output
+        .as_ref()
+        .and_then(|output| output.stepped_down.clone())
+        .expect("a step-down");
+    assert_eq!((stepped.video.width, stepped.video.height), (1280, 720));
+    let probes: Vec<Value> = backend
+        .script
+        .lock()
+        .unwrap()
+        .livestream_calls
+        .iter()
+        .filter(|(method, _)| method == "stream.output.topology.probe")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(probes.len(), 2, "the saved request, then the stepped one");
+    assert_eq!(probes[1]["streamProfile"]["height"], json!(720));
+
+    let mut notices = studio.notices();
+    studio.confirm_go_live().await;
+    let titles = shown_titles(&mut notices);
+    assert!(
+        titles.iter().any(|t| t == "Streaming at 720p · 30 fps"),
+        "{titles:?}"
+    );
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 1);
+    let at_720 = |params: &videorc_protocol::StartSessionParams| {
+        let video = &params.output.video;
+        // The Studio's saved streaming also lists its default (off)
+        // destinations: the Twitch one is the one going live.
+        let streaming = serde_json::to_value(&params.streaming).unwrap();
+        let twitch = streaming["targets"]
+            .as_array()
+            .and_then(|targets| targets.iter().find(|t| t["id"] == "twitch"))
+            .cloned()
+            .expect("the Twitch destination");
+        (
+            (video.width, video.height, video.bitrate_kbps),
+            twitch["outputPreset"].clone(),
+            twitch["outputBitrateKbps"].clone(),
+        )
+    };
+    assert_eq!(
+        at_720(&started[0]),
+        ((1280, 720, 4000), json!("tutorial-720p30"), json!(4000)),
+        "the recording shares the stepped encode, the prepared target carries it"
+    );
+    let failure = studio.snapshot().session.start_failure.expect("refused");
+    assert_eq!(failure.kind, SessionStartFailureKind::Live);
+
+    // Retry re-runs the exact start: the stepped profile again.
+    assert_eq!(studio.retry_start().await, StartOutcome::Started);
+    let started = backend.script.lock().unwrap().started_with.clone();
+    assert_eq!(started.len(), 2);
+    assert_eq!(
+        at_720(&started[1]),
+        ((1280, 720, 4000), json!("tutorial-720p30"), json!(4000))
+    );
+    assert_eq!(
+        studio.snapshot().settings.capture.video.height,
+        1080,
+        "saved Output untouched"
+    );
+    // Two checks in all: the confirm's settle reused both answers.
+    assert_eq!(
+        livestream_methods(&backend)
+            .iter()
+            .filter(|method| *method == "stream.output.topology.probe")
+            .count(),
+        2
+    );
+}
+
+/// W175: the saved scene's captures, started by the Studio at launch on
+/// every platform (Electron's launch `refreshPreview`), with first-run
+/// setup closed and no pick made.
+async fn launch_studio(
+    config: Value,
+) -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(config.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    // Setup is open (or not yet decided) at launch.
+    let (workspace, surface) = tokio::sync::watch::channel(false);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.follow_launch_captures(surface, |shown| *shown).await }
+    });
+    (backend, studio, workspace)
+}
+
+/// Waits for `method` to have been sent `count` times, then a little more
+/// to catch an extra send.
+async fn sent_times(backend: &Scripted, method: &str, count: usize) {
+    for _ in 0..400 {
+        if backend.count(method) >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(backend.count(method), count, "{method}");
+}
+
+fn screen_and_camera() -> Value {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({"layoutPreset": "screen-camera"});
+    config
+}
+
+fn camera_status(status: DeviceStatus) -> BackendEvent {
+    let mut list = devices(&["camera:1", "screen:screencapturekit:1"]);
+    list.devices[0].status = status;
+    BackendEvent::DevicesChanged(Box::new(list))
+}
+
+#[tokio::test]
+async fn the_saved_scenes_camera_starts_at_launch_once_setup_closes() {
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    studio.handle_event(ready()).await;
+    assert!(studio.snapshot().sources.devices_known);
+    // Never under first-run setup.
+    sent_times(&backend, "preview.camera.start", 0).await;
+
+    workspace.send(true).unwrap();
+    sent_times(&backend, "preview.camera.start", 1).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    {
+        let script = backend.script.lock().unwrap();
+        let (_, params) = script.camera_requests.last().unwrap();
+        assert_eq!(params["sources"]["cameraId"], "camera:1");
+        assert_eq!(params["layout"]["layoutPreset"], "screen-camera");
+    }
+
+    // Once per connection: a device-list change with the camera still
+    // there starts nothing more.
+    studio
+        .handle_event(camera_status(DeviceStatus::Available))
+        .await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+
+    // The camera went away and came back (the reconcile restores the pick
+    // but starts nothing): it starts again, as Electron's device-list
+    // effect does.
+    studio
+        .handle_event(camera_status(DeviceStatus::Unavailable))
+        .await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+    assert_eq!(
+        studio.snapshot().settings.capture_doc["sources"]["wantedCameraId"],
+        "camera:1",
+        "the reconcile keeps the pick to restore"
+    );
+    studio
+        .handle_event(camera_status(DeviceStatus::Available))
+        .await;
+    sent_times(&backend, "preview.camera.start", 2).await;
+    // Both, as `refreshPreview` does (a running screen capture is reused).
+    sent_times(&backend, "preview.screen.start", 2).await;
+
+    // A new backend (a restart or an adopted one) holds no capture.
+    studio
+        .handle_event(BackendEvent::ConnectionClosed {
+            reason: "gone".to_string(),
+        })
+        .await;
+    sent_times(&backend, "preview.camera.start", 2).await;
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.camera.start", 3).await;
+    sent_times(&backend, "preview.screen.start", 3).await;
+}
+
+#[tokio::test]
+async fn a_screen_only_or_camera_off_scene_starts_no_camera_at_launch() {
+    let mut screen_only = capture_config_with_camera();
+    screen_only["layout"] = json!({"layoutPreset": "screen-only"});
+    let (backend, studio, workspace) = launch_studio(screen_only).await;
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    sent_times(&backend, "preview.camera.start", 0).await;
+
+    let mut camera_off = screen_and_camera();
+    camera_off["sources"] = json!({
+        "cameraOff": true, "cameraName": "",
+        "screenId": "screen:screencapturekit:1", "screenName": "screen:screencapturekit:1"
+    });
+    let (backend, studio, workspace) = launch_studio(camera_off).await;
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    sent_times(&backend, "preview.camera.start", 0).await;
+}
+
+#[tokio::test]
+async fn a_camera_pick_after_launch_is_not_started_again_by_the_launch() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:1".to_string(),
+            "camera:2".to_string(),
+            "screen:screencapturekit:1".to_string(),
+        ]);
+    });
+    workspace.send(true).unwrap();
+    studio.handle_event(ready()).await;
+    sent_times(&backend, "preview.camera.start", 1).await;
+
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .expect("the pick lands");
+    // The pick's own start, nothing from the launch.
+    sent_times(&backend, "preview.camera.start", 2).await;
+    sent_times(&backend, "preview.screen.start", 1).await;
+    let script = backend.script.lock().unwrap();
+    let (_, params) = script.camera_requests.last().unwrap();
+    assert_eq!(params["sources"]["cameraId"], "camera:2");
 }

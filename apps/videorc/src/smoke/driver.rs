@@ -22,6 +22,10 @@
 //!   move through `steps` samples to `to`, release — freeform stage gestures.
 //! - `ui-focus {…selector}`: the same pointer click so a row or field takes
 //!   the focus; answers once the tree says it is focused.
+//! - `ui-hover {…selector}` or `ui-hover {x, y}`: the pointer moved to the
+//!   element's centre (or the window point) with no button held, and left
+//!   there, so GPUI's hover delay shows its tooltip (a `tooltip` node the
+//!   next `ui-find {role: "tooltip"}` waits for).
 //! - `ui-type {…selector?, text, clear?}`: focuses the element (a click, then
 //!   a frame for its input handler) or keeps the focus, which must be on a
 //!   text field, and types each character as a keystroke; `clear` selects
@@ -30,9 +34,12 @@
 //!   into the focused element or the one named (no selector → whatever has
 //!   the focus). `meta` is ⌘ on macOS and the Windows or Super key elsewhere,
 //!   as GPUI's `platform` modifier is.
-//! - `ui-scroll {…selector?, dx?, dy?}`: a wheel scroll at the element's
-//!   centre (or the window's); positive `dy` reveals what is below, as a DOM
-//!   `deltaY` does.
+//! - `ui-modifiers {held}`: the modifier keys now held with no key pressed
+//!   (`["control"]` holds Ctrl, `[]` lets go), as a window hears Ctrl alone.
+//! - `ui-scroll {…selector?, dx?, dy?, repeat?}`: a wheel scroll at the
+//!   element's centre (or the window's); positive `dy` reveals what is below,
+//!   as a DOM `deltaY` does. `repeat` above 1 sends that many steps and times
+//!   each step's frame build (`frameMs`: percentiles and missed frames).
 //! - `ui-set-value {…selector, value}`: the field emptied and the value
 //!   typed (see the gaps).
 //! - `ui-appearance` and `ui-toast`: the shell's ([`super::ShellSmoke`]).
@@ -55,9 +62,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point, px,
-    size,
+    App, Capslock, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchPhase, Window, point, px, size,
 };
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
@@ -81,7 +88,9 @@ pub const UI_DRIVER_WINDOW_COMMANDS: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -166,9 +175,11 @@ fn window_of(request: &UiDriverRequest) -> UiWindow {
         | UiDriverRequest::Find { window, .. }
         | UiDriverRequest::Click { window, .. }
         | UiDriverRequest::Drag { window, .. }
+        | UiDriverRequest::Hover { window, .. }
         | UiDriverRequest::Focus { window, .. }
         | UiDriverRequest::Type { window, .. }
         | UiDriverRequest::Key { window, .. }
+        | UiDriverRequest::Modifiers { window, .. }
         | UiDriverRequest::Scroll { window, .. }
         | UiDriverRequest::SetValue { window, .. } => *window,
         UiDriverRequest::Appearance(_) | UiDriverRequest::Toast(_) => UiWindow::Main,
@@ -181,7 +192,9 @@ fn needs_accessibility_tree(request: &UiDriverRequest) -> bool {
     !matches!(
         request,
         UiDriverRequest::Click { point: Some(_), .. }
+            | UiDriverRequest::Hover { point: Some(_), .. }
             | UiDriverRequest::Drag { .. }
+            | UiDriverRequest::Modifiers { .. }
             | UiDriverRequest::Key { selector: None, .. }
     )
 }
@@ -198,17 +211,26 @@ fn dispatch_without_tree(
             point: Some((x, y)),
             button,
             modifiers,
+            click_count,
             ..
         } => {
             let held = modifiers_of(modifiers);
-            pointer_click(
+            pointer_clicks(
                 point(px(*x as f32), px(*y as f32)),
                 mouse_button(*button),
                 held,
+                *click_count,
                 window,
                 cx,
             );
             Some(json!({ "clicked": true, "x": x, "y": y }))
+        }
+        UiDriverRequest::Hover {
+            point: Some((x, y)),
+            ..
+        } => {
+            pointer_hover(point(px(*x as f32), px(*y as f32)), window, cx);
+            Some(json!({ "hovered": true, "x": x, "y": y }))
         }
         UiDriverRequest::Drag {
             from,
@@ -226,6 +248,19 @@ fn dispatch_without_tree(
                 "toX": to.0,
                 "toY": to.1,
                 "steps": steps,
+            }))
+        }
+        UiDriverRequest::Modifiers { held, .. } => {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers: modifiers_of(held),
+                    capslock: Capslock::default(),
+                }),
+                cx,
+            );
+            window.refresh();
+            Some(json!({
+                "held": held.iter().map(|modifier| modifier.as_str()).collect::<Vec<_>>(),
             }))
         }
         UiDriverRequest::Key {
@@ -370,6 +405,7 @@ fn look(
             via,
             button,
             modifiers,
+            click_count,
             ..
         } => {
             let held = modifiers_of(modifiers);
@@ -386,7 +422,14 @@ fn look(
             match via {
                 UiClickVia::Action => Err(NO_ACTIONS.into()),
                 UiClickVia::Pointer => {
-                    click_node_with_button(node, mouse_button(*button), held, window, cx)?;
+                    click_node_with_button(
+                        node,
+                        mouse_button(*button),
+                        held,
+                        *click_count,
+                        window,
+                        cx,
+                    )?;
                     Ok(Attempt::Done(json!({
                         "clicked": true,
                         "element": node.json(false, Some(0)),
@@ -394,8 +437,27 @@ fn look(
                 }
             }
         }
-        UiDriverRequest::Drag { .. } => {
-            unreachable!("coordinate drags are dispatched before the tree guard")
+        UiDriverRequest::Drag { .. } | UiDriverRequest::Modifiers { .. } => {
+            unreachable!("coordinate drags and held modifiers are dispatched before the tree guard")
+        }
+        UiDriverRequest::Hover { selector, .. } => {
+            let selector = selector.as_ref().expect("validated: selector or point");
+            let Some(node) = selector.find(tree) else {
+                return Ok(missing(selector));
+            };
+            let at = centre(node)?;
+            let viewport = window.viewport_size();
+            if at.x < px(0.) || at.y < px(0.) || at.x >= viewport.width || at.y >= viewport.height {
+                return Err(format!(
+                    "{} is outside the window; scroll it into view first.",
+                    describe_node(node)
+                ));
+            }
+            pointer_hover(at, window, cx);
+            Ok(Attempt::Done(json!({
+                "hovered": true,
+                "element": node.json(false, Some(0)),
+            })))
         }
         UiDriverRequest::Focus { selector, .. } => {
             let Some(node) = selector.find(tree) else {
@@ -462,7 +524,11 @@ fn look(
             })))
         }
         UiDriverRequest::Scroll {
-            selector, dx, dy, ..
+            selector,
+            dx,
+            dy,
+            repeat,
+            ..
         } => {
             let position = match selector {
                 Some(selector) => {
@@ -484,18 +550,30 @@ fn look(
             // centre leaves no row hovered (Electron's shooter sets
             // `scrollTop`; the gallery's shots compare to that).
             let pointer = window.mouse_position();
-            window.dispatch_event(
-                PlatformInput::Scroll(ScrollEvent {
-                    position,
-                    // A DOM `deltaY` above zero reveals what is below; GPUI's
-                    // wheel delta moves the content the other way.
-                    delta: ScrollDelta::Pixels(point(px(-*dx as f32), px(-*dy as f32))),
-                    modifiers: Modifiers::none(),
-                    touch_phase: TouchPhase::Moved,
-                    source: ScrollSource::Pointer,
-                }),
-                cx,
-            );
+            // `repeat` above 1: each wheel step's frame is built and timed
+            // (layout, prepaint and paint on the UI thread, not presented),
+            // which is what makes a long list stutter.
+            let mut frames = Vec::with_capacity(if *repeat > 1 { *repeat as usize } else { 0 });
+            for _ in 0..*repeat {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        // A DOM `deltaY` above zero reveals what is below; GPUI's
+                        // wheel delta moves the content the other way.
+                        delta: ScrollDelta::Pixels(point(px(-*dx as f32), px(-*dy as f32))),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+                if *repeat > 1 {
+                    window.refresh();
+                    let started = Instant::now();
+                    window.draw(cx).clear(cx);
+                    frames.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
                     position: pointer,
@@ -504,14 +582,39 @@ fn look(
                 }),
                 cx,
             );
-            Ok(Attempt::Done(
-                json!({ "scrolled": true, "dx": dx, "dy": dy }),
-            ))
+            let mut answer = json!({ "scrolled": true, "dx": dx, "dy": dy });
+            if *repeat > 1 {
+                answer["repeat"] = json!(repeat);
+                answer["frameMs"] = frame_stats(&mut frames);
+            }
+            Ok(Attempt::Done(answer))
         }
         UiDriverRequest::Appearance(_) | UiDriverRequest::Toast(_) => {
             unreachable!("the shell answers these")
         }
     }
+}
+
+/// A timed scroll's frame build times (ms): the percentiles, the slowest and
+/// how many missed a 120 Hz and a 60 Hz frame.
+fn frame_stats(frames: &mut [f64]) -> Value {
+    frames.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        let index = ((frames.len() as f64 - 1.0) * q).round() as usize;
+        frames.get(index).copied().unwrap_or(0.0)
+    };
+    let round = |ms: f64| (ms * 100.0).round() / 100.0;
+    let mean = frames.iter().sum::<f64>() / frames.len().max(1) as f64;
+    json!({
+        "count": frames.len(),
+        "mean": round(mean),
+        "p50": round(at(0.5)),
+        "p95": round(at(0.95)),
+        "p99": round(at(0.99)),
+        "max": round(frames.last().copied().unwrap_or(0.0)),
+        "over8_3": frames.iter().filter(|ms| **ms > 1000.0 / 120.0).count(),
+        "over16_7": frames.iter().filter(|ms| **ms > 1000.0 / 60.0).count(),
+    })
 }
 
 /// `ui-type` and `ui-set-value`: the target focused (a click, then the next
@@ -600,13 +703,14 @@ fn click_node(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    click_node_with_button(node, MouseButton::Left, modifiers, window, cx)
+    click_node_with_button(node, MouseButton::Left, modifiers, 1, window, cx)
 }
 
 fn click_node_with_button(
     node: &UiNode,
     button: MouseButton,
     modifiers: Modifiers,
+    click_count: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
@@ -629,16 +733,33 @@ fn click_node_with_button(
             f32::from(viewport.height),
         ));
     }
-    pointer_click(at, button, modifiers, window, cx);
+    pointer_clicks(at, button, modifiers, click_count, window, cx);
     Ok(())
 }
 
-/// A pointer move, press and release at `position`, through the window's own
-/// dispatch: what a mouse does.
-fn pointer_click(
+/// `count` presses in a row at `position`, numbered 1..=count as the OS
+/// numbers a double- or triple-click's presses (`click_count`).
+fn pointer_clicks(
     position: Point<gpui::Pixels>,
     button: MouseButton,
     modifiers: Modifiers,
+    count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for n in 1..=count.max(1) {
+        pointer_click_numbered(position, button, modifiers, n, window, cx);
+    }
+}
+
+/// A pointer move, press and release at `position`, through the window's own
+/// dispatch: what a mouse does. `click_count` numbers it within a run (1, or
+/// 2 for a double-click's second press).
+fn pointer_click_numbered(
+    position: Point<gpui::Pixels>,
+    button: MouseButton,
+    modifiers: Modifiers,
+    click_count: usize,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -655,7 +776,7 @@ fn pointer_click(
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
             first_mouse: false,
         }),
         cx,
@@ -672,7 +793,33 @@ fn pointer_click(
             button,
             position,
             modifiers,
-            click_count: 1,
+            click_count,
+        }),
+        cx,
+    );
+}
+
+/// The pointer moved to `position` with no button held, and a frame drawn so
+/// the hitboxes under it read as hovered: GPUI's tooltip timer starts from
+/// that move, and the pointer stays there until the next pointer command.
+fn pointer_hover(position: Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        }),
+        cx,
+    );
+    window.refresh();
+    window.draw(cx).clear(cx);
+    // The second move lands on the hitboxes the frame above built (a row
+    // that only became hoverable in it, as a tooltip trigger can).
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
         }),
         cx,
     );
@@ -917,8 +1064,95 @@ fn resize_main(width: f64, height: f64, cx: &mut App) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, IntoElement, Render, TestAppContext, WindowAppearance};
     use videorc_app_core::smoke::APP_WINDOW_COMMANDS;
     use videorc_app_core::smoke::security::UI_DRIVER_COMMAND_NAMES;
+
+    struct HealthTooltip;
+
+    impl Render for HealthTooltip {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            videorc_kit::tooltip("Open Health")(window, cx)
+        }
+    }
+
+    struct ReadOnlyRows;
+
+    impl Render for ReadOnlyRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui::ParentElement as _;
+            gpui::div()
+                .child(videorc_kit::navigable_row::NavigableRow::new(
+                    "captions-allowance",
+                    "Allowance",
+                    "1,234 min left this month",
+                ))
+                .child(
+                    videorc_kit::navigable_row::NavigableRow::with_control(
+                        "livestream",
+                        "Livestream",
+                        gpui::div().child("On air"),
+                    )
+                    .spoken_value("On air"),
+                )
+        }
+    }
+
+    /// P638: a NavigableRow with no `on_navigate` (read-only) still has a
+    /// node a screen reader reads, with the words the navigable row's
+    /// button says.
+    #[gpui::test]
+    fn a_read_only_navigable_row_is_named(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| ReadOnlyRows);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let tree = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&tree).unwrap();
+        let allowance = UiSelector::label("Allowance, 1,234 min left this month")
+            .find(&tree)
+            .expect("the read-only row is named with its words");
+        assert_eq!(allowance.role, "label");
+        let toned = UiSelector::label("Livestream, On air")
+            .find(&tree)
+            .expect("a composed value says its words after the label");
+        assert_eq!(toned.role, "group");
+    }
+
+    #[gpui::test]
+    fn a_kit_tooltip_is_named_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            cx.update(|cx| {
+                cx.set_global(videorc_kit::theme::AppearanceOverride(Some(appearance)));
+            });
+            let (_, window) = cx.add_window_view(|_, _| HealthTooltip);
+            window.update(|window, _| window.activate_a11y_in_process());
+            window.run_until_parked();
+            let tree = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+            let tree = parse_gpui_tree(&tree).unwrap();
+            let tooltip = UiSelector::label("Open Health")
+                .find(&tree)
+                .expect("the visible text names the tooltip");
+            assert_eq!(tooltip.role, "tooltip");
+        }
+    }
+
+    #[test]
+    fn a_timed_scroll_reports_percentiles_and_missed_frames() {
+        let mut frames: Vec<f64> = (1..=100).map(f64::from).collect();
+        frames.reverse();
+        let stats = frame_stats(&mut frames);
+        assert_eq!(stats["count"], 100);
+        assert_eq!(stats["p50"], 51.0);
+        assert_eq!(stats["p95"], 95.0);
+        assert_eq!(stats["max"], 100.0);
+        assert_eq!(stats["mean"], 50.5);
+        // 9..=100 miss a 120 Hz frame (8.33 ms), 17..=100 a 60 Hz one.
+        assert_eq!(stats["over8_3"], 92);
+        assert_eq!(stats["over16_7"], 84);
+        assert_eq!(frame_stats(&mut [])["max"], 0.0);
+    }
 
     #[test]
     fn the_driver_takes_every_ui_command_and_only_window_commands() {
@@ -988,6 +1222,25 @@ mod tests {
         )
         .unwrap();
         assert!(!needs_accessibility_tree(&drag));
+
+        let hover_point = validate_ui_driver_request(
+            "ui-hover",
+            json!({ "x": 40, "y": 12 }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&hover_point));
+        let hover_selector = validate_ui_driver_request(
+            "ui-hover",
+            json!({ "label": "Open Health" }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(needs_accessibility_tree(&hover_selector));
+        let held = validate_ui_driver_request(
+            "ui-modifiers",
+            json!({ "held": ["control"] }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(!needs_accessibility_tree(&held));
 
         let click_selector = validate_ui_driver_request(
             "ui-click",

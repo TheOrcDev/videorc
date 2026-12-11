@@ -120,6 +120,35 @@ export function nestedExecutableCheckTargets(appPath) {
   ]
 }
 
+export const LIBSRT_RELATIVE_PATH = 'Contents/Resources/libsrt/lib/libsrt.dylib'
+
+/**
+ * Plan 255: the SRT Camera's library (electron-builder extraResources, signed
+ * by scripts/sign-macos-local-app.mjs like the other nested code). The
+ * hardened backend loads it at run time, and library validation refuses a
+ * library signed by another team, so a release must carry it, with a strict
+ * signature from the app's own team. `codesign --verify` also fails when the
+ * file is missing.
+ */
+export function libsrtCheckTargets(appPath) {
+  const dylib = `${appPath}/${LIBSRT_RELATIVE_PATH}`
+  return [
+    {
+      id: 'libsrt-signature',
+      label: 'libsrt signature',
+      command: 'codesign',
+      args: ['--verify', '--strict', '--verbose=2', dylib]
+    },
+    {
+      id: 'libsrt-team',
+      label: "libsrt signed by the app's team",
+      command: 'codesign',
+      args: ['-dv', '--verbose=4', dylib],
+      expectOutputIncludes: [`TeamIdentifier=${CAMERA_EXTENSION_IDENTIFIERS.teamId}`]
+    }
+  ]
+}
+
 export function cameraExtensionCheckTargets(appPath) {
   const identifiers = CAMERA_EXTENSION_IDENTIFIERS
   const extension = `${appPath}/${CAMERA_EXTENSION_RELATIVE_PATH}`
@@ -566,6 +595,7 @@ export function buildMacosReleaseArtifactChecks(path) {
           `${path}/Contents/Resources/videorc_native_preview.node`
         ]
       },
+      ...libsrtCheckTargets(path),
       ...cameraExtensionCheckTargets(path),
       ...bundledXOauth1ConsumerCheckTargets(path),
       ...bundledYoutubeOauthCheckTargets(path),

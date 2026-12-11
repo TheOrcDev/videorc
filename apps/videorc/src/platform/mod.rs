@@ -157,6 +157,12 @@ pub trait Platform: Send + Sync {
     /// Keep on top: the window above other apps' windows, or back to normal.
     fn set_keep_on_top(&self, window: &Window, on_top: bool) -> OsResult<()>;
 
+    /// Why Keep on top can't work in this session (P132's switch says so
+    /// and stays off), or `None` where [`Self::set_keep_on_top`] works.
+    fn keep_on_top_unavailable(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The display sleep guard's start: keeps the display awake and answers
     /// the blocker the OS handed out (`desktop::sleep_guard`).
     fn keep_display_awake(&self, reason: &str) -> OsResult<u32>;
@@ -378,6 +384,48 @@ pub fn apply_window_appearance(appearance: Option<gpui::WindowAppearance>, cx: &
         });
     }
     cx.refresh_windows();
+}
+
+/// Whether the OS asks for more contrast now, where the OS answers at once:
+/// macOS's Increase Contrast, a Windows contrast theme. `None` on Linux,
+/// whose portal answers through [`watch_increase_contrast`].
+pub fn increase_contrast_now() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::contrast::now()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(windows::high_contrast_on())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Starts sending the OS's contrast on `sender` each time it changes (and
+/// first its value now on Linux and Windows). False where the app can't
+/// follow it live: Linux without a session bus, a Windows listener that
+/// could not start.
+pub fn watch_increase_contrast(sender: tokio::sync::mpsc::UnboundedSender<bool>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::contrast::watch(sender)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::contrast::watch(sender)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::contrast::watch(sender)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = sender;
+        false
+    }
 }
 
 /// How this computer writes a day and a time (`format::day_label`), as

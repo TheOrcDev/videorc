@@ -44,6 +44,17 @@ const ELECTRON_ONLY = [
     'drives the packaged Electron app (smoke:packaged:bundled has no GPUI form)'
   ],
   [
+    // `inspect-packaged-bundled-background` (#2818) answers only in a packaged
+    // app, as Electron main does; the rehearsal runs `target/<profile>`, which
+    // is never packaged (`smoke::shell::packaged`).
+    /^native Windows ScreenOnly D3D11 background-scene smoke$/,
+    'needs a packaged GPUI app (inspect-packaged-bundled-background answers only there); the rehearsal runs the cargo build'
+  ],
+  [
+    /^protected physical Windows RTMP matrix \((?:forced D3D11\/MF|automatic default)\)$/,
+    'requires an installed, signed Electron NSIS candidate for --gate (VIDEORC_WINDOWS_ACCEPTANCE_EXECUTABLE)'
+  ],
+  [
     /^strict Windows support-bundle verification$/,
     'verifies the support bundle the Electron smokes write'
   ]
@@ -155,4 +166,19 @@ export function gpuiRunVerdict(steps) {
     skipped: count('skipped'),
     lines
   }
+}
+
+/**
+ * Why a started app's `ui-tree` answer does not show its main window, or null
+ * when it does (a `window` root with a size). W198b: the files-only check
+ * passed while the debug app could not create its DirectX renderer and never
+ * opened a window; `check-gpui-launch --launch` starts it and asks.
+ */
+export function mainWindowProblem(tree) {
+  if (!tree || typeof tree !== 'object') return 'the app answered ui-tree with no tree'
+  if (tree.role !== 'window')
+    return `the ui-tree root is a ${tree.role ?? 'nameless'} node, not a window`
+  const { width, height } = tree.bounds ?? {}
+  if (!(width > 0 && height > 0)) return `the main window has no size (${width}x${height})`
+  return null
 }

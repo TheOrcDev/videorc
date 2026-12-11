@@ -16,19 +16,28 @@
 use std::rc::Rc;
 
 use gpui::{
-    Action, Anchor, AnyElement, App, ElementId, Entity, FocusHandle, Hsla, IntoElement,
+    Action, Anchor, AnyElement, App, ClickEvent, ElementId, Entity, FocusHandle, Hsla, IntoElement,
     KeyDownEvent, Role, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
 };
 
 use crate::{
+    a11y_disabled::A11yDisabledExt,
     icon::{IconName, icon},
     motion::{floating, presence},
     popover::popup_glass,
     shortcut_keys::{ShortcutKeys, ShortcutStyle},
+    tabular_nums::TabularNums,
     theme::{Appearance, hsla, is_dark, resolve, with_alpha},
     tokens::{Theme, radius},
     tooltip::tooltip,
 };
+
+/// The key context on every open menu's panel, a dropdown's and a context
+/// menu's alike. A context menu draws outside any `PopoverContent`, so the
+/// shell's chords (`!Menu` in its gate) and the Studio's soundboard digits
+/// (Electron's `soundKeyBlocked` yields to `role="menu"`) read this to stay
+/// out of an open menu.
+pub const MENU_CONTEXT: &str = "Menu";
 
 pub type MenuHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Draws an item's 16 px icon in the colour its row gives it.
@@ -205,6 +214,8 @@ pub struct Menu {
     entries: Vec<Entry>,
     /// A fixed panel width (Electron's `w-56`, 224 px); else at least 128 px.
     width: Option<f32>,
+    /// Digits of one width in every row ([`Menu::tabular_nums`]).
+    tabular_nums: bool,
 }
 
 impl Menu {
@@ -222,6 +233,14 @@ impl Menu {
     /// A fixed panel width in px (Electron's `w-56` is 224).
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// The rows' digits at one width (`tabular-nums`): a menu of counts or
+    /// times (the Activity pane's narrow "Show" menu, a stacked marker's
+    /// times) lines its numbers up.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
         self
     }
 
@@ -366,12 +385,27 @@ pub(crate) struct MenuNav {
     item_focuses: Vec<FocusHandle>,
     highlighted: Option<usize>,
     submenu: Option<usize>,
+    /// Opened from the keyboard: the panel's next draw highlights the first
+    /// row that acts and focuses it (see [`MenuNav::open_from_keyboard`]).
+    keyboard_open: bool,
 }
 
 impl MenuNav {
     pub(crate) fn reset(&mut self) {
         self.highlighted = None;
         self.submenu = None;
+        self.keyboard_open = false;
+    }
+
+    /// A menu opened from the keyboard (Enter, Space or Down on its trigger)
+    /// highlights its first row that acts and focuses it, so a screen reader
+    /// reads it and the next Enter runs it, as Radix's `DropdownMenu` does. A
+    /// pointer open highlights nothing. The panel picks the row as it draws,
+    /// from the menu it builds anyway.
+    pub(crate) fn open_from_keyboard(&mut self) {
+        self.highlighted = None;
+        self.submenu = None;
+        self.keyboard_open = true;
     }
 
     pub(crate) fn has_submenu(&self) -> bool {
@@ -409,6 +443,7 @@ pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> 
         item_focuses: Vec::new(),
         highlighted: None,
         submenu: None,
+        keyboard_open: false,
     })
 }
 
@@ -448,6 +483,25 @@ fn activate(
             cx.notify();
         }),
         _ => {}
+    }
+}
+
+/// A row's click: the pointer, or assistive technology's Click (GPUI answers
+/// it with a pointer press). Enter and Space belong to the panel's keys, which
+/// activate the focused row on key down; GPUI's own keyboard click on the
+/// focused row (on key up) would run it a second time, and a checkbox or radio
+/// row, which keeps the menu open, flipped straight back (#2946 review).
+fn activate_on_click(
+    event: &ClickEvent,
+    menu: &Menu,
+    index: usize,
+    nav: &Entity<MenuNav>,
+    exits: &PanelExits,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !matches!(event, ClickEvent::Keyboard(_)) {
+        activate(menu, index, nav, exits, window, cx);
     }
 }
 
@@ -516,10 +570,32 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         progress,
     } = panel;
     let width = menu.width;
-    let (focus, item_focuses, highlighted, open_submenu) = nav.update(cx, |state, cx| {
-        let items = state.ensure_items(menu.len(), cx);
-        (state.focus.clone(), items, state.highlighted, state.submenu)
-    });
+    let tabular = menu.tabular_nums;
+    let (focus, item_focuses, highlighted, open_submenu, keyboard_open) =
+        nav.update(cx, |state, cx| {
+            let items = state.ensure_items(menu.len(), cx);
+            let keyboard_open = std::mem::take(&mut state.keyboard_open);
+            if keyboard_open {
+                // `first` only lands on a row that `can_highlight`.
+                state.highlighted = menu.first();
+            }
+            (
+                state.focus.clone(),
+                items,
+                state.highlighted,
+                state.submenu,
+                keyboard_open,
+            )
+        });
+    // A keyboard open: the first row takes the focus after the popover's own
+    // focus lands on the panel.
+    if keyboard_open
+        && let Some(handle) = highlighted
+            .and_then(|index| item_focuses.get(index))
+            .cloned()
+    {
+        window.defer(cx, move |window, cx| handle.focus(window, cx));
+    }
     let focused_index = item_focuses.iter().enumerate().find_map(|(index, handle)| {
         (menu.can_highlight(index) && handle.is_focused(window)).then_some(index)
     });
@@ -558,7 +634,12 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(hsla(t.muted_foreground))
-                    .child(label.clone())
+                    // A text node, so a screen reader reads it (the reason
+                    // under a locked item, as Electron's `<p>`).
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{key}/row/{index}/label")),
+                        label.clone(),
+                    ))
                     .into_any_element(),
             ),
             Entry::Header(header) => rows.push(
@@ -584,7 +665,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .line_height(px(20.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(header.title.clone()),
+                                    .child(crate::label::static_text_with_id(
+                                        SharedString::from(format!("{key}/row/{index}/title")),
+                                        header.title.clone(),
+                                    )),
                             ),
                     )
                     .children(
@@ -625,11 +709,14 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                             let menu = menu.clone();
                             let nav = nav.clone();
                             let exits = exits.clone();
-                            row.on_click(move |_, window, cx| {
-                                activate(&menu, index, &nav, &exits, window, cx)
+                            row.on_click(move |event, window, cx| {
+                                activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
-                        .when_some(reason, |row, reason| row.tooltip(tooltip(reason)))
+                        .when_some(reason, |row, reason| {
+                            row.aria_description(reason.clone())
+                                .tooltip(tooltip(reason))
+                        })
                         .children(item.icon.as_ref().map(|icon| icon(text)))
                         .child(item.label.clone())
                         .children(item.end.as_ref().map(|end| {
@@ -648,6 +735,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 .text_color(hsla(shortcut_color))
                                 .child(shortcut.keys())
                         }))
+                        // Radix's `aria-disabled` on a disabled item.
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }
@@ -680,8 +769,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                             let menu = menu.clone();
                             let nav = nav.clone();
                             let exits = exits.clone();
-                            row.on_click(move |_, window, cx| {
-                                activate(&menu, index, &nav, &exits, window, cx)
+                            row.on_click(move |event, window, cx| {
+                                activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
                         .child(label.clone())
@@ -697,6 +786,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .child(icon(IconName::Check, 16.0, text)),
                             )
                         })
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }
@@ -854,6 +944,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
     div()
         .id(ElementId::from(SharedString::from(format!("{key}/panel"))))
         .role(Role::Menu)
+        .key_context(MENU_CONTEXT)
         .track_focus(&focus)
         .on_key_down(keys)
         .occlude()
@@ -866,6 +957,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             .id("menu-scroll")
             .min_w(px(128.0))
             .when_some(width, |panel, width| panel.w(px(width)))
+            .when(tabular, |panel| panel.tabular_nums())
             .max_h(max_height)
             .overflow_y_scroll()
             .p(px(4.0))
@@ -944,14 +1036,19 @@ impl RenderOnce for DropdownMenu {
             .track_focus(&focus)
             .on_open_change({
                 let nav = nav.clone();
-                move |now_open, _, cx| {
+                let open = open.clone();
+                move |now_open, window, cx| {
                     let now_open = *now_open;
                     open.update(cx, |open, cx| {
                         *open = now_open;
                         cx.notify();
                     });
+                    let keyboard = now_open && window.last_input_was_keyboard();
                     nav.update(cx, |nav, cx| {
                         nav.reset();
+                        if keyboard {
+                            nav.open_from_keyboard();
+                        }
                         cx.notify();
                     });
                 }
@@ -985,7 +1082,23 @@ impl RenderOnce for DropdownMenu {
         if let Some(trigger) = self.trigger {
             popover = trigger(popover);
         }
-        popover
+        // Down on the closed menu's trigger opens it as Enter and Space do
+        // (Radix's `DropdownMenu`), through the popover's own Confirm, so it
+        // counts as a keyboard open. The open panel takes Down itself.
+        div()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "down"
+                    && !event.keystroke.modifiers.modified()
+                    && !*open.read(cx)
+                {
+                    window.dispatch_action(
+                        Box::new(gpui_base::actions::Confirm { secondary: false }),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            })
+            .child(popover)
     }
 }
 

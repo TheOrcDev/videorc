@@ -172,23 +172,8 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `patchStreamTargetMetadataDraft`.
     pub fn patch_target_metadata_draft(&self, platform: &str, edit: impl FnOnce(&mut TargetDraft)) {
-        let platform = platform.to_string();
         self.patch_metadata_draft(|draft| {
-            if let Some(target) = draft
-                .target_overrides
-                .iter_mut()
-                .find(|t| t.platform == platform)
-            {
-                edit(target);
-            } else {
-                let mut target = TargetDraft {
-                    platform,
-                    privacy: draft.default_privacy,
-                    ..TargetDraft::default()
-                };
-                edit(&mut target);
-                draft.target_overrides.push(target);
-            }
+            crate::livestream::details::patch_target(draft, platform, edit)
         });
     }
 
@@ -382,6 +367,7 @@ impl<B: StudioBackend> Studio<B> {
             || seed.credentials.is_some()
             || seed.x_live_categories.is_some()
             || seed.x_live_categories_status.is_some()
+            || seed.x_capability.is_some()
         {
             self.edit_platforms(|state| {
                 if seed.clear {
@@ -404,6 +390,10 @@ impl<B: StudioBackend> Studio<B> {
                 if let Some(status) = seed.x_live_categories_status {
                     state.x_live_categories_status = status;
                 }
+                if let Some(capability) = seed.x_capability {
+                    state.x_capability = capability;
+                    state.x_capability_loading = false;
+                }
             });
         }
         self.edit_details(|state| {
@@ -414,6 +404,8 @@ impl<B: StudioBackend> Studio<B> {
                 state.smoke_category_search = None;
                 state.smoke_thumbnail_error = None;
                 state.smoke_x_live = None;
+                state.smoke_entitlements = None;
+                state.smoke_oauth_url = None;
                 if let Some(draft) = state.draft.as_mut() {
                     draft.thumbnail_asset_id = None;
                     if let Some(twitch) = draft
@@ -433,6 +425,22 @@ impl<B: StudioBackend> Studio<B> {
                         x.x_category_name = None;
                     }
                 }
+            }
+            if let Some(topology) = seed.output_check.clone() {
+                state.topology = topology;
+            }
+            if let Some(locked) = seed.livestreaming_locked.clone() {
+                state.smoke_entitlements = locked.map(|reason| {
+                    use videorc_protocol::{EntitlementState, FeatureId};
+                    let mut plan = crate::account::entitlements::default_basic_entitlements();
+                    for capability in &mut plan.capabilities {
+                        if capability.feature_id == FeatureId::Livestreaming {
+                            capability.state = EntitlementState::Disabled;
+                            capability.reason = Some(reason.clone());
+                        }
+                    }
+                    plan
+                });
             }
             if let Some(category_search) = seed.category_search {
                 state.category_results.clear();
@@ -504,6 +512,9 @@ impl<B: StudioBackend> Studio<B> {
             }
             if let Some(x_live) = seed.x_live {
                 state.smoke_x_live = x_live;
+            }
+            if let Some(url) = seed.oauth_start_url {
+                state.smoke_oauth_url = url;
             }
             if let Some(asset_id) = seed.thumbnail_asset_id {
                 let draft = state.draft.get_or_insert_with(MetadataDraft::default);
@@ -847,6 +858,11 @@ impl<B: StudioBackend> Studio<B> {
     /// `None` when it couldn't settle: offline, superseded by another
     /// request, or reset. Go Live reads `None` as a check that didn't pass.
     pub async fn check_stream_output(&self, params: Value, force: bool) -> Option<Topology> {
+        // An explicit re-check asks for the separate encode from scratch: a
+        // rejection isn't remembered past it (P833).
+        if force {
+            self.forget_session_output_checks(true);
+        }
         let key = crate::livestream::ready::probe_key(&params);
         let current = self.details_now().topology;
         let in_flight = matches!(&current, Topology::Pending { key: pending } if *pending == key);
@@ -951,10 +967,20 @@ pub struct SmokeDestinationsParitySeed {
     pub x_category: Option<Option<(String, String)>>,
     pub x_live_categories: Option<Vec<crate::livestream::x_categories::XLiveCategory>>,
     pub x_live_categories_status: Option<crate::livestream::x_categories::XLiveCategoriesStatus>,
+    /// X Live's capability as `x.capability` would answer it (first run's
+    /// Authorize X Live…, P1483); `Some(None)` clears it.
+    pub x_capability: Option<Option<crate::livestream::accounts::XCapability>>,
+    /// A fake sign-in page for every platform (P1484); `Some(None)` clears it.
+    pub oauth_start_url: Option<Option<String>>,
     pub draft_title: Option<String>,
     pub x_live: Option<Option<crate::livestream::SmokeXLiveParityOverride>>,
     pub thumbnail_asset_id: Option<Option<String>>,
     pub thumbnail_error: Option<Option<String>>,
+    /// `Some(Some(reason))`: Livestreaming off on the plan with that reason;
+    /// `Some(None)`: the real plan again.
+    pub livestreaming_locked: Option<Option<String>>,
+    /// The Go Live panel's output check as it would settle (`outputCheck`).
+    pub output_check: Option<crate::livestream::ready::Topology>,
 }
 
 /// Debug-only smoke seed payload for Destinations Discord parity scenarios

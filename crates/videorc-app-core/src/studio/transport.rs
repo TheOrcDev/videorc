@@ -183,6 +183,25 @@ pub fn session_clock_label(elapsed_ms: Option<i64>) -> String {
     format_timecode(elapsed_ms.unwrap_or(0))
 }
 
+/// The two session clocks while the state pulses (recording or on air): the
+/// status bar's (`StatusBarSessionState`: only while `startedAt` reads) and
+/// the sidebar Studio row's (`SessionClock`: 0:00 when it doesn't). Neither
+/// shows while the state doesn't pulse. The shell asks again each second.
+pub fn session_clocks(
+    pulse: bool,
+    started_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    if !pulse {
+        return (None, None);
+    }
+    let elapsed = session_elapsed_ms(started_at, now);
+    (
+        elapsed.map(|ms| session_clock_label(Some(ms))),
+        Some(session_clock_label(elapsed)),
+    )
+}
+
 /// The status bar's state (`StatusBarSessionState`, plan 235 D1): the
 /// session's one word since the Studio's Ready badge went, "· Rec" on air
 /// when the livestream records too, and the elapsed time while it pulses.
@@ -207,18 +226,15 @@ impl StatusBarView {
         let (label, tone) = session_status(session, &snapshot.connection);
         let pulse = session_status_pulses(session, &snapshot.connection);
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
-        let elapsed = if pulse {
-            session_elapsed_ms(session.status.started_at.as_deref(), now)
-        } else {
-            None
-        };
+        let (clock, sidebar_clock) =
+            session_clocks(pulse, session.status.started_at.as_deref(), now);
         Self {
             label,
             tone,
             pulse,
             also_records: connected && session_also_records(session),
-            clock: elapsed.map(|ms| session_clock_label(Some(ms))),
-            sidebar_clock: pulse.then(|| session_clock_label(elapsed)),
+            clock,
+            sidebar_clock,
         }
     }
 }
@@ -574,6 +590,28 @@ mod tests {
         ended.duration_ms = Some(125_000);
         let bar = StatusBarView::from_snapshot(&snapshot_with(ended), now);
         assert_eq!((bar.clock, bar.sidebar_clock), (None, None));
+    }
+
+    #[test]
+    fn the_session_clocks_tick_only_while_the_state_pulses() {
+        let now = now();
+        let started = Some("2026-11-08T11:58:55Z");
+        assert_eq!(
+            session_clocks(true, started, now),
+            (Some("1:05".to_string()), Some("1:05".to_string()))
+        );
+        // A second later both read a second more: the shell's tick asks again.
+        assert_eq!(
+            session_clocks(true, started, now + chrono::Duration::seconds(1)).1,
+            Some("1:06".to_string())
+        );
+        // Unreadable start: the status bar shows none, the sidebar 0:00.
+        assert_eq!(
+            session_clocks(true, Some("soon"), now),
+            (None, Some("0:00".to_string()))
+        );
+        // Not pulsing (Ready, a replay-only ring, stopping): no clock at all.
+        assert_eq!(session_clocks(false, started, now), (None, None));
     }
 
     #[test]

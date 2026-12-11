@@ -55,6 +55,20 @@ pub enum Navigate {
 impl EventEmitter<Delivery> for Hub {}
 impl EventEmitter<Navigate> for Hub {}
 
+/// The backend's own events the notices read (the rest come typed).
+fn hub_reads(event: &str) -> bool {
+    matches!(
+        event,
+        "cloud.state"
+            | "stream.targets"
+            | "replay.saved"
+            | "replay.saveFailed"
+            | "replay.state"
+            | sources::app::AGENTS_ACTIVITY_EVENT
+            | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
+    )
+}
+
 pub struct Hub {
     store: Store,
     studio: Arc<Studio<BackendClient>>,
@@ -62,6 +76,9 @@ pub struct Hub {
     quality: HashSet<String>,
     targets: BTreeMap<String, videorc_app_core::protocol::streaming::StreamTargetState>,
     legacy_actions: HashMap<(String, String), NoticeAction>,
+    /// A saved clip's file by its entry key (`clip:<saveId>`), for the
+    /// entry's Show in Explorer (`publishClipSaved`'s reveal).
+    clip_paths: HashMap<String, String>,
     microphone: Option<n::MicrophoneNotice>,
     last_session: Option<String>,
     busy: HashSet<String>,
@@ -69,6 +86,13 @@ pub struct Hub {
     watchdog: Vec<sources::watchdog::WatchdogAlert>,
     cloud_status: Option<CloudStatus>,
     cloud_cap_warned: BTreeSet<String>,
+    /// A "cut is ready" entry's Review (`openCleanCut({ review: true })`),
+    /// by the entry's key, while the entry is there.
+    clean_cut_reviews: HashMap<String, NoticeAction>,
+    /// Cut revisions announced in this window (`announcedInWindow`), in the
+    /// order they were said, newest last; every write stores them merged
+    /// with what was stored.
+    clean_cut_announced: Vec<String>,
 }
 
 impl Hub {
@@ -99,7 +123,7 @@ impl Hub {
                 if let Incoming::Event(event) = &incoming {
                     let relevant = match event {
                         BackendEvent::HealthEvent(_) | BackendEvent::RecordingFinalization(_) | BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged {..} => true,
-                        BackendEvent::Untyped {event, ..} => matches!(event.as_str(), "cloud.state" | "stream.targets" | "replay.saved" | "replay.saveFailed" | "replay.state" | sources::app::AGENTS_ACTIVITY_EVENT),
+                        BackendEvent::Untyped {event, ..} => hub_reads(event),
                         _ => false,
                     };
                     if !relevant { continue; }
@@ -128,6 +152,7 @@ impl Hub {
             quality: HashSet::new(),
             targets: BTreeMap::new(),
             legacy_actions: HashMap::new(),
+            clip_paths: HashMap::new(),
             microphone: None,
             last_session: None,
             busy: HashSet::new(),
@@ -135,6 +160,8 @@ impl Hub {
             watchdog: Vec::new(),
             cloud_status: None,
             cloud_cap_warned: BTreeSet::new(),
+            clean_cut_reviews: HashMap::new(),
+            clean_cut_announced: Vec::new(),
         };
         this.backend(initial_backend);
         this.refresh();
@@ -191,6 +218,8 @@ impl Hub {
             .map(|e| e.key.clone())
             .collect();
         self.legacy_actions.retain(|(key, _), _| keys.contains(key));
+        self.clip_paths.retain(|key, _| keys.contains(key));
+        self.clean_cut_reviews.retain(|key, _| keys.contains(key));
         if self.shown != self.store.snapshot() {
             self.shown = self.store.snapshot().to_vec();
             cx.notify();
@@ -375,6 +404,12 @@ impl Hub {
         if let Some(action) = self.legacy_actions.get(&(key.to_owned(), id.to_owned())) {
             return Some(action.clone());
         }
+        // Clean cut's doors: Open Clean cut, and a ready cut's Review.
+        if let Some(action) =
+            sources::work::clean_cut_action(key, id, self.clean_cut_reviews.get(key))
+        {
+            return Some(action);
+        }
         use videorc_app_core::nav::PageId;
         match id.strip_prefix("fix:").unwrap_or(id) {
             "open-health" => Some(NoticeAction::OpenHealth),
@@ -391,6 +426,7 @@ impl Hub {
     }
     fn can_run(&self, key: &str, id: &str) -> bool {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
+            || (id == "reveal" && self.clip_paths.contains_key(key))
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
     }
@@ -406,6 +442,8 @@ impl Hub {
                 | NoticeAction::OpenHealth
                 | NoticeAction::ResumeSystemAudio
                 | NoticeAction::OpenUrl { .. }
+                | NoticeAction::OpenCleanCut { .. }
+                | NoticeAction::ReviewCleanCut(_)
                 | NoticeAction::OpenPage(
                     PageId::Studio
                         | PageId::Live
@@ -426,6 +464,11 @@ impl Hub {
         }
         let kind = self.store.run_action(key, id, now())?.kind;
         match id {
+            "reveal" if self.clip_paths.contains_key(key) => {
+                if let Some(path) = self.clip_paths.get(key) {
+                    cx.reveal_path(std::path::Path::new(path));
+                }
+            }
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),
@@ -552,6 +595,11 @@ impl Centre {
     }
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.set_open(!self.open, cx);
+    }
+    /// Whether the list is open (the accessibility tests).
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.open == open {
@@ -698,7 +746,7 @@ pub fn install_keys(cx: &mut gpui::App) {
     cx.bind_keys([KeyBinding::new(
         secondary!("shift-b"),
         ToggleNotifications,
-        Some("!Dialog && !Menu && !Select"),
+        Some("!Dialog && !Menu && !SelectContent"),
     )]);
 }
 /// `toast.error`'s Copy (`lib/toast.ts`, as `ToastRequest::finish` ports it):
@@ -827,5 +875,28 @@ mod tests {
             Some(CloudPress::OpenCloud)
         );
         assert_eq!(cloud_press("stream-target:tw", "open-destinations"), None);
+    }
+}
+
+#[cfg(test)]
+mod clean_cut_door_tests {
+    use super::{Hub, hub_reads};
+    use videorc_app_core::notices::{CleanCutReviewAsk, NoticeAction};
+
+    /// W185: a finished cut reaches the notices, and both of Clean cut's
+    /// doors run (the shell opens Sidekick, then Clean cut or the review).
+    #[test]
+    fn clean_cut_status_is_read_and_its_doors_run() {
+        assert!(hub_reads(videorc_app_core::library::CLEAN_CUT_STATUS_EVENT));
+        assert!(Hub::supported(&NoticeAction::OpenCleanCut {
+            session_id: "take-1".into()
+        }));
+        assert!(Hub::supported(&NoticeAction::ReviewCleanCut(Box::new(
+            CleanCutReviewAsk {
+                session_id: "take-1".into(),
+                job_id: "job-1".into(),
+                condensed: false,
+            }
+        ))));
     }
 }

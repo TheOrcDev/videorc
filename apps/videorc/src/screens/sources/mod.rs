@@ -26,9 +26,12 @@ use videorc_app_core::protocol::SoundboardSettingsParams;
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::audio_levels::MicLevels;
 use videorc_app_core::studio::audio_mixer;
-use videorc_app_core::studio::audio_section::{AudioMeters, AudioMetersView, IssueAction};
+use videorc_app_core::studio::audio_section::{
+    AudioInputs, AudioMeters, AudioMetersView, IssueAction,
+};
 use videorc_app_core::studio::health::HealthTelemetry;
 use videorc_app_core::studio::health_page::OPEN_HEALTH_LABEL;
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::source_selection::{PICKER_NONE_VALUE, PickerView, SourceKind};
 use videorc_app_core::studio::sources;
 use videorc_app_core::studio::sources_audio::{
@@ -47,6 +50,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::channel_toggle::{ChannelToggle, ChannelToggleSize, mute_toggle};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
@@ -55,6 +59,7 @@ use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, size, text};
 
@@ -68,6 +73,10 @@ actions!(sources_audio, [FocusPreviousStrip, FocusNextStrip]);
 
 /// Key context while focus is inside the Sources Audio mixer (P429).
 pub const KEY_CONTEXT: &str = "SourcesAudio";
+
+/// The "Room microphone" Alert's element id (P427), found by `ui-find`
+/// through its title.
+const ROOM_MICROPHONE_ALERT_ID: &str = "sources-room-microphone";
 
 /// How often a falling meter redraws while nothing new arrives.
 const METER_TICK: Duration = Duration::from_millis(33);
@@ -233,20 +242,23 @@ fn item_more(t: &Theme) -> gpui::Div {
         .pl(px(ITEM_INDENT))
 }
 
-/// `SourceFacts`: `text-xs text-muted-foreground`.
+/// `SourceFacts`: `text-xs text-muted-foreground tabular-nums`.
 fn facts_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(words.into())
+        .tabular_nums()
+        .child(static_text(words))
 }
 
 /// The status hint under the body: `text-xs text-foreground`.
-fn hint_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
+/// A row's hint line. Its own a11y id: the Screen and Camera rows can show the
+/// same hint in one section, and two `text:{words}` nodes there would clash.
+fn hint_line(t: &Theme, id: SharedString, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.foreground))
-        .child(words.into())
+        .child(static_text_with_id(id, words))
 }
 
 /// The Synthetic and Low-light rows in a body: an `text-xs font-medium`
@@ -279,11 +291,13 @@ fn labelled_switch(
         .child(switch.small(true))
 }
 
-/// A control row's readout: `font-mono text-xs text-muted-foreground`.
+/// A control row's readout: `font-mono text-xs text-muted-foreground
+/// tabular-nums`.
 fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .font_family(videorc_kit::FONT_MONO)
         .type_scale(text::META)
+        .tabular_nums()
         .whitespace_nowrap()
         .text_color(hsla(t.muted_foreground))
         .child(words.into())
@@ -436,7 +450,6 @@ fn fill_select(
 struct SourcesModel {
     page: SourcesPageView,
     audio: SourcesAudioView,
-    levels: MicLevels,
 }
 
 impl SourcesModel {
@@ -447,6 +460,7 @@ impl SourcesModel {
         media: &MediaAccessSnapshot,
         refreshing: bool,
         board: Option<SoundsBoard>,
+        room_open: bool,
     ) -> Self {
         let permissions = permission_inputs(snapshot, Some(media));
         Self {
@@ -463,13 +477,24 @@ impl SourcesModel {
                 Instant::now(),
                 &SourcesAudioInputs {
                     platform: runtime_platform(),
-                    audio: Default::default(),
+                    // The takeover isn't known here yet; the room is
+                    // (`cloudStatus.room.phase === 'open'`).
+                    audio: AudioInputs {
+                        takeover_active: false,
+                        room_open,
+                    },
                     board,
-                    warm_microphone_armed: None,
-                    warm_microphone_open_failed: false,
+                    // The standing-by microphone's last answer (P436).
+                    warm_microphone_armed: snapshot.warm_microphone.as_ref().map(|warm| warm.armed),
+                    warm_microphone_open_failed: snapshot.warm_microphone.as_ref().is_some_and(
+                        |warm| {
+                            !warm.armed
+                                && warm.reason.as_deref()
+                                    == Some(videorc_app_core::studio::warm_microphone::OPEN_FAILED)
+                        },
+                    ),
                 },
             ),
-            levels: levels.clone(),
         }
     }
 }
@@ -494,6 +519,9 @@ pub struct SourcesPanel {
     refreshing: bool,
     board: Option<SoundsBoard>,
     board_loading: bool,
+    /// The talk-show room is open: the Audio column leads with the "Room
+    /// microphone" Alert.
+    room_open: bool,
     meters: AudioMeters,
     meters_view: AudioMetersView,
     settling: bool,
@@ -504,6 +532,11 @@ pub struct SourcesPanel {
     mic_focus: FocusHandle,
     sys_focus: FocusHandle,
     sounds_focus: FocusHandle,
+    /// The page shows ([`Self::set_active`]). Hidden, it neither rebuilds
+    /// nor steps its meters: the telemetry (~12 a second) and a live
+    /// microphone's `audio.levels` (~20) would rebuild a page nobody sees,
+    /// and the Shell redraws the whole window on its notify.
+    active: bool,
 }
 
 impl Focusable for SourcesPanel {
@@ -521,6 +554,7 @@ impl SourcesPanel {
     ) -> Self {
         let snap = studio.watch().borrow().clone();
         let levels_now = studio.mic_levels().borrow().clone();
+        let room_open = talk_show_room(studio.cloud_now().status.as_ref()).open;
         let model = SourcesModel::of(
             &snap,
             &studio.telemetry_now(),
@@ -528,6 +562,7 @@ impl SourcesPanel {
             &permissions.snapshot(),
             false,
             None,
+            room_open,
         );
         let mut meters = AudioMeters::default();
         let meters_view = meters.step(&snap, &levels_now, Instant::now());
@@ -646,23 +681,26 @@ impl SourcesPanel {
         .detach();
 
         let studio_watch = studio.clone();
-        let permissions_watch = permissions.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
             let mut telemetry_rx = studio_watch.telemetry();
             let mut levels_rx = studio_watch.mic_levels();
+            let mut cloud_rx = studio_watch.cloud();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
                     changed = telemetry_rx.changed() => if changed.is_err() { break },
                     changed = levels_rx.changed() => if changed.is_err() { break },
+                    changed = cloud_rx.changed() => if changed.is_err() { break },
                 }
-                let snapshot = studio_rx.borrow().clone();
-                let telemetry = telemetry_rx.borrow().clone();
-                let levels = levels_rx.borrow().clone();
-                let media = permissions_watch.snapshot();
+                let room_open = talk_show_room(cloud_rx.borrow_and_update().status.as_ref()).open;
+                // Hidden, the page waits: `set_active` rebuilds it from the
+                // Studio as it shows.
                 let _ = this.update(cx, |panel, cx| {
-                    panel.rebuild(&snapshot, &telemetry, &levels, &media, cx);
+                    panel.room_open = room_open;
+                    if panel.active {
+                        panel.push_model(cx);
+                    }
                 });
             }
         })
@@ -677,6 +715,7 @@ impl SourcesPanel {
             refreshing: false,
             board: None,
             board_loading: false,
+            room_open,
             meters,
             meters_view,
             settling: false,
@@ -687,6 +726,7 @@ impl SourcesPanel {
             mic_focus: cx.focus_handle(),
             sys_focus: cx.focus_handle(),
             sounds_focus: cx.focus_handle(),
+            active: false,
         };
         panel.load_board(cx);
         panel
@@ -694,6 +734,21 @@ impl SourcesPanel {
 
     pub fn bind_shell(&mut self, shell: WeakEntity<Shell>) {
         self.shell = Some(shell);
+    }
+
+    /// The Shell says whether the page shows. Shown, it reads the Studio
+    /// afresh (it skipped every change while hidden).
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        // The standing-by microphone feeds this page's meter while it shows
+        // (`StudioMicVisualProvider`); the grant is the one the Studio holds.
+        self.report_meter_shown(active);
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.push_model(cx);
+        }
     }
 
     fn load_board(&mut self, cx: &mut Context<Self>) {
@@ -809,7 +864,7 @@ impl SourcesPanel {
         media: &MediaAccessSnapshot,
         cx: &mut Context<Self>,
     ) {
-        self.meters_view = self.meters.step(snapshot, levels, Instant::now());
+        let meters_view = self.meters.step(snapshot, levels, Instant::now());
         self.ensure_meter_ticks(cx);
         if self.board.is_none() {
             self.load_board(cx);
@@ -821,11 +876,16 @@ impl SourcesPanel {
             media,
             self.refreshing,
             self.board,
+            self.room_open,
         );
-        if self.model != next {
-            self.model = next;
-            cx.notify();
-        } else {
+        // The telemetry (about 12 a second) and `audio.levels` (about 20)
+        // land here even while the page is hidden, and the Shell redraws the
+        // whole window on this panel's notify: only a page that looks
+        // different (its model or a meter) notifies.
+        let changed = self.model != next || self.meters_view != meters_view;
+        self.model = next;
+        self.meters_view = meters_view;
+        if changed {
             cx.notify();
         }
     }
@@ -840,11 +900,22 @@ impl SourcesPanel {
                 cx.background_executor().timer(METER_TICK).await;
                 let done = this
                     .update(cx, |panel, cx| {
-                        let snapshot = panel.studio.watch().borrow().clone();
-                        let levels = panel.studio.mic_levels().borrow().clone();
-                        panel.meters_view = panel.meters.step(&snapshot, &levels, Instant::now());
+                        if !panel.active {
+                            return true;
+                        }
+                        // As the Studio's meters: borrows, and a redraw only
+                        // when the meter looks different.
+                        let snapshot = panel.studio.watch();
+                        let levels = panel.studio.mic_levels();
+                        let view =
+                            panel
+                                .meters
+                                .step(&snapshot.borrow(), &levels.borrow(), Instant::now());
                         let done = panel.meters.settled();
-                        cx.notify();
+                        if view != panel.meters_view {
+                            panel.meters_view = view;
+                            cx.notify();
+                        }
                         done
                     })
                     .ok()
@@ -903,11 +974,19 @@ impl SourcesPanel {
 
     fn level_meter(
         &self,
+        label: &'static str,
         meter: videorc_app_core::studio::audio_mixer::MeterView,
         muted: bool,
         theme: &videorc_kit::tokens::Theme,
     ) -> AnyElement {
-        segmented_meter(meter, muted, theme).into_any_element()
+        segmented_meter(label, meter, muted, theme).into_any_element()
+    }
+
+    fn report_meter_shown(&self, shown: bool) {
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Sources,
+            shown,
+        );
     }
 
     fn push_model(&mut self, cx: &mut Context<Self>) {
@@ -1055,31 +1134,46 @@ impl SourcesPanel {
         }
     }
 
+    /// Runs `go` on the shell once this panel's own update is over. A page
+    /// change tells this panel it left (`set_active`), which would update it
+    /// again while the click that asked is still updating it (a panic).
+    fn with_shell(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) {
+        let Some(shell) = self.shell.clone() else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| go(shell, window, cx));
+        });
+    }
+
     fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_page(page, window, cx));
-        }
+        self.with_shell(window, cx, move |shell, window, cx| {
+            shell.open_page(page, window, cx)
+        });
     }
 
     /// The System audio issue's "Open Permissions": Settings on its
     /// Permissions tab, as the Studio's row opens it.
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::Permissions),
-                    window,
-                    cx,
-                );
-            });
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_settings(
+                Some(videorc_app_core::settings_page::SettingsTab::Permissions),
+                window,
+                cx,
+            );
+        });
     }
 
     /// P283: Open Scenes brings the Studio's Scenes section into view.
     fn open_studio_scenes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_studio_scenes(window, cx));
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_studio_scenes(window, cx)
+        });
     }
 
     fn toggle_more(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -1089,16 +1183,46 @@ impl SourcesPanel {
         cx.notify();
     }
 
-    fn muted_line(
+    /// A picker's line under its trigger, with an id of its own: a text's
+    /// default id is made from its words, so two lines that say the same
+    /// were one accessibility node twice.
+    fn picker_line(
         &self,
         t: &videorc_kit::tokens::Theme,
+        id: String,
         text_value: impl Into<SharedString>,
     ) -> impl IntoElement {
         div()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(text_value.into())
+            .child(static_text_with_id(id, text_value))
     }
+}
+
+/// The lines under a device picker, in order: the list's status, why it is
+/// off, then the live switch status. A line that repeats one above it is left
+/// out: while a session runs on Linux, the reason a source can't change is
+/// also the switch status, and it showed twice (Electron's `DevicePicker`
+/// shows the switch status alone). Each line is named by its role.
+fn picker_lines<'a>(
+    list_status: &'a str,
+    disabled_reason: Option<&'a str>,
+    switch_line: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut lines: Vec<(&'static str, &'a str)> = Vec::new();
+    for (role, words) in [
+        ("list-status", Some(list_status)),
+        ("disabled-reason", disabled_reason),
+        ("switch-status", switch_line),
+    ] {
+        let Some(words) = words.filter(|words| !words.is_empty()) else {
+            continue;
+        };
+        if lines.iter().all(|(_, shown)| *shown != words) {
+            lines.push((role, words));
+        }
+    }
+    lines
 }
 
 impl SourcesPanel {
@@ -1123,7 +1247,10 @@ impl SourcesPanel {
                 Alert::new(format!("alert-{}", pane.as_str()))
                     .variant(AlertVariant::Warning)
                     .title(alert.title.clone())
-                    .description(alert.description.clone())
+                    .description(static_text_with_id(
+                        format!("alert-{}-description", pane.as_str()),
+                        alert.description.clone(),
+                    ))
                     .action(
                         Button::new(format!("alert-action-{}", pane.as_str()))
                             .label(if pending {
@@ -1192,14 +1319,10 @@ impl SourcesPanel {
                 },
             ),
         );
-        if !picker.list_status.is_empty() {
-            block = block.child(self.muted_line(t, picker.list_status.clone()));
-        }
-        if let Some(reason) = disabled_reason {
-            block = block.child(self.muted_line(t, reason.to_string()));
-        }
-        if let Some(line) = switch_line {
-            block = block.child(self.muted_line(t, line));
+        for (role, words) in
+            picker_lines(&picker.list_status, disabled_reason, switch_line.as_deref())
+        {
+            block = block.child(self.picker_line(t, format!("{id}-{role}"), words.to_string()));
         }
         block.into_any_element()
     }
@@ -1265,11 +1388,7 @@ impl SourcesPanel {
                     .gap(px(12.))
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .child(SharedString::from(scene.line.clone())),
-                    )
+                    .child(div().min_w(px(0.)).child(static_text(scene.line.clone())))
                     .child(
                         // The 24 px Xs button centred on the 16 px first
                         // line: a real button, never a text link (owner,
@@ -1329,7 +1448,11 @@ impl SourcesPanel {
             ));
         }
         if let Some(hint) = video.status.as_ref().and_then(|s| s.hint.as_ref()) {
-            body = body.child(hint_line(t, hint.clone()));
+            body = body.child(hint_line(
+                t,
+                SharedString::from(format!("{picker_id}-hint")),
+                hint.clone(),
+            ));
         }
         div()
             .flex()
@@ -1384,7 +1507,12 @@ impl SourcesPanel {
         if !mic.selected {
             body = body.child(facts_line(t, audio_copy::NO_MICROPHONE));
         }
-        body = body.child(self.level_meter(self.meters_view.microphone, muted || !mic.selected, t));
+        body = body.child(self.level_meter(
+            audio_mixer::copy::MICROPHONE_LEVEL,
+            self.meters_view.microphone,
+            muted || !mic.selected,
+            t,
+        ));
         let gain_value = match mic.row.gain_reset.clone() {
             Some(reset) => {
                 let entity = cx.entity();
@@ -1419,7 +1547,7 @@ impl SourcesPanel {
             SettingsRow::new("noise-reduction", audio_copy::NOISE_REDUCTION)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(mic.noise_reduction.description.clone())
+                .description_balanced(mic.noise_reduction.description.clone())
                 .child(
                     Switch::new("noise-reduction-switch")
                         .accessibility_label(audio_copy::NOISE_REDUCTION)
@@ -1487,7 +1615,7 @@ impl SourcesPanel {
                 let entity = cx.entity();
                 area = area.child(
                     SettingsRow::new("keep-ready", audio_copy::KEEP_READY)
-                        .description(keep.description.clone())
+                        .description_balanced(keep.description.clone())
                         .child(
                             Switch::new("keep-ready-switch")
                                 .accessibility_label(audio_copy::KEEP_READY)
@@ -1509,6 +1637,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-microphone")
+            .role(gpui::Role::Group)
+            .aria_label(audio_mixer::copy::MICROPHONE)
             .track_focus(&self.mic_focus)
             .tab_index(0)
             .child(
@@ -1570,7 +1700,12 @@ impl SourcesPanel {
 
         let mut body = item_body().child(facts_line(t, system.facts.clone()));
         if system.row.show_level {
-            body = body.child(self.level_meter(self.meters_view.system_audio, false, t));
+            body = body.child(self.level_meter(
+                audio_mixer::copy::SYSTEM_AUDIO_LEVEL,
+                self.meters_view.system_audio,
+                false,
+                t,
+            ));
         } else if system.row.idle_line {
             body = body.child(facts_line(t, audio_mixer::copy::IDLE_LINE));
         }
@@ -1646,7 +1781,7 @@ impl SourcesPanel {
             item_more(t)
                 .child(
                     SettingsRow::new("echo-guard", audio_copy::ECHO_GUARD)
-                        .description(system.echo_guard_description.clone())
+                        .description_balanced(system.echo_guard_description.clone())
                         .child(
                             Switch::new("echo-guard-switch")
                                 .accessibility_label(audio_copy::ECHO_GUARD)
@@ -1675,6 +1810,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-system-audio")
+            .role(gpui::Role::Group)
+            .aria_label(audio_mixer::copy::SYSTEM_AUDIO)
             .track_focus(&self.sys_focus)
             .tab_index(0)
             .child(
@@ -1705,7 +1842,12 @@ impl SourcesPanel {
         ));
         let mut body = item_body();
         if sounds.show_level {
-            body = body.child(self.level_meter(self.meters_view.sounds, false, t));
+            body = body.child(self.level_meter(
+                audio_copy::SOUNDS_LEVEL,
+                self.meters_view.sounds,
+                false,
+                t,
+            ));
         } else {
             body = body.child(facts_line(t, audio_copy::SOUNDS_IDLE));
         }
@@ -1745,7 +1887,7 @@ impl SourcesPanel {
             SettingsRow::new("hear-sounds", audio_copy::HEAR_SOUNDS)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(audio_copy::HEAR_SOUNDS_DESCRIPTION)
+                .description_balanced(audio_copy::HEAR_SOUNDS_DESCRIPTION)
                 .child(
                     Switch::new("hear-sounds-switch")
                         .accessibility_label(audio_copy::HEAR_SOUNDS)
@@ -1768,6 +1910,8 @@ impl SourcesPanel {
 
         div()
             .id("sources-channel-strip-sounds")
+            .role(gpui::Role::Group)
+            .aria_label(audio_copy::SOUNDS)
             .track_focus(&self.sounds_focus)
             .tab_index(0)
             .child(div().flex().flex_col().child(item_header(row)).child(body))
@@ -1804,7 +1948,9 @@ impl Render for SourcesPanel {
                     .flex_1()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(page.description),
+                    // A text node, so a screen reader hears that changes
+                    // apply live.
+                    .child(static_text_with_id("sources-intro", page.description)),
             )
             .child(
                 Button::new("sources-refresh")
@@ -1822,7 +1968,7 @@ impl Render for SourcesPanel {
         // The Video column: Screen and Camera, one grouped list.
         let video = PanelSection::new("sources-video")
             .title(page_copy::VIDEO)
-            .description(page.video_description)
+            .description_text(page.video_description)
             .last(true)
             .child(
                 GroupedList::new()
@@ -1858,8 +2004,19 @@ impl Render for SourcesPanel {
         channels = channels.item(self.render_sounds(&audio.sounds, t, cx));
         let audio_col = PanelSection::new("sources-audio")
             .title(audio_copy::AUDIO)
-            .description(audio.description)
+            .description_text(audio.description)
             .last(true)
+            // `microphone.processingDetail ? <Alert>…` above the mixer: the
+            // room is open. A polite status line named by its title.
+            .children(audio.room_microphone.as_ref().map(|room| {
+                Alert::new(ROOM_MICROPHONE_ALERT_ID)
+                    .title(room.title)
+                    // Named words, not raw text: a screen reader reads them.
+                    .description(static_text_with_id(
+                        "sources-room-microphone-text",
+                        room.detail,
+                    ))
+            }))
             .child(channels);
 
         let audio_mixer = div()
@@ -1927,5 +2084,26 @@ mod tests {
             picker_accessibility_label(SourceKind::Microphone),
             "Microphone"
         );
+    }
+
+    /// Warchief, 2026-12-04: Sources during a take on Linux drew "Changing
+    /// the screen during a session isn't available on Linux yet. …" as the
+    /// reason and as the switch status, one a11y node twice (a debug panic).
+    #[test]
+    fn a_picker_line_that_repeats_one_above_it_shows_once() {
+        let blocked = "Changing the screen during a session isn't available on Linux yet. Stop, change it, then start again.";
+        assert_eq!(
+            picker_lines("", Some(blocked), Some(blocked)),
+            vec![("disabled-reason", blocked)]
+        );
+        assert_eq!(
+            picker_lines("2 screens", Some("Off"), Some("Switching…")),
+            vec![
+                ("list-status", "2 screens"),
+                ("disabled-reason", "Off"),
+                ("switch-status", "Switching…")
+            ]
+        );
+        assert_eq!(picker_lines("", None, Some("")), Vec::new());
     }
 }

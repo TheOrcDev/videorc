@@ -4643,7 +4643,15 @@ pub(crate) async fn test_publish_screen_pixels(
         )
     };
     let admitted = Instant::now();
-    let pixels = pixel.repeat((width * height) as usize);
+    // A recycled store buffer filled outside the lock, as the native callback
+    // does: a fresh full-frame allocation per fixture frame can stall the
+    // fixture on a busy Mac (the camera twin's 66 ms stall, S2.5).
+    let mut pixels = shared
+        .lock()
+        .unwrap()
+        .frame_store
+        .checkout_overwrite_buffer((width * height) as usize * pixel.len());
+    crate::frame_store::fill_with_pixel(&mut pixels, &pixel);
     // Match native callbacks: publishing owns a generation's shared store,
     // independently of the source admission authority, and goes through the
     // Hide screen gate (plan 210 S7).
@@ -6570,43 +6578,49 @@ mod linux {
         let startup = std::cell::RefCell::new(Some(startup_tx.clone()));
         let fps = config.video.fps.max(1);
         let publish_shared = Arc::clone(&shared);
-        let result = run_pipewire_capture(
-            grant.fd.try_clone().expect("portal PipeWire fd clone"),
-            grant.node_id,
-            fps,
-            stop_rx,
-            move || revoked.load(Ordering::SeqCst),
-            move |frame| {
-                publish_bgra_frame(
-                    &publish_shared,
-                    frame.width,
-                    frame.height,
-                    frame.bgra,
-                    frame.dequeued_at,
-                    frame.captured_at,
-                );
-                if let Some(tx) = startup.borrow_mut().take() {
-                    let _ = tx.send(NativeScreenStartup::Live {
-                        native_width: frame.width,
-                        native_height: frame.height,
-                        requested_width: frame.width,
-                        requested_height: frame.height,
-                        width: frame.width,
-                        height: frame.height,
-                        selected_fps: fps as f64,
-                        message: Some(
-                            PortalCaptureState::Granted {
-                                node_id: 0,
-                                restore_token: None,
-                                width: Some(frame.width),
-                                height: Some(frame.height),
-                            }
-                            .message(),
-                        ),
-                    });
-                }
-            },
-        );
+        let result = grant
+            .fd
+            .try_clone()
+            .map_err(|error| format!("could not duplicate the portal PipeWire fd: {error}"))
+            .and_then(|fd| {
+                run_pipewire_capture(
+                    fd,
+                    grant.node_id,
+                    fps,
+                    stop_rx,
+                    move || revoked.load(Ordering::SeqCst),
+                    move |frame| {
+                        publish_bgra_frame(
+                            &publish_shared,
+                            frame.width,
+                            frame.height,
+                            frame.bgra,
+                            frame.dequeued_at,
+                            frame.captured_at,
+                        );
+                        if let Some(tx) = startup.borrow_mut().take() {
+                            let _ = tx.send(NativeScreenStartup::Live {
+                                native_width: frame.width,
+                                native_height: frame.height,
+                                requested_width: frame.width,
+                                requested_height: frame.height,
+                                width: frame.width,
+                                height: frame.height,
+                                selected_fps: fps as f64,
+                                message: Some(
+                                    PortalCaptureState::Granted {
+                                        node_id: 0,
+                                        restore_token: None,
+                                        width: Some(frame.width),
+                                        height: Some(frame.height),
+                                    }
+                                    .message(),
+                                ),
+                            });
+                        }
+                    },
+                )
+            });
         // Keep the session alive until the read ends, then close it so the
         // compositor stops the share.
         let was_revoked = grant.revoked.load(Ordering::SeqCst);

@@ -22,7 +22,7 @@
 //! its first is on screen), then the old one stops; the layer hides or
 //! shows in that same step. No frame is blank or stale on the way.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ use crate::first_frame::{
     self, Assessment, Budgets, HealingAction, Ledger, Presenting, PresentingWatch,
     PresentingWatchBudgets, Snapshot,
 };
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(target_os = "macos"))]
 use crate::gpui_image;
 #[cfg(target_os = "linux")]
 use crate::linux::{NativeHost, Placement, Presenter as LinuxPresenter};
@@ -59,6 +59,65 @@ pub const SUSPENDED_REASON: &str = "The preview surface is suspended (smoke harn
 /// The status's reason while a closed Preview holds the surface down
 /// ([`PreviewElement::park`]).
 pub const PARKED_REASON: &str = "The Preview is closed: no surface until it opens.";
+
+/// How long no Preview may be on screen before the feed rests
+/// ([`PreviewElement::rest`]): a page flip and back inside it never stops
+/// the feed.
+pub const REST_AFTER: Duration = Duration::from_secs(1);
+
+/// Rests the feed once no Preview has been on screen for [`REST_AFTER`]:
+/// the host says its pages are away ([`PreviewElement::rest`]), or (Wayland)
+/// the compositor stopped showing the child (the presenter's frame-callback
+/// probe). Back at once when either shows again. Any change during the hold
+/// starts the decision again.
+async fn rest_controller(
+    mut host_away: watch::Receiver<bool>,
+    mut occluded: watch::Receiver<bool>,
+    feed: tokio::sync::mpsc::UnboundedSender<FeedCommand>,
+    logger: Logger,
+) {
+    let mut resting = false;
+    loop {
+        let away = *host_away.borrow_and_update();
+        let hidden = *occluded.borrow_and_update();
+        let want = away || hidden;
+        if want && !resting {
+            tokio::select! {
+                _ = tokio::time::sleep(REST_AFTER) => {
+                    resting = true;
+                    logger.log(
+                        Level::Info,
+                        &format!(
+                            "[preview] no Preview on screen for {} ms ({}): the feed rests",
+                            REST_AFTER.as_millis(),
+                            if away { "its page is away" } else { "the compositor stopped showing it" }
+                        ),
+                    );
+                    if feed.send(FeedCommand::Rest(true)).is_err() {
+                        return;
+                    }
+                }
+                changed = host_away.changed() => if changed.is_err() { return },
+                changed = occluded.changed() => if changed.is_err() { return },
+            }
+            continue;
+        }
+        if !want && resting {
+            resting = false;
+            logger.log(
+                Level::Info,
+                "[preview] a Preview shows again: the feed is back",
+            );
+            if feed.send(FeedCommand::Rest(false)).is_err() {
+                return;
+            }
+        }
+        tokio::select! {
+            changed = host_away.changed() => if changed.is_err() { return },
+            changed = occluded.changed() => if changed.is_err() { return },
+        }
+    }
+}
 
 /// S2.3c: a route handover that has not settled by then settles anyway, with
 /// a warning (the new sink shows nothing, so the old one must not hold on).
@@ -153,7 +212,7 @@ pub fn texture_showing(route: Route, handover: Option<Handover>) -> bool {
 pub enum UiRequest {
     /// The status changed; show its hint.
     Status(PreviewStatus),
-    /// `present-kick`'s UI half: place the layer again.
+    /// Reapply placement and send any bounds invalidated by the watchdog.
     Kick,
     /// `reset-native-path`: rebuild the presenter and the layer
     /// ([`PreviewElement::reset_native_path`]).
@@ -167,7 +226,7 @@ pub enum Phase {
     Disconnected,
     /// The first-frame contract is pending.
     Starting,
-    /// The chain agrees and advances.
+    /// The program is visible and advancing.
     Presenting,
     /// A healing action is running.
     Healing,
@@ -263,20 +322,31 @@ struct Native {
 }
 
 /// Linux: the presenter exists from `attach` on (it is the child of one
-/// host window); `presents` is what the feed was last told.
+/// host window); `presents` is what the feed was last told. Where the
+/// window system takes no child, the host moves the element onto GPUI's
+/// image instead (plan 260 P143, [`PreviewElement::attach_image`]), as on
+/// Windows.
 #[cfg(target_os = "linux")]
 struct Native {
     presenter: Option<LinuxPresenter>,
     /// Plan 260 S2.3c: where the next attach puts the child.
     stacking: crate::linux::Stacking,
+    /// P143: GPUI's image, the CPU route without a child.
+    image: ImageNative,
+    /// The frames go to `image`, not to a child.
+    on_image: bool,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 /// Windows (route (d)): the presenter is a one-frame mailbox the UI paints
 /// as a GPUI image (`gpui_image`). It exists from `start` on, hidden and
 /// unplaced, so the UI can give it its waker before the first frame; the
-/// same presenter serves the docked slot and the floating window.
-struct Native {
+/// same presenter serves the docked slot and the floating window. Linux
+/// uses it where the window system takes no child (P143).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+type Native = ImageNative;
+
+#[cfg(not(target_os = "macos"))]
+struct ImageNative {
     presenter: gpui_image::Presenter,
     /// `attach`ed: the layer route presents into the presenter.
     attached: bool,
@@ -360,20 +430,33 @@ impl Native {
         Ok(Self {
             presenter: None,
             stacking: crate::linux::Stacking::default(),
+            image: ImageNative::start()?,
+            on_image: false,
         })
     }
 
-    fn client(&self) -> Option<crate::linux::PresenterClient> {
-        self.presenter.as_ref().map(LinuxPresenter::client)
+    fn client(&self) -> Option<crate::CpuPresenterClient> {
+        if self.on_image {
+            return self.image.client().map(crate::CpuPresenterClient::Image);
+        }
+        self.presenter
+            .as_ref()
+            .map(|presenter| crate::CpuPresenterClient::Child(presenter.client()))
     }
 
     fn has_layer(&self) -> bool {
+        if self.on_image {
+            return self.image.has_layer();
+        }
         self.presenter.is_some()
     }
 
     /// The child follows the slot: logical points, and the window's scale
     /// for the X11 child (device pixels).
     fn set_frame(&mut self, rect: LayerRect, geometry: &WindowGeometry) -> bool {
+        if self.on_image {
+            return self.image.set_frame(rect, geometry);
+        }
         match self.presenter.as_mut() {
             Some(presenter) => presenter.set_placement(Placement {
                 rect,
@@ -384,18 +467,29 @@ impl Native {
     }
 
     fn is_hidden(&self) -> bool {
+        if self.on_image {
+            return self.image.presenter.hidden();
+        }
         self.presenter
             .as_ref()
             .is_some_and(LinuxPresenter::is_hidden)
     }
 
     fn set_hidden(&mut self, hidden: bool) {
+        if self.on_image {
+            self.image.set_hidden(hidden);
+            return;
+        }
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.set_hidden(hidden);
         }
     }
 
     fn reapply_frame(&mut self) {
+        if self.on_image {
+            self.image.reapply_frame();
+            return;
+        }
         if let Some(presenter) = self.presenter.as_ref() {
             presenter.reapply_placement();
         }
@@ -403,6 +497,9 @@ impl Native {
 
     /// The child's size in device pixels, and the scale.
     fn drawable(&self) -> Option<((f64, f64), f64)> {
+        if self.on_image {
+            return self.image.drawable();
+        }
         let placement = self.presenter.as_ref()?.placement()?;
         Some((
             (
@@ -414,6 +511,9 @@ impl Native {
     }
 
     fn frame(&self) -> Option<LayerRect> {
+        if self.on_image {
+            return self.image.frame();
+        }
         Some(self.presenter.as_ref()?.placement()?.rect)
     }
 
@@ -439,8 +539,10 @@ impl Native {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-impl Native {
+// Linux's `Native` answers the rest itself.
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+impl ImageNative {
     fn start() -> Result<Self, String> {
         Ok(Self {
             presenter: gpui_image::Presenter::start(),
@@ -523,7 +625,9 @@ pub struct PreviewElement {
     /// purpose behind a dialog; the reason is the host's to report).
     visible: bool,
     /// The bounds last handed to the feed (the status reports them).
-    last_bounds: Option<PreviewSurfaceBounds>,
+    last_bounds: Option<PlacedBounds>,
+    /// Resend the current bounds after a feed or presenter lifecycle change.
+    bounds_invalidated: Arc<AtomicBool>,
     /// S2.3c: the route asked for, the switch in flight, and the sink.
     route: Route,
     handover: Option<Handover>,
@@ -533,6 +637,13 @@ pub struct PreviewElement {
     /// Retry preview's count: the watchdog starts the first-frame contract
     /// again, with a fresh budget, whenever it moves.
     rearm: Arc<AtomicU64>,
+    /// [`Self::rest`]'s say (no Preview on screen), the presenter's (the
+    /// compositor stopped showing the child) and the task that rests the
+    /// feed on either ([`rest_controller`]).
+    host_away: watch::Sender<bool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    occluded: watch::Sender<bool>,
+    rest: Option<JoinHandle<()>>,
     logger: Logger,
 }
 
@@ -558,6 +669,15 @@ impl PreviewElement {
         let route = Route::Layer;
         let (status_tx, status) = watch::channel(PreviewStatus::initial());
         let rearm = Arc::new(AtomicU64::new(0));
+        let bounds_invalidated = Arc::new(AtomicBool::new(false));
+        let (host_away, host_away_rx) = watch::channel(false);
+        let (occluded, occluded_rx) = watch::channel(false);
+        let rest = handle.spawn(rest_controller(
+            host_away_rx,
+            occluded_rx,
+            feed.sender(),
+            config.logger.clone(),
+        ));
         let watchdog = handle.spawn(watchdog(
             feed.telemetry_handle(),
             feed.sender(),
@@ -565,6 +685,7 @@ impl PreviewElement {
             config.logger.clone(),
             status_tx,
             rearm.clone(),
+            bounds_invalidated.clone(),
         ));
         let mut element = Self {
             handle: handle.clone(),
@@ -576,12 +697,16 @@ impl PreviewElement {
             corner_radius: config.corner_radius,
             visible: true,
             last_bounds: None,
+            bounds_invalidated,
             route,
             handover: None,
             texture: config.texture,
             watchdog: Some(watchdog),
             status,
             rearm,
+            host_away,
+            occluded,
+            rest: Some(rest),
             logger: config.logger,
         };
         if route == Route::Texture {
@@ -787,8 +912,7 @@ impl PreviewElement {
             && shown
             && let Some(feed) = &self.feed
         {
-            // Zero-copy ring slots detached while hidden may have been
-            // overwritten; kick the feed so the latest slot shows at once.
+            // Replace the held picture with the latest ring frame at once.
             feed.send(FeedCommand::Kick);
         }
     }
@@ -827,8 +951,13 @@ impl PreviewElement {
     #[cfg(target_os = "linux")]
     pub fn attach(&mut self, window: &dyn NativeHost) -> Result<(), String> {
         self.native.presenter = None;
+        self.native.on_image = false;
+        self.native.image.attached = false;
         let mut presenter = LinuxPresenter::attach_with(window, self.native.stacking)?;
         presenter.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        // A new child: shown until its own probes say otherwise.
+        self.occluded.send_replace(false);
+        presenter.watch_occlusion(self.occluded.clone());
         self.logger.log(
             Level::Info,
             &format!(
@@ -838,6 +967,7 @@ impl PreviewElement {
             ),
         );
         self.native.presenter = Some(presenter);
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
         if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
             self.place(rect, geometry);
         }
@@ -870,10 +1000,58 @@ impl PreviewElement {
         Ok(())
     }
 
-    /// Windows: the presenter the UI paints (its waker, its latest frame).
+    /// Route (d)'s attach by one name on Windows and Linux: Windows'
+    /// [`attach`](Self::attach).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn attach_image(&mut self) -> Result<(), String> {
+        self.attach()
+    }
+
+    /// Plan 260 P143, Linux without a child (the window system refused
+    /// one): the frames go to GPUI's image from now on, as on Windows
+    /// (route (d)), placed on the rect given so far. A child the element had
+    /// goes first.
+    #[cfg(target_os = "linux")]
+    pub fn attach_image(&mut self) -> Result<(), String> {
+        let first = !self.native.on_image;
+        self.native.presenter = None;
+        self.native.on_image = true;
+        self.native.image.attached = true;
+        self.native
+            .set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        if first {
+            self.logger.log(
+                Level::Info,
+                &format!(
+                    "[preview] CPU presenter attached: {} (never a native surface)",
+                    self.native.image.backing().as_str()
+                ),
+            );
+        }
+        if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
+            self.place(rect, geometry);
+        }
+        self.apply_sinks();
+        Ok(())
+    }
+
+    /// The presenter the UI paints (its waker, its latest frame): Windows',
+    /// and Linux's GPUI image (used once [`attach_image`](Self::attach_image)
+    /// ran).
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn image_presenter(&self) -> &gpui_image::Presenter {
         &self.native.presenter
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn image_presenter(&self) -> &gpui_image::Presenter {
+        &self.native.image.presenter
+    }
+
+    /// Linux: the frames go to GPUI's image (P143), not to a child.
+    #[cfg(target_os = "linux")]
+    pub fn on_image(&self) -> bool {
+        self.native.on_image
     }
 
     /// Plan 260 S2.3c (spike S0.3): where the Linux child sits against the
@@ -952,6 +1130,10 @@ impl PreviewElement {
         #[cfg(target_os = "linux")]
         {
             self.native.presenter = None;
+            // GPUI's image, if on it, stays (the UI holds its waker) but
+            // takes no frames until the next attach.
+            self.native.image.attached = false;
+            self.native.image.set_hidden(true);
             if let Some(feed) = &self.feed {
                 feed.send(FeedCommand::CpuPresenter(None));
             }
@@ -968,6 +1150,7 @@ impl PreviewElement {
         }
         self.rect = None;
         self.geometry = None;
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
         self.native.present_into_layer(false);
     }
 
@@ -979,10 +1162,15 @@ impl PreviewElement {
     /// and the surface's bounds follow the layer. Returns true when the
     /// layer's frame changed.
     pub fn place(&mut self, rect: LayerRect, geometry: WindowGeometry) -> bool {
-        self.rect = Some(rect);
-        self.geometry = Some(geometry);
+        let previous_rect = self.rect.replace(rect);
+        let previous_geometry = self.geometry.replace(geometry);
         let changed = self.native.set_frame(rect, &geometry);
-        self.send_bounds();
+        if previous_rect != Some(rect)
+            || previous_geometry != Some(geometry)
+            || self.bounds_invalidated.load(Ordering::Relaxed)
+        {
+            self.send_bounds();
+        }
         changed
     }
 
@@ -992,8 +1180,17 @@ impl PreviewElement {
         };
         let mut bounds = surface_bounds(&geometry, rect, self.canvas, self.corner_radius);
         bounds.visible = Some(self.visible && rect.width > 0.0 && rect.height > 0.0);
+        let bounds = PlacedBounds::new(rect, bounds);
+        if !self.bounds_invalidated.swap(false, Ordering::Relaxed)
+            && self
+                .last_bounds
+                .as_ref()
+                .is_some_and(|last| last.matches(&bounds))
+        {
+            return;
+        }
         if let Some(feed) = &self.feed {
-            feed.send(FeedCommand::Bounds(bounds.clone()));
+            feed.send(FeedCommand::Bounds(bounds.surface.clone()));
         }
         self.last_bounds = Some(bounds);
     }
@@ -1043,7 +1240,7 @@ impl PreviewElement {
 
     /// The bounds last handed to the feed.
     pub fn last_bounds(&self) -> Option<&PreviewSurfaceBounds> {
-        self.last_bounds.as_ref()
+        self.last_bounds.as_ref().map(|bounds| &bounds.surface)
     }
 
     /// The layer's drawable in backing pixels, and its contents scale.
@@ -1061,6 +1258,9 @@ impl PreviewElement {
 
     /// `present-kick`'s UI half: the layer's frame again, in one transaction.
     pub fn kick(&mut self) {
+        if self.bounds_invalidated.load(Ordering::Relaxed) {
+            self.send_bounds();
+        }
         self.native.reapply_frame();
     }
 
@@ -1071,6 +1271,8 @@ impl PreviewElement {
     /// host rebuilds its native path first ([`Self::reset_native_path`]),
     /// on the window that holds the layer, so this one is platform-free.
     pub fn rearm(&mut self) {
+        self.bounds_invalidated.store(true, Ordering::Relaxed);
+        self.send_bounds();
         let count = self.rearm.fetch_add(1, Ordering::Relaxed) + 1;
         self.logger.log(
             Level::Info,
@@ -1100,12 +1302,12 @@ impl PreviewElement {
             feed.send(FeedCommand::Presenter(None));
         }
         let presenter = Presenter::start().map_err(|error| format!("Metal presenter: {error}"))?;
-        if let Some(feed) = &self.feed {
-            if layer_presents(self.route, self.handover) {
-                feed.send(FeedCommand::Presenter(Some(presenter.client())));
-            }
-            feed.send(FeedCommand::RecreateSurface);
+        if let Some(feed) = &self.feed
+            && layer_presents(self.route, self.handover)
+        {
+            feed.send(FeedCommand::Presenter(Some(presenter.client())));
         }
+        self.recreate_surface();
         self.native.presenter = Some(presenter);
         self.attach(window)
     }
@@ -1122,8 +1324,8 @@ impl PreviewElement {
         self.native.presenter = None;
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
-            feed.send(FeedCommand::RecreateSurface);
         }
+        self.recreate_surface();
         self.attach(window)
     }
 
@@ -1139,9 +1341,32 @@ impl PreviewElement {
         );
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
-            feed.send(FeedCommand::RecreateSurface);
         }
+        self.recreate_surface();
         self.attach()
+    }
+
+    /// Route (d)'s reset by one name on Windows and Linux: Windows'
+    /// [`reset_native_path`](Self::reset_native_path).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn reset_image_path(&mut self) -> Result<(), String> {
+        self.reset_native_path()
+    }
+
+    /// `reset-native-path` on Linux's GPUI image (P143), as Windows': the
+    /// feed gets a fresh surface (the CPU ring reader its next ring) and
+    /// the image presenter is handed over again.
+    #[cfg(target_os = "linux")]
+    pub fn reset_image_path(&mut self) -> Result<(), String> {
+        self.logger.log(
+            Level::Warn,
+            "[preview] reset-native-path: the surface is recreated and the presenter re-attached",
+        );
+        if let Some(feed) = &self.feed {
+            feed.send(FeedCommand::CpuPresenter(None));
+        }
+        self.recreate_surface();
+        self.attach_image()
     }
 
     /// The frame the UI last set.
@@ -1214,10 +1439,29 @@ impl PreviewElement {
         }
     }
 
+    /// No Preview is on screen (true: the docked slot's page is away and no
+    /// Preview window is open), or one is again (false). After [`REST_AFTER`]
+    /// with none on screen the feed rests: the backend's surface goes down
+    /// and it renders no preview frames (recording and streaming don't use
+    /// them). Shown again, the surface comes back at once and the phase
+    /// never left (no "opening" words while the first frame returns). The
+    /// host may say it on every visibility pass: only a change acts.
+    pub fn rest(&mut self, on: bool) {
+        self.host_away.send_if_modified(|away| {
+            let changed = *away != on;
+            *away = on;
+            changed
+        });
+    }
+
     /// S3.1b: destroys and creates the backend's surface (the surface loss
     /// the smokes exercise); the feed, the presenter and the layer stay.
     pub fn recreate_surface(&self) {
         if let Some(feed) = &self.feed {
+            // The feed uses its latest bounds in the create request.
+            if let Some(bounds) = self.last_bounds() {
+                feed.send(FeedCommand::Bounds(bounds.clone()));
+            }
             feed.send(FeedCommand::RecreateSurface);
         }
     }
@@ -1263,6 +1507,9 @@ impl PreviewElement {
         if let Some(watchdog) = self.watchdog.take() {
             watchdog.abort();
         }
+        if let Some(rest) = self.rest.take() {
+            rest.abort();
+        }
         if let Some(feed) = self.feed.take() {
             self.handle.block_on(feed.stop());
         }
@@ -1278,9 +1525,77 @@ impl PreviewElement {
     }
 }
 
+struct PlacedBounds {
+    logical_rect: LayerRect,
+    surface: PreviewSurfaceBounds,
+}
+
+impl PlacedBounds {
+    fn new(rect: LayerRect, surface: PreviewSurfaceBounds) -> Self {
+        Self {
+            logical_rect: LayerRect::new(
+                rect.x.round(),
+                rect.y.round(),
+                rect.width.round(),
+                rect.height.round(),
+            ),
+            surface,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        // Wayland places in logical points, while the feed sizes in device
+        // pixels. At fractional scales their rounding boundaries can differ.
+        self.logical_rect == other.logical_rect
+            && (self.surface == other.surface
+                || quantized_bounds(self.surface.clone())
+                    == quantized_bounds(other.surface.clone()))
+    }
+}
+
+/// Compare layout in backing pixels while sending the original point values.
+fn quantized_bounds(mut bounds: PreviewSurfaceBounds) -> PreviewSurfaceBounds {
+    let scale = bounds.scale_factor;
+    let pixels = |points: f64| (points * scale).round();
+    bounds.screen_x = pixels(bounds.screen_x);
+    bounds.screen_y = pixels(bounds.screen_y);
+    bounds.width = pixels(bounds.width);
+    bounds.height = pixels(bounds.height);
+    bounds.screen_height = bounds.screen_height.map(pixels);
+    bounds.host_x = bounds.host_x.map(pixels);
+    bounds.host_y = bounds.host_y.map(pixels);
+    bounds.host_height = bounds.host_height.map(pixels);
+    bounds
+}
+
 enum Mode {
     FirstFrame { started_at: Instant, ledger: Ledger },
     Presenting { watch: PresentingWatch },
+}
+
+/// Whether opening the Preview has failed (P141/P146). The feed retries a
+/// session that failed every couple of seconds on its own, and each retry
+/// started the first-frame contract again, so a surface refused at once said
+/// "Opening preview…" forever and one that never answered said "Preview
+/// failed" only 15 s into the retry after its 30 s timeout. Electron's
+/// `surfaceFailed` says "Preview failed", with Retry, once the surface's open
+/// fails or times out, and keeps it until a frame or Retry. Here: a session
+/// failed since the opening began (the start, the last frame shown, or
+/// Retry), and the first-frame budget ran out. A surface that never answers
+/// fails at its request's 30 s deadline, as in Electron; one refused at once
+/// fails after the budget (15 s), not on the first of the feed's quiet
+/// retries. Waiting for the engine (no session tried) is never a failure.
+fn open_failed(failed_since_opening: u64, opening_ms: u64, budget_ms: u64) -> bool {
+    failed_since_opening > 0 && opening_ms >= budget_ms
+}
+
+/// The phase while the feed isn't connected.
+fn not_connected_phase(open_failed: bool) -> Phase {
+    if open_failed {
+        Phase::Fallback
+    } else {
+        Phase::Disconnected
+    }
 }
 
 async fn watchdog(
@@ -1290,6 +1605,7 @@ async fn watchdog(
     logger: Logger,
     status_tx: watch::Sender<PreviewStatus>,
     rearm: Arc<AtomicU64>,
+    bounds_invalidated: Arc<AtomicBool>,
 ) {
     let mut seen_rearm = rearm.load(Ordering::Relaxed);
     let mut tick = tokio::time::interval(TICK);
@@ -1299,6 +1615,11 @@ async fn watchdog(
         ledger: Ledger::default(),
     };
     let mut was_connected = false;
+    let mut bounds_session = None;
+    // P141/P146: since when the feed has been trying to open (the start,
+    // the last loss, or Retry), and how many of its sessions had failed then.
+    let mut opening_since = Instant::now();
+    let mut failures_at_opening = 0_u64;
     let mut last_frames_rendered: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
     // The host hid the video at the last tick.
@@ -1324,6 +1645,23 @@ async fn watchdog(
             Ok(t) => t.clone(),
             Err(_) => continue,
         };
+        let session = (
+            t.connected,
+            t.failed_sessions,
+            t.suspended,
+            t.parked,
+            t.resting,
+            t.cpu_ring_open.then_some(t.cpu_ring_generation),
+        );
+        if bounds_session
+            .replace(session)
+            .is_some_and(|previous| previous != session)
+        {
+            bounds_invalidated.store(true, Ordering::Relaxed);
+            // A new ring or rest transition can keep the same phase. Ask
+            // the UI to send bounds even if the slot never lays out again.
+            notify(UiRequest::Kick);
+        }
         let base = |phase: Phase, reason: Option<String>| PreviewStatus {
             phase,
             reason,
@@ -1336,11 +1674,27 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            // Retry preview while it can't open: "Opening preview…" again
+            // until a new attempt fails.
+            let rearmed = rearm.load(Ordering::Relaxed);
+            if rearmed != seen_rearm {
+                seen_rearm = rearmed;
+                opening_since = Instant::now();
+                failures_at_opening = t.failed_sessions;
+            }
             let reason = t
                 .last_error
                 .clone()
                 .unwrap_or_else(|| ENGINE_NOT_CONNECTED.to_string());
-            publish(base(Phase::Disconnected, Some(reason)), &mut current);
+            let failed = open_failed(
+                t.failed_sessions.saturating_sub(failures_at_opening),
+                opening_since.elapsed().as_millis() as u64,
+                Budgets::FIRST_FRAME.declare_fallback_after_ms,
+            );
+            publish(
+                base(not_connected_phase(failed), Some(reason)),
+                &mut current,
+            );
             continue;
         }
         if t.suspended || t.parked {
@@ -1355,17 +1709,21 @@ async fn watchdog(
             } else {
                 PARKED_REASON
             };
+            // Held down on purpose: the opening starts again at the resume.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
             publish(
                 base(Phase::Starting, Some(reason.to_string())),
                 &mut current,
             );
             continue;
         }
-        if t.hidden_by_host || t.held_by_check {
+        if t.hidden_by_host || t.held_by_check || t.resting {
             // The host hid the video on purpose (its page is away, a dialog
-            // is over the slot), or a performance check holds its last
-            // picture (`previewHold`): nothing on screen to judge, and
-            // nothing to heal. Unlike a park, the contract isn't reset: the phase stays,
+            // is over the slot), the feed rests (no Preview on screen), or a
+            // performance check holds its last picture (`previewHold`):
+            // nothing on screen to judge, and nothing to heal. Unlike a
+            // park, the contract isn't reset: the phase stays,
             // so a Preview that was presenting is still presenting when it
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
             last_frames_rendered = None;
@@ -1377,6 +1735,11 @@ async fn watchdog(
             resume_after_hidden(&mut mode);
         }
         let rearmed = rearm.load(Ordering::Relaxed);
+        if rearmed != seen_rearm {
+            // Retry preview: opening starts again too.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
+        }
         if !was_connected || rearmed != seen_rearm {
             // A fresh session, or Retry preview: the first-frame contract
             // starts again, its budget and its ladder from the top.
@@ -1389,23 +1752,45 @@ async fn watchdog(
                 ledger: Ledger::default(),
             };
         }
-        let frames_advancing = t.frames_rendered > 0
-            && last_frames_rendered.is_none_or(|last| t.frames_rendered > last);
         let presentation_advancing = t.presented_frame_id > 0
             && last_presented.is_none_or(|last| t.presented_frame_id > last);
+        let ring_advancing = t.cpu_ring_open && presentation_advancing;
+        let source_live = if t.cpu_ring_open {
+            t.cpu_source_live
+        } else {
+            None
+        };
+        let readback = source_live.is_some();
+        let frames_advancing = ring_advancing
+            || (!readback
+                && t.frames_rendered > 0
+                && last_frames_rendered.is_none_or(|last| t.frames_rendered > last));
+        let (compositor_scene_revision, compositor_frame_scene_revision) = program_scene_revisions(
+            t.compositor_scene_revision,
+            t.compositor_frame_scene_revision,
+            readback || (ring_advancing && t.presented_scene_revision.is_some()),
+            t.presented_scene_revision,
+        );
         last_frames_rendered = Some(t.frames_rendered);
         last_presented = Some(t.presented_frame_id);
         let snapshot = Snapshot {
             elapsed_ms: 0,
             surface_live: t.surface_live,
             native_presenting: t.presenter_attached,
+            source_live,
             frames_advancing,
             presentation_advancing,
             renderer_scene_revision: t.renderer_scene_revision,
-            compositor_scene_revision: t.compositor_scene_revision,
-            compositor_frame_scene_revision: t.compositor_frame_scene_revision,
+            compositor_scene_revision,
+            compositor_frame_scene_revision,
             metal_target_present: t.metal_target_present,
         };
+        let missing_sources = first_frame::presenting_without_live_sources(&snapshot);
+        if missing_sources && matches!(&mode, Mode::FirstFrame { .. }) {
+            mode = Mode::Presenting {
+                watch: PresentingWatch::default(),
+            };
+        }
         let mut next_mode = None;
         let next = match &mut mode {
             Mode::FirstFrame { started_at, ledger } => {
@@ -1420,6 +1805,13 @@ async fn watchdog(
                     false,
                 );
                 *ledger = next_ledger;
+                // A retry of a session that failed: still "Preview failed"
+                // until a frame shows (Electron keeps `failed` until then).
+                let failed = open_failed(
+                    t.failed_sessions.saturating_sub(failures_at_opening),
+                    opening_since.elapsed().as_millis() as u64,
+                    Budgets::FIRST_FRAME.declare_fallback_after_ms,
+                );
                 match assessment {
                     Assessment::Met => {
                         next_mode = Some(Mode::Presenting {
@@ -1427,10 +1819,18 @@ async fn watchdog(
                         });
                         base(Phase::Presenting, None)
                     }
+                    Assessment::Pending { reason } if failed => {
+                        base(Phase::Fallback, t.last_error.clone().or(Some(reason)))
+                    }
                     Assessment::Pending { reason } => base(Phase::Starting, Some(reason)),
                     Assessment::Heal { action, reason } => {
                         heal(action, &reason, &commands, &notify, &logger);
-                        base(Phase::Healing, Some(reason))
+                        let phase = if failed {
+                            Phase::Fallback
+                        } else {
+                            Phase::Healing
+                        };
+                        base(phase, Some(reason))
                     }
                     Assessment::Fallback { reason } => {
                         // Declared, with the blocked link; the presenting
@@ -1452,6 +1852,9 @@ async fn watchdog(
                 *watch = next_watch;
                 match presenting {
                     Presenting::Presenting => base(Phase::Presenting, None),
+                    Presenting::Observing { reason } if missing_sources => {
+                        base(Phase::Presenting, Some(reason))
+                    }
                     // Below the threshold: silent, the status stays.
                     Presenting::Observing { .. } => {
                         let mut status = base(current.phase, current.reason.clone());
@@ -1471,7 +1874,27 @@ async fn watchdog(
         if let Some(next_mode) = next_mode {
             mode = next_mode;
         }
+        if next.phase == Phase::Presenting {
+            // A frame shows: a later loss opens from here.
+            opening_since = Instant::now();
+            failures_at_opening = t.failed_sessions;
+        }
         publish(next, &mut current);
+    }
+}
+
+/// A read-back frame carries its own scene evidence, including when its
+/// scene is unknown. The suspended compositor cannot vouch for that frame.
+fn program_scene_revisions(
+    compositor: Option<u64>,
+    compositor_frame: Option<u64>,
+    use_ring: bool,
+    ring_revision: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if use_ring {
+        (ring_revision, ring_revision)
+    } else {
+        (compositor, compositor_frame)
     }
 }
 
@@ -1531,6 +1954,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounds_comparison_requires_both_logical_points_and_device_pixels_to_match() {
+        let placed = |rect, scale_factor| {
+            let window = WindowGeometry {
+                screen_x: 40.0,
+                screen_y: 60.0,
+                content_width: 800.0,
+                content_height: 600.0,
+                screen_height: 1000.0,
+                scale_factor,
+            };
+            PlacedBounds::new(rect, surface_bounds(&window, rect, Canvas::Slot, 0.0))
+        };
+        let rect = LayerRect::new(10.0, 20.0, 100.0, 60.0);
+        for scale in [1.25, 1.4, 2.0] {
+            let base = placed(rect, scale);
+            let jitter = placed(
+                LayerRect {
+                    width: 100.1,
+                    ..rect
+                },
+                scale,
+            );
+            assert!(base.matches(&jitter), "jitter at {scale}x");
+
+            let pixel_resize = placed(
+                LayerRect {
+                    width: 100.45,
+                    ..rect
+                },
+                scale,
+            );
+            assert_eq!(base.logical_rect, pixel_resize.logical_rect);
+            assert!(
+                !base.matches(&pixel_resize),
+                "device-pixel resize at {scale}x"
+            );
+
+            let before = LayerRect::new(10.49, 20.49, 100.49, 60.49);
+            let before_bounds = placed(before, scale);
+            for after in [
+                LayerRect { x: 10.51, ..before },
+                LayerRect { y: 20.51, ..before },
+                LayerRect {
+                    width: 100.51,
+                    ..before
+                },
+                LayerRect {
+                    height: 60.51,
+                    ..before
+                },
+            ] {
+                let after_bounds = placed(after, scale);
+                assert_eq!(
+                    quantized_bounds(before_bounds.surface.clone()),
+                    quantized_bounds(after_bounds.surface.clone()),
+                );
+                assert!(
+                    !before_bounds.matches(&after_bounds),
+                    "logical move or resize at {scale}x"
+                );
+            }
+        }
+        assert!(!placed(rect, 1.4).matches(&placed(rect, 1.401)));
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_requests_bounds_without_a_status_change() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.presented_frame_id = 1;
+        initial.presented_scene_revision = Some(1);
+        initial.renderer_scene_revision = Some(1);
+        initial.metal_target_present = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, mut ui) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(move |request| requests.send(request).unwrap()),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            invalidated.clone(),
+        ));
+
+        let deadline = TICK * 4;
+        let first = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert!(
+            matches!(first, Some(UiRequest::Status(status)) if status.phase == Phase::Presenting)
+        );
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.cpu_ring_generation += 1;
+            t.presented_frame_id += 1;
+        }
+        let request = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert_eq!(request, Some(UiRequest::Kick));
+        assert!(invalidated.swap(false, Ordering::Relaxed));
+
+        telemetry.lock().unwrap().resting = true;
+        let request = tokio::time::timeout(deadline, ui.recv()).await.unwrap();
+        assert_eq!(request, Some(UiRequest::Kick));
+        assert!(invalidated.load(Ordering::Relaxed));
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+        task.abort();
+    }
+
+    #[test]
     fn a_blocking_wait_from_a_plain_thread_neither_panics_nor_hangs() {
         // report_blocking is called from the host's own thread, not a runtime
         // thread. The old shape (the timeout as block_on's argument) panicked
@@ -1588,6 +2126,23 @@ mod tests {
     }
 
     #[test]
+    fn the_rings_current_frame_owns_its_scene_evidence() {
+        assert_eq!(
+            program_scene_revisions(Some(5), Some(4), true, Some(7)),
+            (Some(7), Some(7))
+        );
+        assert_eq!(
+            program_scene_revisions(Some(7), Some(7), true, None),
+            (None, None),
+            "an untagged frame cannot inherit the last reported scene"
+        );
+        assert_eq!(
+            program_scene_revisions(Some(5), Some(4), false, None),
+            (Some(5), Some(4))
+        );
+    }
+
+    #[test]
     fn the_routes_name_themselves() {
         assert_eq!(Route::parse("layer"), Some(Route::Layer));
         assert_eq!(Route::parse("texture"), Some(Route::Texture));
@@ -1630,6 +2185,29 @@ mod tests {
         assert!(texture_showing(Route::Layer, to_layer));
         assert_eq!(towards_texture.target(), Route::Texture);
         assert_eq!(towards_layer.target(), Route::Layer);
+    }
+
+    #[test]
+    fn a_feed_that_cannot_open_says_preview_failed_after_the_budget() {
+        let budget = Budgets::FIRST_FRAME.declare_fallback_after_ms;
+        // Waiting for the engine: no session tried, however long.
+        assert!(!open_failed(0, budget * 4, budget));
+        // A surface refused at once: still opening within the budget...
+        assert!(!open_failed(3, budget - 1, budget));
+        // ...and failed once the budget ran out.
+        assert!(open_failed(3, budget, budget));
+        // A surface that never answers fails at its 30 s request deadline.
+        assert!(open_failed(1, 30_000, budget));
+        // The slot words: Electron's "Preview failed" (with Retry), else
+        // "Opening preview…".
+        assert_eq!(
+            crate::words::phase(not_connected_phase(true)),
+            Some(crate::words::FAILED)
+        );
+        assert_eq!(
+            crate::words::phase(not_connected_phase(false)),
+            Some(crate::words::OPENING)
+        );
     }
 
     #[test]

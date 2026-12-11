@@ -248,7 +248,7 @@ fn decode_png(bytes: &[u8]) -> Result<Bitmap, String> {
 
 /// Where the preview is to be captured.
 struct Target {
-    id: u32,
+    id: CaptureId,
     /// The window's content size in points.
     viewport: (f64, f64),
     /// The canvas contain-fit into the slot, in window points.
@@ -341,8 +341,16 @@ fn closed_window(which: UiWindow) -> String {
     }
 }
 
+/// What names a window to [`capture`]: macOS's window number (the one
+/// `screencapture -l` takes), or Windows' `HWND`.
+#[cfg(not(target_os = "windows"))]
+type CaptureId = u32;
+#[cfg(target_os = "windows")]
+type CaptureId = u64;
+
 /// The window's number in the OS's capture APIs.
-fn window_number(handle: AnyWindowHandle, cx: &mut App) -> Result<u32, String> {
+#[cfg(not(target_os = "windows"))]
+fn window_number(handle: AnyWindowHandle, cx: &mut App) -> Result<CaptureId, String> {
     handle
         .update(cx, |_, window, _| {
             platform::current().capture_window_id(window)
@@ -354,6 +362,17 @@ fn window_number(handle: AnyWindowHandle, cx: &mut App) -> Result<u32, String> {
                 std::env::consts::OS
             )
         })
+}
+
+/// The window's `HWND` (not `capture_window_id`, which feeds the backend's
+/// capture filter and stays `None` on Windows).
+#[cfg(target_os = "windows")]
+fn window_number(handle: AnyWindowHandle, cx: &mut App) -> Result<CaptureId, String> {
+    handle
+        .update(cx, |_, window, _| {
+            platform::windows::window_capture::capture_handle(window)
+        })
+        .map_err(|_| "The window closed.".to_string())?
 }
 
 fn now_ms() -> u64 {
@@ -377,14 +396,14 @@ const WAKE_TO_CAPTURE: Duration = Duration::from_millis(700);
 /// first capture wakes the window and is thrown away; the second, a moment
 /// later, is the one kept.
 #[cfg(target_os = "macos")]
-async fn capture(id: u32, file: &Path, format: Format) -> Result<(), String> {
+async fn capture(id: CaptureId, file: &Path, format: Format) -> Result<(), String> {
     capture_once(id, file, format).await?;
     tokio::time::sleep(WAKE_TO_CAPTURE).await;
     capture_once(id, file, format).await
 }
 
 #[cfg(target_os = "macos")]
-async fn capture_once(id: u32, file: &Path, format: Format) -> Result<(), String> {
+async fn capture_once(id: CaptureId, file: &Path, format: Format) -> Result<(), String> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("The capture folder can't be made: {error}"))?;
@@ -443,8 +462,37 @@ async fn match_to_srgb(_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-async fn capture(_id: u32, _file: &Path, _format: Format) -> Result<(), String> {
+/// Windows: the window's client area through `PrintWindow`, twice for the
+/// same reason as on macOS (the first wakes a covered window).
+#[cfg(target_os = "windows")]
+async fn capture(id: CaptureId, file: &Path, format: Format) -> Result<(), String> {
+    capture_once(id, file, format).await?;
+    tokio::time::sleep(WAKE_TO_CAPTURE).await;
+    capture_once(id, file, format).await
+}
+
+#[cfg(target_os = "windows")]
+async fn capture_once(id: CaptureId, file: &Path, format: Format) -> Result<(), String> {
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)
+            .map_err(|error| format!("The capture folder can't be made: {error}"))?;
+    }
+    let Format::Png = format;
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let picture = platform::windows::window_capture::capture_client(id)?;
+        let image = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba)
+            .ok_or("capture-page: the picture's size and pixels disagree.")?;
+        image
+            .save_with_format(&path, image::ImageFormat::Png)
+            .map_err(|error| format!("The capture could not be saved: {error}"))
+    })
+    .await
+    .map_err(|error| format!("The window capture did not finish: {error}"))?
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn capture(_id: CaptureId, _file: &Path, _format: Format) -> Result<(), String> {
     Err(format!(
         "The window capture isn't written for {} yet (plan 260 gap 3).",
         std::env::consts::OS

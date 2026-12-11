@@ -3,7 +3,9 @@
 //! glowing 6 px tone dot leads, unless the tone is error/live (tinted chip,
 //! no dot) or a leading icon replaces the dot.
 
-use gpui::{AnyElement, App, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ElementId, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
+};
 
 use crate::{
     badge::{dot, glass_chip, tinted},
@@ -18,6 +20,7 @@ pub struct StatusBadge {
     tone: StatusTone,
     icon: Option<AnyElement>,
     appearance: Option<Appearance>,
+    id: Option<ElementId>,
 }
 
 impl StatusBadge {
@@ -28,6 +31,7 @@ impl StatusBadge {
             tone: StatusTone::Neutral,
             icon: None,
             appearance: None,
+            id: None,
         }
     }
 
@@ -45,6 +49,14 @@ impl StatusBadge {
     /// Replaces the glowing dot (and takes the tone when not error/live).
     pub fn icon(mut self, icon: impl IntoElement) -> Self {
         self.icon = Some(icon.into_any_element());
+        self
+    }
+
+    /// Scopes the badge's words in the accessibility tree. Their nodes are
+    /// named by their words, so two badges with the same words under one
+    /// parent need ids of their own (a duplicate node is a debug panic).
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -93,14 +105,14 @@ impl RenderOnce for StatusBadge {
                         t.muted_foreground
                     }))
                     .opacity(if emphasis { 0.8 } else { 1.0 })
-                    .child(label)
+                    .child(crate::label::static_text(label))
             }))
             .child(
                 div()
                     .max_w(px(160.0))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.value),
+                    .child(crate::label::static_text(self.value)),
             );
 
         let chip = div()
@@ -120,10 +132,14 @@ impl RenderOnce for StatusBadge {
             .children(mark)
             .child(words);
 
-        match self.tone {
+        let chip = match self.tone {
             StatusTone::Error => tinted(chip, t, t.destructive),
             StatusTone::Live => tinted(chip, t, t.live),
             _ => glass_chip(chip, t).text_color(hsla(t.foreground)),
+        };
+        match self.id {
+            Some(id) => div().id(id).flex_none().child(chip).into_any_element(),
+            None => chip.into_any_element(),
         }
     }
 }

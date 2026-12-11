@@ -229,6 +229,31 @@ pub fn portal_environment_available(env: &dyn Fn(&str) -> Option<String>) -> Res
     Ok(())
 }
 
+/// Whether the desktop portal can share the screen, from the session bus's
+/// answers (`diagnostics.linuxDesktop`'s portal check): the frontend must run
+/// or be startable, and expose ScreenCast. A bus that couldn't be asked
+/// proves nothing, so it never marks the entries unavailable.
+#[cfg(any(test, target_os = "linux"))]
+pub fn portal_screen_cast_ready(
+    portal: &crate::linux_desktop_check::LinuxPortalCheck,
+) -> Result<(), String> {
+    use crate::linux_desktop_check::BusServiceState;
+    match portal.frontend {
+        BusServiceState::Unknown => Ok(()),
+        BusServiceState::Missing => Err(
+            "no desktop portal is running on the session bus (org.freedesktop.portal.Desktop)"
+                .to_string(),
+        ),
+        BusServiceState::Running | BusServiceState::Activatable => {
+            if portal.screen_cast_version.is_some() || portal.detail.is_none() {
+                Ok(())
+            } else {
+                Err("the desktop portal offers no screen sharing (no portal backend implements ScreenCast)".to_string())
+            }
+        }
+    }
+}
+
 /// The two portal entries the Linux device list carries. The portal owns the
 /// picker, so there is exactly one monitor entry and one window entry; their
 /// availability reflects the session environment, not a monitor enumeration.
@@ -310,21 +335,15 @@ pub fn copy_to_bgra(
         match layout {
             PortalPixelLayout::Bgra => dst_row.copy_from_slice(src_row),
             PortalPixelLayout::Bgrx => {
-                dst_row.copy_from_slice(src_row);
-                for px in dst_row.chunks_exact_mut(4) {
-                    px[3] = 0xff;
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    d.copy_from_slice(&[s[0], s[1], s[2], 0xff]);
                 }
             }
             PortalPixelLayout::Rgbx | PortalPixelLayout::Rgba => {
+                let has_alpha = layout == PortalPixelLayout::Rgba;
                 for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = if layout == PortalPixelLayout::Rgba {
-                        s[3]
-                    } else {
-                        0xff
-                    };
+                    let alpha = if has_alpha { s[3] } else { 0xff };
+                    d.copy_from_slice(&[s[2], s[1], s[0], alpha]);
                 }
             }
         }
@@ -481,6 +500,46 @@ mod tests {
     }
 
     #[test]
+    fn the_portal_shares_the_screen_only_when_it_runs_with_screen_cast() {
+        use crate::linux_desktop_check::{BusServiceState, LinuxPortalCheck};
+        let check = |frontend, version: Option<u32>, detail: Option<&str>| LinuxPortalCheck {
+            frontend,
+            screen_cast_version: version,
+            backends: Vec::new(),
+            detail: detail.map(str::to_string),
+        };
+        assert!(portal_screen_cast_ready(&check(BusServiceState::Running, Some(5), None)).is_ok());
+        assert!(
+            portal_screen_cast_ready(&check(BusServiceState::Activatable, Some(4), None)).is_ok()
+        );
+        // The bus couldn't be asked: no verdict, the entries stay available.
+        assert!(
+            portal_screen_cast_ready(&check(BusServiceState::Unknown, None, Some("bus"))).is_ok()
+        );
+        let missing = portal_screen_cast_ready(&check(BusServiceState::Missing, None, None))
+            .expect_err("no frontend");
+        assert!(
+            missing.contains("no desktop portal is running"),
+            "{missing}"
+        );
+        let no_cast = portal_screen_cast_ready(&check(
+            BusServiceState::Running,
+            None,
+            Some("ScreenCast: no such interface"),
+        ))
+        .expect_err("no ScreenCast");
+        assert!(no_cast.contains("no screen sharing"), "{no_cast}");
+        // Either reason makes both entries unavailable, with the reason.
+        let devices = portal_capture_devices(Err(missing));
+        assert!(devices.iter().all(|d| {
+            d.status == DeviceStatus::Unavailable
+                && d.detail
+                    .as_deref()
+                    .is_some_and(|w| w.contains("no desktop portal is running"))
+        }));
+    }
+
+    #[test]
     fn portal_environment_needs_a_bus_and_a_display() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
             move |key: &str| -> Option<String> {
@@ -549,7 +608,10 @@ mod tests {
             2,
             &mut dst
         ));
-        assert_eq!(&dst[0..8], &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(
+            dst,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
         assert!(copy_to_bgra(
             PortalPixelLayout::Bgra,
             &src,

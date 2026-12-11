@@ -61,6 +61,7 @@ import {
   waitForSessionTerminalStatus
 } from './lib/session-decay-gates.mjs'
 import { connectBackend, request, sessionSelectsMicrophone } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const outputDirectory = resolve(
   process.env.VIDEORC_SMOKE_OUTPUT_DIR ??
@@ -485,11 +486,14 @@ if (!realScreen && !realCamera) {
       'it does not prove real-device source freshness (run with REAL_SCREEN/REAL_CAMERA under TCC).'
   )
 }
+// Before the launch: the first real camera only with the run's opt-in.
+if (realCamera) requireRealDevicesOptIn('VIDEORC_DECAY_REAL_CAMERA=1 (the first real camera)')
 try {
   const launch = await launchDevApp({
     spawnSpec: packagedAppExecutable ? { command: packagedAppExecutable, args: [] } : undefined,
     packagedSmokeCommandCapability: packagedSmokeCapability,
     env: {
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_USER_DATA_DIR: userDataDir,

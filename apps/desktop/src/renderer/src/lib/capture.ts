@@ -2991,6 +2991,25 @@ export interface ReconcileSourceSelectionOptions {
   holdStandIns?: boolean
   /** A running disconnected camera keeps its last frame until it reconnects. */
   disconnectedCameraId?: string
+  /**
+   * No first camera or microphone for a slot nobody chose; a remembered pick
+   * is still found (GPUI's `withhold_defaults`). Smoke runs, so a fresh
+   * profile never opens a real device on its own (incident 2026-12-09).
+   */
+  withholdDeviceDefaults?: boolean
+}
+
+/**
+ * Whether the Studio withholds its first camera and microphone: what main
+ * says once its runtime info is in (`smokeDeviceDefaultsWithheld`). Until
+ * then a dev build withholds (a smoke's first device list can beat the
+ * answer) and a packaged one does not, so the product never changes.
+ */
+export function deviceDefaultsWithheld(
+  runtime: { smokeDeviceDefaultsWithheld?: boolean } | null,
+  devBuild: boolean
+): boolean {
+  return runtime ? runtime.smokeDeviceDefaultsWithheld === true : devBuild
 }
 
 export function reconcileSourceSelection(
@@ -3132,7 +3151,7 @@ export function reconcileSourceSelection(
     : (disconnectedCamera ??
       (holdingCamera
         ? cameras.find((device) => device.id === nextSources.cameraId)
-        : (rememberedCamera ?? cameras[0])))
+        : (rememberedCamera ?? (options.withholdDeviceDefaults ? undefined : cameras[0]))))
   const cameraStandIn =
     !cameraOff &&
     (holdingCamera ||
@@ -3160,7 +3179,7 @@ export function reconcileSourceSelection(
         rememberedMicrophoneId,
         nativeMicrophoneNameFor(nextSources.microphoneName),
         microphones
-      ) ?? microphones[0])
+      ) ?? (options.withholdDeviceDefaults ? undefined : microphones[0]))
   nextSources.microphoneOff = microphoneOff ? true : undefined
 
   const cameraIdentity = sourceIdentityFor(selectedCamera)

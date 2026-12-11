@@ -99,7 +99,8 @@ export const SCENARIOS = [
     steps: [
       ...seedCamera,
       { click: { id: 'quick-settings-background-trigger' } },
-      { click: { name: 'Slight blur' } }
+      // Blur shows the caveat (P261). Off macOS the blur tile is disabled (no effects there yet), so it stays Off.
+      ...(process.platform === 'darwin' ? [{ click: { name: 'Slight blur' } }] : [])
     ],
     close: clearCamera,
     finally: clearCamera
@@ -173,7 +174,8 @@ export const ROWS = [
     kind: 'control',
     states: ['camera-background-popover'],
     label: '^Slight blur$',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P258',
@@ -181,7 +183,8 @@ export const ROWS = [
     kind: 'control',
     states: ['camera-background-popover'],
     label: '^Strong blur$',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P259',
@@ -221,7 +224,8 @@ export const ROWS = [
     title: 'Lock line',
     kind: 'text',
     states: ['camera-background-popover'],
-    label: '^Done on this Mac, before anything is recorded or sent\\.$',
+    // The device noun is the platform's (`lock_line`): Mac, PC or computer.
+    label: '^Done on this (Mac|PC|computer), before anything is recorded or sent\\.$',
     role: null
   },
   {
@@ -256,5 +260,30 @@ export const ROWS = [
     states: ['camera-choose-image-dialog'],
     label: '^Done$',
     role: 'button'
+  },
+  // Windows and Linux have no background effects yet (plan 258 D13; their stages are S10 and S11), so as in
+  // Electron the blur tiles are disabled and say why. These rows prove that; the macOS rows above
+  // prove the enabled tiles.
+  {
+    row: 'P258',
+    title: 'Tile "Slight blur" (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['camera-background-popover'],
+    label: '^Slight blur$',
+    role: 'button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P258',
+    title: 'Tile "Strong blur" (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['camera-background-popover'],
+    label: '^Strong blur$',
+    role: 'button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
   }
 ]

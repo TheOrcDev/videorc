@@ -123,7 +123,8 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         if let Some(command) = toast_user_error(Failure::Rpc(error), context, toast_id) {
-            self.post(vec![command]);
+            // Only the stream report's switches (a press) save (W189).
+            self.post_press_answers(vec![command]);
         }
         self.read_stream_report().await;
     }

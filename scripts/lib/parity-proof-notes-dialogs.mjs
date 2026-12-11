@@ -1,4 +1,4 @@
-// Notes window (P1037, P1039-P1041, P1045-P1048) and Global Dialogs (P1433-P1452)
+// Notes window (P1037-P1048) and Global Dialogs (P1433-P1452)
 // macOS parity proof scenarios and row specs.
 //
 // Notes safety rule: every scenario that disables OS capture protection to shoot the Notes
@@ -558,6 +558,42 @@ export const ROWS = [
     role: 'multiline-text-input'
   },
   {
+    row: 'P1038',
+    title: 'Notes textarea "Notes for this recording"',
+    kind: 'control',
+    states: ['notes-default-controls'],
+    label: '^Notes for this recording$',
+    role: 'multiline-text-input'
+  },
+  {
+    row: 'P1042',
+    title: 'Word count',
+    kind: 'text',
+    states: ['notes-default-controls'],
+    label: '^\\d+ words?$'
+  },
+  {
+    row: 'P1043',
+    title: 'Save state',
+    kind: 'text',
+    states: ['notes-default-controls'],
+    label: '^Saved$'
+  },
+  {
+    row: 'P1043',
+    title: 'Save state after a failed save',
+    kind: 'text',
+    states: ['notes-save-failed'],
+    label: '^Not saved$'
+  },
+  {
+    row: 'P1044',
+    title: '"Hidden from recordings and streams"',
+    kind: 'text',
+    states: ['notes-default-controls'],
+    label: '^Hidden from recordings and streams$'
+  },
+  {
     row: 'P1039',
     title: 'Capture-exposed alert title',
     kind: 'text',
@@ -1052,6 +1088,7 @@ export const ROWS = [
     title: 'YouTube consent agreement checkbox',
     kind: 'control',
     states: ['dialog-youtube-consent'],
+    label: '^I agree to the Videorc and YouTube terms',
     role: 'check-box'
   },
   {

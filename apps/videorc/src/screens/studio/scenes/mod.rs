@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, ColorSpace, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle, FontWeight,
-    Hsla, KeyDownEvent, ObjectFit, Role, SharedString, TextRun, Window, canvas, div, img,
+    Hsla, KeyDownEvent, ObjectFit, Role, SharedString, TextRun, Toggled, Window, canvas, div, img,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
 use tokio::sync::watch;
@@ -63,6 +63,7 @@ use videorc_app_core::studio::screen_views::TalkShowRoomView;
 use videorc_kit::chrome::{box_shadow, focus_ring};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::{self, FONT, TypeScale, faded_over, hsla, with_alpha};
 use videorc_kit::tokens::{Color, Shadow, Theme, radius, text};
 use videorc_kit::tooltip::tooltip;
@@ -73,6 +74,7 @@ use videorc_kit::{
 use videorc_protocol::ScreenPrivacy;
 
 use super::transport::{AppStudio, OpenPage};
+use crate::app::a11y_disabled::A11yDisabledExt as _;
 use crate::app::bridge::Mirror;
 use crate::app::hotkeys::{Hotkeys, node_platform};
 use crate::app::permissions::Permissions;
@@ -1069,7 +1071,7 @@ fn card_keys(keys: &[CardKey]) -> Option<AnyElement> {
                 CardKey::Conflict { reason, .. } => div()
                     .min_w_0()
                     .truncate()
-                    .child(reason.clone())
+                    .child(static_text(reason.clone()))
                     .into_any_element(),
             }
         }))
@@ -1081,8 +1083,17 @@ fn card_keys(keys: &[CardKey]) -> Option<AnyElement> {
 /// words, medium weight, or the general line.
 fn scenes_line(line: &ScenesLine) -> AnyElement {
     match line {
-        ScenesLine::General => div().child(copy::LINE_GENERAL).into_any_element(),
+        ScenesLine::General => static_text(copy::LINE_GENERAL).into_any_element(),
+        // One label for the sentence the keys are bold in.
         ScenesLine::Keys { first, last } => div()
+            .id("scenes-line")
+            .role(Role::Label)
+            .aria_label(format!(
+                "{} {first} {} {last} {}",
+                copy::LINE_LEAD,
+                copy::LINE_TO,
+                copy::LINE_TAIL
+            ))
             .flex()
             .flex_wrap()
             .items_center()
@@ -1101,6 +1112,10 @@ fn status_line(status: &SceneSwitchStatusLine, t: &Theme) -> AnyElement {
     div()
         .id("scene-switch-status")
         .role(Role::Status)
+        .aria_label(status.title.clone())
+        .when_some(status.detail.clone(), |row, detail| {
+            row.aria_description(detail)
+        })
         .flex()
         .items_start()
         .gap(px(6.))
@@ -1266,7 +1281,7 @@ impl ScenesSection {
                         .color(t.muted_foreground)
                         .hidden(true),
                 )
-                .child(SCENE_SWITCH_PENDING_LABEL)
+                .child(static_text(SCENE_SWITCH_PENDING_LABEL))
                 .into_any_element()
         } else {
             div()
@@ -1274,7 +1289,11 @@ impl ScenesSection {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(card.meta.clone().unwrap_or_default())
+                .children(
+                    card.meta
+                        .clone()
+                        .map(|meta| static_text_with_id("scene-card-meta", meta)),
+                )
                 .child(self.text_measure(&card.id, false, cx))
                 .into_any_element()
         };
@@ -1378,6 +1397,18 @@ impl ScenesSection {
             .group(KEBAB_HOST)
             .role(Role::Button)
             .aria_label(card.name.clone())
+            // `scene-card.tsx`: the scene on stream is the pressed card (its
+            // check is hidden from a screen reader), and a card that can't go
+            // on says why, as its tooltip does.
+            .aria_toggled(if card.on_stream {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .when_some(
+                card.disabled_reason.clone().filter(|_| card.disabled),
+                |card_box, reason| card_box.aria_description(reason),
+            )
             .track_focus(&focus)
             .tab_index(0)
             .relative()
@@ -1515,6 +1546,9 @@ impl ScenesSection {
                     DropEdge::After => line.right(px(-5.)),
                 }
             }))
+            // `scene-list.tsx` disables the name button of a scene that can't
+            // go on (P463); the card keeps its focus stop for ⌥← ⌥→.
+            .a11y_disabled(disabled)
             .into_any_element()
     }
 
@@ -1543,15 +1577,21 @@ impl ScenesSection {
                 // reason in a library from a newer Videorc.
                 div()
                     .id("scene-add-reason")
-                    .child(
-                        Button::new("scene-add")
+                    .child({
+                        let add = Button::new("scene-add")
                             .variant(ButtonVariant::Outline)
                             .label(menu_copy::ADD_SCENE)
                             .disabled(gallery.read_only)
                             .on_click(
                                 cx.listener(|section, _, window, cx| section.open_add(window, cx)),
-                            ),
-                    )
+                            );
+                        // The tooltip's reason, for a screen reader too.
+                        if gallery.read_only {
+                            add.accessibility_description(copy::READ_ONLY_REASON)
+                        } else {
+                            add
+                        }
+                    })
                     .when(gallery.read_only, |wrap| {
                         wrap.tooltip(tooltip(copy::READ_ONLY_REASON))
                     }),
@@ -1655,7 +1695,7 @@ impl ScenesSection {
                 .type_scale(text::LABEL)
                 .font_weight(FontWeight::NORMAL)
                 .text_color(muted)
-                .child(error)
+                .child(static_text(error))
         });
         let status = gallery.status.as_ref().map(|status| status_line(status, t));
         // P285: why some scenes can't go on, once, under the cards.
@@ -1667,7 +1707,7 @@ impl ScenesSection {
                 .gap(px(8.))
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(div().min_w_0().child(reason))
+                .child(div().min_w_0().child(static_text(reason)))
                 .child(
                     Button::new("scenes-open-sources")
                         .variant(ButtonVariant::Outline)
@@ -1724,7 +1764,12 @@ impl Render for ScenesSection {
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(ScenesSectionView::room_open_line()),
+                            // A text node, so a screen reader hears why the
+                            // scenes are gone.
+                            .child(videorc_kit::label::static_text_with_id(
+                                "scenes-room-open-line",
+                                ScenesSectionView::room_open_line(),
+                            )),
                     )
                     .when_some(host, |row, host| {
                         row.child(
@@ -1736,7 +1781,7 @@ impl Render for ScenesSection {
                                     div()
                                         .type_scale(text::META)
                                         .text_color(hsla(t.muted_foreground))
-                                        .child(USE_SCENES),
+                                        .child(videorc_kit::label::static_text(USE_SCENES)),
                                 )
                                 .child(
                                     Switch::new("room-use-scenes")

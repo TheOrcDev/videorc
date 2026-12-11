@@ -146,6 +146,10 @@ impl Alert {
     /// `AlertAction`: a trailing control in its own column. The text wraps
     /// before the action; when space is tight, the action wraps below it.
     pub fn action(mut self, action: impl IntoElement) -> Self {
+        debug_assert!(
+            self.action.is_none(),
+            "Alert::action already has a value. Pass one row with every button."
+        );
         self.action = Some(action.into_any_element());
         self
     }
@@ -156,6 +160,10 @@ impl Alert {
     /// to the controls (Start and × at `xs` make it 46 px). Wraps under the
     /// title when the line is too narrow.
     pub fn inline_action(mut self, action: impl IntoElement) -> Self {
+        debug_assert!(
+            self.inline_action.is_none(),
+            "Alert::inline_action already has a value. Pass one row with every button."
+        );
         self.inline_action = Some(action.into_any_element());
         self
     }
@@ -298,6 +306,24 @@ impl RenderOnce for Alert {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Alert::action already has a value. Pass one row with every button.")]
+    fn action_rejects_repeated_calls() {
+        Alert::new("repeated-action").action(div()).action(div());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "Alert::inline_action already has a value. Pass one row with every button."
+    )]
+    fn inline_action_rejects_repeated_calls() {
+        Alert::new("repeated-inline-action")
+            .inline_action(div())
+            .inline_action(div());
+    }
 
     #[test]
     fn only_destructive_is_assertive() {

@@ -18,7 +18,10 @@
 //! Text fields and the strips' own arrow keys are untouched: a key a focused
 //! control binds is taken by it before it bubbles here.
 
-use gpui::{Action, App, Context, InteractiveElement, KeyBinding, Subscription, Window, actions};
+use gpui::{
+    Action, App, Context, FocusHandle, InteractiveElement, KeyBinding, Subscription, Window,
+    actions,
+};
 
 actions!(videorc_tab_focus, [FocusNextControl, FocusPrevControl]);
 
@@ -99,6 +102,43 @@ pub fn install<V: 'static>(window: &Window, cx: &mut Context<V>) -> Subscription
     })
 }
 
+/// The window's keys work with nothing clicked (W192): a key pressed while
+/// nothing has focus is dispatched from above every key context, where no
+/// context-gated binding matches (the shell's page and window chords, ⌘K,
+/// the Preview key…). Electron listens on the document, so its keys always
+/// work.
+///
+/// So the root view's own `root` focus (the handle its root element tracks)
+/// takes the focus when the window opens, and again whenever the focus is
+/// lost (a focused element stopped drawing, or a `blur`): first to the
+/// closest focusable ancestor of what had it, still drawn (an open dialog
+/// keeps it, so its gate still holds), else to `root`. Focusing `root` moves
+/// no Tab stop: it is the first node in the window's tab order and not a
+/// stop itself, so Tab still lands where it did from nothing. Keep the
+/// subscription for the life of the root view.
+pub fn keep_focus<V: 'static>(
+    root: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    if window.focused(cx).is_none() {
+        window.focus(root, cx);
+    }
+    let root = root.clone();
+    cx.on_focus_lost(window, move |_, window, cx| {
+        let target = window
+            .focus_lost_restore_target(cx)
+            .unwrap_or_else(|| root.clone());
+        window.focus(&target, cx);
+        // The drawn frame must learn the new focus, or the next loss goes
+        // unseen (a dialog that kept the focus, then closed). GPUI draws no
+        // frame for a focus moved here, and ignores a refresh asked for
+        // inside the draw, so it is asked for after. A target that is not
+        // drawn leaves the focus path empty before and after: no loop.
+        cx.defer_in(window, |_, window, _| window.refresh());
+    })
+}
+
 /// A window's root element takes Tab and Shift-Tab.
 pub trait TabRoot: InteractiveElement + Sized {
     fn tab_root<V: 'static>(self, cx: &mut Context<V>) -> Self {
@@ -157,6 +197,217 @@ mod tests {
             first_action(&keymap, "shift-tab", "TabRoot Input"),
             FocusPrevControl.name()
         );
+    }
+
+    /// W192: the shell's shape where keys meet it. The root element tracks
+    /// the window's own focus and carries `tab_root` and ⌘K's handler, as
+    /// `Shell::render` does; a page holds a control (a tab stop), and a
+    /// dialog (`Dialog`, the key context gpui-base's dialogs carry) can be
+    /// open with a control of its own. The Preview key's handler is the
+    /// app's, as in `main.rs`; the bindings are the shell's real ones.
+    mod shell_keys {
+        use std::{cell::Cell, rc::Rc};
+
+        use gpui::{
+            Context, FocusHandle, IntoElement, Render, Subscription, TestAppContext,
+            VisualTestContext, Window, div, prelude::*, px,
+        };
+
+        use crate::app::menus::{self, TogglePreview, ToggleSearch};
+        use crate::app::tab_focus::{self, TabRoot as _};
+
+        struct ShellLike {
+            root: FocusHandle,
+            control: FocusHandle,
+            dialog: FocusHandle,
+            dialog_control: FocusHandle,
+            control_shown: bool,
+            dialog_open: bool,
+            dialog_control_shown: bool,
+            searches: Rc<Cell<usize>>,
+            _tab_focus: Subscription,
+            _keep_focus: Option<Subscription>,
+        }
+
+        impl ShellLike {
+            fn new(keep_focus: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+                let root = cx.focus_handle();
+                Self {
+                    _tab_focus: tab_focus::install(window, cx),
+                    _keep_focus: keep_focus.then(|| tab_focus::keep_focus(&root, window, cx)),
+                    root,
+                    control: cx.focus_handle().tab_stop(true),
+                    dialog: cx.focus_handle(),
+                    dialog_control: cx.focus_handle().tab_stop(true),
+                    control_shown: true,
+                    dialog_open: false,
+                    dialog_control_shown: true,
+                    searches: Rc::default(),
+                }
+            }
+        }
+
+        impl Render for ShellLike {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .track_focus(&self.root)
+                    .tab_root(cx)
+                    .on_action(cx.listener(|this, _: &ToggleSearch, _, _| {
+                        this.searches.set(this.searches.get() + 1)
+                    }))
+                    .child(div().key_context("Page").when(self.control_shown, |page| {
+                        page.child(div().w(px(40.)).h(px(20.)).track_focus(&self.control))
+                    }))
+                    .when(self.dialog_open, |root| {
+                        root.child(div().key_context("Dialog").track_focus(&self.dialog).when(
+                            self.dialog_control_shown,
+                            |dialog| {
+                                dialog.child(
+                                    div()
+                                        .w(px(40.))
+                                        .h(px(20.))
+                                        .track_focus(&self.dialog_control),
+                                )
+                            },
+                        ))
+                    })
+            }
+        }
+
+        struct Rig<'a> {
+            view: gpui::Entity<ShellLike>,
+            window: &'a mut VisualTestContext,
+            previews: Rc<Cell<usize>>,
+        }
+
+        impl<'a> Rig<'a> {
+            fn open(keep_focus: bool, cx: &'a mut TestAppContext) -> Self {
+                let previews = Rc::new(Cell::new(0));
+                cx.update(|cx| {
+                    videorc_kit::init(cx);
+                    tab_focus::init(cx);
+                    cx.bind_keys(menus::shell_bindings());
+                    let bindings = menus::menu_less_bindings(cx, &menus::windows(), true);
+                    cx.bind_keys(bindings);
+                    let previews = previews.clone();
+                    cx.on_action(move |_: &TogglePreview, _| previews.set(previews.get() + 1));
+                });
+                let (view, window) =
+                    cx.add_window_view(|window, cx| ShellLike::new(keep_focus, window, cx));
+                window.run_until_parked();
+                Self {
+                    view,
+                    window,
+                    previews,
+                }
+            }
+
+            /// The Preview key and ⌘K (a chord with no menu item): how many
+            /// of the two ran.
+            fn press_shell_keys(&mut self) -> usize {
+                let (previews, searches) = (self.previews.get(), self.searches());
+                self.window.simulate_keystrokes("secondary-p");
+                self.window.simulate_keystrokes("secondary-k");
+                self.window.run_until_parked();
+                (self.previews.get() - previews) + (self.searches() - searches)
+            }
+
+            fn searches(&mut self) -> usize {
+                self.view
+                    .read_with(self.window, |view, _| view.searches.get())
+            }
+
+            fn update(
+                &mut self,
+                f: impl FnOnce(&mut ShellLike, &mut Window, &mut Context<ShellLike>),
+            ) {
+                let view = self.view.clone();
+                self.window.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        f(view, window, cx);
+                        cx.notify();
+                    })
+                });
+                self.window.run_until_parked();
+            }
+
+            fn focused(&mut self, handle: impl Fn(&ShellLike) -> FocusHandle) -> bool {
+                let view = self.view.clone();
+                self.window.update(|window, cx| {
+                    let handle = handle(view.read(cx));
+                    handle.is_focused(window)
+                })
+            }
+        }
+
+        /// What the bug was: with nothing focused, no shell key runs.
+        #[gpui::test]
+        fn without_it_a_fresh_window_ignores_the_shell_keys(cx: &mut TestAppContext) {
+            let mut rig = Rig::open(false, cx);
+            assert_eq!(rig.press_shell_keys(), 0);
+        }
+
+        #[gpui::test]
+        fn a_fresh_window_runs_the_preview_key_and_a_shell_chord(cx: &mut TestAppContext) {
+            let mut rig = Rig::open(true, cx);
+            assert!(rig.focused(|view| view.root.clone()));
+            assert_eq!(rig.previews.get(), 0);
+            rig.window.simulate_keystrokes("secondary-p");
+            assert_eq!(rig.previews.get(), 1, "the Preview key ran");
+            rig.window.simulate_keystrokes("secondary-k");
+            assert_eq!(rig.searches(), 1, "⌘K (no menu item) ran");
+        }
+
+        /// The window's focus moves no Tab stop: the first Tab lands where
+        /// it does from nothing.
+        #[gpui::test]
+        fn tab_from_a_fresh_window_lands_on_the_first_stop(cx: &mut TestAppContext) {
+            let mut rig = Rig::open(true, cx);
+            rig.window.simulate_keystrokes("tab");
+            assert!(rig.focused(|view| view.control.clone()));
+        }
+
+        #[gpui::test]
+        fn the_shell_keys_survive_the_focus_going_away(cx: &mut TestAppContext) {
+            let mut rig = Rig::open(true, cx);
+            // A blur (a field's Escape, a menu closing with nothing to give
+            // the focus back to).
+            rig.update(|_, window, cx| window.blur(cx));
+            assert_eq!(rig.press_shell_keys(), 2, "after a blur");
+            // The focused control stops drawing.
+            rig.update(|view, window, cx| window.focus(&view.control, cx));
+            rig.update(|view, _, _| view.control_shown = false);
+            assert!(!rig.focused(|view| view.control.clone()));
+            assert_eq!(rig.press_shell_keys(), 2, "after the focused control went");
+            // A dialog closes without handing the focus back.
+            rig.update(|view, window, cx| {
+                view.dialog_open = true;
+                window.focus(&view.dialog_control, cx);
+            });
+            rig.update(|view, _, _| view.dialog_open = false);
+            assert_eq!(rig.press_shell_keys(), 2, "after a dialog closed");
+        }
+
+        /// An open dialog still holds the shell's keys (`SHELL_GATE`, P061),
+        /// and a focus lost inside it stays inside it.
+        #[gpui::test]
+        fn an_open_dialog_still_holds_the_shell_keys(cx: &mut TestAppContext) {
+            let mut rig = Rig::open(true, cx);
+            rig.update(|view, window, cx| {
+                view.dialog_open = true;
+                window.focus(&view.dialog_control, cx);
+            });
+            assert_eq!(rig.press_shell_keys(), 0, "a dialog holds them");
+            rig.update(|view, _, _| view.dialog_control_shown = false);
+            assert!(
+                rig.focused(|view| view.dialog.clone()),
+                "the focus stays in the dialog"
+            );
+            assert_eq!(rig.press_shell_keys(), 0, "and the dialog still holds them");
+            rig.update(|view, _, _| view.dialog_open = false);
+            assert_eq!(rig.press_shell_keys(), 2, "closed, they run again");
+        }
     }
 
     #[test]

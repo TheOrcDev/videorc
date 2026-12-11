@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::{
     chrome::{self, Direction, box_shadow},
+    tabular_nums::TabularNums,
     theme::{Appearance, hsla, resolve, with_alpha},
     tokens::{Color, Shadow, Theme, radius},
 };
@@ -46,6 +47,7 @@ pub struct Badge {
     /// the glowing dot (Electron StatusBadge's `icon`).
     icon: Option<AnyElement>,
     appearance: Option<Appearance>,
+    tabular_nums: bool,
 }
 
 impl Badge {
@@ -55,7 +57,16 @@ impl Badge {
             variant: BadgeVariant::Default,
             icon: None,
             appearance: None,
+            tabular_nums: false,
         }
+    }
+
+    /// Digits of one width (`className="tabular-nums"`): a count that
+    /// changes (unread questions, a pane's unseen messages, a cut's length)
+    /// keeps the chip's width.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
+        self
     }
 
     pub fn variant(mut self, variant: BadgeVariant) -> Self {
@@ -166,9 +177,11 @@ impl RenderOnce for Badge {
                 .line_height(px(16.0))
                 .font_weight(FontWeight::MEDIUM)
         };
+        let tabular = self.tabular_nums;
         let words = (!icon_only).then(|| {
             div()
                 .relative()
+                .when(tabular, |words| words.tabular_nums())
                 .child(crate::label::static_text(self.label))
         });
         let leading = self.icon.map(|mark| {

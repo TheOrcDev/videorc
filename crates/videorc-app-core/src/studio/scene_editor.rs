@@ -75,6 +75,10 @@ pub const HIDE_THE_BANNER: UserErrorContext = UserErrorContext {
     action: "hide",
     object: "the banner",
 };
+pub const HIDE_THE_BANNERS: UserErrorContext = UserErrorContext {
+    action: "hide",
+    object: "the banners",
+};
 pub const CHANGE_THE_BANNER: UserErrorContext = UserErrorContext {
     action: "change",
     object: "the banner",
@@ -1234,6 +1238,13 @@ impl<B: StudioBackend> Studio<B> {
     /// `hideBanner`.
     pub async fn hide_banner(&self, id: &str) -> bool {
         self.banner_call(BANNERS_HIDE_METHOD, json!({ "id": id }), HIDE_THE_BANNER)
+            .await
+    }
+
+    /// `hideBanner()` with no id: every banner hidden at once (`banners.hide`
+    /// with no id), said as "the banners" when it fails.
+    pub async fn hide_all_banners(&self) -> bool {
+        self.banner_call(BANNERS_HIDE_METHOD, json!({}), HIDE_THE_BANNERS)
             .await
     }
 

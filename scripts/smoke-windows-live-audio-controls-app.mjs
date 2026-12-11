@@ -10,16 +10,25 @@ import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { nativeWindowsScreenCandidates } from './lib/windows-native-screen-gates.mjs'
 import {
+  CAPTURE_WORKER_FAILURE_CODES,
+  DIRECTSHOW_MICROPHONE_PATH,
   assertLiveAudioUpdate,
+  evaluateAudioBusEvidence,
+  evaluateAudioOutputShape,
   evaluateLiveAudioEvidence,
+  evaluateRapidBurst,
+  evaluateStopRaceUpdate,
   liveAudioEvidenceWindows,
   parseCaptureMediaClock,
   parseFfmpegMaxVolume,
   projectWallTimeToMediaSeconds,
+  rendererLaunchSyncSettled,
   selectWindowsDshowCamera,
-  selectWindowsDshowMicrophone
+  selectWindowsDshowMicrophone,
+  windowsMicrophonePath
 } from './lib/windows-live-audio-gates.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 if (process.platform !== 'win32') {
   throw new Error('The physical Windows live-microphone smoke must run on Windows.')
@@ -44,6 +53,7 @@ const holdMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_HOLD_MS ?? 3_500)
 const listenerBindMs = Number(process.env.VIDEORC_SMOKE_LISTENER_BIND_MS ?? 1_500)
 const sourceWarmupMs = Number(process.env.VIDEORC_WINDOWS_SOURCE_WARMUP_MS ?? 30_000)
 const stopRaceTimeoutMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_STOP_RACE_MS ?? 15_000)
+const launchSyncMs = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_LAUNCH_SYNC_MS ?? 5_000)
 const basePort = Number(process.env.VIDEORC_WINDOWS_LIVE_AUDIO_RTMP_PORT ?? 12935)
 const preferredMicrophoneId = process.env.VIDEORC_WINDOWS_LIVE_AUDIO_MICROPHONE_ID
 const preferredCameraId = process.env.VIDEORC_WINDOWS_LIVE_AUDIO_CAMERA_ID
@@ -74,6 +84,10 @@ console.log(
   'Windows live microphone smoke requires a steady, unclipped calibration tone at the selected physical microphone.'
 )
 
+// Before the launch: the physical smoke opens a real microphone and camera.
+requireRealDevicesOptIn(
+  'The physical Windows live-microphone smoke (a real DirectShow microphone and camera)'
+)
 const packagedSmokeCommandCapability = randomBytes(32).toString('base64url')
 const launched = await launchDevApp({
   spawnSpec,
@@ -81,6 +95,7 @@ const launched = await launchDevApp({
   requiredMarkers: ['backend-ready', 'preview-motion-ready'],
   packagedSmokeCommandCapability,
   env: {
+    ...realDevicesLaunchEnv(),
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',
@@ -95,6 +110,10 @@ let ws
 const listeners = new Set()
 const recordingStatusEvents = []
 const healthEvents = []
+// The audio bus's frame counts, one a `diagnostics.stats` event (#389).
+const audioStatsSamples = []
+// Events the backend dropped because this socket fell behind (`events.lagged`).
+let laggedEvents = 0
 const report = {
   schemaVersion: 1,
   kind: 'windows-live-audio-controls',
@@ -313,9 +332,7 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
     await sleep(listenerBindMs)
   }
 
-  const rendererBaseline = rendererDriver
-    ? await rendererCommand(rendererDriver.smoke, { action: 'state' })
-    : null
+  const rendererBaseline = rendererDriver ? await settledRendererBaseline(rendererDriver) : null
   if (rendererBaseline?.lastError) {
     throw new Error(
       `[${scenario.label}] renderer was already reporting: ${rendererBaseline.lastError}`
@@ -355,6 +372,7 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
   const sessionId = started.sessionId
   await sleep(untouchedMs)
   await assertSessionActive(ws, sessionId, expectedState, `${scenario.label} untouched interval`)
+  const microphonePath = await microphonePathForSession(sessionId)
   if (rendererDriver) {
     const untouchedState = await rendererCommand(rendererDriver.smoke, { action: 'state' })
     if (
@@ -395,7 +413,7 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
     })
   )
   if (rendererDriver) {
-    acknowledgements.push(await applyRendererRapidBurst(rendererDriver, sessionId))
+    acknowledgements.push(await applyRendererRapidBurst(rendererDriver, sessionId, microphonePath))
   }
   const stopRequestedAt = Date.now()
   let stopped
@@ -476,6 +494,9 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
       restoredDb: await detectMaxVolume(artifact.path, windows.restored)
     }
     const failures = evaluateLiveAudioEvidence(levels)
+    if (microphonePath !== DIRECTSHOW_MICROPHONE_PATH) {
+      failures.push(...evaluateAudioOutputShape(quality.probe?.audio))
+    }
     if (failures.length > 0) {
       throw new Error(
         `[${scenario.label}] ${artifact.role} live microphone artifact failed: ${failures.join('; ')}`
@@ -483,23 +504,41 @@ async function runScenario(ws, sources, scenario, index, rendererDriver) {
     }
     artifactEvidence.push({ ...artifact, qualityReport: qualityPaths.mdPath, levels })
   }
-  const diagnostics = await requireSessionDiagnostics(sessionId, [
-    'windows-directshow-audio-shape',
-    'capture-media-clock-ready',
-    'live-audio-command-ready'
-  ])
+  const { diagnostics, audioBus } = await requireMicrophonePathEvidence(
+    sessionId,
+    microphonePath,
+    stopRequestedAt,
+    ['live-audio-command-ready']
+  )
   console.log(
-    `[${scenario.label}] PASS acknowledgements=${acknowledgements.map((ack) => `${ack.label}:${ack.latencyMs}ms`).join(', ')}`
+    `[${scenario.label}] PASS microphone=${microphonePath} acknowledgements=${acknowledgements.map((ack) => `${ack.label}:${ack.latencyMs}ms`).join(', ')}`
   )
   return {
     label: scenario.label,
     sessionId,
+    microphonePath,
+    audioBus,
     untouchedMs,
     acknowledgements: acknowledgementsWithMediaTime,
     stopSeconds,
     windows,
     artifacts: artifactEvidence,
     diagnostics
+  }
+}
+
+/**
+ * The renderer's state before the smoke starts its session, read once the
+ * microphone sync a Clips ring is owed at launch has settled (see
+ * `rendererLaunchSyncSettled`). The wait is bounded: after it the untouched
+ * start is judged against whatever the baseline says, as before.
+ */
+async function settledRendererBaseline(rendererDriver) {
+  const deadline = Date.now() + launchSyncMs
+  for (;;) {
+    const state = await rendererCommand(rendererDriver.smoke, { action: 'state' })
+    if (rendererLaunchSyncSettled(state) || state.lastError || Date.now() >= deadline) return state
+    await sleep(100)
   }
 }
 
@@ -554,7 +593,7 @@ async function applyRendererAndHold(rendererDriver, requested) {
   }
 }
 
-async function applyRendererRapidBurst(rendererDriver, sessionId) {
+async function applyRendererRapidBurst(rendererDriver, sessionId, microphonePath) {
   const before = await rendererCommand(rendererDriver.smoke, { action: 'state' })
   const sentAt = Date.now()
   await rendererCommand(rendererDriver.smoke, { action: 'rapid-burst' })
@@ -569,9 +608,14 @@ async function applyRendererRapidBurst(rendererDriver, sessionId) {
   })
   const acknowledgedAt = Date.now()
   const requestDelta = state.telemetry.requestedCount - before.telemetry.requestedCount
-  if (requestDelta < 1 || requestDelta > 2) {
+  const burstFailures = evaluateRapidBurst({
+    path: microphonePath,
+    requestDelta,
+    settledDelta: state.telemetry.settledCount - before.telemetry.settledCount
+  })
+  if (burstFailures.length > 0) {
     throw new Error(
-      `Renderer rapid slider burst sent ${requestDelta} live-audio RPCs; expected one in flight plus at most the newest pending state.`
+      `Renderer rapid slider burst on the ${microphonePath} microphone ${burstFailures.join('; ')}.`
     )
   }
   assertRendererAppliedState(
@@ -656,36 +700,57 @@ async function runStopRace(ws, sources) {
     microphoneGainDb: -6,
     microphoneMuted: false
   }
-  const dispatchCountBefore = report.sessionLogs.filter(
-    (entry) =>
-      entry.sessionId === started.sessionId && entry.code === 'live-audio-command-dispatched'
-  ).length
-  const updatePromise = request(ws, timeoutMs, 'audio.processing.update', requested)
-  let dispatchEvidence
+  let microphonePath
   try {
-    dispatchEvidence = await waitForSessionDiagnosticCount(
-      started.sessionId,
-      'live-audio-command-dispatched',
-      dispatchCountBefore + 1,
-      stopRaceTimeoutMs
-    )
+    microphonePath = await microphonePathForSession(started.sessionId)
   } catch (error) {
     await request(ws, timeoutMs, 'session.stop').catch(() => null)
-    await updatePromise.catch(() => null)
     throw error
+  }
+  const direct = microphonePath === DIRECTSHOW_MICROPHONE_PATH
+  let updatePromise
+  let dispatchEvidence = null
+  if (direct) {
+    // A DirectShow command stays in flight for about two seconds: wait for
+    // FFmpeg to take it, then stop under it.
+    const dispatchCountBefore = report.sessionLogs.filter(
+      (entry) =>
+        entry.sessionId === started.sessionId && entry.code === 'live-audio-command-dispatched'
+    ).length
+    updatePromise = request(ws, timeoutMs, 'audio.processing.update', requested)
+    try {
+      dispatchEvidence = await waitForSessionDiagnosticCount(
+        started.sessionId,
+        'live-audio-command-dispatched',
+        dispatchCountBefore + 1,
+        stopRaceTimeoutMs
+      )
+    } catch (error) {
+      await request(ws, timeoutMs, 'session.stop').catch(() => null)
+      await updatePromise.catch(() => null)
+      throw error
+    }
   }
   const stopRequestedAt = Date.now()
   const stopPromise = request(ws, timeoutMs, 'session.stop')
+  // The audio bus applies an update at once, so nothing is ever in flight
+  // to stop under: the update goes out right behind Stop instead.
+  updatePromise ??= request(ws, timeoutMs, 'audio.processing.update', requested)
   const [update, stopped] = await withTimeout(
     Promise.all([updatePromise, stopPromise]),
     stopRaceTimeoutMs,
-    `stop and in-flight microphone update did not settle within ${stopRaceTimeoutMs}ms`
+    `stop and the racing microphone update did not settle within ${stopRaceTimeoutMs}ms`
   )
   const elapsedMs = Date.now() - stopRequestedAt
-  if (update?.applied !== false || update?.reasonCode !== 'session-ended') {
-    throw new Error(
-      `[stop-race] the dispatched in-flight update was not interrupted as session-ended: ${JSON.stringify(update)}`
-    )
+  if (direct) {
+    if (update?.applied !== false || update?.reasonCode !== 'session-ended') {
+      throw new Error(
+        `[stop-race] the dispatched in-flight update was not interrupted as session-ended: ${JSON.stringify(update)}`
+      )
+    }
+  } else {
+    const raceFailures = evaluateStopRaceUpdate(update, requested)
+    if (raceFailures.length > 0) throw new Error(`[stop-race] ${raceFailures.join('; ')}`)
   }
   const outputPath = await resolveFinalRecordingPath({
     started,
@@ -712,18 +777,29 @@ async function runStopRace(ws, sources) {
       `[stop-race] final artifact failed: ${quality.verdict.failures.join('; ')} (report: ${qualityPaths.mdPath})`
     )
   }
-  const diagnostics = await requireSessionDiagnostics(started.sessionId, [
-    'windows-directshow-audio-shape',
-    'capture-media-clock-ready',
-    'live-audio-command-ready',
-    'live-audio-command-dispatched',
-    'live-audio-command-terminal'
-  ])
+  if (!direct) {
+    const shapeFailures = evaluateAudioOutputShape(quality.probe?.audio)
+    if (shapeFailures.length > 0) {
+      throw new Error(`[stop-race] final artifact failed: ${shapeFailures.join('; ')}`)
+    }
+  }
+  const { diagnostics, audioBus } = await requireMicrophonePathEvidence(
+    started.sessionId,
+    microphonePath,
+    stopRequestedAt,
+    ['live-audio-command-ready', 'live-audio-command-dispatched', 'live-audio-command-terminal'],
+    // The race session runs about three seconds before Stop: two or three
+    // one-a-second counts, so the span is short and the rate is held loosely.
+    // Coverage has no reading yet: the backend warms it up for three seconds.
+    { minSpanSeconds: 0.5, rateTolerance: 0.25, requireCoverage: false }
+  )
   console.log(
-    `[stop-race] PASS update=${update.applied ? 'applied' : update.reasonCode} elapsed=${elapsedMs}ms`
+    `[stop-race] PASS microphone=${microphonePath} update=${update.applied ? 'applied' : update.reasonCode} elapsed=${elapsedMs}ms`
   )
   return {
     sessionId: started.sessionId,
+    microphonePath,
+    audioBus,
     update,
     elapsedMs,
     timeoutMs: stopRaceTimeoutMs,
@@ -818,6 +894,22 @@ function captureBackendEvent(event) {
     if (message?.event === 'health.event') {
       healthEvents.push({ ...message.payload, receivedAt })
     }
+    if (message?.event === 'events.lagged') {
+      laggedEvents += Number(message.payload?.skipped ?? 1) || 1
+    }
+    if (
+      message?.event === 'diagnostics.stats' &&
+      message.payload?.sessionId &&
+      message.payload.micCapturedFrames != null
+    ) {
+      audioStatsSamples.push({
+        sessionId: message.payload.sessionId,
+        receivedAtMs: receivedAt,
+        micCapturedFrames: message.payload.micCapturedFrames,
+        micDroppedFrames: message.payload.micDroppedFrames ?? null,
+        micCaptureCoverage: message.payload.micCaptureCoverage ?? null
+      })
+    }
     const entry = message?.event === 'session.log' ? message.payload : null
     if (!diagnosticSessionLogCodes.has(entry?.code)) return
     report.sessionLogs.push({
@@ -853,11 +945,100 @@ async function requireSessionDiagnostics(sessionId, requiredCodes) {
       `[${sessionId}] required sanitized diagnostics were not emitted: ${missing.join(', ')}`
     )
   }
-  const shape = entries.find((entry) => entry.code === 'windows-directshow-audio-shape')
-  if (!/inputShape=device-default\s+outputShape=48000Hz\/stereo/.test(shape?.message ?? '')) {
-    throw new Error(`[${sessionId}] DirectShow audio shape diagnostic was invalid.`)
+  if (requiredCodes.includes('windows-directshow-audio-shape')) {
+    const shape = entries.find((entry) => entry.code === 'windows-directshow-audio-shape')
+    if (!/inputShape=device-default\s+outputShape=48000Hz\/stereo/.test(shape?.message ?? '')) {
+      throw new Error(`[${sessionId}] DirectShow audio shape diagnostic was invalid.`)
+    }
   }
   return entries
+}
+
+/**
+ * Which microphone path this session took (see `windowsMicrophonePath`). The
+ * DirectShow shape log comes with the session's start; the audio bus's first
+ * frame count comes with the next `diagnostics.stats`.
+ */
+async function microphonePathForSession(sessionId) {
+  const deadline = Date.now() + 5_000
+  for (;;) {
+    const path = windowsMicrophonePath({
+      sessionLogs: report.sessionLogs.filter((entry) => entry.sessionId === sessionId),
+      statsSamples: audioStatsSamples.filter((sample) => sample.sessionId === sessionId)
+    })
+    if (path) return path
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `[${sessionId}] the session named no microphone path: neither the DirectShow shape log nor an audio-bus frame count arrived.`
+      )
+    }
+    await sleep(50)
+  }
+}
+
+/**
+ * What a finished session must have said about its microphone. DirectShow:
+ * the shape log, the media clock and the FFmpeg command logs in
+ * `directShowCodes`. Capture worker: the media clock and an audio bus that
+ * kept capturing until Stop. Either way, no fallback or failure of the worker.
+ */
+async function requireMicrophonePathEvidence(
+  sessionId,
+  microphonePath,
+  stopRequestedAt,
+  directShowCodes,
+  busOptions = {}
+) {
+  // A dropped event may be the worker's fallback, the DirectShow shape log
+  // or a frame count: without it the session's path can't be told.
+  if (laggedEvents > 0) {
+    throw new Error(
+      `[${sessionId}] the backend dropped ${laggedEvents} events for this socket (events.lagged): the microphone evidence is incomplete.`
+    )
+  }
+  // The path was read from the session's first signal. A second signal for
+  // the other path may have come later: the whole session must name one path.
+  const settledPath = windowsMicrophonePath({
+    sessionLogs: report.sessionLogs.filter((entry) => entry.sessionId === sessionId),
+    statsSamples: audioStatsSamples.filter((sample) => sample.sessionId === sessionId)
+  })
+  if (settledPath !== microphonePath) {
+    throw new Error(
+      `[${sessionId}] the session's microphone path changed from ${microphonePath} to ${settledPath}.`
+    )
+  }
+  // Checked before the paths split: a worker that falls back hands the session
+  // to DirectShow, which then looks like a healthy direct run. A build with no
+  // worker never sends these events.
+  const workerFailure = healthEvents.find(
+    (event) => event.sessionId === sessionId && CAPTURE_WORKER_FAILURE_CODES.includes(event.code)
+  )
+  if (workerFailure) {
+    throw new Error(
+      `[${sessionId}] the capture-worker microphone did not carry the session: ${workerFailure.code}`
+    )
+  }
+  if (microphonePath === DIRECTSHOW_MICROPHONE_PATH) {
+    const diagnostics = await requireSessionDiagnostics(sessionId, [
+      'windows-directshow-audio-shape',
+      'capture-media-clock-ready',
+      ...directShowCodes
+    ])
+    return { diagnostics, audioBus: null }
+  }
+  const diagnostics = await requireSessionDiagnostics(sessionId, ['capture-media-clock-ready'])
+  const { failures, evidence } = evaluateAudioBusEvidence(
+    audioStatsSamples.filter(
+      (sample) => sample.sessionId === sessionId && sample.receivedAtMs <= stopRequestedAt
+    ),
+    { endAtMs: stopRequestedAt, ...busOptions }
+  )
+  if (failures.length > 0) {
+    throw new Error(
+      `[${sessionId}] audio bus evidence failed: ${failures.join('; ')} (evidence: ${JSON.stringify(evidence)})`
+    )
+  }
+  return { diagnostics, audioBus: evidence }
 }
 
 async function waitForSessionDiagnosticCount(sessionId, code, minimumCount, waitMs) {

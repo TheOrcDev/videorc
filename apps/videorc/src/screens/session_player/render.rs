@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{SharedString, div, px};
 use videorc_app_core::library::copy;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     alert::Alert,
     button::{Button, ButtonSize, ButtonVariant},
@@ -57,7 +58,7 @@ impl Player {
                     .collect::<Vec<_>>();
                 DropdownMenu::new(SharedString::from(format!("pin-menu-{}", pin.id)))
                     .trigger(button)
-                    .menu(move |_, _| kebab_menu(&items))
+                    .menu(move |_, _| kebab_menu(&items).tabular_nums())
                     .into_any_element()
             } else {
                 let id = pin.id;
@@ -235,10 +236,10 @@ impl Render for Player {
                         cx.notify();
                     })),
             )
-            .child(static_text_with_id(
+            .child(div().tabular_nums().child(static_text_with_id(
                 "player-position-time",
                 view.position_text,
-            ))
+            )))
             .child(
                 div()
                     .flex_1()
@@ -256,10 +257,10 @@ impl Render for Player {
                     )
                     .child(self.pins(view.pins, cx, t.foreground)),
             )
-            .child(static_text_with_id(
+            .child(div().tabular_nums().child(static_text_with_id(
                 "player-duration-time",
                 view.duration_text,
-            ))
+            )))
             .child(
                 Button::new("player-mute")
                     .label(view.mute_label)
@@ -292,6 +293,7 @@ impl Render for Player {
                 let mut line = ListRow::new(SharedString::from(format!("marker-{id}")), row.name)
                     .context(row.context)
                     .meta(row.time)
+                    .tabular_meta()
                     .selected(row.selected);
                 if row.editing {
                     line = line

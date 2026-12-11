@@ -22,6 +22,15 @@
 //! Without `--profile` (or `VIDEORC_USER_DATA_DIR` / `VIDEORC_APP_DATA_DIR`)
 //! the app uses the owner's real Videorc data directory, as the shipped app
 //! will.
+//!
+//! On Windows a release build is a GUI-subsystem binary (W199): a console
+//! binary opened an empty console window and a second taskbar button beside
+//! the app. A parent that hands it pipes (the smokes, `Start-Process
+//! -RedirectStandardOutput`) still reads its stdout and stderr; started from
+//! Explorer it has none, and writes to them are dropped. Its console children
+//! start with `CREATE_NO_WINDOW` (`videorc_app_core::process`). Debug builds
+//! keep the console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 /// `secondary-` for a static key binding: ⌘ on macOS, Ctrl elsewhere.
 /// gpui-pre 0.3.14's `KeyBinding::new` parses only explicit modifiers (its
@@ -111,6 +120,13 @@ use screens::studio::{
 const APP_ID: &str = "dev.theorcdev.videorc";
 
 fn main() -> Result<()> {
+    // Start-up timing: the main window's first frame is logged against this
+    // (issue #2786 item 4, first paint within 100 ms of the window opening).
+    let main_started = std::time::Instant::now();
+    #[cfg(target_os = "windows")]
+    let before_main_ms = platform::windows::process_age_ms();
+    #[cfg(not(target_os = "windows"))]
+    let before_main_ms: Option<f64> = None;
     // X11's one scale: Xft.dpi or GDK_SCALE, else 1, not the panel's
     // physical DPI (platform/linux/x11_scale.rs). First, before any thread.
     #[cfg(target_os = "linux")]
@@ -132,6 +148,18 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(code) = app::update_feed::run_helper_if_asked() {
         std::process::exit(code);
+    }
+    // A smoke that launched this app through LaunchServices learns its exact
+    // PID from this file (Electron publishes it at main's load); a malformed
+    // request fails the launch closed.
+    if let Err(error) = videorc_app_core::smoke::ownership::publish(
+        |name| std::env::var(name).ok(),
+        std::process::id(),
+        // Read only when a smoke asked: an empty path fails its publish.
+        &std::env::current_exe().unwrap_or_default(),
+    ) {
+        eprintln!("[videorc-app] {error}");
+        std::process::exit(1);
     }
     // Dates read the way this computer writes them (Electron's `Intl` with
     // the system locale), before any page formats one.
@@ -169,23 +197,33 @@ fn main() -> Result<()> {
     };
     let mut instance = match acquired {
         Ok(Acquired::Primary(primary)) => Some(primary),
-        Ok(Acquired::Secondary(second)) => match second.hand_off(&args.links, HANDOFF_WAIT) {
-            Ok(pid) => {
-                eprintln!(
-                    "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
-                    paths.user_data_dir.display(),
-                    args.links.len()
-                );
-                std::process::exit(0);
+        Ok(Acquired::Secondary(second)) => {
+            #[cfg(target_os = "windows")]
+            let handoff = second.hand_off_before_send(
+                &args.links,
+                HANDOFF_WAIT,
+                platform::windows::allow_handoff_focus,
+            );
+            #[cfg(not(target_os = "windows"))]
+            let handoff = second.hand_off(&args.links, HANDOFF_WAIT);
+            match handoff {
+                Ok(pid) => {
+                    eprintln!(
+                        "[videorc-app] Videorc is already running for {} (pid {pid}); handed it {} link(s), exiting.",
+                        paths.user_data_dir.display(),
+                        args.links.len()
+                    );
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
+                        paths.user_data_dir.display()
+                    );
+                    std::process::exit(1);
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "[videorc-app] another Videorc holds {} but did not answer ({error}); exiting rather than running twice.",
-                    paths.user_data_dir.display()
-                );
-                std::process::exit(1);
-            }
-        },
+        }
         Err(error) => {
             eprintln!(
                 "[videorc-app] the single-instance lock is unavailable ({error}); running without it"
@@ -309,6 +347,17 @@ fn main() -> Result<()> {
             ffmpeg.to_string_lossy().into_owned(),
         ));
     }
+    // Plan 255: the package's libsrt for the SRT Camera, as Electron's main
+    // hands it over; a release backend tries no other path.
+    if let Some(libsrt) = resources
+        .as_deref()
+        .and_then(videorc_app_core::bundled::bundled_libsrt)
+    {
+        launch.extra_env.push((
+            videorc_app_core::bundled::BUNDLED_LIBSRT_PATH_ENV.to_string(),
+            libsrt.to_string_lossy().into_owned(),
+        ));
+    }
     launch.path_prepend = bundled_ffmpeg
         .as_deref()
         .and_then(std::path::Path::parent)
@@ -330,6 +379,16 @@ fn main() -> Result<()> {
         smoke_packaged,
     );
     let smoke_run = smoke_switch.is_some();
+    // Any smoke launcher run (VIDEORC_SMOKE_RUN=1, debug builds) withholds
+    // the first camera and microphone too, server or not (#2999 review).
+    let device_defaults = videorc_app_core::smoke::fixture_devices::smoke_device_defaults(
+        smoke_run,
+        std::env::var(videorc_app_core::smoke::fixture_devices::SMOKE_RUN_ENV)
+            .ok()
+            .as_deref(),
+        cfg!(debug_assertions),
+        cfg!(target_os = "windows"),
+    );
     // Electron's main sets VIDEORC_ENABLE_SMOKE_RPC=1 for its backend when
     // the smoke server is on in a dev app (the smokes' backend RPCs, the
     // recording matrix's FFmpeg tone); the launch's default is 0.
@@ -397,10 +456,22 @@ fn main() -> Result<()> {
         StudioConfig {
             logger: logger.clone(),
             settings_journal: Some(paths.ui_settings_journal_file()),
+            // An Electron release before 0.38 left its scenes and settings
+            // here; until its migration ran, settings writes stay in memory.
+            electron_local_storage: Some(
+                videorc_app_core::studio::settings::electron_local_storage_dir(
+                    &paths.user_data_dir,
+                ),
+            ),
             app_version: Some(app::update_feed::running_version()),
             // The app picks a first device for a slot nobody chose, as
             // Electron does; a smoke run keeps it off.
-            withhold_device_defaults: smoke_run,
+            withhold_device_defaults: device_defaults.withhold,
+            // A Windows display needs no OS grant, unlike macOS Screen
+            // Recording or a Linux portal share. A smoke run still takes the
+            // first display: the D3D11 session draws the committed scene,
+            // and a screenless one records black (#2786).
+            allow_default_screen: device_defaults.allow_default_screen,
             ..StudioConfig::default()
         },
     ));
@@ -450,14 +521,27 @@ fn main() -> Result<()> {
         logger.clone(),
     );
     studio.set_clips_media_access(Some(permissions.snapshot()));
+    // Every finished grant read reaches the Studio: the standing-by
+    // microphone and the Clips ring read the grant it holds, and a refresh
+    // (the timer's, or the main window coming to the front) lands after the
+    // call that started it.
+    {
+        let studio = studio.clone();
+        let mut grants = permissions.subscribe();
+        runtime.spawn(async move {
+            while grants.changed().await.is_ok() {
+                let snapshot = *grants.borrow_and_update();
+                studio.set_clips_media_access(Some(snapshot));
+            }
+        });
+    }
     // Electron's `replayAutoPreviewStarts`: the Clips ring waits for the
     // screen and camera previews' first frames only when the app starts
-    // those previews itself. Electron's renderer does (`preview.screen.start`
-    // at idle); this app shows the program and sends `preview.screen.start`
-    // only before a session (the ring's own included), so a ring that waited
-    // would wait for good
-    // ("Waiting for the screen preview to start."), as in Electron with
-    // VIDEORC_DISABLE_AUTO_PREVIEW=1.
+    // those previews itself. This app starts them at launch only once a
+    // saved scene, the device list and the workspace are ready
+    // (`Studio::follow_launch_captures`), so a ring that waited could wait
+    // for good ("Waiting for the screen preview to start."), as in Electron
+    // with VIDEORC_DISABLE_AUTO_PREVIEW=1.
     studio.set_clips_auto_preview(false);
     // Keep the Clips ring's start gates in step with `StartGates::of_snapshot`
     // (entitlements + destination readiness) whenever Studio snapshots change.
@@ -588,6 +672,7 @@ fn main() -> Result<()> {
     let follow_logger = logger.clone();
     let health_logger = logger.clone();
     let first_run_logger = logger.clone();
+    let startup_logger = logger.clone();
     let handoff_links = deep_links.clone();
     // The quit while on air: the guard follows the backend's events.
     let exit_events = client.subscribe();
@@ -614,6 +699,8 @@ fn main() -> Result<()> {
         // The scene picker's Screen Recording alert reads it (P488).
         cx.set_global(app::permissions::PermissionsGlobal(settings_permissions.clone()));
         videorc_kit::init(cx);
+        // Increase Contrast from the OS, before the first window draws (#2990).
+        app::contrast::install(cx);
         // Tab and Shift-Tab move the focus in every window (#2649).
         app::tab_focus::init(cx);
         // Tab accepts the selected Stream Manager chat completion when open (#2725).
@@ -840,6 +927,7 @@ fn main() -> Result<()> {
         // work area (minus the taskbar) at every scale.
         let (window_bounds, window_min_size) =
             app::frames::initial_bounds_and_min_size((1180.0, 780.0), (960.0, 660.0), cx);
+        let window_opening = std::time::Instant::now();
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(APP_ID.into()),
@@ -847,6 +935,14 @@ fn main() -> Result<()> {
                 ..videorc_kit::window::options(nav::window_title(PageId::Studio), window_bounds)
             },
             |window, cx| {
+                let startup_logger = startup_logger.clone();
+                window.on_next_frame(move |_, _| {
+                    startup_logger.info(app::startup::first_frame_line(
+                        main_started.elapsed(),
+                        window_opening.elapsed(),
+                        before_main_ms,
+                    ));
+                });
                 platform::install_title_bar_appearance_sync(window, cx);
                 let preview = preview::Preview::new(
                     preview::PreviewSetup {
@@ -876,28 +972,43 @@ fn main() -> Result<()> {
                         preview.sync_cover_probe(cx);
                     });
                 }
-                // Windows: when the preview element didn't start, nothing
-                // commits the scene or starts its captures; the follower
-                // does, and holds the captures while first-run setup shows
-                // (Electron's `refreshPreview` skips them then). A started
-                // element (B1, route (d)) does it itself.
-                #[cfg(target_os = "windows")]
-                if preview::scene_committer(preview::PreviewLife::at_start(
-                    preview.read(cx).element_started(),
-                )) == Some(preview::SceneCommitter::Follower)
+                // A started element commits the scene and the launch task
+                // starts its captures, on every platform (W175). On Windows,
+                // if the element failed, the follower does both. Captures
+                // wait for the workspace.
                 {
-                    let (setup_tx, setup_rx) =
-                        tokio::sync::watch::channel(first_run.read(cx).is_open());
+                    let (first_run_tx, first_run_rx) =
+                        tokio::sync::watch::channel(first_run.read(cx).shell_surface());
                     cx.observe(&first_run, move |first_run, cx| {
-                        setup_tx.send_replace(first_run.read(cx).is_open());
+                        first_run_tx.send_if_modified(|surface| {
+                            let next = first_run.read(cx).shell_surface();
+                            let changed = *surface != next;
+                            *surface = next;
+                            changed
+                        });
                     })
                     .detach();
-                    preview::follow_scene_without_preview(
-                        &studio,
-                        &preview_runtime,
-                        preview_logger.clone(),
-                        setup_rx,
-                    );
+                    match preview::scene_committer(preview::PreviewLife::at_start(
+                        preview.read(cx).element_started(),
+                    )) {
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        Some(preview::SceneCommitter::Follower) => {
+                            preview::follow_scene_without_preview(
+                                &studio,
+                                &preview_runtime,
+                                preview_logger.clone(),
+                                first_run_rx,
+                            );
+                        }
+                        Some(preview::SceneCommitter::Element) => {
+                            preview::start_scene_captures_at_launch(
+                                &studio,
+                                &preview_runtime,
+                                first_run_rx,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 *preview_slot.borrow_mut() = Some(preview.clone());
                 let session = cx.new(|cx| {
@@ -999,6 +1110,8 @@ fn main() -> Result<()> {
                         cx,
                     )
                 });
+                // Guests → Room's "On the program" and the people's pictures.
+                guests.update(cx, |panel, cx| panel.bind_room_host(talk_show_host.clone(), cx));
                 let studio_page = cx.new(|cx| {
                     StudioPage::new(
                         transport.clone(),
@@ -1249,9 +1362,14 @@ fn main() -> Result<()> {
                 }),
                 // The Studio's commands: the test pattern, its state, Record
                 // and Stop (the rest answer "not supported" by name).
-                studio: Some(Arc::new(videorc_app_core::smoke::StudioSmoke::new(
-                    studio.clone(),
-                ))),
+                studio: Some(Arc::new(
+                    videorc_app_core::smoke::StudioSmoke::new(studio.clone())
+                        .with_windows_live_audio(
+                            std::env::var(videorc_app_core::smoke::vars::WINDOWS_LIVE_AUDIO)
+                                .as_deref()
+                                == Ok("1"),
+                        ),
+                )),
                 // `runtime-info`: the support bundle's `runtimeInfo`, crash
                 // records included.
                 windows: vec![Arc::new(smoke::runtime_info::RuntimeInfoCommand::new(
@@ -1377,7 +1495,6 @@ fn main() -> Result<()> {
 
         // The main window coming to the front re-checks a grant System
         // Settings may have made meanwhile.
-        let focus_studio = studio.clone();
         let _ = main_window.update(cx, |_shell, window, cx| {
             let shell_weak = cx.weak_entity();
             sources.update(cx, |panel, _| panel.bind_shell(shell_weak.clone()));
@@ -1387,7 +1504,6 @@ fn main() -> Result<()> {
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
                     focus_permissions.recheck();
-                    focus_studio.set_clips_media_access(Some(focus_permissions.snapshot()));
                     settings.update(cx, |settings, cx| settings.refresh(cx));
                 } else {
                     settings.update(cx, |settings, cx| settings.disarm_shortcut(cx));

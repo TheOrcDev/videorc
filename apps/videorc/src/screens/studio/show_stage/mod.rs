@@ -8,7 +8,11 @@
 mod camera_off;
 mod cards;
 mod moderation;
+mod portrait;
 mod privacy;
+mod program;
+mod program_avatar;
+mod program_graphics;
 mod room_person;
 
 use std::rc::Rc;
@@ -16,20 +20,21 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, ObjectFit, RenderImage, Role, SharedString,
-    Window, div, img, prelude::*, px, relative,
+    Task, Window, div, img, prelude::*, px, relative,
 };
 use videorc_app_core::guests::layout::{
     StageCanvas, StageTile, StageTileKind, plan_stage, show_stage_input, stage_rect_fraction,
 };
 use videorc_app_core::guests::program::{
-    ProgramMonitorView, StageMonitorState, is_managed_show, managed_program_stage_input,
+    ProgramMonitorView, ProgramStateClock, StageMonitorState, is_managed_show,
+    managed_program_stage_input,
 };
 use videorc_app_core::guests::session::PROGRAM_MONITOR_EMPTY;
 use videorc_app_core::guests::stage_screens::{
     STAGE_MAX_SCREENS, add_screen, one_screen_stage, prune_stage_screens, remove_screen,
     screens_of, stage_sharers, two_screens_chosen, two_screens_stage,
 };
-use videorc_app_core::guests::tile::{host_circle, shows_away};
+use videorc_app_core::guests::tile::{host_circle, host_circle_rect, shows_away};
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, Heard, LayoutOption, RoomPerson, RoomScreen,
     bring_on_blocked_reason, close_room_asks_first, layout_options, layout_reasons_line,
@@ -46,7 +51,7 @@ use videorc_app_core::studio::room_frames::RemoteSource;
 use videorc_app_core::studio::room_media::RoomMedia;
 use videorc_app_core::studio::screen_views::{PREVIEW_REPLACED_BY_SHOW_STAGE, TalkShowRoomView};
 use videorc_app_core::studio::source_selection::{
-    SourceKind, camera_picker_devices, capture_picker_devices,
+    SourceKind, camera_picker_devices, share_choices,
 };
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -54,6 +59,7 @@ use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::KebabMenuItem;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::GroupedList;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::section_label::SectionLabel;
@@ -69,7 +75,11 @@ use crate::app::bridge::Mirror;
 use camera_off::{CAMERA_OFF_LABEL, camera_off_avatar};
 use cards::{StageCard, card_columns, reasons_line, screen_thumb, stage_layout_thumb};
 use moderation::GuestModeration;
+use portrait::{PortraitFills, TileDraw, tile_draw};
+/// The person thumb and row height, for the Guests page's rows (P917).
+pub(crate) use room_person::{PERSON_ROW_PX, person_thumb};
 use room_person::{PersonRowParts, count_label, person_row, request_row};
+use videorc_app_core::guests::picture_fit::Size as PictureSize;
 use videorc_protocol::ScreenPrivacy;
 
 const STAGE_CANVAS: StageCanvas = StageCanvas {
@@ -82,6 +92,8 @@ const CLOSING: &str = "Closing…";
 const CANCEL: &str = "Cancel";
 const ROOM_VIEW: &str = "Room view";
 const ROOM_LABEL: &str = "Room";
+const PLATE_MUTED: &str = "Muted";
+const PLATE_TALKING: &str = "Talking";
 const ROOM_TOOLTIP: &str = "What you and your guests see in the room now. Viewers see the Program.";
 const NOBODY_ON_STAGE: &str = "Nobody is on stage.";
 const JOINING: &str = "Joining the room…";
@@ -237,6 +249,9 @@ pub struct ShowStage {
     room_host: Option<Entity<TalkShowRoomHost>>,
     facts: Option<CloudRoomFacts>,
     show_node_id: Option<String>,
+    /// P394: what each cloud output sends, as the room reported it
+    /// (`cloudStatus.show.outputProfile`).
+    output_profile: Option<serde_json::Value>,
     closing: bool,
     /// Plan 251: the Two screens card stays chosen while one screen is up.
     two_screens_picked: bool,
@@ -249,6 +264,21 @@ pub struct ShowStage {
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
     privacy: ScreenPrivacy,
     privacy_revision: u64,
+    /// The takeover on air, by its picture (`screens.active`): the managed
+    /// Program's "Muted for takeover" badge and its picture over the stage.
+    takeover_image: Option<std::path::PathBuf>,
+    takeover_revision: u64,
+    /// Each person's portrait state and blurred fill (plan 254 S2, P365).
+    portraits: PortraitFills,
+    /// The Studio page is shown (the Shell's `set_active`).
+    page_shown: bool,
+    /// The Program state badge's clock task, while it runs (P386).
+    program_clock: Option<Task<()>>,
+    program_clock_state: ProgramStateClock,
+    /// The graphics over a managed show's Program preview (P391).
+    graphics: program_graphics::ProgramGraphics,
+    /// The avatar over a managed show's Program preview (E1 part 2).
+    avatar: program_avatar::ProgramAvatar,
 }
 
 impl EventEmitter<OpenPage> for ShowStage {}
@@ -262,6 +292,7 @@ impl ShowStage {
     ) -> Self {
         cx.observe(&talk_show, |stage, _, cx| {
             stage.sync_monitor(cx);
+            stage.sync_program_clock(cx);
             cx.notify();
         })
         .detach();
@@ -277,11 +308,21 @@ impl ShowStage {
                     .and_then(|s| s.show.as_ref())
                     .map(|show| show.node_id.clone())
                     .filter(|id| !id.is_empty());
+                let output_profile = state
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.show.as_ref())
+                    .and_then(|show| show.output_profile.clone());
                 this.update(cx, |stage, cx| {
-                    if stage.facts != facts || stage.show_node_id != show_node_id {
+                    if stage.facts != facts
+                        || stage.show_node_id != show_node_id
+                        || stage.output_profile != output_profile
+                    {
                         stage.facts = facts;
                         stage.show_node_id = show_node_id;
+                        stage.output_profile = output_profile;
                         stage.sync_monitor(cx);
+                        stage.sync_program_clock(cx);
                         cx.notify();
                     }
                 })
@@ -297,6 +338,15 @@ impl ShowStage {
         let mut stage = Self {
             privacy: ScreenPrivacy::default(),
             privacy_revision: 0,
+            takeover_image: None,
+            takeover_revision: 0,
+            portraits: PortraitFills::default(),
+            // The Shell opens on the Studio page.
+            page_shown: true,
+            program_clock: None,
+            program_clock_state: ProgramStateClock::default(),
+            graphics: Default::default(),
+            avatar: Default::default(),
             moderation,
             studio,
             runtime,
@@ -304,6 +354,7 @@ impl ShowStage {
             room_host: None,
             facts: None,
             show_node_id: None,
+            output_profile: None,
             closing: false,
             two_screens_picked: false,
             share_pending: false,
@@ -311,6 +362,9 @@ impl ShowStage {
             close_confirm: DialogHandle::new(false),
         };
         stage.watch_privacy(cx);
+        stage.watch_takeover(cx);
+        stage.watch_program_graphics(cx);
+        stage.watch_program_avatar(cx);
         stage
     }
 
@@ -364,6 +418,15 @@ impl ShowStage {
     /// Node shows: turn the Program monitor on while the room is open (as
     /// Electron mounts Listen on the Show stage).
     fn sync_monitor(&mut self, cx: &mut Context<Self>) {
+        self.sync_program_graphics();
+        self.sync_program_avatar();
+        // Shut, the stage is not drawn again, so its portrait fills would
+        // keep their textures in the atlas: they go now.
+        if !self.room().is_some_and(|r| r.phase == RoomPhase::Open)
+            && self.portraits.holds_textures()
+        {
+            self.portraits.clear(cx);
+        }
         let Some(host) = self.room_host.clone() else {
             return;
         };
@@ -625,6 +688,7 @@ impl ShowStage {
             .rounded(px(radius::PANEL))
             .bg(hsla(t.video_ground))
             .aspect_ratio(STAGE_CANVAS.width as f32 / STAGE_CANVAS.height as f32)
+            .role(Role::Group)
             .aria_label(ROOM_VIEW);
 
         for tile in &tiles {
@@ -651,7 +715,10 @@ impl ShowStage {
                     .bg(hsla(with_alpha(t.video_ground, 0.8)))
                     .type_scale(text::META)
                     .text_color(fg)
-                    .child(ROOM_LABEL)
+                    .child(static_text_with_id(
+                        "show-stage-room-label-text",
+                        ROOM_LABEL,
+                    ))
                     .tooltip(tooltip(ROOM_TOOLTIP)),
             ),
         );
@@ -677,6 +744,7 @@ impl ShowStage {
                     .type_scale(text::META)
                     .text_color(fg)
                     .role(Role::Status)
+                    .aria_label(words)
                     .child(Spinner::new("show-stage-joining"))
                     .child(words),
             );
@@ -709,13 +777,20 @@ impl ShowStage {
         t: &Theme,
         cx: &App,
     ) -> AnyElement {
-        let [left, top, width, height] = stage_rect_fraction(STAGE_CANVAS, tile.rect);
         let participant =
             room.and_then(|r| r.participants.iter().find(|p| p.identity == tile.identity));
         let name = person_name(tile, participant, host_identity);
         let camera_off = self.tile_camera_off(tile, host_identity, cx);
         let away = participant.is_some_and(|p| shows_away(p.away, camera_off));
         let circle = host_circle(tile, host_identity, room.and_then(|r| r.stage.host_shape));
+        // The host's circle is the one inscribed in the tile, as the program
+        // page clips it (P365); rounding the whole tile drew a pill.
+        let body_rect = if circle {
+            host_circle_rect(tile.rect)
+        } else {
+            tile.rect
+        };
+        let [left, top, width, height] = stage_rect_fraction(STAGE_CANVAS, body_rect);
         let muted_fg = hsla(t.video_ground_muted);
         let fg = hsla(t.video_ground_foreground);
         let source = if tile.kind == StageTileKind::Screen {
@@ -756,10 +831,48 @@ impl ShowStage {
                 CAMERA_OFF_LABEL,
             ));
         } else if let Some(frame) = frame {
+            // A portrait camera is drawn whole over a blurred fill of itself;
+            // a screen is contained; a landscape camera covers (plan 254 S2).
+            let (portrait, fill) = if tile.kind == StageTileKind::Person {
+                self.portraits.person(
+                    &tile.identity,
+                    &frame,
+                    // The box it is drawn in: the circle's, for the host.
+                    PictureSize {
+                        w: body_rect.w as f64,
+                        h: body_rect.h as f64,
+                    },
+                )
+            } else {
+                (false, None)
+            };
+            if let Some(fill) = fill {
+                body = body.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "show-stage-portrait-fill-{}",
+                            tile.identity
+                        )))
+                        // The picture says how it is drawn: whole, upright.
+                        .role(Role::Image)
+                        .aria_label(SharedString::from(format!(
+                            "{name}: upright camera, drawn whole"
+                        )))
+                        .absolute()
+                        .inset_0()
+                        .child(img(fill).size_full().object_fit(ObjectFit::Fill)),
+                );
+            }
+            let fit = match tile_draw(tile.kind, portrait) {
+                TileDraw::Contain => ObjectFit::Contain,
+                TileDraw::Cover => ObjectFit::Cover,
+            };
             body = body.child(
                 img(frame)
+                    .absolute()
+                    .inset_0()
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(fit)
                     .when(circle, |el| el.rounded_full()),
             );
         } else {
@@ -777,7 +890,13 @@ impl ShowStage {
                     .justify_center()
                     .type_scale(text::META)
                     .text_color(muted_fg)
-                    .child(waiting),
+                    .child(static_text_with_id(
+                        SharedString::from(format!(
+                            "tile-waiting-{}-{:?}",
+                            tile.identity, tile.kind
+                        )),
+                        waiting,
+                    )),
             );
         }
         if away && tile.kind == StageTileKind::Person {
@@ -792,7 +911,10 @@ impl ShowStage {
                     .type_scale(text::META)
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(fg)
-                    .child(BACK_IN_A_MOMENT),
+                    .child(static_text_with_id(
+                        SharedString::from(format!("tile-away-{}", tile.identity)),
+                        BACK_IN_A_MOMENT,
+                    )),
             );
         }
 
@@ -816,15 +938,29 @@ impl ShowStage {
                         person.is_some_and(|p| p.speaking).then_some(false)
                     }
                 });
+            // The mark carries its word for a screen reader (Electron's
+            // plate reads "Muted" / "Talking").
             let mark = voice.map(|muted| {
                 if muted {
-                    icon(IconName::WaveformSlash, 12., muted_fg).into_any_element()
+                    div()
+                        .id(SharedString::from(format!("plate-muted-{}", tile.identity)))
+                        .flex_none()
+                        .role(Role::Image)
+                        .aria_label(PLATE_MUTED)
+                        .child(icon(IconName::WaveformSlash, 12., muted_fg))
+                        .into_any_element()
                 } else {
                     div()
+                        .id(SharedString::from(format!(
+                            "plate-talking-{}",
+                            tile.identity
+                        )))
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
                         .bg(hsla(t.success))
+                        .role(Role::Image)
+                        .aria_label(PLATE_TALKING)
                         .into_any_element()
                 }
             });
@@ -852,7 +988,10 @@ impl ShowStage {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(fg)
                             .children(mark)
-                            .child(div().min_w_0().truncate().child(name)),
+                            .child(div().min_w_0().truncate().child(static_text_with_id(
+                                SharedString::from(format!("plate-name-{}", tile.identity)),
+                                name,
+                            ))),
                     ),
             );
         }
@@ -1172,7 +1311,10 @@ impl ShowStage {
                                     .min_w_0()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(guests::NOBODY_BACKSTAGE),
+                                    .child(static_text_with_id(
+                                        "show-stage-backstage-empty-text",
+                                        guests::NOBODY_BACKSTAGE,
+                                    )),
                             )
                             .child(
                                 Button::new("show-stage-invite-link")
@@ -1376,14 +1518,20 @@ impl ShowStage {
         )
     }
 
-    fn program_monitor(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The Program monitor's view, from the talk show and the cloud facts.
+    fn program_view(&self, cx: &App) -> ProgramMonitorView {
         let talk = self.talk_show.read(cx).value();
-        let view = program_monitor_view_simple(
+        program_monitor_view_simple(
             talk.live,
             talk.recording,
             self.show_node_id.as_deref(),
             self.room(),
-        );
+        )
+    }
+
+    fn program_monitor(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let talk = self.talk_show.read(cx).value();
+        let view = self.program_view(cx);
         let title = match view {
             ProgramMonitorView::Return => PROGRAM,
             ProgramMonitorView::Stage(_) => PROGRAM_PREVIEW,
@@ -1420,11 +1568,14 @@ impl ShowStage {
                         .justify_center()
                         .type_scale(text::META)
                         .text_color(muted)
-                        .child(if talk.live || talk.recording {
-                            WAITING_PROGRAM
-                        } else {
-                            PROGRAM_MONITOR_EMPTY
-                        })
+                        .child(static_text_with_id(
+                            "show-stage-program-waiting",
+                            if talk.live || talk.recording {
+                                WAITING_PROGRAM
+                            } else {
+                                PROGRAM_MONITOR_EMPTY
+                            },
+                        ))
                         .into_any_element()
                 }
             }
@@ -1436,7 +1587,10 @@ impl ShowStage {
                 .justify_center()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(PROGRAM_MONITOR_EMPTY)
+                .child(static_text_with_id(
+                    "show-stage-program-empty",
+                    PROGRAM_MONITOR_EMPTY,
+                ))
                 .into_any_element(),
             ProgramMonitorView::Stage(StageMonitorState::Waiting) => div()
                 .absolute()
@@ -1446,7 +1600,10 @@ impl ShowStage {
                 .justify_center()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(WAITING_PROGRAM)
+                .child(static_text_with_id(
+                    "show-stage-program-waiting",
+                    WAITING_PROGRAM,
+                ))
                 .into_any_element(),
             ProgramMonitorView::Stage(StageMonitorState::Shown) => {
                 // Managed preview: the program page's confirmed projection
@@ -1483,7 +1640,12 @@ impl ShowStage {
             .items_center()
             .gap(px(6.))
             .px(px(4.))
-            .child(SectionLabel::new(title))
+            // Electron's title is `min-w-0 truncate` and its badges `shrink-0`:
+            // at a narrow width the title shrinks to an ellipsis first, so the
+            // state and takeover badges stay whole.
+            .child(SectionLabel::new(title).truncate())
+            .children(self.program_state_badge(self.program_state(view)))
+            .children(self.program_muted_badge(view))
             .child(div().flex_1());
 
         if matches!(view, ProgramMonitorView::Return) && self.room_host.is_some() {
@@ -1537,17 +1699,38 @@ impl ShowStage {
                     .rounded(px(radius::ROW))
                     .bg(hsla(if pictured { t.video_ground } else { t.inset }))
                     .overflow_hidden()
-                    .child(body),
+                    .child(body)
+                    // Over the stage: the takeover, then the room's graphics
+                    // (a managed show's; a node show's return carries both).
+                    .children(self.program_takeover_picture(view, cx))
+                    .when(matches!(view, ProgramMonitorView::Stage(_)), |frame| {
+                        let count = self.program_graphics_count();
+                        frame.child(
+                            div()
+                                .id("show-stage-program-graphics")
+                                .role(Role::Group)
+                                .aria_label(SharedString::from(format!(
+                                    "Graphics on the program preview: {count}"
+                                )))
+                                .absolute()
+                                .inset_0()
+                                .children(
+                                    self.program_graphics_layers(t, self.program_avatar_layer()),
+                                )
+                                .children(self.program_avatar_failure(t)),
+                        )
+                    }),
             )
+            .children(self.program_footer(view, t, cx))
+            .children(self.output_profile_row(t))
             .into_any_element()
     }
 
     fn share_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let devices = self.studio.snapshot().sources.devices.devices;
-        let picks: Vec<(String, String)> = capture_picker_devices(&devices)
-            .into_iter()
-            .map(|device| (device.id.clone(), device.name.clone()))
-            .collect();
+        // The portal's entries stay listed, off, when no portal can share
+        // the screen, with the backend's reason under them.
+        let choices = share_choices(&devices);
         let entity = cx.entity();
         let muted = {
             let t = theme::resolve(None, window, cx);
@@ -1555,20 +1738,21 @@ impl ShowStage {
         };
 
         let mut body = div().flex().flex_col().gap(px(8.)).p(px(4.));
-        if picks.is_empty() {
+        if choices.picks.is_empty() {
             body = body.child(
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(NOTHING_TO_SHARE),
+                    .child(static_text_with_id("no-screens-to-share", NOTHING_TO_SHARE)),
             );
         } else {
-            for (id, name) in picks {
-                let source_id = id.clone();
+            for pick in choices.picks {
+                let source_id = pick.id.clone();
                 body = body.child(
-                    Button::new(format!("share-pick-{id}"))
-                        .label(name)
+                    Button::new(format!("share-pick-{}", pick.id))
+                        .label(pick.name)
                         .variant(ButtonVariant::Outline)
+                        .disabled(!pick.available)
                         .on_click({
                             let entity = entity.clone();
                             move |_, window, cx| {
@@ -1578,6 +1762,17 @@ impl ShowStage {
                                 });
                             }
                         }),
+                );
+            }
+            if let Some(reason) = choices.unavailable_reason {
+                body = body.child(
+                    div()
+                        .id("share-unavailable-reason")
+                        .role(Role::Status)
+                        .aria_label(SharedString::from(reason.clone()))
+                        .type_scale(text::META)
+                        .text_color(muted)
+                        .child(reason),
                 );
             }
         }
@@ -1679,6 +1874,8 @@ fn layout_card(
 
 impl Render for ShowStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.portraits.begin_render(window, cx);
+        self.request_graphics_frame(window);
         let t = theme::resolve(None, window, cx);
         let talk = self.talk_show.read(cx).value().clone();
         let host = talk.host_identity.clone();
@@ -1708,7 +1905,9 @@ impl Render for ShowStage {
                     .id("preview-replaced-by-show-stage")
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(PREVIEW_REPLACED_BY_SHOW_STAGE),
+                    .child(videorc_kit::label::static_text(
+                        PREVIEW_REPLACED_BY_SHOW_STAGE,
+                    )),
             )
             .action(close_btn)
             .child(self.well(t, cx));

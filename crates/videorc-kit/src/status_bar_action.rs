@@ -12,11 +12,14 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, IntoElement, SharedString, Window, prelude::*};
+use gpui::{
+    AnyElement, App, ClickEvent, ElementId, IntoElement, SharedString, Window, div, prelude::*,
+};
 
 use crate::{
     shortcut_keys::ShortcutKeys,
     status_bar::{ClickHandler, Press, TooltipBuilder, keys},
+    tabular_nums::TabularNums,
     theme::{Appearance, resolve},
     tooltip::{tooltip, tooltip_with_shortcut},
 };
@@ -36,6 +39,7 @@ pub struct StatusBarAction {
     on_click: Option<ClickHandler>,
     appearance: Option<Appearance>,
     expanded: bool,
+    tabular_nums: bool,
 }
 
 /// The tooltip's words: the override, else the hint, else the name of an
@@ -65,6 +69,7 @@ impl StatusBarAction {
             on_click: None,
             appearance: None,
             expanded: false,
+            tabular_nums: false,
         }
     }
 
@@ -77,6 +82,13 @@ impl StatusBarAction {
     /// The visible word.
     pub fn text(mut self, text: impl Into<SharedString>) -> Self {
         self.text = Some(text.into());
+        self
+    }
+
+    /// The word's digits at one width (`tabular-nums`): a count beside the
+    /// icon, the notification bell's "3", keeps the chip's width.
+    pub fn tabular_nums(mut self) -> Self {
+        self.tabular_nums = true;
         self
     }
 
@@ -168,7 +180,11 @@ impl RenderOnce for StatusBarAction {
             children.push(keys(t, shortcut));
         }
         if let Some(text) = self.text {
-            children.push(text.into_any_element());
+            children.push(if self.tabular_nums {
+                div().tabular_nums().child(text).into_any_element()
+            } else {
+                text.into_any_element()
+            });
         }
         Press {
             id: self.id,

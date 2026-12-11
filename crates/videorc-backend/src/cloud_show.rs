@@ -16327,11 +16327,11 @@ mod tests {
             let mut managed = web.managed.lock().unwrap();
             managed.recording_list = json!({ "recordings": [
                 { "id": "rec_managed", "showId": "sh_abc", "orientation": "h",
-                  "startedAt": "2026-11-13T20:04:09.000Z", "expiresAt": "2026-12-13T20:04:09.000Z",
+                  "startedAt": "2026-11-13T20:04:09.000Z", "expiresAt": "2099-12-13T20:04:09.000Z",
                   "seconds": 1800, "bytes": 123456789, "format": "segments",
                   "downloadUrl": "", "playlistUrl": format!("https://www.videorc.test/x?{SIGNATURE}") },
                 { "id": "rec_node", "showId": "sh_old", "orientation": "v",
-                  "startedAt": "2026-11-08T12:04:00.000Z", "expiresAt": "2026-12-08T12:04:00.000Z",
+                  "startedAt": "2026-11-08T12:04:00.000Z", "expiresAt": "2099-12-08T12:04:00.000Z",
                   "seconds": 600, "bytes": 1000, "format": "mp4",
                   "downloadUrl": format!("https://www.videorc.test/d?{SIGNATURE}") }
             ] });

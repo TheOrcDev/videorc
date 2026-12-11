@@ -219,9 +219,20 @@ impl Secondary {
     /// Hands `links` to the first instance, waiting up to `wait` for it to
     /// publish its port. The pid it reached on success.
     pub fn hand_off(&self, links: &[String], wait: Duration) -> io::Result<u32> {
+        self.hand_off_before_send(links, wait, |_| {})
+    }
+
+    /// Calls `before_send` with the primary's published PID on each connected
+    /// attempt, before the primary can receive and act on the message.
+    pub fn hand_off_before_send(
+        &self,
+        links: &[String],
+        wait: Duration,
+        before_send: impl Fn(u32),
+    ) -> io::Result<u32> {
         let deadline = Instant::now() + wait;
         loop {
-            match self.try_hand_off(links) {
+            match self.try_hand_off(links, &before_send) {
                 Ok(pid) => return Ok(pid),
                 Err(error) if Instant::now() >= deadline => return Err(error),
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -229,7 +240,7 @@ impl Secondary {
         }
     }
 
-    fn try_hand_off(&self, links: &[String]) -> io::Result<u32> {
+    fn try_hand_off(&self, links: &[String], before_send: &impl Fn(u32)) -> io::Result<u32> {
         let info: InstanceInfo = serde_json::from_str(&std::fs::read_to_string(&self.info_path)?)
             .map_err(io::Error::other)?;
         let mut stream =
@@ -240,6 +251,7 @@ impl Secondary {
             token: info.token.clone(),
             links: links.to_vec(),
         })?;
+        before_send(info.pid);
         stream.write_all(message.as_bytes())?;
         stream.write_all(b"\n")?;
         let mut answer = String::new();
@@ -288,10 +300,20 @@ mod tests {
             panic!("a second launch on the same directory must not take the lock");
         };
         let links = vec!["videorc://buddy".to_string()];
+        let before_send = std::cell::Cell::new(None);
         assert_eq!(
-            second.hand_off(&links, Duration::from_secs(2)).unwrap(),
+            second
+                .hand_off_before_send(&links, Duration::from_secs(2), |pid| {
+                    before_send.set(Some(pid));
+                    assert!(matches!(
+                        received.try_recv(),
+                        Err(mpsc::TryRecvError::Empty)
+                    ));
+                })
+                .unwrap(),
             std::process::id()
         );
+        assert_eq!(before_send.get(), Some(std::process::id()));
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)).unwrap(),
             links

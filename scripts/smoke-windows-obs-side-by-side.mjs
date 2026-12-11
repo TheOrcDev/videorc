@@ -45,6 +45,7 @@ import {
   finalizePreparedJsonArtifact,
   prepareExclusiveJsonArtifact
 } from './lib/exclusive-json-artifact.mjs'
+import { realDevicesLaunchEnv, requireRealDevicesOptIn } from './lib/smoke-fixture-devices.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -145,6 +146,9 @@ async function executeCalibration() {
   const monitorId = requiredEnvironment('VIDEORC_OBS_MONITOR_ID')
   const videorcDisplayId = requiredEnvironment('VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_ID')
   const videorcAudioId = requiredEnvironment('VIDEORC_WINDOWS_ACCEPTANCE_AUDIO_DEVICE_ID')
+  // Before any launch: the installed candidate opens this audio input (and
+  // takes its own first camera), so the physical run must opt in.
+  requireRealDevicesOptIn(`The OBS side-by-side smoke (audio input ${videorcAudioId})`)
   const obsAudioId = requiredEnvironment('VIDEORC_OBS_AUDIO_DEVICE_ID')
   const displayBounds = process.env.VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_BOUNDS?.trim()
     ? parseWindowsStreamDisplayBounds(process.env.VIDEORC_WINDOWS_ACCEPTANCE_DISPLAY_BOUNDS)
@@ -1549,6 +1553,7 @@ async function preflightVideorc({
     requiredMarkers: ['backend-ready'],
     env: {
       ...appEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1'
     }
   })
@@ -2968,6 +2973,7 @@ async function startVideorcPublisher({
     requiredMarkers: ['backend-ready'],
     env: {
       ...appEnvironment,
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
       ...(d3d11 ? { VIDEORC_WINDOWS_D3D11_MEDIA: '1' } : {}),
       ...(requireD3d11 ? { VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA: '1' } : {})

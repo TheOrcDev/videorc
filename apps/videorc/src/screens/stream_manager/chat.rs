@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    IntoElement, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div,
-    prelude::*, px,
+    FollowMode, IntoElement, KeyBinding, ListAlignment, ListState, ScrollHandle, SharedString,
+    Subscription, Window, actions, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -56,6 +56,7 @@ use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::families;
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::user_error::{Failure, REMOVE_THE_MESSAGE, toast_user_error};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
@@ -65,6 +66,7 @@ use videorc_kit::{
     empty::Empty,
     icon::{IconName, icon},
     input::{Input, InputState},
+    label::static_text_with_id,
     platform_glyph::PlatformMark,
     shortcut_keys::ShortcutKeys,
     switch::Switch,
@@ -90,6 +92,16 @@ const UNDO: &str = "Undo";
 
 /// `overlays.layout`: the backend's placement as it changes.
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
+/// The untyped events `ChatPane::on_event` reads (with the connection's
+/// news): the loop hops to the UI thread for these only.
+const ON_EVENT_NAMES: [&str; 6] = [
+    driver::STATUS_EVENT,
+    OVERLAY_LAYOUT_EVENT,
+    "session.marker.created",
+    "cloud.marker.created",
+    "session.marker.changed",
+    "session.marker.voice.status",
+];
 
 /// The highlight card's corner (`CommentHighlightAnchor`), bottom left by
 /// default (the backend's and Electron's default).
@@ -345,7 +357,13 @@ pub struct ChatPane {
     pane_visible: bool,
     pane_unseen: Unseen,
     delivery_cursor: DeliveryCursor,
-    scroll: ScrollHandle,
+    /// The rows, in GPUI's variable-height `list`: only the rows on screen
+    /// are laid out and painted, as Electron's virtualized pane is
+    /// (`@tanstack/react-virtual`). A plain scroll laid out every row each
+    /// frame: 2,000 messages took about 210 ms a frame (#2786 item 4).
+    list: ListState,
+    /// The rows the list was last told about, in order.
+    list_rows: Vec<Arc<LiveChatMessage>>,
     /// The click in flight, the backend's card and a failure's reason.
     highlight: ChatHighlight,
     /// Clicks sent and not answered yet (`comments-window-command-trace`).
@@ -439,6 +457,10 @@ impl ChatPane {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // Only what `on_event` reads hops to the UI thread.
+                if !crate::app::backend_events::wants(&event, &ON_EVENT_NAMES) {
+                    continue;
+                }
                 if this
                     .update(cx, |pane, cx| pane.on_event(event, cx))
                     .is_err()
@@ -550,7 +572,8 @@ impl ChatPane {
             pane_visible: true,
             pane_unseen: Unseen::default(),
             delivery_cursor,
-            scroll: ScrollHandle::new(),
+            list: chat_list(cx),
+            list_rows: Vec::new(),
             highlight: ChatHighlight::default(),
             pending: 0,
             session_id,
@@ -1173,10 +1196,10 @@ impl ChatPane {
             self.unread = 0;
             self.incomplete = false;
             if self.following {
-                self.scroll.scroll_to_bottom();
-                // Before the list's first layout the scroll has no extent
-                // yet: scroll again on the next frames, once rows are laid
-                // out (Electron opens on the newest message).
+                self.list.set_follow_mode(FollowMode::Tail);
+                // Before the list's first layout the rows have no heights
+                // yet: hold the newest again on the next frames, once they
+                // are laid out (Electron opens on the newest message).
                 self.settle_scroll = 2;
             }
         } else {
@@ -1362,7 +1385,7 @@ impl ChatPane {
                             REMOVE_THE_MESSAGE,
                             &toast_id,
                         ) {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -1373,17 +1396,53 @@ impl ChatPane {
         .detach();
     }
 
+    /// Tells the list which rows came, went or changed since the last
+    /// frame, so it keeps the heights it already measured for the rest.
+    fn sync_list_rows(&mut self, shown: &[Arc<LiveChatMessage>]) {
+        let unchanged = self.list_rows.len() == shown.len()
+            && self
+                .list_rows
+                .iter()
+                .zip(shown)
+                .all(|(a, b)| Arc::ptr_eq(a, b));
+        if unchanged {
+            return;
+        }
+        {
+            let old_ids: Vec<&str> = self.list_rows.iter().map(|m| m.id.as_str()).collect();
+            let new_ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
+            for splice in view::row_splices(&old_ids, &new_ids) {
+                self.list.splice(splice.range, splice.count);
+            }
+            // A row that stayed but changed (an edit, a removal's state)
+            // is measured again; the rows on screen always are.
+            let before: HashMap<&str, &Arc<LiveChatMessage>> =
+                self.list_rows.iter().map(|m| (m.id.as_str(), m)).collect();
+            for (index, message) in shown.iter().enumerate() {
+                if before
+                    .get(message.id.as_str())
+                    .is_some_and(|old| !Arc::ptr_eq(old, message))
+                {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        self.list_rows = shown.to_vec();
+    }
+
     fn follow_newest(&mut self, cx: &mut Context<Self>) {
         self.following = true;
         self.unread = 0;
         self.incomplete = false;
-        self.scroll.scroll_to_bottom();
+        self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
 
+    /// After the streamer's own scroll (the list's scroll handler, deferred
+    /// until the list has let go of its state).
     fn note_scroll(&mut self, cx: &mut Context<Self>) {
-        let offset = self.scroll.offset();
-        let max = self.scroll.max_offset();
+        let offset = self.list.scroll_px_offset_for_scrollbar();
+        let max = self.list.max_offset_for_scrollbar();
         // GPUI scrolls with a negative Y; within 64 px of bottom means following
         // (Electron's CHAT_BOTTOM_THRESHOLD_PX, P970).
         let at_bottom =
@@ -2284,7 +2343,7 @@ impl ChatPane {
                                 },
                                 "community-bot",
                             ) {
-                                pane.studio.post_notices(vec![cmd]);
+                                pane.studio.post_press_answers(vec![cmd]);
                             }
                         });
                     }
@@ -2315,7 +2374,13 @@ impl ChatPane {
             return;
         };
         if let Some(index) = shown.iter().position(|m| m.id == next) {
-            self.scroll.scroll_to_item(index);
+            // The list holds the newest row while it follows: a move to an
+            // older row lets it go there (the next message brings it back
+            // while the pane still follows, as before).
+            if index + 1 < shown.len() {
+                self.list.pause_following_tail();
+            }
+            self.list.scroll_to_reveal_item(index);
         }
         self.active_id = Some(next);
         cx.stop_propagation();
@@ -2376,7 +2441,8 @@ impl ChatPane {
             return;
         };
         self.following = false;
-        self.scroll.scroll_to_item(index);
+        self.list.pause_following_tail();
+        self.list.scroll_to_reveal_item(index);
         cx.notify();
     }
 
@@ -2667,6 +2733,25 @@ impl ChatPane {
     }
 }
 
+/// The chat's row list: newest at the bottom and following it, and the
+/// streamer's own scroll told to the pane once the list lets go of its
+/// state (the pane reads the list's offsets then).
+fn chat_list(cx: &mut Context<ChatPane>) -> ListState {
+    let list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+    list.set_follow_mode(FollowMode::Tail);
+    let pane = cx.weak_entity();
+    list.set_scroll_handler(move |_, _, cx| {
+        let pane = pane.clone();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |pane, cx| pane.note_scroll(cx));
+        });
+    });
+    list
+}
+
+/// How far beyond its edges the chat list measures rows.
+const LIST_OVERDRAW_PX: f32 = 256.;
+
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.painted_images.begin_frame();
@@ -2682,7 +2767,7 @@ impl Render for ChatPane {
         if self.settle_scroll > 0 {
             self.settle_scroll -= 1;
             if self.following {
-                self.scroll.scroll_to_bottom();
+                self.list.set_follow_mode(FollowMode::Tail);
             }
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
@@ -2705,7 +2790,13 @@ impl Render for ChatPane {
         let t = theme::resolve(None, window, cx);
         let border = hsla(t.border);
         let muted = hsla(t.muted_foreground);
-        let shown = chat_pane_messages(&self.messages, &self.filter, &self.mention_names);
+        let shown: Rc<Vec<Arc<LiveChatMessage>>> = Rc::new(
+            chat_pane_messages(&self.messages, &self.filter, &self.mention_names)
+                .into_iter()
+                .cloned()
+                .collect(),
+        );
+        self.sync_list_rows(&shown);
         let filtering = self.filter.filtering();
         let draft = self.draft.read(cx).value().to_string();
         let draft_len = draft_length(draft.trim());
@@ -2726,7 +2817,7 @@ impl Render for ChatPane {
             self.chat_commands.as_ref(),
         );
         let local = command.is_local();
-        let composer_mode_tag = mode_tag(&command);
+        let mode_tag_words = mode_tag(&command);
         let names: Vec<&str> = platforms.iter().map(|p| platform_label(p)).collect();
         let to_label = pick_label(
             self.picked.as_deref(),
@@ -2747,16 +2838,8 @@ impl Render for ChatPane {
             }
             _ => format!("Send message to {to_label}"),
         };
-        let leading_addon: Option<AnyElement> = if let Some(tag) = composer_mode_tag {
-            Some(
-                div()
-                    .id("chat-composer-mode-tag")
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(tag)
-                    .into_any_element(),
-            )
+        let leading_addon: Option<AnyElement> = if let Some(tag) = mode_tag_words {
+            Some(composer_mode_tag(tag, muted))
         } else if writable.len() > 1 {
             let this = cx.entity().downgrade();
             let picked = self.picked.clone();
@@ -2992,9 +3075,20 @@ impl Render for ChatPane {
                 .child(empty)
                 .into_any_element()
         } else {
-            let scroll = self.scroll.clone();
-            let this_scroll = this.clone();
             let can_reply = self.composer;
+            let rows = shown.clone();
+            let active_id = active_id.map(str::to_string);
+            let mention_names = Rc::new(mention_names);
+            let providers = Rc::new(providers);
+            let latest: Rc<HashMap<String, ModerationOperation>> = Rc::new(
+                latest
+                    .into_iter()
+                    .map(|(id, operation)| (id.to_string(), operation.clone()))
+                    .collect(),
+            );
+            let requesting = Rc::new(requesting);
+            let painted_images = self.painted_images.clone();
+            let row_callbacks = Rc::new(row_callbacks);
             div()
                 .id("chat-messages-host")
                 .flex_1()
@@ -3034,45 +3128,49 @@ impl Render for ChatPane {
                             this.focus_composer_from_list(window, cx);
                         }))
                         .size_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .px(px(4.))
-                        .py(px(4.))
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
                         .role(gpui::Role::List)
                         .aria_label(CHAT_MESSAGES)
-                        .on_scroll(move |_, _, app| {
-                            let _ = this_scroll.update(app, |pane, cx| pane.note_scroll(cx));
-                        })
-                        .children(shown.into_iter().map(|message| {
-                            let presentation = videorc_app_core::chat::highlight::presentation(
-                                &message.id,
-                                &highlight.state,
-                                highlight.applying_id.as_deref(),
-                                highlight.failure.as_ref(),
-                            );
-                            let operation = latest.get(message.id.as_str()).copied();
-                            let in_flight = requesting.iter().any(|id| id == &message.id);
-                            let active_focused =
-                                list_focused && active_id == Some(message.id.as_str());
-                            chat_row(
-                                t,
-                                message,
-                                presentation,
-                                live,
-                                can_reply,
-                                active_focused,
-                                &mention_names,
-                                &providers,
-                                operation,
-                                in_flight,
-                                &pictures,
-                                &self.painted_images,
-                                &row_callbacks,
-                            )
-                        })),
+                        .child(
+                            list(self.list.clone(), move |index, window, cx| {
+                                let Some(message) = rows.get(index) else {
+                                    return div().into_any_element();
+                                };
+                                let t = theme::resolve(None, window, cx);
+                                let presentation = videorc_app_core::chat::highlight::presentation(
+                                    &message.id,
+                                    &highlight.state,
+                                    highlight.applying_id.as_deref(),
+                                    highlight.failure.as_ref(),
+                                );
+                                let operation = latest.get(message.id.as_str());
+                                let in_flight = requesting.iter().any(|id| id == &message.id);
+                                let active_focused = list_focused
+                                    && active_id.as_deref() == Some(message.id.as_str());
+                                // The old column's 2 px gap, above every row but the first.
+                                div()
+                                    .w_full()
+                                    .when(index > 0, |row| row.pt(px(2.)))
+                                    .child(chat_row(
+                                        t,
+                                        message,
+                                        presentation,
+                                        live,
+                                        can_reply,
+                                        active_focused,
+                                        &mention_names,
+                                        &providers,
+                                        operation,
+                                        in_flight,
+                                        &pictures,
+                                        &painted_images,
+                                        &row_callbacks,
+                                    ))
+                                    .into_any_element()
+                            })
+                            .size_full()
+                            .px(px(4.))
+                            .py(px(4.)),
+                        ),
                 )
                 .when(show_jump, |host| {
                     let this = this.clone();
@@ -3113,25 +3211,26 @@ impl Render for ChatPane {
                     voice.message.clone()
                 }
             })
-            .map(|text| {
-                div()
-                    .id("marker-voice-status")
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(text)
-            });
+            .map(|text| marker_voice_status(text, muted));
         let notice_line = self.notice.clone().map(|notice| {
             let has_undo = self.saved_marker.is_some();
             let pending = self.local_pending;
             let this_undo = this.clone();
             div()
                 .id("chat-composer-notice")
+                // `role="status"` in `chat-pane.tsx`; its words a node.
+                .role(gpui::Role::Status)
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(12.))
                 .text_color(muted)
-                .child(div().flex_1().min_w(px(0.)).child(notice))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(static_text_with_id("chat-composer-notice-text", notice)),
+                )
                 .when(has_undo, |row| {
                     row.child(
                         Button::new("chat-marker-undo")
@@ -3147,18 +3246,7 @@ impl Render for ChatPane {
                     )
                 })
         });
-        let sidekick_draft_hint = self.is_sidekick_draft.then(|| {
-            div()
-                .id("sidekick-draft-hint")
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(11.))
-                .text_color(muted)
-                .child("Sidekick's draft.")
-                .child(ShortcutKeys::keystrokes("enter"))
-                .child("sends it.")
-        });
+        let sidekick_draft_hint = self.is_sidekick_draft.then(|| sidekick_draft_hint(muted));
         let destructive = hsla(t.destructive);
         let foreground = hsla(t.foreground);
         let status_block = (!notes.is_empty()
@@ -3327,27 +3415,13 @@ impl Render for ChatPane {
                                         ),
                                 )
                                 .when(show_counter, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .text_size(px(11.))
-                                            .text_color(if counter_over {
-                                                foreground
-                                            } else {
-                                                muted
-                                            })
-                                            .when(counter_over, |badge| {
-                                                badge.child(icon(
-                                                    IconName::WarningCircle,
-                                                    12.,
-                                                    destructive,
-                                                ))
-                                            })
-                                            .child(counter_text),
-                                    )
+                                    row.child(composer_counter(
+                                        counter_text,
+                                        counter_over,
+                                        foreground,
+                                        muted,
+                                        destructive,
+                                    ))
                                 })
                                 .child(ShortcutKeys::keystrokes("enter"))
                                 .child(
@@ -3403,6 +3477,75 @@ impl Render for ChatPane {
                 )
             })
     }
+}
+
+// The composer's words (`chat-pane.tsx`). Plain GPUI text has no
+// accessibility node, so each line a screen reader reads in Electron is a
+// static text node here: the mode tag (P972), the counter (P974), the
+// marker voice line (P977) and Sidekick's draft hint (P979).
+
+/// "Local · current session", "Sidekick", "All chats" or "Local".
+fn composer_mode_tag(tag: &'static str, muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("chat-composer-mode-tag")
+        .flex_none()
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id("chat-composer-mode-tag-text", tag))
+        .into_any_element()
+}
+
+/// `n/max` (or `n/120` for `/marker`, "Local" for a local command), with the
+/// warning icon once a chat draft is over the limit.
+fn composer_counter(
+    text: String,
+    over: bool,
+    foreground: gpui::Hsla,
+    muted: gpui::Hsla,
+    destructive: gpui::Hsla,
+) -> AnyElement {
+    div()
+        .id("chat-composer-counter")
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .text_size(px(11.))
+        .tabular_nums()
+        .text_color(if over { foreground } else { muted })
+        .when(over, |badge| {
+            badge.child(icon(IconName::WarningCircle, 12., destructive))
+        })
+        .child(static_text_with_id("chat-composer-counter-text", text))
+        .into_any_element()
+}
+
+/// Sidekick still connecting to hear markers, or why it cannot.
+fn marker_voice_status(text: String, muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("marker-voice-status")
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id("marker-voice-status-text", text))
+        .into_any_element()
+}
+
+/// "Sidekick's draft. ↵ sends it." under a question's reply draft.
+fn sidekick_draft_hint(muted: gpui::Hsla) -> AnyElement {
+    div()
+        .id("sidekick-draft-hint")
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .text_color(muted)
+        .child(static_text_with_id(
+            "sidekick-draft-hint-lead",
+            "Sidekick's draft.",
+        ))
+        .child(ShortcutKeys::keystrokes("enter"))
+        .child(static_text_with_id("sidekick-draft-hint-tail", "sends it."))
+        .into_any_element()
 }
 
 fn view_from_chat(chat: &LiveChat) -> (Vec<Arc<LiveChatMessage>>, Vec<String>, Vec<String>, bool) {
@@ -3618,6 +3761,62 @@ fn cohost_act_awaits_result(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Render, TestAppContext};
+    use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
+
+    /// The composer's words as the render draws them: a marker draft's tag
+    /// and counter, an X draft over its limit, the voice line and the hint.
+    struct ComposerWords;
+
+    impl Render for ComposerWords {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ink = gpui::black();
+            div()
+                .child(
+                    div()
+                        .id("marker-draft")
+                        .child(composer_mode_tag("Local · current session", ink))
+                        .child(composer_counter("10/120".into(), false, ink, ink, ink)),
+                )
+                .child(div().id("x-draft").child(composer_counter(
+                    "171/140".into(),
+                    true,
+                    ink,
+                    ink,
+                    ink,
+                )))
+                .child(marker_voice_status(
+                    "Sidekick is connecting to hear marker commands…".into(),
+                    ink,
+                ))
+                .child(sidekick_draft_hint(ink))
+        }
+    }
+
+    /// P972, P974, P977, P979: words GPUI draws were in no accessibility
+    /// node, so a screen reader (and the parity proof) never found them.
+    #[gpui::test]
+    fn the_composer_words_are_text_nodes(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| ComposerWords);
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        for words in [
+            "Local · current session",
+            "10/120",
+            "171/140",
+            "Sidekick is connecting to hear marker commands…",
+            "Sidekick's draft.",
+            "sends it.",
+        ] {
+            let node = UiSelector::label(words)
+                .find(&tree)
+                .unwrap_or_else(|| panic!("no node carries {words:?}"));
+            assert_eq!(node.role, "label", "{words:?}");
+        }
+    }
 
     fn fake_ready(route: &str) -> Picture {
         Picture::Ready {

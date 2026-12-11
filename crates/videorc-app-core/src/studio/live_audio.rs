@@ -503,6 +503,76 @@ impl MicrophoneWaiters {
     }
 }
 
+/// One answer the queue heard (`WindowsLiveAudioSmokeSettledUpdate`): what
+/// it sent, whether the session applied it, and what the session holds
+/// after it (the applied values, else the confirmed ones a rejection
+/// carries).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettledUpdate {
+    pub session_id: String,
+    pub requested_gain_db: f32,
+    pub requested_muted: bool,
+    pub applied: bool,
+    pub reason_code: Option<String>,
+    /// `(gain_db, muted)` the session holds, when the answer says.
+    pub settings: Option<(f32, bool)>,
+    pub error: Option<String>,
+}
+
+impl SettledUpdate {
+    /// The record of one answer, as Electron's `onSettled` telemetry builds
+    /// it: every answer counts, before the sync decides whether it is still
+    /// current.
+    pub fn of(
+        requested: &AudioProcessingUpdateParams,
+        result: Option<&AudioProcessingUpdateResult>,
+        error: Option<&str>,
+    ) -> Self {
+        let settings = match result {
+            Some(result) if result.applied => {
+                Some((result.microphone_gain_db, result.microphone_muted))
+            }
+            Some(result) => result
+                .confirmed_microphone_gain_db
+                .zip(result.confirmed_microphone_muted),
+            None => None,
+        };
+        Self {
+            session_id: requested.session_id.clone(),
+            requested_gain_db: requested.microphone_gain_db,
+            requested_muted: requested.microphone_muted,
+            applied: result.is_some_and(|result| result.applied),
+            reason_code: result.and_then(|result| result.reason_code.clone()),
+            settings,
+            error: error.map(str::to_string),
+        }
+    }
+}
+
+/// How many updates the queue sent and heard back, and the last answer
+/// (`WindowsLiveAudioSmokeTelemetry`). The Windows live microphone smoke
+/// reads it to prove a session's start sent nothing on its own and a rapid
+/// Gain drag coalesced; nothing in the app acts on it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveAudioTelemetry {
+    pub requested_count: u64,
+    pub settled_count: u64,
+    pub last_settled: Option<SettledUpdate>,
+}
+
+impl LiveAudioTelemetry {
+    /// One update on its way to the backend.
+    pub fn record_request(&mut self) {
+        self.requested_count += 1;
+    }
+
+    /// The backend's answer to one update (or the call's failure).
+    pub fn record_settled(&mut self, settled: SettledUpdate) {
+        self.settled_count += 1;
+        self.last_settled = Some(settled);
+    }
+}
+
 #[cfg(test)]
 #[path = "live_audio_tests.rs"]
 mod tests;

@@ -22,10 +22,10 @@
 //! config first, then the live sync sends it, and the call answers once the
 //! session applied it (or refused it).
 //!
-//! Not here yet: the standing-by microphone (`audio.mic.arm`) is not armed,
-//! so the idle meter reads only what a session's bus sends; a refused live
-//! change is `lastError` and a log line, its bell entry lands with the bell
-//! (S1.6e). Rooms (plan 249) don't exist in app-core.
+//! The standing-by microphone (`audio.mic.arm`) is `warm_microphone`'s. Not
+//! here yet: a refused live change is `lastError` and a log line, its bell
+//! entry lands with the bell (S1.6e). Rooms (plan 249) don't exist in
+//! app-core.
 
 use std::sync::Mutex;
 
@@ -61,11 +61,13 @@ pub fn is_core_audio_microphone_id(id: &str) -> bool {
     id.starts_with("microphone:coreaudio:")
 }
 
-/// The microphones the backend meters while idle: a CoreAudio device on
-/// macOS, and on Linux a PulseAudio/PipeWire source.
+/// The microphones the backend meters while idle
+/// (`isBackendMeteredMicrophoneId`): a CoreAudio device on macOS, a
+/// PulseAudio/PipeWire source on Linux, a DirectShow one on Windows.
 pub fn is_backend_metered_microphone_id(id: &str) -> bool {
     is_core_audio_microphone_id(id)
         || (cfg!(target_os = "linux") && id.starts_with("microphone:linux-pulse:"))
+        || (cfg!(windows) && id.starts_with("microphone:windows-dshow:"))
 }
 
 impl Inner {
@@ -570,6 +572,78 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    // --- the Windows live microphone smoke ---
+
+    /// What the live queue sent and heard back since the last reset.
+    pub fn live_audio_telemetry(&self) -> live_audio::LiveAudioTelemetry {
+        self.lock().live_audio_telemetry.clone()
+    }
+
+    /// A new smoke scenario starts: the counts go back to zero and the
+    /// Studio's warning goes (Electron's harness `configure` clears both).
+    pub fn reset_live_audio_smoke(&self) {
+        {
+            let mut inner = self.lock();
+            inner.live_audio_telemetry = live_audio::LiveAudioTelemetry::default();
+            inner.last_error = None;
+        }
+        self.publish();
+    }
+
+    // --- the RNNoise smoke's hold ---
+
+    /// `studio-live-audio-hold`: what `smoke:rnnoise` does to Electron's
+    /// renderer socket (it drops every `audio.processing.update`). The smoke
+    /// starts sessions on the backend and drives their audio itself; the
+    /// sync must not repair a broken startup setting with the capture
+    /// config's values, nor race the smoke's own updates. `true` starts a
+    /// fresh hold: from then on each request the sync takes is kept, never
+    /// sent and never answered, as a dropped message is. The session's
+    /// queue then waits on it until that session ends, so nothing follows
+    /// it. `false` ends the hold and forgets what it kept; it never resends.
+    /// A debug build's own, like the smoke command.
+    #[cfg(debug_assertions)]
+    pub fn hold_live_audio(&self, held: bool) {
+        self.lock().live_audio_hold = held.then(Vec::new);
+    }
+
+    /// Whether the hold is on, and the requests it kept since it began.
+    #[cfg(debug_assertions)]
+    pub fn live_audio_hold(&self) -> (bool, Vec<AudioProcessingUpdateParams>) {
+        let inner = self.lock();
+        (
+            inner.live_audio_hold.is_some(),
+            inner.live_audio_hold.clone().unwrap_or_default(),
+        )
+    }
+
+    /// The microphone's Gain and mute set together as one control write
+    /// (Electron's harness `applyAudio`), the sync's pass run and the drive
+    /// woken, without waiting for the store: a burst of these coalesces on
+    /// the queue the way a Gain drag does. The caller flushes the store
+    /// ([`Self::flush_settings`]) once the burst is done.
+    pub fn stage_microphone_values(&self, gain_db: f32, muted: bool) -> Result<(), RpcError> {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            self.stage_capture_config(inner, |config| {
+                capture_config::set_path(
+                    config,
+                    &["audio", "microphoneGainDb"],
+                    Some(json!(gain_db)),
+                );
+                capture_config::set_path(
+                    config,
+                    &["audio", "microphoneMuted"],
+                    Some(Value::Bool(muted)),
+                );
+            })?;
+            self.stage_live_audio_and_kick(inner);
+        }
+        self.publish();
+        Ok(())
+    }
+
     // --- the live audio sync (plan 069) ---
 
     /// The sync's pass under the lock, its pin-back staged in the same step
@@ -645,22 +719,42 @@ impl<B: StudioBackend> Studio<B> {
             armed: true,
         };
         loop {
+            // Taken, and held or counted as sent, under one lock: a hold
+            // turned on or off meanwhile never splits the two.
             let requested = {
                 let mut inner = self.lock();
-                inner
+                let Some(requested) = inner
                     .live_audio
                     .as_mut()
                     .filter(|sync| sync.token == token)
                     .and_then(|sync| sync.queue.take_next())
-            };
-            let Some(requested) = requested else {
-                claim.armed = false;
-                return;
+                else {
+                    claim.armed = false;
+                    return;
+                };
+                // The smoke's hold: taken as if sent, never answered. The
+                // queue keeps it in flight, and this drain claim with it,
+                // until the session's sync ends.
+                #[cfg(debug_assertions)]
+                if let Some(kept) = inner.live_audio_hold.as_mut() {
+                    kept.push(requested);
+                    claim.armed = false;
+                    return;
+                }
+                inner.live_audio_telemetry.record_request();
+                requested
             };
             let answer = self
                 .backend
                 .audio_processing_update(requested.clone())
                 .await;
+            self.lock()
+                .live_audio_telemetry
+                .record_settled(live_audio::SettledUpdate::of(
+                    &requested,
+                    answer.as_ref().ok(),
+                    answer.as_ref().err().map(|error| error.message.as_str()),
+                ));
             let staged = self.settle_live_audio(token, &requested, answer);
             self.publish();
             if staged {

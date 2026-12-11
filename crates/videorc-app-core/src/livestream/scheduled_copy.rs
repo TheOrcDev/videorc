@@ -156,6 +156,11 @@ pub const DATE_AND_TIME: &str = "Date and time";
 pub const PLANNED_END: &str = "Planned end";
 pub const PLANNED_LENGTH: &str = "X shows the planned length. Stop whenever you like.";
 pub const TIME_ZONE: &str = "Time zone";
+pub const SEARCH_TIME_ZONES: &str = "Search time zones…";
+pub const NO_TIME_ZONES_FOUND: &str = "No time zones found.";
+pub const OCCURS_TWICE: &str = "This local time occurs twice. Choose the earlier or later offset.";
+pub const TIME_DOES_NOT_EXIST: &str = "This local time does not exist in the chosen time zone.";
+pub const INVALID_DATE_TIME: &str = "Enter a valid date and time (YYYY-MM-DDTHH:MM).";
 pub const HAPPENS_TWICE: &str = "This time happens twice";
 pub fn first_at(offset: &str) -> String {
     format!("The first, at {offset}")

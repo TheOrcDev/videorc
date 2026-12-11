@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  SCENE_VISIBILITY_FIXTURE,
+  VISIBILITY_BACKGROUND_MAX_LUMA,
   evaluateVisibilityArtifacts,
+  fixtureCameraMinLuma,
   parseVisibilityFrames
 } from './scene-presets-visibility-artifact.mjs'
 
@@ -61,3 +66,19 @@ for (const [description, hiddenFrames, hiddenCount] of [
     )
   })
 }
+
+test('the fixture camera is bright enough to prove foreground pixels (incident 2026-12-09)', () => {
+  const spec = JSON.parse(
+    readFileSync(
+      join(import.meta.dirname, '..', 'fixtures', 'camera-background', 'fixture.json'),
+      'utf8'
+    )
+  )
+  // Every room cell and the figure's skin and shirt clear the dark gate by far.
+  assert.ok(
+    fixtureCameraMinLuma(spec) > VISIBILITY_BACKGROUND_MAX_LUMA * 2,
+    `fixture min luma ${fixtureCameraMinLuma(spec)}`
+  )
+  assert.match(SCENE_VISIBILITY_FIXTURE, /fixture camera/)
+  assert.doesNotMatch(SCENE_VISIBILITY_FIXTURE, /^selected real camera/)
+})

@@ -1,0 +1,626 @@
+name: GPUI Windows
+
+# Plan 260 S4: the GPUI app on GitHub's hosted Windows runner (owner Q5,
+# 2026-12-09: these results count as proven). Manual dispatch only; it never
+# runs on push or pull_request, and no release, sign or promote workflow reads
+# it.
+#
+# Two builds of the same commit, on purpose:
+# - release: the unsigned NSIS installer (`pnpm package:gpui:windows`), a
+#   silent install (/S) and a launch of the INSTALLED app;
+# - debug: the app-driven smokes. Their smoke hooks (the app's smoke commands
+#   and the backend's smoke RPCs) are compiled out of release builds
+#   (`cfg(debug_assertions)`), so a release binary cannot be driven by them.
+#
+# Fixture devices only: every smoke runs with its smoke command server on,
+# which withholds the first camera and microphone, and the real-device opt-in
+# (VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1) is never set. The hosted runner has no
+# camera or microphone either. Nothing here signs, uploads to release storage,
+# or touches the update feed.
+#
+# Two jobs (W198). The parity sweep once ran last in the smokes job, and when
+# the hosted runner was lost during it (2026-12-10, run 48565529691) GitHub
+# kept no step log of any step and neither upload ran. So the installer and
+# smokes job uploads its records, the installer and the debug build itself;
+# the sweep runs in its own job on a fresh runner, from that same debug build.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gpui-windows:
+    name: GPUI Windows installer and smokes
+    runs-on: windows-latest
+    # Two cargo builds (release and debug) of the app and the backend, the
+    # capture worker, then four app-driven smokes: about 70 minutes on
+    # 2026-12-10 (14:15 to 15:21 UTC through crash survival).
+    timeout-minutes: 300
+    env:
+      VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
+    outputs:
+      debug_build: ${{ steps.debug-build.outcome }}
+      # The sweep job needs the build on the artifact store, not only built.
+      debug_build_uploaded: ${{ steps.upload-debug-build.outcome }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Cache capture FFmpeg sources
+        # Same pin-keyed cache as windows.yml; the SHA-256 pin is still checked
+        # after restore.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            vendor/ffmpeg/_src
+            vendor/ffmpeg/_build/windows-download.zip
+          key: windows-ffmpeg-capture-src-${{ hashFiles('vendor/ffmpeg/windows-capture-pin.json', 'vendor/ffmpeg/windows-pin.json') }}
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
+        with:
+          shared-key: gpui-windows-runner
+          cache-on-failure: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.6.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set up minimal Windows capture-worker toolchain
+        id: capture-msys2
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch curl tar xz
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+
+      - name: Fetch pinned FFmpeg and build the capture worker
+        id: ffmpeg
+        shell: pwsh
+        env:
+          VIDEORC_MSYS2_ROOT: ${{ steps.capture-msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $records = Join-Path $env:RUNNER_TEMP 'gpui-windows-records'
+          New-Item -ItemType Directory -Force -Path $records | Out-Null
+          "RECORDS=$records" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm ffmpeg:build:capture:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # --- release build, unsigned installer, silent install ------------------
+
+      - name: Release build of the backend, MCP bridge, WER helper and GPUI app
+        id: release-build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Same backend recipe as the Electron package (package:backend).
+          pnpm package:backend
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p videorc-app --bin Videorc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Make sure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+            (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          if (-not $candidates) {
+            Write-Host 'makensis not on this image; installing NSIS with Chocolatey.'
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $makensis = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+            (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+          ) + @($candidates) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $makensis) { throw 'makensis.exe is still missing after the NSIS install.' }
+          & $makensis /VERSION
+          "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Package the unsigned GPUI NSIS installer
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm package:gpui:windows -- --makensis "$env:MAKENSIS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = @(Get-ChildItem -LiteralPath 'target/gpui-package/windows' -File -Filter 'Videorc-*-win-x64.exe')
+          if ($installer.Count -ne 1) { throw "Expected one GPUI installer, found $($installer.Count)." }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer[0].FullName
+          Write-Host "Installer $($installer[0].Name): $($installer[0].Length) bytes, Authenticode $($signature.Status) (unsigned by design)."
+          "installer=$($installer[0].FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Silent install (/S) and check what landed
+        id: install
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Videorc'
+          $stageDir = Resolve-Path 'target/gpui-package/windows/win-unpacked'
+          $version = (Get-Content -LiteralPath (Join-Path $stageDir 'resources/version.txt') -Raw).Trim()
+          $process = Start-Process -FilePath $env:INSTALLER -ArgumentList '/S' -Wait -PassThru
+          $record = [ordered]@{
+            schemaVersion = 1
+            kind = 'videorc.gpui-windows-install'
+            sourceCommit = $env:GITHUB_SHA
+            version = $version
+            installer = Split-Path -Leaf $env:INSTALLER
+            installerSha256 = (Get-FileHash -LiteralPath $env:INSTALLER -Algorithm SHA256).Hash.ToLowerInvariant()
+            exitCode = $process.ExitCode
+            installDir = $installDir
+            files = [ordered]@{}
+            uninstallRegistry = $null
+            problems = @()
+          }
+          if ($process.ExitCode -ne 0) { $record.problems += "installer exited $($process.ExitCode)" }
+          foreach ($name in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'Uninstall Videorc.exe', 'resources\version.txt')) {
+            $path = Join-Path $installDir $name
+            $record.files[$name] = Test-Path -LiteralPath $path
+            if (-not $record.files[$name]) { $record.problems += "missing $name" }
+          }
+          # The installed app must be the bytes this run built.
+          foreach ($name in @('Videorc.exe', 'videorc-backend.exe')) {
+            $installed = Join-Path $installDir $name
+            if (Test-Path -LiteralPath $installed) {
+              $a = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+              $b = (Get-FileHash -LiteralPath (Join-Path $stageDir $name) -Algorithm SHA256).Hash
+              if ($a -ne $b) { $record.problems += "$name differs from the staged build" }
+            }
+          }
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dc132180-0846-56c7-9bcd-5739e177950a'
+          if (Test-Path -LiteralPath $uninstallKey) {
+            $entry = Get-ItemProperty -LiteralPath $uninstallKey
+            $record.uninstallRegistry = [ordered]@{
+              DisplayName = $entry.DisplayName
+              DisplayVersion = $entry.DisplayVersion
+              Publisher = $entry.Publisher
+            }
+            if ($entry.DisplayVersion -ne $version) {
+              $record.problems += "DisplayVersion $($entry.DisplayVersion), expected $version"
+            }
+          } else {
+            $record.problems += 'no HKCU Uninstall entry'
+          }
+          $record | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $env:RECORDS 'install-record.json')
+          Get-Content -Raw (Join-Path $env:RECORDS 'install-record.json')
+          if ($record.problems.Count -gt 0) { throw "Install check failed: $($record.problems -join '; ')." }
+          "install_dir=$installDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Launch the installed app (release build) and see it start its backend
+        # The release app has no smoke hooks, so this only proves it starts,
+        # draws a window on the runner's WARP device, starts its backend and
+        # stays up. An isolated profile; the runner has no camera or microphone.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        env:
+          INSTALL_DIR: ${{ steps.install.outputs.install_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $profileDir = Join-Path $env:RUNNER_TEMP 'gpui-installed-profile'
+          New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+          $env:VIDEORC_USER_DATA_DIR = $profileDir
+          $app = Join-Path $env:INSTALL_DIR 'Videorc.exe'
+          $backendPath = Join-Path $env:INSTALL_DIR 'videorc-backend.exe'
+          $process = Start-Process -FilePath $app -PassThru `
+            -RedirectStandardOutput (Join-Path $env:RECORDS 'installed-app.stdout.log') `
+            -RedirectStandardError (Join-Path $env:RECORDS 'installed-app.stderr.log')
+          $record = [ordered]@{
+            schemaVersion = 1
+            kind = 'videorc.gpui-windows-installed-launch'
+            appPid = $process.Id
+            backendSeen = $false
+            backendSeconds = $null
+            mainWindowTitle = $null
+            aliveAfter30s = $false
+            exitCode = $null
+          }
+          $started = Get-Date
+          try {
+            while (((Get-Date) - $started).TotalSeconds -lt 90) {
+              if ($process.HasExited) { break }
+              $backend = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($process.Id)" |
+                Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $backendPath) }
+              if ($backend) {
+                $record.backendSeen = $true
+                $record.backendSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
+                break
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            Start-Sleep -Seconds 30
+            $process.Refresh()
+            $record.aliveAfter30s = -not $process.HasExited
+            if (-not $process.HasExited) { $record.mainWindowTitle = $process.MainWindowTitle }
+            try {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $bitmap.Save((Join-Path $env:RECORDS 'installed-app-desktop-fullscreen.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+              $graphics.Dispose(); $bitmap.Dispose()
+            } catch {
+              Write-Warning "Desktop screenshot failed: $($_.Exception.Message)"
+            }
+          } finally {
+            if (-not $process.HasExited) {
+              taskkill /PID $process.Id /T /F | Out-Host
+            } else {
+              $record.exitCode = $process.ExitCode
+            }
+            $record | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:RECORDS 'installed-launch-record.json')
+            Get-Content -Raw (Join-Path $env:RECORDS 'installed-launch-record.json')
+          }
+          if (-not $record.backendSeen) { throw 'The installed app never started its backend.' }
+          if (-not $record.aliveAfter30s) { throw "The installed app exited (code $($record.exitCode))." }
+
+      # --- debug build and the app-driven smokes (VIDEORC_APP=gpui) -----------
+
+      - name: Debug build of the GPUI app, backend and MCP bridge for the smokes
+        id: debug-build
+        # Independent of the release build: the smokes still run when the
+        # installer path failed.
+        if: ${{ !cancelled() && steps.ffmpeg.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p videorc-app --bin Videorc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VIDEORC_APP = 'gpui'
+          $env:VIDEORC_GPUI_APP_BINARY = Join-Path $env:GITHUB_WORKSPACE 'target\debug\Videorc.exe'
+          node scripts/check-gpui-launch.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the debug app's shader sources for the parity sweep job
+        # W198b: a debug GPUI app compiles its DirectX shaders when it starts,
+        # from gpui-pre-windows' src/shaders.hlsl at the absolute crate folder
+        # this runner's cargo registry had at build time (env!
+        # CARGO_MANIFEST_DIR, baked into Videorc.exe). The sweep job's runner
+        # has no such folder, and the app stopped with "Creating DirectX
+        # render pipelines: The system cannot find the path specified." The
+        # script copies the crate's HLSL files and the folder they came from,
+        # and refuses unless Videorc.exe embeds that folder.
+        id: stage-shaders
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          node scripts/gpui-windows-debug-shaders.mjs stage --binary target\debug\Videorc.exe --out target\debug\gpui-debug-shaders
+          exit $LASTEXITCODE
+
+      - name: Upload the debug build for the parity sweep job
+        # The sweep job runs these exact bytes instead of building again: a
+        # second debug build of the app and backend costs a toolchain, the
+        # cargo cache and tens of minutes; this is a few hundred MB once. The
+        # FFmpeg binaries go with it (the backend finds them under vendor/),
+        # and the shader sources the debug app compiles at start.
+        id: upload-debug-build
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' && steps.stage-shaders.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-debug-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/debug/Videorc.exe
+            target/debug/videorc-backend.exe
+            target/debug/videorc-mcp.exe
+            target/debug/gpui-debug-shaders/
+            vendor/ffmpeg/windows-x64/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 'Smoke: first run'
+        # The GPUI first-run smoke has no Windows port yet: Windows' Permissions
+        # step (camera and microphone privacy rows) is not in the shared gate,
+        # and its window shots and raise are macOS/Linux only. While the script
+        # still refuses Windows, the step says so and records a skip; once the
+        # refusal is gone it runs the smoke with no workflow change.
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $refusal = 'Windows is owner-owed'
+          if (Select-String -Quiet -SimpleMatch -Pattern $refusal -LiteralPath 'scripts/smoke-first-run-gpui.mjs') {
+            New-Item -ItemType Directory -Force -Path $env:VIDEORC_SMOKE_OUTPUT_DIR | Out-Null
+            $note = 'smoke:first-run skipped: the GPUI first-run smoke runs on macOS and Linux only (scripts/smoke-first-run-gpui.mjs refuses Windows). A Windows port needs the Windows Permissions step in the shared gate and window shots through the app capture-page command.'
+            Write-Host "::notice title=smoke:first-run skipped::$note"
+            @{ schemaVersion = 1; kind = 'videorc.gpui-windows-first-run'; status = 'skipped'; reason = $note } |
+              ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:VIDEORC_SMOKE_OUTPUT_DIR 'first-run-skipped.json')
+            exit 0
+          }
+          pnpm smoke:first-run
+          exit $LASTEXITCODE
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}\gpui-windows-records\first-run
+          VIDEORC_SMOKE_STATE_DIR: ${{ runner.temp }}\gpui-windows-state\first-run
+
+      - name: 'Smoke: preview stays live while recording'
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        run: pnpm smoke:recording-native-preview
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}\gpui-windows-records\recording-native-preview
+          VIDEORC_SMOKE_STATE_DIR: ${{ runner.temp }}\gpui-windows-state\recording-native-preview
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffmpeg.exe
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffprobe.exe
+          VIDEORC_SMOKE_TIMEOUT_MS: '180000'
+          # Same runner allowances as the Electron job in windows.yml: the
+          # GPU-less runner's software encoder needs a longer warmup.
+          VIDEORC_NATIVE_PREVIEW_RECORDING_MS: '12000'
+          VIDEORC_NATIVE_PREVIEW_WARMUP_MS: '6000'
+          VIDEORC_NATIVE_PREVIEW_MEASUREMENT_MS: '5000'
+          VIDEORC_EXPECT_NATIVE_METAL_PREVIEW: '0'
+          # The runner has 4 vCPUs and no GPU encoder, so the backend records
+          # this 1080p take at 1280x720 on purpose (software cap) and says so;
+          # the smoke judges the announced size. Its shared CPU (WARP drawing
+          # the app plus OpenH264) can also stall a take for a few frames: as
+          # Electron's job does, re-measure on a fresh launch when every
+          # failure is a short freeze or burst (at most 250 ms) and the speed
+          # dip it caused. A real hitch fails every attempt; gates unchanged.
+          VIDEORC_NATIVE_PREVIEW_MEASUREMENT_ATTEMPTS: '3'
+
+      - name: 'Smoke: record start/stop latency (report only)'
+        # Report-only means the latency budgets: Windows GPUI budgets are not
+        # calibrated for WARP yet, so --enforce is not passed. Correctness
+        # gates (every take's file, size and length) still fail the step, so
+        # it has no continue-on-error. On this runner's software encoder the
+        # backend keeps the clip buffer off by design (plan 181): the smoke
+        # logs a SKIP for the buffer-only handover and runs bare Records, and
+        # judges each take at the 1280x720 the backend announces. Its one-line
+        # outcome (phase and reason) is an ::error:: annotation and
+        # record-latency/record-latency-outcome.txt, so a lost log still says
+        # why it was red (W198).
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        run: pnpm smoke:record-latency
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}\gpui-windows-records\record-latency
+          VIDEORC_SMOKE_STATE_DIR: ${{ runner.temp }}\gpui-windows-state\record-latency
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffmpeg.exe
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffprobe.exe
+
+      - name: 'Smoke: a crash of the app keeps the take and the stream'
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        run: pnpm smoke:gpui-app-crash-survival
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}\gpui-windows-records\crash-survival
+          VIDEORC_SMOKE_STATE_DIR: ${{ runner.temp }}\gpui-windows-records\crash-survival-state
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffmpeg.exe
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\vendor\ffmpeg\windows-x64\bin\ffprobe.exe
+
+      - name: Census of app processes left after the smokes
+        # Evidence only: lists (never stops) any Videorc, backend, MCP or FFmpeg
+        # process still running once every smoke has stopped its own, so a
+        # smoke that leaked one is named in the records.
+        if: always()
+        shell: pwsh
+        run: |
+          $names = @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'ffmpeg.exe', 'ffprobe.exe', 'ffmpeg-capture.exe')
+          $left = @(Get-CimInstance Win32_Process | Where-Object { $names -contains $_.Name } | ForEach-Object {
+            [ordered]@{ name = $_.Name; pid = $_.ProcessId; parentPid = $_.ParentProcessId; created = "$($_.CreationDate)"; workingSetMb = [math]::Round($_.WorkingSetSize / 1MB); path = $_.ExecutablePath }
+          })
+          $records = if ($env:RECORDS) { $env:RECORDS } else { Join-Path $env:RUNNER_TEMP 'gpui-windows-records' }
+          New-Item -ItemType Directory -Force -Path $records | Out-Null
+          ConvertTo-Json -InputObject @($left) -Depth 3 | Set-Content -Encoding utf8 (Join-Path $records 'leftover-processes.json')
+          if ($left.Count -gt 0) {
+            $list = ($left | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', '
+            Write-Host "::warning title=Processes left after the smokes::$list"
+          } else {
+            Write-Host 'No app, backend or FFmpeg process left after the smokes.'
+          }
+
+      # --- evidence -----------------------------------------------------------
+
+      - name: Upload GPUI Windows records
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-records-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gpui-windows-records/**/*.json
+            ${{ runner.temp }}/gpui-windows-records/**/*.jsonl
+            ${{ runner.temp }}/gpui-windows-records/**/*.log
+            ${{ runner.temp }}/gpui-windows-records/**/*.txt
+            ${{ runner.temp }}/gpui-windows-records/**/*.md
+            ${{ runner.temp }}/gpui-windows-records/**/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload unsigned GPUI installer
+        if: ${{ always() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-installer-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gpui-package/windows/Videorc-*-win-x64.exe
+            target/gpui-package/windows/installer.nsi
+          if-no-files-found: error
+          retention-days: 14
+
+  gpui-windows-parity:
+    name: GPUI Windows parity sweep (proof)
+    needs: gpui-windows
+    # Runs whatever the smokes did, as long as the debug build was made and
+    # uploaded (a failed upload has nothing for this job to run).
+    if: ${{ !cancelled() && needs.gpui-windows.outputs.debug_build == 'success' && needs.gpui-windows.outputs.debug_build_uploaded == 'success' }}
+    runs-on: windows-latest
+    # A proof, not a release gate: the sweep writes a PASS or FAIL per parity
+    # line into its summary and exits 0 for FAIL lines; a red step here means
+    # the sweep itself broke (launch, timeout, runner). That shows red on this
+    # job but never turns the installer and smokes verdict the owner counts
+    # (W173) red.
+    continue-on-error: true
+    timeout-minutes: 120
+    env:
+      VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.6.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch the smokes job's debug build
+        # A failed download stops the job here: every later step but the
+        # census and the records upload needs its success (the default).
+        id: download-debug-build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: gpui-windows-debug-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}
+
+      - name: Put the debug app's shader sources where it reads them
+        # The folder the smokes job's runner had (W198b, see the stage step).
+        shell: pwsh
+        run: |
+          node scripts/gpui-windows-debug-shaders.mjs restore --binary target\debug\Videorc.exe --from target\debug\gpui-debug-shaders
+          exit $LASTEXITCODE
+
+      - name: Check the debug build can start
+        # Starts the app (isolated profile) and waits for its main window and
+        # backend. W198b: a files-only check passed a build whose window could
+        # never open on this runner.
+        id: debug-build
+        shell: pwsh
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $records = Join-Path $env:RUNNER_TEMP 'gpui-windows-parity-records'
+          New-Item -ItemType Directory -Force -Path $records | Out-Null
+          "RECORDS=$records" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          node scripts/check-gpui-launch.mjs --launch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 'Proof: parity sweep (needs #2994 for Windows window shots)'
+        # PR #2994 adds the Windows window capture the sweep shoots with. Until
+        # it is on this commit the step says so and skips instead of failing.
+        # The default sweep: 31 scenarios on Windows (the docked-preview one is
+        # macOS and Linux only), each in dark, light and Increase Contrast,
+        # with one seeding launch and one proof launch, never more than one app
+        # at a time. Its own timeout, so a stuck sweep ends with its records.
+        id: sweep
+        if: ${{ !cancelled() && steps.debug-build.outcome == 'success' }}
+        timeout-minutes: 90
+        shell: pwsh
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}\target\debug\Videorc.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RECORDS 'parity'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          if (-not (Test-Path -LiteralPath 'apps/videorc/src/platform/windows/window_capture.rs')) {
+            $note = 'proof:parity skipped: this commit has no Windows window capture (apps/videorc/src/platform/windows/window_capture.rs, PR #2994).'
+            Write-Host "::notice title=proof:parity skipped::$note"
+            @{ schemaVersion = 1; kind = 'videorc.gpui-windows-parity'; status = 'skipped'; reason = $note } |
+              ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'parity-skipped.json')
+            exit 0
+          }
+          pnpm proof:parity --build "$env:GITHUB_WORKSPACE\target\debug" --out $out
+          exit $LASTEXITCODE
+
+      - name: Summarize a sweep that did not finish
+        # A sweep stopped part way (timeout, crash) has its per-scenario
+        # records but no summary; build one from them, launching no app.
+        if: ${{ always() && (steps.sweep.outcome == 'failure' || steps.sweep.outcome == 'cancelled') }}
+        shell: pwsh
+        run: |
+          $run = Join-Path $env:RECORDS 'parity\parity'
+          if (-not (Test-Path -LiteralPath $run)) { Write-Host 'The sweep wrote no records.'; exit 0 }
+          if (Test-Path -LiteralPath (Join-Path $run 'summary.md')) { Write-Host 'The sweep wrote its summary.'; exit 0 }
+          pnpm proof:parity --summarize $run --build "$env:GITHUB_WORKSPACE\target\debug"
+          exit $LASTEXITCODE
+
+      - name: Census of app processes left after the sweep
+        # Evidence only, as in the smokes job: the sweep must have stopped both
+        # apps it launched.
+        if: always()
+        shell: pwsh
+        run: |
+          $names = @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'ffmpeg.exe', 'ffprobe.exe', 'ffmpeg-capture.exe')
+          $left = @(Get-CimInstance Win32_Process | Where-Object { $names -contains $_.Name } | ForEach-Object {
+            [ordered]@{ name = $_.Name; pid = $_.ProcessId; parentPid = $_.ParentProcessId; created = "$($_.CreationDate)"; workingSetMb = [math]::Round($_.WorkingSetSize / 1MB); path = $_.ExecutablePath }
+          })
+          $records = if ($env:RECORDS) { $env:RECORDS } else { Join-Path $env:RUNNER_TEMP 'gpui-windows-parity-records' }
+          New-Item -ItemType Directory -Force -Path $records | Out-Null
+          ConvertTo-Json -InputObject @($left) -Depth 3 | Set-Content -Encoding utf8 (Join-Path $records 'leftover-processes.json')
+          if ($left.Count -gt 0) {
+            $list = ($left | ForEach-Object { "$($_.name) pid $($_.pid)" }) -join ', '
+            Write-Host "::warning title=Processes left after the sweep::$list"
+          } else {
+            Write-Host 'No app, backend or FFmpeg process left after the sweep.'
+          }
+
+      - name: Upload GPUI Windows parity records
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-windows-parity-records-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gpui-windows-parity-records/**/*.json
+            ${{ runner.temp }}/gpui-windows-parity-records/**/*.md
+            ${{ runner.temp }}/gpui-windows-parity-records/**/*.txt
+            ${{ runner.temp }}/gpui-windows-parity-records/**/*.png
+          if-no-files-found: warn
+          retention-days: 14

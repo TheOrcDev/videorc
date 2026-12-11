@@ -1498,6 +1498,8 @@ struct CompositorLiveSources {
     screen_binding_verified: bool,
     pending_camera_change: Option<CompositorCameraSourceChange>,
     pending_screen_change: Option<CompositorScreenSourceChange>,
+    /// Plan 255: the last tick drew a camera on the main, simulcast or ISO scene.
+    draws_camera: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1707,6 +1709,16 @@ impl CompositorRenderCache {
 }
 
 impl CompositorLiveSources {
+    /// Plan 255: this compositor draws the SRT Camera, so its tick may follow it.
+    fn shows_srt_camera(&self) -> bool {
+        self.draws_camera
+            && self
+                .camera
+                .as_ref()
+                .and_then(PreviewCameraFrameSource::source_key)
+                .is_some_and(|key| crate::srt_camera::is_srt_camera_id(&key.id))
+    }
+
     async fn refresh(state: &AppState) -> Self {
         Self::default().refresh_sources(state).await
     }
@@ -5918,6 +5930,7 @@ async fn update_compositor_scene_with_selection_and_prepare_hook(
         compositor.status.scene_revision = Some(snapshot.revision);
         compositor.status.scene_id = snapshot.scene.as_ref().map(|scene| scene.id.clone());
         compositor.status.scene_layout = Some(snapshot.layout.clone());
+        crate::srt_camera::set_scene_mirrors_camera(snapshot.layout.camera_mirror);
         compositor.status.active_screen_id = snapshot
             .active_screen
             .as_ref()
@@ -6932,6 +6945,9 @@ async fn run_synthetic_compositor_loop(
     params: CompositorRenderLoopParams,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    // #2786: on Windows the frame clock below wakes on the 15.6 ms system
+    // tick unless this run holds a finer period (`timer_resolution`).
+    let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
     let CompositorRenderLoopParams {
         run_id,
         health_event_sequence,
@@ -6964,6 +6980,9 @@ async fn run_synthetic_compositor_loop(
     let mut frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps.max(1)));
     let mut ticker = tokio::time::interval(frame_interval);
     ticker.set_missed_tick_behavior(compositor_missed_tick_behavior(frame_consumer));
+    // Plan 255: a new SRT Camera frame may start the tick (`canvas_pace.rs`).
+    let mut canvas_pace = crate::canvas_pace::CanvasPace::default();
+    let mut srt_frames = crate::srt_camera::NEW_FRAME.subscribe();
     // Only the record/stream compositor feeds the session's frame accounting;
     // a preview-only loop must not inflate "ticks" for a session it never fed.
     let mut accounts_session_frames = frame_consumer.requires_cpu_fallback();
@@ -7117,7 +7136,12 @@ async fn run_synthetic_compositor_loop(
                     pending_loop_config = Some(*config_rx.borrow_and_update());
                 }
             }
-            _ = ticker.tick() => {
+            _ = canvas_pace.next_tick(
+                &mut ticker,
+                &mut srt_frames,
+                frame_interval,
+                live_sources.shows_srt_camera(),
+            ) => {
                 let ticked_at = Instant::now();
                 let mut skipped_intervals = 0_u64;
                 if let Some(previous_tick_at) = previous_tick_at {
@@ -7794,6 +7818,14 @@ async fn run_synthetic_compositor_loop(
                             compositor_status_progress_times_ms.clear();
                             continue;
                         };
+                        // #2974: a run told to stop stays current until it is
+                        // joined, so this window could still land on the
+                        // diagnostics a new session installed meanwhile (its
+                        // CPU frame count on a D3D11 recording). A stopped
+                        // run ends here, as the stop arm above would.
+                        if *stop_rx.borrow() {
+                            break;
+                        }
                         let next = apply_compositor_stats(
                             diagnostics.clone(),
                             target_fps,
@@ -10589,22 +10621,23 @@ fn publish_compositor_frame(
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
     let scene_snapshot_ms = scene_snapshot_started_at.elapsed().as_secs_f64() * 1000.0;
-    let (camera_frame, camera_frame_fetch_ms) =
-        if scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
+    let draws_camera =
+        scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
             || scene_needs_live_camera_frame(simulcast_snapshot.as_ref(), None)
-            || scene_needs_live_camera_frame(iso_camera_snapshot.as_ref(), None)
-        {
-            let camera_fetch_started_at = Instant::now();
-            (
-                live_sources
-                    .camera_binding_verified
-                    .then(|| live_sources.latest_camera_frame())
-                    .flatten(),
-                camera_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
-            )
-        } else {
-            (None, 0.0)
-        };
+            || scene_needs_live_camera_frame(iso_camera_snapshot.as_ref(), None);
+    live_sources.draws_camera = draws_camera;
+    let (camera_frame, camera_frame_fetch_ms) = if draws_camera {
+        let camera_fetch_started_at = Instant::now();
+        (
+            live_sources
+                .camera_binding_verified
+                .then(|| live_sources.latest_camera_frame())
+                .flatten(),
+            camera_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
+        )
+    } else {
+        (None, 0.0)
+    };
     // Plan 210 S3: a frame of the adopted capture replaces the frame on air
     // only once a leg's scene names that capture; until then (and while the
     // authority is contended) the frame on air holds.
@@ -16461,6 +16494,23 @@ mod tests {
     }
 
     #[test]
+    fn compositor_follows_the_srt_camera_only_while_it_draws_it() {
+        let mut sources = CompositorLiveSources {
+            camera: Some(PreviewCameraFrameSource::for_test(
+                crate::srt_camera::SRT_CAMERA_ID,
+            )),
+            ..CompositorLiveSources::default()
+        };
+        assert!(!sources.shows_srt_camera(), "no scene draws the camera");
+        sources.draws_camera = true;
+        assert!(sources.shows_srt_camera());
+        sources.camera = Some(PreviewCameraFrameSource::for_test("camera:built-in"));
+        assert!(!sources.shows_srt_camera(), "another camera");
+        sources.camera = None;
+        assert!(!sources.shows_srt_camera(), "no camera");
+    }
+
+    #[test]
     fn live_source_fetch_demand_tracks_visible_scene_sources() {
         let camera_only =
             test_scene_snapshot(LayoutPreset::CameraOnly, None, Some("camera-device"));
@@ -19413,6 +19463,56 @@ mod tests {
         assert!(frame.export_handle.has_metal_iosurface_target());
     }
 
+    /// Plan 255: the frame path records whether the tick drew a camera, so
+    /// the next tick may follow the SRT Camera only then.
+    #[tokio::test]
+    async fn a_published_frame_records_whether_it_drew_a_camera() {
+        let state = test_state();
+        state.compositor.lock().await.run_id = Some("draws-camera-test".into());
+        let mut live_sources = CompositorLiveSources::default();
+        let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+        let mut publish = |cache: &mut CompositorRenderCache, sequence: u64| {
+            publish_compositor_frame(
+                &state,
+                "draws-camera-test",
+                sequence,
+                8,
+                4,
+                &mut live_sources,
+                cache,
+                None,
+                CompositorFrameConsumer::NativePreview,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                ChatOverlayLegs::OFF,
+                LiveBackgroundLeg::unmeasured(&mut None),
+                ProgramLeg::off(&mut ProgramLegState::default()),
+            );
+            live_sources.draws_camera
+        };
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::CameraOnly,
+            None,
+            Some("camera-device"),
+        ));
+        assert!(publish(&mut cache, 1), "a camera scene draws the camera");
+        state.compositor.lock().await.scene = Some(test_scene_snapshot(
+            LayoutPreset::ScreenOnly,
+            Some("screen-1"),
+            None,
+        ));
+        assert!(!publish(&mut cache, 2), "a screen-only scene does not");
+    }
+
     #[tokio::test]
     async fn no_gpu_native_preview_metadata_frame_counts_as_published() {
         // With no GPU (every Linux run, Windows without D3D11) the idle preview
@@ -20357,6 +20457,96 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    /// #2974: a run told to stop while it is inside its diagnostic window
+    /// stays current until it is joined. On Windows the D3D11 start suspends
+    /// the idle CPU Preview's run and installs the new session's diagnostics;
+    /// the stopped run must not write its window (its CPU frame count) onto
+    /// them.
+    #[tokio::test]
+    async fn stopped_run_never_writes_its_diagnostic_window_onto_a_new_session() {
+        let state = test_state();
+        let _run_guard = StopSyntheticRunOnDrop::new(state.clone());
+        start_synthetic_compositor(
+            state.clone(),
+            CompositorStartParams {
+                benchmark: false,
+                target_fps: 30,
+                width: 64,
+                height: 36,
+                frame_consumer: CompositorFrameConsumer::RawYuvEncoder,
+                stream_output: None,
+                source_iso_output: None,
+                caption_overlay_on_primary: false,
+                caption_overlay_on_aux: false,
+                highlight_overlay_on_primary: false,
+                highlight_overlay_on_aux: false,
+                buddy_overlay_on_primary: false,
+                buddy_overlay_on_aux: false,
+                chat_overlay_on_primary: false,
+                chat_overlay_on_aux: false,
+                replay_only: false,
+                highlight_overlay_on_program: false,
+                buddy_overlay_on_program: false,
+                chat_overlay_on_program: false,
+            },
+        )
+        .await;
+        assert!(compositor_status(&state).await.run_id.is_some());
+
+        // The run's first window write: it is past its start-up and ticking.
+        let first_window_deadline = Instant::now() + COMPOSITOR_DIAGNOSTIC_WINDOW * 4;
+        while state.diagnostics.lock().await.render_fps.is_none() {
+            assert!(
+                Instant::now() < first_window_deadline,
+                "the run never wrote a diagnostic window"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Its next window ends while the runtime lock is held here, which
+        // parks the run inside that window: the capture-health latch awaits
+        // this lock before the window's diagnostics write.
+        tokio::time::sleep(COMPOSITOR_DIAGNOSTIC_WINDOW - Duration::from_millis(300)).await;
+        let mut compositor = state.compositor.lock().await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _ = compositor
+            .stop_tx
+            .take()
+            .expect("the live run has a stop channel")
+            .send(true);
+        let worker = compositor
+            .render_task
+            .take()
+            .expect("the live run has a worker");
+        // The new session installs its own diagnostics before the stopped
+        // run is joined. `try_lock`: the health supervisor takes the
+        // diagnostics lock before the runtime lock, which is held here.
+        let mut fresh = crate::diagnostics::idle_diagnostics();
+        fresh.session_id = Some("d3d11-session".to_string());
+        let install_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(mut diagnostics) = state.diagnostics.try_lock() {
+                *diagnostics = fresh.clone();
+                break;
+            }
+            assert!(
+                Instant::now() < install_deadline,
+                "the diagnostics lock never came free"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(compositor);
+        tokio::time::timeout(COMPOSITOR_WORKER_STOP_TIMEOUT, worker)
+            .await
+            .expect("the stopped run ends")
+            .expect("the stopped run joins");
+
+        let diagnostics = state.diagnostics.lock().await.clone();
+        assert_eq!(diagnostics.session_id.as_deref(), Some("d3d11-session"));
+        assert_eq!(diagnostics.render_fps, None, "{diagnostics:?}");
+        assert_eq!(diagnostics.compositor_backend, fresh.compositor_backend);
+        assert_eq!(diagnostics.compositor_cpu_frames, 0);
     }
 
     fn tiny_video() -> VideoSettings {
@@ -25746,7 +25936,7 @@ mod tests {
                 source_pixel_buffer: None,
                 source_d3d11_texture: None,
                 recycle_pool: None,
-                captured_at: Instant::now(),
+                captured_at: sustained_camera_fixture_time(),
             });
         let screen_frame =
             crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
@@ -25876,7 +26066,7 @@ mod tests {
                 source_pixel_buffer: None,
                 source_d3d11_texture: None,
                 recycle_pool: None,
-                captured_at: Instant::now(),
+                captured_at: sustained_camera_fixture_time(),
             });
         let screen_frame = edge_marked_screen_frame();
         let mut bytes = vec![0; raw_yuv420p_len(90, 160)];

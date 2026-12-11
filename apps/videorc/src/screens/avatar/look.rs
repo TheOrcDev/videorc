@@ -35,11 +35,13 @@ use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::skeleton::Skeleton;
 use videorc_kit::spinner::Spinner;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, text};
 use videorc_protocol::buddy_pet::BuddyAvatar;
@@ -1075,7 +1077,7 @@ fn preview_column(
                 .max_w(px(TAB_PREVIEW_PX))
                 .type_scale(text::META)
                 .text_color(hsla(t.destructive))
-                .child(error),
+                .child(static_text_with_id("avatar-preview-error", error)),
         );
         return column.into_any_element();
     }
@@ -1228,7 +1230,7 @@ fn still_panel(
                             .max_w(px(112.))
                             .type_scale(text::META)
                             .text_color(hsla(t.destructive))
-                            .child(POSE_FAILED),
+                            .child(videorc_kit::label::static_text(POSE_FAILED)),
                     );
                 }
                 tile
@@ -1240,7 +1242,7 @@ fn still_panel(
     if view == StillView::Draft
         && let Some(line) = images_left_line(screen.capabilities.as_ref())
     {
-        column = column.child(meta(line, t));
+        column = column.child(meta(line, t).tabular_nums());
     }
 
     if view == StillView::Working {
@@ -1263,9 +1265,9 @@ fn still_panel(
                         .text_size(px(14.))
                         .text_color(hsla(t.muted_foreground))
                         .child(Spinner::new("avatar-look-working").size(16.))
-                        .child(WORKING_LINE),
+                        .child(videorc_kit::label::static_text(WORKING_LINE)),
                 )
-                .children(elapsed.map(|elapsed| meta(elapsed, t)))
+                .children(elapsed.map(|elapsed| meta(elapsed, t).tabular_nums()))
                 .child(
                     Button::new("avatar-look-cancel")
                         .variant(ButtonVariant::Ghost)
@@ -1360,6 +1362,8 @@ fn still_panel(
 }
 
 /// One pose tile (`BuddyPoseTile`): its picture, its name, a badge, Redo.
+/// The tile's id scopes its words: the four tiles' badges say the same
+/// ("Default", "Uses idle"), and two equal text nodes in one parent panic.
 fn pose_tile(
     state: &'static str,
     pose: &'static str,
@@ -1367,7 +1371,7 @@ fn pose_tile(
     badge: Option<&'static str>,
     redo: Option<AnyElement>,
     t: &Theme,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let frame = div()
         .size(px(112.))
         .rounded(px(radius::CHIP))
@@ -1386,6 +1390,7 @@ fn pose_tile(
                 .into_any_element(),
         });
     div()
+        .id(SharedString::from(format!("avatar-pose-tile-{state}")))
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -1399,7 +1404,7 @@ fn pose_tile(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(pose),
+                        .child(videorc_kit::label::static_text(pose)),
                 )
                 .children(badge.map(|badge| Badge::new(badge).variant(BadgeVariant::Outline))),
         )
@@ -1450,7 +1455,7 @@ fn alive_panel(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>)
             Alert::new("avatar-packs-error")
                 .variant(AlertVariant::Destructive)
                 .title(words::MOVES_LIST_FAILED)
-                .description(div().child(error)),
+                .description(static_text_with_id("avatar-packs-error-detail", error)),
         );
     } else if !screen.packs_loaded {
         column = column.child(meta(words::MOVES_LOADING, t));
@@ -1518,14 +1523,14 @@ fn alive_panel(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>)
         );
     }
     if let Some(line) = pet_allowance_line(screen.capabilities.as_ref()) {
-        column = column.child(meta(line, t));
+        column = column.child(meta(line, t).tabular_nums());
     }
     if let Some(error) = screen.look_ui.import_error.clone() {
         column = column.child(
             Alert::new("avatar-import-error")
                 .variant(AlertVariant::Destructive)
                 .title("Couldn't import those moves")
-                .description(div().child(error)),
+                .description(static_text_with_id("avatar-import-error-detail", error)),
         );
     }
     column.into_any_element()
@@ -1641,14 +1646,14 @@ fn field_label(label: &str, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(label.to_string())
+        .child(videorc_kit::label::static_text(label.to_string()))
 }
 
 fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        .child(videorc_kit::label::static_text(line))
 }
 
 /// The two previews the page owns: the section's and the draft's.

@@ -412,6 +412,18 @@ export const SCENARIOS = [
     close: ESC,
     finally: CLEAR_SEED
   },
+  // P612's "Move earlier" on the second banner: the first banner's is disabled (it is first already).
+  {
+    id: 'images-banners-menu-second',
+    open: ASSETS_TAB,
+    steps: [
+      { scroll: { dy: 450 }, wait: 250 },
+      { click: { name: 'Actions for banner-logo', role: 'button' }, wait: 300 }
+    ],
+    menuWalk: 8,
+    close: ESC,
+    finally: CLEAR_SEED
+  },
 
   // P614: Images "Delete banner?" confirm dialog.
   {
@@ -723,7 +735,8 @@ export const ROWS = [
     kind: 'control',
     states: ['scene-camera-side-by-side'],
     label: '^Slight blur$',
-    role: 'radio-button'
+    role: 'radio-button',
+    platforms: ['darwin']
   },
   {
     row: 'P576',
@@ -731,7 +744,8 @@ export const ROWS = [
     kind: 'control',
     states: ['scene-camera-side-by-side'],
     label: '^Strong blur$',
-    role: 'radio-button'
+    role: 'radio-button',
+    platforms: ['darwin']
   },
   {
     row: 'P577',
@@ -740,7 +754,8 @@ export const ROWS = [
     states: ['scene-camera-side-by-side'],
     id: 'scene-background-image:builtin-bg-01',
     label: '.+',
-    role: 'radio-button'
+    role: 'radio-button',
+    platforms: ['darwin']
   },
   {
     row: 'P577',
@@ -749,7 +764,8 @@ export const ROWS = [
     states: ['scene-camera-side-by-side'],
     id: 'scene-background-image:builtin-bg-02',
     label: '.+',
-    role: 'radio-button'
+    role: 'radio-button',
+    platforms: ['darwin']
   },
   {
     row: 'P578',
@@ -781,7 +797,8 @@ export const ROWS = [
     kind: 'text',
     states: ['scene-camera-room-disabled'],
     id: 'scene-background-reason',
-    label: 'rooms in a later update'
+    label: 'rooms in a later update',
+    platforms: ['darwin']
   },
   {
     row: 'P580',
@@ -830,7 +847,8 @@ export const ROWS = [
     states: ['scene-camera-choose-image'],
     id: 'camera-background-image-image:builtin-bg-03',
     label: '.+',
-    role: 'button'
+    role: 'button',
+    platforms: ['darwin']
   },
   {
     row: 'P586',
@@ -1048,9 +1066,9 @@ export const ROWS = [
   },
   {
     row: 'P612',
-    title: 'Images row menu: Move earlier',
+    title: 'Images row menu: Move earlier (the second banner)',
     kind: 'menu-item',
-    states: ['images-banners-menu'],
+    states: ['images-banners-menu-second'],
     label: '^Move earlier$',
     role: 'menu-item'
   },
@@ -1102,5 +1120,75 @@ export const ROWS = [
     states: ['images-banners-loading'],
     id: 'images-banners-loading',
     label: '^Loading banners…$'
+  },
+  // Windows and Linux have no background effects yet (plan 258 D13; their stages are S10 and S11), so as in
+  // Electron the blur and image tiles are disabled and say why. These rows prove that; the macOS rows above
+  // prove the enabled tiles.
+  {
+    row: 'P576',
+    title: '"Slight blur" background tile (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['scene-camera-side-by-side'],
+    label: '^Slight blur$',
+    role: 'radio-button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P576',
+    title: '"Strong blur" background tile (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['scene-camera-side-by-side'],
+    label: '^Strong blur$',
+    role: 'radio-button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P577',
+    title: 'Background image tile 1 (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['scene-camera-side-by-side'],
+    id: 'scene-background-image:builtin-bg-01',
+    label: '.+',
+    role: 'radio-button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P577',
+    title: 'Background image tile 2 (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['scene-camera-side-by-side'],
+    id: 'scene-background-image:builtin-bg-02',
+    label: '.+',
+    role: 'radio-button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P580',
+    title: 'Background disabled reason (Windows: no effects yet, before a room)',
+    kind: 'text',
+    states: ['scene-camera-room-disabled'],
+    id: 'scene-background-reason',
+    label: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
+  },
+  {
+    row: 'P586',
+    title: 'Choose an image: image tile (shows >2 bundled images) (Windows: disabled, says why)',
+    kind: 'text',
+    states: ['scene-camera-choose-image'],
+    id: 'camera-background-image-image:builtin-bg-03',
+    label: '.+',
+    role: 'button',
+    disabled: true,
+    description: 'come to (Windows|Linux) in a later update',
+    platforms: ['win32', 'linux']
   }
 ]

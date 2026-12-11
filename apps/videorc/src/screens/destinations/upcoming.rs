@@ -148,11 +148,12 @@ impl DestinationsPanel {
                         div()
                             .id("upcoming-header-title")
                             .role(gpui::Role::Heading)
+                            .aria_label(title)
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(t.foreground))
-                            .child(static_text_with_id("upcoming-title-text", title)),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -234,14 +235,12 @@ impl DestinationsPanel {
                         section.provider
                     )))
                     .role(gpui::Role::Heading)
+                    .aria_label(label)
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(t.foreground))
-                    .child(static_text_with_id(
-                        SharedString::from(format!("scheduled-{}-title", section.provider)),
-                        label,
-                    )),
+                    .child(label),
             );
         if !section.events.is_empty() {
             head = head.child(
@@ -256,13 +255,26 @@ impl DestinationsPanel {
         }
         if !past {
             let provider = section.provider.clone();
+            let trigger_focus = if section.provider == "x" {
+                self.schedule_x_focus.clone()
+            } else {
+                self.schedule_youtube_focus.clone()
+            };
             head = head.child(div().flex_1()).child(
                 Button::new(format!("schedule-on-{}", section.provider))
                     .label(copy::schedule_on(label))
                     .variant(ButtonVariant::Outline)
+                    .track_focus(&trigger_focus)
                     .on_click(move |_, window, cx| {
+                        let trigger_focus = trigger_focus.clone();
                         entity.update(cx, |this, cx| {
-                            this.open_schedule(provider.clone(), None, window, cx);
+                            this.open_schedule(
+                                provider.clone(),
+                                None,
+                                Some(trigger_focus),
+                                window,
+                                cx,
+                            );
                         });
                     }),
             );
@@ -592,7 +604,7 @@ impl DestinationsPanel {
                 KebabMenuItem::new("edit", copy::EDIT, move |window, cx| {
                     let provider = edit_event.provider().to_string();
                     edit_entity.update(cx, |this, cx| {
-                        this.open_schedule(provider, Some(edit_event.clone()), window, cx)
+                        this.open_schedule(provider, Some(edit_event.clone()), None, window, cx)
                     });
                 })
                 .icon(|c| icon(IconName::PencilSimple, 16., c))
@@ -675,6 +687,7 @@ impl DestinationsPanel {
                     RepairAction::Edit => this.open_schedule(
                         event.provider().to_string(),
                         Some(event.clone()),
+                        None,
                         window,
                         cx,
                     ),

@@ -1420,6 +1420,46 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as the active descendant of `owner` while `owner`
+    /// holds focus, wherever `owner` sits in the tree: the web's
+    /// `aria-activedescendant` set on a combobox's text input that points
+    /// into its listbox, a sibling of the input rather than a descendant.
+    /// The input keeps keyboard focus (typing, the caret) while assistive
+    /// technology announces and highlights this element as focused.
+    ///
+    /// The element must also have a [`role`][Self::role] and an id. Unlike
+    /// [`aria_active_descendant`][Self::aria_active_descendant], no ancestor
+    /// needs focus; the claim holds only while `owner` itself is focused.
+    /// (Videorc patch: the command palette's results, plan 260.)
+    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
+        self.interactivity().active_descendant_of = Some(owner.clone());
+        self
+    }
+
+    /// Make this element modal for assistive technology, as the web's
+    /// `aria-modal` dialog with the page behind it inert: while it is drawn,
+    /// the accessibility tree holds only the nodes inside it and its
+    /// ancestors, and the rest of the window comes back when it is gone.
+    /// Two modal elements in one frame: the one drawn last (the topmost
+    /// dialog layer) wins. Popups and tooltips it opens (drawn later, as
+    /// deferred draws) are inside it. The node it sits in (the dialog's)
+    /// reports `modal`. (Videorc patch: dialogs over a page with same-named
+    /// controls, plan 260 W193.)
+    fn aria_modal(mut self) -> Self {
+        self.interactivity().a11y_scope = Some(crate::window::a11y::A11yScopeKind::Modal);
+        self
+    }
+
+    /// Keep this element's nodes in the accessibility tree while an
+    /// [`aria_modal`][Self::aria_modal] element hides the rest of the window:
+    /// a toast layer, whose toasts answer presses inside a dialog, as the
+    /// web's live regions stay outside an `aria-modal` dialog. (Videorc patch,
+    /// plan 260 W193.)
+    fn aria_exposed_behind_modal(mut self) -> Self {
+        self.interactivity().a11y_scope = Some(crate::window::a11y::A11yScopeKind::Exposed);
+        self
+    }
+
     /// Contribute synthetic accessibility nodes — nodes that don't correspond
     /// to any element — as children of this element's a11y node. For example,
     /// text runs describing an editor's text content.
@@ -2114,6 +2154,7 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
+        let a11y_scope = self.interactivity.a11y_scope;
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2127,6 +2168,13 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                // Videorc patch (plan 260 W193): an `aria_modal` element's
+                // children are the only part of the window assistive
+                // technology sees while it is drawn (with exposed ones).
+                let scope = a11y_scope.filter(|_| window.a11y.is_active());
+                if let Some(kind) = scope {
+                    window.a11y.nodes.begin_scope(kind);
+                }
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
@@ -2147,6 +2195,9 @@ impl Element for Div {
                         listener(children_bounds, window, cx);
                     }
                 });
+                if scope.is_some() {
+                    window.a11y.nodes.end_scope();
+                }
 
                 hitbox
             },
@@ -2285,6 +2336,8 @@ pub struct Interactivity {
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
+    pub(crate) active_descendant_of: Option<FocusHandle>,
+    pub(crate) a11y_scope: Option<crate::window::a11y::A11yScopeKind>,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2441,6 +2494,15 @@ impl Interactivity {
                     .a11y
                     .set_active_descendant(global_id.accesskit_node_id());
             }
+        }
+        if let Some(owner) = self.active_descendant_of.as_ref()
+            && owner.is_focused(window)
+            && window.a11y.is_active()
+            && let Some(global_id) = global_id
+        {
+            window
+                .a11y
+                .set_active_descendant_of_focused(global_id.accesskit_node_id());
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,

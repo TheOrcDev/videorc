@@ -2,8 +2,13 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
+import {
+  assertFreshLiveAudioHold,
+  heldLiveAudioUpdates,
+  rnnoiseCaptureConfigPatch
+} from './lib/rnnoise-app-seed.mjs'
 import { evaluateRnnoiseArtifact, measureFloatPcmWindow } from './lib/rnnoise-artifact-gate.mjs'
 import {
   fixtureRecord,
@@ -17,6 +22,10 @@ import { connectBackend, request } from './smoke-recording-session.mjs'
 // The debug-only native fixture uses the same paced capture, bus, DSP, writer,
 // AAC encoder and muxer as a microphone. No captions service or physical input.
 // The steady 440 Hz tone proves suppression wiring, not voice preservation.
+// Plan 260: VIDEORC_APP=gpui drives the GPUI app. Its seed and hold go through
+// the Studio smoke handler (lib/rnnoise-app-seed.mjs) instead of eval-js; the
+// sessions, controls, injections and decoded checks are the same backend calls.
+const gpuiApp = smokeAppIsGpui()
 const timeoutMs = Number(process.env.VIDEORC_SMOKE_TIMEOUT_MS ?? 180_000)
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
@@ -34,6 +43,7 @@ const microphoneId = 'microphone:coreaudio:4294967295'
 const injectionMs = 3_000
 const report = {
   pass: false,
+  app: gpuiApp ? 'gpui' : 'electron',
   stimulus: speechFixture
     ? `paced ${speechFixtureSource} speech PCM, normalized raw peak 0.12`
     : 'paced 440 Hz native fixture, raw peak 0.12',
@@ -164,7 +174,19 @@ async function command(smoke, name, params) {
   return result
 }
 
+/**
+ * The GPUI app: hold the Studio's live audio sync first (Electron's socket
+ * patch), then the same seed through the Studio, which reads it live.
+ */
+async function seedGpuiStudio(smoke, mode, selectedMicrophoneId) {
+  assertFreshLiveAudioHold(await command(smoke, 'studio-live-audio-hold', { held: true }))
+  await command(smoke, 'studio-capture-configure', {
+    config: rnnoiseCaptureConfigPatch({ mode, microphoneId: selectedMicrophoneId })
+  })
+}
+
 async function seedRenderer(smoke, mode, selectedMicrophoneId) {
+  if (gpuiApp) return seedGpuiStudio(smoke, mode, selectedMicrophoneId)
   await command(smoke, 'eval-js', {
     code: `
     const settings = await ${UI_SETTINGS_READY_JS}
@@ -338,9 +360,16 @@ async function recordTake(smoke, initialMode, phases, { attachMicrophone = false
     timeoutMs
   })
   if (!path) throw new Error('RNNoise recording did not finalize.')
-  take.blockedRendererUpdates = await command(smoke, 'eval-js', {
-    code: 'return window.__rnnoiseBlockedRendererUpdates'
-  })
+  // What the app tried to send the session and was kept from it: the
+  // renderer's socket on Electron, the Studio's live audio sync on GPUI.
+  if (gpuiApp)
+    take.blockedStudioUpdates = heldLiveAudioUpdates(
+      await command(smoke, 'studio-live-audio-hold', {})
+    )
+  else
+    take.blockedRendererUpdates = await command(smoke, 'eval-js', {
+      code: 'return window.__rnnoiseBlockedRendererUpdates'
+    })
   take.path = path
   const probe = JSON.parse(
     execFileSync(

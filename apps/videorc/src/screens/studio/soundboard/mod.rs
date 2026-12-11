@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, EventEmitter, Global, KeyDownEvent, KeyUpEvent, Window, div, prelude::*,
+    Context, Entity, EventEmitter, Global, KeyContext, KeyDownEvent, KeyUpEvent, Window, div,
+    prelude::*,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -28,10 +29,13 @@ use videorc_app_core::studio::scenes_section::session_active;
 use videorc_app_core::studio::screen_views::TalkShowRoomView;
 use videorc_app_core::studio::{Connection, StudioSnapshot, connection_blocked_reason};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
+use videorc_kit::dropdown_menu::MENU_CONTEXT;
 use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::panel_section::PanelSection;
+use videorc_kit::select::SELECT_CONTENT_CONTEXT;
+use videorc_kit::slider::SLIDER_CONTEXT;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -125,6 +129,10 @@ impl SoundboardSection {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                // Only what `on_event` reads hops to the UI thread.
+                if !crate::app::backend_events::is_named(&event, &EVENTS) {
+                    continue;
+                }
                 if this
                     .update(cx, |section, cx| section.on_event(event, cx))
                     .is_err()
@@ -921,12 +929,49 @@ impl Render for SoundboardSection {
     }
 }
 
-/// Forwards Studio page digit keys into the soundboard (P343).
+/// `SOUND_KEY_WIDGET_SELECTOR` (`lib/sound-keys.ts`) as GPUI key contexts:
+/// a field or a list that types or picks with digits (text and number
+/// fields, the time field, combobox, select and its open list, colour
+/// picker), a slider (`role="slider"`: the kit's [`SLIDER_CONTEXT`]), and an
+/// open popover, menu (a context menu's panel is outside any popover: the
+/// kit's [`MENU_CONTEXT`]), dialog or sheet. A focused button owns no digit,
+/// so a pad with focus still lets the keys through.
+pub const SOUND_KEY_WIDGET_CONTEXTS: [&str; 12] = [
+    "Input",
+    "NumberInput",
+    "TimeField",
+    "Combobox",
+    "Select",
+    SELECT_CONTENT_CONTEXT,
+    "ColorPicker",
+    SLIDER_CONTEXT,
+    "PopoverContent",
+    MENU_CONTEXT,
+    "Dialog",
+    "Sheet",
+];
+
+/// `soundKeyBlocked`'s widget test over the focused element's path (P343):
+/// a digit typed into a Studio field types, it never presses a pad.
+pub fn sound_key_blocked_by_focus(contexts: &[KeyContext]) -> bool {
+    contexts.iter().any(|context| {
+        SOUND_KEY_WIDGET_CONTEXTS
+            .iter()
+            .any(|widget| context.contains(widget))
+    })
+}
+
+/// Forwards Studio page digit keys into the soundboard (P343), unless the
+/// focus is in something that takes the digit itself.
 pub fn handle_key_down(
     section: &Entity<SoundboardSection>,
     event: &KeyDownEvent,
+    window: &Window,
     cx: &mut gpui::App,
 ) -> bool {
+    if sound_key_blocked_by_focus(&window.context_stack()) {
+        return false;
+    }
     section.update(cx, |section, cx| section.key_down(event, cx))
 }
 
@@ -940,4 +985,82 @@ pub fn handle_key_up(
 
 pub fn release_held(section: &Entity<SoundboardSection>, cx: &mut gpui::App) {
     section.update(cx, |section, cx| section.release_held(cx));
+}
+
+#[cfg(test)]
+mod key_guard_tests {
+    use super::*;
+
+    #[test]
+    fn the_kit_names_its_slider_menu_and_select_list_as_the_guard_reads_them() {
+        // The kit's own constants are the names in the guard's list, so a
+        // rename in the kit can't quietly let digits through again.
+        assert_eq!(SLIDER_CONTEXT, "Slider");
+        assert_eq!(MENU_CONTEXT, "Menu");
+        assert_eq!(SELECT_CONTENT_CONTEXT, "SelectContent");
+        // A digit on a focused Studio slider (a gain fader) or in an open
+        // context menu never presses a pad.
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Slider"
+        ])));
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Menu"
+        ])));
+    }
+
+    fn path(contexts: &[&str]) -> Vec<KeyContext> {
+        contexts
+            .iter()
+            .map(|source| KeyContext::parse(source).expect("a key context"))
+            .collect()
+    }
+
+    #[test]
+    fn a_digit_typed_into_a_studio_field_never_presses_a_pad() {
+        // The Studio page with a text field focused (gpui-base's input, and
+        // its multi-line editor mode).
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Input"
+        ])));
+        assert!(sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "Input mode=editor"
+        ])));
+        for widget in [
+            "NumberInput",
+            "TimeField",
+            "Combobox",
+            "Select",
+            "SelectContent",
+            "ColorPicker",
+            "Slider",
+            "PopoverContent",
+            "Menu",
+            "Dialog",
+            "Sheet",
+        ] {
+            assert!(
+                sound_key_blocked_by_focus(&path(&["Root", "StudioPage", widget])),
+                "{widget}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_itself_or_a_focused_pad_lets_the_digit_through() {
+        assert!(!sound_key_blocked_by_focus(&path(&["Root", "StudioPage"])));
+        assert!(!sound_key_blocked_by_focus(&path(&[
+            "Root",
+            "StudioPage",
+            "SegmentedControl"
+        ])));
+        assert!(!sound_key_blocked_by_focus(&[]));
+    }
 }

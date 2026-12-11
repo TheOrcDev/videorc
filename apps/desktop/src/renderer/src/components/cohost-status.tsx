@@ -7,7 +7,11 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import type { CohostListening, CohostState } from '@/lib/backend'
-import { cohostPresenceView, type CohostPresenceView } from '@/lib/cohost-presence'
+import {
+  cohostPresenceView,
+  type CohostPresenceView,
+  unreadBadgeLabel
+} from '@/lib/cohost-presence'
 import { cohostListeningView } from '@/lib/cohost-view'
 import { CHAT_HEADER_TIGHT_HIDDEN, CHAT_HEADER_TIGHT_SR_ONLY } from '@/lib/chat-header-tiers'
 import { cn } from '@/lib/utils'
@@ -168,7 +172,7 @@ function CohostStatusBody({
         <CohostTypingDots className={CHAT_HEADER_TIGHT_HIDDEN} fast={view.kind === 'thinking'} />
       ) : null}
       {view.unreadBadge ? (
-        <Badge aria-label={`${view.unreadBadge} new questions`} className="tabular-nums">
+        <Badge aria-label={unreadBadgeLabel(view.unreadBadge)} className="tabular-nums">
           {view.unreadBadge}
         </Badge>
       ) : null}

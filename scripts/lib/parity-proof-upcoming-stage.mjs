@@ -687,6 +687,55 @@ export const ROWS = [
   },
 
   // Destinations Upcoming View (16 rows: P842, P844, P846-P859)
+  // P841, P843, P845 (Windows): the page's header and last check, its Upcoming / Past tabs, and a section per platform
+  // with its count. The Upcoming tab shares its name with the page tab above it, so the Past tab is the one named.
+  {
+    row: 'P841',
+    control: 'Header "Upcoming streams"',
+    kind: 'text',
+    states: ['up-events-matrix'],
+    role: 'heading',
+    label: '^Upcoming streams$'
+  },
+  {
+    row: 'P841',
+    control: 'Header "Past streams"',
+    kind: 'text',
+    states: ['up-past-empty'],
+    role: 'heading',
+    label: '^Past streams$'
+  },
+  {
+    row: 'P841',
+    control: 'Last checked',
+    kind: 'text',
+    states: ['up-events-matrix'],
+    label: '^Last checked '
+  },
+  {
+    row: 'P843',
+    control: 'Tab "Past"',
+    kind: 'control',
+    states: ['up-events-matrix'],
+    role: 'tab',
+    label: '^Past$'
+  },
+  {
+    row: 'P845',
+    control: 'Section "YouTube"',
+    kind: 'text',
+    states: ['up-events-matrix'],
+    role: 'heading',
+    label: '^YouTube$'
+  },
+  {
+    row: 'P845',
+    control: 'Section "X"',
+    kind: 'text',
+    states: ['up-events-matrix'],
+    role: 'heading',
+    label: '^X$'
+  },
   {
     row: 'P842',
     control: 'Refresh button (idle)',

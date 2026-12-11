@@ -22,6 +22,8 @@
 //!   in `aria`, should it appear, is honoured).
 //! - **Author ids.** `accessibility_id` is not printed; the element id
 //!   (debug builds) is the id a selector matches.
+//! - **Static text.** AccessKit stores a Label's displayed words in its value.
+//!   The driver also exposes those words as its name when it has no label.
 
 use std::collections::HashSet;
 
@@ -77,9 +79,32 @@ pub fn parse_gpui_tree(text: &str) -> Result<UiNode, String> {
         scale,
     };
     let mut seen = HashSet::new();
-    reader
+    let mut window = reader
         .node(root, 0, &mut seen)
-        .ok_or_else(|| format!("GPUI's tree names a root ({root}) it does not hold."))
+        .ok_or_else(|| format!("GPUI's tree names a root ({root}) it does not hold."))?;
+    // The window node carries no bounds of its own: it is the frame's
+    // viewport (in points already), the edge a scrolled-out node lies past.
+    // A node inside a scroll container is prepainted at its unclipped place,
+    // so only the viewport says whether it is on screen.
+    if window.bounds.is_none() {
+        window.bounds = viewport(&dump);
+    }
+    Ok(window)
+}
+
+/// The frame's viewport as the window's bounds (`frame.viewport_size`).
+fn viewport(dump: &Value) -> Option<UiBounds> {
+    let side = |name: &str| {
+        dump.pointer(&format!("/frame/viewport_size/{name}"))
+            .and_then(Value::as_f64)
+            .filter(|side| side.is_finite() && *side > 0.0)
+    };
+    Some(UiBounds {
+        x: 0.0,
+        y: 0.0,
+        width: side("width")?,
+        height: side("height")?,
+    })
 }
 
 struct Reader<'a> {
@@ -106,6 +131,11 @@ impl Reader<'_> {
         };
         let debug_role = text("role").unwrap_or_else(|| "Unknown".to_string());
         let role = kebab_role(&debug_role);
+        let value = text("value");
+        let mut label = text("label").unwrap_or_default();
+        if role == "label" && label.is_empty() {
+            label = value.clone().unwrap_or_default();
+        }
         let password = role == "password-input";
         let checked = text("toggled").and_then(|toggled| match toggled.as_str() {
             "True" => Some(true),
@@ -152,8 +182,8 @@ impl Reader<'_> {
             .unwrap_or_default();
         Some(UiNode {
             role,
-            label: text("label").unwrap_or_default(),
-            value: text("value"),
+            label,
+            value,
             description: text("description"),
             placeholder: text("placeholder"),
             checked,
@@ -277,6 +307,38 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_the_frame_s_viewport_and_a_node_past_it_lies_outside() {
+        let mut dump: Value = serde_json::from_str(&dump()).unwrap();
+        // Without a viewport the window has no bounds (nothing is guessed).
+        assert_eq!(parse_gpui_tree(&dump.to_string()).unwrap().bounds, None);
+        // The viewport is in points: the 2x scale divides node bounds only.
+        dump["frame"]["viewport_size"] = json!({"width": 1180.0, "height": 751.0});
+        // A node scrolled below the fold: prepainted at its unclipped place.
+        dump["nodes"]["b"]["bounds"] = json!({"x0": 20.0, "y0": 1800.0, "x1": 220.0, "y1": 1860.0});
+        let root = parse_gpui_tree(&dump.to_string()).unwrap();
+        let window = root.bounds.unwrap();
+        assert_eq!(
+            window,
+            UiBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1180.0,
+                height: 751.0
+            }
+        );
+        let below = UiSelector::label("Record")
+            .find(&root)
+            .unwrap()
+            .bounds
+            .unwrap();
+        assert_eq!(below.y, 900.0);
+        assert!(
+            below.y + below.height > window.y + window.height,
+            "past the viewport"
+        );
+    }
+
+    #[test]
     fn an_element_id_is_matched_by_its_words() {
         assert_eq!(
             element_id_words(r#"Name("session-record")"#),
@@ -295,6 +357,32 @@ mod tests {
         let empty = json!({"root": null, "nodes": {}}).to_string();
         assert!(parse_gpui_tree(&empty).unwrap_err().contains("not active"));
         assert!(parse_gpui_tree("nope").is_err());
+    }
+
+    #[test]
+    fn static_text_is_findable_by_its_words_without_changing_control_values() {
+        let words = "No destination is on. Turn one on in Destinations → Setup.";
+        let dump = json!({
+            "root": "a",
+            "nodes": {
+                "a": {"children": ["b", "c", "d"], "aria": {"role": "Window"}},
+                "b": {"aria": {"role": "Label", "value": words}},
+                "c": {"aria": {"role": "Label", "label": "Named", "value": "shown"}},
+                "d": {"aria": {"role": "TextInput", "value": "typed"}}
+            }
+        });
+        let tree = parse_gpui_tree(&dump.to_string()).unwrap();
+        assert_eq!(
+            UiSelector::label(words)
+                .find(&tree)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some(words)
+        );
+        assert_eq!(tree.children[1].label, "Named");
+        assert!(tree.children[2].label.is_empty());
+        assert_eq!(tree.children[2].value.as_deref(), Some("typed"));
     }
 
     #[test]

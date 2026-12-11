@@ -116,7 +116,7 @@ impl ShortcutActions for StudioActions {
                 // Electron `executeGlobalShortcut('stream-toggle')`: end any
                 // active session, otherwise open Go Live (plan 174 S3.1).
                 "stream-toggle" => {
-                    if snapshot.session.phase.is_active() && !replay_only {
+                    if snapshot.session.owns_transport() {
                         studio.request_stop(StopOrigin::GlobalHotkey).await;
                     } else {
                         studio.open_go_live().await;
@@ -150,7 +150,7 @@ impl ShortcutActions for StudioActions {
                     let (status, shown) = videorc_app_core::studio::remote::system_audio(&snapshot);
                     match audio_mixer::system_audio_target("toggle", status.as_ref(), shown) {
                         Some(target) => studio.set_system_audio_enabled(target).await,
-                        None => studio.post_notices(vec![NoticeCommand::Show(
+                        None => studio.post_press_answers(vec![NoticeCommand::Show(
                             audio_mixer::system_audio_key_refusal(status.as_ref()),
                         )]),
                     }

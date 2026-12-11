@@ -77,13 +77,12 @@ use crate::h264_profile::{
 #[cfg(target_os = "windows")]
 use crate::mpeg_ts::{MpegTsH264Writer, timing_to_90khz};
 use crate::pipeline::{RecordingPipeline, container_for_outputs, container_key};
-#[cfg(target_os = "windows")]
-use crate::preview_camera::preview_camera_frame_source;
 use crate::preview_camera::{
-    preview_camera_latest_frame_info, reset_preview_camera_capture_timings,
+    preview_camera_frame_source, preview_camera_latest_frame_info,
+    reset_preview_camera_capture_timings,
 };
 use crate::preview_screen::preview_screen_latest_frame_info;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use crate::preview_surface::{PreviewCompositorSuspension, suspend_preview_compositor_for_d3d11};
 use crate::process_job::{
     process_is_running as process_is_running_by_pid, spawn_owned_tokio, status_owned_tokio,
@@ -2654,17 +2653,16 @@ pub struct ActiveRecording {
     /// Capture lease over the preview compositor run when the session armed
     /// it in place (instant-record P4.1). Released after bridge teardown so
     /// the preview returns to its own dimensions and fps.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
-    // Windows releases it through the guard's Drop
     compositor_capture_lease: Option<CompositorCaptureLeaseGuard>,
     /// The compositor run this session started itself (the restart path:
-    /// Linux, and macOS sessions that can't arm in place). Stopped by exact
-    /// run id after bridge teardown so the idle preview goes back to its own
-    /// surface size and fps instead of rendering the session's output with
-    /// no consumer (retest 150: ~2.3 cores at 720p, ~5.5 at 1080p, idle).
-    /// Windows restores its own D3D11 preview in its teardown.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
-    restarted_compositor_run_id: Option<String>,
+    /// Linux, macOS sessions that can't arm in place, and Windows sessions
+    /// on the CPU encoder bridge with no preview run to arm). Stopped by
+    /// exact run id after bridge teardown ([`stop_restarted_session_compositor`])
+    /// so the idle preview goes back to its own surface size and fps instead
+    /// of rendering the session's output with no consumer (retest 150: ~2.3
+    /// cores at 720p, ~5.5 at 1080p, idle), and so a live surface, which
+    /// never adopts a capture's run, can start its own (W200).
+    restarted_compositor_run: Option<RestartedCompositorRunGuard>,
     /// FFmpeg output clock published by the stderr monitor; the stop ladder
     /// extends its quit grace while this keeps advancing.
     ffmpeg_progress: FfmpegProgressBeacon,
@@ -2699,10 +2697,18 @@ impl CompositorCaptureLeaseGuard {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    /// Releases the lease on a task of its own: a caller cancelled during
+    /// the await (a start cancelled in its give-back) still ends with the run
+    /// returned. A second release after a half-done one would find the lease
+    /// gone and return nothing, so Drop cannot be the backstop here.
     async fn release(mut self) {
         self.released = true;
-        let _ = release_compositor_capture_lease(&self.state, &self.session_id).await;
+        let state = self.state.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        let _ = tokio::spawn(async move {
+            let _ = release_compositor_capture_lease(&state, &session_id).await;
+        })
+        .await;
     }
 }
 
@@ -2719,6 +2725,136 @@ impl Drop for CompositorCaptureLeaseGuard {
         handle.spawn(async move {
             let _ = release_compositor_capture_lease(&state, &session_id).await;
         });
+    }
+}
+
+/// Owns the compositor run a session started itself (the restart path) for
+/// exactly one session, the way [`CompositorCaptureLeaseGuard`] owns an armed
+/// run. A refused start stops it ([`StartingSessionCompositor`]); a
+/// cancelled one drops it, which schedules the stop (W201). The success path
+/// moves it into `ActiveRecording`, and `monitor_session` stops it explicitly
+/// after the encoder bridge is torn down.
+pub(crate) struct RestartedCompositorRunGuard {
+    state: AppState,
+    run_id: String,
+    stopped: bool,
+}
+
+impl std::fmt::Debug for RestartedCompositorRunGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RestartedCompositorRunGuard")
+            .field("run_id", &self.run_id)
+            .field("stopped", &self.stopped)
+            .finish()
+    }
+}
+
+impl RestartedCompositorRunGuard {
+    fn new(state: AppState, run_id: String) -> Self {
+        Self {
+            state,
+            run_id,
+            stopped: false,
+        }
+    }
+
+    /// Whether the run was still this session's and is now stopped. The stop
+    /// runs on a task of its own, so a caller cancelled during the await
+    /// still ends with the run stopped and the Preview reconciled; a second
+    /// stop after a half-done one finds no run and reconciles nothing.
+    async fn stop(mut self) -> bool {
+        self.stopped = true;
+        let state = self.state.clone();
+        let run_id = std::mem::take(&mut self.run_id);
+        tokio::spawn(async move { stop_restarted_session_compositor(&state, &run_id).await })
+            .await
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for RestartedCompositorRunGuard {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.state.clone();
+        let run_id = std::mem::take(&mut self.run_id);
+        handle.spawn(async move {
+            stop_restarted_session_compositor(&state, &run_id).await;
+        });
+    }
+}
+
+/// Stops the compositor run a session started itself (the restart path) by
+/// its exact id, so a newer run (the next Clips ring, a preview run) is never
+/// hit, and lets a live preview surface start its own run again: the surface
+/// never adopts or stops a capture's run, so until this one goes the Preview
+/// gets no frame (W200). The Preview is reconciled only when the run was
+/// still current: a newer run's owner reconciles its own. Whether it stopped
+/// the run.
+async fn stop_restarted_session_compositor(state: &AppState, run_id: &str) -> bool {
+    let stopped = crate::compositor::stop_compositor_if_run_id(state, run_id)
+        .await
+        .is_some();
+    if stopped {
+        crate::preview_surface::reconcile_preview_after_capture_release(state).await;
+    }
+    stopped
+}
+
+/// The compositor a session start took for its legs (an armed preview run's
+/// lease, or the run it started itself), owned by `start_session` until the
+/// session commits (W201, with #3034). A refused start gives it back once
+/// `start_session_with_timeline` has unwound, so its capture permit is gone
+/// first: a Preview reconciled while a capture still holds the permit
+/// retires its run instead of restarting it. A cancelled start drops the
+/// start's future (and the permit in it) before this slot, whose guards then
+/// schedule the same give-back. A start cancelled during the give-back itself
+/// still ends with the compositor back: each guard's release or stop runs on
+/// a task of its own (W209).
+#[derive(Debug, Default)]
+struct StartingSessionCompositor {
+    capture_lease: Option<CompositorCaptureLeaseGuard>,
+    restarted_run: Option<RestartedCompositorRunGuard>,
+}
+
+impl StartingSessionCompositor {
+    /// Releases the armed preview run, or stops the start's own run by its
+    /// exact id, before the refusal is answered.
+    async fn give_back_after_refused_start(&mut self, state: &AppState) {
+        if let Some(lease) = self.capture_lease.take() {
+            lease.release().await;
+        }
+        if let Some(run) = self.restarted_run.take() {
+            let run_id = run.run_id.clone();
+            if run.stop().await {
+                state.emit_log(
+                    "info",
+                    format!("Stopped compositor run {run_id} after a refused session start"),
+                );
+            }
+        }
+    }
+}
+
+/// Hands the session's compositor back once the bridge writer no longer reads
+/// the frame store: releases the armed preview run, or stops the run the
+/// session started itself. Every platform's teardown awaits it, so the
+/// Preview has its run back when the teardown returns (W201: Windows used to
+/// leave the lease to a detached release in the guard's Drop).
+async fn return_session_compositor(
+    capture_lease: Option<CompositorCaptureLeaseGuard>,
+    restarted_run: Option<RestartedCompositorRunGuard>,
+) {
+    if let Some(lease) = capture_lease {
+        lease.release().await;
+    }
+    if let Some(run) = restarted_run {
+        run.stop().await;
     }
 }
 
@@ -2782,7 +2918,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         stop_intent_sender: None,
         stop_requested: false,
         compositor_capture_lease: None,
-        restarted_compositor_run_id: None,
+        restarted_compositor_run: None,
         ffmpeg_progress: FfmpegProgressBeacon::default(),
     }
 }
@@ -3688,6 +3824,39 @@ fn refuse_legacy_start_with_camera_effect(
     Ok(())
 }
 
+/// Plan 255: what a session refused for the SRT Camera says.
+pub const SRT_CAMERA_UNAVAILABLE_LEGACY: &str =
+    "The SRT Camera can't run with this recording setting. Choose another camera or 30 fps.";
+
+/// What a refused legacy start says after the exact copy.
+pub const SRT_CAMERA_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens cameras itself and can't receive SRT.";
+
+/// Plan 255: the legacy FFmpeg graph opens a camera device itself, and the
+/// SRT Camera is no device: it would record a test pattern in its place.
+fn refuse_legacy_start_with_srt_camera(
+    use_encoder_bridge: bool,
+    params: &StartSessionParams,
+) -> Result<()> {
+    let srt_camera = params
+        .sources
+        .camera_id
+        .as_deref()
+        .is_some_and(crate::srt_camera::is_srt_camera_id);
+    // The legacy graph's screen-only scenes open no camera.
+    let screen_only = matches!(
+        params.layout.layout_preset,
+        LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+    );
+    if !use_encoder_bridge && srt_camera && !screen_only {
+        bail!(
+            "{} {}",
+            SRT_CAMERA_UNAVAILABLE_LEGACY,
+            SRT_CAMERA_LEGACY_START_DETAIL
+        );
+    }
+    Ok(())
+}
+
 /// `Some(session_id)` while a session that reads the display directly runs:
 /// `screen.hide` refuses with [`crate::screen_privacy::SCREEN_HIDE_UNAVAILABLE_LEGACY`]
 /// and `screen.privacy.get` says why.
@@ -4303,6 +4472,73 @@ fn recording_start_rejected_status(
     }
 }
 
+/// One log line at a session's start on the compositor path: the startup
+/// scene's camera layers against the selected and the live camera. The
+/// compositor draws a camera layer only when it is visible and its device is
+/// the live camera's key, so a mismatch here is a camera missing from the
+/// picture until the next scene commit (#2786: a Clips ring started with the
+/// scene committed before the camera was chosen, and the D3D11 path then
+/// failed its camera-upload check at every launch).
+fn startup_scene_camera_note(
+    scene_from: &str,
+    scene: &Scene,
+    selected_camera: Option<&str>,
+    live_camera: Option<(&str, u64)>,
+) -> String {
+    let layers = scene
+        .sources
+        .iter()
+        .filter(|source| matches!(source.kind, SceneSourceKind::Camera))
+        .map(|source| {
+            let device = source.device_id.as_deref().unwrap_or("none");
+            let matches_live =
+                live_camera.is_some_and(|(id, _)| Some(id) == source.device_id.as_deref());
+            format!(
+                "{} device={device} matches_live={matches_live}",
+                if source.visible { "visible" } else { "hidden" }
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "[session-start] startup scene ({scene_from}) camera layers: {}; selected camera {}; live camera {}",
+        if layers.is_empty() {
+            "none".to_string()
+        } else {
+            layers.join(", ")
+        },
+        selected_camera.unwrap_or("none"),
+        live_camera.map_or_else(
+            || "none".to_string(),
+            |(id, generation)| format!("{id} (generation {generation})")
+        ),
+    )
+}
+
+/// Logs [`startup_scene_camera_note`] against the live camera now.
+async fn log_startup_scene_cameras(
+    state: &AppState,
+    scene_from: &str,
+    scene: &Scene,
+    selected_camera: Option<&str>,
+) {
+    let live_camera = preview_camera_frame_source(state).await.and_then(|source| {
+        source
+            .source_key()
+            .map(|key| (key.id.clone(), source.generation()))
+    });
+    state.emit_log(
+        "info",
+        startup_scene_camera_note(
+            scene_from,
+            scene,
+            selected_camera,
+            live_camera
+                .as_ref()
+                .map(|(id, generation)| (id.as_str(), *generation)),
+        ),
+    );
+}
+
 struct RecordingStartupSceneLease {
     scene_revision: u64,
     _scene_commit: OwnedMutexGuard<()>,
@@ -4392,6 +4628,35 @@ pub async fn start_cloud_resume_session(
     start_session(state, params).await
 }
 
+/// A session's diagnostics start from `initial`, and its per-stage frame
+/// accounting from zero (the stop path reads that back as one snapshot).
+async fn reset_session_diagnostics(state: &AppState, initial: &DiagnosticStats) {
+    crate::diagnostics::RECORDING_FRAME_ACCOUNTING.reset();
+    let mut diagnostics = state.diagnostics.lock().await;
+    *diagnostics = initial.clone();
+}
+
+/// A D3D11 media session composes on the GPU, so the Preview's CPU compositor
+/// stops for it, and it stops before the session's diagnostics start from
+/// zero. That compositor writes its run's totals (its CPU frame count, its
+/// backend) into the diagnostics every `COMPOSITOR_DIAGNOSTIC_WINDOW`. A
+/// write that lands after the reset stays until the session ends, and a
+/// direct-D3D11 take then reads as having CPU compositor frames (issue
+/// #2974: the reset used to come first).
+#[cfg(any(target_os = "windows", test))]
+async fn suspend_preview_compositor_then_reset_session_diagnostics(
+    state: &AppState,
+    d3d11_media_generation: Option<u64>,
+    initial: &DiagnosticStats,
+) -> Option<PreviewCompositorSuspension> {
+    let suspension = match d3d11_media_generation {
+        Some(generation) => suspend_preview_compositor_for_d3d11(state, generation).await,
+        None => None,
+    };
+    reset_session_diagnostics(state, initial).await;
+    suspension
+}
+
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
     if !params.purpose.is_performance_check() {
         // The user's Record always wins over a background benchmark.
@@ -4405,15 +4670,27 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
         .swap(true, std::sync::atomic::Ordering::AcqRel);
     let mut timeline = RecordingStartTimeline::start(params.requested_at_ms, cold);
     let failure_log = SessionStartFailureLog::new(state.database.clone());
-    let result =
-        start_session_with_timeline(state.clone(), params, &mut timeline, failure_log.pending())
-            .await;
+    // Declared before the start's future, so a cancelled start (the
+    // performance check's rung timeout) drops that future, and the capture
+    // permit inside it, before this slot's guards schedule their give-back.
+    let mut starting_compositor = StartingSessionCompositor::default();
+    let result = start_session_with_timeline(
+        state.clone(),
+        params,
+        &mut timeline,
+        failure_log.pending(),
+        &mut starting_compositor,
+    )
+    .await;
     if let Err(error) = &result
         && let Some(reason) = failure_log.report(error)
     {
         state.emit_log("warn", format!("Session start refused: {reason}"));
     }
     if result.is_err() {
+        starting_compositor
+            .give_back_after_refused_start(&state)
+            .await;
         release_cloud_show_after_failed_start(&state).await;
     }
     let outcome = if result.is_ok() { "running" } else { "refused" };
@@ -4514,6 +4791,7 @@ async fn start_session_with_timeline(
     mut params: StartSessionParams,
     timeline: &mut RecordingStartTimeline,
     start_failure: PendingStartFailure,
+    starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
     // Held until this start has run or failed, so a Record or Go Live that
@@ -5184,6 +5462,7 @@ async fn start_session_with_timeline(
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
     refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
     // Plan 258 S3: the session's layout carries the camera's background; the
     // live camera's stage takes it before the session reads a frame.
     crate::preview_camera::apply_camera_background(&state, &params.layout).await;
@@ -5759,6 +6038,17 @@ async fn start_session_with_timeline(
                     ),
                     None => (None, live_sources),
                 };
+                // Without the app's scene the pump draws the compositor's own
+                // committed scene, and its camera failure names that side.
+                if let Some(scene) = params.scene.as_ref() {
+                    log_startup_scene_cameras(
+                        &state,
+                        "the app's",
+                        scene,
+                        params.sources.camera_id.as_deref(),
+                    )
+                    .await;
+                }
                 timeline.mark(RecordingStartPhase::D3d11PumpStart);
                 match WindowsD3d11SessionPump::start(
                     &state.windows_d3d11_media,
@@ -6045,13 +6335,22 @@ async fn start_session_with_timeline(
                 windows_d3d11_initial_diagnostics.fallback_reason.clone();
         }
     }
-    // Per-stage frame accounting counts from zero for this session (read
-    // back as one snapshot by the stop path).
-    crate::diagnostics::RECORDING_FRAME_ACCOUNTING.reset();
-    {
-        let mut diagnostics = state.diagnostics.lock().await;
-        *diagnostics = initial_diagnostics.clone();
-    }
+    #[cfg(target_os = "windows")]
+    let use_windows_d3d11_media = windows_d3d11_media.is_some();
+    #[cfg(not(target_os = "windows"))]
+    let use_windows_d3d11_media = false;
+    #[cfg(target_os = "windows")]
+    let windows_d3d11_preview_compositor_suspension =
+        suspend_preview_compositor_then_reset_session_diagnostics(
+            &state,
+            windows_d3d11_media
+                .as_ref()
+                .map(|pump| pump.snapshot().generation),
+            &initial_diagnostics,
+        )
+        .await;
+    #[cfg(not(target_os = "windows"))]
+    reset_session_diagnostics(&state, &initial_diagnostics).await;
     state.emit_event(
         "diagnostics.stats",
         apply_runtime_diagnostics_snapshot(initial_diagnostics, state.ffmpeg_work.snapshot()),
@@ -6064,23 +6363,6 @@ async fn start_session_with_timeline(
             height: params.output.video.height,
             fps: SCREEN_OVERLAY_FPS,
         });
-    #[cfg(target_os = "windows")]
-    let use_windows_d3d11_media = windows_d3d11_media.is_some();
-    #[cfg(not(target_os = "windows"))]
-    let use_windows_d3d11_media = false;
-    #[cfg(target_os = "windows")]
-    let windows_d3d11_preview_compositor_suspension = if use_windows_d3d11_media {
-        suspend_preview_compositor_for_d3d11(
-            &state,
-            windows_d3d11_media
-                .as_ref()
-                .map(|pump| pump.snapshot().generation)
-                .unwrap_or_default(),
-        )
-        .await
-    } else {
-        None
-    };
     let overlay_session_shape = crate::overlay_layout::OverlaySessionShape {
         record_enabled: params.output.record_enabled,
         stream_enabled: params.output.stream_enabled,
@@ -6312,8 +6594,6 @@ async fn start_session_with_timeline(
     }
     let mut startup_barrier_result: Option<CompositorStartupBarrierResult> = None;
     let mut recording_startup_scene: Option<RecordingStartupSceneLease> = None;
-    let mut compositor_capture_lease: Option<CompositorCaptureLeaseGuard> = None;
-    let mut restarted_compositor_run_id: Option<String> = None;
     let (encoder_bridge_frame_store, encoder_bridge_stream_frame_store, source_iso_frame_stores) =
         if direct_d3d11_recording_source.is_some() {
             // The direct path owns the retained WGC source and schedules it on
@@ -6384,7 +6664,7 @@ async fn start_session_with_timeline(
                 .await
                 {
                     Ok(status) => {
-                        compositor_capture_lease = Some(CompositorCaptureLeaseGuard::new(
+                        starting_compositor.capture_lease = Some(CompositorCaptureLeaseGuard::new(
                             state.clone(),
                             session_id.clone(),
                         ));
@@ -6478,7 +6758,9 @@ async fn start_session_with_timeline(
                     },
                 )
                 .await;
-                restarted_compositor_run_id = started.run_id;
+                starting_compositor.restarted_run = started
+                    .run_id
+                    .map(|run_id| RestartedCompositorRunGuard::new(state.clone(), run_id));
             }
             if source_iso_plan.is_some() {
                 source_iso_capture_startup.batches =
@@ -6502,6 +6784,17 @@ async fn start_session_with_timeline(
                     protected_overlay_window_ids: Vec::new(),
                 })
             });
+            log_startup_scene_cameras(
+                &state,
+                if params.scene.is_some() {
+                    "the app's"
+                } else {
+                    "built from the capture config"
+                },
+                &scene,
+                params.sources.camera_id.as_deref(),
+            )
+            .await;
             let startup_source_requirements = recording_startup_source_requirements(&scene);
             let capture_requirements = source_iso_startup_capture_requirements(
                 startup_source_requirements,
@@ -6835,6 +7128,16 @@ async fn start_session_with_timeline(
             )?;
         }
     }
+    let direct_pulse_microphone = match (
+        direct_pulse_microphone_input_index(&args, capture.microphone.as_ref()),
+        capture.microphone.as_ref(),
+    ) {
+        (Some(input_index), Some(MicrophoneInput::LinuxPulse { source_name })) => Some((
+            input_index,
+            direct_pulse_microphone_device_name(&ffmpeg_path, source_name).await,
+        )),
+        _ => None,
+    };
     let ffmpeg_live_audio_filter_count = ffmpeg_live_microphone_filter_count(&args);
     #[cfg(debug_assertions)]
     let source_switch_output_audio_timing = inspect_source_switch_output_audio_timing(
@@ -7151,6 +7454,8 @@ async fn start_session_with_timeline(
             let mut pending_stream_health = ParsedStreamHealthDelta::default();
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
+            let mut direct_pulse_microphone_loss_seen = false;
+            let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
                 let (line, informational) = match stderr_events.recv().await {
                     Some(FfmpegStderrEvent::Line(line)) => (line, false),
@@ -7303,6 +7608,33 @@ async fn start_session_with_timeline(
                 if repeat_admitted && looks_like_ffmpeg_health_event(trimmed) {
                     publish_ffmpeg_health_event_if_active(&log_state, &log_session_id, trimmed)
                         .await;
+                }
+                if !direct_pulse_microphone_loss_reported
+                    && let Some((input_index, device_name)) = direct_pulse_microphone.as_ref()
+                {
+                    if pulse_input_demux_error_index(trimmed) == Some(*input_index) {
+                        direct_pulse_microphone_loss_seen = true;
+                    }
+                    if direct_pulse_microphone_loss_seen {
+                        match direct_pulse_loss_should_emit(&log_state, &log_session_id) {
+                            Some(true) => {
+                                direct_pulse_microphone_loss_reported = true;
+                                emit_microphone_input_lost_health_event(
+                                    &log_state,
+                                    &log_session_id,
+                                    device_name,
+                                    progress_beacon.media_micros() / 1_000,
+                                    crate::session_audio::SourceLossReason::CaptureStopped,
+                                );
+                            }
+                            // Stop already asked FFmpeg to close, or this
+                            // process's session is no longer the active one.
+                            // Do not emit, and do not try again.
+                            Some(false) => direct_pulse_microphone_loss_reported = true,
+                            // Lock busy, or this session is not installed yet.
+                            None => {}
+                        }
+                    }
                 }
                 // A `tee` slave dropping mid-session (onfail=ignore keeps the rest
                 // running) — attribute it to the specific target and re-emit the
@@ -7933,8 +8265,10 @@ async fn start_session_with_timeline(
         _capture_permit: Some(capture_permit),
         stop_intent_sender: Some(stop_intent_sender),
         stop_requested: false,
-        compositor_capture_lease: compositor_capture_lease.take(),
-        restarted_compositor_run_id: restarted_compositor_run_id.take(),
+        // Handed over only at the commit below: until then `start_session`
+        // owns them (`StartingSessionCompositor`).
+        compositor_capture_lease: None,
+        restarted_compositor_run: None,
         ffmpeg_progress: ffmpeg_progress.clone(),
     };
     // The fully-constructed pipeline is now committed to becoming an active
@@ -8071,6 +8405,10 @@ async fn start_session_with_timeline(
     pending_active.source_iso =
         source_iso_runtime.map(crate::source_iso::SourceIsoStartGuard::commit);
     let watchdog_pid = pending_active.pid;
+    // No await or `?` from here to the commit: the session owns its
+    // compositor from the moment it is the active recording.
+    pending_active.compositor_capture_lease = starting_compositor.capture_lease.take();
+    pending_active.restarted_compositor_run = starting_compositor.restarted_run.take();
     *recording = Some(pending_active);
     source_iso_capture_startup.state = None;
     source_iso_capture_startup.batches = None;
@@ -11423,6 +11761,7 @@ async fn stream_audio_levels_during_recording(state: AppState, session_id: Strin
     let mut ticker = tokio::time::interval(AUDIO_LEVELS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ticks: u32 = 0;
+    let mut floor_sent_at: Option<Instant> = None;
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
@@ -11454,10 +11793,50 @@ async fn stream_audio_levels_during_recording(state: AppState, session_id: Strin
                 crate::watchdog::session_ended(&state, &session_id);
             }
         }
-        if let Some(event) = audio_levels_event(&session_id, levels) {
+        if let Some(event) = audio_levels_event(&session_id, levels)
+            && audio_levels_due(&event, &mut floor_sent_at, Instant::now())
+        {
             state.emit_event("audio.levels", event);
         }
     }
+}
+
+/// How often a bus that reads only silence (the microphone off, no system
+/// audio or sounds: the Clips ring at idle) still reports it. Both clients
+/// call the bus stopped after 1000 ms without a reading
+/// (`BACKEND_AUDIO_LEVELS_STALE_MS`, app-core `LEVELS_STALE`); a quarter of
+/// that keeps them live with room for a loaded Mac.
+const AUDIO_LEVELS_FLOOR_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether this reading goes out. Any level above the floor (or a clipped
+/// sample) always does, 20 times a second, so a meter never stalls. A reading
+/// that is all floor goes out at once (the meters drop) and then every
+/// [`AUDIO_LEVELS_FLOOR_HEARTBEAT`]: 20 identical events a second told every
+/// client nothing new.
+fn audio_levels_due(
+    event: &crate::protocol::AudioLevelsEvent,
+    floor_sent_at: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let at_floor = event.master_clipped_samples == 0
+        && [
+            event.microphone,
+            event.system_audio,
+            event.sounds,
+            event.master,
+        ]
+        .iter()
+        .flatten()
+        .all(|reading| reading.peak_db <= crate::protocol::AUDIO_LEVEL_FLOOR_DB);
+    if !at_floor {
+        *floor_sent_at = None;
+        return true;
+    }
+    if floor_sent_at.is_some_and(|sent| now.duration_since(sent) < AUDIO_LEVELS_FLOOR_HEARTBEAT) {
+        return false;
+    }
+    *floor_sent_at = Some(now);
+    true
 }
 
 /// Plan 223 A1: once a second while the session streams, with the facts the
@@ -12649,7 +13028,18 @@ async fn monitor_session(
         if let Some(suspension) = active.windows_d3d11_preview_compositor_suspension.take() {
             suspension.restore().await;
         }
+        // W200: a session on the CPU encoder bridge (no Media Foundation
+        // encoder, e.g. OpenH264 on a computer with no GPU) that found no
+        // preview run to arm started its own. Nothing above stops it, and a
+        // live surface never adopts or replaces a capture's run, so the
+        // Preview waited on it for good: the first-run performance check's
+        // benchmark run kept the first Studio's Preview from ever drawing.
+        // An armed preview run's lease is released here too, awaited in the
+        // same order as the other platforms (W201).
+        let compositor_capture_lease = active.compositor_capture_lease.take();
+        let restarted_compositor_run = active.restarted_compositor_run.take();
         drop(active);
+        return_session_compositor(compositor_capture_lease, restarted_compositor_run).await;
         // Windows bridge registration is process-global too. Keep final
         // accounting truthful if a raw/MF writer remains live and would block
         // the next session's admission.
@@ -12667,7 +13057,7 @@ async fn monitor_session(
             ENCODER_BRIDGE_TEARDOWN_GRACE,
         );
         let compositor_capture_lease = active.compositor_capture_lease.take();
-        let restarted_compositor_run_id = active.restarted_compositor_run_id.take();
+        let restarted_compositor_run = active.restarted_compositor_run.take();
         let source_iso = active.source_iso.take();
         drop(active);
         let teardown_report = finish_recording_encoder_bridge_teardown(
@@ -12681,15 +13071,7 @@ async fn monitor_session(
         }
         // The bridge writer no longer reads the frame store: hand the armed
         // preview compositor back (or stop it when no surface is live).
-        if let Some(lease) = compositor_capture_lease {
-            lease.release().await;
-        } else if let Some(run_id) = restarted_compositor_run_id {
-            // The restart path has no lease to hand back: stop this session's
-            // own run (a newer run, e.g. the next Clips ring, is never hit)
-            // and let a live preview surface start its own run again.
-            let _ = crate::compositor::stop_compositor_if_run_id(&state, &run_id).await;
-            crate::preview_surface::reconcile_preview_after_capture_release(&state).await;
-        }
+        return_session_compositor(compositor_capture_lease, restarted_compositor_run).await;
         if let Some(report) = teardown_report {
             encoder_bridge_teardown_duration_ms = report.teardown_duration_ms;
             encoder_bridge_detached_writers = report
@@ -16333,6 +16715,17 @@ async fn await_recording_camera_cadence_ready(
     // evidence; wiping it here (the pre-instant-record behaviour) forced every
     // Record click to wait for the 250 ms diagnostics ticker to refill it.
     let mut started_at = Instant::now();
+    // Plan 255 D7: the SRT Camera is never restarted for its cadence; a
+    // restart would close the port under a sender. D6: its sender picks the
+    // rate, so a rate that differs from the session's is no mismatch to warn of.
+    let srt_camera = camera_restart.as_ref().is_some_and(|params| {
+        params
+            .sources
+            .camera_id
+            .as_deref()
+            .is_some_and(crate::srt_camera::is_srt_camera_id)
+    });
+    let camera_restart = camera_restart.filter(|_| !srt_camera);
     let mut restarted = false;
     // What the forced restart answered: the dead-end check below reads it.
     let mut restart_status: Option<crate::protocol::PreviewCameraStatus> = None;
@@ -16396,7 +16789,10 @@ async fn await_recording_camera_cadence_ready(
             // A settled cadence can still be the WRONG cadence (camera feeding 24p
             // into a 30fps session). Warn — loudly enough to toast — but never block:
             // the recording is still usable, just not smooth.
-            if let Some(warning) = camera_cadence_mismatch_warning(camera_source_fps, target_fps) {
+            if !srt_camera
+                && let Some(warning) =
+                    camera_cadence_mismatch_warning(camera_source_fps, target_fps)
+            {
                 let _ = emit_health_event(
                     state,
                     Some(session_id),
@@ -23640,9 +24036,10 @@ fn append_bridge_recording_input_args(
             // fewer than `fps` frames reach FFmpeg. Stamp frames when FFmpeg
             // receives them; the output filter normalizes that epoch and fills
             // the CFR timeline without manufacturing a catch-up burst upstream.
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODER_BRIDGE_RAW_VIDEO_INPUT_QUEUE_FRAMES,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODER_BRIDGE_RAW_VIDEO_INPUT_QUEUE_FRAMES.to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23658,9 +24055,10 @@ fn append_bridge_recording_input_args(
             ]);
         }
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS.to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23700,9 +24098,10 @@ fn append_bridge_recording_input_args(
                 "-analyzeduration".to_string(),
                 "0".to_string(),
             ]);
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -23741,9 +24140,10 @@ pub(crate) fn append_bridge_encoded_video_input_args(
     let input_index = *next_input_index;
     match video_output {
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                thread_queue_packets.max(1),
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                thread_queue_packets.max(1).to_string(),
                 "-use_wallclock_as_timestamps".to_string(),
                 "1".to_string(),
                 "-f".to_string(),
@@ -23756,9 +24156,10 @@ pub(crate) fn append_bridge_encoded_video_input_args(
         }
         EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
         | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs => {
+            args.extend(crate::ffmpeg_input_queue::input_thread_queue_size(
+                thread_queue_packets.max(1),
+            ));
             args.extend([
-                "-thread_queue_size".to_string(),
-                thread_queue_packets.max(1).to_string(),
                 // Same probe discipline as append_bridge_recording_input_args:
                 // the writer is our own bridge; default mpegts probing starves
                 // a multi-FIFO graph (LVF2 "no bytes", plan 023 L1). `nobuffer`
@@ -24069,7 +24470,16 @@ fn bridge_recording_video_filter_for_encoder(
         }
         _ => "",
     };
-    format!("[{video_input_index}:v]setpts=PTS-STARTPTS,fps={fps}{tail}[v_main]")
+    // Linux raw-YUV preserves arrival VFR timestamps instead of CFR-filling
+    // with `fps=`. Under CPU/GPU load, `fps=` fills late FIFO read gaps with
+    // duplicate frames that each cost an encode, driving a feedback loop past
+    // RAW_VIDEO_FIFO_WRITE_STALL_TOLERANCE (issue #984).
+    match encoder.platform {
+        FfmpegH264Platform::LinuxVaapi | FfmpegH264Platform::LinuxSoftware => {
+            format!("[{video_input_index}:v]setpts=PTS-STARTPTS{tail}[v_main]")
+        }
+        _ => format!("[{video_input_index}:v]setpts=PTS-STARTPTS,fps={fps}{tail}[v_main]"),
+    }
 }
 
 #[cfg(test)]
@@ -24440,9 +24850,8 @@ fn append_input_args(
 }
 
 fn append_screen_overlay_input(args: &mut Vec<String>, overlay: &ScreenOverlayInput) {
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("4"));
     args.extend([
-        "-thread_queue_size".to_string(),
-        "4".to_string(),
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
@@ -30913,6 +31322,22 @@ pub(crate) fn handle_recording_output_failure_if_active(
     }
 }
 
+/// `Some(true)` when this session is installed and not stopping, so a direct
+/// Pulse demux error is a lost microphone. `Some(false)` when the session has
+/// moved on or Stop already asked FFmpeg to close. `None` when the recording
+/// lock is busy or the session is not published yet: the stderr task retries,
+/// and never waits on the lock Stop holds while it tears the process down.
+fn direct_pulse_loss_should_emit(state: &AppState, session_id: &str) -> Option<bool> {
+    let Ok(recording) = state.recording.try_lock() else {
+        return None;
+    };
+    match recording.as_ref() {
+        Some(active) if active.session_id == session_id => Some(!active.stop_requested),
+        Some(_) => Some(false),
+        None => None,
+    }
+}
+
 async fn publish_ffmpeg_health_event_if_active(state: &AppState, session_id: &str, message: &str) {
     // The stderr consumer has a bounded abort join. Keep its final persistent
     // health write and broadcast behind exact-session ownership in case an
@@ -31834,6 +32259,94 @@ fn looks_like_ffmpeg_health_event(line: &str) -> bool {
         || normalized.contains("error muxing")
 }
 
+/// The input index in FFmpeg's `[in#<index>/pulse …] Error during demuxing`
+/// line for a direct Pulse microphone whose source disappeared. Keep this
+/// out of `looks_like_ffmpeg_health_event`: input demuxing errors are exact
+/// device-loss evidence here, never a generic `ffmpeg-warning`.
+fn pulse_input_demux_error_index(line: &str) -> Option<usize> {
+    if !line.to_lowercase().contains("error during demuxing") {
+        return None;
+    }
+    let mut rest = line;
+    while let Some(marker) = rest.find("[in#") {
+        rest = &rest[marker + "[in#".len()..];
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            continue;
+        }
+        let (digits, after_digits) = rest.split_at(digits_len);
+        let Some(after_pulse) = after_digits.strip_prefix("/pulse") else {
+            continue;
+        };
+        if matches!(after_pulse.chars().next(), Some(' ' | ']' | '@')) {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// The FFmpeg input index of the session's direct Pulse microphone, matched
+/// by both input format and exact source. FFmpeg applies the most recent
+/// input `-f` to each `-i`; every `-i` advances the input index.
+fn direct_pulse_microphone_input_index(
+    args: &[String],
+    microphone: Option<&MicrophoneInput>,
+) -> Option<usize> {
+    let Some(MicrophoneInput::LinuxPulse { source_name }) = microphone else {
+        return None;
+    };
+    let mut input_index = 0;
+    let mut input_format = None;
+    let mut at = 0;
+    while at < args.len() {
+        match args[at].as_str() {
+            "-f" => {
+                input_format = args.get(at + 1).map(String::as_str);
+                at += 2;
+            }
+            "-i" => {
+                let input = args.get(at + 1)?;
+                if input_format == Some("pulse") && input == source_name {
+                    return Some(input_index);
+                }
+                input_index += 1;
+                input_format = None;
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// The label the devices list showed for a direct Pulse source. The source
+/// name itself is the fallback: it is always exact, but it is the Pulse
+/// machine name rather than the microphone description the picker showed.
+async fn direct_pulse_microphone_device_name(ffmpeg_path: &str, source_name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let selected_id = crate::linux_pulse_audio::linux_pulse_microphone_id(source_name);
+        if let Some(name) = crate::linux_pulse_audio::list_linux_microphones(ffmpeg_path)
+            .await
+            .into_iter()
+            .find(|device| device.id == selected_id)
+            .map(|device| device.name)
+            .and_then(|name| {
+                let trimmed = name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        {
+            return name;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ffmpeg_path;
+    source_name.to_string()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ParsedStreamHealthDelta {
     fps: Option<f64>,
@@ -32237,6 +32750,79 @@ mod tests {
         assert!(event.microphone_silent);
     }
 
+    #[test]
+    fn audio_levels_at_the_floor_go_out_at_once_then_on_a_heartbeat() {
+        let floor = crate::protocol::AudioLevelReading {
+            peak_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+            rms_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+        };
+        let voice = crate::protocol::AudioLevelReading {
+            peak_db: -12.0,
+            rms_db: -20.0,
+        };
+        let event = |master| crate::protocol::AudioLevelsEvent {
+            session_id: Some("s".to_string()),
+            microphone: None,
+            system_audio: None,
+            sounds: None,
+            master: Some(master),
+            master_clipped_samples: 0,
+            microphone_silent: false,
+        };
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut sent = None;
+        // Silence: the first reading goes out, the next ones wait for the heartbeat.
+        assert!(audio_levels_due(&event(floor), &mut sent, at(0)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(50)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(200)));
+        assert!(audio_levels_due(&event(floor), &mut sent, at(250)));
+        // A level always goes out, and the next silence goes out at once.
+        assert!(audio_levels_due(&event(voice), &mut sent, at(300)));
+        assert!(audio_levels_due(&event(voice), &mut sent, at(350)));
+        assert!(audio_levels_due(&event(floor), &mut sent, at(400)));
+        // A clipped sample is news even at the floor.
+        let mut clipped = event(floor);
+        clipped.master_clipped_samples = 1;
+        assert!(audio_levels_due(&clipped, &mut sent, at(450)));
+    }
+
+    #[test]
+    fn sound_after_suppressed_silence_goes_out_on_the_next_tick_and_every_tick_after() {
+        let floor = crate::protocol::AudioLevelReading {
+            peak_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+            rms_db: crate::protocol::AUDIO_LEVEL_FLOOR_DB,
+        };
+        let voice = crate::protocol::AudioLevelReading {
+            peak_db: -30.0,
+            rms_db: -40.0,
+        };
+        let event = |microphone| crate::protocol::AudioLevelsEvent {
+            session_id: Some("s".to_string()),
+            microphone: Some(microphone),
+            system_audio: None,
+            sounds: None,
+            master: Some(microphone),
+            master_clipped_samples: 0,
+            microphone_silent: false,
+        };
+        let tick = AUDIO_LEVELS_INTERVAL.as_millis() as u64;
+        let start = Instant::now();
+        let at = |n: u64| start + std::time::Duration::from_millis(n * tick);
+        let mut sent = None;
+        assert!(audio_levels_due(&event(floor), &mut sent, at(0)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(1)));
+        assert!(!audio_levels_due(&event(floor), &mut sent, at(2)));
+        // The microphone hears something on tick 3: it goes out on tick 3,
+        // and so does every reading after it, 20 a second.
+        for n in 3..23 {
+            assert!(
+                audio_levels_due(&event(voice), &mut sent, at(n)),
+                "tick {n}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[allow(
         clippy::await_holding_lock,
@@ -32412,6 +32998,119 @@ mod tests {
             "x=1", // unknown key=value stays visible
         ] {
             assert!(!is_ffmpeg_progress_noise(line), "should keep: {line}");
+        }
+    }
+
+    #[test]
+    fn pulse_demux_error_parser_matches_only_direct_pulse_input_losses() {
+        let issue_1009_line =
+            "[in#1/pulse @ 0x55a1] Error during demuxing: Generic error in an external library";
+        assert_eq!(pulse_input_demux_error_index(issue_1009_line), Some(1));
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#0/pulse @ 0x1] Error during demuxing: Input/output error"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#1/lavfi @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index("[in#1/pulse @ 0x1] warning"),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#/pulse @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#999999999999999999999999/pulse @ 0x1] Error during demuxing"
+            ),
+            None
+        );
+        assert_eq!(
+            pulse_input_demux_error_index(
+                "[in#1/pulse-other @ 0x1] Error during demuxing: Input/output error"
+            ),
+            None
+        );
+        assert!(
+            !looks_like_ffmpeg_health_event(issue_1009_line),
+            "the exact microphone-loss line is handled as microphone-input-lost, not ffmpeg-warning"
+        );
+    }
+
+    #[test]
+    fn direct_pulse_microphone_input_index_matches_the_exact_input() {
+        let microphone = MicrophoneInput::LinuxPulse {
+            source_name: "alsa_input.usb_mic".to_string(),
+        };
+        let capture = CaptureInputs {
+            video: VideoInput::TestPattern,
+            camera_index: None,
+            microphone: Some(microphone.clone()),
+        };
+        let params = base_params(true, false);
+        let fifo = Path::new("/tmp/videorc-direct-pulse-test.yuv");
+        for (output, expected) in [
+            (EncoderBridgeVideoOutput::RawYuv420p, 1),
+            (EncoderBridgeVideoOutput::VideoToolboxH264MpegTs, 0),
+        ] {
+            let mut args = Vec::new();
+            append_bridge_recording_input_args(&mut args, &capture, &params, fifo, output);
+            assert_eq!(
+                direct_pulse_microphone_input_index(&args, capture.microphone.as_ref()),
+                Some(expected),
+                "{output:?}: {args:?}"
+            );
+        }
+
+        let wrong_source = MicrophoneInput::LinuxPulse {
+            source_name: "alsa_input.other_mic".to_string(),
+        };
+        let mut args = Vec::new();
+        append_bridge_recording_input_args(
+            &mut args,
+            &capture,
+            &params,
+            fifo,
+            EncoderBridgeVideoOutput::RawYuv420p,
+        );
+        assert_eq!(
+            direct_pulse_microphone_input_index(&args, Some(&wrong_source)),
+            None
+        );
+
+        for microphone in [
+            Some(MicrophoneInput::SessionPcm {
+                fifo_path: PathBuf::from("/tmp/videorc-test-mic.pcm"),
+            }),
+            None,
+        ] {
+            let capture = CaptureInputs {
+                video: VideoInput::TestPattern,
+                camera_index: None,
+                microphone: microphone.clone(),
+            };
+            let mut args = Vec::new();
+            append_bridge_recording_input_args(
+                &mut args,
+                &capture,
+                &params,
+                fifo,
+                EncoderBridgeVideoOutput::RawYuv420p,
+            );
+            assert_eq!(
+                direct_pulse_microphone_input_index(&args, microphone.as_ref()),
+                None,
+                "{microphone:?}"
+            );
         }
     }
 
@@ -33573,6 +34272,35 @@ mod tests {
             key: None,
         });
         layout
+    }
+
+    /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT
+    /// Camera's place, so it is refused; the bridge and other cameras start.
+    #[test]
+    fn a_legacy_start_with_the_srt_camera_is_refused() {
+        let mut params = base_params(true, false);
+        assert!(refuse_legacy_start_with_srt_camera(false, &params).is_ok());
+
+        params.sources.camera_id = Some(crate::srt_camera::SRT_CAMERA_ID.to_string());
+        let error = refuse_legacy_start_with_srt_camera(false, &params)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("{SRT_CAMERA_UNAVAILABLE_LEGACY} {SRT_CAMERA_LEGACY_START_DETAIL}")
+        );
+        assert!(
+            refuse_legacy_start_with_srt_camera(true, &params).is_ok(),
+            "the bridge reads the SRT Camera's frames"
+        );
+        for preset in [LayoutPreset::ScreenOnly, LayoutPreset::VerticalScreenOnly] {
+            params.layout.layout_preset = preset;
+            assert!(
+                refuse_legacy_start_with_srt_camera(false, &params).is_ok(),
+                "{:?} opens no camera",
+                params.layout.layout_preset
+            );
+        }
     }
 
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the
@@ -36984,6 +37712,361 @@ mod tests {
         assert!(state.recording.lock().await.is_none());
     }
 
+    /// Every FFmpeg input that carried an input `-thread_queue_size`, built
+    /// with fixed inputs, one entry per case: the golden that keeps the
+    /// argument lists byte-identical where FFmpeg accepts the option (8.1.2,
+    /// the pinned build) and drops only that pair where it refuses it (9.1).
+    /// Platform-free builders only, so every OS builds the same lists.
+    fn ffmpeg_input_queue_snapshots() -> Vec<(String, Vec<String>)> {
+        use crate::capture_input::{
+            WindowsDshowInputFormat, WindowsScreenCaptureBackend, append_avfoundation_video_input,
+            append_live_avfoundation_video_input, append_microphone_input,
+            append_windows_dshow_video_input, append_windows_dshow_video_input_mode_opts,
+            append_windows_dshow_video_input_native_mode, append_windows_dshow_video_input_opts,
+            append_windows_screen_video_input,
+        };
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut case = |name: &str, build: &mut dyn FnMut(&mut Vec<String>)| {
+            let mut args = Vec::new();
+            build(&mut args);
+            out.push((name.to_string(), args));
+        };
+        let fifo = Path::new("/tmp/videorc-lab-bridge.fifo");
+        let pcm = PathBuf::from("/tmp/videorc-lab-mic.f32le");
+        let microphones = [
+            (
+                "session-pcm",
+                MicrophoneInput::SessionPcm {
+                    fifo_path: pcm.clone(),
+                },
+            ),
+            (
+                "coreaudio-fifo",
+                MicrophoneInput::CoreAudio {
+                    device_id: 7,
+                    fifo_path: Some(pcm.clone()),
+                },
+            ),
+            (
+                "coreaudio-none",
+                MicrophoneInput::CoreAudio {
+                    device_id: 7,
+                    fifo_path: None,
+                },
+            ),
+            (
+                "avfoundation-uid",
+                MicrophoneInput::AvFoundationUid {
+                    uid_hex: "4c6162".into(),
+                },
+            ),
+            ("avfoundation", MicrophoneInput::AvFoundation { index: 2 }),
+            (
+                "dshow",
+                MicrophoneInput::WindowsDshow {
+                    device_name: "Lab Mic".into(),
+                },
+            ),
+            (
+                "pulse",
+                MicrophoneInput::LinuxPulse {
+                    source_name: "lab.monitor".into(),
+                },
+            ),
+        ];
+        // capture_input.rs
+        case("avfoundation-video cursor", &mut |a| {
+            append_avfoundation_video_input(a, 3, 30, true)
+        });
+        case("avfoundation-video", &mut |a| {
+            append_avfoundation_video_input(a, 3, 60, false)
+        });
+        case("live-avfoundation-video", &mut |a| {
+            append_live_avfoundation_video_input(a, 2, 30)
+        });
+        case("windows-screen ddagrab", &mut |a| {
+            append_windows_screen_video_input(
+                a,
+                &WindowsScreenCaptureBackend::Ddagrab { output_index: 1 },
+                30,
+                true,
+            )
+        });
+        case("windows-screen gdigrab", &mut |a| {
+            append_windows_screen_video_input(
+                a,
+                &WindowsScreenCaptureBackend::GdiGrabDesktop,
+                30,
+                false,
+            )
+        });
+        case("dshow-video", &mut |a| {
+            append_windows_dshow_video_input(a, "Lab Cam", 30)
+        });
+        case("dshow-video opts", &mut |a| {
+            append_windows_dshow_video_input_opts(a, "Lab Cam", None)
+        });
+        case("dshow-video mode", &mut |a| {
+            append_windows_dshow_video_input_mode_opts(
+                a,
+                "Lab Cam",
+                Some(30),
+                Some((1280, 720)),
+                Some("mjpeg"),
+            )
+        });
+        case("dshow-video native", &mut |a| {
+            append_windows_dshow_video_input_native_mode(
+                a,
+                "Lab Cam",
+                Some("29.97"),
+                Some((1920, 1080)),
+                Some(WindowsDshowInputFormat::PixelFormat("yuyv422")),
+            )
+        });
+        for (name, microphone) in &microphones {
+            case(&format!("microphone {name}"), &mut |a| {
+                let mut next = 0;
+                append_microphone_input(a, Some(microphone), &mut next);
+            });
+        }
+        // linux_pulse_audio.rs
+        case("pulse-input", &mut |a| {
+            a.extend(crate::linux_pulse_audio::pulse_input_args("lab.monitor"))
+        });
+        case("pulse-meter", &mut |a| {
+            a.extend(crate::linux_pulse_audio::pulse_meter_args("lab.monitor"))
+        });
+        // audio_capture_adapter.rs
+        for (name, args) in crate::audio_capture_adapter::capture_command_snapshots() {
+            case(&format!("audio-capture {name}"), &mut |a| {
+                a.extend(args.clone())
+            });
+        }
+        // source_iso.rs
+        for output in [
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            for audio in [Some(pcm.as_path()), None] {
+                case(
+                    &format!("iso-muxer {output:?} audio={}", audio.is_some()),
+                    &mut |a| {
+                        a.extend(
+                            crate::source_iso::iso_muxer_ffmpeg_args(
+                                fifo,
+                                audio,
+                                output,
+                                30,
+                                crate::source_iso::RecordingRole::Screen,
+                                Path::new("/tmp/videorc-lab-iso.mkv"),
+                                0,
+                            )
+                            .unwrap(),
+                        )
+                    },
+                );
+            }
+        }
+        // recording.rs
+        for output in [
+            EncoderBridgeVideoOutput::RawYuv420p,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            for stream in [false, true] {
+                for (name, microphone) in &microphones {
+                    case(
+                        &format!("bridge {output:?} stream={stream} microphone {name}"),
+                        &mut |a| {
+                            let capture = CaptureInputs {
+                                video: VideoInput::TestPattern,
+                                camera_index: None,
+                                microphone: Some(microphone.clone()),
+                            };
+                            append_bridge_recording_input_args(
+                                a,
+                                &capture,
+                                &base_params(true, stream),
+                                fifo,
+                                output,
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        for output in [
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+            EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+            EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+        ] {
+            case(&format!("bridge-encoded {output:?}"), &mut |a| {
+                let mut next = 1;
+                append_bridge_encoded_video_input_args(a, &mut next, fifo, output, 30, 0).unwrap();
+            });
+        }
+        let overlay = ScreenOverlayInput {
+            fifo_path: PathBuf::from("/tmp/videorc-lab-overlay.rgba"),
+            width: 640,
+            height: 360,
+            fps: 30,
+        };
+        case("screen-overlay", &mut |a| {
+            append_screen_overlay_input(a, &overlay)
+        });
+        let videos = [
+            ("mac-screen", VideoInput::MacScreen { index: 1 }),
+            ("mac-camera", VideoInput::MacCamera { index: 0 }),
+            (
+                "windows-screen",
+                VideoInput::WindowsScreen {
+                    backend: WindowsScreenCaptureBackend::Ddagrab { output_index: 0 },
+                },
+            ),
+            (
+                "windows-camera",
+                VideoInput::WindowsCamera {
+                    device_name: "Lab Cam".into(),
+                },
+            ),
+            ("test-pattern", VideoInput::TestPattern),
+        ];
+        let video = base_params(true, false).output.video;
+        for (video_name, video_input) in &videos {
+            for (mic_name, microphone) in &microphones {
+                for overlay_on in [false, true] {
+                    case(
+                        &format!("inputs {video_name} microphone {mic_name} overlay={overlay_on}"),
+                        &mut |a| {
+                            let capture = CaptureInputs {
+                                video: video_input.clone(),
+                                camera_index: Some(0),
+                                microphone: Some(microphone.clone()),
+                            };
+                            append_input_args(
+                                a,
+                                &capture,
+                                true,
+                                &video,
+                                overlay_on.then_some(&overlay),
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The golden of `ffmpeg_input_queue_snapshots`, recorded from main before
+    /// the input-queue probe (b13). VIDEORC_WRITE_FFMPEG_INPUT_QUEUE_GOLDEN=1
+    /// writes it instead.
+    const FFMPEG_INPUT_QUEUE_GOLDEN_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ffmpeg-input-queue-golden.json"
+    );
+
+    #[test]
+    fn ffmpeg_input_queue_snapshot_matches_the_golden() {
+        let snapshots = ffmpeg_input_queue_snapshots();
+        let json = serde_json::to_string_pretty(&snapshots).unwrap() + "\n";
+        if std::env::var_os("VIDEORC_WRITE_FFMPEG_INPUT_QUEUE_GOLDEN").is_some() {
+            std::fs::write(FFMPEG_INPUT_QUEUE_GOLDEN_PATH, &json).unwrap();
+        }
+        let golden = std::fs::read_to_string(FFMPEG_INPUT_QUEUE_GOLDEN_PATH).unwrap();
+        assert_eq!(json, golden, "the input argument lists moved");
+    }
+
+    /// FFmpeg 8.1.2 (the pinned build) takes the input option: every list is
+    /// the golden, byte for byte. FFmpeg 9.1 refuses it: every list is the
+    /// golden less exactly its `-thread_queue_size N` pairs, nothing else.
+    #[test]
+    fn ffmpeg_input_queue_lists_are_the_golden_or_the_golden_less_its_pairs() {
+        use crate::ffmpeg_input_queue::{InputQueueOption, with_mode};
+        let golden: Vec<(String, Vec<String>)> =
+            serde_json::from_str(&std::fs::read_to_string(FFMPEG_INPUT_QUEUE_GOLDEN_PATH).unwrap())
+                .unwrap();
+        let accepted = with_mode(InputQueueOption::Accepted, ffmpeg_input_queue_snapshots);
+        assert_eq!(accepted, golden, "FFmpeg 8.1.2's lists are today's");
+        let refused = with_mode(InputQueueOption::Refused, ffmpeg_input_queue_snapshots);
+        assert_eq!(refused.len(), golden.len());
+        let mut pairs = 0;
+        for ((name, args), (golden_name, golden_args)) in refused.iter().zip(&golden) {
+            assert_eq!(name, golden_name);
+            let mut expected = Vec::new();
+            let mut at = 0;
+            while at < golden_args.len() {
+                if golden_args[at] == "-thread_queue_size" {
+                    pairs += 1;
+                    at += 2;
+                } else {
+                    expected.push(golden_args[at].clone());
+                    at += 1;
+                }
+            }
+            assert_eq!(args, &expected, "{name}");
+        }
+        assert_eq!(pairs, 338, "every pair the golden holds was dropped");
+    }
+
+    /// #2786: the session-start line names the startup scene's camera
+    /// layers against the selected and live camera, so a laptop log shows
+    /// whether a camera is missing from the picture and why.
+    #[test]
+    fn the_startup_scene_camera_note_says_which_camera_is_missing() {
+        let params = base_params(true, false);
+        let scene = |sources: SourceSelection| {
+            scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources,
+                layout: params.layout.clone(),
+                video: Some(params.output.video.clone()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            })
+        };
+        let with_camera = scene(params.sources.clone());
+        assert_eq!(
+            startup_scene_camera_note(
+                "the app's",
+                &with_camera,
+                Some("camera:avfoundation:0"),
+                Some(("camera:avfoundation:0", 3)),
+            ),
+            "[session-start] startup scene (the app's) camera layers: visible \
+             device=camera:avfoundation:0 matches_live=true; selected camera \
+             camera:avfoundation:0; live camera camera:avfoundation:0 (generation 3)"
+        );
+        // The laptop's case: a scene committed before the camera was chosen.
+        let without_camera = scene(SourceSelection {
+            camera_id: None,
+            ..params.sources.clone()
+        });
+        assert_eq!(
+            startup_scene_camera_note(
+                "built from the capture config",
+                &without_camera,
+                Some("camera:avfoundation:0"),
+                None
+            ),
+            "[session-start] startup scene (built from the capture config) camera layers: \
+             none; selected camera camera:avfoundation:0; live camera none"
+        );
+        // A layer for another camera than the live one.
+        assert!(
+            startup_scene_camera_note(
+                "the app's",
+                &with_camera,
+                Some("camera:avfoundation:0"),
+                Some(("camera:avfoundation:9", 1)),
+            )
+            .contains("device=camera:avfoundation:0 matches_live=false")
+        );
+    }
+
     fn base_params(record_enabled: bool, stream_enabled: bool) -> StartSessionParams {
         StartSessionParams {
             requested_at_ms: None,
@@ -37769,6 +38852,607 @@ mod tests {
         )
     }
 
+    /// W200: the first-run performance check on a Windows computer with no
+    /// Media Foundation encoder (OpenH264) starts its benchmark's compositor
+    /// run itself while the Preview rests. A Preview that opens later never
+    /// adopts or stops a capture's run, so until the session's teardown
+    /// stops that run the Preview gets no frame ("Preview failed" on the
+    /// first Studio). The teardown's helper stops it by its exact id and the
+    /// live surface starts its own run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_session_run_is_stopped_and_the_preview_starts_its_own() {
+        let state = test_state();
+        let session_run = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            restarted_session_run_params(),
+        )
+        .await
+        .run_id
+        .expect("the session's own run");
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 1.0,
+                    ..Default::default()
+                },
+                target_fps: 30,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        let blocked = crate::compositor::compositor_status(&state).await;
+        assert_eq!(
+            blocked.run_id.as_deref(),
+            Some(session_run.as_str()),
+            "the surface never takes a capture's run: the Preview waits on it"
+        );
+        assert_ne!(
+            blocked.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+
+        // An unknown id stops nothing.
+        stop_restarted_session_compositor(&state, "another-run").await;
+        assert_eq!(
+            crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .as_deref(),
+            Some(session_run.as_str())
+        );
+
+        stop_restarted_session_compositor(&state, &session_run).await;
+        let preview = crate::compositor::compositor_status(&state).await;
+        crate::preview_surface::destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        crate::compositor::stop_compositor(&state).await;
+        assert!(preview.run_id.is_some(), "the Preview runs a compositor");
+        assert_ne!(preview.run_id.as_deref(), Some(session_run.as_str()));
+        assert_eq!(
+            preview.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// The restart path's compositor parameters, as a benchmark session on
+    /// the CPU encoder bridge starts them.
+    fn restarted_session_run_params() -> crate::compositor::CompositorStartParams {
+        crate::compositor::CompositorStartParams {
+            benchmark: true,
+            target_fps: 30,
+            width: 64,
+            height: 36,
+            frame_consumer: crate::compositor::CompositorFrameConsumer::RawYuvEncoder,
+            stream_output: None,
+            source_iso_output: None,
+            caption_overlay_on_primary: false,
+            caption_overlay_on_aux: false,
+            highlight_overlay_on_primary: false,
+            highlight_overlay_on_aux: false,
+            buddy_overlay_on_primary: false,
+            buddy_overlay_on_aux: false,
+            chat_overlay_on_primary: false,
+            chat_overlay_on_aux: false,
+            replay_only: false,
+            highlight_overlay_on_program: false,
+            buddy_overlay_on_program: false,
+            chat_overlay_on_program: false,
+        }
+    }
+
+    /// A live Preview drawing from its own run; that run's id.
+    async fn a_live_preview(state: &AppState) -> String {
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 1.0,
+                    ..Default::default()
+                },
+                target_fps: 30,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if crate::compositor::compositor_latest_frame_evidence(state)
+                    .await
+                    .is_some()
+                    && let Some(run_id) = crate::compositor::compositor_status(state).await.run_id
+                {
+                    return run_id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Preview draws from its run")
+    }
+
+    /// Waits for the Preview to draw from a run of its own, not `not_run`.
+    async fn the_preview_draws_again(
+        state: &AppState,
+        not_run: &str,
+    ) -> std::result::Result<crate::protocol::CompositorStatus, String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = crate::compositor::compositor_status(state).await;
+                if status.run_id.is_some()
+                    && status.run_id.as_deref() != Some(not_run)
+                    && status.frame_pipeline.consumer.as_deref() == Some("native-preview")
+                {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!("the Preview never drew from a run of its own (the session's was {not_run})")
+        })
+    }
+
+    async fn tear_down_the_preview(state: &AppState) {
+        crate::preview_surface::destroy_preview_surface(state)
+            .await
+            .expect("preview surface lifecycle available");
+        crate::compositor::stop_compositor(state).await;
+    }
+
+    /// Reads at once, without yielding to this runtime, so a task a guard's
+    /// Drop spawned cannot run in between. The render loop locks the
+    /// compositor from its own thread every frame, so a busy lock is tried
+    /// again rather than taken for a miss.
+    fn read_without_yielding<T, F: std::future::Future<Output = T>>(read: impl Fn() -> F) -> T {
+        use futures_util::FutureExt;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = tokio::task::unconstrained(read()).now_or_never() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "the compositor stayed locked");
+            std::thread::yield_now();
+        }
+    }
+
+    fn capture_arm_params() -> crate::compositor::CompositorArmParams {
+        crate::compositor::CompositorArmParams {
+            benchmark: false,
+            target_fps: 30,
+            lease: crate::compositor::CompositorLeaseKind::Capture,
+            width: 640,
+            height: 360,
+            frame_consumer: crate::compositor::CompositorFrameConsumer::VideoToolboxEncoder,
+            replay_only: false,
+            caption_overlay_on_primary: false,
+            caption_overlay_on_aux: false,
+            highlight_overlay_on_primary: false,
+            highlight_overlay_on_aux: false,
+            buddy_overlay_on_primary: false,
+            buddy_overlay_on_aux: false,
+            chat_overlay_on_primary: false,
+            chat_overlay_on_aux: false,
+            highlight_overlay_on_program: false,
+            buddy_overlay_on_program: false,
+            chat_overlay_on_program: false,
+        }
+    }
+
+    /// What a start takes for its legs: a run of its own (the restart path)
+    /// or the live Preview's run, armed in place.
+    #[derive(Clone, Copy)]
+    enum StartTakes {
+        ItsOwnRun,
+        ThePreviewRun,
+    }
+
+    /// `start_session_with_timeline` in small: the capture permit first, held
+    /// to the end of the start as `capture_permit` is, then the compositor
+    /// into the slot `start_session` owns, then a later fallible step (the
+    /// camera cadence preflight, a FIFO, the muxer) fails. With `hang`, the
+    /// start waits there instead, to be cancelled.
+    async fn a_start_that_takes_the_compositor(
+        state: &AppState,
+        starting: &mut StartingSessionCompositor,
+        takes: StartTakes,
+        hang: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
+        let _capture_permit = state.ffmpeg_work.begin_capture_when_available().await;
+        match takes {
+            StartTakes::ItsOwnRun => {
+                let started = crate::compositor::start_synthetic_compositor(
+                    state.clone(),
+                    restarted_session_run_params(),
+                )
+                .await;
+                starting.restarted_run = started
+                    .run_id
+                    .map(|run_id| RestartedCompositorRunGuard::new(state.clone(), run_id));
+            }
+            StartTakes::ThePreviewRun => {
+                crate::compositor::arm_compositor_for_capture(
+                    state,
+                    "session-refused",
+                    capture_arm_params(),
+                )
+                .await
+                .expect("the Preview's run arms in place");
+                starting.capture_lease = Some(CompositorCaptureLeaseGuard::new(
+                    state.clone(),
+                    "session-refused".to_string(),
+                ));
+            }
+        }
+        if let Some(taken) = hang {
+            let _ = taken.send(());
+            std::future::pending::<()>().await;
+        }
+        bail!("a later start step failed");
+    }
+
+    /// W201 with #3034: a start refused after it started its own compositor
+    /// run never reaches `monitor_session`. `start_session` stops the run
+    /// before it answers the refusal, and only once the start has unwound and
+    /// let go of its capture permit: a Preview reconciled while a capture
+    /// still holds it retires its run instead of starting one, and nothing
+    /// reconciles it again when the permit goes.
+    #[tokio::test]
+    async fn a_refused_start_stops_its_run_before_it_answers() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let mut starting = StartingSessionCompositor::default();
+        let result =
+            a_start_that_takes_the_compositor(&state, &mut starting, StartTakes::ItsOwnRun, None)
+                .await;
+        let session_run = starting
+            .restarted_run
+            .as_ref()
+            .map(|run| run.run_id.clone())
+            .expect("the start's own run");
+        assert_ne!(session_run, preview_run);
+        result.expect_err("the start is refused");
+        starting.give_back_after_refused_start(&state).await;
+        let answered = read_without_yielding(|| crate::compositor::compositor_status(&state));
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        assert_ne!(
+            answered.run_id.as_deref(),
+            Some(session_run.as_str()),
+            "the run is stopped before the refusal is answered"
+        );
+        preview.expect("the Preview starts its own run again");
+    }
+
+    /// W201: a cancelled start (the performance check's rung timeout drops
+    /// `start_session`) never answers a refusal. Its start future, and the
+    /// capture permit in it, drop before the slot `start_session` owns, whose
+    /// guard then stops the run.
+    #[tokio::test]
+    async fn a_cancelled_start_stops_its_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let (taken, restarted) = tokio::sync::oneshot::channel();
+        let start_state = state.clone();
+        let mut start = Box::pin(async move {
+            let mut starting = StartingSessionCompositor::default();
+            let result = a_start_that_takes_the_compositor(
+                &start_state,
+                &mut starting,
+                StartTakes::ItsOwnRun,
+                Some(taken),
+            )
+            .await;
+            if result.is_err() {
+                starting.give_back_after_refused_start(&start_state).await;
+            }
+        });
+        tokio::select! {
+            () = &mut start => panic!("the start waits after its restart"),
+            restarted = restarted => restarted.expect("the start restarted the compositor"),
+        }
+        let session_run = crate::compositor::compositor_status(&state)
+            .await
+            .run_id
+            .expect("the start's own run");
+        assert_ne!(session_run, preview_run);
+        drop(start);
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        preview.expect("the cancelled start's run is stopped and the Preview draws again");
+    }
+
+    /// Refuses a start that took the compositor, then cancels its give-back
+    /// midway: the compositor lifecycle lock is held so the stop or the
+    /// release waits on it, the give-back's future is dropped there, and the
+    /// slot it emptied drops with it. The lock is free again on return. The
+    /// run the start held.
+    async fn cancel_the_give_back_midway(state: &AppState, takes: StartTakes) -> String {
+        let mut starting = StartingSessionCompositor::default();
+        a_start_that_takes_the_compositor(state, &mut starting, takes, None)
+            .await
+            .expect_err("the start is refused");
+        let session_run = crate::compositor::compositor_status(state)
+            .await
+            .run_id
+            .expect("the start holds a run");
+        let lifecycle = state.compositor_lifecycle.lock().await;
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            starting.give_back_after_refused_start(state),
+        )
+        .await
+        .expect_err("the give-back waits on the compositor");
+        drop(starting);
+        drop(lifecycle);
+        session_run
+    }
+
+    /// W209 (#3033 follow-up): a start cancelled during its give-back, after
+    /// the refusal, still stops its own run and the Preview draws again. The
+    /// slot's guards were already taken, so their Drop cannot be the
+    /// backstop: the stop runs on a task the cancel does not drop.
+    #[tokio::test]
+    async fn a_start_cancelled_during_its_give_back_still_stops_its_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let session_run = cancel_the_give_back_midway(&state, StartTakes::ItsOwnRun).await;
+        assert_ne!(session_run, preview_run);
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        preview.expect("the cancelled give-back still stops the run and the Preview draws again");
+    }
+
+    /// W209: the same cancel while the start gives back the Preview's armed
+    /// run still releases the lease, and the run draws for the Preview again.
+    #[tokio::test]
+    async fn a_start_cancelled_during_its_give_back_still_releases_the_preview_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let session_run = cancel_the_give_back_midway(&state, StartTakes::ThePreviewRun).await;
+        assert_eq!(session_run, preview_run);
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            while crate::compositor::compositor_capture_lease_run_id(&state)
+                .await
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+
+        released.expect("the cancelled give-back still releases the lease");
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// W201: a start refused after it armed the Preview's run in place gives
+    /// the run back before it answers, once its capture permit is gone (the
+    /// same order as its own run's stop).
+    #[tokio::test]
+    async fn a_refused_start_gives_back_the_armed_preview_run_before_it_answers() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let mut starting = StartingSessionCompositor::default();
+        a_start_that_takes_the_compositor(&state, &mut starting, StartTakes::ThePreviewRun, None)
+            .await
+            .expect_err("the start is refused");
+        starting.give_back_after_refused_start(&state).await;
+        let leased =
+            read_without_yielding(|| crate::compositor::compositor_capture_lease_run_id(&state));
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+
+        assert_eq!(
+            leased, None,
+            "the lease is released before the refusal is answered"
+        );
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// #3034: the guard stops only its own run. Once a newer run is current
+    /// (a Preview that restarted, the next session), neither its stop nor its
+    /// Drop touches it.
+    #[tokio::test]
+    async fn a_stale_restarted_run_never_stops_a_newer_one() {
+        let state = test_state();
+        let stale = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            restarted_session_run_params(),
+        )
+        .await
+        .run_id
+        .expect("the start's own run");
+        let newer = crate::compositor::start_synthetic_compositor(
+            state.clone(),
+            restarted_session_run_params(),
+        )
+        .await
+        .run_id
+        .expect("a newer run");
+        assert_ne!(stale, newer);
+
+        let stopped = RestartedCompositorRunGuard::new(state.clone(), stale.clone())
+            .stop()
+            .await;
+        let after_stop = crate::compositor::compositor_status(&state).await.run_id;
+        drop(RestartedCompositorRunGuard::new(state.clone(), stale));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after_drop = crate::compositor::compositor_status(&state).await.run_id;
+        crate::compositor::stop_compositor(&state).await;
+
+        assert!(!stopped, "a stale id stops nothing");
+        assert_eq!(after_stop.as_deref(), Some(newer.as_str()));
+        assert_eq!(after_drop.as_deref(), Some(newer.as_str()));
+    }
+
+    /// W201: a session that armed the Preview's run in place gives it back
+    /// before its teardown returns. A lease left to the guard's Drop (what
+    /// the Windows teardown did) is still held at that point: its release is
+    /// a detached task that runs some time later.
+    #[tokio::test]
+    async fn the_teardown_returns_an_armed_preview_run_before_it_returns() {
+        use crate::compositor::{arm_compositor_for_capture, compositor_capture_lease_run_id};
+
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+        let arm = || arm_compositor_for_capture(&state, "session-teardown", capture_arm_params());
+        let lease_held =
+            || read_without_yielding(|| compositor_capture_lease_run_id(&state)).is_some();
+
+        // Left to Drop: the release has not run when the teardown returns.
+        // Capture admission is held for the take and ends with it, as
+        // `drop(active)` ends it before the teardown gives the run back.
+        let capture = state.ffmpeg_work.begin_capture_when_available().await;
+        arm().await.expect("the Preview's run arms in place");
+        drop(capture);
+        drop(CompositorCaptureLeaseGuard::new(
+            state.clone(),
+            "session-teardown".to_string(),
+        ));
+        assert!(
+            lease_held(),
+            "a dropped lease is released by a detached task, after the teardown"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while compositor_capture_lease_run_id(&state).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the detached release runs eventually");
+
+        // Awaited: the run is the Preview's again when the teardown returns.
+        let capture = state.ffmpeg_work.begin_capture_when_available().await;
+        arm().await.expect("the Preview's run arms in place again");
+        drop(capture);
+        return_session_compositor(
+            Some(CompositorCaptureLeaseGuard::new(
+                state.clone(),
+                "session-teardown".to_string(),
+            )),
+            None,
+        )
+        .await;
+        let released = !lease_held();
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+        assert!(released, "the teardown released the lease");
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
+    }
+
+    /// Issue #2974: the Preview's compositor stops before a D3D11 session's
+    /// diagnostics start from zero, or one of its two-second writes can leave
+    /// the Preview's CPU frame count in the session's stats. The test holds
+    /// the diagnostics lock, so the reset cannot run, and the compositor
+    /// stops all the same; with the reset first it would still be running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_d3d11_session_stops_the_preview_compositor_before_its_diagnostics_start() {
+        let state = test_state();
+        crate::preview_surface::create_preview_surface(
+            state.clone(),
+            crate::protocol::PreviewSurfaceCreateParams {
+                bounds: crate::protocol::PreviewSurfaceBounds {
+                    screen_x: 100.0,
+                    screen_y: 120.0,
+                    width: 640.0,
+                    height: 360.0,
+                    scale_factor: 2.0,
+                    screen_height: Some(1080.0),
+                    ..Default::default()
+                },
+                target_fps: 60,
+                source: crate::protocol::PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        assert!(
+            crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .is_some(),
+            "the live Preview runs a compositor"
+        );
+
+        let held_diagnostics = state.diagnostics.lock().await;
+        let initial = starting_diagnostics("session-2974", 30, "record");
+        let start = tokio::spawn({
+            let state = state.clone();
+            let initial = initial.clone();
+            async move {
+                suspend_preview_compositor_then_reset_session_diagnostics(
+                    &state,
+                    Some(51),
+                    &initial,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crate::compositor::compositor_status(&state)
+                .await
+                .run_id
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Preview's compositor stops while the diagnostics reset still waits");
+        assert!(
+            !start.is_finished(),
+            "the reset waits for the diagnostics lock"
+        );
+        assert_eq!(held_diagnostics.session_id, None);
+        drop(held_diagnostics);
+
+        let suspension = tokio::time::timeout(Duration::from_secs(10), start)
+            .await
+            .expect("the reset runs once the lock is free")
+            .expect("start task joined")
+            .expect("a live Preview owns a suspendable compositor");
+        {
+            let diagnostics = state.diagnostics.lock().await;
+            assert_eq!(diagnostics.session_id.as_deref(), Some("session-2974"));
+            assert_eq!(diagnostics.compositor_cpu_frames, 0);
+            assert_eq!(diagnostics.compositor_cpu_fallback_frames, 0);
+        }
+        suspension.restore().await;
+        crate::preview_surface::destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
     /// Plan 221 Q7 ("warn while only recording: not in v1"): a record-only
     /// session's facts never start a watch, so its once-a-second tick runs
     /// no check, takes no cloud lock and reads no database. The same stub
@@ -37915,13 +39599,15 @@ mod tests {
         let mut events = state.events.subscribe();
         let warm_open = state.warm_microphone.hold_open_for_test();
         let start_state = state.clone();
+        // The timeouts only catch a hang: the full `-j 1` suite on a loaded
+        // machine once took over 2 s here.
         // Invalid output keeps this ownership test independent of hardware,
         // but validation occurs after the real warm-open/publication boundary.
         let start =
             tokio::spawn(
                 async move { start_session(start_state, base_params(false, false)).await },
             );
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(30), async {
             while state.capture_interruption.capture_admission_is_idle() {
                 tokio::task::yield_now().await;
             }
@@ -37941,14 +39627,14 @@ mod tests {
         );
         drop(warm_open);
         assert!(
-            timeout(Duration::from_secs(2), start)
+            timeout(Duration::from_secs(30), start)
                 .await
                 .unwrap()
                 .unwrap()
                 .is_err()
         );
         assert!(matches!(
-            timeout(Duration::from_secs(2), stop)
+            timeout(Duration::from_secs(30), stop)
                 .await
                 .unwrap()
                 .unwrap()
@@ -38710,7 +40396,7 @@ mod tests {
             stop_intent_sender: None,
             stop_requested: false,
             compositor_capture_lease: None,
-            restarted_compositor_run_id: None,
+            restarted_compositor_run: None,
             ffmpeg_progress: FfmpegProgressBeacon::default(),
         }
     }
@@ -44276,11 +45962,17 @@ mod tests {
             "-re"
         ));
         // The software arms (libopenh264) stamp frames with setparams; the
-        // hardware arms do not. The expectation follows the platform's real
-        // encoder table, which is Macos here, OpenH264 on Windows and on the
-        // Linux CI job.
+        // hardware arms do not. Linux raw-YUV omits `fps=` (issue #984). The
+        // expectation follows the platform's real encoder table, which is
+        // Macos here, OpenH264 on Windows and on the Linux CI job.
         let expected_filter = match current_ffmpeg_h264_platform().expect("platform encoder") {
-            FfmpegH264Platform::LinuxSoftware | FfmpegH264Platform::WindowsSoftware => {
+            FfmpegH264Platform::LinuxSoftware => {
+                "[0:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_main]"
+            }
+            FfmpegH264Platform::LinuxVaapi => {
+                "[0:v]setpts=PTS-STARTPTS,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=nv12,hwupload[v_main]"
+            }
+            FfmpegH264Platform::WindowsSoftware => {
                 "[0:v]setpts=PTS-STARTPTS,fps=30,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_main]"
             }
             _ => "[0:v]setpts=PTS-STARTPTS,fps=30[v_main]",
@@ -44318,15 +46010,14 @@ mod tests {
         };
         const STAMP: &str =
             "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
-        for platform in [
-            FfmpegH264Platform::LinuxSoftware,
-            FfmpegH264Platform::WindowsSoftware,
-        ] {
-            assert_eq!(
-                filter_for(platform),
-                format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP}[v_main]")
-            );
-        }
+        assert_eq!(
+            filter_for(FfmpegH264Platform::LinuxSoftware),
+            format!("[0:v]setpts=PTS-STARTPTS,{STAMP}[v_main]")
+        );
+        assert_eq!(
+            filter_for(FfmpegH264Platform::WindowsSoftware),
+            format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP}[v_main]")
+        );
         for platform in [
             FfmpegH264Platform::Macos,
             FfmpegH264Platform::WindowsHardware,
@@ -44339,8 +46030,59 @@ mod tests {
         // The VAAPI arm stamps BEFORE the upload (Plan 0002).
         assert_eq!(
             filter_for(FfmpegH264Platform::LinuxVaapi),
-            format!("[0:v]setpts=PTS-STARTPTS,fps=30,{STAMP},format=nv12,hwupload[v_main]")
+            format!("[0:v]setpts=PTS-STARTPTS,{STAMP},format=nv12,hwupload[v_main]")
         );
+    }
+
+    #[test]
+    fn linux_raw_yuv_bridge_filter_omits_fps_fill_and_splits_for_replay() {
+        let video = VideoSettings {
+            preset: VideoPreset::Tutorial1080p30,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_kbps: 8000,
+        };
+        const STAMP: &str =
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        let cases = [
+            (
+                FfmpegH264Platform::LinuxSoftware,
+                format!("[0:v]setpts=PTS-STARTPTS,{STAMP}[v_main]"),
+            ),
+            (
+                FfmpegH264Platform::LinuxVaapi,
+                format!("[0:v]setpts=PTS-STARTPTS,{STAMP},format=nv12,hwupload[v_main]"),
+            ),
+        ];
+        for (platform, expected) in cases {
+            let filter = bridge_recording_video_filter_for_encoder(
+                0,
+                &video,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            );
+            assert_eq!(filter, expected);
+            assert!(filter.contains("setpts=PTS-STARTPTS"));
+            assert!(!filter.contains("fps="));
+            assert!(filter.contains(STAMP));
+            if platform == FfmpegH264Platform::LinuxVaapi {
+                assert!(filter.contains("format=nv12,hwupload"));
+            }
+            let split = crate::replay_buffer::split_video_filter_for_replay(&filter)
+                .expect("Linux raw-YUV filter must stay compatible with the replay split");
+            assert_eq!(
+                split,
+                format!(
+                    "{};[v_replay_src]split=2[v_main][v_replay]",
+                    filter.replacen("[v_main]", "[v_replay_src]", 1)
+                )
+            );
+            assert!(split.contains("setpts=PTS-STARTPTS"));
+            assert!(!split.contains("fps="));
+            assert!(split.contains(STAMP));
+            assert!(split.contains("[v_main]"));
+            assert!(split.contains("[v_replay]"));
+        }
     }
 
     #[test]
@@ -46704,6 +48446,138 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .iter()
                 .any(|event| event.code == "recording-camera-cadence-degraded"),
             "proceeding on a jittery camera must leave a warning in the session record"
+        );
+    }
+
+    /// The barrier's health event codes for an SRT Camera session whose
+    /// diagnostics stay pinned at these values.
+    async fn srt_camera_cadence_codes(
+        sample_pts_gap_p95_ms: f64,
+        capture_gap_p95_ms: f64,
+        frame_age_ms: u64,
+        source_fps: f64,
+    ) -> Vec<String> {
+        let state = test_state();
+        // Background samplers recompute camera diagnostics from the (absent)
+        // session; pin the snapshot for the whole run.
+        let pin_state = state.clone();
+        let pin = tokio::spawn(async move {
+            loop {
+                {
+                    let mut diagnostics = pin_state.diagnostics.lock().await;
+                    diagnostics.preview_camera_sample_pts_gap_p95_ms = Some(sample_pts_gap_p95_ms);
+                    diagnostics.preview_camera_capture_gap_p95_ms = Some(capture_gap_p95_ms);
+                    diagnostics.preview_camera_frame_age_ms = Some(frame_age_ms);
+                    diagnostics.preview_camera_source_fps = Some(source_fps);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let requirements = CompositorStartupSourceRequirements {
+            require_real_source: true,
+            require_camera_source: true,
+            require_screen_source: false,
+        };
+        let sources = crate::protocol::SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: Some(crate::srt_camera::SRT_CAMERA_ID.to_string()),
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let restart = crate::protocol::PreviewCameraStartParams {
+            sources: sources.clone(),
+            layout: crate::protocol::default_layout_settings(),
+            video: default_video_settings(),
+            ffmpeg_path: None,
+        };
+        state
+            .database
+            .create_completed_session(
+                &crate::storage::NewSession {
+                    id: "session-srt".to_string(),
+                    title: "session-srt".to_string(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".to_string(),
+                    output_path: None,
+                    container: None,
+                    stream_preset: None,
+                    sources,
+                    layout: crate::protocol::default_layout_settings(),
+                    output: OutputSettings {
+                        keep_original_mkv: false,
+                        separate_source_recordings: None,
+                        record_enabled: true,
+                        stream_enabled: false,
+                        output_directory: None,
+                        ffmpeg_path: None,
+                        video: default_video_settings(),
+                        rtmp: RtmpSettings {
+                            preset: RtmpPreset::YouTube,
+                            server_url: "rtmp://a.rtmp.youtube.com/live2".to_string(),
+                            stream_key: "abc123".to_string(),
+                        },
+                    },
+                },
+                &chrono::Utc::now().to_rfc3339(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let result = await_recording_camera_cadence_ready(
+            &state,
+            "session-srt",
+            30,
+            requirements,
+            Some(restart),
+        )
+        .await;
+        pin.abort();
+        assert!(result.is_ok(), "{result:?}");
+        state
+            .database
+            .list_health_events("session-srt")
+            .unwrap()
+            .into_iter()
+            .map(|event| event.code)
+            .collect()
+    }
+
+    // Plan 255 D6: a 60 fps sender into a 30 fps session is the lowest delay
+    // setup, not a mismatch.
+    #[tokio::test(start_paused = true)]
+    async fn cadence_barrier_never_warns_of_a_mismatch_for_the_srt_camera() {
+        let codes = srt_camera_cadence_codes(17.0, 17.0, 10, 60.0).await;
+        assert!(
+            codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-ready"),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.iter().any(|code| code == "camera-cadence-mismatch"),
+            "{codes:?}"
+        );
+    }
+
+    // Plan 255 D7: a jittery SRT Camera records with a warning, and is never
+    // restarted: a restart would close the port under its sender.
+    #[tokio::test(start_paused = true)]
+    async fn cadence_barrier_never_restarts_the_srt_camera() {
+        let codes = srt_camera_cadence_codes(192.4, 193.8, 123, 23.96).await;
+        assert!(
+            codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-degraded"),
+            "{codes:?}"
+        );
+        assert!(
+            !codes
+                .iter()
+                .any(|code| code == "recording-camera-cadence-restart"),
+            "{codes:?}"
         );
     }
 
@@ -49581,7 +51455,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             stop_intent_sender: Some(stop_intent_sender),
             stop_requested: false,
             compositor_capture_lease: None,
-            restarted_compositor_run_id: None,
+            restarted_compositor_run: None,
             ffmpeg_progress: FfmpegProgressBeacon::default(),
         });
 

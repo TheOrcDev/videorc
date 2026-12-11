@@ -171,9 +171,7 @@ impl PageMemory {
 /// owns no recording/live transport. Explicit start/stop requests still lock
 /// setup while the backend's status catches up.
 pub fn session_locks_setup(session: &crate::studio::SessionView) -> bool {
-    (session.phase.is_active() && !crate::studio::session::session_is_replay_only(&session.status))
-        || session.start_pending
-        || session.stop_pending
+    session.is_session_active()
 }
 
 /// What the page reads besides its memory.
@@ -398,6 +396,16 @@ fn idle_badge(target: &Target, account: Option<&PlatformAccount>) -> Option<(Ton
     }
     (target.enabled && destination_setup(target, account) != Setup::Ready)
         .then(|| (Tone::Warning, copy::NEEDS_SETUP.to_string()))
+}
+
+/// `SignInPending` for a wait that still belongs to the account as it is
+/// now (`from`), as the Destinations cards and first run's rows show it.
+pub fn pending_view(
+    wait: Option<&SignInWait>,
+    from: &str,
+    platform_name: &str,
+) -> Option<PendingView> {
+    pending(wait, from, platform_name)
 }
 
 fn pending(wait: Option<&SignInWait>, from: &str, platform_name: &str) -> Option<PendingView> {

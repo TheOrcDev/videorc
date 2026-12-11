@@ -4,15 +4,10 @@
 //! itself, outside Slint's redraw.
 //!
 //! - **Wayland:** a `wl_subsurface` of the host window's own `wl_surface`,
-//!   fed by a `wl_shm` pool of the presenter's own: three buffers of the
-//!   frame's size in a memory file of its own. A frame is a copy of the
-//!   leased slot into a buffer the compositor has released, then `attach` +
-//!   `damage` + `commit`; the ring's lease goes back once the copy is done.
-//!   Wayland allows reusing a buffer only after its `release`, and no
-//!   deadline stands in for that: a pool over the ring itself would either
-//!   hold the ring's one reader lease until the compositor lets go (some
-//!   keep a buffer until the next one replaces it) or let the writer
-//!   overwrite pixels the compositor still reads. Viewporter scales the
+//!   fed by a `wl_shm` pool over the ring's memory file. The presenter pins
+//!   each slot before the reader's lease goes back and keeps it pinned until
+//!   the compositor releases it and it no longer holds the last picture.
+//!   This lets a hidden child remap with its last frame. Viewporter scales the
 //!   buffer to the slot on the compositor's side; the subsurface follows the
 //!   slot through `set_position` (applied with the parent's commit, the same
 //!   frame the UI lays the slot out) and `set_destination`.
@@ -154,6 +149,29 @@ pub struct Placement {
     pub scale: f64,
 }
 
+impl Placement {
+    fn wayland_rect(self) -> Option<(i32, i32, i32, i32)> {
+        let rect = self.rect;
+        rect.is_non_empty().then(|| {
+            (
+                rect.x.round() as i32,
+                rect.y.round() as i32,
+                rect.width.round().max(1.0) as i32,
+                rect.height.round().max(1.0) as i32,
+            )
+        })
+    }
+
+    fn wayland_rect_to_apply(
+        self,
+        previous: Option<(i32, i32, i32, i32)>,
+        force: bool,
+    ) -> Option<(i32, i32, i32, i32)> {
+        self.wayland_rect()
+            .filter(|rect| force || previous != Some(*rect))
+    }
+}
+
 /// The ring the reader has mapped, for the presenter's own view of it: a
 /// duplicate of the memory file's descriptor (valid while this lives,
 /// whatever the backend does with its own) and the layout.
@@ -170,7 +188,10 @@ enum Command {
         frame_id: u64,
         reply: Sender<PresentReport>,
     },
-    Place(Placement),
+    Place {
+        placement: Placement,
+        force: bool,
+    },
     Hidden(bool),
     /// The Scene editor's chrome over the video ([`crate::chrome`]):
     /// Wayland shows it in a subsurface of its own above the video's; X11
@@ -178,7 +199,106 @@ enum Command {
     /// canvas falls back to the schematic there, by name). `None` takes it
     /// down.
     Chrome(Option<crate::chrome::ChromeScene>),
+    /// Where to say whether the compositor still shows the child
+    /// ([`Occlusion`]): Wayland only; X11 ignores it.
+    Occlusion(tokio::sync::watch::Sender<bool>),
     Quit,
+}
+
+/// How often a presented frame asks the compositor for a frame callback:
+/// a probe, not every frame (the display is winit's, and each event wakes
+/// its loop too).
+const OCCLUSION_PROBE_EVERY: Duration = Duration::from_millis(250);
+
+/// How long a probe may go unanswered before the child counts as hidden:
+/// the compositor stopped showing it (another workspace, minimized, fully
+/// covered). The element's feed then rests; the probe's answer, when the
+/// child shows again, brings it back.
+const OCCLUDED_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether the compositor still shows the child, from frame callbacks
+/// (Wayland). Pure bookkeeping: the thread asks [`Self::probe`] before each
+/// commit of a frame, hands [`Self::answered`] the callbacks that come
+/// back, calls [`Self::check`] as it goes round, and [`Self::reset`] when
+/// the child is unmapped (an unmapped surface's callback never comes).
+#[derive(Default)]
+struct Occlusion {
+    /// The element's flag; `None` while nobody listens.
+    tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// The probe in flight's number: a callback of an older one is stale.
+    seq: u64,
+    pending_since: Option<Instant>,
+    last_probe: Option<Instant>,
+    /// A probe came back since the child was last mapped: callbacks work
+    /// here, so a silence means something. Never judged before.
+    confirmed: bool,
+    occluded: bool,
+}
+
+impl Occlusion {
+    fn listen(&mut self, tx: tokio::sync::watch::Sender<bool>) {
+        tx.send_replace(self.occluded);
+        self.tx = Some(tx);
+    }
+
+    fn publish(&mut self, occluded: bool) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occluded = occluded;
+        if let Some(tx) = self.tx.as_ref() {
+            tx.send_replace(occluded);
+        }
+    }
+
+    /// A frame is about to be committed: the number of the callback to ask
+    /// for with it, or none (one is in flight, or the last went out lately).
+    fn probe(&mut self, now: Instant) -> Option<u64> {
+        if self.pending_since.is_some()
+            || self
+                .last_probe
+                .is_some_and(|at| now.saturating_duration_since(at) < OCCLUSION_PROBE_EVERY)
+        {
+            return None;
+        }
+        self.seq += 1;
+        self.pending_since = Some(now);
+        self.last_probe = Some(now);
+        Some(self.seq)
+    }
+
+    /// The compositor answered probe `seq`: it shows the child.
+    fn answered(&mut self, seq: u64) {
+        if seq != self.seq {
+            return;
+        }
+        self.pending_since = None;
+        self.confirmed = true;
+        self.publish(false);
+    }
+
+    /// A probe unanswered for [`OCCLUDED_AFTER`] hides the child.
+    fn check(&mut self, now: Instant) {
+        if self.confirmed
+            && self
+                .pending_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= OCCLUDED_AFTER)
+        {
+            self.publish(true);
+        }
+    }
+
+    /// The child was unmapped (or its buffer taken down): no callback comes
+    /// for it, so the probe in flight is forgotten and nothing is judged
+    /// until one comes back again. Not hidden by the compositor: the host's
+    /// own hide (or the ring's change) says why nothing shows.
+    fn reset(&mut self) {
+        self.seq += 1;
+        self.pending_since = None;
+        self.last_probe = None;
+        self.confirmed = false;
+        self.publish(false);
+    }
 }
 
 /// A pipe the client rings so the thread's poll wakes for a command.
@@ -270,9 +390,8 @@ impl PresenterClient {
         self.send(Command::Ring(ring));
     }
 
-    /// Hands a leased slot to the thread. The receiver yields once the slot
-    /// is no longer read (copied into a buffer of the presenter's own), so
-    /// the lease may go back as soon as the report arrives, and not before.
+    /// Hands a leased slot to the thread. The lease may go back once the
+    /// report arrives: display pins protect any pixels still in use.
     pub fn present(&self, slot: u32, frame_id: u64) -> Receiver<PresentReport> {
         let (reply, receiver) = mpsc::channel();
         self.send(Command::Present {
@@ -461,15 +580,25 @@ impl Presenter {
         if self.placement == Some(placement) {
             return false;
         }
-        self.placement = Some(placement);
-        self.client.send(Command::Place(placement));
+        let previous = self.placement.replace(placement);
+        if self.client.backing != Backing::WaylandSubsurface
+            || previous.is_none_or(|previous| previous.wayland_rect() != placement.wayland_rect())
+        {
+            self.client.send(Command::Place {
+                placement,
+                force: false,
+            });
+        }
         true
     }
 
     /// The child again where it is (`present-kick`).
     pub fn reapply_placement(&self) {
         if let Some(placement) = self.placement {
-            self.client.send(Command::Place(placement));
+            self.client.send(Command::Place {
+                placement,
+                force: true,
+            });
         }
     }
 
@@ -478,7 +607,7 @@ impl Presenter {
     }
 
     /// Hidden: the child shows nothing (the host's decision: a sheet over
-    /// the slot, the Preview in another window); shown: the next frame.
+    /// the slot, the Preview in another window); shown: restore the picture.
     pub fn set_hidden(&mut self, hidden: bool) {
         if self.hidden == hidden {
             return;
@@ -489,6 +618,12 @@ impl Presenter {
 
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Says on `tx` whether the compositor still shows the child (Wayland's
+    /// frame callbacks, [`Occlusion`]); X11 never says it is hidden.
+    pub fn watch_occlusion(&self, tx: tokio::sync::watch::Sender<bool>) {
+        self.client.send(Command::Occlusion(tx));
     }
 
     /// Whether this backing can show the Scene editor's chrome over the
@@ -676,6 +811,7 @@ mod wayland {
     use wayland_client::backend::{Backend, ObjectId};
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+    use wayland_client::protocol::wl_callback::{self, WlCallback};
     use wayland_client::protocol::wl_compositor::WlCompositor;
     use wayland_client::protocol::wl_region::WlRegion;
     use wayland_client::protocol::wl_registry::WlRegistry;
@@ -689,33 +825,75 @@ mod wayland {
     use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use std::os::fd::AsFd;
-    use std::sync::Arc;
     use std::sync::mpsc::TryRecvError;
 
     use videorc_preview_ring::RingSlotPins;
 
     use super::{
-        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Placement,
-        RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory, poll_readable,
-        report,
+        ChildSurfaceMapping, Command, Doorbell, IDLE_POLL, Mapped, NativeHandles, Occlusion,
+        Placement, RELEASE_WAIT, RingMapping, Stacking, SurfaceMappingAction, own_memory,
+        poll_readable, report,
     };
     use crate::chrome::ChromeScene;
 
-    /// The dispatch state: which ring slots the compositor has given back
-    /// (zero-copy over the ring's memfd, pinned via [`RingSlotPins`] until
-    /// `wl_buffer.release`).
+    /// The dispatch state: ring slots stay pinned while the compositor uses
+    /// them or while they hold the last picture for a remap.
+    #[derive(Default)]
     struct State {
-        ring_generation: u64,
-        released: Vec<bool>,
-        pins: Option<Arc<RingSlotPins>>,
+        pool_id: u64,
+        in_flight: Vec<usize>,
+        last_attached: Option<usize>,
+        remap_buffers: Vec<WlBuffer>,
+        pins: Option<RingSlotPins>,
         /// The chrome's own buffers, likewise.
         chrome_released: Vec<bool>,
+        /// The last occlusion probe the compositor answered ([`Occlusion`]).
+        probe_answered: Option<u64>,
     }
 
-    /// A video buffer's ring generation and slot index so a late release from a
-    /// retired ring never unpins a slot in the new ring.
+    impl State {
+        fn release_slot(&mut self, slot: usize) {
+            self.in_flight[slot] -= 1;
+            self.unpin_if_unused(slot);
+        }
+
+        fn unpin_if_unused(&self, slot: usize) {
+            if self.last_attached != Some(slot)
+                && self.in_flight.get(slot) == Some(&0)
+                && let Some(pins) = &self.pins
+            {
+                pins.unpin(slot as u32);
+            }
+        }
+
+        fn clear_remap_buffers(&mut self) {
+            for buffer in self.remap_buffers.drain(..) {
+                buffer.destroy();
+            }
+        }
+    }
+
+    /// An occlusion probe's number ([`Occlusion::probe`]).
+    struct Probe(u64);
+
+    impl Dispatch<WlCallback, Probe> for State {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            probe: &Probe,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.probe_answered = Some(probe.0);
+            }
+        }
+    }
+
+    /// Use a local pool ID because a ring can be mapped more than once.
     struct VideoBuffer {
-        generation: u64,
+        pool_id: u64,
         slot: usize,
     }
 
@@ -797,21 +975,19 @@ mod wayland {
     impl Dispatch<WlBuffer, VideoBuffer> for State {
         fn event(
             state: &mut Self,
-            _: &WlBuffer,
+            proxy: &WlBuffer,
             event: wl_buffer::Event,
             buffer: &VideoBuffer,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
             if let wl_buffer::Event::Release = event
-                && state.ring_generation == buffer.generation
+                && state.pool_id == buffer.pool_id
             {
-                if let Some(released) = state.released.get_mut(buffer.slot) {
-                    *released = true;
+                if let Some(index) = state.remap_buffers.iter().position(|remap| remap == proxy) {
+                    state.remap_buffers.swap_remove(index).destroy();
                 }
-                if let Some(pins) = state.pins.as_ref() {
-                    pins.unpin(buffer.slot as u32);
-                }
+                state.release_slot(buffer.slot);
             }
         }
     }
@@ -827,14 +1003,27 @@ mod wayland {
     delegate_noop!(State: ignore WpViewport);
 
     /// Zero-copy `wl_shm` pool mapped directly over the shared-memory ring's
-    /// memfd (one `WlBuffer` per ring slot, pinned via [`RingSlotPins`] until
-    /// `wl_buffer.release`).
+    /// memfd, with one reusable `WlBuffer` per ring slot.
     struct Pool {
         info: videorc_preview_ring::RingInfo,
-        pins: Arc<RingSlotPins>,
         _ring_fd: std::os::fd::OwnedFd,
-        _pool: WlShmPool,
+        shm_pool: WlShmPool,
         buffers: Vec<WlBuffer>,
+    }
+
+    impl Pool {
+        fn create_buffer(&self, qh: &QueueHandle<State>, pool_id: u64, slot: usize) -> WlBuffer {
+            let info = &self.info;
+            self.shm_pool.create_buffer(
+                info.slot_start(slot as u32) as i32,
+                info.width as i32,
+                info.height as i32,
+                info.stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                VideoBuffer { pool_id, slot },
+            )
+        }
     }
 
     impl Drop for Pool {
@@ -842,7 +1031,7 @@ mod wayland {
             for buffer in &self.buffers {
                 buffer.destroy();
             }
-            self._pool.destroy();
+            self.shm_pool.destroy();
         }
     }
 
@@ -856,16 +1045,16 @@ mod wayland {
         viewport: WpViewport,
         pool: Option<Pool>,
         placement: Option<Placement>,
+        applied_placement: Option<(i32, i32, i32, i32)>,
         mapping: ChildSurfaceMapping,
-        /// The own buffer last attached (it holds the last frame shown), so a
-        /// show after a hide attaches it again.
-        attached: Option<usize>,
         /// What the chrome subsurface is built from, on its first use.
         compositor: WlCompositor,
         subcompositor: WlSubcompositor,
         viewporter: WpViewporter,
         parent: WlSurface,
         chrome: Option<ChromeLayer>,
+        /// Whether the compositor still shows the child (frame callbacks).
+        occlusion: Occlusion,
     }
 
     impl Child {
@@ -914,26 +1103,31 @@ mod wayland {
             Ok(Self {
                 conn,
                 queue,
-                state: State {
-                    ring_generation: 0,
-                    released: Vec::new(),
-                    pins: None,
-                    chrome_released: Vec::new(),
-                },
+                state: State::default(),
                 shm,
                 child,
                 subsurface,
                 viewport,
                 pool: None,
                 placement: None,
+                applied_placement: None,
                 mapping: ChildSurfaceMapping::default(),
-                attached: None,
                 compositor,
                 subcompositor,
                 viewporter,
                 parent,
                 chrome: None,
+                occlusion: Occlusion::default(),
             })
+        }
+
+        /// Takes the probes the compositor answered and judges the one in
+        /// flight ([`Occlusion`]).
+        fn watch_occlusion(&mut self) {
+            if let Some(seq) = self.state.probe_answered.take() {
+                self.occlusion.answered(seq);
+            }
+            self.occlusion.check(Instant::now());
         }
 
         /// Dispatches this queue's events for up to `timeout`, waking early
@@ -975,52 +1169,41 @@ mod wayland {
         }
 
         fn set_ring(&mut self, ring: Option<RingMapping>) -> Result<(), String> {
+            self.state.pool_id += 1;
+            self.state.clear_remap_buffers();
+            self.state.in_flight.clear();
+            self.state.last_attached = None;
             self.state.pins = None;
             self.pool = None;
-            self.attached = None;
+            self.applied_placement = None;
             self.child.attach(None, 0, 0);
+            self.viewport.set_destination(-1, -1);
             self.child.commit();
+            self.occlusion.reset();
             let Some(ring) = ring else {
-                self.state.ring_generation = 0;
-                self.state.released.clear();
                 return Ok(());
             };
             let info = ring.info;
             let pool_len = i32::try_from(info.total_bytes).map_err(|_| {
                 format!("{} bytes is too large for a wl_shm pool", info.total_bytes)
             })?;
-            let pins = Arc::new(
-                RingSlotPins::map(ring.fd.as_fd(), info.slot_count)
-                    .map_err(|error| format!("mapping the ring's pin header: {error}"))?,
-            );
+            let pins = RingSlotPins::map(ring.fd.as_fd(), info.slot_count)
+                .map_err(|error| format!("mapping the ring's pin header: {error}"))?;
             let qh = self.queue.handle();
-            let pool = self.shm.create_pool(ring.fd.as_fd(), pool_len, &qh, ());
-            let buffers: Vec<WlBuffer> = (0..info.slot_count)
-                .map(|slot| {
-                    pool.create_buffer(
-                        info.slot_start(slot) as i32,
-                        info.width as i32,
-                        info.height as i32,
-                        info.stride as i32,
-                        wl_shm::Format::Argb8888,
-                        &qh,
-                        VideoBuffer {
-                            generation: info.generation,
-                            slot: slot as usize,
-                        },
-                    )
-                })
-                .collect();
-            self.state.ring_generation = info.generation;
-            self.state.released = vec![true; info.slot_count as usize];
-            self.state.pins = Some(pins.clone());
-            self.pool = Some(Pool {
+            let shm_pool = self.shm.create_pool(ring.fd.as_fd(), pool_len, &qh, ());
+            let slot_count = info.slot_count as usize;
+            let mut pool = Pool {
                 info,
-                pins,
                 _ring_fd: ring.fd,
-                _pool: pool,
-                buffers,
-            });
+                shm_pool,
+                buffers: Vec::new(),
+            };
+            pool.buffers = (0..slot_count)
+                .map(|slot| pool.create_buffer(&qh, self.state.pool_id, slot))
+                .collect();
+            self.state.in_flight = vec![0; slot_count];
+            self.state.pins = Some(pins);
+            self.pool = Some(pool);
             Ok(())
         }
 
@@ -1038,51 +1221,62 @@ mod wayland {
                 return Err(format!("slot {slot} is outside the ring"));
             }
             let index = slot as usize;
-            if self.state.released.get(index).copied() != Some(true) {
+            if self.state.in_flight[index] != 0 {
                 let deadline = Instant::now() + RELEASE_WAIT;
-                while self.state.released.get(index).copied() != Some(true)
-                    && Instant::now() < deadline
-                {
+                while self.state.in_flight[index] != 0 && Instant::now() < deadline {
                     // A rung bell would wake the poll at once and spin; the
                     // commands it announces wait in the inbox for `run`.
                     bell.drain();
                     self.dispatch_for(bell, Duration::from_millis(5))?;
                 }
             }
-            if self.state.released.get(index).copied() != Some(true) {
+            if self.state.in_flight[index] != 0 {
                 return Err(format!(
                     "the compositor still holds slot {slot} of the subsurface after {RELEASE_WAIT:?}"
                 ));
             }
-            if let Some(pool) = self.pool.as_ref() {
-                pool.pins.pin(slot);
+            if let Some(pins) = &self.state.pins {
+                pins.pin(slot);
             }
             Ok(index)
         }
 
         fn unmap_child(&mut self) {
-            self.attached = None;
+            self.applied_placement = None;
             self.child.attach(None, 0, 0);
             self.viewport.set_destination(-1, -1);
             self.child.commit();
             let _ = self.queue.flush();
+            self.occlusion.reset();
         }
 
-        fn apply_visible_placement(&self, placement: Placement) {
-            let rect = placement.rect;
-            self.subsurface
-                .set_position(rect.x.round() as i32, rect.y.round() as i32);
-            self.viewport.set_destination(
-                rect.width.round().max(1.0) as i32,
-                rect.height.round().max(1.0) as i32,
-            );
-            // The destination is the child's state and applies on its
-            // commit; the position applies with the parent's next commit
-            // (the UI's redraw of the new layout).
-            self.child.commit();
+        fn apply_visible_placement(&mut self, placement: Placement, force: bool) -> bool {
+            let Some(applied) = placement.wayland_rect_to_apply(self.applied_placement, force)
+            else {
+                return false;
+            };
+            self.applied_placement = Some(applied);
+            let (x, y, width, height) = applied;
+            // Position applies with the parent's next commit. Destination
+            // applies with the child's next buffer or placement commit.
+            self.subsurface.set_position(x, y);
+            self.viewport.set_destination(width, height);
+            true
         }
 
-        fn place(&mut self, placement: Placement) {
+        fn map_child(&mut self) {
+            if let Some(placement) = self.placement {
+                self.apply_visible_placement(placement, false);
+            }
+            // When there is no saved frame, the next Present applies the
+            // destination with its first buffer.
+            if let Some(index) = self.state.last_attached {
+                self.attach_buffer(index);
+            }
+            self.chrome_hidden(false);
+        }
+
+        fn place(&mut self, placement: Placement, force: bool) {
             self.placement = Some(placement);
             match self.mapping.set_rect(placement.rect) {
                 SurfaceMappingAction::Unmap => {
@@ -1090,12 +1284,15 @@ mod wayland {
                     self.chrome_hidden(true);
                 }
                 SurfaceMappingAction::Map => {
-                    self.apply_visible_placement(placement);
-                    self.chrome_hidden(false);
+                    self.map_child();
                 }
                 SurfaceMappingAction::None => {
                     if self.mapping.can_present() {
-                        self.apply_visible_placement(placement);
+                        if self.apply_visible_placement(placement, force)
+                            && self.state.last_attached.is_some()
+                        {
+                            self.child.commit();
+                        }
                     } else if placement.rect.is_non_empty() {
                         // Store the updated subsurface position while hidden without
                         // committing a positive viewport destination on an unmapped surface.
@@ -1115,15 +1312,28 @@ mod wayland {
                 return false;
             };
             let info = &pool.info;
-            if let Some(released) = self.state.released.get_mut(index) {
-                *released = false;
+            if self.state.in_flight[index] == 0 {
+                self.child.attach(Some(buffer), 0, 0);
+            } else {
+                // A quick remap can overtake the old buffer's release. Use
+                // another proxy for these same pinned pixels so each use
+                // has its own release event.
+                let remap = pool.create_buffer(&self.queue.handle(), self.state.pool_id, index);
+                self.child.attach(Some(&remap), 0, 0);
+                self.state.remap_buffers.push(remap);
             }
-            self.attached = Some(index);
-            self.child.attach(Some(buffer), 0, 0);
+            self.state.in_flight[index] += 1;
+            if let Some(previous) = self.state.last_attached.replace(index) {
+                self.state.unpin_if_unused(previous);
+            }
             self.child
                 .damage_buffer(0, 0, info.width as i32, info.height as i32);
-            // No frame callback: the release is the one event per frame
-            // (every event on the shared display wakes winit's loop too).
+            // The release is the one event per frame (every event on the
+            // shared display wakes winit's loop too); a frame callback goes
+            // with a frame only as an occlusion probe, a few times a second.
+            if let Some(seq) = self.occlusion.probe(Instant::now()) {
+                self.child.frame(&self.queue.handle(), Probe(seq));
+            }
             self.child.commit();
             true
         }
@@ -1148,33 +1358,23 @@ mod wayland {
                                 eprintln!("[preview] wayland presenter: {error}");
                             }
                         }
-                        Command::Place(placement) => self.place(placement),
-                        Command::Hidden(hidden) => {
-                            match self.mapping.set_hidden(hidden) {
-                                SurfaceMappingAction::Unmap => {
-                                    self.unmap_child();
+                        Command::Place { placement, force } => self.place(placement, force),
+                        Command::Hidden(hidden) => match self.mapping.set_hidden(hidden) {
+                            SurfaceMappingAction::Unmap => {
+                                self.unmap_child();
+                                self.chrome_hidden(true);
+                            }
+                            SurfaceMappingAction::Map => {
+                                self.map_child();
+                            }
+                            SurfaceMappingAction::None => {
+                                if hidden {
                                     self.chrome_hidden(true);
                                 }
-                                SurfaceMappingAction::Map => {
-                                    if let Some(placement) = self.placement {
-                                        self.apply_visible_placement(placement);
-                                    }
-                                    // When unhiding on zero-copy ring buffers, the
-                                    // previously attached ring slot may have been
-                                    // released and overwritten while hidden; the
-                                    // element kicks `cpu_frames` on show so the
-                                    // latest slot is freshly leased and pinned.
-                                    self.chrome_hidden(false);
-                                    let _ = self.queue.flush();
-                                }
-                                SurfaceMappingAction::None => {
-                                    if hidden {
-                                        self.chrome_hidden(true);
-                                    }
-                                }
                             }
-                        }
+                        },
                         Command::Chrome(scene) => self.set_chrome(scene),
+                        Command::Occlusion(tx) => self.occlusion.listen(tx),
                         Command::Present {
                             slot,
                             frame_id,
@@ -1204,13 +1404,13 @@ mod wayland {
                                 continue;
                             }
                             let slot_index = slot as usize;
-                            if self.attached == Some(slot_index)
-                                && self.state.released.get(slot_index).copied() == Some(false)
+                            if self.state.last_attached == Some(slot_index)
+                                && self.state.in_flight[slot_index] != 0
                             {
                                 // This exact pinned ring slot is already attached
                                 // and displayed on the subsurface (e.g. a Kick
                                 // while no newer frame was written); `RingWriter`
-                                // cannot overwrite it until `wl_buffer.release`.
+                                // cannot overwrite it while it is pinned.
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1237,11 +1437,13 @@ mod wayland {
                             };
                             // The ring slot is now pinned in `AT_PINNED_SLOTS`:
                             // the report lets the reader's lease go while the
-                            // slot stays protected until `wl_buffer.release`.
+                            // slot stays protected until it has been released
+                            // and replaced.
+                            if let Some(placement) = self.placement {
+                                self.apply_visible_placement(placement, false);
+                            }
                             if !self.attach_buffer(index) {
-                                if let Some(pool) = self.pool.as_ref() {
-                                    pool.pins.unpin(slot);
-                                }
+                                self.state.unpin_if_unused(index);
                                 let _ = reply.send(report(
                                     frame_id,
                                     started_at,
@@ -1285,6 +1487,8 @@ mod wayland {
                     eprintln!("[preview] wayland presenter: {error}; the subsurface stops");
                     break;
                 }
+                // IDLE_POLL (250 ms) bounds how late a silence is judged.
+                self.watch_occlusion();
             }
             self.close();
         }
@@ -1480,6 +1684,7 @@ mod wayland {
                 layer.subsurface.destroy();
                 layer.surface.destroy();
             }
+            self.state.clear_remap_buffers();
             self.pool = None;
             self.child.attach(None, 0, 0);
             self.child.commit();
@@ -1488,6 +1693,34 @@ mod wayland {
             self.child.destroy();
             let _ = self.queue.flush();
         }
+    }
+
+    #[test]
+    fn the_remap_slot_stays_pinned_until_it_is_replaced_and_all_uses_release() {
+        use videorc_preview_ring::{RingReader, RingWriter};
+
+        let writer = RingWriter::create(1, 2, 2, 4).unwrap();
+        let reader = RingReader::open(writer.handle()).unwrap();
+        let pins = RingSlotPins::map(reader.fd(), 4).unwrap();
+        pins.pin(0);
+        let mut state = State {
+            in_flight: vec![1, 0, 0, 0],
+            last_attached: Some(0),
+            pins: Some(pins),
+            ..State::default()
+        };
+
+        state.release_slot(0);
+        assert_eq!(writer.pinned_slots(), 1, "hide keeps the last picture");
+
+        state.in_flight[0] = 2;
+        state.release_slot(0);
+        state.last_attached = Some(1);
+        state.unpin_if_unused(0);
+        assert_eq!(writer.pinned_slots(), 1, "a remap still uses this slot");
+
+        state.release_slot(0);
+        assert_eq!(writer.pinned_slots(), 0);
     }
 }
 
@@ -1998,7 +2231,7 @@ mod x11 {
                                 eprintln!("[preview] x11 presenter: {error}");
                             }
                         }
-                        Command::Place(placement) => {
+                        Command::Place { placement, .. } => {
                             if let Err(error) = self.place(placement) {
                                 eprintln!("[preview] x11 presenter: {error}");
                             }
@@ -2092,6 +2325,8 @@ mod x11 {
                         // X11: no transparent child for the chrome; the Scene
                         // canvas names its fallback to the schematic.
                         Command::Chrome(_) => {}
+                        // No frame callbacks to judge by: never hidden.
+                        Command::Occlusion(_) => {}
                         Command::Quit => quit = true,
                     }
                 }
@@ -2115,6 +2350,147 @@ mod x11 {
             let _ = self.conn.destroy_window(self.child);
             let _ = self.conn.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod occlusion_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{OCCLUDED_AFTER, OCCLUSION_PROBE_EVERY, Occlusion};
+
+    fn listening() -> (Occlusion, tokio::sync::watch::Receiver<bool>) {
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let mut occlusion = Occlusion::default();
+        occlusion.listen(tx);
+        (occlusion, rx)
+    }
+
+    #[test]
+    fn a_probe_goes_out_at_most_every_probe_interval_and_one_at_a_time() {
+        let (mut occlusion, rx) = listening();
+        assert!(!*rx.borrow(), "listening says the current state");
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).expect("the first frame probes");
+        assert_eq!(
+            occlusion.probe(t0 + Duration::from_millis(40)),
+            None,
+            "one in flight"
+        );
+        occlusion.answered(first);
+        assert_eq!(
+            occlusion.probe(t0 + OCCLUSION_PROBE_EVERY - Duration::from_millis(1)),
+            None,
+            "not before the interval"
+        );
+        assert!(occlusion.probe(t0 + OCCLUSION_PROBE_EVERY).is_some());
+    }
+
+    #[test]
+    fn an_unanswered_probe_hides_the_child_and_its_answer_shows_it() {
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).unwrap();
+        occlusion.answered(first);
+        let t1 = t0 + OCCLUSION_PROBE_EVERY;
+        let second = occlusion.probe(t1).unwrap();
+        occlusion.check(t1 + OCCLUDED_AFTER - Duration::from_millis(1));
+        assert!(!*rx.borrow(), "not yet");
+        occlusion.check(t1 + OCCLUDED_AFTER);
+        assert!(*rx.borrow(), "the compositor stopped showing it");
+        occlusion.answered(second);
+        assert!(!*rx.borrow(), "shown again");
+    }
+
+    #[test]
+    fn silence_means_nothing_before_any_probe_came_back() {
+        // A compositor that never answers a subsurface's callbacks must
+        // not rest a Preview that is on screen.
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        occlusion.probe(t0).unwrap();
+        occlusion.check(t0 + OCCLUDED_AFTER * 10);
+        assert!(!*rx.borrow());
+    }
+
+    #[test]
+    fn an_unmap_forgets_the_probe_in_flight_and_its_late_answer() {
+        let (mut occlusion, rx) = listening();
+        let t0 = Instant::now();
+        let first = occlusion.probe(t0).unwrap();
+        occlusion.answered(first);
+        let t1 = t0 + OCCLUSION_PROBE_EVERY;
+        let second = occlusion.probe(t1).unwrap();
+        occlusion.check(t1 + OCCLUDED_AFTER);
+        assert!(*rx.borrow());
+        // The host hid the child (or its ring changed): no callback comes
+        // for an unmapped surface, and the host's hide says why.
+        occlusion.reset();
+        assert!(!*rx.borrow());
+        occlusion.check(t1 + OCCLUDED_AFTER * 4);
+        assert!(!*rx.borrow(), "nothing judged until a probe comes back");
+        // The stale answer of the forgotten probe confirms nothing.
+        occlusion.answered(second);
+        let t2 = t1 + OCCLUDED_AFTER * 4;
+        occlusion.probe(t2).unwrap();
+        occlusion.check(t2 + OCCLUDED_AFTER);
+        assert!(!*rx.borrow());
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{Backing, Command, Doorbell, LayerRect, Placement, Presenter, PresenterClient};
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn present_kick_reapplies_the_wayland_rect_that_normal_placement_deduplicates() {
+        let (commands, inbox) = mpsc::channel();
+        let mut presenter = Presenter {
+            client: PresenterClient {
+                commands,
+                bell: Arc::new(Doorbell::new().unwrap()),
+                backing: Backing::WaylandSubsurface,
+            },
+            thread: None,
+            ended: mpsc::channel().1,
+            x11_socket: None,
+            placement: None,
+            hidden: false,
+            stacking: Default::default(),
+            chrome: None,
+        };
+        let initial = Placement {
+            rect: LayerRect::new(10.0, 20.0, 100.0, 60.0),
+            scale: 1.4,
+        };
+        assert!(presenter.set_placement(initial));
+        let Command::Place { placement, force } = inbox.try_recv().unwrap() else {
+            panic!("expected initial placement");
+        };
+        assert_eq!(placement, initial);
+        assert!(!force);
+        let applied = placement.wayland_rect_to_apply(None, force);
+        assert_eq!(applied, Some((10, 20, 100, 60)));
+
+        let jitter = Placement {
+            rect: LayerRect {
+                x: 10.1,
+                ..initial.rect
+            },
+            ..initial
+        };
+        assert!(presenter.set_placement(jitter));
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(jitter.wayland_rect_to_apply(applied, false), None);
+
+        presenter.reapply_placement();
+        let Command::Place { placement, force } = inbox.try_recv().unwrap() else {
+            panic!("expected a placement from PresentKick");
+        };
+        assert_eq!(placement, jitter);
+        assert!(force);
+        assert_eq!(placement.wayland_rect_to_apply(applied, force), applied);
     }
 }
 

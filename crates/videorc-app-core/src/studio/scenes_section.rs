@@ -303,10 +303,7 @@ pub struct ScenesExtras<'a> {
 /// gallery while it is open): a session that owns the transport, or one
 /// starting or stopping.
 pub fn session_active(snapshot: &StudioSnapshot) -> bool {
-    let session = &snapshot.session;
-    (session.phase.is_active() && !session.status.replay_only)
-        || session.start_pending
-        || session.stop_pending
+    snapshot.session.is_session_active()
 }
 
 /// `needsSources`: the scene's sources have a problem, with the app the

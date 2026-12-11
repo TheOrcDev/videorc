@@ -1,17 +1,21 @@
 /// The libpipewire functions libwebrtc statically stubs (a null pointer until
 /// libwebrtc starts its own capturer). `src/linux_pipewire_shim.rs` forwards
 /// each to the real library; keep the two lists the same.
-const PIPEWIRE_STUBBED: [&str; 13] = [
+const PIPEWIRE_STUBBED: [&str; 17] = [
     "pw_context_connect",
     "pw_context_connect_fd",
     "pw_context_destroy",
     "pw_context_new",
     "pw_core_disconnect",
     "pw_init",
+    "pw_proxy_add_listener",
+    "pw_proxy_destroy",
     "pw_stream_add_listener",
     "pw_stream_connect",
     "pw_stream_dequeue_buffer",
     "pw_stream_destroy",
+    "pw_stream_disconnect",
+    "pw_stream_get_node_id",
     "pw_stream_new",
     "pw_stream_queue_buffer",
     "pw_stream_update_params",

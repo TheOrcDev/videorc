@@ -78,6 +78,7 @@ const findNode = (tree, pred) => collectNodes(tree.root ?? tree, pred)[0] ?? nul
 const hasId = (n, id) => n.id === id || (typeof n.id === 'string' && n.id.endsWith(`::${id}`))
 const nodeText = (n) =>
   [n.text, n.label, n.value].filter((v) => typeof v === 'string' && v.length > 0).join(' ')
+const nodeHasExactText = (n, text) => [n.text, n.label, n.value].includes(text)
 const allTexts = (tree) =>
   collectNodes(tree.root ?? tree, () => true)
     .map(nodeText)
@@ -844,7 +845,7 @@ try {
     await clickCenter(findNode(chatMenuTree, (n) => n.label === 'Mentions'))
     await waitFor((t) => {
       const btn = findNode(t, (n) => n.label === 'Chat filters')
-      return btn && collectNodes(btn, (c) => nodeText(c) === '1').length > 0
+      return btn && collectNodes(btn, (c) => nodeHasExactText(c, '1')).length > 0
     }, 'P959 inline active count badge on Chat Filters button')
     // Reset Mentions off (checkbox keeps dropdown open; reopen only if closed)
     let tReset = await smTree()
@@ -885,7 +886,7 @@ try {
     await clickCenter(tipsCheckbox)
     await waitFor((t) => {
       const btn = findNode(t, (n) => n.label === 'Activity filters')
-      return btn && collectNodes(btn, (c) => nodeText(c) === '1').length > 0
+      return btn && collectNodes(btn, (c) => nodeHasExactText(c, '1')).length > 0
     }, 'P985 inline active count badge on Activity Filters button')
     await pressKey('Escape')
     await sleep(200)

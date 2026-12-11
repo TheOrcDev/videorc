@@ -53,12 +53,13 @@ import {
 } from './lib/record-latency-gate.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
 import { evaluateRecordingWallDuration } from './lib/recording-duration-gate.mjs'
+import { judgedTakeCanvas } from './lib/recording-step-down.mjs'
 import {
   connectRemote,
   enableRemoteControl,
   waitForRemoteDescribe
 } from './lib/remote-control-client.mjs'
-import { syntheticCompositorReady } from './lib/remote-control-smoke-gates.mjs'
+import { defaultRingVerdict, syntheticCompositorReady } from './lib/remote-control-smoke-gates.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
 import {
   analyzeStartupResolution,
@@ -78,6 +79,12 @@ import {
 } from './lib/record-latency-media-path.mjs'
 import { selectWindowsHideScreen } from './lib/hide-screen-windows-gates.mjs'
 import { scenePresetStateReadCode } from './lib/scene-presets-smoke-state.mjs'
+import {
+  RECORD_LATENCY_OUTCOME_FILE,
+  RECORD_LATENCY_OUTCOME_JSON,
+  githubAnnotation,
+  recordLatencyOutcomeLine
+} from './lib/record-latency-outcome.mjs'
 import {
   launchWindowsFixtureWindow,
   stopWindowsFixtureWindow
@@ -143,10 +150,14 @@ const VIDEO_PROFILES = Object.freeze({
 const videoProfile = VIDEO_PROFILES[args.profile]
 if (!videoProfile) fail(`--profile must be one of ${Object.keys(VIDEO_PROFILES).join(', ')}`)
 const intendedFps = args.fps === '30' ? videoProfile.fps : positiveInteger(args.fps, 'fps')
-const expectedWidth =
-  optionalPositiveInteger(args['expect-width'], 'expect-width') ?? videoProfile.width
-const expectedHeight =
-  optionalPositiveInteger(args['expect-height'], 'expect-height') ?? videoProfile.height
+const explicitWidth = optionalPositiveInteger(args['expect-width'], 'expect-width')
+const explicitHeight = optionalPositiveInteger(args['expect-height'], 'expect-height')
+// Sizes passed on the command line are judged as given. The profile's own
+// size gives way only to a Windows step-down the backend announces
+// (recording-step-down.mjs judgedTakeCanvas): no hardware encoder, a
+// record-only take made smaller on purpose.
+const expectedWidth = explicitWidth ?? videoProfile.width
+const expectedHeight = explicitHeight ?? videoProfile.height
 const enforce = args.enforce
 const systemAudio = args['system-audio']
 const replayBuffer = !args['no-replay-buffer']
@@ -177,6 +188,10 @@ const budgets = readBudgetOverrides(process.env, recordLatencyBudgetsFor(process
 // gate the shipped budgets on the fallback.
 const windowsMicrophoneRoute =
   process.platform === 'win32' ? windowsDevMicrophoneRoute(repoRoot) : null
+
+// W198: where the run is, for the one-line outcome (record-latency-outcome.mjs).
+let phase = 'start'
+let steppedDownTo = null
 
 function fail(message) {
   throw new Error(`record-latency smoke FAIL: ${message}`)
@@ -405,8 +420,37 @@ async function waitForBackendState(ws, method, predicate, label) {
   fail(`timed out waiting for ${label}; last ${method}: ${JSON.stringify(last)}`)
 }
 
-async function verifyArtifact({ mp4Path, cycleIndex }) {
+/** The size a cycle's take is judged at (see judgedTakeCanvas). */
+function cycleCanvas({ cycleIndex, sessionId }) {
+  const canvas = judgedTakeCanvas({
+    explicitWidth,
+    explicitHeight,
+    scenario: {
+      label: `cycle ${cycleIndex}`,
+      width: videoProfile.width,
+      height: videoProfile.height
+    },
+    healthEvents: recorder.events
+      .filter((record) => record.event === 'health.event')
+      .map((record) => record.payload),
+    sessionId,
+    platform: process.platform
+  })
+  if (canvas.failure) fail(canvas.failure)
+  return canvas
+}
+
+async function verifyArtifact({ mp4Path, cycleIndex, sessionId }) {
   if (!mp4Path || !existsSync(mp4Path)) fail(`artifact missing for cycle ${cycleIndex}: ${mp4Path}`)
+  const canvas = cycleCanvas({ cycleIndex, sessionId })
+  const expectedWidth = canvas.width
+  const expectedHeight = canvas.height
+  if (canvas.steppedDown) {
+    steppedDownTo = `${expectedWidth}x${expectedHeight}`
+    log(
+      `cycle ${cycleIndex}: the backend recorded ${expectedWidth}x${expectedHeight} instead of ${videoProfile.width}x${videoProfile.height} (recording-output-stepped-down: ${canvas.steppedDown.message}); judged at ${expectedWidth}x${expectedHeight}`
+    )
+  }
   const [startupReport, qualityReport] = await Promise.all([
     analyzeStartupResolution(mp4Path, {
       ffmpegPath,
@@ -450,7 +494,14 @@ async function verifyArtifact({ mp4Path, cycleIndex }) {
   if (durationFailures.length > 0) {
     fail(`cycle ${cycleIndex} duration gate failed: ${durationFailures.join('; ')}`)
   }
-  return { width, height, durationSeconds }
+  return {
+    width,
+    height,
+    durationSeconds,
+    ...(canvas.steppedDown
+      ? { steppedDownFrom: `${videoProfile.width}x${videoProfile.height}` }
+      : {})
+  }
 }
 
 function timelineSnapshotFor(recorder, key, sessionId) {
@@ -462,6 +513,8 @@ function timelineSnapshotFor(recorder, key, sessionId) {
 
 async function runCycle({ cycleIndex, renderer, remote, recorder, smoke }) {
   const cold = cycleIndex === 0
+  const cycleLabel = `cycle ${cycleIndex + 1}/${cycles}`
+  phase = `${cycleLabel} start`
   const { clickAt, sessionId, startAck, startingRecord, recordingRecord } =
     await startRecordLatencyCycle({
       remote,
@@ -482,6 +535,7 @@ async function runCycle({ cycleIndex, renderer, remote, recorder, smoke }) {
       ? windowsMediaPathFrom(recorder.latestDiagnostics?.payload)
       : undefined
 
+  phase = `${cycleLabel} stop`
   const { stopClickAt, terminalRecord, stopAck, stoppingRecord } = await stopRecordLatencyCycle({
     remote,
     recorder,
@@ -493,6 +547,7 @@ async function runCycle({ cycleIndex, renderer, remote, recorder, smoke }) {
     sleep
   })
 
+  phase = `${cycleLabel} finalization`
   const finalization = await waitForPublishedMp4({
     ws: renderer,
     recorder,
@@ -506,7 +561,8 @@ async function runCycle({ cycleIndex, renderer, remote, recorder, smoke }) {
   // Diagnostics publish is asynchronous; give the last stop snapshot a moment.
   await sleep(300)
   const stopTimeline = timelineSnapshotFor(recorder, 'recordingStopTimeline', sessionId)
-  const artifact = await verifyArtifact({ mp4Path: finalization.mp4Path, cycleIndex })
+  phase = `${cycleLabel} verify`
+  const artifact = await verifyArtifact({ mp4Path: finalization.mp4Path, cycleIndex, sessionId })
   const compositor = compositorPathForSession(recorder, sessionId)
 
   const cycle = {
@@ -580,6 +636,9 @@ let fixture = null
 let renderer = null
 let remote = null
 let recorder = null
+let runError = null
+let ringGuardReason = null
+const measured = []
 try {
   mkdirSync(outputDirectory, { recursive: true })
   if (windowsMicrophoneRoute) {
@@ -590,6 +649,7 @@ try {
       )
     }
   }
+  phase = 'launch'
   const launch = await launchDevApp({
     env: {
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
@@ -614,6 +674,7 @@ try {
   const smoke = launch.connections['preview-motion-ready']
   recorder = new BackendEventRecorder(renderer, { debug, timeoutMs })
 
+  phase = 'seed'
   const health = await request(renderer, timeoutMs, 'health.ping', { ffmpegPath })
   if (!health?.ffmpeg?.available) {
     fail(health?.ffmpeg?.message ?? 'FFmpeg is unavailable for the latency smoke.')
@@ -650,11 +711,13 @@ try {
     log('synthetic source live; preview compositor rendering')
   }
 
+  phase = 'remote pairing'
   const { discovery } = await enableRemoteControl(renderer, { timeoutMs })
   remote = await connectRemote(discovery.host, discovery.port, discovery.token, { timeoutMs })
   await waitForRemoteDescribe(remote, { timeoutMs })
   log(`remote surface paired; running ${cycles} record cycle(s) of ${recordingMs}ms`)
 
+  phase = 'clip buffer'
   // The Output switch's own path, through the renderer's smoke hook: on at
   // the measured length (the default already armed it), or off for the bare
   // baseline.
@@ -679,10 +742,31 @@ try {
     )
     if (switched?.result !== true) fail('the renderer has no clip buffer smoke hook')
   }
+  // Plan 181's guard: on a software encoder (OpenH264, software Media
+  // Foundation, x264) the backend refuses the automatic ring and says why in
+  // replay.status. The buffer-only handover cannot be measured there; the
+  // cycles still run, as bare Records, and the report says so.
   if (replayBuffer) {
-    await waitForReplayBufferOn('the first buffer-only session')
-    log(`clip buffer on (${REPLAY_BUFFER_SECONDS} s); every Record hands over from it`)
-  } else {
+    const ring = await waitForBackendState(
+      renderer,
+      'replay.status',
+      (status) => defaultRingVerdict(status) !== null,
+      'the clip buffer on, or refused by the software encoder guard'
+    )
+    const ringVerdict = defaultRingVerdict(ring)
+    if (ringVerdict.kind === 'guarded') {
+      ringGuardReason = ringVerdict.reason
+      log(
+        `SKIP buffer-only handover: the backend keeps the clip buffer off here: ${ringGuardReason}`
+      )
+      log('cycles run as bare Records from an idle backend')
+    } else {
+      await waitForReplayBufferOn('the first buffer-only session')
+      log(`clip buffer on (${REPLAY_BUFFER_SECONDS} s); every Record hands over from it`)
+    }
+  }
+  const handover = replayBuffer && ringGuardReason === null
+  if (!replayBuffer) {
     await waitForBackendState(
       renderer,
       'replay.status',
@@ -698,16 +782,24 @@ try {
     log('clip buffer off: the bare Record baseline')
   }
 
-  const measured = []
   for (let cycleIndex = 0; cycleIndex < cycles; cycleIndex += 1) {
     if (cycleIndex > 0) await sleep(nextCycleDelayMs({ idleGapMs }))
     // With the ring on, a cycle starts from a running buffer-only session,
     // exactly as a gamer's Record does; the re-arm after the previous Stop
     // must have landed first or the handover is not what is measured.
-    if (replayBuffer) await waitForReplayBufferOn(`cycle ${cycleIndex + 1}'s buffer-only session`)
+    if (handover) await waitForReplayBufferOn(`cycle ${cycleIndex + 1}'s buffer-only session`)
+    else if (ringGuardReason !== null) {
+      await waitForBackendState(
+        renderer,
+        'recording.status',
+        (status) => status?.state === 'idle',
+        `an idle backend for cycle ${cycleIndex + 1}`
+      )
+    }
     measured.push(await runCycle({ cycleIndex, renderer, remote, recorder, smoke }))
   }
-  if (replayBuffer) {
+  phase = 'report'
+  if (handover) {
     await waitForReplayBufferOn('the re-armed buffer after the last Stop')
     const ring = await request(renderer, timeoutMs, 'replay.status')
     if (ring?.replayOnly !== true)
@@ -761,6 +853,11 @@ try {
       replayBuffer,
       realScreen
     },
+    // Asked for, but refused by the software encoder guard: the cycles are
+    // bare Records, not buffer-only handovers.
+    ...(ringGuardReason !== null
+      ? { replayBufferSkipped: { reason: ringGuardReason, cycles: 'bare Record' } }
+      : {}),
     systemAudioEvidence: systemAudio ? systemAudioEvidence : undefined,
     microphoneRoute,
     windowsMediaPaths,
@@ -821,12 +918,17 @@ try {
       : 'PASS (report-only; budgets NOT met, see above)'
   )
 } catch (error) {
+  runError = error
   console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
   process.exitCode = 1
 } finally {
+  // A teardown failure of the fixture window (--real-screen) fails the run
+  // and its outcome line, like the app's own teardown (W198b).
+  const fixtureFailures = []
   if (fixture) {
     await stopWindowsFixtureWindow(fixture).catch((error) => {
       console.error(`record-latency: could not stop the fixture window: ${error.message}`)
+      fixtureFailures.push({ owner: 'fixture window', error })
       process.exitCode = 1
     })
   }
@@ -838,7 +940,63 @@ try {
     removeProfile: () => removeProfileDir(userDataDir, { label: 'record-latency' })
   })
   for (const failure of cleanup.failures) {
-    console.error(`record-latency: cleanup failed for ${failure.owner}.`)
+    console.error(
+      `record-latency: cleanup failed for ${failure.owner}: ${failure.error?.message ?? failure.error}`
+    )
     process.exitCode = 1
+  }
+  writeOutcome([...fixtureFailures, ...cleanup.failures])
+}
+
+/**
+ * W198: how the run ended, in one line, next to its records and (on GitHub)
+ * as an annotation, so a run whose logs are lost still says why it was red.
+ * On a failure the JSON also keeps the cycles measured so far and the Warn and
+ * Error events the backend sent, since the full report is only written on a
+ * pass.
+ */
+function writeOutcome(cleanupFailures) {
+  const line = recordLatencyOutcomeLine({
+    error: runError,
+    phase,
+    cyclesDone: measured.length,
+    cycles,
+    ringGuarded: ringGuardReason !== null,
+    steppedDown: steppedDownTo,
+    cleanupFailures
+  })
+  const failed = line.startsWith('FAIL')
+  try {
+    mkdirSync(outputDirectory, { recursive: true })
+    writeFileSync(join(outputDirectory, RECORD_LATENCY_OUTCOME_FILE), `${line}\n`)
+    writeFileSync(
+      join(outputDirectory, RECORD_LATENCY_OUTCOME_JSON),
+      `${JSON.stringify(
+        {
+          outcome: failed ? 'fail' : 'pass',
+          line,
+          phase,
+          commit: gitHead(),
+          ringGuardReason,
+          steppedDownTo,
+          cycles: measured,
+          warnings: recorder ? warningEvents(recorder.events) : [],
+          lastStatuses: recorder
+            ? recorder.events
+                .filter((record) => record.event === 'recording.status')
+                .slice(-6)
+                .map((record) => record.payload)
+            : []
+        },
+        null,
+        2
+      )}\n`
+    )
+  } catch (error) {
+    console.error(`record-latency: could not write the outcome: ${error.message}`)
+  }
+  log(`outcome: ${line}`)
+  if (failed && process.env.GITHUB_ACTIONS === 'true') {
+    console.log(githubAnnotation('error', 'smoke:record-latency', line))
   }
 }

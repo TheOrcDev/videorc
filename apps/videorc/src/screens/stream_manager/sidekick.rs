@@ -133,7 +133,13 @@ impl SidekickPane {
         cx.spawn(async move |this, cx| {
             loop {
                 match events.recv().await {
-                    Ok(BackendEvent::Untyped { event, payload }) => {
+                    // Only the three it reads hop to the UI thread.
+                    Ok(BackendEvent::Untyped { event, payload })
+                        if matches!(
+                            event.as_str(),
+                            "cohost.state" | "cohost.settings.changed" | "account.changed"
+                        ) =>
+                    {
                         let alive = this.update(cx, |pane, cx| {
                             match event.as_str() {
                                 "cohost.state" => {
@@ -244,6 +250,11 @@ impl SidekickPane {
         pane
     }
 
+    /// Whether the Sidekick pane is in view (`cohostPaneOpenRef`).
+    pub(super) fn pane_visible(&self) -> bool {
+        self.pane_visible
+    }
+
     pub fn set_pane_visible(&mut self, visible: bool) {
         self.pane_visible = visible;
         if visible {
@@ -309,6 +320,7 @@ impl SidekickPane {
             self.seed_force_nudge = false;
             self.seed_reconnect_platforms.clear();
             self.state = CohostState::default();
+            self.cohost.toasts = Default::default();
             self.cards.operations.clear();
             self.cohost.selected = None;
             self.cohost.gate = None;
@@ -464,6 +476,41 @@ impl SidekickPane {
                 }];
                 // Select the flagged row so the Remove from chat button with ⇧⌫ renders!
                 self.cohost.selected = Some("f:seed-msg-flag".to_string());
+            }
+            // P944: a `cohost.state` through the real handler, with a new
+            // high question, a met promise and a dead-air nudge, so the
+            // three toasts show (the question only while the pane is out
+            // of view). Fake words only.
+            if cfg.get("toasts").and_then(serde_json::Value::as_bool) == Some(true) {
+                let stamp = now.timestamp_millis();
+                let at = now.to_rfc3339();
+                let mut next = self.state.clone();
+                next.session_id = Some("seed-session-1".to_string());
+                next.status = "listening".to_string();
+                next.questions.push(CohostQuestion {
+                    id: format!("seed-toast-q-{stamp}"),
+                    text: "What keyboard is that?".to_string(),
+                    priority: "high".to_string(),
+                    askers: vec!["casey".to_string(), "quinn".to_string()],
+                    platforms: vec!["twitch".to_string()],
+                    message_ids: vec!["seed-msg-toast".to_string()],
+                    first_seen_at: at.clone(),
+                    updated_at: at.clone(),
+                    ..CohostQuestion::default()
+                });
+                next.promise_reminder = serde_json::from_value(json!({
+                    "promiseId": format!("seed-promise-{stamp}"),
+                    "text": "show the keyboard after this round",
+                    "at": at,
+                }))
+                .ok();
+                next.dead_air_nudge = serde_json::from_value(json!({
+                    "key": format!("seed-dead-air-{stamp}"),
+                    "text": "Quiet for a minute. Read a comment, or ask chat what's next.",
+                    "at": at,
+                }))
+                .ok();
+                self.receive_state(next, cx);
             }
         }
         cx.notify();

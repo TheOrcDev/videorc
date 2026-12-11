@@ -53,6 +53,7 @@ use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::shortcut_recorder::ShortcutRecorder;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::text;
@@ -229,8 +230,7 @@ impl OutputModel {
         let video = &capture.video;
         let vertical = capture.layout.layout_preset.is_vertical();
         let preset = preset_id(&video.preset);
-        let session_locked =
-            snapshot.session.phase.is_active() && !snapshot.session.status.replay_only;
+        let session_locked = snapshot.session.owns_transport();
         let record_enabled = capture.record_enabled;
         let quality_locked = session_locked || !record_enabled;
         let (disk_estimate, disk_detail) = clips_copy::disk_use(
@@ -314,6 +314,26 @@ struct CloudClips {
     reading: bool,
 }
 
+/// What a `virtualCamera.set` answer does to the Videorc Camera switch
+/// (P675): the switch is free again, and a refusal (or an answer that isn't
+/// a status) sets the error line and leaves the status as it was.
+fn finish_camera_set(
+    pending: &mut bool,
+    status: &mut Option<VirtualCameraStatus>,
+    error: &mut Option<String>,
+    result: Result<Option<VirtualCameraStatus>, String>,
+) {
+    *pending = false;
+    match result {
+        Ok(Some(next)) => {
+            *status = Some(next);
+            *error = None;
+        }
+        Ok(None) => *error = Some("Couldn't update Videorc Camera".into()),
+        Err(message) => *error = Some(message),
+    }
+}
+
 pub struct OutputPanel {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
@@ -381,15 +401,27 @@ impl OutputPanel {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
                     },
                 };
-                let snapshot = studio_rx.borrow().clone();
+                // Of the backend's events only the virtual camera's is read
+                // here: the rest don't hop to the UI thread.
+                if let Some(event) = &event
+                    && !crate::app::backend_events::is_named(event, &["virtualCamera.changed"])
+                {
+                    continue;
+                }
+                // Every backend event lands here (~70 a second with a live
+                // preview). Hidden, the page keeps only the camera's status
+                // and waits: `set_active` rebuilds it as it shows.
                 let _ = this.update(cx, |panel, cx| {
                     if let Some(videorc_app_core::BackendEvent::Untyped { event, payload }) = event
                         && event == "virtualCamera.changed"
                     {
                         panel.camera_status = serde_json::from_value(payload).ok();
                     }
-                    panel.rebuild(&snapshot, cx);
-                    panel.follow_room(cx);
+                    if panel.active {
+                        let snapshot = studio_rx.borrow().clone();
+                        panel.rebuild(&snapshot, cx);
+                        panel.follow_room(cx);
+                    }
                 });
             }
         })
@@ -474,6 +506,8 @@ impl OutputPanel {
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if active {
+            let snapshot = self.studio.snapshot();
+            self.rebuild(&snapshot, cx);
             self.refresh_camera(cx);
             self.schedule_folder_facts(cx);
             self.follow_room(cx);
@@ -1314,19 +1348,17 @@ impl OutputPanel {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |panel, cx| {
-                panel.camera_pending = false;
-                match result {
-                    Ok(Ok(Some(status))) => {
-                        panel.camera_status = Some(status);
-                        panel.camera_error = None;
-                    }
-                    Ok(Ok(None)) => {
-                        panel.camera_error = Some("Couldn't update Videorc Camera".into())
-                    }
-                    Ok(Err(message)) => panel.camera_error = Some(message),
-                    Err(_) => panel.camera_error = Some("Couldn't update Videorc Camera".into()),
-                }
+                finish_camera_set(
+                    &mut panel.camera_pending,
+                    &mut panel.camera_status,
+                    &mut panel.camera_error,
+                    result.unwrap_or(Ok(None)),
+                );
                 panel.push_model(cx);
+                // A refused switch leaves the status (so the model) as it
+                // was, and `push_model` redraws only a changed model: the
+                // switch would stay busy and the error unread (P675).
+                cx.notify();
             });
         })
         .detach();
@@ -1429,7 +1461,11 @@ impl OutputPanel {
             // The tone rides on the icon; the words stay monochrome.
             row = row.child(icon(IconName::WarningFill, 14., hsla(t.warning)));
         }
-        row = row.child(line.text.clone());
+        // A text node, so a screen reader reads the check's words (P655).
+        row = row.child(static_text_with_id(
+            "output-performance-line",
+            line.text.clone(),
+        ));
         if let Some((preset, label)) = line.apply.clone() {
             let preset = SharedString::from(preset_id(&preset));
             row = row.child(
@@ -1573,7 +1609,7 @@ impl OutputPanel {
         let mut rows = GroupedList::new()
             .item(
                 SettingsRow::new("output-clips-switch", clips_copy::copy::KEEP_LAST_SECONDS)
-                    .description(model.clips_description.clone())
+                    .description_balanced(model.clips_description.clone())
                     .child(
                         Switch::new("output-clips-enabled")
                             .accessibility_label(clips_copy::copy::KEEP_LAST_SECONDS)
@@ -1585,7 +1621,7 @@ impl OutputPanel {
             )
             .item(
                 SettingsRow::new("output-clips-disk", clips_copy::copy::DISK_USE)
-                    .description(model.disk_detail.clone())
+                    .description_balanced(model.disk_detail.clone())
                     // `text-sm tabular-nums text-muted-foreground`.
                     .child(
                         div()
@@ -1593,7 +1629,11 @@ impl OutputPanel {
                             .text_size(px(14.))
                             .line_height(px(20.))
                             .text_color(hsla(t.muted_foreground))
-                            .child(model.disk_estimate.clone()),
+                            .tabular_nums()
+                            .child(static_text_with_id(
+                                "output-clips-disk-estimate",
+                                model.disk_estimate.clone(),
+                            )),
                     ),
             );
         for row in self.clip_key_rows(t, cx) {
@@ -1601,7 +1641,7 @@ impl OutputPanel {
         }
         rows = rows.item(
             SettingsRow::new("output-clips-folder", clips_copy::copy::WHERE_CLIPS_GO)
-                .description(clips_copy::copy::WHERE_CLIPS_GO_DESCRIPTION),
+                .description_balanced(clips_copy::copy::WHERE_CLIPS_GO_DESCRIPTION),
         );
         PanelSection::new("output-clips")
             .icon(icon(
@@ -2138,7 +2178,7 @@ impl Render for OutputPanel {
                             t.muted_foreground
                         }))
                         .children(mark)
-                        .child(line.text.clone()),
+                        .child(static_text_with_id("text", line.text.clone())),
                 );
             }
             if let Some(command) = model.camera.command.clone() {
@@ -2162,7 +2202,7 @@ impl Render for OutputPanel {
                                 .font_family(theme::FONT_MONO)
                                 .type_scale(text::META)
                                 .text_color(hsla(t.foreground))
-                                .child(command),
+                                .child(static_text_with_id("text", command)),
                         )
                         .child({
                             let copy_label = if self.command_copied {
@@ -2243,13 +2283,17 @@ impl Render for OutputPanel {
             .flex()
             .flex_col()
             .min_w(px(0.))
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .child(model.folder.path.clone()),
-            )
-            .children(model.folder.detail.clone());
+            .child(div().min_w(px(0.)).truncate().child(static_text_with_id(
+                "recordings-folder-path",
+                model.folder.path.clone(),
+            )))
+            .children(
+                model
+                    .folder
+                    .detail
+                    .clone()
+                    .map(|detail| static_text_with_id("recordings-folder-detail", detail)),
+            );
         let folder = PanelSection::new("output-recordings")
             .title("Where recordings go")
             .description(FOLDER_SECTION_DESCRIPTION)
@@ -2264,7 +2308,7 @@ impl Render for OutputPanel {
                     )
                     .item(
                         SettingsRow::new("keep-original", "Keep original recording")
-                            .description(KEEP_ORIGINAL_DESCRIPTION)
+                            .description_balanced(KEEP_ORIGINAL_DESCRIPTION)
                             .child(
                                 Switch::new("keep-original-recording")
                                     .accessibility_label("Keep original recording")
@@ -2308,5 +2352,60 @@ impl Render for OutputPanel {
                         .child(folder),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P675: a refused `virtualCamera.set` frees the switch and sets the
+    /// error line, and the status stays what it was.
+    #[test]
+    fn a_refused_camera_switch_is_free_again_and_says_why() {
+        let before = VirtualCameraStatus::default();
+        let mut pending = true;
+        let mut status = Some(before.clone());
+        let mut error = None;
+        finish_camera_set(
+            &mut pending,
+            &mut status,
+            &mut error,
+            Err("The camera could not start.".into()),
+        );
+        assert!(!pending, "the switch is free again");
+        assert_eq!(error.as_deref(), Some("The camera could not start."));
+        assert_eq!(status, Some(before));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_status_says_videorc_camera_could_not_update() {
+        let mut pending = true;
+        let mut status = None;
+        let mut error = None;
+        finish_camera_set(&mut pending, &mut status, &mut error, Ok(None));
+        assert!(!pending);
+        assert_eq!(error.as_deref(), Some("Couldn't update Videorc Camera"));
+        assert_eq!(status, None);
+    }
+
+    #[test]
+    fn an_accepted_switch_takes_the_new_status_and_clears_the_error() {
+        let next = VirtualCameraStatus {
+            on: true,
+            ..VirtualCameraStatus::default()
+        };
+        let mut pending = true;
+        let mut status = None;
+        let mut error = Some("old".to_string());
+        finish_camera_set(
+            &mut pending,
+            &mut status,
+            &mut error,
+            Ok(Some(next.clone())),
+        );
+        assert!(!pending);
+        assert_eq!(error, None);
+        assert_eq!(status, Some(next));
     }
 }

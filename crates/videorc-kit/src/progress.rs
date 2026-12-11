@@ -7,6 +7,7 @@ use gpui::{App, FontWeight, IntoElement, SharedString, Window, div, prelude::*, 
 
 use crate::{
     chrome::{self, Direction},
+    tabular_nums::TabularNums,
     theme::{Appearance, FONT, hsla, resolve},
 };
 
@@ -111,6 +112,7 @@ impl RenderOnce for Progress {
                     .children(value_text.map(|words| {
                         div()
                             .ml_auto()
+                            .tabular_nums()
                             .font_family(FONT)
                             .text_size(px(14.0))
                             .line_height(px(20.0))

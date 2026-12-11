@@ -1,6 +1,6 @@
 //! Stream details basics on Setup (`MetadataEditor` title/description/privacy/save).
 
-use gpui::{AnyElement, Context, Entity, Focusable, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, Role, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details;
@@ -126,6 +126,9 @@ impl DestinationsPanel {
                 .title(page_copy::STREAM_DETAILS)
                 .child(
                     div()
+                        .id("stream-details-loading")
+                        .role(Role::Status)
+                        .aria_label(page_copy::LOADING_DETAILS)
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
                         .child(page_copy::LOADING_DETAILS),
@@ -182,17 +185,30 @@ impl DestinationsPanel {
             .draft
             .as_ref()
             .is_none_or(|draft| draft.title.trim().is_empty());
-        let title_issue = state
-            .validation
+        // `BroadcastInfoFields` judges the typed words itself
+        // (`broadcastInfoIssues`): an edit drops the backend's validation
+        // until the draft is checked again, and the emptied title must still
+        // say so (P749). The backend's own issue stays the fallback.
+        let (local_title, local_description) = state
+            .draft
             .as_ref()
-            .and_then(|v| v.issue("title", None))
-            .filter(|_| self.title_checked || !title_empty)
-            .map(|i| i.message.clone());
-        let description_issue = state
-            .validation
-            .as_ref()
-            .and_then(|v| v.issue("description", None))
-            .map(|i| i.message.clone());
+            .map(|draft| details::info_issues(&draft.title, &draft.description, self.title_checked))
+            .unwrap_or_default();
+        let title_issue = local_title.or_else(|| {
+            state
+                .validation
+                .as_ref()
+                .and_then(|v| v.issue("title", None))
+                .filter(|_| self.title_checked || !title_empty)
+                .map(|i| i.message.clone())
+        });
+        let description_issue = local_description.or_else(|| {
+            state
+                .validation
+                .as_ref()
+                .and_then(|v| v.issue("description", None))
+                .map(|i| i.message.clone())
+        });
 
         // `BroadcastInfoFields`: privacy is YouTube's, drawn while a YouTube
         // destination is on.
@@ -238,64 +254,30 @@ impl DestinationsPanel {
         let draft = state.draft.as_ref();
         let thumbnail_asset_id = draft.and_then(|d| d.thumbnail_asset_id.as_deref());
         self.sync_thumbnail_preview(thumbnail_asset_id);
-        section = section.child(self.thumbnail_row(
-            thumbnail_asset_id,
-            youtube_signed_in,
-            disabled || state.save_pending,
-            window,
-            cx,
-        ));
+        // P737 (`ThumbnailField`): only while a YouTube destination is on,
+        // and off until the YouTube account is signed in (a stream key
+        // can't take a thumbnail; the hint says so).
+        if youtube_on {
+            section = section.child(self.thumbnail_row(
+                thumbnail_asset_id,
+                youtube_signed_in,
+                disabled || state.save_pending || !youtube_signed_in,
+                window,
+                cx,
+            ));
+        }
 
-        // Category pickers for Twitch / Kick, and X's category and
-        // announcement, when those destinations are on.
-        let platforms = self.studio.platforms_now();
-        let capture = self.studio.snapshot().settings.capture_doc.clone();
-        let targets = videorc_app_core::livestream::targets::targets(&capture);
-        for target in &targets {
-            if !target.enabled {
-                continue;
-            }
-            let platform = target.platform.as_str();
-            let override_draft =
-                draft.and_then(|d| d.target_overrides.iter().find(|o| o.platform == platform));
-            match platform {
-                "twitch" if platforms.account("twitch").is_some() => {
-                    section = section.child(self.category_row(
-                        "twitch",
-                        page_copy::TWITCH_CATEGORY,
-                        override_draft.and_then(|o| o.twitch_category_id.as_deref()),
-                        override_draft.and_then(|o| o.twitch_category_name.as_deref()),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                "kick" if platforms.account("kick").is_some() => {
-                    let kick_id = override_draft
-                        .and_then(|o| o.kick_category_id)
-                        .map(|id| id.to_string());
-                    section = section.child(self.category_row(
-                        "kick",
-                        page_copy::KICK_CATEGORY,
-                        kick_id.as_deref(),
-                        override_draft.and_then(|o| o.kick_category_name.as_deref()),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                "x" => {
-                    section = section.child(self.x_details_rows(
-                        override_draft.and_then(|o| o.x_category_id.as_deref()),
-                        override_draft.and_then(|o| o.x_category_name.as_deref()),
-                        override_draft.and_then(|o| o.x_announce),
-                        disabled || state.save_pending,
-                        window,
-                        cx,
-                    ));
-                }
-                _ => {}
-            }
+        // P738–P746: the rows for each destination (its categories,
+        // language, X's announcement and Made for kids live inside them).
+        if let Some(draft) = state.draft.as_ref() {
+            section = section.child(self.details_for_each(
+                draft,
+                state.validation.as_ref(),
+                disabled || state.save_pending,
+                t,
+                window,
+                cx,
+            ));
         }
 
         section.into_any_element()

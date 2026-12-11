@@ -45,6 +45,11 @@ import {
 } from './lib/windows-native-screen-gates.mjs'
 import { readWindowsPowerSource, windowsBatteryPowerWarning } from './lib/windows-power-source.mjs'
 import {
+  noSmokeDeviceReason,
+  pickSmokeDevice,
+  realDevicesLaunchEnv
+} from './lib/smoke-fixture-devices.mjs'
+import {
   assertBundledBackgroundFrame,
   connectBackend,
   extractRgbFrame,
@@ -146,6 +151,8 @@ const launched = await launchDevApp({
     : ['backend-ready'],
   packagedSmokeCommandCapability,
   env: {
+    // The run's own opt-in reaches the app, as this script's picks read it.
+    ...realDevicesLaunchEnv(),
     VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
     VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
     VIDEORC_DISABLE_AUTO_PREVIEW: '1',
@@ -211,14 +218,11 @@ try {
   const screen = await startAvailableWindowsScreenPreview(ws, candidates)
   selectedScreen = screen
   const minimumBmpPreviewAdvances = requiredBmpPreviewAdvances(screen)
-  const camera = includeCamera
-    ? (deviceList?.devices ?? []).find(
-        (device) => device.kind === 'camera' && device.status === 'available'
-      )
-    : null
+  // The fixture camera, never a real one unless the run opts in.
+  const camera = includeCamera ? pickSmokeDevice(deviceList?.devices, 'camera') : null
   if (includeCamera && !camera) {
     throw new Error(
-      `Screen+camera smoke requested but no available camera was found: ${JSON.stringify(deviceList?.devices ?? [])}`
+      `Screen+camera smoke requested but there is ${noSmokeDeviceReason('camera')}: ${JSON.stringify(deviceList?.devices ?? [])}`
     )
   }
   selectedCamera = camera
@@ -294,7 +298,11 @@ try {
     )
   }
   const recordingStartedAt = Date.now()
-  const activeRecording = await waitForActiveNativeScreenRecording(ws, screen.id)
+  const activeRecording = await waitForActiveNativeScreenRecording(
+    ws,
+    screen.id,
+    started?.sessionId
+  )
   if (requireEncodedBridge) {
     assertEncodedBridgeDiagnostics(activeRecording.diagnostics, {
       requireOutput: false,
@@ -783,7 +791,7 @@ async function waitForNonblankBmpFrame(connection) {
   })
 }
 
-async function waitForActiveNativeScreenRecording(ws, sourceId) {
+async function waitForActiveNativeScreenRecording(ws, sourceId, sessionId = null) {
   const deadline = Date.now() + timeoutMs
   let last
   while (Date.now() < deadline) {
@@ -793,7 +801,12 @@ async function waitForActiveNativeScreenRecording(ws, sourceId) {
       request(ws, timeoutMs, 'recording.status')
     ])
     last = { diagnostics, compositor, recording }
-    if (nativeWindowsScreenRecordingActive(last, sourceId, { outputMode: outputPlan.outputMode })) {
+    if (
+      nativeWindowsScreenRecordingActive(last, sourceId, {
+        outputMode: outputPlan.outputMode,
+        sessionId
+      })
+    ) {
       return last
     }
     await sleep(100)

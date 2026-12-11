@@ -7,8 +7,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -35,9 +37,11 @@ import {
   macosLaunchServicesAppSpawnSpec,
   performanceAppSpawnSpec,
   prebuildDevBackend,
+  probeDarwinProcessIdentity,
   readMacosLaunchServicesAppOwnership,
   resolveMacosLaunchServicesAppPid,
   resolveSmokeAppDirs,
+  SMOKE_FIXTURE_CAMERA_DIR,
   smokeAppEnv,
   stopProcess,
   terminateMacosLaunchServicesOwnedProcess,
@@ -69,6 +73,8 @@ const SMOKE_ENV_KEYS = [
   'VIDEORC_SMOKE_APP_OWNERSHIP_TOKEN',
   'VIDEORC_SMOKE_TRASH_DIR',
   'VIDEORC_PACKAGED_SMOKE_TEST',
+  'VIDEORC_FIXTURE_CAMERA',
+  'VIDEORC_SMOKE_ALLOW_REAL_DEVICES',
   'XDG_DATA_HOME'
 ]
 
@@ -251,6 +257,22 @@ test('macOS LaunchServices cleanup signals only a matching captured process iden
   assert.equal(probes.length, 0)
 })
 
+test('a Darwin process mid-exit, "(Videorc)" in ps, counts as exited, not as an unresolvable path', () => {
+  const ps = (comm) => () => `52578 Sat Dec  5 13:51:20 2026 ${comm}\n`
+  assert.equal(
+    probeDarwinProcessIdentity(52578, { execFile: ps('(Videorc)'), platform: 'darwin' }),
+    null
+  )
+  assert.throws(
+    () =>
+      probeDarwinProcessIdentity(52578, {
+        execFile: ps('/no/such/Videorc.app/Contents/MacOS/Videorc'),
+        platform: 'darwin'
+      }),
+    /could not be resolved/
+  )
+})
+
 test('macOS LaunchServices cleanup treats a reused PID as exited without signaling it', async () => {
   const identity = launchServicesProcessIdentity()
   const signals = []
@@ -348,6 +370,106 @@ test('smokeAppEnv enables ledger reaping by default for isolated smoke launches'
     assert.equal(env.VIDEORC_SMOKE_PRINT_BACKEND_READY, '1')
     assert.equal(env.VIDEORC_APP_DATA_DIR, resolve(stateDir, 'app-data'))
     assert.equal(env.VIDEORC_USER_DATA_DIR, resolve(stateDir, 'user-data'))
+  })
+})
+
+test('smokeAppEnv lists the fixture camera for every debug launch (incident 2026-12-09)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    assert.equal(smokeAppEnv(base).VIDEORC_FIXTURE_CAMERA, SMOKE_FIXTURE_CAMERA_DIR)
+    assert.ok(existsSync(join(SMOKE_FIXTURE_CAMERA_DIR, 'fixture.json')))
+    // A run's own fixture wins.
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_FIXTURE_CAMERA: '/tmp/own-fixture' }).VIDEORC_FIXTURE_CAMERA,
+      '/tmp/own-fixture'
+    )
+    // A packaged build refuses the variable, so it gets none, even one the
+    // shell or the run exported.
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
+    process.env.VIDEORC_FIXTURE_CAMERA = '/tmp/shell-fixture'
+    assert.equal(smokeAppEnv(base).VIDEORC_FIXTURE_CAMERA, '/tmp/shell-fixture')
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
+    assert.equal(
+      smokeAppEnv({
+        ...base,
+        VIDEORC_PACKAGED_SMOKE_TEST: '1',
+        VIDEORC_FIXTURE_CAMERA: '/tmp/own-fixture'
+      }).VIDEORC_FIXTURE_CAMERA,
+      undefined
+    )
+    // A run opts out with an empty value, past the shell's too.
+    assert.equal(
+      'VIDEORC_FIXTURE_CAMERA' in smokeAppEnv({ ...base, VIDEORC_FIXTURE_CAMERA: '' }),
+      false
+    )
+  })
+})
+
+test('every smoke launch path carries VIDEORC_SMOKE_RUN=1 (review round 2 of #2999)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    // Whatever flags the run passes, and even if it tries to turn it off.
+    for (const env of [
+      base,
+      { ...base, VIDEORC_SMOKE_COMMAND_SERVER: '1' },
+      { ...base, VIDEORC_APP: 'gpui' },
+      { ...base, VIDEORC_PACKAGED_SMOKE_TEST: '1' },
+      { ...base, VIDEORC_SMOKE_RUN: '0' }
+    ]) {
+      assert.equal(smokeAppEnv(env).VIDEORC_SMOKE_RUN, '1', JSON.stringify(env))
+    }
+    const childEnv = smokeAppEnv(base)
+    // The dev app, a caller's own executable, and the macOS LaunchServices
+    // launch all carry it to the app.
+    assert.equal(devAppSpawnSpec({ env: childEnv }).options.env.VIDEORC_SMOKE_RUN, '1')
+    assert.equal(
+      appSpawnSpec({ command: '/tmp/Videorc', env: childEnv }).options.env.VIDEORC_SMOKE_RUN,
+      '1'
+    )
+    const launchServices = macosLaunchServicesAppSpawnSpec({
+      command: '/private/tmp/Videorc.app/Contents/MacOS/Videorc',
+      env: childEnv,
+      requestedEnv: {},
+      outputPaths: { stdout: '/private/tmp/o.log', stderr: '/private/tmp/e.log' },
+      appOwnership: { path: '/private/tmp/launch.app-ownership.json', token: 'o'.repeat(43) },
+      platform: 'darwin'
+    })
+    assert.ok(launchServices.args.includes('VIDEORC_SMOKE_RUN=1'), launchServices.args.join(' '))
+  })
+  // launchDevApp builds its child env only through smokeAppEnv, and every
+  // spawn spec it chooses takes that env.
+  const source = readFileSync(join(import.meta.dirname, 'app-launcher.mjs'), 'utf8')
+  assert.match(source, /const childEnv = smokeAppEnv\(env\)/)
+  assert.match(source, /macosLaunchServicesAppSpawnSpec\(\{[\s\S]*?env: childEnv/)
+  assert.match(source, /appSpawnSpec\(\{ \.\.\.requestedSpawnSpec, env: childEnv \}\)/)
+  assert.match(source, /devAppSpawnSpec\(\{ env: childEnv \}\)/)
+})
+
+test('smokeAppEnv opts in to real devices only when the run itself asks (incident 2026-12-09)', () => {
+  withCleanSmokeEnv(() => {
+    const base = { VIDEORC_SMOKE_STATE_DIR: '/tmp/videorc-smoke-state' }
+    process.env.VIDEORC_SMOKE_ALLOW_REAL_DEVICES = '1'
+    assert.equal(
+      'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' in smokeAppEnv(base),
+      false,
+      'the shell does not count'
+    )
+    assert.equal(
+      smokeAppEnv({ ...base, VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' })
+        .VIDEORC_SMOKE_ALLOW_REAL_DEVICES,
+      '1'
+    )
+    assert.equal(
+      'VIDEORC_SMOKE_ALLOW_REAL_DEVICES' in
+        smokeAppEnv({ ...base, VIDEORC_SMOKE_ALLOW_REAL_DEVICES: 'true' }),
+      false
+    )
   })
 })
 
@@ -996,6 +1118,75 @@ test('stopProcess reports leaked children when SIGKILL cannot finish teardown', 
     }),
     /did not exit after SIGTERM -> SIGTERM -> SIGKILL/
   )
+})
+
+// W198: Windows reuses a pid as soon as Node lets go of an exited child's
+// handle. A second stop of a long-dead app (the parity sweep's cleanup) asked
+// `kill(pid, 0)`, got the stranger now holding that number, and ran
+// `taskkill /PID <pid> /T /F` on it and its whole tree.
+test('stopProcess never signals an exited Windows child by its (reusable) pid', async () => {
+  const child = fakeChild(4321)
+  child.exitCode = 0
+  const result = await stopProcess(child, {
+    platform: 'win32',
+    beforeStop: () => {
+      throw new Error('beforeStop must not run for an exited Windows child')
+    },
+    signalProcessGroup: () => {
+      throw new Error('taskkill must never reach a pid Windows may have reused')
+    },
+    waitForChildExit: async () => {
+      throw new Error('an exited child must not be awaited')
+    },
+    waitForProcessGroupExit: async () => {
+      throw new Error('an exited child must not be awaited')
+    },
+    // The number is alive again: some other process holds it now.
+    processGroupExists: () => true
+  })
+  assert.equal(result.state, 'skipped')
+  assert.equal(result.processGroupExited, true)
+  assert.deepEqual(result.signals, [])
+})
+
+test('stopProcess stops signalling a Windows child once it has exited, even if its pid answers', async () => {
+  const child = fakeChild(4322)
+  const signals = []
+  const result = await stopProcess(child, {
+    platform: 'win32',
+    signalProcessGroup: (_pid, _child, signal) => {
+      signals.push(signal)
+      return false
+    },
+    waitForChildExit: async () => {
+      child.exitCode = 1
+    },
+    waitForProcessGroupExit: async () => {
+      throw new Error('no group wait after the child exited on Windows')
+    },
+    processGroupExists: () => true
+  })
+  assert.equal(result.state, 'terminated')
+  assert.deepEqual(signals, ['SIGTERM'])
+})
+
+test('stopProcess keeps the POSIX group check after the child exits', async () => {
+  const child = fakeChild(4323)
+  child.exitCode = 0
+  const signals = []
+  let groupAlive = true
+  const result = await stopProcess(child, {
+    platform: 'linux',
+    signalProcessGroup: (_pid, _child, signal) => {
+      signals.push(signal)
+      if (signal === 'SIGKILL') groupAlive = false
+    },
+    waitForChildExit: async () => {},
+    waitForProcessGroupExit: async () => {},
+    processGroupExists: () => groupAlive
+  })
+  assert.equal(result.state, 'killed')
+  assert.deepEqual(signals, ['SIGTERM', 'SIGTERM', 'SIGKILL'])
 })
 
 function fakeChild(pid) {

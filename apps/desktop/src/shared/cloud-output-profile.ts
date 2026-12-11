@@ -153,16 +153,45 @@ export function managedDestinationProblem(
 
 const ORIENTATION_WORD = { horizontal: 'Horizontal', vertical: 'Vertical' } as const
 
+/** "a", "a and b", "a, b and c". */
+const listWords = (parts: readonly string[]): string =>
+  parts.length <= 1
+    ? parts.join('')
+    : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`
+
+/**
+ * What the settings asked for where the room sends something else, from the
+ * request of the same orientation: "(you asked for 60 fps and 8 Mbps)", with
+ * the size it was scaled to when the resolution differs. Null when nothing
+ * differs or no request matches, so the caller keeps the plain wording.
+ */
+function askedNote(o: ManagedEffectiveOutput, asked: ManagedOutput | undefined): string | null {
+  if (!asked || o.differences.length === 0) return null
+  const parts: string[] = []
+  if (o.differences.includes('resolution')) parts.push(`${asked.width}×${asked.height}`)
+  if (o.differences.includes('fps')) parts.push(`${asked.fps} fps`)
+  if (o.differences.includes('bitrate')) parts.push(`${asked.videoKbps / 1000} Mbps`)
+  if (parts.length === 0) return null
+  const scaled = o.differences.includes('resolution') ? `; scaled to ${o.width}×${o.height}` : ''
+  return ` (you asked for ${listWords(parts)}${scaled})`
+}
+
 /** One sentence per output: what viewers get, and what differs from the request. */
 export function managedProfileDescription(profile: ManagedOutputProfile | undefined): string {
   if (!profile || profile.version !== 1)
     return "This room didn't report its output profile. Reopen the room to see it."
   const lines = profile.effective.map((o) => {
+    const asked = askedNote(
+      o,
+      profile.requested.find((r) => r.orientation === o.orientation)
+    )
     const notes: string[] = []
     if (o.differences.includes('resolution')) notes.push('scaled to 1080p')
     if (o.differences.includes('fps')) notes.push(`${o.pictureFps} fps picture`)
     if (o.differences.includes('bitrate')) notes.push(`${o.videoKbps / 1000} Mbps`)
-    return `${ORIENTATION_WORD[o.orientation]} ${o.width}×${o.height}, ${o.pictureFps} fps picture in a ${o.fps} fps stream, ${o.videoKbps / 1000} Mbps H.264, AAC ${o.audioKbps} kbps${notes.length ? ` (differs from your settings: ${notes.join(', ')})` : ''}`
+    const differs =
+      asked ?? (notes.length ? ` (differs from your settings: ${notes.join(', ')})` : '')
+    return `${ORIENTATION_WORD[o.orientation]} ${o.width}×${o.height}, ${o.pictureFps} fps picture in a ${o.fps} fps stream, ${o.videoKbps / 1000} Mbps H.264, AAC ${o.audioKbps} kbps${differs}`
   })
   return `${lines.join('. ')}. ${profile.effective.length === 2 ? 'Each orientation is its own cloud output' : 'One cloud output'}; recording adds one per orientation. 1440p and 4K aren't available yet.`
 }

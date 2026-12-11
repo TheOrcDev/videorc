@@ -48,6 +48,13 @@ pub(crate) fn initial_bounds_and_min_size(
         .primary_display()
         .or_else(|| cx.displays().into_iter().next());
     if let Some(display) = primary {
+        // On Windows the frame GPUI adds around the bounds must fit too (W199).
+        #[cfg(target_os = "windows")]
+        let work_area = videorc_app_core::desktop::window_frames::content_area_inside_frame(
+            rect_of(display.visible_bounds()),
+            crate::platform::windows::window_frame_insets(),
+        );
+        #[cfg(not(target_os = "windows"))]
         let work_area = rect_of(display.visible_bounds());
         let frame = centered_frame_in_work_area(desired, min_size, work_area);
         let (min_w, min_h) = clamp_min_size_to_work_area(min_size, work_area);

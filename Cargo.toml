@@ -62,8 +62,28 @@ qrcode = { version = "0.14", default-features = false }
 #    `Window::activate_a11y_in_process` so the driver builds the tree on Linux,
 #    where the switch is the desktop's AT-SPI flag (L6), and
 #    `NativeView::set_ignores_mouse` so the wheel over the docked Preview
-#    scrolls the page as in Electron (L1). The diff is
+#    scrolls the page as in Electron (L1), and
+#    `aria_active_descendant_of` so the command palette's selected row is
+#    announced while the search field keeps focus (the Orca run). The diff is
 #    `patches/gpui-pre.patch`. Drop each part when a gpui-pre release has it.
+#    Also (S0.5): a fallback font keeps the requested weight, style and
+#    features, so `tnum` keeps digits one width under `.SystemUIFont` on Linux
+#    (IBM Plex Sans there, rarely installed, so always a fallback). And, for
+#    tests only (`test-support`), `Window::simulate_a11y_action`, which sends
+#    an accessibility action through GPUI's own handling. And `aria_modal`:
+#    an open dialog leaves the page behind it out of the accessibility tree,
+#    as the web's aria-modal dialog does, its popups and tooltips with it,
+#    and `aria_exposed_behind_modal` keeps the toasts in it (W193).
+# 3. gpui-pre-linux 0.3.14: X11 IME through XIM (S0.5). No IC request before
+#    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
+#    dropped XIM for the session), and the IC is focused when it is made (on
+#    the window focused then) and unfocused on FocusOut, so an input method
+#    chosen before the first key applies. And variable font weights: Linux
+#    draws text with our copy of gpui_wgpu's CosmicTextSystem, which shapes
+#    and draws each weight a face's `wght` axis covers, so Medium, Semibold
+#    and Bold of Adwaita Sans (and other variable families) stop drawing
+#    Regular. The diff is `patches/gpui-pre-linux.patch`. Drop each part
+#    when a gpui-pre release has it.
 #
 # Not a GPUI patch (D1's count is GPUI's): webrtc-sys-build 0.3.21, the
 # crate that downloads the prebuilt libwebrtc the backend links on macOS,
@@ -72,10 +92,23 @@ qrcode = { version = "0.14", default-features = false }
 # (plan 260 review 2026-11-28, I10). The diff is
 # `patches/webrtc-sys-build.patch`; `scripts/lib/libwebrtc-pin.test.mjs` fails if a LiveKit
 # bump moves off 0.3.21 and leaves the download unchecked.
+#
+# Not a GPUI patch either: global-hotkey 0.7.0, the app's global shortcuts on
+# macOS, Windows and Linux X11. Its X11 thread checked for (un)register
+# requests only every 50 ms while each request blocks the app's main thread,
+# so X11 start-up spent about 450 ms registering the default keys and every
+# shortcut change froze the app. Our copy waits on the channel instead
+# (`recv_timeout`); the diff is `patches/global-hotkey.patch`, touches only
+# the X11 backend (compiled on Linux and the BSDs, never macOS or Windows), and
+# `pnpm check:gpui-patches` checks it like the GPUI ones. Upstream (0.11.0,
+# and its `dev` branch) still polls; `scripts/lib/global-hotkey-patch.test.mjs`
+# fails if a bump leaves the patch unused.
 [patch.crates-io]
 gpui-pre-apple = { path = "patches/gpui-pre-apple" }
 gpui-pre = { path = "patches/gpui-pre" }
+gpui-pre-linux = { path = "patches/gpui-pre-linux" }
 webrtc-sys-build = { path = "patches/webrtc-sys-build" }
+global-hotkey = { path = "patches/global-hotkey" }
 
 # Disable incremental codegen for dev builds. On macOS arm64, stale incremental
 # serde codegen artifacts have produced invalid links for the backend binary.

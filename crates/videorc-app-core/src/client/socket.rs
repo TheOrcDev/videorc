@@ -632,6 +632,29 @@ pub fn decode_result<M: Method>(payload: Value) -> Result<M::Result, RpcError> {
     })
 }
 
+/// Any message off the backend's socket, read in one pass: an event
+/// (`event` present: then `payload` is required) or a response (`id`, `ok`).
+/// `event` and `payload` tell a key that is absent (`None`) from one that is
+/// `null` (`Some(Value::Null)`), as the two-step read did.
+#[derive(serde::Deserialize)]
+struct WireMessage {
+    #[serde(default, deserialize_with = "present")]
+    event: Option<Value>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    payload: Option<Value>,
+    #[serde(default)]
+    error: Option<videorc_protocol::ResponseError>,
+}
+
+/// A key that is there, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 /// Routes one text frame: a response to its waiter, an event to the
 /// subscribers. `Err` names what was unreadable; the socket carries on.
 fn route_text(
@@ -642,16 +665,33 @@ fn route_text(
     if text.len() > MAX_WIRE_MESSAGE_BYTES {
         return Err(format!("{} bytes is over the limit", text.len()));
     }
-    let value: Value = serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
-    if value.get("event").is_some() {
-        let event: ServerEvent = serde_json::from_value(value)
-            .map_err(|error| format!("bad event envelope: {error}"))?;
+    // One pass: the message is read straight into its envelope (an event or
+    // a response) instead of into a `Value` that is then read again.
+    // `preview.frameReady` alone arrives 30 times a second, and the lease
+    // socket answers twice per frame.
+    let wire: WireMessage =
+        serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+    if let Some(event) = wire.event {
+        let Value::String(event) = event else {
+            return Err("bad event envelope: the event name is not a string".to_string());
+        };
+        let Some(payload) = wire.payload else {
+            return Err("bad event envelope: missing field `payload`".to_string());
+        };
         // No subscriber is not an error: the lease socket mutes itself.
-        let _ = events.send(event);
+        let _ = events.send(ServerEvent { event, payload });
         return Ok(());
     }
-    let response: ServerResponse =
-        serde_json::from_value(value).map_err(|error| format!("bad response envelope: {error}"))?;
+    let (Some(id), Some(ok)) = (wire.id, wire.ok) else {
+        return Err("bad response envelope: missing field `id` or `ok`".to_string());
+    };
+    let response = ServerResponse {
+        id,
+        ok,
+        // `"payload": null` is a null result, as before.
+        payload: wire.payload.filter(|payload| !payload.is_null()),
+        error: wire.error,
+    };
     let Some(waiter) = pending
         .lock()
         .ok()
@@ -742,6 +782,129 @@ mod tests {
         assert!(route_text("not json", &pending, &events).is_err());
         assert!(route_text(r#"{"event":"x"}"#, &pending, &events).is_err());
         assert!(route_text(r#"{"ok":true}"#, &pending, &events).is_err());
+    }
+
+    /// The two-step read `route_text` had before the one-pass envelope
+    /// (text → `Value` → `ServerEvent`/`ServerResponse`), kept as the
+    /// reference the new read must route exactly like.
+    fn route_text_reference(
+        text: &str,
+        pending: &PendingMap,
+        events: &broadcast::Sender<ServerEvent>,
+    ) -> Result<(), String> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+        if value.get("event").is_some() {
+            let event: ServerEvent = serde_json::from_value(value)
+                .map_err(|error| format!("bad event envelope: {error}"))?;
+            let _ = events.send(event);
+            return Ok(());
+        }
+        let response: ServerResponse = serde_json::from_value(value)
+            .map_err(|error| format!("bad response envelope: {error}"))?;
+        let Some(waiter) = pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&response.id))
+        else {
+            return Ok(());
+        };
+        let result = if response.ok {
+            Ok(response.payload.unwrap_or(Value::Null))
+        } else {
+            let (code, message) = match response.error {
+                Some(error) => (error.code, error.message),
+                None => (
+                    codes::BACKEND_REQUEST_FAILED.to_string(),
+                    "Videorc's engine couldn't do that.".to_string(),
+                ),
+            };
+            Err(RpcError {
+                method: waiter.method.clone(),
+                code,
+                message,
+            })
+        };
+        let _ = waiter.tx.send(result);
+        Ok(())
+    }
+
+    /// What one message did: an event (name, payload), a waiter's result, or
+    /// nothing; or the read failed.
+    #[derive(Debug, PartialEq)]
+    enum Routed {
+        Event(String, Value),
+        Answered(Result<Value, (String, String, String)>),
+        Nothing,
+        Failed,
+    }
+
+    fn routed_by(
+        route: fn(&str, &PendingMap, &broadcast::Sender<ServerEvent>) -> Result<(), String>,
+        text: &str,
+    ) -> Routed {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events, mut event_rx) = broadcast::channel(4);
+        let mut answer = pending_entry(&pending, "a");
+        if route(text, &pending, &events).is_err() {
+            return Routed::Failed;
+        }
+        if let Ok(event) = event_rx.try_recv() {
+            return Routed::Event(event.event, event.payload);
+        }
+        match answer.try_recv() {
+            Ok(result) => {
+                Routed::Answered(result.map_err(|error| (error.method, error.code, error.message)))
+            }
+            Err(_) => Routed::Nothing,
+        }
+    }
+
+    /// Every shape a message can take routes exactly as the two-step read
+    /// did: events (with an object, a null or no payload, a bad name),
+    /// answers (ok with a payload, a null one or none; refused with an error
+    /// or without), late answers, and garbage.
+    #[test]
+    fn the_one_pass_read_routes_every_message_as_before() {
+        let corpus = [
+            r#"{"event":"preview.frameReady","payload":{"framesRendered":7,"frameAgeMs":3.5}}"#,
+            r#"{"event":"backend.ready","payload":{"port":1}}"#,
+            r#"{"event":"x","payload":null}"#,
+            r#"{"event":"x","payload":[1,2]}"#,
+            r#"{"event":"x","payload":"s"}"#,
+            r#"{"event":"x"}"#,
+            r#"{"event":null,"payload":{}}"#,
+            r#"{"event":7,"payload":{}}"#,
+            r#"{"event":"x","payload":{},"id":"a","ok":true}"#,
+            r#"{"event":"x","payload":{},"extra":true}"#,
+            r#"{"id":"a","ok":true,"payload":{"x":1}}"#,
+            r#"{"id":"a","ok":true,"payload":null}"#,
+            r#"{"id":"a","ok":true}"#,
+            r#"{"id":"a","ok":true,"payload":[1]}"#,
+            r#"{"id":"a","ok":false,"error":{"code":"forbidden","message":"no"}}"#,
+            r#"{"id":"a","ok":false}"#,
+            r#"{"id":"a","ok":false,"error":null}"#,
+            r#"{"id":"a","ok":true,"payload":{"x":1},"extra":1}"#,
+            r#"{"id":"zzz","ok":true}"#,
+            r#"{"id":"a"}"#,
+            r#"{"ok":true}"#,
+            r#"{"id":1,"ok":true}"#,
+            r#"{"id":"a","ok":"yes"}"#,
+            r#"{"id":"a","ok":false,"error":{"code":"x"}}"#,
+            r#"{}"#,
+            r#"[]"#,
+            r#""text""#,
+            r#"null"#,
+            "not json",
+            "",
+        ];
+        for text in corpus {
+            assert_eq!(
+                routed_by(route_text, text),
+                routed_by(route_text_reference, text),
+                "{text}"
+            );
+        }
     }
 
     #[test]

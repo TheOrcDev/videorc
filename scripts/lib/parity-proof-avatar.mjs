@@ -134,7 +134,9 @@ export const SCENARIOS = [
       {
         cmd: ['studio-avatar-parity-seed', { ...READY_GATE, onboarding: { open: true, step: 1 } }],
         wait: 400
-      }
+      },
+      // The first scene after the tab opens can catch the tab's own library sync, which keeps the gallery disabled.
+      { gone: 'Syncing' }
     ],
     close: CLOSE_DIALOG,
     finally: CLEAR_SEED

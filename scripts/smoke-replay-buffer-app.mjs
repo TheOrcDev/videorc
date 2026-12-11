@@ -60,6 +60,7 @@ import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-cl
 import { RELOAD_KEEPING_SEED_JS, UI_SETTINGS_READY_JS } from './lib/renderer-profile-seed.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
+import { readGpuiStatusBar } from './lib/gpui-status-bar.mjs'
 import { removeProfileDir } from './lib/profile-dir-removal.mjs'
 
 const { values: args } = parseArgs({
@@ -394,7 +395,16 @@ try {
     fail(`the buffer-only session ${ringOn.sessionId} has a Library row`)
   }
   const statusBar = gpuiApp
-    ? { result: { state: await createUiDriver(smoke).readText({ id: 'open-health' }) } }
+    ? {
+        // A release build has no element ids: read the words either way.
+        result: {
+          state: (
+            await readGpuiStatusBar(createUiDriver(smoke), (name, params) =>
+              requestSmokeCommand(smoke, name, params, { timeoutMs })
+            )
+          ).words
+        }
+      }
     : await requestSmokeCommand(
         smoke,
         'eval-js',

@@ -254,6 +254,8 @@ pub fn camera_background_line(
 #[serde(rename_all = "camelCase", default)]
 pub struct SmokeCameraStateSeed {
     pub camera_reason: Option<String>,
+    /// The microphone picker's switch reason (the Studio's Audio row).
+    pub microphone_reason: Option<String>,
     pub preview_camera: Option<Value>,
     pub clear: bool,
 }
@@ -265,12 +267,14 @@ impl<B: StudioBackend> Studio<B> {
     pub fn seed_camera_state_for_smoke(&self, seed: SmokeCameraStateSeed) {
         if seed.clear {
             self.lock().smoke_camera_reason_override = None;
+            self.lock().smoke_microphone_reason_override = None;
             self.telemetry
                 .send_modify(|telemetry| telemetry.preview_camera = None);
             self.publish();
             return;
         }
         self.lock().smoke_camera_reason_override = seed.camera_reason;
+        self.lock().smoke_microphone_reason_override = seed.microphone_reason;
         self.telemetry
             .send_modify(|telemetry| telemetry.preview_camera = seed.preview_camera);
         self.publish();
@@ -295,8 +299,7 @@ impl SourcesSectionView {
         let discovery_pending = !matches!(snapshot.connection, Connection::Connected { .. })
             || !snapshot.sources.devices_known;
         let session = &snapshot.session;
-        let owns = session.phase.is_active() && !session.status.replay_only;
-        let session_active = owns || session.start_pending || session.stop_pending;
+        let session_active = session.is_session_active();
         let camera_reason = snapshot.source_reasons[1].clone();
         let camera_id = text(&sources, "cameraId");
         let picker = picker_view(&PickerInput {

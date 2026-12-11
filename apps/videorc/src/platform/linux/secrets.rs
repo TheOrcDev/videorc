@@ -7,32 +7,35 @@
 //! items if Linux moves onto it. The transfer is the spec's `plain` session:
 //! the bytes cross the session bus only, as with libsecret's default.
 //!
-//! No unlock prompt is opened: a locked keyring answers "no access", the
-//! probe reads unavailable, and the setup alert says what to do ("Unlock it
-//! if your desktop asks").
+//! The startup and Health probes never open a prompt. A store or read of a
+//! real secret can finish the keyring's unlock prompt.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ashpd::zbus;
 use ashpd::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use futures_util::StreamExt;
 use videorc_app_core::desktop::linux::secret_store::{
-    SECRET_SERVICE_NAME, SecretBackend, SecretError,
+    PROBE_ACCOUNT, SECRET_SERVICE_NAME, SecretBackend, SecretError,
 };
 
 use super::bus::{Bus, CALL_DEADLINE};
 
 const SERVICE: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
-/// The default collection, through its alias (a login keyring).
-const DEFAULT_COLLECTION: &str = "/org/freedesktop/secrets/aliases/default";
 const SERVICE_INTERFACE: &str = "org.freedesktop.Secret.Service";
 const COLLECTION_INTERFACE: &str = "org.freedesktop.Secret.Collection";
 const ITEM_INTERFACE: &str = "org.freedesktop.Secret.Item";
 const SESSION_INTERFACE: &str = "org.freedesktop.Secret.Session";
-/// A prompt path of "/" means no prompt was needed.
-const NO_PROMPT: &str = "/";
+const PROMPT_INTERFACE: &str = "org.freedesktop.Secret.Prompt";
+/// The Secret Service uses "/" for an absent object.
+const NO_OBJECT: &str = "/";
+/// Give the user time to enter a wallet password.
+const PROMPT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// keyring-rs's `target` when none is given.
 const TARGET: &str = "default";
@@ -77,23 +80,187 @@ impl SecretService {
         Self { bus }
     }
 
-    fn run<T, F, Fut>(&self, work: F) -> Result<T, SecretError>
+    fn run<T, F, Fut>(&self, prompts: u32, work: F) -> Result<T, SecretError>
     where
         T: Send + 'static,
         F: FnOnce(zbus::Connection) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, SecretError>> + Send + 'static,
     {
         let connection = self.bus.connection();
+        let deadline = CALL_DEADLINE + (PROMPT_DEADLINE + CALL_DEADLINE) * prompts;
         self.bus
-            .call(CALL_DEADLINE, async move {
-                let connection = connection.await?;
-                Ok(work(connection).await)
+            .call(deadline + Duration::from_secs(1), async move {
+                tokio::time::timeout(deadline, async move {
+                    let connection = connection.await?;
+                    Ok(work(connection).await)
+                })
+                .await
+                .map_err(|_| "the Secret Service didn't answer in time".to_string())?
             })
             .map_err(secret_error)?
     }
 }
 
-async fn open_session(connection: &zbus::Connection) -> Result<OwnedObjectPath, SecretError> {
+async fn default_collection(
+    connection: &zbus::Connection,
+) -> Result<Option<OwnedObjectPath>, SecretError> {
+    let service = zbus::Proxy::new(connection, SERVICE, SERVICE_PATH, SERVICE_INTERFACE)
+        .await
+        .map_err(secret_error)?;
+    let alias: OwnedObjectPath = service
+        .call("ReadAlias", &("default",))
+        .await
+        .map_err(secret_error)?;
+    if alias.as_str() != NO_OBJECT {
+        return Ok(Some(alias));
+    }
+    let collections: Vec<OwnedObjectPath> = service
+        .get_property("Collections")
+        .await
+        .map_err(secret_error)?;
+    Ok(collections.into_iter().next())
+}
+
+fn no_collection() -> SecretError {
+    SecretError::NoStorageAccess("the keyring has no collection".to_string())
+}
+
+async fn collection_proxy<'path>(
+    connection: &zbus::Connection,
+    path: &'path OwnedObjectPath,
+) -> Result<zbus::Proxy<'path>, SecretError> {
+    zbus::Proxy::new(connection, SERVICE, path.as_str(), COLLECTION_INTERFACE)
+        .await
+        .map_err(secret_error)
+}
+
+async fn collection_locked(collection: &zbus::Proxy<'_>) -> Result<bool, SecretError> {
+    collection
+        .get_property("Locked")
+        .await
+        .map_err(secret_error)
+}
+
+async fn dismiss_prompt(connection: &zbus::Connection, path: &OwnedObjectPath) {
+    let _ = tokio::time::timeout(
+        CALL_DEADLINE,
+        connection.call_method(
+            Some(SERVICE),
+            path.as_str(),
+            Some(PROMPT_INTERFACE),
+            "Dismiss",
+            &(),
+        ),
+    )
+    .await;
+}
+
+async fn complete_prompt(
+    connection: &zbus::Connection,
+    path: &OwnedObjectPath,
+) -> Result<OwnedValue, SecretError> {
+    let prompt = zbus::Proxy::new(connection, SERVICE, path.as_str(), PROMPT_INTERFACE)
+        .await
+        .map_err(secret_error)?;
+    let completed = tokio::time::timeout(PROMPT_DEADLINE, async {
+        // A prompt can complete before the method reply reaches us.
+        let mut signals = prompt
+            .receive_signal("Completed")
+            .await
+            .map_err(secret_error)?;
+        let _: () = prompt.call("Prompt", &("",)).await.map_err(secret_error)?;
+        let signal = signals.next().await.ok_or_else(|| {
+            SecretError::NoStorageAccess("the keyring closed its prompt".to_string())
+        })?;
+        let (dismissed, result): (bool, OwnedValue) =
+            signal.body().deserialize().map_err(secret_error)?;
+        if dismissed {
+            return Err(SecretError::NoStorageAccess(
+                "the keyring prompt was dismissed".to_string(),
+            ));
+        }
+        Ok(result)
+    })
+    .await;
+    match completed {
+        Ok(result) => result,
+        Err(_) => {
+            dismiss_prompt(connection, path).await;
+            Err(SecretError::NoStorageAccess(
+                "the keyring prompt timed out".to_string(),
+            ))
+        }
+    }
+}
+
+async fn unlock(
+    connection: &zbus::Connection,
+    paths: &[OwnedObjectPath],
+) -> Result<(), SecretError> {
+    let reply = connection
+        .call_method(
+            Some(SERVICE),
+            SERVICE_PATH,
+            Some(SERVICE_INTERFACE),
+            "Unlock",
+            &(paths,),
+        )
+        .await
+        .map_err(secret_error)?;
+    let (unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
+        reply.body().deserialize().map_err(secret_error)?;
+    if prompt.as_str() != NO_OBJECT {
+        // Unlock reports immediate grants in the reply and deferred grants
+        // in Completed. A completed prompt can still grant no access.
+        let result = complete_prompt(connection, &prompt).await?;
+        let granted = Vec::<OwnedObjectPath>::try_from(result).map_err(secret_error)?;
+        if !granted.is_empty() {
+            return Ok(());
+        }
+    }
+    if unlocked.is_empty() {
+        return Err(locked());
+    }
+    Ok(())
+}
+
+struct SessionGuard {
+    path: OwnedObjectPath,
+    runtime: tokio::runtime::Handle,
+    cleanup: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl SessionGuard {
+    fn new(path: OwnedObjectPath, cleanup: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            path,
+            runtime: tokio::runtime::Handle::current(),
+            cleanup: Some(Box::pin(cleanup)),
+        }
+    }
+
+    fn spawn_close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let cleanup = self.cleanup.take()?;
+        Some(self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(CALL_DEADLINE, cleanup).await;
+        }))
+    }
+
+    async fn close(mut self) {
+        // The task keeps running if the caller's deadline expires during Close.
+        if let Some(task) = self.spawn_close() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        drop(self.spawn_close());
+    }
+}
+
+async fn open_session(connection: &zbus::Connection) -> Result<SessionGuard, SecretError> {
     let reply = connection
         .call_method(
             Some(SERVICE),
@@ -106,7 +273,11 @@ async fn open_session(connection: &zbus::Connection) -> Result<OwnedObjectPath, 
         .map_err(secret_error)?;
     let (_, session): (OwnedValue, OwnedObjectPath) =
         reply.body().deserialize().map_err(secret_error)?;
-    Ok(session)
+    let connection = connection.clone();
+    let path = session.clone();
+    Ok(SessionGuard::new(session, async move {
+        close_session(&connection, &path).await;
+    }))
 }
 
 async fn close_session(connection: &zbus::Connection, session: &OwnedObjectPath) {
@@ -133,6 +304,22 @@ async fn search(
     ]
     .into_iter()
     .collect();
+    if account == PROBE_ACCOUNT {
+        // KeePassXC can open its own unlock dialog from Service.SearchItems.
+        // The probe only needs the collection where it writes its test item.
+        let path = default_collection(connection)
+            .await?
+            .ok_or_else(no_collection)?;
+        let collection = collection_proxy(connection, &path).await?;
+        if collection_locked(&collection).await? {
+            return Err(locked());
+        }
+        let items = collection
+            .call("SearchItems", &(attributes,))
+            .await
+            .map_err(secret_error)?;
+        return Ok((items, Vec::new()));
+    }
     let reply = connection
         .call_method(
             Some(SERVICE),
@@ -151,15 +338,40 @@ async fn store(
     account: String,
     secret: Vec<u8>,
 ) -> Result<(), SecretError> {
+    let interactive = account != PROBE_ACCOUNT;
+    let collection = default_collection(&connection)
+        .await?
+        .ok_or_else(no_collection)?;
+    let proxy = collection_proxy(&connection, &collection).await?;
+    if collection_locked(&proxy).await? {
+        if !interactive {
+            return Err(locked());
+        }
+        unlock(&connection, std::slice::from_ref(&collection)).await?;
+    }
+
     let session = open_session(&connection).await?;
+    // CreateItem can defer the write to a prompt that still needs the session.
+    let result = create_item(&proxy, &session.path, &account, secret, interactive).await;
+    session.close().await;
+    result
+}
+
+async fn create_item(
+    collection: &zbus::Proxy<'_>,
+    session: &OwnedObjectPath,
+    account: &str,
+    secret: Vec<u8>,
+    interactive: bool,
+) -> Result<(), SecretError> {
     let attributes: HashMap<&str, &str> = [
         ("service", SECRET_SERVICE_NAME),
-        ("username", account.as_str()),
+        ("username", account),
         ("target", TARGET),
     ]
     .into_iter()
     .collect();
-    let label = label(&account);
+    let label = label(account);
     let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
     properties.insert(
         "org.freedesktop.Secret.Item.Label",
@@ -169,11 +381,8 @@ async fn store(
         "org.freedesktop.Secret.Item.Attributes",
         Value::from(attributes),
     );
-    let reply = connection
-        .call_method(
-            Some(SERVICE),
-            DEFAULT_COLLECTION,
-            Some(COLLECTION_INTERFACE),
+    let (mut item, prompt): (OwnedObjectPath, OwnedObjectPath) = collection
+        .call(
             "CreateItem",
             &(
                 properties,
@@ -182,11 +391,16 @@ async fn store(
             ),
         )
         .await
-        .map_err(secret_error);
-    close_session(&connection, &session).await;
-    let (_, prompt): (OwnedObjectPath, OwnedObjectPath) =
-        reply?.body().deserialize().map_err(secret_error)?;
-    if prompt.as_str() != NO_PROMPT {
+        .map_err(secret_error)?;
+    if prompt.as_str() != NO_OBJECT {
+        if !interactive {
+            dismiss_prompt(collection.connection(), &prompt).await;
+            return Err(locked());
+        }
+        let result = complete_prompt(collection.connection(), &prompt).await?;
+        item = OwnedObjectPath::try_from(result).map_err(secret_error)?;
+    }
+    if item.as_str() == NO_OBJECT {
         return Err(locked());
     }
     Ok(())
@@ -196,7 +410,26 @@ async fn read(
     connection: zbus::Connection,
     account: String,
 ) -> Result<Option<Vec<u8>>, SecretError> {
-    let (unlocked, locked_items) = search(&connection, &account).await?;
+    let (mut unlocked, mut locked_items) = search(&connection, &account).await?;
+    // KeePassXC cannot list items from a locked database. Unlock the default
+    // collection when the service has no matches, then search for the item.
+    if account != PROBE_ACCOUNT
+        && unlocked.is_empty()
+        && locked_items.is_empty()
+        && let Some(path) = default_collection(&connection).await?
+        && collection_locked(&collection_proxy(&connection, &path).await?).await?
+    {
+        unlock(&connection, std::slice::from_ref(&path)).await?;
+        (unlocked, locked_items) = search(&connection, &account).await?;
+    }
+    if unlocked.is_empty() && !locked_items.is_empty() {
+        if account == PROBE_ACCOUNT {
+            return Err(locked());
+        }
+        unlock(&connection, &locked_items).await?;
+        // A service may unlock the whole collection in response to item paths.
+        (unlocked, locked_items) = search(&connection, &account).await?;
+    }
     let Some(item) = unlocked.first() else {
         return if locked_items.is_empty() {
             Ok(None)
@@ -211,11 +444,11 @@ async fn read(
             item.as_str(),
             Some(ITEM_INTERFACE),
             "GetSecret",
-            &(session.clone(),),
+            &(session.path.clone(),),
         )
         .await
         .map_err(secret_error);
-    close_session(&connection, &session).await;
+    session.close().await;
     let (_, _, value, _): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
         reply?.body().deserialize().map_err(secret_error)?;
     Ok(Some(value))
@@ -238,7 +471,8 @@ async fn remove(connection: zbus::Connection, account: String) -> Result<(), Sec
             .await
             .map_err(secret_error)?;
         let prompt: OwnedObjectPath = reply.body().deserialize().map_err(secret_error)?;
-        if prompt.as_str() != NO_PROMPT {
+        if prompt.as_str() != NO_OBJECT {
+            dismiss_prompt(&connection, &prompt).await;
             return Err(locked());
         }
     }
@@ -247,24 +481,48 @@ async fn remove(connection: zbus::Connection, account: String) -> Result<(), Sec
 
 impl SecretBackend for SecretService {
     fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
+        let prompts = if account == PROBE_ACCOUNT { 0 } else { 2 };
         let (account, secret) = (account.to_string(), secret.to_vec());
-        self.run(move |connection| store(connection, account, secret))
+        self.run(prompts, move |connection| {
+            store(connection, account, secret)
+        })
     }
 
     fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        let prompts = if account == PROBE_ACCOUNT { 0 } else { 2 };
         let account = account.to_string();
-        self.run(move |connection| read(connection, account))
+        self.run(prompts, move |connection| read(connection, account))
     }
 
     fn delete(&mut self, account: &str) -> Result<(), SecretError> {
         let account = account.to_string();
-        self.run(move |connection| remove(connection, account))
+        self.run(0, move |connection| remove(connection, account))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_timed_out_operation_closes_its_session() {
+        let (closed, closed_rx) = tokio::sync::oneshot::channel();
+        let path = OwnedObjectPath::try_from("/test/session").unwrap();
+        let session = SessionGuard::new(path, async move {
+            closed.send(()).unwrap();
+        });
+        let result = tokio::time::timeout(Duration::ZERO, async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        assert!(result.is_err());
+        tokio::time::timeout(CALL_DEADLINE, closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn a_locked_or_missing_keyring_is_no_access_and_the_rest_is_a_failure() {

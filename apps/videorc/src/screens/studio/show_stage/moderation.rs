@@ -88,7 +88,7 @@ impl GuestModeration {
                 .await
                 .unwrap_or(false);
             if ok && let Some((id, title)) = after {
-                toast_studio.post_notices(vec![NoticeCommand::Show(
+                toast_studio.post_press_answers(vec![NoticeCommand::Show(
                     ToastRequest::info(title).id(id).finish(),
                 )]);
             }

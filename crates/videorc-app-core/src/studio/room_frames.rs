@@ -46,13 +46,65 @@ pub enum FramePoll {
     Unchanged,
     /// No picture (not published, or gone): the tile shows none.
     Empty,
+    /// The route said no (`status`: a 401 for a stale token, a 5xx): nothing
+    /// new to draw, and not a picture, so a tile poller slows down
+    /// ([`poll_is_live`]) instead of asking again every 66 ms.
+    Refused { status: u16 },
 }
 
 /// The polling pace: the renderer's 30 fps.
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+/// The GPUI tiles' polling pace (plan 260, GPUI CPU): every 66 ms while a
+/// picture comes (a new frame, or one unchanged since the cursor: the person
+/// still publishes), stepping out to 250 ms and then 500 ms while every
+/// answer has no picture. 500 ms is the cap, so a guest who starts
+/// publishing shows within half a second. A frame, or a room change (who is
+/// in the room, what they publish), brings it back to 66 ms.
+pub const TILE_PACE: [Duration; 3] = [
+    Duration::from_millis(66),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
+
+/// Where a tile poller is in [`TILE_PACE`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TilePace {
+    step: usize,
+}
+
+impl TilePace {
+    /// How long to wait before the next round of polls.
+    pub fn interval(self) -> Duration {
+        TILE_PACE[self.step]
+    }
+
+    /// After a round of polls: `live` when any answer had a picture (a new
+    /// frame or an unchanged one); otherwise (no picture, a failure, nothing
+    /// to ask for) one step slower, up to the cap.
+    pub fn after_round(&mut self, live: bool) {
+        self.step = if live {
+            0
+        } else {
+            (self.step + 1).min(TILE_PACE.len() - 1)
+        };
+    }
+
+    /// The room changed (someone joined or left, a publish switched): back
+    /// to the fastest pace.
+    pub fn on_room_change(&mut self) {
+        self.step = 0;
+    }
+}
+
+/// Whether a poll's answer has a picture, for [`TilePace::after_round`].
+pub fn poll_is_live(poll: &FramePoll) -> bool {
+    matches!(poll, FramePoll::Frame { .. } | FramePoll::Unchanged)
+}
+
 /// One poll's deadline and the biggest picture read (a 4K BGRA BMP).
-pub(super) const POLL_DEADLINE: Duration = Duration::from_secs(2);
-pub(super) const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4 + 1024;
+pub const POLL_DEADLINE: Duration = Duration::from_secs(2);
+pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4 + 1024;
 
 pub(super) fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -106,7 +158,8 @@ pub fn read_poll(status: u16, headers: &[(String, String)], body: Vec<u8>) -> Fr
             }
         }
         204 if header("x-videorc-layer-empty").is_some() => FramePoll::Empty,
-        _ => FramePoll::Unchanged,
+        204 | 304 => FramePoll::Unchanged,
+        status => FramePoll::Refused { status },
     }
 }
 
@@ -276,6 +329,78 @@ mod tests {
             read_poll(204, &headers(&[("x-videorc-layer-empty", "1")]), Vec::new()),
             FramePoll::Empty
         );
-        assert_eq!(read_poll(401, &[], Vec::new()), FramePoll::Unchanged);
+        assert_eq!(
+            read_poll(401, &[], Vec::new()),
+            FramePoll::Refused { status: 401 }
+        );
+        assert_eq!(
+            read_poll(500, &[], Vec::new()),
+            FramePoll::Refused { status: 500 }
+        );
+    }
+
+    /// A stale token (401) or a failing route is not a picture: the pace
+    /// steps out instead of asking again every 66 ms.
+    #[test]
+    fn a_refused_poll_slows_the_pace() {
+        let mut pace = TilePace::default();
+        let refused = read_poll(401, &[], Vec::new());
+        assert!(!poll_is_live(&refused));
+        pace.after_round(poll_is_live(&refused));
+        assert_eq!(pace.interval(), Duration::from_millis(250));
+        pace.after_round(poll_is_live(&refused));
+        assert_eq!(pace.interval(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn rounds_with_no_picture_step_out_to_half_a_second() {
+        let mut pace = TilePace::default();
+        assert_eq!(pace.interval(), Duration::from_millis(66));
+        pace.after_round(false);
+        assert_eq!(pace.interval(), Duration::from_millis(250));
+        pace.after_round(false);
+        assert_eq!(pace.interval(), Duration::from_millis(500));
+        // The cap: a guest who starts publishing shows within half a second.
+        for _ in 0..10 {
+            pace.after_round(false);
+        }
+        assert_eq!(pace.interval(), Duration::from_millis(500));
+        assert!(
+            TILE_PACE
+                .iter()
+                .all(|wait| *wait <= Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn the_first_picture_brings_the_pace_back() {
+        let mut pace = TilePace::default();
+        pace.after_round(false);
+        pace.after_round(false);
+        let frame = FramePoll::Frame {
+            cursor: FrameCursor {
+                generation: "g".into(),
+                sequence: 1,
+            },
+            bmp: vec![1],
+        };
+        pace.after_round(poll_is_live(&frame));
+        assert_eq!(pace.interval(), Duration::from_millis(66));
+        // A person still publishing (unchanged since the cursor) keeps it.
+        pace.after_round(poll_is_live(&FramePoll::Unchanged));
+        assert_eq!(pace.interval(), Duration::from_millis(66));
+        // No picture steps out again.
+        pace.after_round(poll_is_live(&FramePoll::Empty));
+        assert_eq!(pace.interval(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_room_change_brings_the_pace_back() {
+        let mut pace = TilePace::default();
+        pace.after_round(false);
+        pace.after_round(false);
+        assert_eq!(pace.interval(), Duration::from_millis(500));
+        pace.on_room_change();
+        assert_eq!(pace.interval(), Duration::from_millis(66));
     }
 }

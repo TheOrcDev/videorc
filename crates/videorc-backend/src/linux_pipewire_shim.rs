@@ -1,6 +1,6 @@
 //! Linux: keeps libwebrtc's PipeWire stubs away from the backend's own PipeWire.
 //!
-//! LiveKit's libwebrtc (`webrtc-sys`) statically links its own *stubs* for 13
+//! LiveKit's libwebrtc (`webrtc-sys`) statically links its own *stubs* for 17
 //! libpipewire functions (`pw_init`, `pw_stream_new`, ...): each is
 //! `jmp *pw_x_ptr`, a function pointer that stays null until libwebrtc itself
 //! runs `InitializeStubs` (only when it starts a Wayland screen capturer).
@@ -16,7 +16,7 @@
 //! `dlsym(RTLD_DEFAULT, <name>)` (the stubs are not exported, so the lookup
 //! reaches libpipewire) and calls it. The stubs' pointers are never used.
 //!
-//! One shape serves all 13: their arguments are integers and pointers (at most
+//! One shape serves all 17: their arguments are integers and pointers (at most
 //! six) and their results an int or a pointer, so six `usize` arguments and a
 //! `usize` result pass through the System V and AAPCS64 integer registers
 //! unchanged; an argument the real function does not take is ignored by it.
@@ -79,10 +79,14 @@ forward! {
     __wrap_pw_context_new => c"pw_context_new",
     __wrap_pw_core_disconnect => c"pw_core_disconnect",
     __wrap_pw_init => c"pw_init",
+    __wrap_pw_proxy_add_listener => c"pw_proxy_add_listener",
+    __wrap_pw_proxy_destroy => c"pw_proxy_destroy",
     __wrap_pw_stream_add_listener => c"pw_stream_add_listener",
     __wrap_pw_stream_connect => c"pw_stream_connect",
     __wrap_pw_stream_dequeue_buffer => c"pw_stream_dequeue_buffer",
     __wrap_pw_stream_destroy => c"pw_stream_destroy",
+    __wrap_pw_stream_disconnect => c"pw_stream_disconnect",
+    __wrap_pw_stream_get_node_id => c"pw_stream_get_node_id",
     __wrap_pw_stream_new => c"pw_stream_new",
     __wrap_pw_stream_queue_buffer => c"pw_stream_queue_buffer",
     __wrap_pw_stream_update_params => c"pw_stream_update_params",
@@ -101,7 +105,7 @@ mod tests {
             .and_then(|rest| rest.split("];").next())
             .expect("build.rs lists the stubbed functions");
         let names: Vec<&str> = listed.split('"').skip(1).step_by(2).collect();
-        assert_eq!(names.len(), 13, "{names:?}");
+        assert_eq!(names.len(), 17, "{names:?}");
         for name in &names {
             assert!(
                 source.contains(&format!("__wrap_{name} => c\"{name}\"")),

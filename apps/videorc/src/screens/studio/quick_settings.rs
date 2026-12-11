@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FontWeight, RenderImage, Role, SharedString, Task, Window,
-    div, prelude::*, px,
+    AnyElement, Context, EventEmitter, RenderImage, Role, SharedString, Task, Window, div,
+    prelude::*, px,
 };
 use tokio::sync::watch;
 use videorc_app_core::chat::LiveChat;
@@ -43,7 +43,7 @@ use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::popover::Popover;
 use videorc_kit::select::Select;
-use videorc_kit::shortcut_keys::{ShortcutKeys, ShortcutStyle};
+use videorc_kit::shortcut_keys::{label as shortcut_label, parse_accelerator};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, size, text};
 
@@ -113,6 +113,32 @@ fn section_view(
     )
 }
 
+/// The Chat row's value and its hint (plan 213 B1, `ChatDoorRow`): "3 new"
+/// while a livestream with chat is on air, with "Open Stream Manager" on
+/// hover; else the door and its key, "Stream Manager · Ctrl+Shift+J" ("·
+/// ⇧⌘J" on a Mac), the key printed as `ShortcutKeys` prints it, with the
+/// whole sentence on hover for when the inspector cuts the value. The
+/// accelerator is `door.accelerator`, as Electron prints it: the menu's
+/// binding sits behind the shell's modal gate, which the keymap only
+/// reports to a focused view.
+fn chat_door_value(new_label: Option<&str>, accelerator: &str, mac: bool) -> (String, String) {
+    let open = section_copy::OPEN_STREAM_MANAGER;
+    if let Some(new_label) = new_label {
+        return (new_label.to_string(), open.to_string());
+    }
+    let strokes = parse_accelerator(accelerator, mac);
+    let key = shortcut_label(
+        strokes
+            .iter()
+            .map(|stroke| (stroke.modifiers, stroke.key.as_str())),
+        mac,
+    );
+    (
+        format!("{} · {key}", section_copy::STREAM_MANAGER),
+        format!("{open} · {key}"),
+    )
+}
+
 /// The polls between two checks that the popover is still drawn (about 2 s).
 const VIEWER_SEEN_TICKS: u32 = 13;
 
@@ -146,7 +172,8 @@ pub(super) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
                 )
             }),
         FramePoll::Empty => ViewerPoll::Empty,
-        FramePoll::Unchanged => ViewerPoll::Unchanged,
+        // A refused poll keeps the last frame, and is asked again.
+        FramePoll::Unchanged | FramePoll::Refused { .. } => ViewerPoll::Unchanged,
     }
 }
 
@@ -155,7 +182,6 @@ pub struct QuickSettingsSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     view: SourcesSectionView,
-    telemetry: HealthTelemetry,
     chat: LiveChat,
     door_cursor: DeliveryCursor,
     popover_open: bool,
@@ -188,23 +214,25 @@ impl QuickSettingsSection {
         let view = section_view(&snap, &health, &chat, door_cursor);
         cx.spawn(async move |this, cx| {
             loop {
-                let open = tokio::select! {
-                    changed = snapshot.changed() => changed.is_ok(),
-                    changed = telemetry.changed() => changed.is_ok(),
-                    changed = live_chat.changed() => changed.is_ok(),
+                let (open, chat_changed) = tokio::select! {
+                    changed = snapshot.changed() => (changed.is_ok(), false),
+                    changed = telemetry.changed() => (changed.is_ok(), false),
+                    changed = live_chat.changed() => (changed.is_ok(), true),
                 };
                 if !open {
                     break;
                 }
-                let snap = snapshot.borrow_and_update().clone();
-                let health = telemetry.borrow_and_update().clone();
-                let chat = live_chat.borrow_and_update().clone();
+                // The telemetry wakes this ~12 times a second at idle: read
+                // the snapshot and the telemetry through borrows (no deep
+                // clones; nothing awaits while they are held), and copy the
+                // chat only when it is what changed.
                 let alive = this.update(cx, |section, cx| {
-                    section.chat = chat;
-                    section.telemetry = health;
+                    if chat_changed {
+                        section.chat = live_chat.borrow_and_update().clone();
+                    }
                     let next = section_view(
-                        &snap,
-                        &section.telemetry,
+                        &snapshot.borrow_and_update(),
+                        &telemetry.borrow_and_update(),
                         &section.chat,
                         section.door_cursor,
                     );
@@ -231,7 +259,6 @@ impl QuickSettingsSection {
             studio,
             runtime,
             view,
-            telemetry: health,
             chat,
             door_cursor,
             popover_open: false,
@@ -384,7 +411,8 @@ impl QuickSettingsSection {
     fn open_stream_manager(&mut self, cx: &mut Context<Self>) {
         self.door_cursor = self.chat.delivery.cursor();
         let snap = self.studio.watch().borrow().clone();
-        self.view = section_view(&snap, &self.telemetry, &self.chat, self.door_cursor);
+        let telemetry = self.studio.telemetry_now();
+        self.view = section_view(&snap, &telemetry, &self.chat, self.door_cursor);
         crate::screens::stream_manager::window::show(cx);
         cx.notify();
     }
@@ -759,36 +787,17 @@ impl QuickSettingsSection {
     }
 
     fn chat_row(&self, t: &Theme, cx: &mut Context<Self>) -> NavigableRow {
-        let door = &self.view.chat;
-        let value: AnyElement = if let Some(new_label) = &door.new_label {
-            div().child(new_label.clone()).into_any_element()
-        } else {
-            div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(section_copy::STREAM_MANAGER),
-                )
-                .child(div().text_color(hsla(t.muted_foreground)).child("·"))
-                // `door.accelerator`, as Electron prints it: the menu's
-                // binding sits behind the shell's modal gate, which the
-                // keymap only reports to a focused view.
-                .child(
-                    div()
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(
-                            ShortcutKeys::accelerator(door.accelerator).style(ShortcutStyle::Text),
-                        ),
-                )
-                .into_any_element()
-        };
-        NavigableRow::with_control("quick-settings-chat", section_copy::CHAT, value)
+        let (value, hint) = chat_door_value(
+            self.view.chat.new_label.as_deref(),
+            self.view.chat.accelerator,
+            cfg!(target_os = "macos"),
+        );
+        // A text value, so the row's rule holds: "Chat" keeps its width and
+        // the value gives way with an ellipsis (W200: as a composed control
+        // it kept its width and "Chat" read ".." beside Windows' longer
+        // "Ctrl+Shift+J" in the 320 px inspector). The hint has every word.
+        NavigableRow::new("quick-settings-chat", section_copy::CHAT, value)
+            .hint([hint])
             .icon(icon(IconName::ChatCircle, 16., hsla(t.muted_foreground)))
             .on_navigate(cx.listener(|section, _, _, cx| {
                 section.open_stream_manager(cx);
@@ -818,5 +827,39 @@ impl Render for QuickSettingsSection {
             .child(doors)
             .child(self.choose_image_dialog(window, cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_door_value;
+
+    /// W200: the door reads as one text value, so the row keeps "Chat" and
+    /// cuts the value with an ellipsis; the hint keeps every word.
+    #[test]
+    fn the_chat_door_is_words_with_its_key() {
+        let accelerator = "CommandOrControl+Shift+J";
+        assert_eq!(
+            chat_door_value(None, accelerator, false),
+            (
+                "Stream Manager · Ctrl+Shift+J".to_string(),
+                "Open Stream Manager · Ctrl+Shift+J".to_string()
+            )
+        );
+        assert_eq!(
+            chat_door_value(None, accelerator, true),
+            (
+                "Stream Manager · ⇧⌘J".to_string(),
+                "Open Stream Manager · ⇧⌘J".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn new_messages_on_air_read_their_count() {
+        assert_eq!(
+            chat_door_value(Some("3 new"), "CommandOrControl+Shift+J", false),
+            ("3 new".to_string(), "Open Stream Manager".to_string())
+        );
     }
 }

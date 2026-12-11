@@ -208,8 +208,13 @@ pub struct AvatarScreen {
     /// `aiCapabilities.cohost.buddyLibrary.alive`: the web keeps imports.
     /// `ai.capabilities.get`: what the web offers (the gates, the lines).
     capabilities: Option<Value>,
-    /// `account.get`: signed in, Premium (`liveCohost`) and its upgrade link.
+    /// Signed in: the app's one account store (`app::accounts`, the
+    /// sidebar's and Electron's `account`) when it is installed; only
+    /// without it does `refresh` read `account.get`. Premium (`liveCohost`)
+    /// and its upgrade link come from `entitlements.get`.
     signed_in: bool,
+    /// `signed_in` follows the account store.
+    follows_account: bool,
     entitled: bool,
     upgrade_url: Option<String>,
     /// Cloud AI consent (`families::ai_consent`).
@@ -300,6 +305,7 @@ impl AvatarScreen {
             library: None,
             capabilities: None,
             signed_in: false,
+            follows_account: false,
             entitled: false,
             upgrade_url: None,
             consented,
@@ -325,13 +331,55 @@ impl AvatarScreen {
             #[cfg(debug_assertions)]
             smoke_avatar_seed: None,
         };
+        screen.follow_account(cx);
         #[cfg(debug_assertions)]
         if initial_smoke_seed.is_some() {
             screen.apply_smoke_avatar_seed(initial_smoke_seed, cx);
         }
+        // Subscribed before the first read (W189, as Sidekick in W187): a
+        // `Ready` that lands between a read refused before the connection
+        // and a later subscription was lost, and the page stayed on what it
+        // read then.
+        let events = screen.studio.backend().subscribe();
         screen.refresh(cx);
-        screen.watch(cx);
+        screen.watch(events, cx);
         screen
+    }
+
+    /// Signed in or out as the app's account store says, as it changes: the
+    /// store follows `account.get`, `account.changed` and every reconnect,
+    /// so the create gates never lock on a stale read while the sidebar
+    /// shows the account.
+    fn follow_account(&mut self, cx: &mut Context<Self>) {
+        let Some(accounts) = cx
+            .try_global::<crate::app::accounts::Shared>()
+            .map(|shared| shared.accounts.clone())
+        else {
+            return;
+        };
+        self.follows_account = true;
+        let mut account = accounts.watch();
+        self.signed_in = account.borrow_and_update().account.is_signed_in();
+        cx.spawn(async move |this, cx| {
+            while account.changed().await.is_ok() {
+                let signed_in = account.borrow_and_update().account.is_signed_in();
+                let updated = this.update(cx, |screen, cx| {
+                    // A parity seed holds the page as seeded (`refresh`).
+                    #[cfg(debug_assertions)]
+                    if screen.smoke_avatar_seed.is_some() {
+                        return;
+                    }
+                    if screen.signed_in != signed_in {
+                        screen.signed_in = signed_in;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// The shell says whether Avatar is the page on screen. Opening the page
@@ -356,10 +404,12 @@ impl AvatarScreen {
         }
     }
 
-    fn watch(&self, cx: &mut Context<Self>) {
-        let studio = self.studio.clone();
+    fn watch(
+        &self,
+        mut events: tokio::sync::broadcast::Receiver<BackendEvent>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let mut events = studio.backend().subscribe();
             loop {
                 match events.recv().await {
                     Ok(BackendEvent::Untyped { event, payload }) => match event.as_str() {
@@ -450,6 +500,7 @@ impl AvatarScreen {
         })
         .detach();
         let studio = self.studio.clone();
+        let read_account = !self.follows_account;
         let read = self.runtime.spawn(async move {
             let backend = studio.backend().clone();
             let library = backend
@@ -463,7 +514,11 @@ impl AvatarScreen {
                 .ok()
                 .and_then(|layout| Placement::from_layout(&layout));
             let capabilities = backend.request("ai.capabilities.get", json!({})).await.ok();
-            let account = backend.request("account.get", json!({})).await.ok();
+            let account = if read_account {
+                backend.request("account.get", json!({})).await.ok()
+            } else {
+                None
+            };
             let entitlements = backend.request("entitlements.get", Value::Null).await.ok();
             (library, placement, capabilities, account, entitlements)
         });
@@ -929,5 +984,199 @@ impl Render for AvatarScreen {
             .child(look::look_dialogs(self, cx))
             .child(test_dialog::test_dialog(self, window, cx))
             .child(onboarding::render_onboarding(self, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, Entity, TestAppContext};
+    use serde_json::json;
+    use std::sync::Arc;
+    use videorc_app_core::{
+        BackendClient, BackendEvent, BackendState, ClientConfig, Studio, StudioConfig,
+    };
+
+    use crate::app::accounts::AppAccounts;
+
+    /// Avatar over the app's account store, on a Studio whose backend never
+    /// starts, so no read of the page's own runs. The caller enters the
+    /// runtime and holds the backend's sender.
+    fn avatar_over_the_store(
+        runtime: &tokio::runtime::Runtime,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        tokio::sync::watch::Sender<BackendState>,
+        AppAccounts,
+        Entity<super::AvatarScreen>,
+    ) {
+        let (backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let handle = runtime.handle().clone();
+        let accounts = crate::app::accounts::start(&handle, client, backend, studio.clone());
+        cx.update(|cx| {
+            crate::app::accounts::install(
+                cx,
+                crate::app::accounts::Shared {
+                    accounts: accounts.clone(),
+                    studio: studio.clone(),
+                    runtime: handle.clone(),
+                    web: crate::app::accounts::web_links(false),
+                    development: false,
+                },
+            )
+        });
+        let user_data_dir =
+            std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
+        let avatar = cx.new(|cx| super::AvatarScreen::new(studio, handle, user_data_dir, cx));
+        cx.run_until_parked();
+        (backend_state, accounts, avatar)
+    }
+
+    /// W193 (Electron's `autoFocus` in `buddy-library-section.tsx`): Rename
+    /// opens with its Name field focused and Edit personality with its
+    /// Personality field, each time, not the dialog with a Tab still to go.
+    #[gpui::test]
+    fn library_edit_dialogs_open_on_their_first_field(cx: &mut TestAppContext) {
+        use super::EditKind;
+        use gpui::Focusable as _;
+
+        cx.update(videorc_kit::init);
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, _accounts, avatar) =
+            avatar_over_the_store(&runtime, "w193-avatar-edit-focus", cx);
+        let library = serde_json::from_value(json!({
+            "signedIn": true,
+            "mine": [{ "id": "mine-1", "name": "Grim", "personality": "Calm." }]
+        }))
+        .unwrap();
+        avatar.update(cx, |screen, _| screen.library = Some(library));
+        let shown = avatar.clone();
+        let (_, window) = cx.add_window_view(|_, _| Host(shown));
+        window.run_until_parked();
+
+        // Twice each: the second open runs through the handle's own
+        // open-change with fields built just before it.
+        for kind in [
+            EditKind::Rename,
+            EditKind::Personality,
+            EditKind::Rename,
+            EditKind::Personality,
+        ] {
+            window.update(|window, cx| {
+                avatar.update(cx, |screen, cx| {
+                    screen.open_edit(kind.clone(), "mine-1".into(), window, cx)
+                })
+            });
+            window.run_until_parked();
+            let focused = window.update(|window, cx| {
+                let screen = avatar.read(cx);
+                let edit = screen.edit.as_ref().expect("the dialog's form");
+                let field = match &kind {
+                    EditKind::Rename => edit.name.focus_handle(cx),
+                    _ => edit.personality.focus_handle(cx),
+                };
+                (screen.edit_handle.is_open(), field.is_focused(window))
+            });
+            assert_eq!(focused, (true, true), "{kind:?} opens on its first field");
+            avatar.update(window, |screen, cx| screen.close_edit(cx));
+            window.run_until_parked();
+        }
+    }
+
+    /// The Avatar screen as a window's root.
+    struct Host(Entity<super::AvatarScreen>);
+
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            self.0.clone()
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn sign_in(accounts: &AppAccounts) {
+        accounts.on_event(&BackendEvent::Untyped {
+            event: "account.changed".into(),
+            payload: json!({
+                "account": { "status": "signed-in", "username": "orc" },
+                "reason": "signed-in"
+            }),
+        });
+    }
+
+    /// W189 (W187's Sidekick fix, for Avatar): the page's create gates read
+    /// "signed in" from the app's one account store, as the sidebar does,
+    /// not from a read of its own that could miss the backend's `Ready`.
+    #[gpui::test]
+    fn avatar_follows_the_apps_account_store(cx: &mut TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, accounts, avatar) =
+            avatar_over_the_store(&runtime, "w189-avatar-account", cx);
+        let signed_in =
+            |cx: &mut TestAppContext| avatar.read_with(cx, |screen, _| screen.signed_in);
+        assert!(!signed_in(cx), "the store starts signed out");
+        assert!(avatar.read_with(cx, |screen, _| screen.follows_account));
+
+        sign_in(&accounts);
+        cx.run_until_parked();
+        assert!(signed_in(cx), "Avatar follows the store's sign-in");
+
+        accounts.on_event(&BackendEvent::Untyped {
+            event: "account.changed".into(),
+            payload: json!({ "account": { "status": "signed-out" }, "reason": "signed-out" }),
+        });
+        cx.run_until_parked();
+        assert!(!signed_in(cx), "and its sign-out");
+    }
+
+    /// W189 review (Neon): clearing a parity seed that said signed out,
+    /// while the store says signed in, gives the page the store's answer at
+    /// once, not the seeded one until the next account change.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn clearing_the_parity_seed_takes_signed_in_from_the_store(cx: &mut TestAppContext) {
+        use videorc_app_core::studio::SmokeAvatarParitySeed;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let (_backend_state, accounts, avatar) =
+            avatar_over_the_store(&runtime, "w189-avatar-seed", cx);
+        sign_in(&accounts);
+        cx.run_until_parked();
+        let signed_in =
+            |cx: &mut TestAppContext| avatar.read_with(cx, |screen, _| screen.signed_in);
+        assert!(signed_in(cx));
+
+        avatar.update(cx, |screen, cx| {
+            screen.apply_smoke_avatar_seed(
+                Some(SmokeAvatarParitySeed {
+                    signed_in: Some(false),
+                    ..SmokeAvatarParitySeed::default()
+                }),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(!signed_in(cx), "the seed holds the page signed out");
+
+        avatar.update(cx, |screen, cx| screen.apply_smoke_avatar_seed(None, cx));
+        cx.run_until_parked();
+        assert!(signed_in(cx), "cleared, the page says what the store says");
     }
 }

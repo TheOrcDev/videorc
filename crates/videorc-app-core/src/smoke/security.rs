@@ -224,6 +224,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "destinations-upcoming-parity-seed",
+    // Debug-only parity seed for Health's Alerts group (`P082`): fake
+    // `watchdog-*` health events for the log's session. Compiled out of
+    // release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "health-alerts-parity-seed",
     // Debug-only parity seed for Stream Manager cards, composer, tabs, Person
     // card, and Co-host triage accessibility (`P952`-`P954`, `P971`-`P982`,
     // `P990`-`P1006`, `P1259`, `P1261`, `P1262`, `P1268`). Compiled out of
@@ -445,6 +450,8 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "studio-shortcut",
     // S3.1d: the Studio's live audio sync held off a session a smoke starts
     // on the backend, what `smoke:rnnoise` does to the renderer's socket.
+    // Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
     "studio-live-audio-hold",
     // S3.5d: Upcoming's saved streams through the Studio, what
     // `smoke:scheduled-streams` reaches through
@@ -462,7 +469,13 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    // The Linux input harness: the pointer over an element with no button
+    // held, so a hover tooltip shows (`scripts/lib/input-harness.mjs`).
+    "ui-hover",
     "ui-key",
+    // The Linux input harness: modifiers held (or released) with no key, as
+    // holding Ctrl shows the sidebar's key chips.
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -477,7 +490,9 @@ pub const UI_DRIVER_COMMAND_NAMES: &[&str] = &[
     "ui-drag",
     "ui-find",
     "ui-focus",
+    "ui-hover",
     "ui-key",
+    "ui-modifiers",
     "ui-scroll",
     "ui-set-value",
     "ui-toast",
@@ -540,6 +555,8 @@ pub const SMOKE_BACKEND_RPC_METHOD_NAMES: &[&str] = &[
     "diagnostics.stats",
     "encoder_bridge.synthetic_record",
     "recording.start_test",
+    // P396: the join chime, rung as a join request rings it.
+    "test.joinChime.ring",
 ];
 
 /// A name the server accepts at all (anything else is a 400, as in
@@ -845,6 +862,9 @@ pub const MAX_UI_WAIT_MS: u64 = 120_000;
 pub const MAX_UI_TYPE_CHARS: usize = 10_000;
 /// The largest scroll step, in logical points.
 pub const MAX_UI_SCROLL: f64 = 100_000.0;
+/// The most wheel steps one `ui-scroll` sends (`repeat`), each with its frame
+/// built and timed: 10 s of scrolling at 60 frames a second.
+pub const MAX_UI_SCROLL_REPEAT: u64 = 600;
 /// Window-point range for absolute `ui-click` / `ui-drag` coordinates.
 pub const MAX_UI_POINT: f64 = 100_000.0;
 /// How many move samples `ui-drag` may take between press and release.
@@ -1038,6 +1058,9 @@ pub enum UiDriverRequest {
         via: UiClickVia,
         button: UiClickButton,
         modifiers: Vec<UiModifier>,
+        /// Presses in a row, each numbered as the OS numbers them (2 is a
+        /// double-click). 1 to 3, pointer only.
+        click_count: usize,
     },
     /// Pointer press at `from`, moves to `to`, release (`ui-drag`).
     Drag {
@@ -1047,6 +1070,15 @@ pub enum UiDriverRequest {
         /// Intermediate move samples between press and release (1 = one hop).
         steps: usize,
         modifiers: Vec<UiModifier>,
+        timeout_ms: u64,
+    },
+    /// The pointer moved over the element's centre (or to `point`) with no
+    /// button held, and left there, so a hover tooltip shows (`ui-hover`).
+    Hover {
+        window: UiWindow,
+        /// Element centre when set; otherwise `point` (window points).
+        selector: Option<super::ui_tree::UiSelector>,
+        point: Option<(f64, f64)>,
         timeout_ms: u64,
     },
     /// Pointer-click a row or field so it takes the focus (`ui-focus`).
@@ -1069,11 +1101,20 @@ pub enum UiDriverRequest {
         modifiers: Vec<UiModifier>,
         timeout_ms: u64,
     },
+    /// The modifier keys now held, none pressed with them (`ui-modifiers`):
+    /// what a window hears when Ctrl goes down or up on its own.
+    Modifiers {
+        window: UiWindow,
+        held: Vec<UiModifier>,
+    },
     Scroll {
         window: UiWindow,
         selector: Option<super::ui_tree::UiSelector>,
         dx: f64,
         dy: f64,
+        /// Wheel steps sent (1 unless `repeat`); above 1, each step's frame
+        /// is built and timed, and the answer carries the timings.
+        repeat: u64,
         timeout_ms: u64,
     },
     SetValue {
@@ -1093,12 +1134,13 @@ impl UiDriverRequest {
             Self::Find { timeout_ms, .. }
             | Self::Click { timeout_ms, .. }
             | Self::Drag { timeout_ms, .. }
+            | Self::Hover { timeout_ms, .. }
             | Self::Focus { timeout_ms, .. }
             | Self::Type { timeout_ms, .. }
             | Self::Key { timeout_ms, .. }
             | Self::Scroll { timeout_ms, .. }
             | Self::SetValue { timeout_ms, .. } => *timeout_ms,
-            Self::Tree { .. } | Self::Appearance(_) | Self::Toast(_) => 0,
+            Self::Tree { .. } | Self::Modifiers { .. } | Self::Appearance(_) | Self::Toast(_) => 0,
         }
     }
 }
@@ -1257,7 +1299,18 @@ pub fn validate_ui_driver_request(
             })
         }
         "ui-click" => {
-            allow(&["timeoutMs", "via", "button", "x", "y", "modifiers"], true)?;
+            allow(
+                &[
+                    "timeoutMs",
+                    "via",
+                    "button",
+                    "x",
+                    "y",
+                    "modifiers",
+                    "clickCount",
+                ],
+                true,
+            )?;
             let via = match params.get("via") {
                 None | Some(Value::Null) => UiClickVia::Pointer,
                 Some(Value::String(via)) if via == "pointer" => UiClickVia::Pointer,
@@ -1290,6 +1343,17 @@ pub fn validate_ui_driver_request(
             if button == UiClickButton::Right && via == UiClickVia::Action {
                 return Err("ui-click button: \"right\" is pointer-only.".into());
             }
+            let click_count = match params.get("clickCount") {
+                None | Some(Value::Null) => 1,
+                Some(Value::Number(count)) => match count.as_u64() {
+                    Some(count @ 1..=3) => count as usize,
+                    _ => return Err("ui-click's clickCount is 1, 2 or 3.".into()),
+                },
+                Some(_) => return Err("ui-click's clickCount is 1, 2 or 3.".into()),
+            };
+            if click_count > 1 && via == UiClickVia::Action {
+                return Err("ui-click clickCount above 1 is pointer-only.".into());
+            }
             Ok(UiDriverRequest::Click {
                 window,
                 selector,
@@ -1298,6 +1362,7 @@ pub fn validate_ui_driver_request(
                 via,
                 button,
                 modifiers: ui_modifiers(params)?,
+                click_count,
             })
         }
         "ui-drag" => {
@@ -1334,6 +1399,24 @@ pub fn validate_ui_driver_request(
                 modifiers: ui_modifiers(params)?,
                 timeout_ms: timeout()?,
             })
+        }
+        "ui-hover" => {
+            allow(&["timeoutMs", "x", "y"], true)?;
+            let selector = UiSelector::parse(params)?;
+            let point = ui_point_pair(params, "x", "y")?;
+            match (&selector, point) {
+                (Some(_), Some(_)) => Err("ui-hover takes a selector or x/y, not both.".into()),
+                (None, None) => Err(
+                    "ui-hover needs a label, id, role or value, or x and y in window points."
+                        .into(),
+                ),
+                _ => Ok(UiDriverRequest::Hover {
+                    window,
+                    selector,
+                    point,
+                    timeout_ms: timeout()?,
+                }),
+            }
         }
         "ui-focus" => {
             allow(&["timeoutMs"], true)?;
@@ -1395,8 +1478,27 @@ pub fn validate_ui_driver_request(
                 timeout_ms: timeout()?,
             })
         }
+        "ui-modifiers" => {
+            allow(&["held"], false)?;
+            let held = match params.get("held") {
+                Some(Value::Array(held)) if held.len() <= 4 => held
+                    .iter()
+                    .map(|modifier| modifier.as_str().and_then(UiModifier::parse))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("ui-modifiers' held are shift, control, alt and meta.")?,
+                _ => {
+                    return Err(
+                        "ui-modifiers needs held: the modifiers now down ([] lets them go).".into(),
+                    );
+                }
+            };
+            let mut held = held;
+            held.sort();
+            held.dedup();
+            Ok(UiDriverRequest::Modifiers { window, held })
+        }
         "ui-scroll" => {
-            allow(&["timeoutMs", "dx", "dy"], true)?;
+            allow(&["timeoutMs", "dx", "dy", "repeat"], true)?;
             let delta = |key: &str| -> Result<f64, String> {
                 match params.get(key) {
                     None | Some(Value::Null) => Ok(0.0),
@@ -1410,11 +1512,23 @@ pub fn validate_ui_driver_request(
             if dx == 0.0 && dy == 0.0 {
                 return Err("ui-scroll needs a dx or dy.".into());
             }
+            let repeat = match params.get("repeat") {
+                None | Some(Value::Null) => 1,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|repeat| (1..=MAX_UI_SCROLL_REPEAT).contains(repeat))
+                    .ok_or_else(|| {
+                        format!(
+                            "ui-scroll's repeat is a whole number from 1 to {MAX_UI_SCROLL_REPEAT}."
+                        )
+                    })?,
+            };
             Ok(UiDriverRequest::Scroll {
                 window,
                 selector: UiSelector::parse(params)?,
                 dx,
                 dy,
+                repeat,
                 timeout_ms: timeout()?,
             })
         }
@@ -1839,6 +1953,7 @@ mod tests {
                 "diagnostics.stats",
                 "encoder_bridge.synthetic_record",
                 "recording.start_test",
+                "test.joinChime.ring",
             ])
         );
         assert_eq!(
@@ -2009,6 +2124,27 @@ mod tests {
             }
         ));
         assert!(refused("ui-click", json!({"label": "Record", "via": "touch"})).contains("via"));
+        assert!(matches!(
+            ok(
+                "ui-click",
+                json!({"label": "Lab recording 1", "clickCount": 2})
+            ),
+            UiDriverRequest::Click { click_count: 2, .. }
+        ));
+        assert!(matches!(
+            ok("ui-click", json!({"label": "Record"})),
+            UiDriverRequest::Click { click_count: 1, .. }
+        ));
+        assert!(
+            refused("ui-click", json!({"label": "Record", "clickCount": 4})).contains("clickCount")
+        );
+        assert!(
+            refused(
+                "ui-click",
+                json!({"label": "Record", "clickCount": 2, "via": "action"})
+            )
+            .contains("pointer-only")
+        );
         assert!(
             refused("ui-click", json!({"label": "Record", "x": 1.0, "y": 2.0}))
                 .contains("selector or x/y")
@@ -2030,6 +2166,60 @@ mod tests {
             }
         ));
         assert!(refused("ui-drag", json!({"fromX": 1})).contains("fromY"));
+
+        assert_eq!(
+            ok(
+                "ui-hover",
+                json!({"label": "Open Health", "role": "button"})
+            ),
+            UiDriverRequest::Hover {
+                window: UiWindow::Main,
+                selector: Some(UiSelector {
+                    label: Some("Open Health".into()),
+                    role: Some("button".into()),
+                    ..UiSelector::default()
+                }),
+                point: None,
+                timeout_ms: DEFAULT_UI_WAIT_MS,
+            }
+        );
+        assert!(matches!(
+            ok(
+                "ui-hover",
+                json!({"x": 12, "y": 34, "window": "stream-manager"})
+            ),
+            UiDriverRequest::Hover {
+                window: UiWindow::StreamManager,
+                selector: None,
+                point: Some((12.0, 34.0)),
+                ..
+            }
+        ));
+        assert!(refused("ui-hover", json!({})).contains("needs a label"));
+        assert_eq!(
+            ok(
+                "ui-modifiers",
+                json!({"held": ["ctrl", "shift", "control"]})
+            ),
+            UiDriverRequest::Modifiers {
+                window: UiWindow::Main,
+                held: vec![UiModifier::Shift, UiModifier::Control],
+            }
+        );
+        assert_eq!(
+            ok("ui-modifiers", json!({"held": []})),
+            UiDriverRequest::Modifiers {
+                window: UiWindow::Main,
+                held: vec![],
+            }
+        );
+        assert!(refused("ui-modifiers", json!({})).contains("needs held"));
+        assert!(refused("ui-modifiers", json!({"held": ["hyper"]})).contains("held are"));
+        assert!(refused("ui-modifiers", json!({"held": [], "label": "x"})).contains("label"));
+        assert!(
+            refused("ui-hover", json!({"label": "x", "x": 1, "y": 2})).contains("selector or x/y")
+        );
+        assert!(refused("ui-hover", json!({"label": "x", "button": "right"})).contains("button"));
         assert!(
             refused(
                 "ui-drag",
@@ -2083,9 +2273,23 @@ mod tests {
 
         assert!(matches!(
             ok("ui-scroll", json!({"dy": -120, "label": "Studio"})),
-            UiDriverRequest::Scroll { dx, dy, selector: Some(_), .. } if dx == 0.0 && dy == -120.0
+            UiDriverRequest::Scroll { dx, dy, repeat: 1, selector: Some(_), .. } if dx == 0.0 && dy == -120.0
         ));
         assert!(refused("ui-scroll", json!({})).contains("dx or dy"));
+        assert!(matches!(
+            ok("ui-scroll", json!({"dy": 40, "repeat": 600})),
+            UiDriverRequest::Scroll {
+                repeat: 600,
+                selector: None,
+                ..
+            }
+        ));
+        for repeat in [json!(0), json!(601), json!(2.5), json!("3")] {
+            assert!(
+                refused("ui-scroll", json!({"dy": 40, "repeat": repeat})).contains("repeat"),
+                "{repeat}"
+            );
+        }
 
         // `value` is the new value for ui-set-value, never a selector field.
         assert_eq!(

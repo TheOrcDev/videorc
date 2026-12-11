@@ -114,7 +114,9 @@ pub async fn run(mut changes: watch::Receiver<u64>, state: crate::state::AppStat
         #[cfg(target_os = "linux")]
         crate::linux_v4l2_camera::forget_v4l2_modes(None);
         let ffmpeg_path = crate::ffmpeg::resolve_ffmpeg_path_ref(None);
-        let devices = crate::devices::list_devices(&ffmpeg_path).await;
+        // Shared with `devices.list` callers: a run that began after the
+        // change is the fresh snapshot this needs.
+        let devices = crate::devices::list_devices_shared(&ffmpeg_path).await;
         #[cfg(target_os = "linux")]
         {
             let now = linux_cameras::available(&devices.devices);

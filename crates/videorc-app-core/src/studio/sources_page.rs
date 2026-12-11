@@ -876,8 +876,8 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         .cloned()
         .unwrap_or(Value::Null);
     let session = &snapshot.session;
-    let owns = session.phase.is_active() && !session.status.replay_only;
-    let session_active = owns || session.start_pending || session.stop_pending;
+    let owns = session.owns_transport();
+    let session_active = session.is_session_active();
     let pending = snapshot.live_sources.pending;
     // `layoutSwitchPending`: a scene change holds both pickers.
     let layout_switch_pending = snapshot.scenes.pending_layout.is_some();

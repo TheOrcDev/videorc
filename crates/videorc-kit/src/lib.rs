@@ -4,6 +4,7 @@
 //! synced module (`crates/videorc-kit/ui-registry.json` lists the items) and
 //! the same re-exports as videorc-ui's `gpui/kit/src/lib.rs`.
 
+mod a11y_disabled;
 pub mod alert;
 pub mod avatar;
 pub mod badge;
@@ -64,6 +65,7 @@ pub mod status_bar_action;
 pub mod status_dot;
 pub mod switch;
 pub mod tabs;
+pub mod tabular_nums;
 pub mod textarea;
 pub mod theme;
 pub mod toast;
@@ -138,6 +140,7 @@ pub use status_bar_action::StatusBarAction;
 pub use status_dot::{StatusDot, StatusTone};
 pub use switch::Switch;
 pub use tabs::{Tabs, TabsVariant};
+pub use tabular_nums::{TabularNums, tabular_figures};
 pub use textarea::{Textarea, TextareaState};
 pub use theme::{
     Appearance, FONT, FONT_MONO, IncreaseContrast, ReduceMotion, TypeScale, faded_over, hsla,

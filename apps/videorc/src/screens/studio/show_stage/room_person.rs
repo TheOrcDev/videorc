@@ -24,6 +24,7 @@ use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
 use videorc_kit::list_row::ListRow;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{TypeScale, hsla, with_alpha};
 use videorc_kit::toggle_group::Toggle;
 use videorc_kit::tokens::{Theme, radius, text};
@@ -46,8 +47,14 @@ fn tone_of(tone: Tone) -> StatusTone {
 
 /// `CountLabel` inside a `SectionLabel` (`px-1`): the words, then the count
 /// in the muted tone at normal weight, 6 px apart ("On stage 3").
+///
+/// One node carries "On stage 3" for a screen reader: GPUI puts no bare
+/// string in the accessibility tree.
 pub fn count_label(words: &str, count: usize, t: &Theme) -> AnyElement {
     div()
+        .id(SharedString::from(format!("count-{words}")))
+        .role(gpui::Role::Group)
+        .aria_label(SharedString::from(format!("{words} {count}")))
         .px(px(4.))
         .flex()
         .items_center()
@@ -58,6 +65,7 @@ pub fn count_label(words: &str, count: usize, t: &Theme) -> AnyElement {
                 .type_scale(text::LABEL)
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(hsla(t.muted_foreground))
+                .tabular_nums()
                 .child(count.to_string()),
         )
         .into_any_element()

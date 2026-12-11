@@ -24,6 +24,7 @@ use videorc_app_core::studio::vertical_stream::{
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
@@ -239,24 +240,27 @@ impl VerticalStreamSection {
                                     .type_scale(text::LABEL)
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(leg_copy::LAYOUT),
+                                    .child(static_text(leg_copy::LAYOUT)),
                             )
                             .child(
                                 div()
                                     .type_scale(text::META)
                                     .text_color(muted)
                                     .line_clamp(2)
-                                    .child(layout.description.clone()),
+                                    .child(static_text_with_id(
+                                        "vertical-stream-layout-description",
+                                        layout.description.clone(),
+                                    )),
                             ),
                     )
                     .child(div().flex_none().child(control)),
             )
-            .children(
-                layout
-                    .reason
-                    .clone()
-                    .map(|reason| div().type_scale(text::META).text_color(muted).child(reason)),
-            )
+            .children(layout.reason.clone().map(|reason| {
+                div()
+                    .type_scale(text::META)
+                    .text_color(muted)
+                    .child(static_text_with_id("vertical-stream-layout-gap", reason))
+            }))
             .child(
                 div()
                     .flex()
@@ -274,14 +278,11 @@ impl VerticalStreamSection {
                                     .type_scale(text::LABEL)
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(leg_copy::SCREEN),
+                                    .child(static_text(leg_copy::SCREEN)),
                             )
-                            .child(
-                                div()
-                                    .type_scale(text::META)
-                                    .text_color(muted)
-                                    .child(framing.line),
-                            ),
+                            .child(div().type_scale(text::META).text_color(muted).child(
+                                static_text_with_id("vertical-stream-framing-line", framing.line),
+                            )),
                     )
                     .child(div().flex_none().child(framing_control)),
             )
@@ -314,7 +315,11 @@ impl Render for VerticalStreamSection {
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(description),
+                    // A text node, so a screen reader hears what edits reach.
+                    .child(static_text_with_id(
+                        "vertical-stream-description",
+                        description,
+                    )),
             );
         if let Some(layout) = &view.layout {
             section = section.child(self.layout_body(layout, t, cx));

@@ -16,7 +16,7 @@
 //! lights on this band.
 
 use gpui::{
-    AnyElement, App, FontWeight, IntoElement, ParentElement, SharedString, Window,
+    AnyElement, App, FontWeight, IntoElement, ParentElement, Role, SharedString, Window,
     WindowControlArea, div, prelude::*, px,
 };
 use smallvec::SmallVec;
@@ -143,7 +143,13 @@ impl ParentElement for WindowHeader {
 impl RenderOnce for WindowHeader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
+        // Electron's `<h1>` (`window-frame.tsx`): the window's name, read as
+        // its first heading.
         let title = div()
+            .id("window-header-title")
+            .role(Role::Heading)
+            .aria_level(1)
+            .aria_label(self.title.clone())
             .flex_none()
             .whitespace_nowrap()
             .text_size(px(14.0))

@@ -147,6 +147,13 @@ impl ActivityPane {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    // Only what `on_event` reads hops to the UI thread.
+                    if !crate::app::backend_events::wants(
+                        &event,
+                        &[driver::STATUS_EVENT, OVERLAY_LAYOUT_EVENT],
+                    ) {
+                        continue;
+                    }
                     if this
                         .update(cx, |pane, cx| pane.on_event(event, cx))
                         .is_err()
@@ -495,7 +502,7 @@ impl ActivityPane {
             let menu_widget = DropdownMenu::new("activity-narrow-filters-menu")
                 .trigger(trigger)
                 .menu(move |_, _| {
-                    let mut menu = Menu::new().width(208.0).label("Show");
+                    let mut menu = Menu::new().width(208.0).tabular_nums().label("Show");
                     let this_all = this_menu.clone();
                     menu = menu.radio(EVERYTHING_LABEL, current_filter.is_none(), move |_, app| {
                         let _ = this_all.update(app, |pane, cx| {
@@ -605,10 +612,10 @@ impl ActivityPane {
                         }
                     });
                 for (filter, label, count) in with_rows {
-                    group = group.item(ToggleItem::new(
-                        filter_id(filter),
-                        format!("{label} {count}"),
-                    ));
+                    group = group.item(
+                        ToggleItem::new(filter_id(filter), format!("{label} {count}"))
+                            .tabular_nums(),
+                    );
                 }
                 group
             });

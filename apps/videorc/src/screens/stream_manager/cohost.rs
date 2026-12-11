@@ -22,17 +22,20 @@ use videorc_app_core::chat::highlight_driver::{
     self as highlight, STATUS_EVENT as HIGHLIGHT_EVENT,
 };
 use videorc_app_core::chat::model::{CommentHighlightPhase, CommentHighlightState};
+use videorc_app_core::desktop::accelerator::accelerator_label;
+use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::stream_manager::buddy::{
     BuddyOverlaySnapshot, CohostSettingsView, CohostState, PaneGate, PaneMode, RowCommand, RowKey,
-    apply_cohost_state, buddy_outputs, draft_for_question, enable_patch, grouped_delta_flash,
-    move_selection, pane_mode, pane_rows, resolve_selection, row_command, say_text,
-    with_buddy_on_stream, words as pane_words,
+    SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs, draft_for_question,
+    enable_patch, grouped_delta_flash, move_selection, pane_mode, pane_rows, resolve_selection,
+    row_command, say_text, sidekick_toasts, with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
 use videorc_app_core::stream_manager::send::writable_providers;
 use videorc_app_core::studio::families;
+use videorc_app_core::studio::health_page::current_platform;
 use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
 use videorc_kit::command::InputEvent;
 use videorc_kit::input::InputState;
@@ -132,6 +135,9 @@ pub enum SidekickEvent {
     /// Open question message ids currently held by Sidekick (P958: Chat's
     /// `Questions` filter chip + menu item).
     QuestionMessages(Vec<String>),
+    /// Sidekick's private nudges (P944): the question, the promise
+    /// reminder and the dead air, each a keyed plain toast in this window.
+    Toasts(Vec<SidekickToast>),
 }
 
 impl EventEmitter<SidekickEvent> for SidekickPane {}
@@ -171,6 +177,8 @@ pub struct Cohost {
     nudge_dismissed_session: Option<String>,
     /// Turn on or Not now on the listening card, in this window's life.
     listen_answered: bool,
+    /// The last question toast's time and the last dead-air key toasted.
+    pub(super) toasts: SidekickToastMemory,
     _say: Subscription,
 }
 
@@ -207,6 +215,7 @@ impl Cohost {
             answered_open: false,
             nudge_dismissed_session: None,
             listen_answered: false,
+            toasts: SidekickToastMemory::default(),
             _say: say_sub,
         }
     }
@@ -328,7 +337,25 @@ impl SidekickPane {
             })
             .detach();
         }
-        self.state = apply_cohost_state(Some(&self.state), next);
+        let previous = std::mem::take(&mut self.state);
+        self.state = apply_cohost_state(Some(&previous), next);
+        // `stream-manager.tsx`'s effect: the question waits in the pane
+        // while it is in view; the promise and the dead air toast anyway.
+        let shortcut = accelerator_label(
+            shortcut_accelerator("cohost-focus").as_deref(),
+            Some(current_platform()),
+        );
+        let toasts = sidekick_toasts(
+            Some(&previous),
+            &self.state,
+            self.pane_visible(),
+            &mut self.cohost.toasts,
+            chrono::Utc::now(),
+            &shortcut,
+        );
+        if !toasts.is_empty() {
+            cx.emit(SidekickEvent::Toasts(toasts));
+        }
         let mut question_ids: Vec<String> = Vec::new();
         for question in &self.state.questions {
             for id in &question.message_ids {
@@ -408,9 +435,10 @@ impl SidekickPane {
         live
     }
 
-    /// Recording or streaming (`onAir`).
+    /// Recording or streaming (`onAir`); the dashboard calls the Clips ring
+    /// alone off air.
     pub(super) fn on_air(&self) -> bool {
-        self.studio.watch().borrow().session.phase.is_active()
+        self.studio.watch().borrow().session.owns_transport()
     }
 
     /// Asked to start, not reading yet (`cohostStarting`).
@@ -723,7 +751,7 @@ impl SidekickPane {
                         if let Some(command) =
                             toast_user_error(Failure::Rpc(&error), UPDATE_SIDEKICK, "cohost-action")
                         {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}
@@ -770,7 +798,7 @@ impl SidekickPane {
             if let Err(error) = studio.backend().request(method, params).await
                 && let Some(command) = toast_user_error(Failure::Rpc(&error), context, toast_id)
             {
-                studio.post_notices(vec![command]);
+                studio.post_press_answers(vec![command]);
             }
         });
         cx.notify();
@@ -809,7 +837,7 @@ impl SidekickPane {
                 if let Ok(Err(error)) = answer
                     && let Some(command) = toast_user_error(Failure::Rpc(&error), SAY, "buddy-say")
                 {
-                    pane.studio.post_notices(vec![command]);
+                    pane.studio.post_press_answers(vec![command]);
                 }
                 cx.notify();
             });
@@ -841,7 +869,7 @@ impl SidekickPane {
                         if let Some(command) =
                             toast_user_error(Failure::Rpc(&error), SHOW_AVATAR, "buddy-on-stream")
                         {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     // A refused save already said so (`overlays.layout.set`).
@@ -882,7 +910,7 @@ impl SidekickPane {
                             TURN_ON_LISTENING,
                             "cohost-enable",
                         ) {
-                            pane.studio.post_notices(vec![command]);
+                            pane.studio.post_press_answers(vec![command]);
                         }
                     }
                     Err(_) => {}

@@ -41,6 +41,9 @@ mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
 mod camera_system_effect;
+#[cfg(any(target_os = "windows", test))]
+mod camera_yuyv;
+mod canvas_pace;
 mod captions;
 mod capture_health;
 mod capture_input;
@@ -87,11 +90,14 @@ mod devices;
 mod diagnostics;
 mod discord_announce;
 mod disk_space;
+#[cfg(target_os = "macos")]
+mod dock_presence;
 mod echo_guard;
 mod editor_chrome;
 mod encoder_bridge;
 mod entitlements;
 mod ffmpeg;
+mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
 mod frame_store;
@@ -189,6 +195,7 @@ mod metal_compositor;
 mod metrics_journal;
 mod microphone_denoise;
 mod microphone_identity;
+mod microphone_reference;
 mod moments;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod mpeg_ts;
@@ -216,6 +223,9 @@ mod preflight;
 mod preview_bmp;
 mod preview_buddy_layer;
 mod preview_camera;
+// Only a Windows D3D11 session publishes into it; the ring reads it everywhere.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod preview_cpu_readback;
 mod preview_cpu_ring;
 mod preview_handover;
 mod preview_screen;
@@ -259,6 +269,7 @@ mod source_iso;
 mod source_mask;
 mod source_registry;
 mod source_status;
+mod srt_camera;
 mod state;
 mod storage;
 mod stream_report;
@@ -266,8 +277,10 @@ mod stream_report_email;
 mod streaming;
 mod support_bundle;
 mod synthetic_diagnostic;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod system_audio_capture;
+#[cfg(target_os = "linux")]
+mod system_audio_capture_linux;
 // Windows-only at runtime; its pure helpers are also unit-tested on macOS.
 #[cfg(any(windows, all(test, target_os = "macos")))]
 mod system_audio_capture_windows;
@@ -277,6 +290,7 @@ mod test_alloc;
 #[cfg(test)]
 mod test_temp_dir;
 mod thumbnails;
+mod timer_resolution;
 mod transcript;
 mod twitch;
 mod twitch_chat;
@@ -305,6 +319,8 @@ mod windows_crash_dump;
 mod windows_d3d11_capture;
 #[allow(dead_code)]
 mod windows_d3d11_compositor;
+#[cfg(target_os = "windows")]
+mod windows_d3d11_cpu_readback;
 #[allow(dead_code)]
 mod windows_d3d11_device;
 #[allow(dead_code)]
@@ -492,6 +508,14 @@ const BACKEND_PROCESS_OWNERSHIP_ENV: &str = "VIDEORC_BACKEND_OWNERSHIP_TOKEN";
 const BACKEND_PROCESS_OWNERSHIP_PREFIX: &str = "OWNERSHIP ";
 
 fn main() -> Result<()> {
+    // Before anything touches AppKit: the backend never shows in the Dock.
+    #[cfg(target_os = "macos")]
+    {
+        let presence = dock_presence::keep_out_of_dock();
+        if std::env::args().nth(1).as_deref() == Some(dock_presence::PROBE_FLAG) {
+            return dock_presence::run_probe(presence);
+        }
+    }
     // Before any room audio/video generation epoch can be captured.
     room_clock::init();
     if windows_mf_probe::run_cli(&std::env::args().skip(1).collect::<Vec<_>>())? {
@@ -650,6 +674,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     supervisor_watch::spawn_watchdog_thread(hard_abort_after_delay);
     secrets::init_secret_store();
     diagnostics::start_runtime_resource_sampler();
+    // FFmpeg 9.1 refuses `-thread_queue_size` on inputs: ask the FFmpeg this
+    // backend runs, once, before the first input is built (it waits for it).
+    ffmpeg_input_queue::probe_in_background(default_ffmpeg_path());
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -787,6 +814,18 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     room_host::start(state.clone());
     // Plan 214 D4: Videorc Camera comes back on when it was on.
     virtual_camera_service::start_from_settings(&state).await;
+    // Plan 255: the SRT input setting, and its changes on the event stream.
+    {
+        let events = state.clone();
+        srt_camera::set_change_listener(move |srt_state| {
+            events.emit_event(srt_camera::SRT_INPUT_CHANGED_EVENT, srt_state);
+        });
+        if let Err(error) =
+            srt_camera::load_saved(&state.database, &srt_camera::settings::SecretStoreVault)
+        {
+            tracing::warn!("Could not load the SRT input setting: {error:#}");
+        }
+    }
     // Plan 260 S1.5b: the stored scheduled thumbnails are previewable again
     // before the first client connects (main's old rehydrate pass).
     register_stored_scheduled_thumbnails(&state).await;
@@ -1379,7 +1418,14 @@ fn current_parent_pid() -> Option<u32> {
     Some(std::os::unix::process::parent_id())
 }
 
-#[cfg(not(unix))]
+/// From a Toolhelp snapshot: the GPUI app accepts a backend behind one
+/// wrapper (`--cargo-run`, the proof's proxy) only when it names its parent.
+#[cfg(windows)]
+fn current_parent_pid() -> Option<u32> {
+    system_audio_capture_windows::parent_pid()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn current_parent_pid() -> Option<u32> {
     None
 }
@@ -5468,6 +5514,9 @@ const COMMAND_LANE_SMOKE_RELEASE_METHOD: &str = "test.commandLanes.accountMainte
 /// Plan 258 S3: hold or release the camera effect stage's segment worker,
 /// so `pnpm smoke:camera-background` can prove the stall shows the cover.
 const CAMERA_BACKGROUND_STALL_SMOKE_METHOD: &str = "test.cameraBackground.segmentationStall";
+/// P396: ring the join chime as a guest's join request does, so the lab and
+/// the smokes can hear (read) it without a real room's guest poll.
+const JOIN_CHIME_SMOKE_RING_METHOD: &str = "test.joinChime.ring";
 const CAPTURE_RECOVERY_SMOKE_INJECT_METHOD: &str =
     "test.captureRecovery.injectCameraDeliveryDegradation";
 const CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD: &str =
@@ -6532,10 +6581,15 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "screen.show"
         | "virtualCamera.set"
         | "virtualCamera.platform.report"
+        | "srtInput.set"
+        | "srtInput.renewPassphrase"
         | "htmlOverlays.host.report"
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
-        | CAMERA_BACKGROUND_STALL_SMOKE_METHOD => Some(DEFAULT_MUTATION_POLICY),
+        | CAMERA_BACKGROUND_STALL_SMOKE_METHOD
+        // P396: the join chime rung as a join request rings it (debug builds
+        // only).
+        | JOIN_CHIME_SMOKE_RING_METHOD => Some(DEFAULT_MUTATION_POLICY),
 
         // Web-bound (see `WEBSOCKET_WEB_BOUND_MAX_EXECUTION_AGE`). The
         // controls of an open room and a cloud show, all through videorc.com
@@ -6816,6 +6870,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cloud.graphics.snapshot"
         // The backend room's last published presentation (`room_presentation`).
         | "cloud.room.presentation.get"
+        // The avatar content the backend's room sends (public layers only).
+        | "cloud.room.avatar.get"
         | "cloud.archive.status"
         | "cloud.recordings.downloads"
         | "cloud.iso.imports"
@@ -6898,6 +6954,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "recording.status"
         | "screen.privacy.get"
         | "virtualCamera.status"
+        | "srtInput.get"
         // Issue #1066: reads the camera control; never waits behind a set.
         | "camera.lowLight.get"
         | "watchdog.alerts.list"
@@ -9461,6 +9518,12 @@ struct PreviewFrameAcquireParams {
     lease_id: String,
     run_id: String,
     scene_revision: Option<u64>,
+    /// The lease this socket holds and gives back with this acquire, so a
+    /// presenter needs one message per frame instead of an acquire and a
+    /// release. Cleared before the busy check, on this socket's own read
+    /// loop, so it is never "busy" with itself; any other id is ignored.
+    #[serde(default)]
+    release: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -9976,6 +10039,11 @@ async fn handle_preview_frame_lease_control(
     Some(if command.method == "preview.surface.frame.acquire" {
         match serde_json::from_value::<PreviewFrameAcquireParams>(command.params) {
             Ok(params) if Uuid::parse_str(&params.lease_id).is_ok() => {
+                if let Some(release) = params.release.as_deref()
+                    && lease.as_ref().is_some_and(|(id, _)| id == release)
+                {
+                    *lease = None;
+                }
                 if lease.is_some() {
                     ServerResponse::error(
                         command.id,
@@ -11298,6 +11366,23 @@ fn publish_stream_screen_list(state: &AppState) -> anyhow::Result<Vec<protocol::
     Ok(screens)
 }
 
+/// `cloud.room.avatar.get`'s answer: whether the backend holds the seat, and
+/// the avatar content its room sends (`null` without a seat, or without an
+/// avatar). Only what the program pages already receive: the public layers.
+fn room_avatar_answer(held: bool) -> serde_json::Value {
+    #[cfg(backend_room)]
+    let content = held
+        .then(room_content::avatar)
+        .flatten()
+        .and_then(|avatar| avatar.content);
+    #[cfg(not(backend_room))]
+    let content: Option<serde_json::Value> = {
+        let _ = held;
+        None
+    };
+    serde_json::json!({ "held": held, "content": content })
+}
+
 // Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
 #[allow(deprecated)]
 async fn handle_text_message_with_role(
@@ -11530,6 +11615,11 @@ async fn handle_text_message_with_role(
                     }),
                 )
             }
+        }
+        #[cfg(debug_assertions)]
+        JOIN_CHIME_SMOKE_RING_METHOD => {
+            let played = join_chime::ring(state);
+            ServerResponse::ok(command.id, serde_json::json!({ "played": played }))
         }
         CAMERA_BACKGROUND_STALL_SMOKE_METHOD => {
             let stalled = command
@@ -13401,7 +13491,7 @@ async fn handle_text_message_with_role(
                 role,
                 state.smoke_rpc_enabled,
             );
-            let devices = devices::list_devices(&ffmpeg_path).await;
+            let devices = devices::list_devices_shared(&ffmpeg_path).await;
             state
                 .live_source_switch
                 .lock()
@@ -14468,6 +14558,18 @@ async fn handle_text_message_with_role(
         // per part (`room_presentation`): what the Studio heard as
         // `cloud.room.presentation`, read at once (the cloud-parity smokes on
         // the GPUI app, where no renderer holds the room's snapshot).
+        // Plan 260 S1.8 (P391): the avatar content the backend's room sends
+        // its program pages (the public avatar and bubble layers it built or
+        // was given), for the Studio's own Program preview: nobody else
+        // hands the GPUI app that preview. Read-only, the room renderer's
+        // only, and nothing while the backend holds no seat.
+        "cloud.room.avatar.get" => {
+            #[cfg(backend_room)]
+            let held = room_host::holds_seat();
+            #[cfg(not(backend_room))]
+            let held = false;
+            ServerResponse::ok(command.id, room_avatar_answer(held))
+        }
         "cloud.room.presentation.get" => {
             #[cfg(backend_room)]
             let held = room_host::holds_seat();
@@ -18298,6 +18400,52 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        // Plan 255: the SRT input setting. Its changes and the camera's
+        // status ride `srtInput.changed`.
+        "srtInput.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "srtInput.get does not accept parameters",
+                )
+            } else {
+                ServerResponse::ok(command.id, srt_camera::current_state())
+            }
+        }
+        "srtInput.set" => {
+            match serde_json::from_value::<protocol::SrtInputSetParams>(command.params) {
+                Ok(params) => match srt_camera::apply(
+                    &state.database,
+                    &srt_camera::settings::SecretStoreVault,
+                    &params,
+                ) {
+                    Ok(srt_state) => ServerResponse::ok(command.id, srt_state),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "srt-input-setting", error.to_string())
+                    }
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "srtInput.renewPassphrase" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "srtInput.renewPassphrase does not accept parameters",
+                )
+            } else {
+                match srt_camera::renew(&state.database, &srt_camera::settings::SecretStoreVault) {
+                    Ok(srt_state) => ServerResponse::ok(command.id, srt_state),
+                    Err(error) => {
+                        ServerResponse::error(command.id, "srt-input-setting", error.to_string())
+                    }
+                }
+            }
+        }
         // Issue #1066: a camera's low-light compensation, saved per camera.
         "camera.lowLight.get" => {
             match serde_json::from_value::<protocol::CameraLowLightParams>(command.params) {
@@ -20901,6 +21049,7 @@ mod tests {
                 "CAMERA_BACKGROUND_STALL_SMOKE_METHOD" => {
                     Some(CAMERA_BACKGROUND_STALL_SMOKE_METHOD)
                 }
+                "JOIN_CHIME_SMOKE_RING_METHOD" => Some(JOIN_CHIME_SMOKE_RING_METHOD),
                 "CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD" => {
                     Some(CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD)
                 }
@@ -23157,6 +23306,7 @@ mod tests {
             "cloud.iso.imports",
             "cloud.graphics.snapshot",
             "cloud.room.presentation.get",
+            "cloud.room.avatar.get",
             CAPTURE_RECOVERY_SMOKE_CAMERA_CADENCE_EVIDENCE_METHOD,
             CAPTURE_RECOVERY_SMOKE_SCREEN_CADENCE_EVIDENCE_METHOD,
         ] {
@@ -23183,6 +23333,31 @@ mod tests {
                 "{method} can change authoritative takeover state and must use mutation execution"
             );
         }
+    }
+
+    /// Plan 260 S1.8 (P391): the avatar read is the room renderer's only,
+    /// answers without a seat with no content, and never changes the room.
+    #[tokio::test]
+    async fn the_room_avatar_read_is_the_renderers_and_holds_nothing_without_a_seat() {
+        let state = test_state();
+        let request =
+            json!({ "id": "avatar", "method": "cloud.room.avatar.get", "params": {} }).to_string();
+        for role in [BackendRole::Admin, BackendRole::Agent, BackendRole::Remote] {
+            let response = handle_text_message_with_role(&state, &request, role).await;
+            assert!(!response.ok, "{role:?}");
+            assert_eq!(response.error.unwrap().code, "forbidden-method");
+        }
+        let response = handle_text_message_with_role(&state, &request, BackendRole::Renderer).await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.payload.unwrap(),
+            json!({ "held": false, "content": null })
+        );
+        // No seat: the answer is empty even if content is held from before.
+        assert_eq!(
+            room_avatar_answer(false),
+            json!({ "held": false, "content": null })
+        );
     }
 
     #[tokio::test]
@@ -30156,6 +30331,146 @@ mod tests {
         compositor::stop_compositor(&state).await;
         server.abort();
         let _ = server.await;
+    }
+
+    /// An acquire that carries the held lease's id (`release`) gives it back
+    /// first, on the same read loop, so it is never "busy" with itself; a
+    /// `release` naming any other lease is ignored and the acquire is still
+    /// refused as busy; and the separate release still works.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_acquire_that_carries_its_release_is_never_busy() {
+        if metal_compositor::MetalSceneCompositor::new().is_none() {
+            return;
+        }
+        let state = test_state();
+        let status = compositor::start_synthetic_compositor(
+            state.clone(),
+            compositor::CompositorStartParams {
+                benchmark: false,
+                target_fps: 60,
+                width: 64,
+                height: 36,
+                frame_consumer: compositor::CompositorFrameConsumer::NativePreview,
+                stream_output: None,
+                source_iso_output: None,
+                caption_overlay_on_primary: false,
+                caption_overlay_on_aux: false,
+                highlight_overlay_on_primary: false,
+                highlight_overlay_on_aux: false,
+                buddy_overlay_on_primary: false,
+                buddy_overlay_on_aux: false,
+                chat_overlay_on_primary: false,
+                chat_overlay_on_aux: false,
+                replay_only: false,
+                highlight_overlay_on_program: false,
+                buddy_overlay_on_program: false,
+                chat_overlay_on_program: false,
+            },
+        )
+        .await;
+        let run_id = status.run_id.unwrap();
+        let acquire = |lease_id: &str, release: Option<&str>| {
+            let mut params = json!({"leaseId": lease_id, "runId": run_id});
+            if let Some(release) = release {
+                params["release"] = json!(release);
+            }
+            json!({"id": "acquire", "method": "preview.surface.frame.acquire", "params": params})
+                .to_string()
+        };
+        // A frame is leasable only while its evidence is the latest (see the
+        // test above), so an acquire may answer `null`: hold one by polling.
+        async fn hold(
+            state: &AppState,
+            held: &mut Option<(String, compositor::CompositorPreviewFrameLease)>,
+            request: &str,
+        ) {
+            timeout(Duration::from_secs(5), async {
+                while held.is_none() {
+                    let response = handle_preview_frame_lease_control(
+                        state,
+                        BackendRole::Admin,
+                        held,
+                        request,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(response.ok, "{:?}", response.error.map(|e| e.code));
+                    if held.is_none() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            })
+            .await
+            .expect("a leased frame within 5 s");
+        }
+        let first = Uuid::new_v4().to_string();
+        let mut held = None;
+        hold(&state, &mut held, &acquire(&first, None)).await;
+
+        // A release naming another lease is ignored: still busy.
+        let response = handle_preview_frame_lease_control(
+            &state,
+            BackendRole::Admin,
+            &mut held,
+            &acquire(
+                &Uuid::new_v4().to_string(),
+                Some(&Uuid::new_v4().to_string()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.error.unwrap().code, "preview-frame-busy");
+        assert_eq!(
+            held.as_ref().map(|(id, _)| id.as_str()),
+            Some(first.as_str())
+        );
+
+        // The held lease given back inside the next acquire: never busy, many
+        // times over.
+        let mut current = first;
+        for _ in 0..20 {
+            let next = Uuid::new_v4().to_string();
+            let response = handle_preview_frame_lease_control(
+                &state,
+                BackendRole::Admin,
+                &mut held,
+                &acquire(&next, Some(&current)),
+            )
+            .await
+            .unwrap();
+            assert!(response.ok, "{:?}", response.error.map(|e| e.code));
+            assert_ne!(
+                held.as_ref().map(|(id, _)| id.as_str()),
+                Some(current.as_str()),
+                "the carried release gave the old lease back"
+            );
+            if held.is_none() {
+                hold(&state, &mut held, &acquire(&next, None)).await;
+            }
+            current = next;
+        }
+
+        // The separate release still works, and a plain acquire after it.
+        let release = json!({"id": "release", "method": "preview.surface.frame.release",
+            "params": {"leaseId": current}});
+        let response = handle_preview_frame_lease_control(
+            &state,
+            BackendRole::Admin,
+            &mut held,
+            &release.to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.payload, Some(json!(true)));
+        assert!(held.is_none());
+        hold(
+            &state,
+            &mut held,
+            &acquire(&Uuid::new_v4().to_string(), None),
+        )
+        .await;
+        compositor::stop_compositor(&state).await;
     }
 
     #[tokio::test]

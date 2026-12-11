@@ -161,7 +161,7 @@ fn toast_failure(studio: &Studio<BackendClient>, message: &str, action: &'static
         warning: false,
     };
     if let Some(command) = toast_user_error(failure, context, SIGN_IN_TOAST_ID) {
-        studio.post_notices(vec![command]);
+        studio.post_press_answers(vec![command]);
     }
 }
 
@@ -241,7 +241,8 @@ pub fn connect_provider(
         let page = job.await.ok().flatten();
         cx.update(|cx| {
             if let Some(page) = &page {
-                cx.open_url(page);
+                // A smoke that armed URL interception records it instead.
+                crate::app::menus::open_url_or_capture(page, cx);
                 if !shows_browser_step {
                     shared
                         .studio

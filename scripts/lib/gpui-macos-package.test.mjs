@@ -21,6 +21,7 @@ import {
   gpuiNestedCodePaths,
   infoPlistProblems,
   notarizationProblems,
+  RUNTIME_SHADER_MARKER,
   releaseSignatureProblems,
   runtimeShaderProblems,
   signatureFromDisplay,
@@ -205,6 +206,38 @@ describe('the GPUI macOS package', () => {
     assert.equal(runtimeShaderProblems({ carriesShaderSource: true, release: true }).length, 1)
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: true, release: false }), [])
     assert.deepEqual(runtimeShaderProblems({ carriesShaderSource: false, release: true }), [])
+  })
+
+  it("marks runtime_shaders by GPUI's own shader source, never Videorc's", () => {
+    const read = (relative) => readFileSync(path.join(repoRoot, relative), 'utf8')
+    assert.ok(read('patches/gpui-pre-apple/src/shaders.metal').includes(RUNTIME_SHADER_MARKER))
+    for (const own of [
+      'crates/videorc-backend/src/live_background/live_background.metal',
+      'apps/videorc/src/screens/first_run/backdrop.rs',
+      'crates/videorc-preview/src/macos.rs'
+    ]) {
+      assert.ok(!read(own).includes(RUNTIME_SHADER_MARKER), own)
+    }
+  })
+
+  it('builds a macOS release without runtime_shaders and keeps it on for every other build', () => {
+    const manifest = readFileSync(path.join(repoRoot, 'apps/videorc/Cargo.toml'), 'utf8')
+    assert.match(manifest, /^default = \["runtime-shaders"\]$/m)
+    assert.match(manifest, /^runtime-shaders = \["gpui_platform\/runtime_shaders"\]$/m)
+    const platformLine = manifest.split('\n').find((line) => line.startsWith('gpui_platform ='))
+    assert.ok(platformLine && !platformLine.includes('runtime_shaders'), platformLine)
+
+    const { scripts } = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
+    const steps = scripts['build:gpui:macos:release'].split('&&').map((step) => step.trim())
+    const app = steps.filter((step) => step.includes('-p videorc-app'))
+    assert.deepEqual(app, [
+      'cargo build --release -p videorc-app --bin Videorc --no-default-features'
+    ])
+    // Its own cargo call: --no-default-features beside the backend would turn the backend's off too.
+    for (const step of steps.filter((step) => step.includes('-p videorc-backend'))) {
+      assert.ok(!step.includes('--no-default-features'), step)
+    }
+    assert.ok(steps.includes('pnpm build:camera-extension'))
   })
 
   it('fails a release that is ad hoc, unsigned, another identity or another team (review I8)', () => {

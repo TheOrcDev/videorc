@@ -1,9 +1,10 @@
 use super::*;
-use gpui::{AnyElement, ClipboardItem};
+use gpui::{AnyElement, ClipboardItem, SharedString};
 use videorc_app_core::settings_page::{agents, remote as r};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
-    alert::Alert,
+    alert::{Alert, AlertVariant},
     button::{Button, ButtonVariant},
     dialog::Dialog,
     list_row::{GroupedList, ListRow},
@@ -27,6 +28,8 @@ impl SettingsScreen {
     /// P1421: Connect an agent… opens the dialog (made on first use).
     fn open_connect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = self.agents.as_ref().is_some_and(|status| status.enabled);
+        self.agent_bridge = super::connect_agent::read_bridge(cx);
+        let bridge = self.agent_bridge.clone();
         let dialog = match &self.connect_agent {
             Some(dialog) => dialog.clone(),
             None => {
@@ -42,7 +45,7 @@ impl SettingsScreen {
                 dialog
             }
         };
-        dialog.update(cx, |dialog, cx| dialog.open(enabled, window, cx));
+        dialog.update(cx, |dialog, cx| dialog.open(enabled, bridge, window, cx));
         cx.notify();
     }
 
@@ -131,7 +134,7 @@ impl SettingsScreen {
             div()
                 .type_scale(videorc_kit::tokens::text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(words)
+                .child(static_text(words))
         };
         let mut controls = GroupedList::new();
         if let Some(status) = &self.remote
@@ -147,7 +150,10 @@ impl SettingsScreen {
                                     .flex()
                                     .gap(px(8.))
                                     .items_center()
-                                    .child(r::token_preview(token.as_deref()))
+                                    .child(static_text_with_id(
+                                        "remote-token-preview",
+                                        r::token_preview(token.as_deref()),
+                                    ))
                                     .child(
                                         Button::new("copy-remote-token")
                                             .label(r::COPY)
@@ -169,7 +175,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(r::connected_clients_line(status.connected_clients)),
+                                .child(static_text_with_id(
+                                    "remote-connected-clients",
+                                    r::connected_clients_line(status.connected_clients),
+                                )),
                         ),
                 )
                 .item(
@@ -201,7 +210,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(r::new_token_description(platform)),
+                                .child(static_text_with_id(
+                                    "remote-new-token-description",
+                                    r::new_token_description(platform),
+                                )),
                         ),
                 );
         }
@@ -262,7 +274,7 @@ impl SettingsScreen {
                             .pb(px(8.))
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(pair_hint),
+                            .child(static_text_with_id("phone-pair-hint", pair_hint)),
                     ),
             );
             let names = r::phone_display_names(&status.devices);
@@ -285,7 +297,10 @@ impl SettingsScreen {
                                     label: "Remove phone", method: "remote.lan.devices.revoke", params: json!({"id":id})
                                 }, window, cx)))))
                         .child(div().px(px(12.)).pb(px(8.)).type_scale(text::META).text_color(hsla(t.muted_foreground))
-                            .child(r::device_activity_label(phone, chrono::Utc::now().timestamp_millis()))));
+                            .child(static_text_with_id(
+                                SharedString::from(format!("phone-{index}/activity")),
+                                r::device_activity_label(phone, chrono::Utc::now().timestamp_millis()),
+                            ))));
             }
         }
 
@@ -311,6 +326,7 @@ impl SettingsScreen {
         // show once there are any.
         let entity = cx.entity();
         let agents_on = self.agents.as_ref().is_some_and(|s| s.enabled);
+        let bridge_missing = super::connect_agent::bridge_missing(self.agent_bridge.as_ref());
         let has_agents = self.agents.as_ref().is_some_and(|s| !s.agents.is_empty());
         let has_activity = self.activity.as_ref().is_some_and(|a| !a.is_empty());
         let agents_switch = Switch::new("agents-switch")
@@ -340,10 +356,7 @@ impl SettingsScreen {
                         .unwrap_or_default(),
                 )
                 .child(
-                    Button::new("connect-agent")
-                        .label(agents::copy::CONNECT_COMMAND)
-                        .variant(ButtonVariant::Outline)
-                        .disabled(self.disabled() || self.agents.is_none())
+                    connect_agent_button(self.disabled() || self.agents.is_none(), bridge_missing)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_connect_agent(window, cx)),
                         ),
@@ -384,7 +397,10 @@ impl SettingsScreen {
                                 .pb(px(8.))
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(agents::last_action(agent, chrono::Utc::now()).0),
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("agent-{index}/last-action")),
+                                    agents::last_action(agent, chrono::Utc::now()).0,
+                                )),
                         ),
                 );
             }
@@ -405,6 +421,7 @@ impl SettingsScreen {
                     .and_then(|s| s.bind_error_kind.as_deref())
                     .map(|kind| Alert::new("agents-error").title(agents::bind_error_copy(kind))),
             )
+            .children(bridge_missing_alert(bridge_missing))
             .when(agents_on, |section| section.child(apps))
             .when(!agents_on, |section| {
                 section.child(hint(off_words.to_string()))
@@ -450,7 +467,10 @@ impl SettingsScreen {
                             .pb(px(8.))
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(agents::activity_detail(entry)),
+                            .child(static_text_with_id(
+                                SharedString::from(format!("activity-{index}/detail")),
+                                agents::activity_detail(entry),
+                            )),
                     );
             }
         } else {
@@ -485,5 +505,155 @@ impl SettingsScreen {
             .child(div().child(remote).child(phone))
             .child(div().child(agents))
             .into_any_element()
+    }
+}
+
+/// P1420 (`agents-section.tsx`): the bridge warning, after the bind error,
+/// whether Agents is on or off.
+fn bridge_missing_alert(missing: bool) -> Option<Alert> {
+    missing.then(|| {
+        Alert::new("agents-bridge-missing")
+            .variant(AlertVariant::Warning)
+            .title(agents::copy::BRIDGE_MISSING)
+    })
+}
+
+/// Connect an agent…: off, with the bridge's words as its reason
+/// (`DisabledReason`), while the bridge is missing.
+fn connect_agent_button(disabled: bool, bridge_missing: bool) -> Button {
+    let button = Button::new("connect-agent")
+        .label(agents::copy::CONNECT_COMMAND)
+        .variant(ButtonVariant::Outline)
+        .disabled(disabled || bridge_missing);
+    if bridge_missing {
+        button
+            .tooltip(agents::copy::BRIDGE_MISSING)
+            .accessibility_description(agents::copy::BRIDGE_MISSING)
+    } else {
+        button
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// The Agents section's head as `remote_page` builds it: the bridge
+    /// warning and Agent apps' Connect button.
+    struct AgentsHead {
+        bridge_missing: bool,
+    }
+
+    impl Render for AgentsHead {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            PanelSection::new(agents::copy::AGENTS)
+                .title(agents::copy::AGENTS)
+                .children(bridge_missing_alert(self.bridge_missing))
+                .child(
+                    GroupedList::new().item(
+                        SettingsRow::new("agent-apps", agents::copy::AGENT_APPS)
+                            .child(connect_agent_button(false, self.bridge_missing)),
+                    ),
+                )
+        }
+    }
+
+    fn nodes(bridge_missing: bool, cx: &mut TestAppContext) -> Vec<Value> {
+        cx.update(videorc_kit::init);
+        let (_, window) = cx.add_window_view(|_, _| AgentsHead { bridge_missing });
+        let window: &mut VisualTestContext = window;
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let dump: Value = serde_json::from_str(&dump).unwrap();
+        dump["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|node| node["aria"].clone())
+            .collect()
+    }
+
+    fn find<'a>(nodes: &'a [Value], role: &str, label: &str) -> Vec<&'a Value> {
+        nodes
+            .iter()
+            .filter(|node| node["role"] == role && node["label"] == label)
+            .collect()
+    }
+
+    /// P1420: a missing bridge shows its warning in the section and turns
+    /// Connect off with the same words as its reason.
+    #[gpui::test]
+    fn a_missing_bridge_warns_and_turns_connect_off(cx: &mut TestAppContext) {
+        let nodes = nodes(true, cx);
+        assert_eq!(
+            find(&nodes, "Status", agents::copy::BRIDGE_MISSING).len(),
+            1,
+            "{nodes:?}"
+        );
+        let connect = find(&nodes, "Button", agents::copy::CONNECT_COMMAND);
+        assert_eq!(connect.len(), 1, "{nodes:?}");
+        assert_eq!(connect[0]["disabled"], true, "{nodes:?}");
+        assert_eq!(
+            connect[0]["description"],
+            agents::copy::BRIDGE_MISSING,
+            "{nodes:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_present_bridge_has_no_warning_and_connect_stays_on(cx: &mut TestAppContext) {
+        let nodes = nodes(false, cx);
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node["label"] == agents::copy::BRIDGE_MISSING),
+            "{nodes:?}"
+        );
+        let connect = find(&nodes, "Button", agents::copy::CONNECT_COMMAND);
+        assert_eq!(connect.len(), 1, "{nodes:?}");
+        assert_ne!(connect[0]["disabled"], true, "{nodes:?}");
+        assert!(connect[0].get("description").is_none(), "{nodes:?}");
+    }
+
+    /// The section and the dialog read one answer: where the app put the
+    /// bridge, with no write. Unknown (no location yet) is not missing.
+    #[gpui::test]
+    fn the_section_reads_the_bridge_where_the_app_put_it(cx: &mut TestAppContext) {
+        use super::super::connect_agent::{AgentBridge, bridge_missing, read_bridge};
+        use videorc_app_core::desktop::agent_bridge::{BridgeLocation, BridgePlatform};
+        assert!(!cx.update(|cx| bridge_missing(read_bridge(cx).as_ref())));
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-agents-bridge-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let location = BridgeLocation {
+            packaged: false,
+            platform: BridgePlatform::current(),
+            bundled_dir: dir.clone(),
+            home_dir: dir.clone(),
+            local_app_data: None,
+            app_executable: None,
+        };
+        cx.update(|cx| cx.set_global(AgentBridge(location)));
+        assert!(cx.update(|cx| bridge_missing(read_bridge(cx).as_ref())));
+        let file = if cfg!(windows) {
+            "videorc-mcp.exe"
+        } else {
+            videorc_app_core::desktop::agent_bridge::BRIDGE_FILE
+        };
+        let bridge = dir.join(file);
+        std::fs::write(&bridge, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let present = !cx.update(|cx| bridge_missing(read_bridge(cx).as_ref()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(present);
     }
 }

@@ -19,6 +19,7 @@ use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::field::{Field, FieldGroup};
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::popover::Popover;
@@ -27,6 +28,7 @@ use videorc_kit::select::{Select, SelectSize};
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
@@ -539,10 +541,7 @@ pub(super) fn render_greetings(
         .items_center()
         .gap(px(8.))
         .child(picker)
-        .child(meta(
-            format!("{}/{TEMPLATES_MAX}", greetings.templates.len()),
-            t,
-        ));
+        .child(meta(format!("{}/{TEMPLATES_MAX}", greetings.templates.len()), t).tabular_nums());
 
     let mut section = PanelSection::new("avatar-greetings")
         .title("Greetings")
@@ -704,10 +703,13 @@ fn line_editor(
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .child(meta(
-            format!("{}/{TEMPLATE_TEXT_MAX_CHARS}", draft.chars().count()),
-            t,
-        ))
+        .child(
+            meta(
+                format!("{}/{TEMPLATE_TEXT_MAX_CHARS}", draft.chars().count()),
+                t,
+            )
+            .tabular_nums(),
+        )
         .child(state_picker);
     if !matches!(target, Target::Welcome(_)) {
         let pick = entity.clone();
@@ -862,7 +864,7 @@ fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        .child(static_text(line))
 }
 
 #[cfg(test)]

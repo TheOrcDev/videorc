@@ -94,7 +94,7 @@ describe('S17 room outputs, decided before the room is created', () => {
       config([target({ outputPreset: 'stream-1080p60', outputBitrateKbps: 8000 })])
     )
     expect(plan.problem).toBeNull()
-    expect(plan.description).toContain('differs from your settings: 30 fps picture, 6 Mbps')
+    expect(plan.description).toContain('(you asked for 60 fps and 8 Mbps)')
   })
   it('a recording with no destination opens the canvas orientation', () => {
     const plan = talkShowOutputPlan(config([], { recordEnabled: true }))

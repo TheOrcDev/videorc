@@ -786,3 +786,49 @@ fn a_waiter_hears_its_mute_land_or_the_end() {
     assert_eq!(other.try_recv(), Ok(false));
     assert!(waiters.is_empty());
 }
+
+#[test]
+fn telemetry_records_what_the_session_holds_after_each_answer() {
+    let mut telemetry = LiveAudioTelemetry::default();
+    let sent = params(6.0, false);
+    telemetry.record_request();
+    telemetry.record_settled(SettledUpdate::of(
+        &sent,
+        Some(&answer(&sent, true, None)),
+        None,
+    ));
+    assert_eq!(telemetry.requested_count, 1);
+    assert_eq!(telemetry.settled_count, 1);
+    let settled = telemetry.last_settled.clone().expect("an answer");
+    assert!(settled.applied);
+    assert_eq!(settled.session_id, S1);
+    assert_eq!(
+        (settled.requested_gain_db, settled.requested_muted),
+        (6.0, false)
+    );
+    assert_eq!(settled.settings, Some((6.0, false)));
+
+    // A rejection carries what the session confirmed it still holds.
+    let refused = params(-6.0, true);
+    let mut result = answer(&refused, false, Some("live-audio-control-unavailable"));
+    result.confirmed_microphone_gain_db = Some(6.0);
+    result.confirmed_microphone_muted = Some(false);
+    telemetry.record_request();
+    telemetry.record_settled(SettledUpdate::of(&refused, Some(&result), None));
+    let settled = telemetry.last_settled.clone().expect("an answer");
+    assert!(!settled.applied);
+    assert_eq!(
+        settled.reason_code.as_deref(),
+        Some("live-audio-control-unavailable")
+    );
+    assert_eq!(settled.settings, Some((6.0, false)));
+
+    // A failed call has no settings, only its error.
+    telemetry.record_request();
+    telemetry.record_settled(SettledUpdate::of(&sent, None, Some("socket closed")));
+    let settled = telemetry.last_settled.clone().expect("an answer");
+    assert!(!settled.applied);
+    assert_eq!(settled.settings, None);
+    assert_eq!(settled.error.as_deref(), Some("socket closed"));
+    assert_eq!((telemetry.requested_count, telemetry.settled_count), (3, 3));
+}

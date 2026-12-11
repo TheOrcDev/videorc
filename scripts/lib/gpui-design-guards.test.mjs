@@ -10,6 +10,7 @@ import {
   GPUI_ROOTS,
   GUARDS,
   handTypedShortcutOffenders,
+  isRustTestFile,
   lexRust,
   offTierRadiusOffenders,
   rawColourOffenders,
@@ -225,6 +226,33 @@ test('each guard fails on a violation planted in the app and the kit', () => {
     for (const name of Object.keys(GUARDS)) {
       assert.equal(result[name].length, 1, `${name}: ${JSON.stringify(result[name])}`)
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a test module in a file of its own is test code, as an inline one is', () => {
+  assert.equal(isRustTestFile('apps/videorc/src/smoke/kit_accessibility_tests.rs'), true)
+  assert.equal(isRustTestFile('crates/videorc-kit/src/tests.rs'), true)
+  assert.equal(isRustTestFile('apps/videorc/src/x/foo.rs'), false)
+  assert.equal(isRustTestFile('apps/videorc/src/x/contests.rs'), false)
+  const root = mkdtempSync(join(tmpdir(), 'gpui-guards-tests-'))
+  try {
+    const plant = (path, source) => {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), source)
+    }
+    // A planted chip in a test file (plain and escaped) is no offender…
+    plant(
+      'apps/videorc/src/x/foo_tests.rs',
+      'div().child(Kbd::new("⌘K")).child(Kbd::new("\\u{2318}")).bg(rgba(0xff0000ff))'
+    )
+    plant('apps/videorc/src/x/tests.rs', 'div().child("⌘K")')
+    assert.deepEqual(scanGpuiSources(root).handTypedShortcuts, [])
+    assert.deepEqual(scanGpuiSources(root).rawColours, [])
+    // …and the same words in a screen still are.
+    plant('apps/videorc/src/x/foo.rs', 'div().child(Kbd::new("⌘K"))')
+    assert.equal(scanGpuiSources(root).handTypedShortcuts.length, 1)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

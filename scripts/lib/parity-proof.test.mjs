@@ -1,20 +1,38 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
+  PROCESS_TABLE_TIMEOUT_MS,
   PROOF_LOOKS,
+  SCROLL_INTO_VIEW_MAX_ATTEMPTS,
+  SCROLL_INTO_VIEW_SETTLE_MS,
   SWAY_BOUNDS_COMMAND_ROLES,
   buildSwayBoundsCommand,
   buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
+  createRestoreTracker,
+  fieldsProblem,
   flatTree,
+  focusedKey,
   focusedStop,
   isInside,
   lookParams,
+  ownedProcessTree,
+  parseOutsideWindowError,
+  parseProcessTable,
   runCommandStep,
   runWithCleanup,
   nodeName,
@@ -23,12 +41,24 @@ import {
   personIsPresent,
   radioGroupLabels,
   renderSummary,
+  rowSpecProblem,
+  scrollDeltaForOutsideWindow,
   selectSwayWindow,
   shiftTabExpectation,
+  treeProblem,
   waitForQuiet,
-  withPreservedClipboard
+  withPreservedClipboard,
+  withScrollIntoView,
+  platformModifiers
 } from './parity-proof.mjs'
-import { PRIVATE_STATES, ROWS, SCENARIOS } from './parity-proof-rows.mjs'
+import {
+  ALL_ROWS,
+  ALL_SCENARIOS,
+  onPlatform,
+  PRIVATE_STATES,
+  ROWS,
+  SCENARIOS
+} from './parity-proof-rows.mjs'
 
 const tree = {
   role: 'window',
@@ -63,6 +93,29 @@ test('a static-text node is named by its value, other nodes by their label', () 
   assert.equal(focusedStop(tree), 'switch Visible in scene')
   assert.equal(focusedStop({ role: 'window', children: [] }), '(none)')
   assert.equal(focusedStop(null), '(none)')
+})
+
+test('a Tab walk tells two stops of the same name apart by their place in the tree', () => {
+  // The Destinations page's "Upcoming" tab and the Upcoming/Past switch's "Upcoming" tab, both numbered from 0.
+  const tabs = (focusedIndex) => ({
+    role: 'window',
+    children: [
+      {
+        role: 'tab-list',
+        children: [{ role: 'tab', label: 'Upcoming', id: '1', focused: focusedIndex === 0 }]
+      },
+      { role: 'button', label: 'Refresh', id: 'upcoming-refresh', focused: focusedIndex === 1 },
+      {
+        role: 'tab-list',
+        children: [{ role: 'tab', label: 'Upcoming', id: '0', focused: focusedIndex === 2 }]
+      }
+    ]
+  })
+  assert.equal(focusedStop(tabs(0)), focusedStop(tabs(2)))
+  assert.notEqual(focusedKey(tabs(0)), focusedKey(tabs(2)))
+  assert.equal(focusedKey(tabs(0)), focusedKey(tabs(0)))
+  assert.equal(focusedKey(tabs(1)), '1:button Refresh')
+  assert.equal(focusedKey({ role: 'window', children: [] }), '(none)')
 })
 
 test('the looks are dark, light and dark with Increase Contrast forced in the app', () => {
@@ -212,6 +265,43 @@ test('a control passes with name, focus action and shots; a text line with its w
   assert.match(by.P5.why, /node has no focus action/)
 })
 
+test('a control row judges the first enabled control of its name, a text row the first node', () => {
+  const nodes = [
+    {
+      role: 'button',
+      label: 'Move earlier',
+      focus: true,
+      enabled: false,
+      focused: false,
+      depth: 1
+    },
+    { role: 'button', label: 'Move earlier', focus: true, enabled: true, focused: false, depth: 1 }
+  ]
+  const verdicts = buildVerdicts({
+    rows: [
+      {
+        row: 'P1',
+        title: 'c',
+        kind: 'control',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      },
+      {
+        row: 'P2',
+        title: 't',
+        kind: 'text',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      }
+    ],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })
+  assert.equal(verdicts[0].pass, true, verdicts[0].why)
+  assert.equal(verdicts[1].pass, true, verdicts[1].why)
+})
+
 test('a private state is cited by name only: no node label and no error text is quoted', () => {
   const verdicts = buildVerdicts({
     rows: specs,
@@ -280,9 +370,30 @@ test('missing shots and an unreached state fail the line; the Tab column is judg
 test('the default row set is the 45 I18 lines plus the C5 lines, each in a scenario, and the private states are the pickers', () => {
   // 63 lines. Six Scene lines (P513, P515, P540, P595, P607, P608) show their parts in several states, so they have
   // several rows each: a line passes only when every one of its rows does.
-  assert.equal(ROWS.length, 78)
-  assert.equal(new Set(ROWS.map((row) => row.row)).size, 63)
-  const perLine = Object.groupBy(ROWS, (row) => row.row)
+  assert.equal(ALL_ROWS.length, 78)
+  assert.equal(new Set(ALL_ROWS.map((row) => row.row)).size, 63)
+  // Each platform leaves out the lines that are n/a there: the picker's Apps group (P305, P490) and Follow the app in front (P624) are macOS only, and the
+  // Scene canvas docks the live preview (P540) on macOS and Linux only, so Windows also skips the docked scenario.
+  const left = (platform) =>
+    ALL_ROWS.filter((row) => !onPlatform(row, platform)).map((row) => row.row)
+  assert.deepEqual(left('darwin'), [])
+  assert.deepEqual(left('linux'), ['P305', 'P490', 'P624'])
+  assert.deepEqual(left('win32'), ['P305', 'P490', 'P624', 'P540', 'P540'])
+  const leftScenarios = (platform) =>
+    ALL_SCENARIOS.filter((scenario) => !onPlatform(scenario, platform)).map(
+      (scenario) => scenario.id
+    )
+  assert.deepEqual(leftScenarios('linux'), [])
+  assert.deepEqual(leftScenarios('win32'), ['sc-preview-docked'])
+  assert.deepEqual(
+    ROWS,
+    ALL_ROWS.filter((row) => onPlatform(row))
+  )
+  assert.deepEqual(
+    SCENARIOS,
+    ALL_SCENARIOS.filter((scenario) => onPlatform(scenario))
+  )
+  const perLine = Object.groupBy(ALL_ROWS, (row) => row.row)
   assert.deepEqual(
     Object.fromEntries(
       Object.entries(perLine)
@@ -291,8 +402,8 @@ test('the default row set is the 45 I18 lines plus the C5 lines, each in a scena
     ),
     { P513: 3, P515: 4, P540: 2, P595: 2, P607: 4, P608: 6 }
   )
-  const scenarioIds = new Set(SCENARIOS.map((scenario) => scenario.id))
-  for (const row of ROWS) {
+  const scenarioIds = new Set(ALL_SCENARIOS.map((scenario) => scenario.id))
+  for (const row of ALL_ROWS) {
     assert.ok(['control', 'text', 'menu-item'].includes(row.kind), row.row)
     assert.doesNotThrow(() => new RegExp(row.label), row.row)
     for (const state of row.states) assert.ok(scenarioIds.has(state), `${row.row}: ${state}`)
@@ -345,7 +456,7 @@ test('--summarize builds the summary from records, deletes private/, and refuses
     })
     const rows = JSON.parse(readFileSync(join(run, 'summary.json'), 'utf8'))
     assert.equal(rows.find((row) => row.row === 'P249').pass, true)
-    assert.equal(rows.length, 78)
+    assert.equal(rows.length, ROWS.length)
 
     const refused = spawnSync(
       process.execPath,
@@ -394,6 +505,16 @@ test('a radio group is one Tab stop: reaching any radio of the group counts for 
   assert.deepEqual(radioGroupLabels(nodes, 2), ['Fill', 'Fit'])
   assert.deepEqual(radioGroupLabels(nodes, 3), ['Other'])
   assert.deepEqual(radioGroupLabels(nodes, 4), ['Alone'])
+  // A tab list is one Tab stop too; tabs and radios never join one group.
+  const tab = (label) => ({ role: 'tab', label, focus: true, focused: false, depth: 2 })
+  const tabs = [
+    { role: 'tab-list', label: '', focus: false, focused: false, depth: 1 },
+    tab('Local'),
+    tab('Cloud'),
+    { ...radio('Near'), depth: 2 }
+  ]
+  assert.deepEqual(radioGroupLabels(tabs, 2), ['Local', 'Cloud'])
+  assert.deepEqual(radioGroupLabels(tabs, 3), ['Near'])
   const spec = {
     row: 'P327',
     title: 'Fill / Fit',
@@ -635,6 +756,17 @@ test('an optional command step that throws is skipped, a plain one still fails, 
   await assert.rejects(runCommandStep({ cmd: ['x'] }, boom), /not open/)
   await runCommandStep({ cmd: ['set', { enabled: true }], optional: true }, ok)
   assert.deepEqual(calls, [['set', { enabled: true }]])
+  // `detach`: sent without waiting for its answer; a failure is dropped.
+  let release
+  const held = (name, params) =>
+    new Promise((resolve, reject) => {
+      calls.push([name, params])
+      release = () => reject(new Error('held then refused'))
+    })
+  await runCommandStep({ cmd: ['press', { label: 'Demo' }], detach: true }, held)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(calls.at(-1), ['press', { label: 'Demo' }])
+  release()
 
   // The scenario shape: a non-optional step in finally that throws is a cleanupError;
   // an optional one is not.
@@ -791,4 +923,510 @@ test('buildSwayBoundsCommand and buildSwayFocusCommand format clamped Wayland Sw
   assert.equal(buildSwayBoundsCommand(77, { width: NaN, height: 400 }), null)
   assert.equal(buildSwayFocusCommand(77), '[con_id=77] focus')
   assert.equal(buildSwayFocusCommand(null), null)
+})
+
+test("the scenarios' ⌘ is Ctrl off macOS", () => {
+  assert.deepEqual(platformModifiers(['Meta'], 'darwin'), ['Meta'])
+  assert.deepEqual(platformModifiers(['Meta', 'Shift'], 'linux'), ['Control', 'Shift'])
+  assert.deepEqual(platformModifiers(['cmd'], 'win32'), ['Control'])
+  assert.deepEqual(platformModifiers(['Alt'], 'linux'), ['Alt'])
+  assert.deepEqual(platformModifiers(undefined, 'linux'), [])
+})
+
+test('a words row passes only when the tree carries every word, as plain text', () => {
+  const nodes = [
+    { role: 'tab', label: 'Activity · On stream · 99+', depth: 1 },
+    { role: 'tab', label: 'Sidekick · 1', depth: 1 },
+    { role: 'label', label: '10/120', depth: 1 }
+  ]
+  const judge = (spec) =>
+    buildVerdicts({
+      rows: [{ row: 'P9', title: 'Words', kind: 'text', states: ['s'], ...spec }],
+      readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+    })[0]
+
+  const all = judge({ words: ['Activity · On stream · 99+', 'Sidekick · 1', '/120'] })
+  assert.equal(all.pass, true)
+  assert.equal(all.node, 'tab "Activity · On stream · 99+"')
+
+  const one = judge({ words: ['Sidekick · 1', 'Local · current session'] })
+  assert.equal(one.pass, false)
+  assert.equal(one.why, 'words not in the tree: "Local · current session"')
+
+  // `+` is not a regex quantifier here: "99+" must be in the label as written.
+  assert.equal(judge({ words: ['On stream · 999'] }).pass, false)
+  assert.equal(judge({ words: ['Sidekick · 1'], role: 'button' }).pass, false)
+})
+
+test('a row with neither label nor words fails instead of matching every node', () => {
+  const nodes = [{ role: 'label', label: 'Anything', depth: 1 }]
+  const verdict = buildVerdicts({
+    rows: [{ row: 'P9', title: 'Nothing', kind: 'text', states: ['s'] }],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.equal(verdict.verdict, 'FAIL')
+  assert.equal(verdict.node, '(none)')
+  assert.match(verdict.why, /no label or words/)
+  const control = buildVerdicts({
+    rows: [{ row: 'P9', title: 'Role only', kind: 'control', states: ['s'], role: 'check-box' }],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(control.pass, false)
+  assert.match(control.why, /no label or words/)
+  assert.match(rowSpecProblem({ states: ['s'], words: [] }), /non-empty strings/)
+  assert.match(rowSpecProblem({ states: ['s'], label: '' }), /label must be a non-empty string/)
+  assert.equal(rowSpecProblem({ states: ['s'], words: ['x'] }), null)
+})
+
+test('every row of every parity-proof area file names a label or words', async () => {
+  const files = readdirSync(import.meta.dirname).filter((name) =>
+    /^parity-proof-.*\.mjs$/.test(name)
+  )
+  assert.ok(files.length > 1)
+  for (const name of files) {
+    // A file URL, not a bare path: Windows rejects `C:\\...` as an ESM specifier.
+    const area = await import(pathToFileURL(join(import.meta.dirname, name)).href)
+    for (const spec of area.ROWS ?? area.default ?? []) {
+      assert.equal(rowSpecProblem(spec), null, `${name} ${spec.row} ${spec.title}`)
+    }
+  }
+})
+
+test('label and words are judged on the same state: a label in one state and the words in another fail', () => {
+  const nodes = {
+    s1: [{ role: 'label', label: 'Sending…', depth: 1 }],
+    s2: [{ role: 'heading', label: 'Composer', depth: 1 }]
+  }
+  const verdict = buildVerdicts({
+    rows: [
+      {
+        row: 'P9',
+        title: 'Split',
+        kind: 'text',
+        states: ['s1', 's2'],
+        label: '^Composer$',
+        words: ['Sending…']
+      }
+    ],
+    readState: (id) => ({ nodes: nodes[id], result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.equal(verdict.verdict, 'FAIL')
+  assert.equal(verdict.node, '(none)')
+  assert.equal(verdict.state, 's1')
+  assert.equal(verdict.why, 'no node with this name in the tree')
+
+  // A later state that carries both passes, citing that state.
+  nodes.s2.push({ role: 'label', label: 'Sending…', depth: 1 })
+  const later = buildVerdicts({
+    rows: [
+      {
+        row: 'P9',
+        title: 'Split',
+        kind: 'text',
+        states: ['s1', 's2'],
+        label: '^Composer$',
+        words: ['Sending…']
+      }
+    ],
+    readState: (id) => ({ nodes: nodes[id], result: {}, shots: allShots, private: false })
+  })[0]
+  assert.equal(later.pass, true)
+  assert.equal(later.state, 's2')
+})
+
+test('a row with no states is refused without reading an undefined state', () => {
+  const asked = []
+  const verdict = buildVerdicts({
+    rows: [{ row: 'P9', title: 'No states', kind: 'text', words: ['x'] }],
+    readState: (id) => {
+      asked.push(id)
+      return undefined
+    }
+  })[0]
+  assert.equal(verdict.pass, false)
+  assert.match(verdict.why, /no states/)
+  assert.deepEqual(asked, [])
+  assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: 7 }), /label must be/)
+  assert.match(rowSpecProblem({ states: ['s'], words: ['x'], label: '' }), /label must be/)
+})
+
+// W198: the sweep reaps the apps it launched by pid. On Windows a parent pid outlives its parent and pids are reused
+// at once, so the walk must never reach a process the app could not have started.
+test('parseProcessTable reads ps rows and Windows rows with creation times', () => {
+  assert.deepEqual(parseProcessTable('  10   1\n 11 10\n'), [
+    { pid: 10, ppid: 1, created: null },
+    { pid: 11, ppid: 10, created: null }
+  ])
+  assert.deepEqual(
+    parseProcessTable('0 0 \r\n4 0 1700000000000\r\nnoise\r\n812 4 1700000000500\r\n'),
+    [
+      { pid: 0, ppid: 0, created: null },
+      { pid: 4, ppid: 0, created: 1700000000000 },
+      { pid: 812, ppid: 4, created: 1700000000500 }
+    ]
+  )
+})
+
+test('ownedProcessTree on Windows skips an old process whose dead parent once had the app pid', () => {
+  // The app got pid 600, a number a dead launcher of the runner once held: the runner (700) still names 600 as its
+  // parent, and its worker (701) hangs under it. The backend (601) is the app's own.
+  const table = [
+    { pid: 700, ppid: 600, created: 1_000 },
+    { pid: 701, ppid: 700, created: 1_100 },
+    { pid: 600, ppid: 50, created: 10_000 },
+    { pid: 601, ppid: 600, created: 10_400 },
+    { pid: 602, ppid: 601, created: 10_900 }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, notBefore: 9_990, requireTimes: true }),
+    [600, 601, 602]
+  )
+})
+
+test('ownedProcessTree on Windows never takes the stranger that reused a dead app pid', () => {
+  // The seeding app (pid 600) ran 10_000..20_000 and left an orphan (601). Later pid 600 went to a service host
+  // (created 50_000) with its own child (603).
+  const table = [
+    { pid: 600, ppid: 4, created: 50_000 },
+    { pid: 603, ppid: 600, created: 50_100 },
+    { pid: 601, ppid: 600, created: 10_400 },
+    { pid: 700, ppid: 600, created: 1_000 }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, {
+      rootAlive: false,
+      notBefore: 9_990,
+      exitedAt: 20_000,
+      requireTimes: true
+    }),
+    [601]
+  )
+  // Without an exit time there is no safe window: nothing.
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: false, notBefore: 9_990, requireTimes: true }),
+    []
+  )
+})
+
+test('ownedProcessTree on Windows takes no row without a creation time', () => {
+  const table = [
+    { pid: 600, ppid: 4, created: 10_000 },
+    { pid: 601, ppid: 600, created: null }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, notBefore: 9_000, requireTimes: true }),
+    [600]
+  )
+})
+
+test('ownedProcessTree off Windows walks a live app and names nothing for an exited one', () => {
+  const table = [
+    { pid: 600, ppid: 1, created: null },
+    { pid: 601, ppid: 600, created: null },
+    { pid: 602, ppid: 601, created: null },
+    { pid: 603, ppid: 1, created: null }
+  ]
+  assert.deepEqual(
+    ownedProcessTree(table, 600, { rootAlive: true, requireTimes: false }),
+    [600, 601, 602]
+  )
+  assert.deepEqual(ownedProcessTree(table, 600, { rootAlive: false, requireTimes: false }), [])
+})
+
+// W198b (review nit): a hung WMI query must not hold the sweep's cleanup.
+test('the process table query has a timeout on every platform', () => {
+  assert.ok(PROCESS_TABLE_TIMEOUT_MS > 0 && PROCESS_TABLE_TIMEOUT_MS <= 60_000)
+  const source = readFileSync(new URL('../parity-proof.mjs', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('const processTable = () =>'))
+  const calls = body
+    .slice(0, body.indexOf('return parseProcessTable'))
+    .split('execFileSync(')
+    .slice(1)
+  assert.equal(calls.length, 2)
+  for (const call of calls)
+    assert.match(call, /timeout: PROCESS_TABLE_TIMEOUT_MS,\s*killSignal: 'SIGKILL'/)
+})
+
+// W202: a 1028×749 Windows runner puts the Scene inspector below the fold; pointer steps scroll it into view.
+test('parseOutsideWindowError and scrollDeltaForOutsideWindow parse GPUI viewport refusals', () => {
+  const below = parseOutsideWindowError(
+    'Show in recording is outside the window (996, 1493 in 1028×749); scroll it into view first.'
+  )
+  assert.deepEqual(below, { x: 996, y: 1493, width: 1028, height: 749 })
+  assert.deepEqual(scrollDeltaForOutsideWindow(below), { dx: 0, dy: 1119 })
+
+  const above = parseOutsideWindowError(
+    'Timing is outside the window (618, -120 in 1028x749); scroll it into view first.'
+  )
+  assert.deepEqual(above, { x: 618, y: -120, width: 1028, height: 749 })
+  assert.deepEqual(scrollDeltaForOutsideWindow(above), { dx: 0, dy: -494 })
+
+  const right = parseOutsideWindowError(
+    'Chip is outside the window (1400, 300 in 1028×749); scroll it into view first.'
+  )
+  assert.deepEqual(scrollDeltaForOutsideWindow(right), { dx: 886, dy: 0 })
+
+  // Clamped step for very large offsets.
+  assert.deepEqual(scrollDeltaForOutsideWindow({ x: 400, y: 9000, width: 1028, height: 749 }), {
+    dx: 0,
+    dy: 4000
+  })
+
+  // Already inside, zero viewport, or unrelated errors produce null.
+  assert.equal(scrollDeltaForOutsideWindow({ x: 400, y: 300, width: 1028, height: 749 }), null)
+  assert.equal(
+    parseOutsideWindowError('Timed out waiting: label "Bring to front" is disabled.'),
+    null
+  )
+  assert.equal(
+    parseOutsideWindowError(
+      'X is outside the window (10, 20 in 0×749); scroll it into view first.'
+    ),
+    null
+  )
+  assert.equal(parseOutsideWindowError(null), null)
+})
+
+test('withScrollIntoView scrolls an off-screen target into view and succeeds without touching other errors', async () => {
+  // Already in view: zero scrolls, zero sleeps.
+  const scrolls = []
+  const sleeps = []
+  const immediate = await withScrollIntoView(async () => 'ok', {
+    scroll: async (delta) => scrolls.push(delta),
+    sleep: async (ms) => sleeps.push(ms)
+  })
+  assert.equal(immediate, 'ok')
+  assert.deepEqual(scrolls, [])
+  assert.deepEqual(sleeps, [])
+
+  // Below a 1028×749 window (e.g. Timing at y = 1761, capped at maxScroll = 1216): scrolls down and clicks.
+  let scrollTop = 0
+  const maxScroll = 1216
+  let clicks = 0
+  const result = await withScrollIntoView(
+    async () => {
+      clicks += 1
+      const y = 1761 - scrollTop
+      if (y < 0 || y >= 749) {
+        throw new Error(
+          `Timing is outside the window (618, ${y} in 1028×749); scroll it into view first.`
+        )
+      }
+      return { clicked: true, y }
+    },
+    {
+      scroll: async ({ dy }) => {
+        scrolls.push(dy)
+        scrollTop = Math.max(0, Math.min(maxScroll, scrollTop + dy))
+      },
+      sleep: async (ms) => sleeps.push(ms)
+    }
+  )
+  assert.deepEqual(result, { clicked: true, y: 545 })
+  assert.equal(clicks, 2)
+  assert.deepEqual(scrolls, [1387])
+  assert.deepEqual(sleeps, [SCROLL_INTO_VIEW_SETTLE_MS])
+
+  // Above the window (negative y): scrolls up and clicks.
+  scrolls.length = 0
+  scrollTop = 900
+  const up = await withScrollIntoView(
+    async () => {
+      const y = 120 - scrollTop
+      if (y < 0 || y >= 749) {
+        throw new Error(
+          `Select Highlight is outside the window (408, ${y} in 1028×749); scroll it into view first.`
+        )
+      }
+      return { clicked: true, y }
+    },
+    {
+      scroll: async ({ dy }) => {
+        scrolls.push(dy)
+        scrollTop = Math.max(0, Math.min(maxScroll, scrollTop + dy))
+      },
+      sleep: async () => {}
+    }
+  )
+  assert.equal(up.clicked, true)
+  assert.ok(scrolls.length === 1 && scrolls[0] < 0)
+
+  // Non-viewport error (e.g. disabled button): rethrown at once, zero scrolls.
+  scrolls.length = 0
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        throw new Error('Timed out waiting: label "Bring to front" is disabled.')
+      },
+      { scroll: async (delta) => scrolls.push(delta), sleep: async () => {} }
+    ),
+    /is disabled/
+  )
+  assert.deepEqual(scrolls, [])
+})
+
+test('withScrollIntoView stops early when stuck and respects maxAttempts when still off-screen', async () => {
+  // Unscrollable target (same coordinates after every scroll): stops after 2 scrolls instead of 12.
+  const stuckScrolls = []
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        throw new Error(
+          'Hide is outside the window (984, 1397 in 1028×749); scroll it into view first.'
+        )
+      },
+      { scroll: async (delta) => stuckScrolls.push(delta), sleep: async () => {} }
+    ),
+    /outside the window/
+  )
+  assert.equal(stuckScrolls.length, 2)
+
+  // Target that keeps creeping without reaching the window: strictly capped at maxAttempts.
+  let y = 5000
+  const creepingScrolls = []
+  await assert.rejects(
+    withScrollIntoView(
+      async () => {
+        y -= 10
+        throw new Error(
+          `Timing is outside the window (618, ${y} in 1028×749); scroll it into view first.`
+        )
+      },
+      {
+        scroll: async (delta) => creepingScrolls.push(delta),
+        sleep: async () => {},
+        maxAttempts: 4
+      }
+    ),
+    /outside the window/
+  )
+  assert.equal(creepingScrolls.length, 4)
+  assert.ok(SCROLL_INTO_VIEW_MAX_ATTEMPTS > 0 && SCROLL_INTO_VIEW_MAX_ATTEMPTS <= 20)
+})
+
+test('sc-banner-front clicks Bring to front without opt and restores banner order in close', () => {
+  const scenario = ALL_SCENARIOS.find((entry) => entry.id === 'sc-banner-front')
+  assert.ok(scenario)
+  const frontStep = scenario.steps.find((step) => step.click?.name === 'Bring to front')
+  assert.ok(frontStep)
+  assert.notEqual(frontStep.opt, true, 'opt would swallow an outside-the-window refusal')
+  assert.ok(
+    scenario.close?.some((step) => step.click?.name === 'Send to back'),
+    'restores banner order so every look starts from the back'
+  )
+})
+
+test('fieldsProblem matches nested fields, patterns and number bounds', () => {
+  const state = { notesOpen: true, page: 'Settings', bounds: { width: 960, height: 660 } }
+  assert.equal(fieldsProblem(state, { notesOpen: true, page: /^Settings$/ }), null)
+  assert.equal(fieldsProblem(state, { bounds: { width: { min: 950, max: 970 } } }), null)
+  assert.equal(fieldsProblem(state, { notesOpen: false }), 'notesOpen is true, wanted false')
+  assert.equal(
+    fieldsProblem(state, { bounds: { height: { max: 600 } } }),
+    'bounds.height is 660, wanted {"max":600}'
+  )
+  // A missing field never passes a bound or a pattern.
+  assert.match(fieldsProblem(state, { frame: { title: /Videorc/ } }), /^frame\.title is undefined/)
+  assert.match(fieldsProblem({}, { width: { min: 0 } }), /^width is undefined/)
+})
+
+test('treeProblem names the label that is missing, still there, or the wrong focus', () => {
+  const tree = {
+    role: 'window',
+    label: 'Sources – Videorc',
+    children: [
+      { role: 'heading', label: 'Sources', focused: true, actions: ['focus'] },
+      { role: 'button', label: 'Search', id: 'sidebar-search', actions: ['focus'] }
+    ]
+  }
+  // By id, whatever the node's words.
+  assert.equal(treeProblem(tree, { has: [{ id: 'sidebar-search' }] }), null)
+  assert.equal(treeProblem(tree, { has: [{ id: 'gone' }] }), '"#gone" is not in the tree')
+  assert.equal(
+    treeProblem(tree, { lacks: [{ id: 'sidebar-search' }] }),
+    '"#sidebar-search" is still in the tree'
+  )
+  assert.equal(
+    treeProblem(tree, { has: ['Search'], lacks: ['Notes'], focused: 'heading Sources' }),
+    null
+  )
+  assert.equal(treeProblem(tree, { has: ['Notes'] }), '"Notes" is not in the tree')
+  assert.equal(treeProblem(tree, { lacks: ['Search'] }), '"Search" is still in the tree')
+  // By role too: the button named Search is not a dialog named Search.
+  assert.equal(treeProblem(tree, { lacks: [{ role: 'dialog', label: 'Search' }] }), null)
+  assert.equal(
+    treeProblem(tree, { has: [{ role: 'dialog', label: 'Search' }] }),
+    '"dialog Search" is not in the tree'
+  )
+  assert.equal(
+    treeProblem(tree, { focused: 'button Search' }),
+    'the focus is on heading Sources, wanted button Search'
+  )
+})
+
+test('a look that throws after Bring to front landed still sends the banner back, once (P607)', async () => {
+  const scenario = ALL_SCENARIOS.find((entry) => entry.id === 'sc-banner-front')
+  const frontStep = scenario.steps.find((step) => step.click?.name === 'Bring to front')
+  assert.ok(
+    frontStep.restore?.some((step) => step.click?.name === 'Send to back'),
+    'the step names its restore'
+  )
+  // The tracker as the script drives it: `landed` after each click that landed, `closed`
+  // after `close` ran, `take` in the scenario's cleanup.
+  const sweep = async (looks) => {
+    const restores = createRestoreTracker()
+    const clicked = []
+    const click = (step) => {
+      clicked.push(step.click.name)
+      restores.landed(step)
+    }
+    const outcome = await runWithCleanup(
+      async () => {
+        for (const look of looks) {
+          for (const step of scenario.steps) click(step)
+          if (look === 'throws') throw new Error('Timed out waiting: the look failed')
+          for (const step of scenario.close) click(step)
+          restores.closed()
+        }
+      },
+      async () => {
+        for (const step of restores.take()) click(step)
+      }
+    )
+    return { clicked, outcome }
+  }
+
+  const thrown = await sweep(['dark', 'throws'])
+  assert.match(thrown.outcome.error.message, /the look failed/)
+  assert.equal(thrown.clicked.at(-1), 'Send to back', 'the cleanup sends the banner back')
+  assert.equal(
+    thrown.clicked.filter((name) => name === 'Send to back').length,
+    2,
+    "the first look's close, then the cleanup's restore"
+  )
+
+  const clean = await sweep(['dark', 'light'])
+  assert.equal(clean.outcome.error, undefined)
+  assert.equal(
+    clean.clicked.filter((name) => name === 'Send to back').length,
+    2,
+    'no restore after a close already sent it back'
+  )
+})
+
+test('a restore tracker restores a step that landed twice once, and nothing after closed', () => {
+  const restore = [{ click: { name: 'Send to back' } }]
+  const step = { click: { name: 'Bring to front' }, restore }
+  const restores = createRestoreTracker()
+  restores.landed({ click: { name: 'Select banner-lower-third' } })
+  assert.deepEqual(restores.take(), [], 'a step with no restore arms nothing')
+  restores.landed(step)
+  restores.landed(step)
+  assert.deepEqual(restores.take(), restore)
+  assert.deepEqual(restores.take(), [], 'take empties the tracker')
+  restores.landed(step)
+  restores.closed()
+  assert.deepEqual(restores.take(), [])
 })

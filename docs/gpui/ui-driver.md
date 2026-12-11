@@ -5,14 +5,14 @@ The smokes drive the GPUI app the way they drive Electron: `VIDEORC_APP=gpui`
 one JS driver (`scripts/lib/ui-driver.mjs`). Their `ui-*` commands work on
 each window's AccessKit tree, which is what VoiceOver, Narrator and Orca read.
 
-| Part                                                                                                                                                 | Where                                                                          | Owner        |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------ |
-| Server, policy, the core's commands (`app-quit`, `backend-debug-rpc`, `authorize-smoke-resource`, `inspect-backend-state-isolation`, the quit guard) | `crates/videorc-app-core/src/smoke/`                                           | L6           |
-| The tree as data, selectors (`ui_tree`, `gpui_tree`)                                                                                                 | `crates/videorc-app-core/src/smoke/`                                           | L6           |
-| The driver on live windows, the foreground hop, turning accessibility on                                                                             | `apps/videorc/src/smoke/`                                                      | L6           |
-| Starting the server, which window is which, the forced look, a toast                                                                                 | `smoke::start` in `main.rs`, `ShellSmoke` in `apps/videorc/src/smoke/shell.rs` | L6 (Phase 3) |
-| `studio-*` and the other Studio commands (`STUDIO_COMMANDS`)                                                                                         | a `SmokeCommandHandler` on S1.6a's Studio                                      | L7           |
-| `open-tab`, `main-window-*`, the preview's and each window's commands                                                                                | `SmokeCommandHandler`s from the slices that own them                           | their lanes  |
+| Part                                                                                                                                                                                        | Where                                                                          | Owner        |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------ |
+| Server, policy, the core's commands (`app-quit`, `backend-debug-rpc`, `authorize-smoke-resource`, `inspect-backend-state-isolation`, `inspect-packaged-bundled-background`, the quit guard) | `crates/videorc-app-core/src/smoke/`                                           | L6           |
+| The tree as data, selectors (`ui_tree`, `gpui_tree`)                                                                                                                                        | `crates/videorc-app-core/src/smoke/`                                           | L6           |
+| The driver on live windows, the foreground hop, turning accessibility on                                                                                                                    | `apps/videorc/src/smoke/`                                                      | L6           |
+| Starting the server, which window is which, the forced look, a toast                                                                                                                        | `smoke::start` in `main.rs`, `ShellSmoke` in `apps/videorc/src/smoke/shell.rs` | L6 (Phase 3) |
+| `studio-*` and the other Studio commands (`STUDIO_COMMANDS`)                                                                                                                                | a `SmokeCommandHandler` on S1.6a's Studio                                      | L7           |
+| `open-tab`, `main-window-*`, the preview's and each window's commands                                                                                                                       | `SmokeCommandHandler`s from the slices that own them                           | their lanes  |
 
 A known command that nobody runs yet answers, by name, that it is not
 supported. None ever succeeds silently.
@@ -53,6 +53,55 @@ element id or accessibility name; `ui-click {x,y}` and `ui-drag
 {fromX,fromY,toX,toY}` hit absolute window points (the Scene stage paints
 sources without a11y nodes); `ui-key` with no selector sends keys to
 whatever has the focus.
+
+**Timed scrolling:** `ui-scroll {…, dy, repeat}` sends `repeat` wheel steps
+(up to 600) and, above 1, builds and times each step's frame (layout,
+prepaint and paint on the UI thread, not the GPU's present). The answer
+adds `frameMs`: `count`, `mean`, `p50`, `p95`, `p99`, `max`, and how many
+frames missed 120 Hz (`over8_3`) and 60 Hz (`over16_7`). Issue #2786 item 4
+measured the long lists with it.
+
+## The input harness (Linux switch, 2026-12-03)
+
+The parity sweeps on Linux stopped at lines that need more than "open the page
+and read the tree": key chords, Tab order, right-click menus, drags, hover
+tooltips and forced states. The harness drives them through this driver, not
+through synthetic OS input (no `ydotool`, `xdotool` or portal), so it works the
+same on the lab's headless Sway, X11, macOS and Windows, and never touches the
+desktop's keyboard, pointer or input source.
+
+- `ui-hover {…selector}` or `ui-hover {x, y}` leaves the pointer over an
+  element with no button held; GPUI's hover delay then shows its tooltip, a
+  `tooltip` node in the tree. `ui-modifiers {held}` holds modifiers with no
+  key (`["control"]`, then `[]` to let go), as holding Ctrl shows the
+  sidebar's key chips. `ui-click` takes `button: "right"` for context menus;
+  `ui-key` takes any chord; `ui-drag` takes window points.
+- `scripts/lib/input-harness.mjs` builds the verbs on the JS driver:
+  `chord`, `holding` (modifiers held while a check runs), `tabWalk` (Tab until the focus cycles, Shift-Tab back, the stops it
+  missed), `contextMenu` (the menu items read back), `dragBetween` (one
+  element's centre to another's, from `ui-find` bounds), `hoverTooltip` (the
+  tooltip's words) and `force` (a smoke command, a backend reply override or a
+  pushed backend event).
+- `scripts/backend-mitm.mjs` is the backend proxy `force` talks to: the app is
+  launched with `--backend scripts/backend-mitm.mjs`, the proxy starts the real
+  backend and forwards everything except the RPC replies and events a scenario
+  overrides (`scripts/lib/backend-mitm.mjs`): a whole reply or error, a patch
+  merged into the real reply, or a `delayMs` that holds a request so a
+  loading state stays up. Fake data only.
+- `pnpm proof:linux-input -- --scenarios <file.mjs> --out <dir> [--mitm]` runs a
+  scenario file's states and writes, per state, the tree, dark, light and
+  Increase Contrast shots and `results.json` + `summary.md` with one verdict
+  per parity line. A line passes only when its scenario checked it and its
+  three shots exist.
+- `scripts/linux-headless-lab.sh <command>` (`pnpm lab:linux-headless`) is the
+  sweeps' private session: a headless Sway on its own runtime dir and D-Bus
+  bus, the command inside bubblewrap with no input devices and only the GPU's
+  render node (so no panel can wake). Shots come from `grim` there.
+
+Every result is read from the window's AccessKit tree (`ui-tree`), the tree
+the AT-SPI adapter publishes on Linux. Text drawn as a plain `div` with no
+role has no node: the harness can't see it and neither can a screen reader,
+so such a line is an accessibility gap to fix, never a line to tick.
 
 ## Gaps in gpui-pre 0.3.14
 

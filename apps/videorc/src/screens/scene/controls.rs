@@ -26,6 +26,7 @@ use videorc_kit::input::{Input, InputState};
 use videorc_kit::label::Label;
 use videorc_kit::power_slider::{PowerSlider, PowerSliderMark, clamp_to_range};
 use videorc_kit::slider::{SliderEvent, SliderState};
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 
@@ -940,7 +941,7 @@ impl ScenePage {
         }
         if let Some(input) = self.controls.knob_input(knob) {
             slider = slider.value_slot(
-                div().w(px(80.)).child(
+                div().w(px(80.)).tabular_nums().child(
                     Input::new(SharedString::from(format!("{id}-value")), input)
                         // Electron's number box is `text-right`.
                         .align_right(true)
@@ -983,7 +984,7 @@ impl ScenePage {
                     .items_center()
                     .gap(px(4.))
                     .child(
-                        div().flex_1().min_w_0().child(
+                        div().flex_1().min_w_0().tabular_nums().child(
                             Input::new(SharedString::from(id), self.controls.input(field))
                                 .disabled(!enabled)
                                 .revert_on_escape(true)

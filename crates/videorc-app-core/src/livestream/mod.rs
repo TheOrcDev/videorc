@@ -55,6 +55,7 @@ pub mod details;
 pub mod discord;
 pub mod format;
 pub mod go_live_copy;
+pub mod go_live_output;
 pub mod go_live_privacy;
 pub mod golive;
 pub mod lifecycle;
@@ -65,12 +66,15 @@ pub mod platform_owner;
 pub mod ready;
 pub mod scheduled;
 pub mod scheduled_copy;
+pub mod session_output;
 pub mod setup;
+pub mod start_notices;
 pub mod stream_report;
 pub mod talk_show_outputs;
 pub mod targets;
 pub mod time_zones;
 pub mod watchdog;
+pub mod watchdog_history;
 pub mod watchdog_notify;
 pub mod watchdog_section;
 pub mod x_categories;
@@ -235,4 +239,12 @@ pub struct DetailsState {
     pub smoke_discord: Option<SmokeDiscordParityOverride>,
     #[cfg(debug_assertions)]
     pub smoke_x_live: Option<SmokeXLiveParityOverride>,
+    /// Debug-only parity seed (`livestreamingLocked`): the plan Destinations
+    /// reads, Basic with Livestreaming off, so P684's lock can be proven.
+    #[cfg(debug_assertions)]
+    pub smoke_entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
+    /// A fake sign-in page `start_platform_sign_in` answers without the
+    /// backend (first run's browser wait, P1484): no provider is asked.
+    #[cfg(debug_assertions)]
+    pub smoke_oauth_url: Option<String>,
 }

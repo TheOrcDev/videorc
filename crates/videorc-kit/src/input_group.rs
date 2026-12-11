@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use crate::{
     chrome::ring_outline,
     input::{Input, InputState},
-    theme::{Appearance, hsla, resolve, with_alpha},
+    theme::{Appearance, ground, hsla, resolve, with_alpha},
     tokens::{Color, radius, size},
 };
 
@@ -189,7 +189,7 @@ impl RenderOnce for InputGroupText {
 impl RenderOnce for InputGroup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
-        let ground = self.ground.unwrap_or(t.glass_solid);
+        let ground = ground(self.ground, t);
         let disabled = self.disabled;
         let focused = {
             let state = self.state.read(cx);

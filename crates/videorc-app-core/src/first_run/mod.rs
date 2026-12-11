@@ -23,6 +23,7 @@
 //! with them.
 
 pub mod backdrop;
+pub mod destinations;
 pub mod sound;
 
 use serde_json::{Value, json};

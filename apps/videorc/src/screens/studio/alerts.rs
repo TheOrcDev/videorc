@@ -213,7 +213,7 @@ impl WatchdogCards {
             WatchdogFixAction::Unmute => {
                 self.runtime.spawn(async move {
                     if !studio.request_microphone_mute(false).await {
-                        studio.post_notices(vec![warning(UNMUTE_FIX_FAILED)]);
+                        studio.post_press_answers(vec![warning(UNMUTE_FIX_FAILED)]);
                     }
                 });
             }
@@ -223,7 +223,7 @@ impl WatchdogCards {
                 let cleared = self.runtime.spawn(async move {
                     if let Err(error) = studio.backend().screens_clear().await {
                         eprintln!("[videorc-app] Watchdog end takeover: {error}");
-                        studio.post_notices(vec![warning(END_TAKEOVER_FIX_FAILED)]);
+                        studio.post_press_answers(vec![warning(END_TAKEOVER_FIX_FAILED)]);
                     }
                 });
                 cx.spawn(async move |this, cx| {
@@ -671,7 +671,11 @@ impl Render for PreviewNotes {
             .description(
                 div()
                     .min_w_0()
-                    .child(div().line_clamp(3).child(alert.detail))
+                    .child(
+                        div()
+                            .line_clamp(3)
+                            .child(static_text_with_id("capture-health-detail", alert.detail)),
+                    )
                     .child(actions().child(retry).child(door)),
             )
             .into_any_element()

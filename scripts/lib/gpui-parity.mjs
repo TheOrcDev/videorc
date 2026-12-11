@@ -11,7 +11,7 @@ import { basename, join } from 'node:path'
 
 export const PLATFORMS = Object.freeze(['macos', 'windows', 'linux'])
 /** The cell words (`docs/gpui/parity.md`, "How to read it"). */
-export const CELLS = Object.freeze(['[ ]', '[x]', 'n/a', 'dev', 'removed'])
+export const CELLS = Object.freeze(['[ ]', '[x]', 'n/a', 'dev', 'removed', 'deferred'])
 /** Cells that are a line on that platform (to do or done). */
 const APPLIES = new Set(['[ ]', '[x]'])
 

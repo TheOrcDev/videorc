@@ -174,29 +174,27 @@ pub fn message_body_observed(
     gif_height_px: f32,
     observer: Option<&ImageObserver<'_>>,
 ) -> AnyElement {
-    let mut line = div()
-        .flex()
-        .flex_wrap()
-        .items_end()
-        .gap(px(2.))
-        .min_w(px(0.));
-    for piece in pieces {
+    // Text and links go in word by word (#2942): one flex item per piece is
+    // laid out at its one-line width and runs off the row, while words wrap
+    // the way inline text does, with emotes and links kept in the same line.
+    // The 2 px between pieces is a spacer rather than a gap, so a wrapped
+    // paragraph keeps its line height and the words of one piece sit as
+    // close as they would in a single run.
+    let mut line = div().flex().flex_wrap().items_end().min_w(px(0.));
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            line = line.child(div().flex_none().w(px(2.)));
+        }
         match piece {
-            Piece::Text(words) => {
-                line = line.child(
-                    div()
-                        .text_size(px(text_px))
-                        .line_height(px(text_px + 5.))
-                        .child(words.clone()),
-                );
+            Piece::Text(text) => {
+                for word in words(text) {
+                    line = line.child(word_div(word, text_px).line_height(px(text_px + 5.)));
+                }
             }
             Piece::Link(link) => {
-                line = line.child(
-                    div()
-                        .text_size(px(text_px))
-                        .underline()
-                        .child(link.text.clone()),
-                );
+                for word in words(&link.text) {
+                    line = line.child(word_div(word, text_px).underline());
+                }
             }
             Piece::Emote {
                 text,
@@ -220,6 +218,37 @@ pub fn message_body_observed(
         col = col.child(observe(observer, &gif.url, "comment-gif-image", element));
     }
     col.into_any_element()
+}
+
+/// A text piece's words, each keeping the spaces after it, so the words laid
+/// side by side read exactly as the piece did in one run.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let word_end = rest
+            .char_indices()
+            .find(|(at, c)| c.is_whitespace() && *at > 0)
+            .map_or(rest.len(), |(at, _)| at);
+        let end = rest[word_end..]
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(rest.len(), |(at, _)| word_end + at);
+        let (word, tail) = rest.split_at(end);
+        rest = tail;
+        Some(word)
+    })
+}
+
+/// One word as a flex item. `min_w(0)` lets a word wider than the row (a
+/// long URL) shrink to the row, where GPUI breaks it between characters.
+fn word_div(word: &str, text_px: f32) -> gpui::Div {
+    div()
+        .min_w(px(0.))
+        .text_size(px(text_px))
+        .child(word.to_string())
 }
 
 fn emote_stack(
@@ -370,6 +399,82 @@ mod tests {
         0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
         0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
+
+    struct NarrowRow(Vec<Piece>);
+
+    impl gpui::Render for NarrowRow {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            // A 240 px row, as a narrow Stream Manager's message column.
+            div().w(px(240.)).child(
+                div()
+                    .debug_selector(|| "chat-body".into())
+                    .child(message_body(&self.0, &[], &HashMap::new(), 15., 96.)),
+            )
+        }
+    }
+
+    /// The body's bounds in a 240 px row. GPUI's test text system gives every
+    /// character 0.6 em (9 px at 15 px), so a line holds about 26 characters.
+    fn body_bounds(
+        cx: &mut gpui::TestAppContext,
+        pieces: Vec<Piece>,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        let (_, window) = cx.add_window_view(|_, _| NarrowRow(pieces));
+        window.run_until_parked();
+        window
+            .debug_bounds("chat-body")
+            .expect("the body was drawn")
+    }
+
+    const ONE_LINE: f32 = 20.;
+
+    #[gpui::test]
+    fn a_long_message_wraps_inside_a_narrow_row(cx: &mut gpui::TestAppContext) {
+        let long = "Message number 7, a longer one that wraps onto a second line in a \
+                    narrow Stream Manager window";
+        let bounds = body_bounds(cx, vec![Piece::Text(long.into())]);
+        assert!(bounds.size.width <= px(240.), "{bounds:?}");
+        assert!(bounds.size.height >= px(3. * ONE_LINE), "{bounds:?}");
+    }
+
+    #[gpui::test]
+    fn a_long_word_breaks_inside_a_narrow_row(cx: &mut gpui::TestAppContext) {
+        let url = "https://example.com/a/very/long/path/without/any/spaces/at/all";
+        let bounds = body_bounds(cx, vec![Piece::Text(url.into())]);
+        assert!(bounds.size.width <= px(240.), "{bounds:?}");
+        assert!(bounds.size.height >= px(2. * ONE_LINE), "{bounds:?}");
+    }
+
+    #[gpui::test]
+    fn a_short_message_and_its_emote_stay_on_one_line(cx: &mut gpui::TestAppContext) {
+        let bounds = body_bounds(
+            cx,
+            vec![
+                Piece::Emote {
+                    text: "Kappa".into(),
+                    url: "https://example.com/kappa.png".into(),
+                    overlays: Vec::new(),
+                },
+                Piece::Text(" nice one".into()),
+            ],
+        );
+        assert!(bounds.size.height < px(2. * ONE_LINE), "{bounds:?}");
+    }
+
+    #[test]
+    fn words_keep_their_spaces() {
+        assert_eq!(
+            words(" nice one,  then  more ").collect::<Vec<_>>(),
+            [" nice ", "one,  ", "then  ", "more "]
+        );
+        assert_eq!(words("plain").collect::<Vec<_>>(), ["plain"]);
+        assert_eq!(words("").count(), 0);
+        assert_eq!(words("a b").collect::<String>(), "a b");
+    }
 
     #[test]
     fn static_png_decodes_up_front_with_local_route() {

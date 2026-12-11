@@ -477,7 +477,19 @@ fn run_encoder_bridge_lifecycle_persistence_worker<F>(
     let mut last_state = None;
     loop {
         let mut disconnected = false;
-        match receiver.recv_timeout(Duration::from_millis(20)) {
+        // Nothing waits on a gate and no overflow is owed: sleep until the
+        // next transition instead of waking 50 times a second for the life
+        // of the backend. Otherwise poll, so a gate that opens is persisted
+        // within 20 ms.
+        let idle = pending.is_empty() && overflow.dropped.load(Ordering::Acquire) == 0;
+        let received = if idle {
+            receiver
+                .recv()
+                .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(Duration::from_millis(20))
+        };
+        match received {
             Ok(envelope) => {
                 if envelope.state.is_some() {
                     last_state = envelope.state.clone();
@@ -4959,6 +4971,10 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     // proof the D3D11 writer gives, so its software first frame is paid
     // before `Recording` and FFmpeg's progress report can be a watchdog.
 
+    // #2786: the writer paces each tick with `thread::sleep`, so it holds
+    // the 1 ms timer period for its loop. On the direct D3D11 path no
+    // compositor run holds one for it.
+    let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
     let mut stop_catch_up_ticks = 0_u64;
     while !stop.load(Ordering::Relaxed) {
         // #1075: after the user's Stop, write the ticks still owed up to the

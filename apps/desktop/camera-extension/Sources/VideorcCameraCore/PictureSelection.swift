@@ -74,11 +74,22 @@ public struct RelayState: Equatable {
     public var producerWord: ProducerWord = .unknown
     public var lastPushAt: Double?
     public var sinkStreaming = false
+    /// Bumped on every `sinkStarted`. A consume is armed for one sink session;
+    /// its completion can land after the producer let go (or after it came
+    /// back), and must then change nothing.
+    public private(set) var sinkSession = 0
 
     public init() {}
 
     public mutating func sinkStarted() {
         sinkStreaming = true
+        sinkSession += 1
+    }
+
+    /// Whether a consume armed during `session` still belongs to the
+    /// streaming sink.
+    public func accepts(session: Int) -> Bool {
+        sinkStreaming && session == sinkSession
     }
 
     /// The producer let go of the sink (Videorc quit or crashed): whatever it
@@ -91,6 +102,18 @@ public struct RelayState: Equatable {
 
     public mutating func pushed(at now: Double) {
         lastPushAt = now
+    }
+
+    /// Records a push from a consume armed during `session`; `false` (and
+    /// nothing recorded) for a stale one, so a stopped producer's last frame
+    /// never turns the picture live again.
+    @discardableResult
+    public mutating func pushed(at now: Double, session: Int) -> Bool {
+        guard accepts(session: session) else {
+            return false
+        }
+        lastPushAt = now
+        return true
     }
 
     public func picture(now: Double) -> Picture {

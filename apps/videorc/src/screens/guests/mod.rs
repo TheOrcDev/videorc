@@ -4,10 +4,11 @@
 //! is plan 249 S22 / P932–P936.
 
 mod iso;
+mod program;
 
 use std::sync::Arc;
 
-use gpui::{App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, GUEST_NAME_MAX_CHARS, GuestsAccess, ManagedOutputProfile,
     NEW_LINK_AFTER_BAN, RoomPerson, ScreenShareAction, Tone, ban_guest_copy, close_room_asks_first,
@@ -41,6 +42,9 @@ use videorc_kit::switch::Switch;
 use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 use videorc_kit::tooltip::tooltip;
+
+use crate::screens::studio::show_stage::PERSON_ROW_PX;
+use crate::screens::studio::talk_show_host::TalkShowRoomHost;
 
 pub type AppStudio = Studio<BackendClient>;
 
@@ -176,6 +180,9 @@ pub struct GuestsPanel {
     iso_enable: DialogHandle,
     iso_close_enable: bool,
     iso_load_generation: u64,
+    /// The talk-show room host: "On the program" reads and sends through
+    /// it, and the people's thumbs draw its pictures (bound once it exists).
+    room_host: Option<Entity<TalkShowRoomHost>>,
 }
 
 impl GuestsPanel {
@@ -231,6 +238,7 @@ impl GuestsPanel {
             iso_enable: DialogHandle::new(false),
             iso_close_enable: false,
             iso_load_generation: 0,
+            room_host: None,
         };
         panel.rebuild(cx);
         panel
@@ -265,7 +273,7 @@ impl GuestsPanel {
         let full_profile = full_output_profile(cloud.status.as_ref());
         let output_plan = talk_show_outputs::talk_show_output_plan(&snapshot.settings.capture_doc);
         let connected = self.studio.is_connected();
-        let session_active = snapshot.session.phase.is_active();
+        let session_active = snapshot.session.is_session_active();
         if self.facts != facts
             || self.profile != profile
             || self.full_profile != full_profile
@@ -443,7 +451,7 @@ impl GuestsPanel {
     }
 
     fn toast_info(&self, id: &str, title: String) {
-        self.studio.post_notices(vec![NoticeCommand::Show(
+        self.studio.post_press_answers(vec![NoticeCommand::Show(
             ToastRequest::info(title).id(id).finish(),
         )]);
     }
@@ -717,12 +725,12 @@ impl Render for GuestsPanel {
                     })
                     .pulse(room_pending || phase == RoomPhase::Closing),
             )
-            .description(guests::ROOM_BACKSTAGE_TIME_LINE)
+            .description_balanced(guests::ROOM_BACKSTAGE_TIME_LINE)
             .child(room_trailing);
 
         let mut room_section = PanelSection::new("guests-room")
             .title(ROOM_SECTION)
-            .description(ROOM_DESCRIPTION)
+            .description_text(ROOM_DESCRIPTION)
             .child(notices)
             .child(SettingsGroup::new().row(room_row));
         if room_open && !chips.is_empty() {
@@ -735,7 +743,7 @@ impl Render for GuestsPanel {
                 .px(px(4.))
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child("Sends");
+                .child(videorc_kit::label::static_text("Sends"));
             for (index, chip) in chips.iter().enumerate() {
                 sends = sends.child(Badge::new(chip.facts.join(" · ")).variant(if chip.differs {
                     BadgeVariant::Warning
@@ -756,12 +764,20 @@ impl Render for GuestsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(if room_open {
-                        profile_line.clone()
-                    } else {
-                        self.output_plan.description.clone()
-                    }),
+                    .child(videorc_kit::label::static_text_with_id(
+                        "guests-output-plan",
+                        if room_open {
+                            profile_line.clone()
+                        } else {
+                            self.output_plan.description.clone()
+                        },
+                    )),
             );
+        }
+        // Plan 249 S4/S9: a managed show's program takes the room's avatar
+        // and graphics once the streamer turns them on here.
+        if let Some(view) = self.program_opt_ins(room_open, disabled, cx) {
+            room_section = room_section.child(self.program_section(view, t, cx));
         }
         if let Some(message) = room.as_ref().and_then(|r| r.message.clone()) {
             room_section = room_section.child(
@@ -779,7 +795,7 @@ impl Render for GuestsPanel {
         let invite_input = self.invite_input(&invite_url, window, cx);
         let mut invite = PanelSection::new("guests-invite").title(INVITE_SECTION);
         if let Some(line) = &limits_line {
-            invite = invite.description(line.clone());
+            invite = invite.description_text(line.clone());
         }
         invite = invite
             .child(
@@ -846,7 +862,7 @@ impl Render for GuestsPanel {
             .child(
                 SettingsGroup::new().row(
                     SettingsRow::new("guests-door", guests::DOOR_SWITCH_LABEL)
-                        .description(guests::DOOR_SWITCH_DESCRIPTION)
+                        .description_balanced(guests::DOOR_SWITCH_DESCRIPTION)
                         .child(
                             Switch::new("guests-door-switch")
                                 .accessibility_label(guests::DOOR_SWITCH_LABEL)
@@ -865,11 +881,14 @@ impl Render for GuestsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(format!(
-                        "{CONSENT_PREFIX}{}{CONSENT_SUFFIX}",
-                        guest_consent_line(
-                            room.as_ref().map(|r| r.platforms.as_slice()).unwrap_or(&[])
-                        )
+                    .child(videorc_kit::label::static_text_with_id(
+                        "guests-consent",
+                        format!(
+                            "{CONSENT_PREFIX}{}{CONSENT_SUFFIX}",
+                            guest_consent_line(
+                                room.as_ref().map(|r| r.platforms.as_slice()).unwrap_or(&[])
+                            )
+                        ),
                     )),
             );
 
@@ -894,11 +913,15 @@ impl Render for GuestsPanel {
                     .child(Empty::new().description(guests::NOBODY_YET)),
             );
             if let Some(line) = declined {
+                // The empty and the listed branches never both draw.
                 people_section = people_section.child(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-declined",
+                            line,
+                        )),
                 );
             }
         } else {
@@ -917,7 +940,8 @@ impl Render for GuestsPanel {
             if !on_stage.is_empty() {
                 let mut list = GroupedList::new().label(format!("{ON_STAGE} · {}", on_stage.len()));
                 for person in on_stage {
-                    list = list.item(person_row(person, disabled || self.busy, &entity));
+                    let thumb = self.person_thumb(person, t, cx);
+                    list = list.item(person_row(person, disabled || self.busy, &entity, thumb));
                 }
                 people_section = people_section.child(list);
             }
@@ -925,16 +949,21 @@ impl Render for GuestsPanel {
                 let mut list =
                     GroupedList::new().label(format!("{BACKSTAGE} · {}", backstage.len()));
                 for person in backstage {
-                    list = list.item(person_row(person, disabled || self.busy, &entity));
+                    let thumb = self.person_thumb(person, t, cx);
+                    list = list.item(person_row(person, disabled || self.busy, &entity, thumb));
                 }
                 people_section = people_section.child(list);
             }
             if let Some(line) = declined {
+                // The empty and the listed branches never both draw.
                 people_section = people_section.child(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-declined",
+                            line,
+                        )),
                 );
             }
         }
@@ -1188,6 +1217,7 @@ fn person_row(
     person: &RoomPerson,
     disabled: bool,
     entity: &Entity<GuestsPanel>,
+    thumb: AnyElement,
 ) -> impl IntoElement {
     let (tone, quality_label) = quality_status(person.quality);
     let mut trailing = div().flex().items_center().gap(px(8.));
@@ -1280,10 +1310,15 @@ fn person_row(
                 .disabled(disabled),
             );
     }
+    // `PersonRow`: a row with a picture in it is 40 px (P917).
     ListRow::new(
         format!("guests-person-{}", person.identity),
         person.name.clone(),
     )
+    .auto_height(true)
+    .min_height(PERSON_ROW_PX)
+    .py(6.)
+    .leading(thumb)
     .context(if person.host {
         "Host"
     } else if person.on_stage {
