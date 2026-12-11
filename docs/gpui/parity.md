@@ -1344,7 +1344,7 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,438 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,437 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -1751,7 +1751,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P302 | Dialog "Add scene" | Multi-pick apps/displays/camera only; "Add n scenes" | `renderer/components/scene/scene-picker-dialog.tsx:208` | [x] | [x] | [x] |
 | P303 | Dialog "Change screen" | Single pick; "Change screen"; "No screen" option | `renderer/components/scene/scene-picker-dialog.tsx:208` | [x] | [x] | [x] |
-| P304 | Search field | "Search apps and displays…" / incl. windows *(Linux: n/a, the picker's search is macOS-only in both apps (scene-picker-dialog.tsx:211; GPUI picker.rs:729))* | `renderer/components/scene/scene-picker-dialog.tsx:215` | [x] | [ ] | n/a |
+| P304 | Search field | "Search apps and displays…" / incl. windows *(Linux, Windows: n/a, the picker's search is macOS-only in both apps (scene-picker-dialog.tsx:211; GPUI picker.rs:729))* | `renderer/components/scene/scene-picker-dialog.tsx:215` | [x] | n/a | n/a |
 | P305 | "Apps" group | Open apps; "Finding your open apps…", "No app windows found" *(macOS only (scene-picker-dialog.tsx:120))* | `renderer/components/scene/scene-picker-dialog.tsx:236` | [x] | n/a | n/a |
 | P306 | "Windows" group (change) | Pick a specific window *(macOS only (:123))* | `renderer/components/scene/scene-picker-dialog.tsx:564` | [x] | n/a | n/a |
 | P307 | "Displays" group | Display stills; "No displays found" *(all; stills macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:280` | [x] | [x] | [x] |
