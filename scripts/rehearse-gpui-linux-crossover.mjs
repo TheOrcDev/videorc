@@ -7,6 +7,9 @@
 // and deletes the Electron one. This script plays that streamer in a
 // throwaway home and proves what carries over:
 //
+//   Library    0. the Electron AppImage's own backend (extracted, run headless
+//                 on the default paths) imports a short clip, so Electron's
+//                 Library holds a recording before its first run;
 //   Electron   1. installs the Electron AppImage (a packaged test build,
 //                 `pnpm --filter @videorc/desktop package:linux:test-hooks`,
 //                 so it opens a DevTools port) under ~/Applications and runs
@@ -32,7 +35,9 @@
 //              6. the managed `videorc.desktop` now runs the GPUI AppImage,
 //                 `videorc://` stays Videorc's, and a link run through that
 //                 entry reaches the running GPUI app;
-//              7. quits.
+//              7. quits; the GPUI AppImage's backend still lists Electron's
+//                 recording (the same row, once, with its file), and Electron
+//                 listed it too, in step 2.
 //   Rollback   8. (--rollback) Electron, run again on the same data, sees the
 //                 same remote surface (the last Electron build stays
 //                 downloadable for one release cycle).
@@ -68,6 +73,7 @@ import {
   ppmMeanLuma,
   remoteSnapshot,
   remoteSnapshotProblems,
+  seededRecording,
   throwawayHomeProblem,
   unixSocketPaths,
   windowMatchesEntry
@@ -78,9 +84,13 @@ import {
   waitForRemoteDescribe,
   waitForRemoteEvent
 } from './lib/remote-control-client.mjs'
+import { startBackend } from './lib/backend-process.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
 const TAG = '[crossover]'
+/** The recording put in Electron's Library before its first run (an import names it by its file). */
+const SEEDED_RECORDING = 'crossover-electron-recording'
+let seededRecordingId = null
 const MIN_SHOT = { width: 1650, height: 962 }
 const DEBUG_PORT = 9339
 const RENAMED_SOUND = 'Crossover sound'
@@ -378,6 +388,85 @@ function dataInventory(label) {
   return inventory
 }
 
+// -------------------------------------------------------------- Library
+
+/** `members` of `appImage`, extracted by its own runtime into `dir` (never run). */
+function extractMembers(appImage, dir, members) {
+  fs.mkdirSync(dir, { recursive: true })
+  // The runtime reads APPIMAGE_EXTRACT_AND_RUN as set whatever its value.
+  const env = { ...baseEnv }
+  delete env.APPIMAGE_EXTRACT_AND_RUN
+  for (const member of members) {
+    const result = spawnSync(appImage, ['--appimage-extract', member], {
+      cwd: dir,
+      env,
+      encoding: 'utf8'
+    })
+    if (result.status !== 0 || !fs.existsSync(path.join(dir, 'squashfs-root', member))) {
+      throw new Error(
+        `could not extract ${member} from ${appImage}: ${result.error?.message ?? (result.stderr.trim() || `exit ${result.status}`)}`
+      )
+    }
+  }
+  return path.join(dir, 'squashfs-root')
+}
+
+/** An AppImage's bundled backend, on the throwaway home's default paths, headless. */
+async function withPackagedBackend(label, binary, use) {
+  const backend = await startBackend({
+    binary,
+    env: { ...baseEnv, VIDEORC_USAGE_STATS: '0', VIDEORC_STREAM_REPORT_EMAIL: '0' },
+    log: (line) => console.log(`${TAG} ${label}: ${line}`)
+  })
+  try {
+    return await use(backend)
+  } finally {
+    await backend.stop()
+  }
+}
+
+/**
+ * A recording in Electron's Library from before the switch: the Electron
+ * build's own backend imports a short clip (Library → Import, without the file
+ * picker a lab can't answer), on the default paths its app uses.
+ */
+async function seedElectronLibrary() {
+  const root = extractMembers(options.electron, path.join(out, 'electron-extract'), [
+    'resources/videorc-backend',
+    'resources/ffmpeg/bin/ffmpeg',
+    'resources/ffmpeg/bin/ffprobe'
+  ])
+  const ffmpeg = path.join(root, 'resources/ffmpeg/bin/ffmpeg')
+  const clip = path.join(out, 'fixtures', `${SEEDED_RECORDING}.mp4`)
+  fs.mkdirSync(path.dirname(clip), { recursive: true })
+  execFileSync(ffmpeg, [
+    ...['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30'],
+    ...['-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '2'],
+    ...['-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clip]
+  ])
+  return withPackagedBackend(
+    'electron-backend',
+    path.join(root, 'resources/videorc-backend'),
+    async (backend) => {
+      const source = await backend.rpcMain('resource.capability.issue', {
+        kind: 'input-file',
+        path: clip
+      })
+      await backend.rpc(
+        'sessions.import',
+        { sourceCapability: source.capabilityId, ffmpegPath: ffmpeg },
+        timeoutMs
+      )
+      const page = await backend.rpc('sessions.list', { limit: 200 })
+      fs.writeFileSync(
+        path.join(out, 'library-electron-backend.json'),
+        `${JSON.stringify(page, null, 2)}\n`
+      )
+      return seededRecording(page, SEEDED_RECORDING, { fileExists: fs.existsSync })
+    }
+  )
+}
+
 // ------------------------------------------------------------- Electron
 
 async function cdpPage(port) {
@@ -474,6 +563,15 @@ async function runElectron(label, { firstRun }) {
   const cdp = await cdpPage(DEBUG_PORT)
   const backend = await electronBackend(cdp)
   if (firstRun) {
+    // The recording seeded before this first run, in Electron's own Library.
+    const listed = seededRecording(
+      await request(backend, timeoutMs, 'sessions.list', { limit: 200 }),
+      SEEDED_RECORDING,
+      { id: seededRecordingId, fileExists: fs.existsSync }
+    )
+    step('electron-library-lists-recording', listed.problem === null, {
+      note: listed.problem ?? `${listed.row.id} ${listed.row.mp4Path ?? listed.row.outputPath}`
+    })
     // A streamer who skipped first-run setup (lib/first-run.ts), then the
     // light theme, a starter sound renamed and Remote control on, as in
     // Settings and the soundboard. (A banner needs main's file picker.)
@@ -623,6 +721,13 @@ async function main() {
     session: process.env.WAYLAND_DISPLAY ? 'wayland' : 'x11'
   }
   save()
+
+  // 0. A recording already in the Library (made with the Electron build's backend).
+  const seeded = await seedElectronLibrary()
+  seededRecordingId = seeded.row?.id ?? null
+  step('electron-backend-seeds-library', seeded.problem === null, {
+    note: seeded.problem ?? `${seeded.row.id} ${seeded.row.mp4Path ?? seeded.row.outputPath}`
+  })
 
   // 1. Electron installed the way its Linux users have it.
   installedElectron = path.join(home, 'Applications', path.basename(options.electron))
@@ -782,6 +887,29 @@ async function main() {
   const kept = Object.keys(before).filter((file) => !(file in after))
   step('gpui-kept-electron-files', kept.length === 0, {
     note: kept.length ? `gone: ${kept.join(', ')}` : `${Object.keys(before).length} files kept`
+  })
+  // The Library the GPUI app shows is its backend's `sessions.list`, read from
+  // the database beside the discovery file it reopened above with Electron's
+  // token. Its own backend, on the same paths, still lists Electron's
+  // recording: the same row, once, with its file.
+  const gpuiRoot = extractMembers(options.gpui, path.join(out, 'gpui-extract'), ['videorc-backend'])
+  const gpuiLibrary = await withPackagedBackend(
+    'gpui-backend',
+    path.join(gpuiRoot, 'videorc-backend'),
+    async (backend) => {
+      const page = await backend.rpc('sessions.list', { limit: 200 })
+      fs.writeFileSync(
+        path.join(out, 'library-gpui-backend.json'),
+        `${JSON.stringify(page, null, 2)}\n`
+      )
+      return seededRecording(page, SEEDED_RECORDING, {
+        id: seededRecordingId,
+        fileExists: fs.existsSync
+      })
+    }
+  )
+  step('gpui-library-kept-recording', gpuiLibrary.problem === null, {
+    note: gpuiLibrary.problem ?? `${gpuiLibrary.row.id}, listed once, file on disk`
   })
 
   // 8. Rollback: Electron on the same data.

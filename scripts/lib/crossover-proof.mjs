@@ -144,6 +144,34 @@ export const PROBE_ACCOUNT = Object.freeze({
   token: 'crossover-test-session-token'
 })
 
+/**
+ * The recording BEFORE puts in the Electron build's Library (imported with its
+ * backend, as Library → Import does): the GPUI app's Library must list it after
+ * the update, with its file. The title is the file's name, as an import names it.
+ */
+export const PROBE_RECORDING = Object.freeze({ title: 'crossover-electron-recording' })
+
+/**
+ * The Library that must survive (`sessions.list`): every row's id, title, kind,
+ * state and file, and whether that file is still on disk. Sorted by id, so the
+ * list's own order (newest first) never decides a comparison.
+ */
+export function libraryView(page, fileExists = () => true) {
+  const rows = (page?.items ?? []).map((item) => {
+    const file = item.mp4Path ?? item.outputPath ?? null
+    return {
+      id: String(item.id),
+      title: item.title ?? null,
+      mode: item.mode ?? null,
+      status: item.status ?? null,
+      file,
+      fileExists: file ? fileExists(file) === true : false
+    }
+  })
+  rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return { rows, more: Boolean(page?.nextCursor) }
+}
+
 const sortedObject = (entries) =>
   Object.fromEntries(Object.entries(entries ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)))
 
@@ -233,6 +261,15 @@ export function compareStates(before, after) {
     add('grants', kind, before.grants.kinds[kind] ?? null, after.grants.kinds[kind] ?? null)
   }
   add('grants', 'warnings', before.grants.warnings, after.grants.warnings)
+  // Every Library row is an item: one the update lost (or hid) reads as null
+  // after, one it added as null before.
+  const rowsOf = (state) => new Map((state.library?.rows ?? []).map((row) => [row.id, row]))
+  const beforeRows = rowsOf(before)
+  const afterRows = rowsOf(after)
+  for (const id of [...new Set([...beforeRows.keys(), ...afterRows.keys()])].sort()) {
+    add('library', id, beforeRows.get(id) ?? null, afterRows.get(id) ?? null)
+  }
+  add('library', 'more pages', before.library?.more ?? null, after.library?.more ?? null)
   return { items, ok: items.every((item) => item.same) }
 }
 
@@ -250,6 +287,14 @@ export function seedFailures(state) {
   }
   if (state.account.status !== 'signed-in') {
     failures.push(`the account is ${state.account.status ?? 'unknown'}, not signed-in`)
+  }
+  const probe = (state.library?.rows ?? []).find((row) => row.title === PROBE_RECORDING.title)
+  if (!probe) {
+    failures.push(`the Library does not list the recording ${PROBE_RECORDING.title}`)
+  } else if (probe.status !== 'completed' || !probe.fileExists) {
+    failures.push(
+      `the recording ${PROBE_RECORDING.title} is ${probe.status}${probe.fileExists ? '' : ' with no file on disk'}`
+    )
   }
   return failures
 }
@@ -329,7 +374,8 @@ export function ownerSteps() {
     '    --profile-mode account --sign-in existing --ack-clean-account --no-simulate-swap',
     'Expect macOS to ask once whether Terminal may control or install; allow it. The run installs the Electron build',
     '  in its own folder, lets it update into the GPUI app through a feed on 127.0.0.1 (nothing is published),',
-    '  then reads settings, sign-in and grants again with the GPUI app’s backend and compares them.',
+    '  then reads settings, sign-in, grants and the Library (a recording it imports first) again with the GPUI',
+    '  app’s backend and compares them.',
     'Afterwards, open the swapped app in that account and look: still signed in, Privacy & Security still lists the',
     '  same Screen Recording, Camera and Microphone entries (scripts cannot read the TCC database). Keep report.md.',
     'Then delete the account. The run is the proof only when report.md says QUALIFYING RUN.'
