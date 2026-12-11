@@ -1084,6 +1084,26 @@ of the backend's answer can't hold, because the backend also pushes its list as 
 P409 (the reveal helper) stays open: GPUI on Windows has no helper to reveal. App change: the page's intro line is a
 text node (`sources-intro`).
 
+## Windows Stream Manager window (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sm-window.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 11/11 rows. P940, P942,
+P943, P964 and P1001 are ticked on Windows. The window is opened at three widths, each with a check. At 1120 px (Wide)
+the chat sits beside Activity and Sidekick, with its filter toolbar. At 720 px (Medium) there is one pane with Chat,
+Activity and Sidekick tabs, and "Chat commands…" drops from the toolbar under 800 px. At 520 px (Narrow) the filters
+fold into one button and the toolbar into "More Stream Manager actions". The other states: a past session pushed with
+`comments-window-push-snapshot` shows the History bar with Back to live; a chat search for "zzqx" shows "No messages
+match these filters."; and Sidekick's tab, off air, shows its empty line. All data is fake
+(`studio-stream-manager-parity-seed`, `studio-cohost-parity-seed`) and cleared afterwards. App fix: a past session's
+cell read the raw start ("Clock: 2026-11-28T19:00:00Z"). It now reads "Session: Nov 28", as Electron's `sessionItem` and
+`formatHistoryDate` do (`history_date`, with a test).
+
+## Windows Upcoming view: header, tabs and sections (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-upcoming-stage.mjs` gained rows for P841, P843 and P845. All of them pass in
+`up-events-matrix` and `up-past-empty` on the current build, and the three lines are ticked on Windows: the "Upcoming
+streams" and "Past streams" headings with "Last checked …", the Past tab, and the YouTube and X sections. The Upcoming
+tab is not named in a row, because it shares its name with the page's own Upcoming tab above it.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2266,11 +2286,11 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P841 | Header "Upcoming streams"/"Past streams" + last-checked | Page title, description, last sync | `renderer/components/scheduled-streams.tsx:199` | [x] | [ ] | [x] |
+| P841 | Header "Upcoming streams"/"Past streams" + last-checked | Page title, description, last sync | `renderer/components/scheduled-streams.tsx:199` | [x] | [x] | [x] |
 | P842 | "Refresh" / "Refreshing…" | Re-syncs scheduled events | `renderer/components/scheduled-streams.tsx:207` | [x] | [x] | [x] |
-| P843 | "Upcoming" / "Past" tabs | Switches list | `renderer/components/scheduled-streams.tsx:221` | [x] | [ ] | [x] |
+| P843 | "Upcoming" / "Past" tabs | Switches list | `renderer/components/scheduled-streams.tsx:221` | [x] | [x] | [x] |
 | P844 | Error alert / loading skeleton | Load error or loading | `renderer/components/scheduled-streams.tsx:143` | [x] | [x] | [x] |
-| P845 | Provider section (YouTube, X) + count | One section per platform | `renderer/components/scheduled-streams.tsx:451` | [x] | [ ] | [x] |
+| P845 | Provider section (YouTube, X) + count | One section per platform | `renderer/components/scheduled-streams.tsx:451` | [x] | [x] | [x] |
 | P846 | "Schedule on {platform}" | Opens schedule dialog | `renderer/components/scheduled-streams.tsx:461` | [x] | [x] | [x] |
 | P847 | Unavailable reason line | Why scheduling is off | `renderer/components/scheduled-streams.tsx:470` | [x] | [x] | [x] |
 | P848 | "No upcoming/past {platform} {noun}s." | Empty state | `renderer/components/scheduled-streams.tsx:478` | [x] | [x] | [x] |
@@ -2420,10 +2440,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P940 | Window header "Stream Manager" | Title-only row | `renderer/components/stream-manager/stream-manager.tsx:1317` | [x] | [ ] | [x] |
+| P940 | Window header "Stream Manager" | Title-only row | `renderer/components/stream-manager/stream-manager.tsx:1317` | [x] | [x] | [x] |
 | P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [x] |
-| P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [ ] | [x] |
-| P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [ ] | [x] |
+| P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [x] | [x] |
+| P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [x] | [x] |
 | P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [ ] | [x] |
 
 ### Stream Manager — stats bar (stats-bar.tsx)
@@ -2459,7 +2479,7 @@ until the runtime, visual and accessibility checks above can run.
 | P961 | "Chat on stream" switch | Chat overlay on stream | `renderer/components/stream-manager/chat-on-stream-switch.tsx:28` | [x] | [x] | [x] |
 | P962 | Sign-in rows "Use Sign in" / "Sign in to Videorc" | Fix chat needing sign-in | `renderer/components/stream-manager/chat-sign-in-rows.tsx:93,105` | [x] | [x] | [x] |
 | P963 | Chat command failure rows + "Dismiss" | Replies that couldn't post | `renderer/components/stream-manager/chat-command-failures.tsx:51` | [x] | [x] | [x] |
-| P964 | "No messages match these filters." | Filtered empty state | `renderer/components/stream-manager/chat-pane.tsx:603` | [x] | [ ] | [x] |
+| P964 | "No messages match these filters." | Filtered empty state | `renderer/components/stream-manager/chat-pane.tsx:603` | [x] | [x] | [x] |
 | P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | Empty chat | `renderer/components/stream-manager/chat-pane.tsx:1452` | [x] | [x] | [x] |
 | P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | Roving-focus row actions | `renderer/components/stream-manager/chat-pane.tsx:403; renderer/lib/chat-list-keys.ts:23` | [x] | [x] | [x] |
 | P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions | `renderer/components/comment-row.tsx:941` | [x] | [x] | [x] |
@@ -2511,7 +2531,7 @@ until the runtime, visual and accessibility checks above can run.
 | P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [x] | [x] |
 | P999 | "Linked A and B" ("Undo"/"Keep") | Undo community link | `renderer/components/stream-manager/link-made-cards.tsx:46` | [x] | [x] | [x] |
 | P1000 | "Reconnect {platform} to let Sidekick remove messages." + "Reconnect" | Missing moderation scope | `renderer/components/stream-manager/remove-messages-reconnect.tsx:38` | [x] | [x] | [x] |
-| P1001 | Sidekick empty "Sidekick reads chat during a live stream…" | Pane empty state | `renderer/components/stream-manager/stream-manager.tsx:1232` | [x] | [ ] | [x] |
+| P1001 | Sidekick empty "Sidekick reads chat during a live stream…" | Pane empty state | `renderer/components/stream-manager/stream-manager.tsx:1232` | [x] | [x] | [x] |
 | P1002 | "{name} talks" segmented ("Off"/"Bubble"/"Suggest") + hint | Avatar talk mode | `renderer/components/stream-manager/buddy-chat-controls.tsx:129` | [x] | [x] | [x] |
 | P1003 | Behaviour chips ("What {name} says") | Opens that behaviour's settings | `renderer/components/stream-manager/buddy-chat-controls.tsx:150` | [x] | [x] | [x] |
 | P1004 | Dialog "Let {name} post as you?" ("Not now"/"Allow") | Posting consent for Suggest | `renderer/components/stream-manager/buddy-chat-controls.tsx:194` | [x] | [x] | [x] |
