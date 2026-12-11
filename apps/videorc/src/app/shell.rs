@@ -1149,12 +1149,24 @@ impl Shell {
         let visible = true;
         #[cfg(target_os = "macos")]
         let miniaturized = crate::platform::macos::is_window_miniaturized(window);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let miniaturized = crate::platform::windows::is_window_minimized(window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let miniaturized = false;
-        let _ = window;
+        // Windows' own read of the frame (title, Mica, the OS title bar).
+        #[cfg(target_os = "windows")]
+        let frame = crate::platform::windows::smoke_frame(window);
+        #[cfg(not(target_os = "windows"))]
+        let frame = serde_json::Value::Null;
+        let bounds = window.bounds();
         serde_json::json!({
             "visible": visible,
             "miniaturized": miniaturized,
+            "bounds": {
+                "width": f32::from(bounds.size.width),
+                "height": f32::from(bounds.size.height),
+            },
+            "frame": frame,
             "page": format!("{:?}", self.page),
             "guestsShown": self.guests_shown(cx),
             "notesOpen": crate::screens::notes::window::handle(cx).is_some(),
@@ -2661,7 +2673,7 @@ impl Shell {
                         .line_height(px(text::LABEL.size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(t.subtle))
-                        .child(label),
+                        .child(videorc_kit::label::static_text(label)),
                 );
             }
             for &page in pages {
@@ -2739,19 +2751,20 @@ impl Shell {
                         )
                     })),
             )
-            .child(
+            .child({
+                let theme_switch = if dark {
+                    "Switch to light theme"
+                } else {
+                    "Switch to dark theme"
+                };
                 Button::new("sidebar-theme-toggle")
                     .size(ButtonSize::Icon)
                     .variant(ButtonVariant::Ghost)
                     .accessibility_label("Toggle color theme")
-                    .tooltip_with_action(
-                        if dark {
-                            "Switch to light theme"
-                        } else {
-                            "Switch to dark theme"
-                        },
-                        &super::menus::ToggleTheme,
-                    )
+                    // What a press does, for a screen reader as for the tooltip
+                    // (P060: D flips it too).
+                    .accessibility_description(theme_switch)
+                    .tooltip_with_action(theme_switch, &super::menus::ToggleTheme)
                     // `theme-toggle.tsx:46-48`: the moon in dark, the sun in
                     // light, both at the fill weight.
                     .child(icon(
@@ -2763,8 +2776,8 @@ impl Shell {
                         16.,
                         hsla(t.foreground),
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
-            );
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
+            });
         // `w-52`: 208 px.
         div()
             .w(px(208.))

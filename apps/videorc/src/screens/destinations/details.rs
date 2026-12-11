@@ -185,17 +185,30 @@ impl DestinationsPanel {
             .draft
             .as_ref()
             .is_none_or(|draft| draft.title.trim().is_empty());
-        let title_issue = state
-            .validation
+        // `BroadcastInfoFields` judges the typed words itself
+        // (`broadcastInfoIssues`): an edit drops the backend's validation
+        // until the draft is checked again, and the emptied title must still
+        // say so (P749). The backend's own issue stays the fallback.
+        let (local_title, local_description) = state
+            .draft
             .as_ref()
-            .and_then(|v| v.issue("title", None))
-            .filter(|_| self.title_checked || !title_empty)
-            .map(|i| i.message.clone());
-        let description_issue = state
-            .validation
-            .as_ref()
-            .and_then(|v| v.issue("description", None))
-            .map(|i| i.message.clone());
+            .map(|draft| details::info_issues(&draft.title, &draft.description, self.title_checked))
+            .unwrap_or_default();
+        let title_issue = local_title.or_else(|| {
+            state
+                .validation
+                .as_ref()
+                .and_then(|v| v.issue("title", None))
+                .filter(|_| self.title_checked || !title_empty)
+                .map(|i| i.message.clone())
+        });
+        let description_issue = local_description.or_else(|| {
+            state
+                .validation
+                .as_ref()
+                .and_then(|v| v.issue("description", None))
+                .map(|i| i.message.clone())
+        });
 
         // `BroadcastInfoFields`: privacy is YouTube's, drawn while a YouTube
         // destination is on.
@@ -241,13 +254,18 @@ impl DestinationsPanel {
         let draft = state.draft.as_ref();
         let thumbnail_asset_id = draft.and_then(|d| d.thumbnail_asset_id.as_deref());
         self.sync_thumbnail_preview(thumbnail_asset_id);
-        section = section.child(self.thumbnail_row(
-            thumbnail_asset_id,
-            youtube_signed_in,
-            disabled || state.save_pending,
-            window,
-            cx,
-        ));
+        // P737 (`ThumbnailField`): only while a YouTube destination is on,
+        // and off until the YouTube account is signed in (a stream key
+        // can't take a thumbnail; the hint says so).
+        if youtube_on {
+            section = section.child(self.thumbnail_row(
+                thumbnail_asset_id,
+                youtube_signed_in,
+                disabled || state.save_pending || !youtube_signed_in,
+                window,
+                cx,
+            ));
+        }
 
         // P738–P746: the rows for each destination (its categories,
         // language, X's announcement and Made for kids live inside them).

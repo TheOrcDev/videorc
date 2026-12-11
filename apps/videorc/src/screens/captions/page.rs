@@ -423,15 +423,21 @@ impl CaptionsPanel {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
-                                    .child(text.clone()),
+                                    .child(static_text_with_id(
+                                        "caption-preview-text",
+                                        text.clone(),
+                                    )),
                             )
                             .child(
                                 div()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(format!(
-                                        "{video_w} × {video_h} · {}",
-                                        if top { "Top" } else { "Bottom" }
+                                    .child(static_text_with_id(
+                                        "caption-preview-info",
+                                        format!(
+                                            "{video_w} × {video_h} · {}",
+                                            if top { "Top" } else { "Bottom" }
+                                        ),
                                     )),
                             ),
                     )
@@ -499,10 +505,13 @@ impl CaptionsPanel {
                         .tone(status_tone(view.status_tone))
                         .label(view.status_word),
                 )
-                .child(div().min_w(px(0.)).child(view.switch_line.clone()))
+                .child(div().min_w(px(0.)).child(static_text_with_id(
+                    "captions-switch-line",
+                    view.switch_line.clone(),
+                )))
                 .into_any_element()
         } else {
-            view.switch_line.clone().into_any_element()
+            static_text_with_id("captions-switch-line", view.switch_line.clone()).into_any_element()
         };
         let mut switch_row =
             SettingsRow::new("captions-enabled-row", c::LIVE_CAPTIONS).description(switch_line);
@@ -854,7 +863,10 @@ impl CaptionsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(c::TRANSCRIPT_NOTE),
+                    .child(static_text_with_id(
+                        "host-transcript-note",
+                        c::TRANSCRIPT_NOTE,
+                    )),
             )
             .child(
                 Button::new("host-transcript-refresh")
@@ -890,9 +902,13 @@ impl CaptionsPanel {
                         div()
                             .flex_none()
                             .text_color(hsla(t.muted_foreground))
-                            .child(offset.clone()),
+                            .child(static_text_with_id("offset", offset.clone())),
                     )
-                    .child(div().min_w(px(0.)).child(words.clone())),
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .child(static_text_with_id("words", words.clone())),
+                    ),
             );
         }
         Some(section.child(list).into_any_element())

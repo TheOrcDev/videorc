@@ -22,6 +22,18 @@ const TWITCH_ACCOUNT = [
   }
 ]
 
+// The thumbnail field shows only while a YouTube destination is on, and takes a file only once the YouTube account
+// is signed in (Electron's `ThumbnailField`, `disabled={disabled || !youtubeSignedIn}`).
+const YOUTUBE_ACCOUNT = [
+  {
+    id: 'smoke-youtube-acc',
+    platform: 'youtube',
+    accountId: 'smoke-youtube-1',
+    accountLabel: 'SmokeYouTube',
+    status: 'connected'
+  }
+]
+
 const CATEGORY_RESULTS = [
   { id: '509658', name: 'Just Chatting' },
   { id: '1469308723', name: 'Software and Game Development' }
@@ -273,10 +285,11 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: null, thumbnailError: null }
+          { clear: true, accounts: YOUTUBE_ACCOUNT, thumbnailAssetId: null, thumbnailError: null }
         ],
         wait: 350
       },
@@ -289,10 +302,16 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: 'smoke-thumb-16x9', thumbnailError: null }
+          {
+            clear: true,
+            accounts: YOUTUBE_ACCOUNT,
+            thumbnailAssetId: 'smoke-thumb-16x9',
+            thumbnailError: null
+          }
         ],
         wait: 400
       },
@@ -305,10 +324,16 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
         cmd: [
           'studio-destinations-parity-seed',
-          { clear: true, thumbnailAssetId: 'smoke-thumb-square', thumbnailError: null }
+          {
+            clear: true,
+            accounts: YOUTUBE_ACCOUNT,
+            thumbnailAssetId: 'smoke-thumb-square',
+            thumbnailError: null
+          }
         ],
         wait: 400
       },
@@ -341,8 +366,12 @@ export const SCENARIOS = [
     open: destinationsTab,
     steps: [
       SCROLL_TOP,
+      YOUTUBE_OAUTH_TARGET,
       {
-        cmd: ['studio-destinations-parity-seed', { clear: true, clearChatCommands: true }],
+        cmd: [
+          'studio-destinations-parity-seed',
+          { clear: true, accounts: YOUTUBE_ACCOUNT, clearChatCommands: true }
+        ],
         wait: 300
       },
       { scroll: { dy: 600 }, wait: 350 },

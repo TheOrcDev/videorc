@@ -208,7 +208,11 @@ impl RenderOnce for CommandGroup {
             .line_height(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(hsla(t.subtle))
-            .child(self.heading)
+            // A text node, so a screen reader can read the heading.
+            .child(crate::label::static_text_with_id(
+                SharedString::from(format!("command-group:{}", self.heading)),
+                self.heading,
+            ))
     }
 }
 
@@ -333,7 +337,10 @@ impl RenderOnce for CommandEmpty {
             .justify_center()
             .text_size(px(14.))
             .text_color(hsla(t.muted_foreground))
-            .child(self.text)
+            .child(crate::label::static_text_with_id(
+                "command-empty",
+                self.text,
+            ))
     }
 }
 

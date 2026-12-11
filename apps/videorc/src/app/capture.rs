@@ -20,6 +20,10 @@ struct SmokeCaptureControl {
     override_state: Option<MainCaptureState>,
     local: MainCaptureState,
     room: Option<CloudRoomActivity>,
+    /// A room the smoke seeded: held until it clears it, not replaced by
+    /// the real (no) room each backend status republishes (on Windows the
+    /// clips ring sends those mid-check).
+    seeded_room: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -41,9 +45,11 @@ fn publish(
         .unwrap_or_else(|p| p.into_inner());
     let next = if let Some(ctrl) = slot.as_mut() {
         ctrl.local = local;
-        ctrl.room = room;
+        if !ctrl.seeded_room {
+            ctrl.room = room;
+        }
         ctrl.override_state
-            .unwrap_or_else(|| guard_capture_state(local, room))
+            .unwrap_or_else(|| guard_capture_state(local, ctrl.room))
     } else {
         guard_capture_state(local, room)
     };
@@ -96,6 +102,7 @@ pub fn smoke_set_cloud_room(room: Option<CloudRoomActivity>) -> Option<MainCaptu
         .unwrap_or_else(|p| p.into_inner());
     let ctrl = slot.as_mut()?;
     ctrl.room = room;
+    ctrl.seeded_room = room.is_some();
     let effective_local = if ctrl.local == MainCaptureState::Unknown {
         MainCaptureState::Idle
     } else {
@@ -128,6 +135,7 @@ pub fn follow(
             override_state: None,
             local: MainCaptureState::Unknown,
             room: None,
+            seeded_room: false,
         });
     }
     runtime.spawn(async move {

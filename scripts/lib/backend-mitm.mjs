@@ -11,7 +11,8 @@
  *   reply (an empty list, a flag flipped);
  * - an override `{ delayMs }` holds the request that long before the
  *   backend sees it, so a loading state stays on screen (with `patch`, the
- *   patched reply comes late);
+ *   patched reply comes late; with a reply, the proxy's own answer does, and
+ *   the backend never sees the request);
  * - a pushed event `{ event, payload }` goes to every connected app socket,
  *   as if the backend sent it.
  *
@@ -65,8 +66,9 @@ export function validateOverride(method, spec) {
 }
 
 /**
- * What to do with one frame from the app: `{ reply }` (an override answers
- * it), `{ forward, method }` (send it on; `method` remembered for a patch).
+ * What to do with one frame from the app: `{ reply, delayMs }` (an override
+ * answers it, `delayMs` later), `{ forward, method }` (send it on; `method`
+ * remembered for a patch).
  */
 export function routeAppFrame(raw, overrides) {
   let message = null
@@ -90,6 +92,7 @@ export function routeAppFrame(raw, overrides) {
               error: override.error ?? { code: 'mitm-error', message: 'Injected failure.' }
             }
       ),
+      delayMs: override.delayMs ?? 0,
       method: message.method
     }
   }

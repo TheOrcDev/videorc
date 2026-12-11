@@ -49,7 +49,15 @@ export function createRestoreTracker() {
 
 // One `cmd` step. `optional` (a restore step in a scenario's `finally`) skips a failure: finding
 // nothing to restore, such as a window already closed, is not a failure. Any other step still throws.
+// `detach` sends the command and goes on without its answer (a press whose work is held on purpose,
+// so the state can show it in progress); its answer, or failure, is dropped.
 export async function runCommandStep(step, run) {
+  if (step.detach) {
+    Promise.resolve()
+      .then(() => run(step.cmd[0], step.cmd[1] ?? {}))
+      .catch(() => {})
+    return
+  }
   try {
     await run(step.cmd[0], step.cmd[1] ?? {})
   } catch (error) {
@@ -409,27 +417,23 @@ export function flatTree(tree) {
   )
 }
 
+// Roles whose siblings make one Tab stop with arrows inside: a radio group, and a tab list (WAI-ARIA tabs: Tab reaches
+// the selected tab, arrows move between tabs).
+const ROVING_ROLES = new Set(['radio-button', 'tab'])
+
 /**
- * The labels of the radio buttons in the same group as `nodes[index]` (a run of sibling radio-buttons). A radio group is one
- * Tab stop (the selected radio; arrow keys move inside it), so a walk that reached any of them reached the group.
+ * The labels of the radio buttons (or tabs) in the same group as `nodes[index]` (a run of sibling radio-buttons, or of
+ * sibling tabs). A radio group, like a tab list, is one Tab stop (the selected one; arrow keys move inside it), so a walk
+ * that reached any of them reached the group.
  */
 export function radioGroupLabels(nodes, index) {
   const me = nodes[index]
-  if (me?.role !== 'radio-button') return [me?.label]
+  if (!ROVING_ROLES.has(me?.role)) return [me?.label]
+  const sibling = (node) => node.role === me.role && node.depth === me.depth
   let start = index
-  while (
-    start > 0 &&
-    nodes[start - 1].role === 'radio-button' &&
-    nodes[start - 1].depth === me.depth
-  )
-    start--
+  while (start > 0 && sibling(nodes[start - 1])) start--
   let end = index
-  while (
-    end + 1 < nodes.length &&
-    nodes[end + 1].role === 'radio-button' &&
-    nodes[end + 1].depth === me.depth
-  )
-    end++
+  while (end + 1 < nodes.length && sibling(nodes[end + 1])) end++
   return nodes.slice(start, end + 1).map((node) => node.label)
 }
 
@@ -494,6 +498,69 @@ export function menuItemTab({ walk, label, triggerWalk, triggerLabel }) {
 }
 
 /**
+ * Why a command's answer does not hold the `expected` fields, or null. Nested objects match field by field (extra fields
+ * are fine), a RegExp tests the field as text, `{ min, max }` bounds a number, anything else is compared with `===`.
+ * A `check` step throws this, so a state whose key did nothing is not reached and none of its rows pass.
+ */
+export function fieldsProblem(actual, expected, path = '') {
+  for (const [key, want] of Object.entries(expected ?? {})) {
+    const at = path ? `${path}.${key}` : key
+    const got = actual?.[key]
+    if (want instanceof RegExp) {
+      if (!want.test(String(got ?? ''))) return `${at} is ${JSON.stringify(got)}, wanted ${want}`
+    } else if (
+      want &&
+      typeof want === 'object' &&
+      Object.keys(want).every((name) => name === 'min' || name === 'max')
+    ) {
+      const number = Number(got)
+      if (
+        typeof got !== 'number' ||
+        (want.min !== undefined && number < want.min) ||
+        (want.max !== undefined && number > want.max)
+      )
+        return `${at} is ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`
+    } else if (want && typeof want === 'object') {
+      const problem = fieldsProblem(got, want, at)
+      if (problem) return problem
+    } else if (got !== want)
+      return `${at} is ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`
+  }
+  return null
+}
+
+/**
+ * Why a tree does not show what a `check` step asks, or null: `has` names that must be in it, `lacks` names that must
+ * not (a name, or `{ role, label }`), `focused` the focused stop (`role label`, as a Tab walk names it).
+ */
+export function treeProblem(tree, { has = [], lacks = [], focused } = {}) {
+  const nodes = collectNodes(tree)
+  // A name, `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog), or
+  // `{ id }` for a node the app names by id (a control whose words change with the state).
+  const shows = (want) =>
+    nodes.some((node) =>
+      typeof want === 'string'
+        ? node.label === want
+        : want.id !== undefined
+          ? node.id === want.id
+          : node.label === want.label && node.role === want.role
+    )
+  const named = (want) =>
+    typeof want === 'string'
+      ? want
+      : want.id !== undefined
+        ? `#${want.id}`
+        : `${want.role} ${want.label}`
+  const missing = has.find((want) => !shows(want))
+  if (missing !== undefined) return `"${named(missing)}" is not in the tree`
+  const present = lacks.find((want) => shows(want))
+  if (present !== undefined) return `"${named(present)}" is still in the tree`
+  if (focused !== undefined && focusedStop(tree) !== focused)
+    return `the focus is on ${focusedStop(tree)}, wanted ${focused}`
+  return null
+}
+
+/**
  * Why a row spec cannot be judged, or null. A row names what it checks with `label` (a regex source) or `words` (plain
  * strings the tree must carry); a row with neither would match every node, so it never passes.
  */
@@ -534,10 +601,18 @@ export function buildVerdicts({ rows, readState }) {
     // matched as plain text (they hold `·`, `+`, `/`). Label and words are always judged on the same state.
     const judge = (state) => {
       const nodes = state?.nodes ?? []
+      const named = (candidate) =>
+        rx ? rx.test(candidate.label) && fits(candidate) : carries(candidate, words[0])
+      // Several controls may share a name (each takeover's "Move earlier", the first one disabled): a control row
+      // judges the first that can take focus and is enabled, else the first by name.
+      const usable = (candidate) => candidate.focus && candidate.enabled !== false
+      const first = nodes.findIndex(named)
+      const firstUsable =
+        spec.kind === 'control'
+          ? nodes.findIndex((candidate) => named(candidate) && usable(candidate))
+          : -1
       return {
-        at: rx
-          ? nodes.findIndex((candidate) => rx.test(candidate.label) && fits(candidate))
-          : nodes.findIndex((candidate) => carries(candidate, words[0])),
+        at: firstUsable >= 0 ? firstUsable : first,
         missing: words.filter((word) => !nodes.some((candidate) => carries(candidate, word)))
       }
     }

@@ -252,11 +252,13 @@ fn facts_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
 }
 
 /// The status hint under the body: `text-xs text-foreground`.
-fn hint_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
+/// A row's hint line. Its own a11y id: the Screen and Camera rows can show the
+/// same hint in one section, and two `text:{words}` nodes there would clash.
+fn hint_line(t: &Theme, id: SharedString, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.foreground))
-        .child(words.into())
+        .child(static_text_with_id(id, words))
 }
 
 /// The Synthetic and Low-light rows in a body: an `text-xs font-medium`
@@ -1132,31 +1134,46 @@ impl SourcesPanel {
         }
     }
 
+    /// Runs `go` on the shell once this panel's own update is over. A page
+    /// change tells this panel it left (`set_active`), which would update it
+    /// again while the click that asked is still updating it (a panic).
+    fn with_shell(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) {
+        let Some(shell) = self.shell.clone() else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| go(shell, window, cx));
+        });
+    }
+
     fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_page(page, window, cx));
-        }
+        self.with_shell(window, cx, move |shell, window, cx| {
+            shell.open_page(page, window, cx)
+        });
     }
 
     /// The System audio issue's "Open Permissions": Settings on its
     /// Permissions tab, as the Studio's row opens it.
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| {
-                shell.open_settings(
-                    Some(videorc_app_core::settings_page::SettingsTab::Permissions),
-                    window,
-                    cx,
-                );
-            });
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_settings(
+                Some(videorc_app_core::settings_page::SettingsTab::Permissions),
+                window,
+                cx,
+            );
+        });
     }
 
     /// P283: Open Scenes brings the Studio's Scenes section into view.
     fn open_studio_scenes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.as_ref() {
-            let _ = shell.update(cx, |shell, cx| shell.open_studio_scenes(window, cx));
-        }
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_studio_scenes(window, cx)
+        });
     }
 
     fn toggle_more(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -1230,7 +1247,10 @@ impl SourcesPanel {
                 Alert::new(format!("alert-{}", pane.as_str()))
                     .variant(AlertVariant::Warning)
                     .title(alert.title.clone())
-                    .description(alert.description.clone())
+                    .description(static_text_with_id(
+                        format!("alert-{}-description", pane.as_str()),
+                        alert.description.clone(),
+                    ))
                     .action(
                         Button::new(format!("alert-action-{}", pane.as_str()))
                             .label(if pending {
@@ -1368,11 +1388,7 @@ impl SourcesPanel {
                     .gap(px(12.))
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .child(SharedString::from(scene.line.clone())),
-                    )
+                    .child(div().min_w(px(0.)).child(static_text(scene.line.clone())))
                     .child(
                         // The 24 px Xs button centred on the 16 px first
                         // line: a real button, never a text link (owner,
@@ -1432,7 +1448,11 @@ impl SourcesPanel {
             ));
         }
         if let Some(hint) = video.status.as_ref().and_then(|s| s.hint.as_ref()) {
-            body = body.child(hint_line(t, hint.clone()));
+            body = body.child(hint_line(
+                t,
+                SharedString::from(format!("{picker_id}-hint")),
+                hint.clone(),
+            ));
         }
         div()
             .flex()
@@ -1527,7 +1547,7 @@ impl SourcesPanel {
             SettingsRow::new("noise-reduction", audio_copy::NOISE_REDUCTION)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(mic.noise_reduction.description.clone())
+                .description_balanced(mic.noise_reduction.description.clone())
                 .child(
                     Switch::new("noise-reduction-switch")
                         .accessibility_label(audio_copy::NOISE_REDUCTION)
@@ -1595,7 +1615,7 @@ impl SourcesPanel {
                 let entity = cx.entity();
                 area = area.child(
                     SettingsRow::new("keep-ready", audio_copy::KEEP_READY)
-                        .description(keep.description.clone())
+                        .description_balanced(keep.description.clone())
                         .child(
                             Switch::new("keep-ready-switch")
                                 .accessibility_label(audio_copy::KEEP_READY)
@@ -1761,7 +1781,7 @@ impl SourcesPanel {
             item_more(t)
                 .child(
                     SettingsRow::new("echo-guard", audio_copy::ECHO_GUARD)
-                        .description(system.echo_guard_description.clone())
+                        .description_balanced(system.echo_guard_description.clone())
                         .child(
                             Switch::new("echo-guard-switch")
                                 .accessibility_label(audio_copy::ECHO_GUARD)
@@ -1867,7 +1887,7 @@ impl SourcesPanel {
             SettingsRow::new("hear-sounds", audio_copy::HEAR_SOUNDS)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(audio_copy::HEAR_SOUNDS_DESCRIPTION)
+                .description_balanced(audio_copy::HEAR_SOUNDS_DESCRIPTION)
                 .child(
                     Switch::new("hear-sounds-switch")
                         .accessibility_label(audio_copy::HEAR_SOUNDS)
@@ -1928,7 +1948,9 @@ impl Render for SourcesPanel {
                     .flex_1()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(page.description),
+                    // A text node, so a screen reader hears that changes
+                    // apply live.
+                    .child(static_text_with_id("sources-intro", page.description)),
             )
             .child(
                 Button::new("sources-refresh")
@@ -1946,7 +1968,7 @@ impl Render for SourcesPanel {
         // The Video column: Screen and Camera, one grouped list.
         let video = PanelSection::new("sources-video")
             .title(page_copy::VIDEO)
-            .description(page.video_description)
+            .description_text(page.video_description)
             .last(true)
             .child(
                 GroupedList::new()
@@ -1982,7 +2004,7 @@ impl Render for SourcesPanel {
         channels = channels.item(self.render_sounds(&audio.sounds, t, cx));
         let audio_col = PanelSection::new("sources-audio")
             .title(audio_copy::AUDIO)
-            .description(audio.description)
+            .description_text(audio.description)
             .last(true)
             // `microphone.processingDetail ? <Alert>…` above the mixer: the
             // room is open. A polite status line named by its title.

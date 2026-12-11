@@ -89,7 +89,8 @@ function proxySocket(appSocket, target, path) {
     }
     const route = routeAppFrame(data.toString('utf8'), overrides)
     if (route.reply) {
-      appSocket.send(route.reply)
+      if (route.delayMs > 0) setTimeout(() => appSocket.send(route.reply), route.delayMs)
+      else appSocket.send(route.reply)
       return
     }
     if (route.id) pending.set(route.id, route.method)

@@ -294,7 +294,13 @@ impl RenderOnce for ListRow {
                         t.foreground
                     }))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.title)
+                    // Words a screen reader reads (GPUI puts no bare string in
+                    // the accessibility tree); a clickable row's button is
+                    // named for the title too.
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{}/title", self.id)),
+                        self.title.clone(),
+                    ))
                     .children(self.title_count.map(|count| {
                         div()
                             .font_weight(FontWeight::NORMAL)
@@ -308,7 +314,10 @@ impl RenderOnce for ListRow {
                     .truncate()
                     .text_color(hsla(t.muted_foreground))
                     .when(tabular_context, |context| context.tabular_nums())
-                    .child(context)
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{}/context", self.id)),
+                        context,
+                    ))
             }))
             .children(self.alias);
         let has_status = !self.status_icons.is_empty();
@@ -345,7 +354,10 @@ impl RenderOnce for ListRow {
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .when(tabular_meta, |meta| meta.tabular_nums())
-                    .child(meta)
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{}/meta", self.id)),
+                        meta,
+                    ))
             }))
             .children(self.meta_element);
         let pad_x = if self.flush { 0.0 } else { 12.0 };

@@ -530,7 +530,11 @@ pub(super) fn render_persona(
             .tabular_nums(),
         )
         .when(personality_dirty, |chips| {
-            chips.child(meta(words::UNSAVED, t))
+            chips.child(meta_with_id(
+                "avatar-personality-unsaved",
+                words::UNSAVED,
+                t,
+            ))
         });
     let personality = field(
         words::PERSONALITY_LABEL,
@@ -559,7 +563,9 @@ pub(super) fn render_persona(
             )
             .tabular_nums(),
         )
-        .when(about_dirty, |footer| footer.child(meta(words::UNSAVED, t)));
+        .when(about_dirty, |footer| {
+            footer.child(meta_with_id("avatar-about-unsaved", words::UNSAVED, t))
+        });
     let about = field(
         words::ABOUT_FIELD_LABEL,
         Some(words::ABOUT_HELP.to_string()),
@@ -613,7 +619,7 @@ pub(super) fn render_persona(
 
     let mut section = PanelSection::new("avatar-persona")
         .title(words::PERSONA_TITLE)
-        .description(words::PERSONA_DESCRIPTION)
+        .description_text(words::PERSONA_DESCRIPTION)
         .child(header);
     if let Some(error) = screen.save_error(SaveSection::Persona) {
         section = section.child(
@@ -712,7 +718,7 @@ fn field(
                 .line_height(px(20.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(hsla(t.foreground))
-                .child(label),
+                .child(videorc_kit::label::static_text(label)),
         )
         .children(description.map(|line| meta(line, t)))
         .child(control)
@@ -723,14 +729,24 @@ fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        // Text nodes, so a screen reader hears the lines, counters and errors.
+        .child(videorc_kit::label::static_text(line))
+}
+
+/// `meta` with its own a11y id, for words that can show twice in one section
+/// (both Unsaved lines): two `text:{words}` nodes under one parent would clash.
+fn meta_with_id(id: &'static str, line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
+    div()
+        .type_scale(text::META)
+        .text_color(hsla(t.muted_foreground))
+        .child(videorc_kit::label::static_text_with_id(id, line))
 }
 
 fn error_line(line: &'static str, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.destructive))
-        .child(line)
+        .child(videorc_kit::label::static_text(line))
 }
 
 #[cfg(test)]

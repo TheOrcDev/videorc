@@ -426,6 +426,9 @@ impl<B: StudioBackend> Studio<B> {
                     }
                 }
             }
+            if let Some(topology) = seed.output_check.clone() {
+                state.topology = topology;
+            }
             if let Some(locked) = seed.livestreaming_locked.clone() {
                 state.smoke_entitlements = locked.map(|reason| {
                     use videorc_protocol::{EntitlementState, FeatureId};
@@ -976,6 +979,8 @@ pub struct SmokeDestinationsParitySeed {
     /// `Some(Some(reason))`: Livestreaming off on the plan with that reason;
     /// `Some(None)`: the real plan again.
     pub livestreaming_locked: Option<Option<String>>,
+    /// The Go Live panel's output check as it would settle (`outputCheck`).
+    pub output_check: Option<crate::livestream::ready::Topology>,
 }
 
 /// Debug-only smoke seed payload for Destinations Discord parity scenarios

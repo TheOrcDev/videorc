@@ -13,6 +13,8 @@
 //                                                   frame, and steps `{ mitm: { method: override } }`,
 //                                                   `{ mitmClear: true }` and `{ event, payload }` force backend
 //                                                   replies and events (the seeding launch never runs behind it)
+//   PROOF_APP_LOG=1 pnpm proof:parity …             print the app's and backend's log lines (`[app] …`), to see
+//                                                   why an app stopped answering (a debug panic)
 //
 // Records go OUTSIDE the repo (`--out`, else $VIDEORC_PARITY_PROOF_DIR, else ~/videorc-parity-proof); a folder inside
 // the checkout is refused. States whose shots list the owner's open windows (PRIVATE_STATES) keep their records in
@@ -58,6 +60,7 @@ import {
   buildVerdicts,
   collectNodes,
   createRestoreTracker,
+  fieldsProblem,
   flatTree,
   focusedStop,
   focusedKey,
@@ -74,6 +77,7 @@ import {
   runWithCleanup,
   selectSwayWindow,
   shiftTabExpectation,
+  treeProblem,
   stopName,
   waitForQuiet,
   WINDOWS_PROCESS_TABLE_COMMAND,
@@ -141,6 +145,11 @@ const privateStates = new Set([
 ])
 const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
+// `LAUNCH.before`: an async function run once before the proof launch (not the seeding one), answering a function that
+// undoes it; the undo runs on every exit path. A state the app only reads at start that only another process can make
+// (a global key another app holds).
+const launchBefore = scenarioModule.LAUNCH?.before ?? null
+let undoBefore = null
 if (launchOverrides && !values.mitm) {
   throw new Error(
     'The scenarios file has launch overrides (LAUNCH.initOverrides): run it with --mitm.'
@@ -334,7 +343,8 @@ const launchRaw = (behindMitm = null) =>
       cwd: repo
     },
     timeoutMs: 180_000,
-    requiredMarkers: ['preview-motion-ready', 'backend-ready']
+    requiredMarkers: ['preview-motion-ready', 'backend-ready'],
+    ...(process.env.PROOF_APP_LOG ? { onLine: (line) => console.log(`[app] ${line}`) } : {})
   })
 
 // Every exit path stops the apps this run launched, by recorded pid and its descendants (a SIGINT or an error thrown
@@ -417,6 +427,13 @@ const cleanup = async () => {
     await Promise.race([owned.started.stop().catch(() => {}), sleep(15_000)])
     await killRecorded(owned)
     launched.delete(owned)
+  }
+  if (undoBefore) {
+    const undo = undoBefore
+    undoBefore = null
+    await Promise.resolve()
+      .then(undo)
+      .catch((error) => log(`LAUNCH.before's undo failed: ${error.message}`))
   }
   rmSync(scratch, { recursive: true, force: true })
   rmSync(stateDir, { recursive: true, force: true })
@@ -522,6 +539,7 @@ try {
   } finally {
     await seeding.stop()
   }
+  if (launchBefore) undoBefore = await launchBefore()
   const app = await launch(values.mitm ? await mitmLaunch() : null)
   const smoke = app.connections['preview-motion-ready']
   const command = async (name, params = {}, timeoutMs = 30_000) => {
@@ -740,6 +758,35 @@ try {
         }
         continue
       }
+      // `check: { cmd: [name, params], fields, has, lacks, focused, window }` proves what a key did: the command's
+      // answer must hold `fields`, the tree (of `window`, else the step's) must have `has`, lack `lacks` and focus
+      // `focused`. It retries for `timeoutMs` (4 s by default), then throws, so the state is not reached.
+      if (step.check) {
+        const { cmd, fields, window: checkWindow, timeoutMs = 4000, ...treeWants } = step.check
+        const where = checkWindow ?? windowName
+        const deadline = Date.now() + timeoutMs
+        let problem
+        do {
+          problem = null
+          if (cmd) {
+            const answer = await command(cmd[0], cmd[1] ?? {}).catch((error) => ({
+              error: error.message
+            }))
+            problem = answer?.error ? `${cmd[0]}: ${answer.error}` : fieldsProblem(answer, fields)
+          }
+          if (!problem && Object.keys(treeWants).length > 0) {
+            const tree = await command('ui-tree', {
+              depth: Number(values.depth),
+              ...(where ? { window: where } : inWindow())
+            }).catch((error) => ({ error: error.message }))
+            problem = tree?.error ? `no tree: ${tree.error}` : treeProblem(tree, treeWants)
+          }
+          if (problem && Date.now() < deadline) await sleep(300)
+        } while (problem && Date.now() < deadline)
+        if (problem) throw new Error(`check failed: ${problem}`)
+        await sleep(step.wait ?? 200)
+        continue
+      }
       if (step.group) {
         let failure
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -774,6 +821,25 @@ try {
         } catch (error) {
           if (!step.opt) throw error
         }
+      } else if (step.drag) {
+        // `drag: { from, to, steps? }`: a press on the centre of the `from` node, moved to the centre of `to` and let go
+        // there (a row dragged onto another's place).
+        const where = windowName ? { window: windowName } : {}
+        const centre = async (selector) => {
+          const { element } = await command('ui-find', { ...gpuiSelector(selector), ...where })
+          const { x, y, width, height } = element.bounds
+          return [Math.round(x + width / 2), Math.round(y + height / 2)]
+        }
+        const [fromX, fromY] = await centre(step.drag.from)
+        const [toX, toY] = await centre(step.drag.to)
+        await command('ui-drag', { fromX, fromY, toX, toY, steps: step.drag.steps ?? 12, ...where })
+      } else if (step.hover) {
+        // `hover: selector`: the pointer left over the node's centre, where it stays for the state's shots and tree (a
+        // tooltip).
+        await command('ui-hover', {
+          ...gpuiSelector(step.hover),
+          ...(windowName ? { window: windowName } : {})
+        })
       } else if (step.shot)
         await shoot(
           recordPath(currentId, `${currentId}-${step.shot}.png`),

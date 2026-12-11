@@ -65,6 +65,14 @@ test('an app frame is answered by its reply override, else forwarded', () => {
   assert.equal(held.reply, undefined, 'a delay still goes to the backend')
   assert.equal(held.delayMs, 900)
 
+  const lateRefusal = routeAppFrame(
+    frame('session.stop'),
+    new Map([['session.stop', { ok: false, delayMs: 700 }]])
+  )
+  assert.equal(JSON.parse(lateRefusal.reply).ok, false, 'a held reply is still the proxy’s own')
+  assert.equal(lateRefusal.delayMs, 700)
+  assert.equal(empty.delayMs, 0)
+
   assert.deepEqual(routeAppFrame('not json', overrides), { forward: 'not json', method: null })
   const event = JSON.stringify({ event: 'x' })
   assert.deepEqual(routeAppFrame(event, overrides), { forward: event, method: null })

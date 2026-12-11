@@ -245,6 +245,7 @@ fn card_field(
     disabled: bool,
     control: impl IntoElement,
 ) -> impl IntoElement {
+    let description_id = format!("{id}/description");
     div()
         .id(SharedString::from(id))
         .flex()
@@ -254,15 +255,22 @@ fn card_field(
         .child(control)
         .when_some(
             description.filter(|d| !d.is_empty()),
-            |field, description| {
-                field.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(description),
-                )
-            },
+            |field, description| field.child(muted_line(t, description_id, description)),
         )
+}
+
+/// A card's muted line (Electron's `text-xs text-muted-foreground`), its
+/// words a node of their own so a screen reader reads them: a bare string
+/// child is drawn but never reaches the accessibility tree.
+fn muted_line(
+    t: &videorc_kit::tokens::Theme,
+    id: String,
+    words: impl Into<SharedString>,
+) -> gpui::Div {
+    div()
+        .type_scale(text::META)
+        .text_color(hsla(t.muted_foreground))
+        .child(static_text_with_id(SharedString::from(id), words.into()))
 }
 
 impl DestinationsPanel {
@@ -467,7 +475,7 @@ impl DestinationsPanel {
                     return;
                 }
                 reveal.set(false);
-                window.focus(&focus, cx);
+                focus_after_draw(focus.clone(), window, cx);
                 let view = scroll.bounds();
                 let offset = scroll.offset();
                 if let Some(y) = cloud_reveal_offset(
@@ -503,7 +511,7 @@ impl DestinationsPanel {
                 if !take_reveal(&reveal, &key) {
                     return;
                 }
-                window.focus(&focus, cx);
+                focus_after_draw(focus.clone(), window, cx);
                 let view = scroll.bounds();
                 let offset = scroll.offset();
                 if let Some(y) = cloud_reveal_offset(
@@ -1278,32 +1286,27 @@ impl DestinationsPanel {
         let mut has_detail = false;
         if let Some(message) = &dest.status_message {
             has_detail = true;
-            detail = detail.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(message.clone()),
-            );
+            detail = detail.child(muted_line(
+                t,
+                format!("dest-status-{}", dest.id),
+                message.clone(),
+            ));
         }
         if let Some(line) = &dest.uplink_line {
             has_detail = true;
             detail = detail.child(
                 // Electron: muted words; the warning tone is the row's
                 // "Falling behind" badge.
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(line.clone()),
+                muted_line(t, format!("dest-uplink-{}", dest.id), line.clone()),
             );
         }
         if !dest.switch_reason.is_empty() && !dest.switch_enabled {
             has_detail = true;
-            detail = detail.child(
-                div()
-                    .type_scale(text::META)
-                    .text_color(hsla(t.muted_foreground))
-                    .child(dest.switch_reason.clone()),
-            );
+            detail = detail.child(muted_line(
+                t,
+                format!("dest-switch-reason-{}", dest.id),
+                dest.switch_reason.clone(),
+            ));
         }
         if dest.expanded {
             has_detail = true;
@@ -1416,12 +1419,11 @@ impl DestinationsPanel {
                 ));
             }
             if let Some(line) = &dest.key_only_line {
-                detail = detail.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(line.clone()),
-                );
+                detail = detail.child(muted_line(
+                    t,
+                    format!("dest-key-only-{}", dest.id),
+                    line.clone(),
+                ));
             }
             if let Some((guidance, link)) = &dest.guidance {
                 // Electron: one muted paragraph, the dashboard a small link
@@ -1432,7 +1434,10 @@ impl DestinationsPanel {
                     .items_start()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(guidance.clone());
+                    .child(static_text_with_id(
+                        SharedString::from(format!("dest-guidance-{}", dest.id)),
+                        guidance.clone(),
+                    ));
                 if let Some(link) = link {
                     let url = link.url.clone();
                     paragraph = paragraph.child(
@@ -1454,7 +1459,49 @@ impl DestinationsPanel {
                 detail = detail.child(
                     Alert::new(format!("dest-quota-{}", dest.id))
                         .variant(AlertVariant::Warning)
-                        .title(quota.clone()),
+                        .title(quota.clone())
+                        .action(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(format!("dest-quota-key-{}", dest.id))
+                                        .label(page_copy::USE_STREAM_KEY)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(dest.disabled)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            let id = id.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |this, _| {
+                                                    this.set_auth_mode(
+                                                        id.clone(),
+                                                        "manual-rtmp".to_string(),
+                                                    )
+                                                })
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(format!("dest-quota-studio-{}", dest.id))
+                                        .label(page_copy::YOUTUBE_STREAM_KEY_LINK_LABEL)
+                                        .variant(ButtonVariant::Link)
+                                        .size(ButtonSize::Xs)
+                                        .child(div().pl(px(4.)).child(icon(
+                                            IconName::ArrowSquareOut,
+                                            12.,
+                                            hsla(t.primary),
+                                        )))
+                                        .on_click(|_, _, cx| {
+                                            crate::app::menus::open_url_or_capture(
+                                                page_copy::YOUTUBE_STREAM_KEY_URL,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        ),
                 );
             }
             if let Some(oauth) = &dest.oauth {
@@ -1473,7 +1520,10 @@ impl DestinationsPanel {
                                 BadgeVariant::Success
                             }),
                         );
-                        row = row.child(div().type_scale(text::META).child(account.label.clone()));
+                        row = row.child(div().type_scale(text::META).child(static_text_with_id(
+                            SharedString::from(format!("dest-account-{}", dest.id)),
+                            account.label.clone(),
+                        )));
                         if account.reconnect {
                             let platform = platform.clone();
                             row = row.child(
@@ -1510,20 +1560,18 @@ impl DestinationsPanel {
                         }
                         detail = detail.child(row);
                         if !account.handle.is_empty() {
-                            detail = detail.child(
-                                div()
-                                    .type_scale(text::META)
-                                    .text_color(hsla(t.muted_foreground))
-                                    .child(account.handle.clone()),
-                            );
+                            detail = detail.child(muted_line(
+                                t,
+                                format!("dest-handle-{}", dest.id),
+                                account.handle.clone(),
+                            ));
                         }
                         if account.reconnect && !account.validation_message.is_empty() {
-                            detail = detail.child(
-                                div()
-                                    .type_scale(text::META)
-                                    .text_color(hsla(t.muted_foreground))
-                                    .child(page_copy::LOST_ACCESS),
-                            );
+                            detail = detail.child(muted_line(
+                                t,
+                                format!("dest-lost-access-{}", dest.id),
+                                page_copy::LOST_ACCESS,
+                            ));
                         }
                         if let Some(line) = &account.shared_line {
                             detail = detail.child(
@@ -1543,30 +1591,36 @@ impl DestinationsPanel {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.))
+                                    // Electron: `gap-3`, the words wrapping beside a `shrink-0` button.
+                                    .gap(px(12.))
                                     .child(
-                                        div()
-                                            .type_scale(text::META)
-                                            .text_color(hsla(t.muted_foreground))
-                                            .child(message.clone()),
+                                        muted_line(
+                                            t,
+                                            format!("dest-permissions-line-{}", dest.id),
+                                            message.clone(),
+                                        )
+                                        .flex_1()
+                                        .min_w(px(0.)),
                                     )
                                     .child(
-                                        Button::new(format!("dest-permissions-{}", dest.id))
-                                            .label(action.clone())
-                                            .variant(ButtonVariant::Outline)
-                                            .disabled(dest.disabled)
-                                            .on_click({
-                                                let entity = entity.clone();
-                                                move |_, window, cx| {
-                                                    entity.update(cx, |this, cx| {
-                                                        this.begin_connect(
-                                                            platform.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
+                                        div().flex_none().child(
+                                            Button::new(format!("dest-permissions-{}", dest.id))
+                                                .label(action.clone())
+                                                .variant(ButtonVariant::Outline)
+                                                .disabled(dest.disabled)
+                                                .on_click({
+                                                    let entity = entity.clone();
+                                                    move |_, window, cx| {
+                                                        entity.update(cx, |this, cx| {
+                                                            this.begin_connect(
+                                                                platform.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
                                     ),
                             );
                         }
@@ -1780,7 +1834,9 @@ fn destination_failure_alert(
     Alert::new("dest-failure")
         .variant(AlertVariant::Destructive)
         .title(page_copy::FAILURE_TITLE)
-        .description(description)
+        // A text node, so the lines (which destinations, and why) reach
+        // screen readers, not only the title (P685).
+        .description(static_text_with_id("dest-failure-lines", description))
         .action(
             div()
                 .flex()
@@ -2120,6 +2176,15 @@ fn cloud_reveal_offset(
         view_bottom - bottom
     };
     Some((offset_y + delta).clamp(-max_scroll, 0.0))
+}
+
+/// Focuses `focus` once the current draw is done. A reveal asks for it
+/// mid-draw, and the control that asked (the Go Live panel's Open) often
+/// stops drawing in that same frame: the window's focus-lost fallback
+/// (`tab_focus::keep_focus`) then runs at the end of the draw and moves
+/// the focus to the window root, over a focus set during it (P691).
+fn focus_after_draw(focus: FocusHandle, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| window.focus(&focus, cx));
 }
 
 /// The Chat commands section's reveal key (`CHAT_COMMANDS_SECTION_ID`).

@@ -24,6 +24,7 @@ import {
   buildVerdicts,
   collectNodes,
   createRestoreTracker,
+  fieldsProblem,
   flatTree,
   focusedKey,
   focusedStop,
@@ -44,6 +45,7 @@ import {
   scrollDeltaForOutsideWindow,
   selectSwayWindow,
   shiftTabExpectation,
+  treeProblem,
   waitForQuiet,
   withPreservedClipboard,
   withScrollIntoView,
@@ -263,6 +265,43 @@ test('a control passes with name, focus action and shots; a text line with its w
   assert.match(by.P5.why, /node has no focus action/)
 })
 
+test('a control row judges the first enabled control of its name, a text row the first node', () => {
+  const nodes = [
+    {
+      role: 'button',
+      label: 'Move earlier',
+      focus: true,
+      enabled: false,
+      focused: false,
+      depth: 1
+    },
+    { role: 'button', label: 'Move earlier', focus: true, enabled: true, focused: false, depth: 1 }
+  ]
+  const verdicts = buildVerdicts({
+    rows: [
+      {
+        row: 'P1',
+        title: 'c',
+        kind: 'control',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      },
+      {
+        row: 'P2',
+        title: 't',
+        kind: 'text',
+        states: ['s'],
+        label: '^Move earlier$',
+        role: 'button'
+      }
+    ],
+    readState: () => ({ nodes, result: {}, shots: allShots, private: false })
+  })
+  assert.equal(verdicts[0].pass, true, verdicts[0].why)
+  assert.equal(verdicts[1].pass, true, verdicts[1].why)
+})
+
 test('a private state is cited by name only: no node label and no error text is quoted', () => {
   const verdicts = buildVerdicts({
     rows: specs,
@@ -466,6 +505,16 @@ test('a radio group is one Tab stop: reaching any radio of the group counts for 
   assert.deepEqual(radioGroupLabels(nodes, 2), ['Fill', 'Fit'])
   assert.deepEqual(radioGroupLabels(nodes, 3), ['Other'])
   assert.deepEqual(radioGroupLabels(nodes, 4), ['Alone'])
+  // A tab list is one Tab stop too; tabs and radios never join one group.
+  const tab = (label) => ({ role: 'tab', label, focus: true, focused: false, depth: 2 })
+  const tabs = [
+    { role: 'tab-list', label: '', focus: false, focused: false, depth: 1 },
+    tab('Local'),
+    tab('Cloud'),
+    { ...radio('Near'), depth: 2 }
+  ]
+  assert.deepEqual(radioGroupLabels(tabs, 2), ['Local', 'Cloud'])
+  assert.deepEqual(radioGroupLabels(tabs, 3), ['Near'])
   const spec = {
     row: 'P327',
     title: 'Fill / Fit',
@@ -707,6 +756,17 @@ test('an optional command step that throws is skipped, a plain one still fails, 
   await assert.rejects(runCommandStep({ cmd: ['x'] }, boom), /not open/)
   await runCommandStep({ cmd: ['set', { enabled: true }], optional: true }, ok)
   assert.deepEqual(calls, [['set', { enabled: true }]])
+  // `detach`: sent without waiting for its answer; a failure is dropped.
+  let release
+  const held = (name, params) =>
+    new Promise((resolve, reject) => {
+      calls.push([name, params])
+      release = () => reject(new Error('held then refused'))
+    })
+  await runCommandStep({ cmd: ['press', { label: 'Demo' }], detach: true }, held)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(calls.at(-1), ['press', { label: 'Demo' }])
+  release()
 
   // The scenario shape: a non-optional step in finally that throws is a cleanupError;
   // an optional one is not.
@@ -1255,6 +1315,54 @@ test('sc-banner-front clicks Bring to front without opt and restores banner orde
   assert.ok(
     scenario.close?.some((step) => step.click?.name === 'Send to back'),
     'restores banner order so every look starts from the back'
+  )
+})
+
+test('fieldsProblem matches nested fields, patterns and number bounds', () => {
+  const state = { notesOpen: true, page: 'Settings', bounds: { width: 960, height: 660 } }
+  assert.equal(fieldsProblem(state, { notesOpen: true, page: /^Settings$/ }), null)
+  assert.equal(fieldsProblem(state, { bounds: { width: { min: 950, max: 970 } } }), null)
+  assert.equal(fieldsProblem(state, { notesOpen: false }), 'notesOpen is true, wanted false')
+  assert.equal(
+    fieldsProblem(state, { bounds: { height: { max: 600 } } }),
+    'bounds.height is 660, wanted {"max":600}'
+  )
+  // A missing field never passes a bound or a pattern.
+  assert.match(fieldsProblem(state, { frame: { title: /Videorc/ } }), /^frame\.title is undefined/)
+  assert.match(fieldsProblem({}, { width: { min: 0 } }), /^width is undefined/)
+})
+
+test('treeProblem names the label that is missing, still there, or the wrong focus', () => {
+  const tree = {
+    role: 'window',
+    label: 'Sources – Videorc',
+    children: [
+      { role: 'heading', label: 'Sources', focused: true, actions: ['focus'] },
+      { role: 'button', label: 'Search', id: 'sidebar-search', actions: ['focus'] }
+    ]
+  }
+  // By id, whatever the node's words.
+  assert.equal(treeProblem(tree, { has: [{ id: 'sidebar-search' }] }), null)
+  assert.equal(treeProblem(tree, { has: [{ id: 'gone' }] }), '"#gone" is not in the tree')
+  assert.equal(
+    treeProblem(tree, { lacks: [{ id: 'sidebar-search' }] }),
+    '"#sidebar-search" is still in the tree'
+  )
+  assert.equal(
+    treeProblem(tree, { has: ['Search'], lacks: ['Notes'], focused: 'heading Sources' }),
+    null
+  )
+  assert.equal(treeProblem(tree, { has: ['Notes'] }), '"Notes" is not in the tree')
+  assert.equal(treeProblem(tree, { lacks: ['Search'] }), '"Search" is still in the tree')
+  // By role too: the button named Search is not a dialog named Search.
+  assert.equal(treeProblem(tree, { lacks: [{ role: 'dialog', label: 'Search' }] }), null)
+  assert.equal(
+    treeProblem(tree, { has: [{ role: 'dialog', label: 'Search' }] }),
+    '"dialog Search" is not in the tree'
+  )
+  assert.equal(
+    treeProblem(tree, { focused: 'button Search' }),
+    'the focus is on heading Sources, wanted button Search'
   )
 })
 

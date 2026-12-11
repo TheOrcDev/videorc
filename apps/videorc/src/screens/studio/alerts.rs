@@ -671,7 +671,11 @@ impl Render for PreviewNotes {
             .description(
                 div()
                     .min_w_0()
-                    .child(div().line_clamp(3).child(alert.detail))
+                    .child(
+                        div()
+                            .line_clamp(3)
+                            .child(static_text_with_id("capture-health-detail", alert.detail)),
+                    )
                     .child(actions().child(retry).child(door)),
             )
             .into_any_element()

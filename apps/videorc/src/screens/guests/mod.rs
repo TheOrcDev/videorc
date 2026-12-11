@@ -725,12 +725,12 @@ impl Render for GuestsPanel {
                     })
                     .pulse(room_pending || phase == RoomPhase::Closing),
             )
-            .description(guests::ROOM_BACKSTAGE_TIME_LINE)
+            .description_balanced(guests::ROOM_BACKSTAGE_TIME_LINE)
             .child(room_trailing);
 
         let mut room_section = PanelSection::new("guests-room")
             .title(ROOM_SECTION)
-            .description(ROOM_DESCRIPTION)
+            .description_text(ROOM_DESCRIPTION)
             .child(notices)
             .child(SettingsGroup::new().row(room_row));
         if room_open && !chips.is_empty() {
@@ -743,7 +743,7 @@ impl Render for GuestsPanel {
                 .px(px(4.))
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child("Sends");
+                .child(videorc_kit::label::static_text("Sends"));
             for (index, chip) in chips.iter().enumerate() {
                 sends = sends.child(Badge::new(chip.facts.join(" · ")).variant(if chip.differs {
                     BadgeVariant::Warning
@@ -764,11 +764,14 @@ impl Render for GuestsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(if room_open {
-                        profile_line.clone()
-                    } else {
-                        self.output_plan.description.clone()
-                    }),
+                    .child(videorc_kit::label::static_text_with_id(
+                        "guests-output-plan",
+                        if room_open {
+                            profile_line.clone()
+                        } else {
+                            self.output_plan.description.clone()
+                        },
+                    )),
             );
         }
         // Plan 249 S4/S9: a managed show's program takes the room's avatar
@@ -859,7 +862,7 @@ impl Render for GuestsPanel {
             .child(
                 SettingsGroup::new().row(
                     SettingsRow::new("guests-door", guests::DOOR_SWITCH_LABEL)
-                        .description(guests::DOOR_SWITCH_DESCRIPTION)
+                        .description_balanced(guests::DOOR_SWITCH_DESCRIPTION)
                         .child(
                             Switch::new("guests-door-switch")
                                 .accessibility_label(guests::DOOR_SWITCH_LABEL)
@@ -878,11 +881,14 @@ impl Render for GuestsPanel {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(format!(
-                        "{CONSENT_PREFIX}{}{CONSENT_SUFFIX}",
-                        guest_consent_line(
-                            room.as_ref().map(|r| r.platforms.as_slice()).unwrap_or(&[])
-                        )
+                    .child(videorc_kit::label::static_text_with_id(
+                        "guests-consent",
+                        format!(
+                            "{CONSENT_PREFIX}{}{CONSENT_SUFFIX}",
+                            guest_consent_line(
+                                room.as_ref().map(|r| r.platforms.as_slice()).unwrap_or(&[])
+                            )
+                        ),
                     )),
             );
 
@@ -907,11 +913,15 @@ impl Render for GuestsPanel {
                     .child(Empty::new().description(guests::NOBODY_YET)),
             );
             if let Some(line) = declined {
+                // The empty and the listed branches never both draw.
                 people_section = people_section.child(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-declined",
+                            line,
+                        )),
                 );
             }
         } else {
@@ -945,11 +955,15 @@ impl Render for GuestsPanel {
                 people_section = people_section.child(list);
             }
             if let Some(line) = declined {
+                // The empty and the listed branches never both draw.
                 people_section = people_section.child(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(line),
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-declined",
+                            line,
+                        )),
                 );
             }
         }

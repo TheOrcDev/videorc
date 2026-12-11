@@ -4,6 +4,7 @@ use n::types::State;
 use videorc_kit::{
     button::{Button, ButtonSize, ButtonVariant},
     icon::{IconName, icon},
+    label::{static_text, static_text_with_id},
     list_row::{GroupedRow, ListRow},
     popover::Popover,
     scroll_area::ScrollArea,
@@ -38,7 +39,10 @@ impl Centre {
                 div()
                     .flex_1()
                     .type_scale(text::SECTION)
-                    .child("Notifications"),
+                    .child(static_text_with_id(
+                        "notification-centre-title",
+                        "Notifications",
+                    )),
             );
         if clearable {
             header = header.child(
@@ -60,12 +64,16 @@ impl Centre {
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
-                    .child(div().type_scale(text::SECTION).child("No notifications"))
+                    .child(
+                        div()
+                            .type_scale(text::SECTION)
+                            .child(static_text("No notifications")),
+                    )
                     .child(
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child("Problems and finished work show up here."),
+                            .child(static_text("Problems and finished work show up here.")),
                     ),
             );
         } else {
@@ -166,7 +174,10 @@ impl Centre {
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .line_clamp(2)
-                    .child(detail.clone()),
+                    .child(videorc_kit::label::static_text_with_id(
+                        SharedString::from(format!("{}/detail", entry.key)),
+                        detail.clone(),
+                    )),
             );
         }
         let mut buttons = div().flex().items_center().gap(px(4.));

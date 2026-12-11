@@ -4,6 +4,7 @@
 //! synced module (`crates/videorc-kit/ui-registry.json` lists the items) and
 //! the same re-exports as videorc-ui's `gpui/kit/src/lib.rs`.
 
+mod a11y_disabled;
 pub mod alert;
 pub mod avatar;
 pub mod badge;

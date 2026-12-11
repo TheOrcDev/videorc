@@ -206,6 +206,8 @@ impl StatsView {
         self.chip = SessionChip::History;
         self.alert = None;
         if let Some(session) = self.cells.iter_mut().find(|cell| cell.id == "session") {
+            // `sessionItem`'s history cell: "Session", never the live clock.
+            session.label = "Session";
             session.value = started.to_string();
             session.details = if title.is_empty() {
                 Vec::new()
@@ -238,6 +240,19 @@ fn top_watchdog_alert(board: &LiveDashboard) -> Option<StatsAlert> {
         card: watchdog_card(top, true),
         chip_label: watchdog_chip_label(top),
     })
+}
+
+/// `formatHistoryDate`: a past session's day, as "Nov 28" (the start in
+/// local time), or "History" when the start doesn't read as a time.
+pub fn history_date(iso: &str) -> String {
+    parse_time(iso).map_or_else(
+        || "History".to_string(),
+        |at| {
+            at.with_timezone(&chrono::Local)
+                .format("%b %-d")
+                .to_string()
+        },
+    )
 }
 
 /// `sessionItem`: the session's clock, else "Off air".
@@ -1175,10 +1190,25 @@ mod tests {
         assert_eq!(view.chip, SessionChip::History);
         assert!(view.alert.is_none());
         let session = view.cells.iter().find(|c| c.id == "session").unwrap();
+        assert_eq!(session.label, "Session");
         assert_eq!(session.value, "Nov 30");
         assert_eq!(
             session.details,
             vec![("Title".to_string(), "Friday stream".to_string())]
         );
+    }
+
+    /// `formatHistoryDate`: the day of a past session, "History" when unreadable.
+    #[test]
+    fn a_past_session_reads_as_its_day() {
+        let noon = "2026-11-28T12:00:00Z";
+        let expected = parse_time(noon)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%b %-d")
+            .to_string();
+        assert_eq!(history_date(noon), expected);
+        assert!(expected.starts_with("Nov 2"));
+        assert_eq!(history_date("not a time"), "History");
     }
 }

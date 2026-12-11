@@ -93,6 +93,8 @@ function findNode(tree, predicate) {
 }
 
 function descendants(rootPid) {
+  // Windows has no `ps -axo`; the app's own stop reaps its backend there.
+  if (process.platform === 'win32') return []
   let table = []
   try {
     table = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
@@ -130,7 +132,8 @@ const place = (name) => {
   }
   return target
 }
-const bins = { app: place('Videorc'), backend: place('videorc-backend') }
+const exe = process.platform === 'win32' ? '.exe' : ''
+const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
 const stateDir = mkdtempSync(join(tmpdir(), 'scene-stage-parity-state-'))
 const shotsDir = join(stateDir, 'shots')
 mkdirSync(shotsDir, { recursive: true })
@@ -245,7 +248,15 @@ try {
   await cmd('studio-put-setting', { key: 'onboardingCompletedVersion', value: 'creator-ux-v1' })
   await cmd('open-tab', { tab: 'studio' })
   await sleep(600)
-  await cmd('enable-synthetic-source', { settleMs: 250 })
+  // The switch is off while a session runs: the clips ring that starts at launch (Windows) is one, so it is disarmed
+  // for this run first, then the switch waits for the session to end.
+  await cmd('studio-replay-buffer', { armed: false })
+  await waitUntil(
+    () => cmd('enable-synthetic-source', { settleMs: 250 }),
+    'the test pattern on',
+    30_000,
+    500
+  )
   await cmd('select-camera-device', { settleMs: 250 })
   await cmd('main-window-focus')
 
@@ -324,53 +335,78 @@ try {
   await cmd('open-tab', { tab: 'studio' })
   await sleep(300)
 
-  // --- P532: Auto-open docked preview on page entry (macOS) & floating stays floating ---
-  let pState = await cmd('preview-window-state')
-  if (pState.open) {
-    await cmd('preview-toggle-open')
+  // P531 and P532 are macOS and Linux only: on Windows the Scene canvas is a diagram under its layout-only note (P530),
+  // with no docked preview inside it.
+  const nativeCanvas = process.platform !== 'win32'
+  if (nativeCanvas) {
+    // --- P532: Auto-open docked preview on page entry (macOS) & floating stays floating ---
+    let pState = await cmd('preview-window-state')
+    if (pState.open) {
+      await cmd('preview-toggle-open')
+    }
+    pState = await waitUntil(async () => {
+      const s = await cmd('preview-window-state')
+      return s.open === false ? s : null
+    }, 'preview closed on Studio')
+    await cmd('open-tab', { tab: 'layout' })
+    pState = await waitUntil(async () => {
+      const s = await cmd('preview-window-state')
+      return s.open === true && s.mode === 'docked' ? s : null
+    }, 'P532 auto-open docked preview on Scene entry')
+    record(
+      'P532',
+      'Auto-open docked preview on page entry',
+      `open=${pState.open} mode=${pState.mode}`
+    )
+
+    // Verify floating stays floating across page leave/enter.
+    await cmd('preview-window-open')
+    await waitUntil(async () => {
+      const s = await cmd('preview-window-state')
+      return s.open === true && s.mode === 'floating'
+    }, 'preview floating')
+    await cmd('open-tab', { tab: 'studio' })
+    await sleep(250)
+    await cmd('open-tab', { tab: 'layout' })
+    await sleep(350)
+    pState = await cmd('preview-window-state')
+    assert.equal(pState.mode, 'floating', 'floating preview must stay floating on Scene entry')
+    record('P532', 'Floating preview stays floating on Scene entry', `mode=${pState.mode}`)
+
+    // Dock preview back for live canvas (P531) and scroll stage into viewport.
+    await cmd('preview-window-close')
+    await cmd('ui-scroll', { dy: 450 })
+    await sleep(250)
+    const liveStage = await waitUntil(async () => {
+      const s = await stageState()
+      return s.live === true && s.canvas ? s : null
+    }, 'P531 live canvas docked')
+    record(
+      'P531',
+      'Live canvas docked in stage',
+      `live=${liveStage.live} canvas=${Math.round(liveStage.canvas.width)}x${Math.round(liveStage.canvas.height)}`
+    )
+  } else {
+    await cmd('open-tab', { tab: 'layout' })
+    await sleep(250)
+    // The gestures press inside the window: scroll until the whole canvas is in view.
+    const { bounds } = await cmd('main-window-state')
+    let diagram = null
+    for (let step = 0; step < 12; step++) {
+      diagram = await waitUntil(async () => {
+        const s = await stageState()
+        return s.canvas ? s : null
+      }, 'the Scene canvas')
+      const { y, height } = diagram.canvas
+      if (y >= 0 && y + height <= bounds.height - 16) break
+      await cmd('ui-scroll', { dy: y < 0 ? -150 : 150 })
+      await sleep(200)
+    }
+    console.log(`canvas ${JSON.stringify(diagram.canvas)} in a ${JSON.stringify(bounds)} window`)
+    console.log(
+      `SKIP [P531, P532] no docked preview on Windows (the canvas is a diagram, live=${diagram.live})`
+    )
   }
-  pState = await waitUntil(async () => {
-    const s = await cmd('preview-window-state')
-    return s.open === false ? s : null
-  }, 'preview closed on Studio')
-  await cmd('open-tab', { tab: 'layout' })
-  pState = await waitUntil(async () => {
-    const s = await cmd('preview-window-state')
-    return s.open === true && s.mode === 'docked' ? s : null
-  }, 'P532 auto-open docked preview on Scene entry')
-  record(
-    'P532',
-    'Auto-open docked preview on page entry',
-    `open=${pState.open} mode=${pState.mode}`
-  )
-
-  // Verify floating stays floating across page leave/enter.
-  await cmd('preview-window-open')
-  await waitUntil(async () => {
-    const s = await cmd('preview-window-state')
-    return s.open === true && s.mode === 'floating'
-  }, 'preview floating')
-  await cmd('open-tab', { tab: 'studio' })
-  await sleep(250)
-  await cmd('open-tab', { tab: 'layout' })
-  await sleep(350)
-  pState = await cmd('preview-window-state')
-  assert.equal(pState.mode, 'floating', 'floating preview must stay floating on Scene entry')
-  record('P532', 'Floating preview stays floating on Scene entry', `mode=${pState.mode}`)
-
-  // Dock preview back for live canvas (P531) and scroll stage into viewport.
-  await cmd('preview-window-close')
-  await cmd('ui-scroll', { dy: 450 })
-  await sleep(250)
-  const liveStage = await waitUntil(async () => {
-    const s = await stageState()
-    return s.live === true && s.canvas ? s : null
-  }, 'P531 live canvas docked')
-  record(
-    'P531',
-    'Live canvas docked in stage',
-    `live=${liveStage.live} canvas=${Math.round(liveStage.canvas.width)}x${Math.round(liveStage.canvas.height)}`
-  )
 
   // --- P538: "Make freeform" button after grabbing a preset-owned box ---
   await cmd('studio-scene-layout', {
@@ -734,21 +770,37 @@ try {
 
   // --- P518 & P519 (resize + Shift aspect resize) + P521 (Alt + edge crops Screen in Freeform) ---
   // Configure a real Screen source so source_croppable() === true in both stage and backend.
-  await cmd('studio-capture-configure', {
-    config: {
-      sources: {
-        screenId: 'display:smoke-stage',
-        screenName: 'Smoke Display',
-        testPattern: false
+  // Windows has no stand-in display: the backend only builds a Screen source for a display it can list, so the run
+  // picks the first real one (nothing is recorded or saved; the canvas is a diagram there).
+  if (process.platform === 'win32') {
+    await cmd('select-screen-device', { settleMs: 500 })
+  } else {
+    await cmd('studio-capture-configure', {
+      config: {
+        sources: {
+          screenId: 'display:smoke-stage',
+          screenName: 'Smoke Display',
+          testPattern: false
+        }
       }
-    }
-  })
+    })
+  }
+  const isScreen = (e) =>
+    !e.item &&
+    (process.platform === 'win32'
+      ? !['source:camera', 'source:test-pattern'].includes(e.id)
+      : e.label === 'Screen capture')
+  let lastScreenState = null
   st = await waitUntil(async () => {
     const s = await stageState()
-    const scr = s.entries.find((e) => !e.item && e.label === 'Screen capture')
+    lastScreenState = s
+    const scr = s.entries.find(isScreen)
     return scr ? s : null
-  }, 'Screen source in Freeform')
-  const screenId = st.entries.find((e) => !e.item && e.label === 'Screen capture').id
+  }, 'Screen source in Freeform').catch((error) => {
+    console.log(`stage entries: ${JSON.stringify(lastScreenState?.entries)}`)
+    throw error
+  })
+  const screenId = st.entries.find(isScreen).id
   await cmd('scene-stage-select', { id: screenId })
   st = await waitUntil(async () => {
     const s = await stageState()

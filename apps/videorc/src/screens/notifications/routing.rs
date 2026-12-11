@@ -142,6 +142,10 @@ impl Hub {
                 }
                 "replay.saved" => {
                     if let Ok(saved) = serde_json::from_value::<ReplaySavedEvent>(payload) {
+                        if !saved.path.is_empty() {
+                            self.clip_paths
+                                .insert(format!("clip:{}", saved.save_id), saved.path.clone());
+                        }
                         self.store.publish(
                             sources::work::clip_saved(
                                 &saved.save_id,

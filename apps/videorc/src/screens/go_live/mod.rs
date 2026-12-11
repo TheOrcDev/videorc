@@ -788,11 +788,13 @@ impl GoLiveDialog {
                     // label, the value.
                     .child(
                         StatusBadge::new(read_label)
+                            .id(SharedString::from(format!("go-live-read-{id}")))
                             .label("Read")
                             .tone(chat_tone(read_tone)),
                     )
                     .child(
                         StatusBadge::new(write_label)
+                            .id(SharedString::from(format!("go-live-send-{id}")))
                             .label("Send")
                             .tone(chat_tone(write_tone)),
                     ),
@@ -923,7 +925,10 @@ impl GoLiveDialog {
                                     .flex_1()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(copy::GO_LIVE_EXCLUDED_NOTE),
+                                    .child(static_text_with_id(
+                                        SharedString::from(format!("go-live-excluded-note-{id}")),
+                                        copy::GO_LIVE_EXCLUDED_NOTE,
+                                    )),
                             )
                             .child(
                                 Button::new(format!("go-live-include-{id}"))
@@ -941,6 +946,19 @@ impl GoLiveDialog {
         }
         list
     }
+}
+
+/// An alert's lines, one text node each (`whitespace-pre-line` in Electron).
+fn alert_lines(id: &str, lines: &[String]) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .children(lines.iter().enumerate().map(|(index, line)| {
+            static_text_with_id(
+                SharedString::from(format!("{id}-line-{index}")),
+                line.clone(),
+            )
+        }))
 }
 
 fn chat_tone(tone: &str) -> StatusTone {
@@ -1060,7 +1078,10 @@ impl Render for GoLiveDialog {
                     Alert::new("go-live-captions-blocked")
                         .variant(AlertVariant::Destructive)
                         .title(copy::CAPTIONS_CANT_START)
-                        .description(description.clone())
+                        .description(static_text_with_id(
+                            "go-live-captions-blocked-description",
+                            description.clone(),
+                        ))
                         .action(
                             Button::new("go-live-without-captions")
                                 .label(copy::GO_LIVE_WITHOUT_CAPTIONS)
@@ -1079,7 +1100,10 @@ impl Render for GoLiveDialog {
                     Alert::new("go-live-captions-skipped")
                         .variant(AlertVariant::Warning)
                         .title(copy::NO_CAPTIONS_THIS_TIME)
-                        .description(description.clone()),
+                        .description(static_text_with_id(
+                            "go-live-captions-skipped-description",
+                            description.clone(),
+                        )),
                 );
             }
             CaptionsStatus::Row { good, description } => {
@@ -1093,7 +1117,10 @@ impl Render for GoLiveDialog {
                             div()
                                 .type_scale(text::LABEL)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(copy::CAPTIONS),
+                                .child(static_text_with_id(
+                                    "go-live-captions-label",
+                                    copy::CAPTIONS,
+                                )),
                         )
                         .child(
                             Badge::new(if *good {
@@ -1111,7 +1138,10 @@ impl Render for GoLiveDialog {
                             div()
                                 .type_scale(text::META)
                                 .text_color(hsla(t.muted_foreground))
-                                .child(description.clone()),
+                                .child(static_text_with_id(
+                                    "go-live-captions-description",
+                                    description.clone(),
+                                )),
                         ),
                 );
             }
@@ -1150,7 +1180,7 @@ impl Render for GoLiveDialog {
                 Alert::new("go-live-fix")
                     .variant(AlertVariant::Destructive)
                     .title(copy::FIX_BEFORE_GOING_LIVE)
-                    .description(self.view.general_errors.join("\n")),
+                    .description(alert_lines("go-live-fix", &self.view.general_errors)),
             );
         }
         if !self.view.warnings.is_empty() {
@@ -1158,7 +1188,7 @@ impl Render for GoLiveDialog {
                 Alert::new("go-live-chat-limits")
                     .variant(AlertVariant::Warning)
                     .title(copy::CHAT_LIMITS)
-                    .description(self.view.warnings.join("\n")),
+                    .description(alert_lines("go-live-chat-limits", &self.view.warnings)),
             );
         }
         // Both orientations double the encodes and the upload: advice, never
@@ -1269,10 +1299,12 @@ impl Render for GoLiveDialog {
                 Alert::new("go-live-partial")
                     .variant(AlertVariant::Warning)
                     .title(copy::SOME_COULDNT_BE_SET_UP)
-                    .description(format!(
-                        "{}\n{}",
-                        lines.join("\n"),
-                        copy::ready_list(&partial.ready_labels.join(", "))
+                    .description(alert_lines(
+                        "go-live-partial",
+                        &lines
+                            .into_iter()
+                            .chain([copy::ready_list(&partial.ready_labels.join(", "))])
+                            .collect::<Vec<_>>(),
                     )),
             );
         }
@@ -1338,7 +1370,12 @@ impl Render for GoLiveDialog {
                     .disabled(!can_confirm)
                     .when(
                         !pending && self.gate_blocked && self.state.partial.is_none(),
-                        |b| b.tooltip(copy::GO_LIVE_BLOCKED_REASON),
+                        // The reason is the button's description too, so a
+                        // screen reader hears why it can't be pressed.
+                        |b| {
+                            b.tooltip(copy::GO_LIVE_BLOCKED_REASON)
+                                .accessibility_description(copy::GO_LIVE_BLOCKED_REASON)
+                        },
                     )
                     .on_click({
                         let entity = entity.clone();

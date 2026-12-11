@@ -76,6 +76,9 @@ pub struct Hub {
     quality: HashSet<String>,
     targets: BTreeMap<String, videorc_app_core::protocol::streaming::StreamTargetState>,
     legacy_actions: HashMap<(String, String), NoticeAction>,
+    /// A saved clip's file by its entry key (`clip:<saveId>`), for the
+    /// entry's Show in Explorer (`publishClipSaved`'s reveal).
+    clip_paths: HashMap<String, String>,
     microphone: Option<n::MicrophoneNotice>,
     last_session: Option<String>,
     busy: HashSet<String>,
@@ -149,6 +152,7 @@ impl Hub {
             quality: HashSet::new(),
             targets: BTreeMap::new(),
             legacy_actions: HashMap::new(),
+            clip_paths: HashMap::new(),
             microphone: None,
             last_session: None,
             busy: HashSet::new(),
@@ -214,6 +218,7 @@ impl Hub {
             .map(|e| e.key.clone())
             .collect();
         self.legacy_actions.retain(|(key, _), _| keys.contains(key));
+        self.clip_paths.retain(|key, _| keys.contains(key));
         self.clean_cut_reviews.retain(|key, _| keys.contains(key));
         if self.shown != self.store.snapshot() {
             self.shown = self.store.snapshot().to_vec();
@@ -421,6 +426,7 @@ impl Hub {
     }
     fn can_run(&self, key: &str, id: &str) -> bool {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
+            || (id == "reveal" && self.clip_paths.contains_key(key))
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
     }
@@ -458,6 +464,11 @@ impl Hub {
         }
         let kind = self.store.run_action(key, id, now())?.kind;
         match id {
+            "reveal" if self.clip_paths.contains_key(key) => {
+                if let Some(path) = self.clip_paths.get(key) {
+                    cx.reveal_path(std::path::Path::new(path));
+                }
+            }
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),

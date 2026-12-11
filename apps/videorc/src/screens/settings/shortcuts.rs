@@ -324,9 +324,9 @@ impl SettingsScreen {
             .type_scale(videorc_kit::tokens::text::META)
             .text_color(ink.muted)
             .child(ShortcutKeys::accelerator("Escape"))
-            .child("cancels,")
+            .child(videorc_kit::label::static_text("cancels,"))
             .child(ShortcutKeys::accelerator("Backspace"))
-            .child("clears.");
+            .child(videorc_kit::label::static_text("clears."));
         // App shortcuts: one labelled grouped list per group, compact rows
         // with their keys (`shortcutsByGroup`).
         let mut app = div().flex().flex_col().gap(px(12.));
@@ -354,9 +354,14 @@ impl SettingsScreen {
                 div().child(
                     PanelSection::new(s::GLOBAL_TITLE)
                         .title(s::GLOBAL_TITLE)
-                        .description(model.global_description)
-                        .children(model.unavailable)
-                        .children(self.shortcut.message.clone())
+                        .description_text(model.global_description)
+                        // Text nodes, so a screen reader hears why a key was refused.
+                        .children(model.unavailable.map(|words| {
+                            videorc_kit::label::static_text_with_id("shortcuts-unavailable", words)
+                        }))
+                        .children(self.shortcut.message.clone().map(|words| {
+                            videorc_kit::label::static_text_with_id("shortcuts-message", words)
+                        }))
                         .child(globals)
                         .child(scene_list)
                         .child(keys_hint)
@@ -367,7 +372,7 @@ impl SettingsScreen {
                 div().child(
                     PanelSection::new(s::APP_TITLE)
                         .title(s::APP_TITLE)
-                        .description(s::APP_DESCRIPTION)
+                        .description_text(s::APP_DESCRIPTION)
                         .last(true)
                         .child(app),
                 ),

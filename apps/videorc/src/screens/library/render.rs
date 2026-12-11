@@ -546,7 +546,10 @@ impl Render for LibraryScreen {
                     .child(
                         div()
                             .text_color(muted)
-                            .child(format!("{} selected", view.selected_count)),
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-selected-count",
+                                format!("{} selected", view.selected_count),
+                            )),
                     )
                     .child(
                         Button::new("library-delete-selected")
@@ -566,7 +569,9 @@ impl Render for LibraryScreen {
                             .on_click(cx.listener(|this, _, _, cx| this.select_all(false, cx))),
                     )
                     .children(view.bulk_hold.map(|reason| {
-                        div().type_scale(text::META).text_color(muted).child(reason)
+                        div().type_scale(text::META).text_color(muted).child(
+                            videorc_kit::label::static_text_with_id("library-bulk-hold", reason),
+                        )
                     })),
             );
         }
@@ -687,12 +692,42 @@ impl Render for LibraryScreen {
                     actions_width,
                     [
                         select_all.into_any_element(),
-                        div().child(copy::COLUMN_NAME).into_any_element(),
-                        div().child(copy::COLUMN_SCENE).into_any_element(),
-                        div().child(copy::COLUMN_DURATION).into_any_element(),
-                        div().child(copy::COLUMN_SIZE).into_any_element(),
-                        div().child(copy::COLUMN_FILE).into_any_element(),
-                        div().child(copy::COLUMN_ACTIONS).into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-name",
+                                copy::COLUMN_NAME,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-scene",
+                                copy::COLUMN_SCENE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-duration",
+                                copy::COLUMN_DURATION,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-size",
+                                copy::COLUMN_SIZE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-file",
+                                copy::COLUMN_FILE,
+                            ))
+                            .into_any_element(),
+                        div()
+                            .child(videorc_kit::label::static_text_with_id(
+                                "library-column-actions",
+                                copy::COLUMN_ACTIONS,
+                            ))
+                            .into_any_element(),
                     ],
                 ));
             let focused = self.focus.is_focused(window);
@@ -728,7 +763,9 @@ impl Render for LibraryScreen {
                     .border_color(hsla(t.border))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(div().children(view.footer.clone()))
+                    .child(div().children(view.footer.clone().map(|footer| {
+                        videorc_kit::label::static_text_with_id("library-footer", footer)
+                    })))
                     .children(view.load_more.map(|label| {
                         Button::new("library-load-more")
                             .variant(ButtonVariant::Outline)
@@ -893,7 +930,10 @@ impl LibraryScreen {
                             .truncate()
                             .type_scale(text::META)
                             .text_color(muted)
-                            .child(row.meta.clone()),
+                            .child(videorc_kit::label::static_text_with_id(
+                                SharedString::from(format!("meta-{id}")),
+                                row.meta.clone(),
+                            )),
                     ),
             );
         let scene = div().flex().children(
@@ -901,7 +941,16 @@ impl LibraryScreen {
                 .as_ref()
                 .map(|scene| Badge::new(scene.text.clone()).variant(BadgeVariant::Outline)),
         );
-        let meta = |words: String| div().type_scale(text::META).text_color(muted).child(words);
+        // The row's words are nodes of their own: a bare string is drawn but
+        // never reaches the accessibility tree.
+        let meta = |key: &str, words: String| {
+            div().type_scale(text::META).text_color(muted).child(
+                videorc_kit::label::static_text_with_id(
+                    SharedString::from(format!("{key}-{id}")),
+                    words,
+                ),
+            )
+        };
         let file = match &row.file {
             p::FileCell::None => div().into_any_element(),
             p::FileCell::Live { label, tone, pulse } => {
@@ -1036,8 +1085,12 @@ impl LibraryScreen {
                     selection.into_any_element(),
                     name.into_any_element(),
                     scene.into_any_element(),
-                    meta(row.duration.clone()).tabular_nums().into_any_element(),
-                    meta(row.size.clone()).tabular_nums().into_any_element(),
+                    meta("duration", row.duration.clone())
+                        .tabular_nums()
+                        .into_any_element(),
+                    meta("size", row.size.clone())
+                        .tabular_nums()
+                        .into_any_element(),
                     file,
                     actions.into_any_element(),
                 ],

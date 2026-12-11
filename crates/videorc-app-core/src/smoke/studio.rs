@@ -1638,6 +1638,33 @@ impl StudioSmoke {
             }
         }
 
+        // The Go Live panel's "Stream settings" row without a Go Live press:
+        // `"ready"` (Checked), `{ "failed": "<why>" }` (Couldn't check, with
+        // Retry) or `null` (Not checked yet).
+        if let Some(value) = params.get("outputCheck") {
+            seed.output_check = Some(match value {
+                Value::Null => crate::livestream::ready::Topology::NotRequested,
+                Value::String(word) if word == "ready" => {
+                    crate::livestream::ready::Topology::Ready {
+                        key: String::new(),
+                        result: Value::Null,
+                    }
+                }
+                Value::Object(map) if map.get("failed").and_then(Value::as_str).is_some() => {
+                    crate::livestream::ready::Topology::Failed {
+                        key: String::new(),
+                        message: map["failed"].as_str().unwrap_or_default().to_string(),
+                    }
+                }
+                _ => {
+                    return Err(
+                        "studio-destinations-parity-seed outputCheck must be \"ready\", { failed } or null."
+                            .into(),
+                    );
+                }
+            });
+        }
+
         if let Some(value) = params.get("livestreamingLocked") {
             if value.is_null() {
                 seed.livestreaming_locked = Some(None);

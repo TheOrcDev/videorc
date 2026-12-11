@@ -472,10 +472,12 @@ fn auto_section(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(t.foreground))
-                .child(status.label),
+                .child(videorc_kit::label::static_text(status.label)),
         );
     if let Some(reason) = status.reason {
-        line = line.child(div().child("·")).child(div().child(reason));
+        line = line
+            .child(div().child("·"))
+            .child(div().child(videorc_kit::label::static_text(reason)));
     }
     if status.allow_cloud_ai {
         let entity = entity.clone();
@@ -516,7 +518,7 @@ fn auto_section(
         );
     let mut section = PanelSection::new("sidekick-clean-cut")
         .title(CLEAN_CUT_TITLE)
-        .description(CLEAN_CUT_DESCRIPTION)
+        .description_text(CLEAN_CUT_DESCRIPTION)
         .child(field);
     let minutes_left = card
         .signed_in
@@ -538,13 +540,13 @@ fn recordings_section(
     let state = card.state;
     let section = PanelSection::new("sidekick-clean-cut-recordings")
         .title(RECORDINGS)
-        .description(view::RECORDINGS_DESCRIPTION);
+        .description_text(view::RECORDINGS_DESCRIPTION);
     let Some(selected) = state.selected() else {
         return section.child(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(CLEAN_CUT_NO_RECORDINGS),
+                .child(videorc_kit::label::static_text(CLEAN_CUT_NO_RECORDINGS)),
         );
     };
     let chosen = selected_recording(card, selected, t, cx);
@@ -602,12 +604,9 @@ fn recording_list(
         );
     }
     if rows.is_empty() {
-        list = list.child(
-            div()
-                .type_scale(text::META)
-                .text_color(muted)
-                .child(view::no_recordings_match(&query)),
-        );
+        list = list.child(div().type_scale(text::META).text_color(muted).child(
+            videorc_kit::label::static_text(view::no_recordings_match(&query)),
+        ));
     } else {
         let mut group = GroupedList::new();
         let mut chosen = Some(chosen);
@@ -859,7 +858,9 @@ fn selected_recording(
             .description(
                 div()
                     .type_scale(text::META)
-                    .child(status.detail.clone().unwrap_or_default()),
+                    .child(videorc_kit::label::static_text(
+                        status.detail.clone().unwrap_or_default(),
+                    )),
             )
             .action(actions)
             .into_any_element()
@@ -1014,7 +1015,7 @@ fn consent_dialog(
             div()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(format!("• {line}")),
+                .child(videorc_kit::label::static_text(format!("• {line}"))),
         );
     }
     Dialog::new(
@@ -1033,7 +1034,7 @@ fn consent_dialog(
                 div()
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(CLEAN_CUT_CONSENT_ALSO),
+                    .child(videorc_kit::label::static_text(CLEAN_CUT_CONSENT_ALSO)),
             )
             .child(uses),
     )
@@ -1041,7 +1042,7 @@ fn consent_dialog(
         div()
             .type_scale(text::META)
             .text_color(muted)
-            .child(CLOUD_AI_KEEPS),
+            .child(videorc_kit::label::static_text(CLOUD_AI_KEEPS)),
     )
     .footer(
         Button::new("clean-cut-consent-not-now")

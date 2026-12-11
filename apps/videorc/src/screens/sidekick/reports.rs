@@ -745,6 +745,10 @@ fn stream_line(view: &ShownReport, t: &'static Theme) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap(px(4.))
+                // The tooltip's words for screen readers too ("Twitch: 60
+                // messages"), not just the mark's platform name.
+                .role(gpui::Role::Group)
+                .aria_label(SharedString::from(entry.label.clone()))
                 .tooltip(tooltip(entry.label.clone()))
                 .child(platform_mark(entry.platform))
                 // One platform's count is the total already said.

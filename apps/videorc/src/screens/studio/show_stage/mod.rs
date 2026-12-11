@@ -92,6 +92,8 @@ const CLOSING: &str = "Closing…";
 const CANCEL: &str = "Cancel";
 const ROOM_VIEW: &str = "Room view";
 const ROOM_LABEL: &str = "Room";
+const PLATE_MUTED: &str = "Muted";
+const PLATE_TALKING: &str = "Talking";
 const ROOM_TOOLTIP: &str = "What you and your guests see in the room now. Viewers see the Program.";
 const NOBODY_ON_STAGE: &str = "Nobody is on stage.";
 const JOINING: &str = "Joining the room…";
@@ -686,6 +688,7 @@ impl ShowStage {
             .rounded(px(radius::PANEL))
             .bg(hsla(t.video_ground))
             .aspect_ratio(STAGE_CANVAS.width as f32 / STAGE_CANVAS.height as f32)
+            .role(Role::Group)
             .aria_label(ROOM_VIEW);
 
         for tile in &tiles {
@@ -712,7 +715,10 @@ impl ShowStage {
                     .bg(hsla(with_alpha(t.video_ground, 0.8)))
                     .type_scale(text::META)
                     .text_color(fg)
-                    .child(ROOM_LABEL)
+                    .child(static_text_with_id(
+                        "show-stage-room-label-text",
+                        ROOM_LABEL,
+                    ))
                     .tooltip(tooltip(ROOM_TOOLTIP)),
             ),
         );
@@ -932,15 +938,29 @@ impl ShowStage {
                         person.is_some_and(|p| p.speaking).then_some(false)
                     }
                 });
+            // The mark carries its word for a screen reader (Electron's
+            // plate reads "Muted" / "Talking").
             let mark = voice.map(|muted| {
                 if muted {
-                    icon(IconName::WaveformSlash, 12., muted_fg).into_any_element()
+                    div()
+                        .id(SharedString::from(format!("plate-muted-{}", tile.identity)))
+                        .flex_none()
+                        .role(Role::Image)
+                        .aria_label(PLATE_MUTED)
+                        .child(icon(IconName::WaveformSlash, 12., muted_fg))
+                        .into_any_element()
                 } else {
                     div()
+                        .id(SharedString::from(format!(
+                            "plate-talking-{}",
+                            tile.identity
+                        )))
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
                         .bg(hsla(t.success))
+                        .role(Role::Image)
+                        .aria_label(PLATE_TALKING)
                         .into_any_element()
                 }
             });
@@ -968,7 +988,10 @@ impl ShowStage {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(fg)
                             .children(mark)
-                            .child(div().min_w_0().truncate().child(name)),
+                            .child(div().min_w_0().truncate().child(static_text_with_id(
+                                SharedString::from(format!("plate-name-{}", tile.identity)),
+                                name,
+                            ))),
                     ),
             );
         }
@@ -1288,7 +1311,10 @@ impl ShowStage {
                                     .min_w_0()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(guests::NOBODY_BACKSTAGE),
+                                    .child(static_text_with_id(
+                                        "show-stage-backstage-empty-text",
+                                        guests::NOBODY_BACKSTAGE,
+                                    )),
                             )
                             .child(
                                 Button::new("show-stage-invite-link")
@@ -1542,11 +1568,14 @@ impl ShowStage {
                         .justify_center()
                         .type_scale(text::META)
                         .text_color(muted)
-                        .child(if talk.live || talk.recording {
-                            WAITING_PROGRAM
-                        } else {
-                            PROGRAM_MONITOR_EMPTY
-                        })
+                        .child(static_text_with_id(
+                            "show-stage-program-waiting",
+                            if talk.live || talk.recording {
+                                WAITING_PROGRAM
+                            } else {
+                                PROGRAM_MONITOR_EMPTY
+                            },
+                        ))
                         .into_any_element()
                 }
             }
@@ -1558,7 +1587,10 @@ impl ShowStage {
                 .justify_center()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(PROGRAM_MONITOR_EMPTY)
+                .child(static_text_with_id(
+                    "show-stage-program-empty",
+                    PROGRAM_MONITOR_EMPTY,
+                ))
                 .into_any_element(),
             ProgramMonitorView::Stage(StageMonitorState::Waiting) => div()
                 .absolute()
@@ -1568,7 +1600,10 @@ impl ShowStage {
                 .justify_center()
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(WAITING_PROGRAM)
+                .child(static_text_with_id(
+                    "show-stage-program-waiting",
+                    WAITING_PROGRAM,
+                ))
                 .into_any_element(),
             ProgramMonitorView::Stage(StageMonitorState::Shown) => {
                 // Managed preview: the program page's confirmed projection
@@ -1870,7 +1905,9 @@ impl Render for ShowStage {
                     .id("preview-replaced-by-show-stage")
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(PREVIEW_REPLACED_BY_SHOW_STAGE),
+                    .child(videorc_kit::label::static_text(
+                        PREVIEW_REPLACED_BY_SHOW_STAGE,
+                    )),
             )
             .action(close_btn)
             .child(self.well(t, cx));

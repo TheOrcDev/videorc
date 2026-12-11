@@ -1133,7 +1133,6 @@ impl Preview {
     }
 
     /// Turns Keep on top on or off: saved, and applied to the open window.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub fn set_keep_on_top(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             frame.set_always_on_top(on);

@@ -20,6 +20,7 @@ use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::Input;
 use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem, KebabReveal};
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::media_card::MediaCard;
 use videorc_kit::page::Gallery;
 use videorc_kit::panel_section::PanelSection;
@@ -137,7 +138,12 @@ pub fn render_library(
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
                 .child(Spinner::new("avatar-library-busy").size(14.))
-                .child(div().min_w(px(0.)).truncate().child(line)),
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(static_text_with_id("avatar-library-busy-line", line)),
+                ),
         );
     }
 
@@ -186,7 +192,7 @@ pub fn render_library(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(words::LIBRARY_SIGNED_OUT),
+                        .child(static_text(words::LIBRARY_SIGNED_OUT)),
                 )
                 .child(
                     Button::new("avatar-library-sign-in")
@@ -214,14 +220,14 @@ pub fn render_library(
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(words::LIBRARY_UNAVAILABLE)
+                    .child(static_text(words::LIBRARY_UNAVAILABLE))
                     .into_any_element(),
             ),
             Some(cards) if cards.is_empty() => Some(
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.subtle))
-                    .child(words::LIBRARY_EMPTY_MINE)
+                    .child(static_text(words::LIBRARY_EMPTY_MINE))
                     .into_any_element(),
             ),
             Some(cards) => {
@@ -277,7 +283,7 @@ fn group(label: &'static str, body: AnyElement, t: &Theme) -> impl IntoElement {
                 .type_scale(text::LABEL)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(hsla(t.subtle))
-                .child(label),
+                .child(static_text(label)),
         )
         .child(body)
 }
@@ -338,7 +344,10 @@ fn card_element(
             .line_height(px(20.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(hsla(t.foreground))
-            .child(card.name.clone()),
+            .child(static_text_with_id(
+                SharedString::from(format!("avatar-card-{key}/name")),
+                card.name.clone(),
+            )),
     );
     if alive_tag && card.alive {
         title = title.child(Badge::new(words::LIBRARY_ALIVE).variant(BadgeVariant::Outline));
@@ -364,7 +373,10 @@ fn card_element(
                 .min_h(px(32.))
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(card.subtitle.clone()),
+                .child(static_text_with_id(
+                    SharedString::from(format!("avatar-card-{key}/subtitle")),
+                    card.subtitle.clone(),
+                )),
         );
     }
     if let Some(detail) = card.detail() {
@@ -374,7 +386,10 @@ fn card_element(
                 .text_ellipsis()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(detail.to_string()),
+                .child(static_text_with_id(
+                    SharedString::from(format!("avatar-card-{key}/detail")),
+                    detail.to_string(),
+                )),
         );
     }
 
@@ -504,13 +519,13 @@ pub fn edit_dialog(
             .text_size(px(14.))
             .line_height(px(20.))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .child(label)
+            .child(static_text(label))
     };
     let help = |line: SharedString| {
         div()
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
-            .child(line)
+            .child(static_text(line))
     };
 
     let mut body = div().flex().flex_col().gap(px(20.));

@@ -442,7 +442,9 @@ impl RenderOnce for SegmentedControl {
                 let value = option.value.clone();
                 let already = self.value.clone();
                 let radio_id = SharedString::from(format!("{key}/{index}"));
-                let tip = option.tooltip.clone();
+                // A disabled option takes no pointer (`disabled:pointer-events-none`):
+                // its own tooltip stays away, so a reason around the control shows.
+                let tip = option.tooltip.clone().filter(|_| on);
                 let tabular = option.tabular_nums;
                 let body = option.child.unwrap_or_else(|| {
                     if tabular {
@@ -584,20 +586,22 @@ impl RenderOnce for SegmentedControl {
             track = track.aria_label(label);
         }
 
-        let show_reason = group_disabled && self.disabled_reason.is_some();
-        if !show_reason {
+        let reason = self.disabled_reason.filter(|_| group_disabled);
+        let Some(reason) = reason else {
             return track.into_any_element();
-        }
+        };
+        // The reason is the group's description and words in the tree, so a
+        // screen reader says why the choices are off.
         div()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(track)
+            .child(track.aria_description(reason.clone()))
             .child(
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(self.disabled_reason.unwrap_or_default()),
+                    .child(crate::label::static_text(reason)),
             )
             .into_any_element()
     }

@@ -1772,7 +1772,7 @@ impl Render for StreamManager {
                         let hidden = self.screen_hidden;
                         let history_stats = self.history.as_ref().map(|(title, started)| {
                             let mut stats = self.stats.clone();
-                            stats.apply_history(title, started);
+                            stats.apply_history(title, &super::stats::history_date(started));
                             stats
                         });
                         let stats = history_stats.as_ref().unwrap_or(&self.stats);

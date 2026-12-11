@@ -150,7 +150,7 @@ fn field_label(label: SharedString, t: &Theme) -> gpui::Div {
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(t.foreground))
-        .child(label)
+        .child(videorc_kit::label::static_text(label))
 }
 
 /// `FieldDescription`: 12 px secondary text at `leading-normal` (18 px), so
@@ -161,7 +161,8 @@ pub(crate) fn field_description(description: impl Into<SharedString>, t: &Theme)
         .text_size(px(12.))
         .line_height(px(18.))
         .text_color(hsla(t.muted_foreground))
-        .child(description)
+        // A text node, so a screen reader reads it with its field.
+        .child(videorc_kit::label::static_text(description))
 }
 
 /// A Field's words beside its control: `FieldLabel` over a

@@ -10,7 +10,7 @@ use videorc_app_core::editor::inspector::copy as inspector_copy;
 use videorc_app_core::nav::PageId;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
-use videorc_kit::label::Label;
+use videorc_kit::label::{Label, static_text};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::settings_row::SettingsRow;
@@ -193,7 +193,7 @@ impl ScenePage {
                     .gap(px(4.))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(hint)
+                    .child(static_text(hint))
                     .when(door, |line| {
                         line.child(
                             Button::new("scene-layout-open-sources")
@@ -227,7 +227,12 @@ impl ScenePage {
                             .gap(px(2.))
                             .min_w_0()
                             .child(Label::new(copy::SCREEN))
-                            .child(div().type_scale(text::META).text_color(muted).child(line)),
+                            .child(
+                                div()
+                                    .type_scale(text::META)
+                                    .text_color(muted)
+                                    .child(static_text(line)),
+                            ),
                     )
                     .child(
                         SegmentedControl::new("scene-screen-framing-control")

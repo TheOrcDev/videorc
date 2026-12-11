@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use crate::{
+    a11y_disabled::A11yDisabledExt,
     icon::{IconName, icon},
     motion::{floating, presence},
     popover::popup_glass,
@@ -633,7 +634,12 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(hsla(t.muted_foreground))
-                    .child(label.clone())
+                    // A text node, so a screen reader reads it (the reason
+                    // under a locked item, as Electron's `<p>`).
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{key}/row/{index}/label")),
+                        label.clone(),
+                    ))
                     .into_any_element(),
             ),
             Entry::Header(header) => rows.push(
@@ -659,7 +665,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .line_height(px(20.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(header.title.clone()),
+                                    .child(crate::label::static_text_with_id(
+                                        SharedString::from(format!("{key}/row/{index}/title")),
+                                        header.title.clone(),
+                                    )),
                             ),
                     )
                     .children(
@@ -704,7 +713,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
-                        .when_some(reason, |row, reason| row.tooltip(tooltip(reason)))
+                        .when_some(reason, |row, reason| {
+                            row.aria_description(reason.clone())
+                                .tooltip(tooltip(reason))
+                        })
                         .children(item.icon.as_ref().map(|icon| icon(text)))
                         .child(item.label.clone())
                         .children(item.end.as_ref().map(|end| {
@@ -723,6 +735,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 .text_color(hsla(shortcut_color))
                                 .child(shortcut.keys())
                         }))
+                        // Radix's `aria-disabled` on a disabled item.
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }
@@ -772,6 +786,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .child(icon(IconName::Check, 16.0, text)),
                             )
                         })
+                        .a11y_disabled(disabled)
                         .into_any_element(),
                 );
             }

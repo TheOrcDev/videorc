@@ -68,22 +68,26 @@ impl DestinationsPanel {
         };
         let enabled = view.enabled;
         let disabled = view.disabled;
+        // Words go in as text nodes (`description_balanced`), so the hours
+        // and the test's result reach screen readers (P778, P779).
+        let mut stream_row = SettingsRow::new("cloud-stream-through", STREAM_THROUGH_LABEL);
+        if let Some(lines) = switch_desc {
+            stream_row = stream_row.description_balanced(lines);
+        }
         section = section.child(
             SettingsGroup::new().row(
-                SettingsRow::new("cloud-stream-through", STREAM_THROUGH_LABEL)
-                    .description(switch_desc.unwrap_or_default())
-                    .child(
-                        Switch::new("cloud-enabled")
-                            .accessibility_label(STREAM_THROUGH_LABEL)
-                            .checked(enabled)
-                            .disabled(disabled)
-                            .on_change({
-                                let entity = entity.clone();
-                                move |value, _, cx| {
-                                    entity.update(cx, |this, _| this.set_cloud_enabled(value));
-                                }
-                            }),
-                    ),
+                stream_row.child(
+                    Switch::new("cloud-enabled")
+                        .accessibility_label(STREAM_THROUGH_LABEL)
+                        .checked(enabled)
+                        .disabled(disabled)
+                        .on_change({
+                            let entity = entity.clone();
+                            move |value, _, cx| {
+                                entity.update(cx, |this, _| this.set_cloud_enabled(value));
+                            }
+                        }),
+                ),
             ),
         );
 
@@ -95,9 +99,11 @@ impl DestinationsPanel {
             .unwrap_or_default();
         let test_blocked = view.test_blocked;
         let test_running = view.test_running;
-        let mut test_row = SettingsRow::new("cloud-test", TEST_LABEL).description(test_desc);
+        let mut test_row = SettingsRow::new("cloud-test", TEST_LABEL);
         if let Some(reason) = test_blocked {
-            test_row = test_row.description(reason);
+            test_row = test_row.description_balanced(reason);
+        } else if !test_desc.is_empty() {
+            test_row = test_row.description_balanced(test_desc);
         }
         section = section.child(
             SettingsGroup::new().row(
@@ -141,7 +147,7 @@ impl DestinationsPanel {
                 SettingsGroup::new()
                     .row(
                         SettingsRow::new("cloud-hold-image", HOLD_IMAGE_LABEL)
-                            .description(HOLD_IMAGE_DESCRIPTION)
+                            .description_balanced(HOLD_IMAGE_DESCRIPTION)
                             .child(image_select),
                     )
                     .row({
@@ -165,7 +171,7 @@ impl DestinationsPanel {
                             max_select = max_select.option(seconds.to_string(), label.clone());
                         }
                         SettingsRow::new("cloud-hold-max", HOLD_MAX_LABEL)
-                            .description(HOLD_MAX_DESCRIPTION)
+                            .description_balanced(HOLD_MAX_DESCRIPTION)
                             .child(max_select)
                     }),
             );
