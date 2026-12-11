@@ -208,6 +208,8 @@ const CANCEL = [
   { key: 'Escape', wait: 300 }
 ]
 const REVIEW = { click: { name: 'Review', role: 'button' }, wait: 2500 }
+// A drag from the second "we" to "tiny" selects four words for Cut selection.
+const SELECT_WORDS = { drag: { from: { name: 'we', index: 1 }, to: { name: 'tiny' } }, wait: 600 }
 // Out of the review; an unsaved draft asks first and keeps editing, then the change is left unsaved in the draft.
 const LEAVE_REVIEW = [
   { click: { name: 'Keep editing', role: 'button' }, opt: true, wait: 400 },
@@ -310,6 +312,21 @@ export const SCENARIOS = [
       { click: { name: 'Ums', role: 'button' }, wait: 700 },
       { click: { name: 'Undo', role: 'button' }, wait: 700 }
     ],
+    LEAVE_REVIEW
+  ),
+  // P1244: a drag over four words ("we build a tiny", 4.5–5.9 s, in no cut) selects them: Cut selection comes on.
+  scenario('cc-review-selected', [...answer(base()), REVIEW, SELECT_WORDS], LEAVE_REVIEW),
+  // P1244: Backspace cuts the selection into the draft: Undo comes on.
+  scenario(
+    'cc-review-cut-key',
+    [...answer(base()), REVIEW, SELECT_WORDS, { key: 'Backspace', wait: 700 }],
+    LEAVE_REVIEW
+  ),
+  // P1247: from the review's body, ↓ selects the first cut and Enter keeps it (the draft changes: Undo comes on). Space
+  // (play) is never pressed, and ← → seek a player with nothing to play.
+  scenario(
+    'cc-review-step-enter',
+    [...answer(base()), REVIEW, { key: 'ArrowDown', wait: 500 }, { key: 'Enter', wait: 700 }],
     LEAVE_REVIEW
   ),
   // P1252: a failed cut's review offers Retry.
@@ -455,7 +472,27 @@ export const ROWS = [
   text('P1242', 'Review "Kind of cut"', R, '^Kind of cut$', 'radio-group'),
   text('P1243', '"What plays"', R, '^What plays$', 'radio-group'),
   control('P1243', '"Preview the cut"', R, '^Preview the cut$', 'radio-button'),
-  control('P1244', '"Cut selection"', R, '^Cut selection$', 'button'),
+  control(
+    'P1244',
+    '"Cut selection" (words selected)',
+    ['cc-review-selected'],
+    '^Cut selection$',
+    'button'
+  ),
+  control(
+    'P1244',
+    'Backspace cuts the selection (Undo comes on)',
+    ['cc-review-cut-key'],
+    '^Undo$',
+    'button'
+  ),
+  control(
+    'P1247',
+    '↓ then Enter keeps the first cut (Undo comes on)',
+    ['cc-review-step-enter'],
+    '^Undo$',
+    'button'
+  ),
   control('P1245', '"Undo"', ['cc-review-edited'], '^Undo$', 'button'),
   control('P1245', '"Redo"', ['cc-review-undone'], '^Redo$', 'button'),
   control('P1246', '"Follow playback"', R, '^Follow playback$', 'switch'),
