@@ -47,8 +47,9 @@ use videorc_protocol::{PreviewCpuRing, PreviewSurfaceBacking};
 
 use crate::feed::{Telemetry, TextureFrame, TextureSink};
 
-/// The fallback wait for a presenter that has already missed its deadline.
-#[cfg(target_os = "linux")]
+/// The fallback wait for a presenter that has already missed its deadline;
+/// on macOS and Windows, also the longest sleep on the ring's wake before the
+/// thread looks at its orders again (see [`FrameWait`]).
 const FRAME_WAIT: Duration = Duration::from_millis(250);
 /// How long the UI may take to bind a frame (the macOS route's deadline).
 const BIND_DEADLINE: Duration = Duration::from_millis(250);
@@ -62,9 +63,35 @@ const TEXTURE_POOL: usize = 3;
 /// A ring handed over twice (the status had not moved on yet): a short wait
 /// before asking again.
 const REOPEN_SPACING: Duration = Duration::from_millis(100);
-/// Ring publication is cross-process. While a sink is active, sample the
-/// header on this cadence and let local control orders interrupt the wait.
+/// Ring publication is cross-process. While a sink is active on Linux,
+/// sample the header on this cadence and let local control orders interrupt
+/// the wait.
 const FRAME_POLL: Duration = Duration::from_millis(4);
+
+/// How the reader waits for the next frame while a sink is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameWait {
+    /// Linux (#3016): sample the ring's header every so often on the orders'
+    /// condvar, so a kick or a new order interrupts the wait at once.
+    PollHeader(Duration),
+    /// macOS and Windows (as before #3016): sleep on the ring's own wake
+    /// (`RingReader::wait_newer`: the Windows event, the macOS wake word) for
+    /// up to this long, then look at the orders. No fixed-rate wakeups while
+    /// the program is idle, and a published frame is picked up at once.
+    RingWake(Duration),
+}
+
+/// The frame wait for a target: the header poll is Linux's only.
+const fn frame_wait_for(linux: bool) -> FrameWait {
+    if linux {
+        FrameWait::PollHeader(FRAME_POLL)
+    } else {
+        FrameWait::RingWake(FRAME_WAIT)
+    }
+}
+
+/// This build's frame wait.
+const FRAME_WAIT_MODE: FrameWait = frame_wait_for(cfg!(target_os = "linux"));
 
 /// What became of a frame handed to the Linux presenter.
 #[cfg(target_os = "linux")]
@@ -192,7 +219,7 @@ impl Control {
         ring_order: u64,
         sinks_order: u64,
         has_sink: bool,
-        frame_poll: Duration,
+        frame_wait: FrameWait,
     ) -> Wait {
         self.wait_for_frame_with_hook(
             reader,
@@ -200,7 +227,7 @@ impl Control {
             ring_order,
             sinks_order,
             has_sink,
-            frame_poll,
+            frame_wait,
             || {},
         )
     }
@@ -213,7 +240,7 @@ impl Control {
         ring_order: u64,
         sinks_order: u64,
         has_sink: bool,
-        frame_poll: Duration,
+        frame_wait: FrameWait,
         mut before_wait: impl FnMut(),
     ) -> Wait {
         let mut orders = self.orders();
@@ -229,19 +256,30 @@ impl Control {
                 orders.kick = false;
                 return Wait::NewFrame(latest);
             }
-            // Invoked while holding `orders` right before the condvar wait so
-            // tests can prove a subsequent `kick()` acquires the lock only
-            // after this thread enters `wait_timeout`.
+            // Invoked while holding `orders` right before the wait so tests
+            // can prove a subsequent `kick()` (or publish) lands only after
+            // this thread is about to wait.
             before_wait();
-            orders = if has_sink {
-                self.changed
-                    .wait_timeout(orders, frame_poll)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .0
-            } else {
-                self.changed
+            orders = match (has_sink, frame_wait) {
+                (false, _) => self
+                    .changed
                     .wait(orders)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                (true, FrameWait::PollHeader(poll)) => {
+                    self.changed
+                        .wait_timeout(orders, poll)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+                (true, FrameWait::RingWake(timeout)) => {
+                    // The orders are free while this sleeps on the ring's
+                    // wake; a kick or a new order is read when it returns.
+                    drop(orders);
+                    if reader.wait_newer(last_id, timeout) == Wait::Retired {
+                        return Wait::Retired;
+                    }
+                    self.orders()
+                }
             };
         }
     }
@@ -614,7 +652,7 @@ impl Reader {
                 order,
                 self.sinks_order,
                 !self.sinks.is_empty(),
-                FRAME_POLL,
+                FRAME_WAIT_MODE,
             ) {
                 Wait::Retired => return PresentExit::Retired,
                 Wait::Timeout => continue,
@@ -1039,7 +1077,7 @@ mod tests {
                 0,
                 0,
                 true,
-                Duration::from_secs(5),
+                FrameWait::PollHeader(Duration::from_secs(5)),
                 || {
                     if let Some(tx) = waiting.take() {
                         let _ = tx.send(());
@@ -1058,6 +1096,94 @@ mod tests {
             replayed.recv_timeout(Duration::from_millis(500)).unwrap(),
             Wait::NewFrame(frame_id)
         );
+    }
+
+    /// #3016 follow-up: only Linux polls the ring's header every 4 ms;
+    /// macOS and Windows sleep on the ring's wake as before.
+    #[test]
+    fn only_linux_polls_the_ring_header() {
+        assert_eq!(
+            frame_wait_for(true),
+            FrameWait::PollHeader(Duration::from_millis(4))
+        );
+        assert_eq!(frame_wait_for(false), FrameWait::RingWake(FRAME_WAIT));
+        assert_eq!(
+            FRAME_WAIT_MODE,
+            if cfg!(target_os = "linux") {
+                FrameWait::PollHeader(FRAME_POLL)
+            } else {
+                FrameWait::RingWake(FRAME_WAIT)
+            }
+        );
+    }
+
+    /// Runs one `RingWake` frame wait on its own thread, after a first frame
+    /// was published and seen; `on_wait` runs once the thread is about to
+    /// sleep. Returns what the wait ended with, the first frame's id, and how
+    /// long the wait took after `on_wait` started.
+    fn ring_wake_wait(
+        generation: u64,
+        ring_timeout: Duration,
+        on_wait: impl FnOnce(&mut videorc_preview_ring::RingWriter, &CpuFrameSource),
+    ) -> (Wait, u64, Duration) {
+        use videorc_preview_ring::RingWriter;
+
+        // Each test its own generation: the macOS ring is named by pid and
+        // generation, so tests running side by side must not share one.
+        let mut writer = RingWriter::create(generation, 2, 2, 4).expect("ring");
+        let first = writer.begin().unwrap().publish(1, 0);
+        let handle = writer.handle().clone();
+        let control = Arc::new(Control::default());
+        let reader_control = control.clone();
+        let (waiting, ready) = std::sync::mpsc::channel();
+        let (answer, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let reader = RingReader::open(&handle).unwrap();
+            let mut waiting = Some(waiting);
+            let wait = reader_control.wait_for_frame_with_hook(
+                &reader,
+                first,
+                0,
+                0,
+                true,
+                FrameWait::RingWake(ring_timeout),
+                || {
+                    if let Some(tx) = waiting.take() {
+                        let _ = tx.send(());
+                    }
+                },
+            );
+            answer.send(wait).unwrap();
+        });
+        let source = CpuFrameSource {
+            control,
+            thread: Some(thread),
+        };
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        on_wait(&mut writer, &source);
+        let wait = result.recv_timeout(Duration::from_secs(10)).unwrap();
+        (wait, first, started.elapsed())
+    }
+
+    #[test]
+    fn the_ring_wake_picks_up_a_published_frame_at_once() {
+        // A 5 s ring sleep: only the ring's own wake can end it in time.
+        let (wait, first, took) = ring_wake_wait(78, Duration::from_secs(5), |writer, _| {
+            writer.begin().unwrap().publish(2, 0);
+        });
+        assert!(matches!(wait, Wait::NewFrame(id) if id > first), "{wait:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    #[test]
+    fn the_ring_wake_replays_on_a_kick_within_one_ring_sleep() {
+        // No frame is published: the kick is read when the ring sleep ends.
+        let (wait, first, took) = ring_wake_wait(79, Duration::from_millis(50), |_, source| {
+            source.kick();
+        });
+        assert_eq!(wait, Wait::NewFrame(first));
+        assert!(took < Duration::from_secs(1), "took {took:?}");
     }
 
     #[test]
