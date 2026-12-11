@@ -1134,6 +1134,37 @@ scene is renamed. App fix: the "Name" caption and the helper/error line under th
 reader never heard "Names must be unique." or either error. They are now text nodes (`static_text`,
 `static_text_with_id`).
 
+## Windows Guests: Ban and Unmute toasts, the closed room's reason (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-guests-page.mjs` gained `gp-ban-done` and `gp-unmute-done` and now passes 45/45 rows. P905,
+P928 and P929 are ticked on Windows. Ban Ada is confirmed and shows "New link. Share it again with your guests."; Let
+Grace unmute shows "Grace can talk again once they unmute.". Both press for real against a proxy answer to
+`cloud.guest.act` (the synthetic room again), so the backend never acts. App fix: before the room opens, Copy and New
+link are disabled with "Open the room first." as a hover tooltip only. They now carry it as their accessible description
+too, as Connect an agent… does, so a screen reader hears why (checked in `gp-closed` with the rows' `description`).
+
+## Windows Output: a refused size (2026-12-11, #2786)
+
+P659 is ticked on Windows (`parity-proof-output-local.mjs`, 19/19). App fix and an open kit item:
+
+- A refused Width or Height never showed its error. Enter set the refusal, but the input also reports a change as it
+  commits, and that change cleared the refusal before it drew. A change now clears it only when the field's words
+  differ from the refused ones (Electron clears it on `onChange`, an edit). As in Electron, the error stays once the
+  field is left and the field shows the setting again (`out-refused-left`). The proof now types 720 as a person does
+  instead of setting the value through the driver.
+- Open, in videorc-ui: the kit's number field spin buttons read as two nameless "button" nodes per field. Electron's
+  native number field keeps them out of the tree. `crates/videorc-kit/src/input.rs` is synced from videorc-ui, so the
+  fix (name them, or keep them out of the tree) belongs there, then `pnpm ui:sync`; `kit_accessibility_tests` pins
+  the two unnamed buttons until it lands.
+
+## Windows Scene page: Hide screen (2026-12-11, #2786)
+
+New `scripts/lib/parity-proof-scene-hide-screen.mjs`: PASS 4/4 rows; P616 and P617 are ticked on Windows (the
+password-manager switch and list, P618 and P619, are macOS only). App fix: the section's description and the Shortcut
+row's "Not set" were bare strings, so a screen reader never heard them, and the Shortcut row's name was only "Shortcut"
+(its keycap is a picture to a screen reader). The description is `description_text` now, "Not set" a text node, and the
+row says its key ("Shortcut, Ctrl+Alt+H") through `spoken_value`. The row opens Settings → Shortcuts.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1973,8 +2004,8 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P616 | "Hide screen" section description | Frosts the screen on every output | `renderer/components/scene/hide-screen-section.tsx:68-72` | [x] | [ ] | [x] |
-| P617 | "Shortcut" row (key or "Not set") → Settings → Shortcuts | Shows the hide key, default ⌃⌥H | `renderer/components/scene/hide-screen-section.tsx:74-82; shared/global-shortcuts.ts:3` | [x] | [ ] | [x] |
+| P616 | "Hide screen" section description | Frosts the screen on every output | `renderer/components/scene/hide-screen-section.tsx:68-72` | [x] | [x] | [x] |
+| P617 | "Shortcut" row (key or "Not set") → Settings → Shortcuts | Shows the hide key, default ⌃⌥H | `renderer/components/scene/hide-screen-section.tsx:74-82; shared/global-shortcuts.ts:3` | [x] | [x] | [x] |
 | P618 | "Hide when a password manager is in front" switch | Auto-hides when a password manager is in front *(macOS only (:66, :83))* | `renderer/components/scene/hide-screen-section.tsx:90-106` | [x] | n/a | n/a |
 | P619 | "Password managers" list + ⋯ "Remove" | Removes an app (the last one can't be removed) *(macOS only (:85))* | `renderer/components/scene/hide-screen-section.tsx:112-144` | [x] | n/a | n/a |
 | P620 | "Add app…" popover (search "Search open apps…", status lines) | Adds an open app to the list *(macOS only)* | `renderer/components/scene/hide-screen-section.tsx:180-240` | [x] | n/a | n/a |
@@ -2036,7 +2067,7 @@ until the runtime, visual and accessibility checks above can run.
 | P656 | Entitlement lock alert | The quality needs a plan | `renderer/components/tabs/recording-tab.tsx:416-421` | [x] | [x] | [x] |
 | P657 | Compatibility alert (destructive or warning) | The profile can't run or is risky *(per platform (lib/capture.ts:1075))* | `renderer/components/tabs/recording-tab.tsx:422-426` | [x] | [x] | [x] |
 | P658 | "Resolution" "4K" / "1440p" / "1080p" / "720p" | One-click canvas size per orientation | `renderer/components/tabs/recording-tab.tsx:429-448; renderer/lib/capture.ts:542-554` | [x] | [x] | [x] |
-| P659 | "Width" / "Height" / "FPS" / "Bitrate kbps" inputs | Exact values; Enter commits, Escape reverts, shows a refusal error | `renderer/components/tabs/recording-tab.tsx:601-681` | [x] | [ ] | [x] |
+| P659 | "Width" / "Height" / "FPS" / "Bitrate kbps" inputs | Exact values; Enter commits, Escape reverts, shows a refusal error | `renderer/components/tabs/recording-tab.tsx:601-681` | [x] | [x] | [x] |
 | P660 | "Fallback video encoder" (Beta): "Automatic" / "Intel Quick Sync" / "Software only" | Backup H.264 encoder *(Windows with Intel Quick Sync only)* | `renderer/components/settings/encoder-preference-field.tsx:14-73; recording-tab.tsx:468-479` | n/a | [x] | n/a |
 
 ### Output ⌘5: Clips (recording-tab.tsx, cloud-clips-section.tsx)
@@ -2400,7 +2431,7 @@ until the runtime, visual and accessibility checks above can run.
 | P902 | "Avatar" switch ("Avatar on the program") | Avatar on managed-show program | `renderer/components/guests/guests-tab.tsx:290` | [x] | [x] | [x] |
 | P903 | "Show the avatar to guests" switch | Guests see avatar | `renderer/components/guests/guests-tab.tsx:305` | [x] | [x] | [x] |
 | P904 | "Graphics" switch ("Graphics on the program") | Graphics on program | `renderer/components/guests/guests-tab.tsx:318` | [x] | [x] | [x] |
-| P905 | "Open the room first." reason | Disabled reason before open | `renderer/components/guests/guests-tab.tsx:236` | [x] | [ ] | [x] |
+| P905 | "Open the room first." reason | Disabled reason before open | `renderer/components/guests/guests-tab.tsx:236` | [x] | [x] | [x] |
 
 ### Guests — Invite link (guests-tab.tsx)
 
@@ -2438,8 +2469,8 @@ until the runtime, visual and accessibility checks above can run.
 | P925 | ⋯ "Ban…" | Asks to ban guest (rotates link) | `renderer/components/guests/guest-moderation.tsx:105` | [x] | [x] | [x] |
 | P926 | Dialog "Rename guest" ("Name", "Cancel", "Save") | Renames guest tile | `renderer/components/guests/guest-moderation.tsx:191` | [x] | [x] | [x] |
 | P927 | Dialog "Remove {name}?" | Confirms remove | `renderer/components/guests/guest-moderation.tsx:139` | [x] | [x] | [x] |
-| P928 | Dialog "Ban {name}?" + toast "New link. Share it again…" | Confirms ban; announces new link | `renderer/components/guests/guest-moderation.tsx:152` | [x] | [ ] | [x] |
-| P929 | Unmute toast "{name} can talk again once they unmute." | Explains unmute lets go only | `renderer/components/guests/guest-moderation.tsx:74` | [x] | [ ] | [x] |
+| P928 | Dialog "Ban {name}?" + toast "New link. Share it again…" | Confirms ban; announces new link | `renderer/components/guests/guest-moderation.tsx:152` | [x] | [x] | [x] |
+| P929 | Unmute toast "{name} can talk again once they unmute." | Explains unmute lets go only | `renderer/components/guests/guest-moderation.tsx:74` | [x] | [x] | [x] |
 
 ### Guests — Close room (close-room-button.tsx)
 

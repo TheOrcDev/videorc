@@ -42,12 +42,13 @@ const RECORDING = {
 }
 const IDLE = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
 // A landscape width under its height: the input refuses it and says the rule.
+// Typed as a person types it: the field selected, 720 typed, Enter.
+const WIDTH = { name: 'Width', role: 'text-input' }
 const REFUSED_WIDTH = [
-  { cmd: ['ui-focus', { label: 'Width', role: 'text-input' }], wait: 300 },
-  { cmd: ['ui-set-value', { label: 'Width', role: 'text-input', value: '720' }], wait: 400 },
-  { key: 'Enter', wait: 600 },
-  // Leaving the field commits too (Blur), should the Enter not reach the input.
-  { key: 'Tab', wait: 900 }
+  { type: { selector: WIDTH, text: '0' }, wait: 200 },
+  { key: 'a', mods: ['cmd'], wait: 200 },
+  { type: { selector: WIDTH, text: '720' }, wait: 300 },
+  { key: 'Enter', wait: 900 }
 ]
 
 const state = (id, steps, close = [], fin = []) => ({
@@ -71,6 +72,13 @@ export const SCENARIOS = [
   state(
     'out-refused',
     [RESTORE, ...REFUSED_WIDTH],
+    [RESTORE],
+    [{ key: 'Escape', wait: 300 }, RESTORE]
+  ),
+  // P659: the refusal stays once the field is left (Electron keeps it until the next edit); the field shows the setting.
+  state(
+    'out-refused-left',
+    [RESTORE, ...REFUSED_WIDTH, { key: 'Tab', wait: 900 }],
     [RESTORE],
     [{ key: 'Escape', wait: 300 }, RESTORE]
   )
@@ -137,7 +145,7 @@ export const ROWS = [
   text(
     'P659',
     'A refused width says the rule',
-    ['out-refused'],
+    ['out-refused', 'out-refused-left'],
     '^A landscape scene needs a width at least as large as the height\\.$'
   )
 ]
