@@ -97,9 +97,12 @@ impl HealthScreen {
         let mut telemetry = studio.telemetry();
         let mut cloud = studio.cloud();
         let mut events = studio.backend().subscribe();
+        let check_logger = logger.clone();
         cx.spawn(async move |entity, cx| {
             let mut identity = None;
             let mut log_identity = None;
+            let mut check_log = h::HealthCheckLog::default();
+            let mut checked_stats = 0;
             loop {
                 let event = tokio::select! {
                     changed = snapshots.changed() => { if changed.is_err() { break; } None },
@@ -119,11 +122,32 @@ impl HealthScreen {
                 // preview): read only what the log bookkeeping needs, not a
                 // clone of the whole snapshot; the page itself rebuilds only
                 // while it shows (`set_active` reads it afresh).
+                let mut check_lines = Vec::new();
                 let (generation, session_id, phase) = {
                     let snapshot = snapshots.borrow_and_update();
+                    let current = telemetry.borrow_and_update();
+                    // #2786: the checks are judged once per new stats, page
+                    // shown or not, and a check turning amber or red goes to
+                    // the app log with its numbers: a blip lasts one stats
+                    // tick and otherwise leaves no trace.
+                    if current.diagnostics_revision() != checked_stats {
+                        checked_stats = current.diagnostics_revision();
+                        let now = Instant::now();
+                        let checks = h::page_checks(
+                            &current,
+                            Fields::of(snapshot.settings.capture_doc.get("sources")),
+                            cfg!(target_os = "macos"),
+                            h::current_platform(),
+                            now,
+                        );
+                        check_lines = check_log.observe(&checks, Fields::of(current.diagnostics.as_ref()), now);
+                    }
                     (snapshot.connection_generation, snapshot.session.status.session_id.clone(), snapshot.session.phase)
                 };
-                telemetry.borrow_and_update();
+                // Written after the watch borrows are released.
+                for line in check_lines {
+                    check_logger.info(line);
+                }
                 cloud.borrow_and_update();
                 let next = (generation, session_id.clone(), phase);
                 let next_log = (generation, session_id.clone());

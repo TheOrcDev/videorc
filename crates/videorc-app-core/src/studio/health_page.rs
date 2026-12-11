@@ -1856,35 +1856,77 @@ fn is_permission_warning(warning: &str) -> bool {
 }
 
 /// `DiagnosticsTab`, as data.
-pub fn health_page(inputs: &PageInputs) -> HealthPageView {
-    let telemetry = inputs.telemetry;
-    let stats = Fields::of(telemetry.diagnostics.as_ref());
-    let stream = Fields::of(telemetry.stream_health.as_ref());
-    let sources = inputs.capture_sources;
-    let preview = PreviewInputs {
-        stats,
+/// What the checks read of the telemetry and the capture sources.
+fn preview_inputs<'a>(
+    telemetry: &'a HealthTelemetry,
+    sources: Fields<'a>,
+    native_preview_surface_enabled: bool,
+    platform: &'a str,
+) -> PreviewInputs<'a> {
+    PreviewInputs {
+        stats: Fields::of(telemetry.diagnostics.as_ref()),
         expects_camera: sources.text("cameraId").is_some_and(|id| !id.is_empty()),
         expects_screen: sources.text("screenId").is_some_and(|id| !id.is_empty())
             || sources.text("windowId").is_some_and(|id| !id.is_empty()),
-        native_preview_surface_enabled: inputs.native_preview_surface_enabled,
-        platform: inputs.platform,
+        native_preview_surface_enabled,
+        platform,
         camera: Fields::of(telemetry.preview_camera.as_ref()),
         live: Fields::of(telemetry.preview_live.as_ref()),
         screen: Fields::of(telemetry.preview_screen.as_ref()),
         surface: Fields::of(telemetry.preview_surface.as_ref()),
         camera_low: telemetry.camera_low_frame_rate(),
-    };
+    }
+}
+
+fn checks_of(
+    preview: &PreviewInputs,
+    telemetry: &HealthTelemetry,
+    now: Instant,
+) -> Vec<HealthCheck> {
     let destination_states: Vec<&str> = telemetry
         .stream_targets
         .iter()
         .filter_map(|target| target.get("state").and_then(Value::as_str))
         .collect();
-    let mut checks = health_checks(
-        &preview,
-        stream,
+    health_checks(
+        preview,
+        Fields::of(telemetry.stream_health.as_ref()),
         &destination_states,
-        telemetry.capture_dropping(inputs.now),
+        telemetry.capture_dropping(now),
+    )
+}
+
+/// The page's checks alone, without its groups, verdict or logs: what
+/// [`HealthCheckLog`] judges on each new stats, page shown or not (the
+/// Linux setup rows are left out; they don't move with the stats).
+pub fn page_checks(
+    telemetry: &HealthTelemetry,
+    capture_sources: Fields,
+    native_preview_surface_enabled: bool,
+    platform: &str,
+    now: Instant,
+) -> Vec<HealthCheck> {
+    let preview = preview_inputs(
+        telemetry,
+        capture_sources,
+        native_preview_surface_enabled,
+        platform,
     );
+    checks_of(&preview, telemetry, now)
+}
+
+pub fn health_page(inputs: &PageInputs) -> HealthPageView {
+    let telemetry = inputs.telemetry;
+    let stats = Fields::of(telemetry.diagnostics.as_ref());
+    let stream = Fields::of(telemetry.stream_health.as_ref());
+    let sources = inputs.capture_sources;
+    let preview = preview_inputs(
+        telemetry,
+        sources,
+        inputs.native_preview_surface_enabled,
+        inputs.platform,
+    );
+    let mut checks = checks_of(&preview, telemetry, inputs.now);
     let linux = inputs.platform == "linux";
     if linux {
         checks.extend(
@@ -2675,6 +2717,102 @@ pub fn studio_health(
         tone: Tone::Good,
         value: if active { "Running" } else { "Ready" },
         detail: None,
+    }
+}
+
+/// The diagnostics numbers a check's log line carries: what the Rendering,
+/// Sources, Encoder and Slowdown checks read.
+const HEALTH_LOG_FIELDS: &[&str] = &[
+    "renderFps",
+    "targetFps",
+    "previewTargetFps",
+    "compositorTickGapP95Ms",
+    "compositorTickGapMaxMs",
+    "previewRenderFrameTimeP95Ms",
+    "captureFps",
+    "encoderSpeed",
+    "droppedFrames",
+];
+
+/// Writes a Health check to the app log as it turns amber or red, changes
+/// its words while it is, and recovers (#2786). A Rendering blip lasts one
+/// stats tick (about a second); without this line the log never says which
+/// check it was or which number tripped it.
+#[derive(Debug, Default)]
+pub struct HealthCheckLog {
+    last: Vec<HealthCheckLogEntry>,
+}
+
+#[derive(Debug)]
+struct HealthCheckLogEntry {
+    id: &'static str,
+    value: String,
+    tone: Tone,
+    /// When the check last turned amber or red, while it still is.
+    since: Option<Instant>,
+}
+
+impl HealthCheckLog {
+    /// The lines for what changed since the last call; none on the first
+    /// call for a check that is fine.
+    pub fn observe(&mut self, checks: &[HealthCheck], stats: Fields, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        for check in checks {
+            let index = self.last.iter().position(|entry| entry.id == check.id);
+            let previous = index.map(|index| &self.last[index]);
+            let was_bad = previous.is_some_and(|entry| check_needs_attention(entry.tone));
+            let changed =
+                previous.is_none_or(|entry| entry.value != check.value || entry.tone != check.tone);
+            let since = previous.and_then(|entry| entry.since);
+            let bad = check_needs_attention(check.tone);
+            let next_since = if bad { since.or(Some(now)) } else { None };
+            if bad && changed {
+                lines.push(format!(
+                    "[health] {}: {} ({}); {}",
+                    check.label,
+                    check.value,
+                    check.tone.as_str(),
+                    health_log_numbers(stats)
+                ));
+            } else if was_bad && !bad {
+                let lasted = since
+                    .map(|since| format!(" after {:.1} s", now.duration_since(since).as_secs_f64()))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "[health] {}: {} ({}){lasted}; {}",
+                    check.label,
+                    check.value,
+                    check.tone.as_str(),
+                    health_log_numbers(stats)
+                ));
+            }
+            let entry = HealthCheckLogEntry {
+                id: check.id,
+                value: check.value.clone(),
+                tone: check.tone,
+                since: next_since,
+            };
+            match index {
+                Some(index) => self.last[index] = entry,
+                None => self.last.push(entry),
+            }
+        }
+        lines
+    }
+}
+
+fn health_log_numbers(stats: Fields) -> String {
+    let mut numbers: Vec<String> = HEALTH_LOG_FIELDS
+        .iter()
+        .filter_map(|key| stats.num(key).map(|value| format!("{key}={value:.1}")))
+        .collect();
+    if let Some(bottleneck) = stats.text("bottleneck") {
+        numbers.push(format!("bottleneck={bottleneck}"));
+    }
+    if numbers.is_empty() {
+        "no diagnostics numbers yet".to_string()
+    } else {
+        numbers.join(" ")
     }
 }
 
