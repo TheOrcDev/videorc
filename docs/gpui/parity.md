@@ -299,7 +299,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
 - **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
   read.
 - **P1510**: the text context menu has no spelling items on Windows.
-- **Arrow walks not run**: P1369, and P1359's marker cluster menu.
+- **Arrow walks not run**: P1359's marker cluster menu (its state presses the player's Play). P1369's walk ran later
+  (2026-12-11, "Library Cloud: the recording menu's arrow walk" below).
 
 ## Windows Destination card (2026-12-09, #2786)
 
@@ -1276,6 +1277,15 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
 draft, and Undo comes on. From the review's body, ↓ selects the first cut and Enter keeps it, and Undo comes on. -
 **Ticked**: P1244. - **Left open**: P1247. ↑ ↓ and Enter are proved, but Space plays sound and is never pressed, and ← →
 seek a player with nothing to play (the fake recordings have no files), so nothing shows the seek.
+
+## Windows Library Cloud: the recording menu's arrow walk (2026-12-11, #2786)
+
+- **Proof**: the four Cloud recording actions states in `scripts/lib/parity-proof-library-cloud.mjs` now walk the open
+menu with eight ArrowDown presses, and each item row names its trigger (Cloud recording actions, reached by Tab in the
+populated list). All 7 P1369 rows pass: Open in Library, Show in Explorer, Open on videorc.com, Show markers, Download
+to Library, Try the download again and Cancel download are each highlighted in turn. No item is chosen; Escape closes
+the menu. - **Ticked**: P1369. - **Left open**: P1359's cluster menu. Its state presses the Library player's Play and
+Mute, which this run never does.
 
 ## Counts
 
@@ -3195,7 +3205,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1366 | Error + "Try again" / loading / "No cloud recordings yet" | List states | `renderer/components/tabs/library-cloud-recordings.tsx:285` | [x] | [x] | [x] |
 | P1367 | "Cloud recordings" grid (↑/↓/Home/End) | Rows with deletion date | `renderer/components/tabs/library-cloud-recordings.tsx:317` | [x] | [x] | [x] |
 | P1368 | Row primary button (Download / Open in Library / reveal / Try again / Cancel download) | Context action, with tooltip | `renderer/components/tabs/library-cloud-recordings.tsx:628` | [x] | [x] | [x] |
-| P1369 | "Cloud recording actions" menu: "Open in Library", reveal, "Open on videorc.com", "Download to Library"/"Try the download again", "Cancel download", "Show markers" | Row actions *(Reveal label varies by OS)* | `renderer/components/tabs/library-cloud-recordings.tsx:515` | [x] | [ ] | [x] |
+| P1369 | "Cloud recording actions" menu: "Open in Library", reveal, "Open on videorc.com", "Download to Library"/"Try the download again", "Cancel download", "Show markers" | Row actions *(Reveal label varies by OS)* | `renderer/components/tabs/library-cloud-recordings.tsx:515` | [x] | [x] | [x] |
 | P1370 | Footer count and size | Totals | `renderer/components/tabs/library-cloud-recordings.tsx:374` | [x] | [x] | [x] |
 | P1371 | ISO "Separate files": "Import separate files"/"Import again", "Cancel" | Imports per-guest ISO files | `renderer/components/tabs/library-cloud-iso.tsx:280` | [x] | [x] | [x] |
 | P1372 | ISO file rows + "Open in Library" / status dot | Per-file state | `renderer/components/tabs/library-cloud-iso.tsx:360` | [x] | [x] | [x] |
