@@ -373,6 +373,20 @@ export const SCENARIOS = [
     close: [{ key: 'Escape', wait: 200 }, ...CLOSE_DIALOG],
     finally: CLEAR_SEED
   },
+  // P1359: the marker cluster's menu, walked with arrows. Play and Mute are never pressed (the player is a synthetic
+  // seed with no media).
+  {
+    id: 'library-player-cluster-menu',
+    open: libraryTab,
+    menuWalk: 4,
+    steps: [
+      { cmd: ['studio-library-cloud-parity-seed', { player: READY_PLAYER_SEED }], wait: 300 },
+      ...OPEN_MARKERS_DIALOG,
+      { click: { name: '2 markers near 1:00', role: 'button' }, wait: 350 }
+    ],
+    close: [{ key: 'Escape', wait: 200 }, ...CLOSE_DIALOG],
+    finally: CLEAR_SEED
+  },
   {
     id: 'library-player-marker-edit-delete',
     open: libraryTab,
@@ -818,9 +832,10 @@ export const ROWS = [
     row: 'P1359',
     title: 'Cluster dropdown menu items',
     kind: 'menu-item',
-    states: ['library-player-controls-and-keys'],
+    states: ['library-player-cluster-menu'],
     label: '^1:00 · Demo part 1$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: { state: 'library-player-markers-ready', label: '2 markers near 1:00' }
   },
   {
     row: 'P1360',
