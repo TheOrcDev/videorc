@@ -727,6 +727,10 @@ pub struct SourceIsoStartParams<'a> {
     pub frame_stores: CompositorSourceIsoFrameStores,
     pub video_epoch: Arc<std::sync::OnceLock<Instant>>,
     pub bitrate_kbps: u32,
+    /// The Media Foundation input topology Combined's hardware probe settled
+    /// on (plan 065 B2: some Intel Quick Sync encoders pass only with
+    /// SystemMemory). Every ISO leg opens its own MFT and takes the same one.
+    pub(crate) input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology,
     pub track_shift_ms: i32,
     pub keep_original_media: bool,
     pub start_barrier: Option<Arc<crate::encoder_bridge::RecordingStartBarrier>>,
@@ -793,6 +797,7 @@ pub fn start_source_iso_writers(
         frame_stores,
         video_epoch,
         bitrate_kbps,
+        input_topology,
         track_shift_ms,
         keep_original_media,
         start_barrier,
@@ -1017,7 +1022,7 @@ pub fn start_source_iso_writers(
                 None,
                 video_output,
                 Some(role_video.bitrate_kbps),
-                Default::default(),
+                input_topology,
                 false,
                 diagnostics_context,
                 video_epoch.clone(),
@@ -2192,6 +2197,7 @@ mod tests {
                     },
                     video_epoch: Arc::new(Default::default()),
                     bitrate_kbps: 8000,
+                    input_topology: Default::default(),
                     track_shift_ms: 0,
                     keep_original_media: true,
                     start_barrier: None,

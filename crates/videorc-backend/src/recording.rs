@@ -5646,6 +5646,12 @@ async fn start_session_with_timeline(
         .bitrate_overrides
         .recording_bitrate_kbps
         .unwrap_or(params.output.video.bitrate_kbps);
+    // #1631: Combined and every separate source leg open their own MFT on
+    // the same hardware, so they all take the topology the probe validated.
+    let encoder_bridge_recording_input_topology = windows_encoded_bridge_decision
+        .bitrate_overrides
+        .recording_input_topology
+        .unwrap_or_default();
     let provider_stream_output_plan = if params.output.stream_enabled {
         match resolve_provider_stream_output_plan_for_effective_bridge(
             &params,
@@ -7767,6 +7773,7 @@ async fn start_session_with_timeline(
                         frame_stores,
                         video_epoch: video_epoch.clone(),
                         bitrate_kbps: encoder_bridge_recording_bitrate_kbps,
+                        input_topology: encoder_bridge_recording_input_topology,
                         keep_original_media: params.output.keep_original_mkv,
                         start_barrier: source_iso_start_barrier.clone(),
                         track_shift_ms: source_iso_track_shift_ms,
@@ -7866,10 +7873,7 @@ async fn start_session_with_timeline(
             windows_d3d11_primary_input,
             encoder_bridge_video_output,
             Some(encoder_bridge_recording_bitrate_kbps),
-            windows_encoded_bridge_decision
-                .bitrate_overrides
-                .recording_input_topology
-                .unwrap_or_default(),
+            encoder_bridge_recording_input_topology,
             // Low latency only when live legs consume THIS output (shared
             // leg while streaming); a record-only output — including the
             // recording leg beside a dedicated stream bridge — encodes for
