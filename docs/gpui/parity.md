@@ -1297,6 +1297,16 @@ talk shows, and `gp-hidden` checks it is gone without them while the room is clo
 fourth reason ("Videorc can't check Videorc Cloud right now.") needs no cloud status at all, which only an older backend
 gives; `guests/view_tests.rs` covers it.
 
+## Windows Output: cloud Clips while a room is open (2026-12-11, #2786)
+
+- **Proof**: `scripts/lib/parity-proof-library-cloud.mjs` gained `output-cloud-clips-on` and
+`output-cloud-clips-failed`, and P666-P668 rows on the section's states: 9/9 pass. The seeded room shows Horizontal /
+Vertical and Enable cloud Clips (P666, P667). With Clips on, Disable Clips shows, along with each job's buttons: Cancel
+clip (running), Retry clip and Discard staging files (interrupted), and Dismiss job (complete) (P667, P668). - **Proof
+note**: the debug seed answers clip actions itself and never fails, and with no buffer generation Retry clip is
+disabled. So the error alert is shown with the seed's error, the panel field a refused action sets, carrying the same
+words. - **Ticked**: P666, P667, P668.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2211,9 +2221,9 @@ until the runtime, visual and accessibility checks above can run.
 | P663 | "Save a 30-second clip" key recorder | Global clip key, conflict check | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:123` | [x] | [x] | [x] |
 | P664 | "Save a 1-minute clip" key recorder | Global long-clip key | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:124` | [x] | [x] | [x] |
 | P665 | "Where clips go" row | Says clips go to a Clips subfolder | `renderer/components/tabs/recording-tab.tsx:186-190` | [x] | [x] | [x] |
-| P666 | Cloud "Clips" (room open): "Clip program orientation" Horizontal / Vertical | Replaces the native section while a room is open | `renderer/components/tabs/cloud-clips-section.tsx:60-81; recording-tab.tsx:103-108` | [x] | [ ] | [x] |
-| P667 | Cloud "Enable cloud Clips" / "Disable Clips" | Opt into the cloud buffer | `renderer/components/tabs/cloud-clips-section.tsx:84-127` | [x] | [ ] | [x] |
-| P668 | Cloud jobs "Cancel clip" / "Retry clip" / "Dismiss job" / "Discard staging files" + error alert | Manages clip jobs | `renderer/components/tabs/cloud-clips-section.tsx:140-191` | [x] | [ ] | [x] |
+| P666 | Cloud "Clips" (room open): "Clip program orientation" Horizontal / Vertical | Replaces the native section while a room is open | `renderer/components/tabs/cloud-clips-section.tsx:60-81; recording-tab.tsx:103-108` | [x] | [x] | [x] |
+| P667 | Cloud "Enable cloud Clips" / "Disable Clips" | Opt into the cloud buffer | `renderer/components/tabs/cloud-clips-section.tsx:84-127` | [x] | [x] | [x] |
+| P668 | Cloud jobs "Cancel clip" / "Retry clip" / "Dismiss job" / "Discard staging files" + error alert | Manages clip jobs | `renderer/components/tabs/cloud-clips-section.tsx:140-191` | [x] | [x] | [x] |
 
 ### Output ⌘5: Videorc Camera (components/tabs/videorc-camera-section.tsx)
 

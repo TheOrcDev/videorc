@@ -305,6 +305,46 @@ const CLOUD_CLIPS_SEED = {
   ]
 }
 
+// Clips on for the room (generation gen-1), with one job of each kind: running (Cancel clip), interrupted (Retry clip,
+// Discard staging files), complete (Dismiss job) and cancelled (Discard staging files).
+const CLOUD_CLIPS_ON_SEED = {
+  showId: 'show-smoke-1',
+  status: {
+    available: true,
+    enabled: true,
+    generation: 'gen-1',
+    state: 'buffering',
+    reason: 'Cloud Clips is buffering the program.'
+  },
+  jobs: [
+    {
+      id: 'clip-job-1',
+      showId: 'show-smoke-1',
+      markerId: 'cm-1',
+      state: 'downloading',
+      reason: 'Downloading clip segments.'
+    },
+    {
+      id: 'clip-job-2',
+      showId: 'show-smoke-1',
+      markerId: 'cm-2',
+      state: 'interrupted',
+      reason: 'Network interrupted while saving.'
+    },
+    {
+      id: 'clip-job-3',
+      showId: 'show-smoke-1',
+      markerId: 'cm-3',
+      state: 'complete',
+      reason: 'Saved to Library.'
+    }
+  ]
+}
+const CLOUD_CLIPS_ON = [
+  { cmd: ['studio-library-cloud-parity-seed', { cloudClips: CLOUD_CLIPS_ON_SEED }], wait: 350 },
+  { scroll: { dy: 650 }, wait: 250 }
+]
+
 export const SCENARIOS = [
   // Library player and markers (P1352-P1361)
   {
@@ -625,6 +665,30 @@ export const SCENARIOS = [
     open: outputTab,
     steps: [
       { cmd: ['studio-library-cloud-parity-seed', { cloudClips: CLOUD_CLIPS_SEED }], wait: 350 },
+      { scroll: { dy: 650 }, wait: 250 }
+    ],
+    finally: CLEAR_SEED
+  },
+  // P667, P668: Clips on, with each job's buttons.
+  { id: 'output-cloud-clips-on', open: outputTab, steps: CLOUD_CLIPS_ON, finally: CLEAR_SEED },
+  // P668: a clip action that failed (the seed's error, the words a refused action leaves): the error alert.
+  {
+    id: 'output-cloud-clips-failed',
+    open: outputTab,
+    steps: [
+      {
+        cmd: [
+          'studio-library-cloud-parity-seed',
+          {
+            cloudClips: {
+              ...CLOUD_CLIPS_ON_SEED,
+              error:
+                'The clip action could not finish. Check the current buffer and job status before retrying.'
+            }
+          }
+        ],
+        wait: 350
+      },
       { scroll: { dy: 650 }, wait: 250 }
     ],
     finally: CLEAR_SEED
@@ -1155,5 +1219,77 @@ export const ROWS = [
     states: ['output-cloud-clips-active'],
     label: '^Retry clip$',
     role: 'button'
+  },
+  // The same section while a room is open (P666-P668).
+  {
+    row: 'P666',
+    title: '"Horizontal"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Horizontal$',
+    role: 'button'
+  },
+  {
+    row: 'P666',
+    title: '"Vertical"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Vertical$',
+    role: 'button'
+  },
+  {
+    row: 'P667',
+    title: '"Enable cloud Clips"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Enable cloud Clips$',
+    role: 'button'
+  },
+  {
+    row: 'P667',
+    title: '"Disable Clips"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Disable Clips$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Cancel clip"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Cancel clip$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Retry clip"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Retry clip$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Dismiss job"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Dismiss job$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Discard staging files"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Discard staging files$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: 'The error alert',
+    kind: 'text',
+    states: ['output-cloud-clips-failed'],
+    label: '^The clip action could not finish'
   }
 ]
