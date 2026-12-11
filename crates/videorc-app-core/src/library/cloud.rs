@@ -1740,7 +1740,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 19, 12, 0, 0).unwrap();
         let view = cloud_row_view(&rows[0], None, now.timestamp_millis());
         let detail = cloud_row_detail(&rows[0], &view, now);
-        assert!(detail.starts_with("Nov 1"), "{detail}");
+        let day = crate::format::day_label(&rows[0].started_at);
+        assert!(detail.starts_with(&day), "{detail}");
         assert!(detail.contains(" · Kept until Dec 1"), "{detail}");
         assert_eq!(active_cloud_row(&rows, Some("b")), Some("b"));
         assert_eq!(active_cloud_row(&rows, Some("gone")), Some("a"));
