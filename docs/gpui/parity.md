@@ -1307,6 +1307,18 @@ note**: the debug seed answers clip actions itself and never fails, and with no 
 disabled. So the error alert is shown with the seed's error, the panel field a refused action sets, carrying the same
 words. - **Ticked**: P666, P667, P668.
 
+## Windows "Videorc Cloud is on" and its Open Destinations (P782) (2026-12-11, #2786)
+
+- **App change**: GPUI never raised "Videorc Cloud is on". `notices::sources::cloud::cloud_announce` existed, but
+nothing called it. The notification hub now raises it the way Electron's announce effect in `use-studio.tsx` does: once
+the cloud status says it is due (`announce`), never during a session, and once per run. It then tells the backend it
+showed (`cloud.announce.seen`, the new `Studio::cloud_announce_seen`), so the next launch doesn't show it again. -
+**Proof**: new `scripts/lib/parity-proof-cloud-announce.mjs`, PASS 2/2. A pushed `cloud.state` with `announce` lists the
+notice in the notification centre. Its Open Destinations opens Destinations on Setup with Videorc Cloud in view. The
+proxy answers `cloud.announce.seen`, so nothing reaches Videorc Cloud. - **Proof note**: Escape doesn't close the
+notification centre the bell opened, and the next look's bell press would close it. The state closes it with the bell
+instead. - **Ticked**: P782.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2400,7 +2412,7 @@ until the runtime, visual and accessibility checks above can run.
 | P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [x] | [x] |
 | P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [x] | [x] |
 | P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [x] | [x] |
-| P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [ ] | [x] |
+| P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [x] | [x] |
 
 ### Watchdog section (watchdog-section.tsx)
 

@@ -93,6 +93,8 @@ pub struct Hub {
     /// order they were said, newest last; every write stores them merged
     /// with what was stored.
     clean_cut_announced: Vec<String>,
+    /// "Videorc Cloud is on" showed in this run (`cloudAnnounceShownRef`).
+    cloud_announced: bool,
 }
 
 impl Hub {
@@ -141,6 +143,7 @@ impl Hub {
                         Incoming::Legacy(notice) => this.legacy(notice, cx),
                         Incoming::Lagged => this.store.publish(sources::app::backend_error(), now()),
                     }
+                    this.announce_cloud();
                     this.flush(cx);
                 }).is_err() { break; }
             }
@@ -162,6 +165,7 @@ impl Hub {
             cloud_cap_warned: BTreeSet::new(),
             clean_cut_reviews: HashMap::new(),
             clean_cut_announced: Vec::new(),
+            cloud_announced: false,
         };
         this.backend(initial_backend);
         this.refresh();
@@ -178,6 +182,26 @@ impl Hub {
         this.shown = this.store.snapshot().to_vec();
         this
     }
+    /// Plan 222 U1 (`use-studio.tsx`' announce effect): "Videorc Cloud is
+    /// on" once the cloud status says it is due, never during a session,
+    /// once in this run; the backend is told it showed.
+    fn announce_cloud(&mut self) {
+        if self.cloud_announced {
+            return;
+        }
+        let due = |status: Option<&CloudStatus>| status.and_then(|s| s.announce) == Some(true);
+        let due = due(self.cloud_status.as_ref())
+            || self.studio.with_cloud(|cloud| due(cloud.status.as_ref()));
+        if !due || self.studio.snapshot().session.is_session_active() {
+            return;
+        }
+        self.cloud_announced = true;
+        self.store.publish(sources::cloud::cloud_announce(), now());
+        let studio = self.studio.clone();
+        self.runtime
+            .spawn(async move { studio.cloud_announce_seen().await });
+    }
+
     fn refresh(&mut self) {
         let snapshot = self.studio.snapshot();
         let status = &snapshot.session.status;

@@ -41,6 +41,7 @@ pub const CHECK_INTERVAL_MS: u64 = 10_000;
 const STATUS: &str = "cloud.status";
 const SETTINGS_SET: &str = "cloud.settings.set";
 const ALLOWANCE_REFRESH: &str = "cloud.allowance.refresh";
+const ANNOUNCE_SEEN: &str = "cloud.announce.seen";
 const SHOW_END: &str = "cloud.show.end";
 const SHOW_LEGS_END: &str = "cloud.show.legs.end";
 const SHOW_HAND_OFF: &str = "cloud.show.handOff";
@@ -486,6 +487,15 @@ impl<B: StudioBackend> Studio<B> {
     /// had, and signed out says so itself.
     pub async fn refresh_cloud_allowance(&self) {
         if let Ok(status) = self.cloud_request(ALLOWANCE_REFRESH, Value::Null).await {
+            self.commit_cloud(status).await;
+        }
+    }
+
+    /// `announceCloud`'s `cloud.announce.seen` (plan 222 U1): the notice
+    /// showed, so the backend forgets it for this account. Silent: a failure
+    /// asks again on the next launch.
+    pub async fn cloud_announce_seen(&self) {
+        if let Ok(status) = self.cloud_request(ANNOUNCE_SEEN, Value::Null).await {
             self.commit_cloud(status).await;
         }
     }
