@@ -182,12 +182,12 @@ impl HealthTelemetry {
             .is_some_and(|at| now.saturating_duration_since(at) <= RECENT_DROP_WINDOW)
     }
 
-    /// Whether the camera or the screen dropped within the window.
     /// How many `diagnostics.stats` have arrived (wrapping).
     pub fn diagnostics_revision(&self) -> u64 {
         self.diagnostics_revision
     }
 
+    /// Whether the camera or the screen dropped within the window.
     pub fn capture_dropping(&self, now: Instant) -> bool {
         self.dropped_recently(CAPTURE, now)
     }

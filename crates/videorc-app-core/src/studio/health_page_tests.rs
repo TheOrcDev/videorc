@@ -1194,6 +1194,96 @@ fn a_health_check_is_logged_as_it_turns_amber_and_recovers() {
     );
 }
 
+/// Moving values while a check holds the same tone (memory MiB, encoder
+/// speed, camera fps) stay silent; only tone transitions and recovery log.
+#[test]
+fn moving_values_at_the_same_tone_log_once_until_tone_changes_or_recovers() {
+    let row = |value: String, tone| HealthCheck {
+        id: "memory",
+        label: "Memory",
+        value,
+        tone,
+    };
+    let stats = json!({
+        "renderFps": 29.8,
+        "targetFps": 30.0,
+        "encoderSpeed": 0.96,
+        "bottleneck": "none",
+    });
+    let stats = Fields::of(Some(&stats));
+    let mut log = HealthCheckLog::default();
+    let start = Instant::now();
+    let mut at = start;
+    let tick = std::time::Duration::from_secs(1);
+
+    assert!(
+        log.observe(&[row("410.0 MiB".to_string(), Tone::Good)], stats, at)
+            .is_empty()
+    );
+
+    // 10 ticks at amber with a different value each tick -> 1 line.
+    let mut warn_lines = Vec::new();
+    for step in 0..10 {
+        at += tick;
+        let value = format!("{:.1} MiB", 512.0 + f64::from(step) * 1.5);
+        warn_lines.extend(log.observe(&[row(value, Tone::Warn)], stats, at));
+    }
+    assert_eq!(
+        warn_lines,
+        vec![
+            "[health] Memory: 512.0 MiB (warn); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Escalation to red with moving values -> 1 more line.
+    let mut error_lines = Vec::new();
+    for step in 0..5 {
+        at += tick;
+        let value = format!("{:.1} MiB", 900.0 + f64::from(step) * 4.0);
+        error_lines.extend(log.observe(&[row(value, Tone::Error)], stats, at));
+    }
+    assert_eq!(
+        error_lines,
+        vec![
+            "[health] Memory: 900.0 MiB (error); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Step down from red back to amber with moving values -> 1 more line.
+    let mut step_down_lines = Vec::new();
+    for step in 0..3 {
+        at += tick;
+        let value = format!("{:.1} MiB", 650.0 - f64::from(step) * 5.0);
+        step_down_lines.extend(log.observe(&[row(value, Tone::Warn)], stats, at));
+    }
+    assert_eq!(
+        step_down_lines,
+        vec![
+            "[health] Memory: 650.0 MiB (warn); renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+
+    // Recovery -> 1 line covering the whole unhealthy span (18 ticks after first amber),
+    // and moving values while healthy stay silent.
+    at += tick;
+    let recovered = log.observe(&[row("420.0 MiB".to_string(), Tone::Good)], stats, at);
+    assert_eq!(
+        recovered,
+        vec![
+            "[health] Memory: 420.0 MiB (good) after 18.0 s; renderFps=29.8 targetFps=30.0 encoderSpeed=1.0 bottleneck=none"
+                .to_string()
+        ]
+    );
+    at += tick;
+    assert!(
+        log.observe(&[row("425.0 MiB".to_string(), Tone::Good)], stats, at)
+            .is_empty()
+    );
+}
+
 /// #2786: what judging the checks costs per new stats (about one a second),
 /// on a stats payload as wide as the backend's. Run by hand in release
 /// (`-- --ignored --nocapture`); timing has no place in CI.

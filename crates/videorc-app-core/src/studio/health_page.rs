@@ -2734,10 +2734,11 @@ const HEALTH_LOG_FIELDS: &[&str] = &[
     "droppedFrames",
 ];
 
-/// Writes a Health check to the app log as it turns amber or red, changes
-/// its words while it is, and recovers (#2786). A Rendering blip lasts one
-/// stats tick (about a second); without this line the log never says which
-/// check it was or which number tripped it.
+/// Writes a Health check to the app log when its tone turns amber or red,
+/// changes between amber and red, or recovers (#2786). Moving values at the
+/// same tone stay silent so a sustained warning does not log every stats tick.
+/// A Rendering blip lasts one stats tick (about a second); without this line
+/// the log never says which check it was or which number tripped it.
 #[derive(Debug, Default)]
 pub struct HealthCheckLog {
     last: Vec<HealthCheckLogEntry>,
@@ -2746,27 +2747,26 @@ pub struct HealthCheckLog {
 #[derive(Debug)]
 struct HealthCheckLogEntry {
     id: &'static str,
-    value: String,
     tone: Tone,
     /// When the check last turned amber or red, while it still is.
     since: Option<Instant>,
 }
 
 impl HealthCheckLog {
-    /// The lines for what changed since the last call; none on the first
-    /// call for a check that is fine.
+    /// The lines for tone changes since the last call; none on the first call
+    /// for a check that is fine, and none when only a check's value changes at
+    /// the same tone.
     pub fn observe(&mut self, checks: &[HealthCheck], stats: Fields, now: Instant) -> Vec<String> {
         let mut lines = Vec::new();
         for check in checks {
             let index = self.last.iter().position(|entry| entry.id == check.id);
             let previous = index.map(|index| &self.last[index]);
             let was_bad = previous.is_some_and(|entry| check_needs_attention(entry.tone));
-            let changed =
-                previous.is_none_or(|entry| entry.value != check.value || entry.tone != check.tone);
+            let tone_changed = previous.is_none_or(|entry| entry.tone != check.tone);
             let since = previous.and_then(|entry| entry.since);
             let bad = check_needs_attention(check.tone);
             let next_since = if bad { since.or(Some(now)) } else { None };
-            if bad && changed {
+            if bad && tone_changed {
                 lines.push(format!(
                     "[health] {}: {} ({}); {}",
                     check.label,
@@ -2788,7 +2788,6 @@ impl HealthCheckLog {
             }
             let entry = HealthCheckLogEntry {
                 id: check.id,
-                value: check.value.clone(),
                 tone: check.tone,
                 since: next_since,
             };
