@@ -1287,6 +1287,16 @@ to Library, Try the download again and Cancel download are each highlighted in t
 the menu. - **Ticked**: P1369. - **Left open**: P1359's cluster menu. Its state presses the Library player's Play and
 Mute, which this run never does.
 
+## Windows Guests page: the other locks and the sidebar row (2026-12-11, #2786)
+
+- **Proof**: four more states in `scripts/lib/parity-proof-guests-page.mjs`, PASS 49/49 rows. `gp-locked-cloud` is a
+paid plan whose cloud isn't on yet ("Videorc Cloud isn't on for your account yet."), and `gp-locked-rollout` is an
+entitled account whose allowance has no talk shows ("Talk shows aren't on for your account yet."). Both check that View
+Premium is absent: only the no-plan lock upsells. `gp-visible` checks the sidebar's Guests row while the allowance has
+talk shows, and `gp-hidden` checks it is gone without them while the room is closed. - **Ticked**: P937, P938. P938's
+fourth reason ("Videorc can't check Videorc Cloud right now.") needs no cloud status at all, which only an older backend
+gives; `guests/view_tests.rs` covers it.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2615,8 +2625,8 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P937 | Guests page visibility | Shown with talk-show allowance or open room | `renderer/lib/livestream-tabs.ts:23` | [x] | [ ] | [x] |
-| P938 | Lock reasons ("Talk shows with guests come with Videorc Premium.", "Videorc Cloud isn't on…", "Talk shows aren't on…", "Videorc can't check…") | Explains lock; upsell only for no plan | `renderer/lib/guests-view.ts:51` | [x] | [ ] | [x] |
+| P937 | Guests page visibility | Shown with talk-show allowance or open room | `renderer/lib/livestream-tabs.ts:23` | [x] | [x] | [x] |
+| P938 | Lock reasons ("Talk shows with guests come with Videorc Premium.", "Videorc Cloud isn't on…", "Talk shows aren't on…", "Videorc can't check…") | Explains lock; upsell only for no plan | `renderer/lib/guests-view.ts:51` | [x] | [x] | [x] |
 | P939 | "The room opens once your recording or livestream ends." | Session holds camera | `renderer/lib/guests-view.ts:100` | [x] | [x] | [x] |
 
 ### Stream Manager — window and tiers
