@@ -122,7 +122,7 @@ test('the layout is where the app looks', () => {
     assert.ok(to[folder]?.required, folder)
   }
   assert.equal(to['Resources/ffmpeg'].required, false)
-  assert.equal(to['Resources/libsrt'].from, '/repo/vendor/libsrt/current')
+  assert.equal(to['Resources/libsrt'].from, path.join('/repo', 'vendor/libsrt/current'))
   assert.equal(to['Resources/libsrt'].required, false)
   // Every required source exists in this checkout.
   for (const copy of bundleCopies({
