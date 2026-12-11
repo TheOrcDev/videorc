@@ -1,6 +1,7 @@
-// Windows parity proof for Output → Local recording (docs/gpui/parity.md P651, P652, P654-P659): the session lock,
-// "Save a local recording", the preset select and its line, the performance check line and its button, the plan's lock
-// and the 4K warning, the Resolution buttons, and the Width, Height, FPS and Bitrate inputs with a refused value.
+// Windows parity proof for Output → Local recording (docs/gpui/parity.md P651, P652, P654-P659, P1432): the session
+// lock, "Save a local recording", the preset select and its line, the performance check line and its button, the
+// plan's lock and the 4K warning, the Resolution buttons, the Width, Height, FPS and Bitrate inputs with a refused
+// value, and the Fallback video encoder select (opened, nothing chosen).
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area output-local \
 //     --scenarios scripts/lib/parity-proof-output-local.mjs --rows scripts/lib/parity-proof-output-local.mjs
@@ -75,6 +76,17 @@ export const SCENARIOS = [
     [RESTORE],
     [{ key: 'Escape', wait: 300 }, RESTORE]
   ),
+  // P1432: the fallback encoder's select, opened and closed (nothing chosen).
+  state(
+    'out-encoder-open',
+    [
+      RESTORE,
+      { click: { name: 'Fallback video encoder', role: 'combo-box' }, wait: 700 },
+      { check: { has: ['Intel Quick Sync'], timeoutMs: 4000 } }
+    ],
+    [{ key: 'Escape', wait: 300 }],
+    [{ key: 'Escape', wait: 300 }]
+  ),
   // P659: the refusal stays once the field is left (Electron keeps it until the next edit); the field shows the setting.
   state(
     'out-refused-left',
@@ -147,5 +159,17 @@ export const ROWS = [
     'A refused width says the rule',
     ['out-refused', 'out-refused-left'],
     '^A landscape scene needs a width at least as large as the height\\.$'
-  )
+  ),
+  text('P1432', 'Label "Fallback video encoder"', DEFAULT, '^Fallback video encoder$', 'label'),
+  text('P1432', 'The "Beta" badge', DEFAULT, '^Beta$', 'label'),
+  text(
+    'P1432',
+    'Its description',
+    DEFAULT,
+    "^Used only when this PC's hardware encoder can't start\\."
+  ),
+  control('P1432', 'The select', DEFAULT, '^Fallback video encoder$', 'combo-box'),
+  text('P1432', '"Automatic"', ['out-encoder-open'], '^Automatic$'),
+  text('P1432', '"Intel Quick Sync"', ['out-encoder-open'], '^Intel Quick Sync$'),
+  text('P1432', '"Software only"', ['out-encoder-open'], '^Software only$')
 ]

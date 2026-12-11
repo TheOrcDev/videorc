@@ -170,9 +170,11 @@ export const SCENARIOS = [
     ...scenario('cm-copied', [
       ...seed(),
       { scroll: { dy: 800 }, wait: 400 },
-      { click: { name: 'Copy', role: 'button' }, wait: 500 }
+      // "Copied" shows for 1.5 s (Electron's COPIED_FEEDBACK_MS), so the state reads its tree at once.
+      { click: { name: 'Copy', role: 'button' }, wait: 50 }
     ]),
-    preserveClipboard: true
+    preserveClipboard: true,
+    settleMs: 0
   },
   // P1211: Forget everyone… asks first (cancelled).
   scenario(

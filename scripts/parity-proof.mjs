@@ -1003,7 +1003,9 @@ try {
                 await sleep(1200)
                 await runSteps(scenario.windowSteps, { window: currentWindow })
               }
-              await sleep(900)
+              // `settleMs` (900 by default): how long the state settles before its shot and tree. A state whose words
+              // last a moment (a 1.5 s "Copied") sets it low, so the tree is read while they show.
+              await sleep(scenario.settleMs ?? 900)
               await shoot(
                 recordPath(scenario.id, `${scenario.id}-${look}.png`),
                 `${scenario.id}-${look}`

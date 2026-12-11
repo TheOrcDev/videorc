@@ -381,8 +381,8 @@ linked, marked, exported or imported, and the preview is never played. No sound 
   were bare strings and are now text nodes.
 - **P1195**: the card has "Mark as bot" and "Forget Ada…" as buttons on the card, not in a "More for Ada" menu; both
   are proved as buttons, and Forget asks first.
-- **Still unticked**: P1209 ("Copied" shows for 1.5 s, as in Electron, and is gone before the shots; the line and
-  "Copy" pass).
+- **P1209**: "Copied" shows for 1.5 s, as in Electron, and was gone before the state's shots and tree; ticked on
+  2026-12-11 once `cm-copied` read its tree at once (the runner's new `settleMs`).
 
 ## Windows Sidekick → Clean cut (2026-12-10, #2786)
 
@@ -1165,6 +1165,61 @@ row's "Not set" were bare strings, so a screen reader never heard them, and the 
 (its keycap is a picture to a screen reader). The description is `description_text` now, "Not set" a text node, and the
 row says its key ("Shortcut, Ctrl+Alt+H") through `spoken_value`. The row opens Settings → Shortcuts.
 
+## Windows: two lines Electron never shows (2026-12-11, #2786)
+
+P409 and P752 are ticked on Windows on the same ground as their macOS cells (the 2026-12-03 re-read: they hold because
+Electron never shows them to a shipped user). P409: `sourcePermissionAlerts` in `renderer/lib/source-permissions.ts`
+sets `revealLabel: null` in every branch, Windows included, so the Reveal helper button never draws. P752:
+`BroadcastInfoFields` draws its Made for kids switch only when the caller passes `madeForKids`, and none of its three
+callers (`go-live-dialog.tsx`, `schedule-stream-dialog.tsx`, `tabs/streaming-tab.tsx`) does. YouTube's own Made for kids
+switch is P744, already ticked on Windows.
+
+## Windows: a refused save, the fallback encoder and the green screen (2026-12-11, #2786)
+
+Three proofs gained a state each; P1101, P1432, P582 and P583 are ticked on Windows. No app change.
+
+P1101: new state `av-save-error` in `scripts/lib/parity-proof-avatar-page.mjs` (PASS 48/48). The proxy refuses
+`cohost.settings.set`, a letter is typed into the avatar's Name and Enter saves it; the alert "Couldn't save the
+changes. Try again. If it keeps happening, export a support bundle from Health." is in the tree as an alert. The letter
+is taken off and saved again once the proxy lets saves through.
+
+P1432: new state `out-encoder-open` in `scripts/lib/parity-proof-output-local.mjs` (PASS 26/26). This PC has Intel Quick
+Sync, so the Beta "Fallback video encoder" select shows with its label, badge and description; it is opened, its
+Automatic, Intel Quick Sync and Software only are read, and Escape closes it with nothing chosen.
+
+P582 and P583: new state `cam-green` in `scripts/lib/parity-proof-camera-inspector.mjs` (its 9 rows PASS; the other 36
+passed on 2026-12-10). Green screen is pressed with the fixture camera, the Similarity, Smoothness and Spill removal
+sliders and the four "Hide … edge, percent of the camera" inputs under "Hide edges" are read with the help line, and Off
+is pressed again.
+
+## Windows: a chosen recordings folder, "Copied" and Sidekick's confirm cards (2026-12-11, #2786)
+
+P678, P679, P993, P995 and P1209 are ticked on Windows; P676 is unticked on Windows.
+
+P678 and P679: new `scripts/lib/parity-proof-output-folder.mjs` (PASS 4/4). An empty folder in the temp directory is
+planted as the stored recordings folder by a pushed `ui.settings.changed` at the start of each look. Output shows its
+name, "Show in Explorer" and "Use default"; Use default is pressed, and the default folder's words come back. Show in
+Explorer is never pressed: it would open an Explorer window the proof can't close. P676 is unticked on Windows: a chosen
+folder shows no free space there, because `recordings_folder::os::free_bytes` returns nothing on Windows (marked Phase
+4's), while Electron reads it with Node's `statfs`. It needs a Windows disk call in `videorc-app-core`, which has no
+Windows API dependency yet.
+
+P1209: "Copied" shows for 1.5 s, as in Electron, and was gone before the state's shots and tree.
+`scripts/parity-proof.mjs` takes a per-state `settleMs` (900 ms by default, the wait before the shots and the tree), and
+`cm-copied` sets it to 0: PASS.
+
+P995: new `scripts/lib/parity-proof-sm-confirm.mjs`. App change, in debug builds only: the
+`stream-manager-cards-composer-seed` gains a `confirmCommand` ("highlight", "remember" or "act"), a Sidekick command
+waiting for a yes in the chooser's place. Its cards read "Show this comment on stream?" with Show, "Remember this?" with
+Save, and "Sidekick asks first" with Yes, each with Cancel.
+
+P993: the same proof presses Enter, Esc, Backspace and Delete in the Stream Manager window over the confirm card. The
+proxy answers only the method each key must call (`cohost.command.confirm` for Enter, `cohost.command.cancel` for the
+rest) with the command `done` or `cancelled`, so the card goes only if the key called the right method; the removal card
+below stays, so the key went to the topmost card alone. PASS 12/12. Each look opens the window afresh: the Tab walk
+leaves the keyboard on a control, where only Esc answers a card (the line's "when nothing focused"). The digit keys that
+choose on a chooser are not pressed (nothing here may press a sound); `cards::card_key_answer`'s unit tests cover them.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1725,7 +1780,7 @@ until the runtime, visual and accessibility checks above can run.
 | P406 | "Reopen Videorc to record your screen." | Grant needs relaunch *(macOS)* | `renderer/lib/source-permissions.ts:114` | [x] | n/a | n/a |
 | P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* *(Linux: n/a, no permission rows there (system-access.ts:254; GPUI system_access.rs:332), so no alert)* | `renderer/lib/source-permissions.ts:63` | [x] | [x] | n/a |
 | P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* *(Linux: n/a, no permission rows there, so no Fix button (system-access.ts:254))* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [x] | n/a |
-| P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* *(Linux: n/a. Electron never shows it on Linux: `revealLabel` is null in every branch of `renderer/lib/source-permissions.ts` (:85, :120, :129))* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [ ] | n/a |
+| P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* *(Linux: n/a. Electron never shows it on Linux: `revealLabel` is null in every branch of `renderer/lib/source-permissions.ts` (:85, :120, :129))* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [x] | n/a |
 | P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [x] | [x] |
 
 ### Video column (video-sources.tsx)
@@ -1955,8 +2010,8 @@ until the runtime, visual and accessibility checks above can run.
 | P579 | "Green screen" / "Blue screen" tiles | Chroma key | `renderer/lib/camera-background-view.ts:224-225` | [x] | [x] | [x] |
 | P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [x] | [x] | [x] |
 | P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [ ] | [x] |
-| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [ ] | [x] |
-| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [ ] | [x] |
+| P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [x] | [x] |
+| P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [x] | [x] |
 | P584 | "Show all edges" | Clears the edge masks | `renderer/components/scene/camera-key-edges-fields.tsx:86-97` | [x] | [x] | [x] |
 | P585 | Hint line (blur caveat, screen hint) | Lighting or privacy advice | `renderer/components/camera-background/camera-background-section.tsx:69-74, 149-153` | [x] | [x] | [x] |
 | P586 | Dialog "Choose an image": tiles, "Open Images", "Done" | Pick a picture; empty "No images yet. Add one in Images." | `renderer/components/camera-background/camera-background-image-dialog.tsx:40-78` | [x] | [x] | [x] |
@@ -2099,10 +2154,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [x] | [x] |
+| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [ ] | [x] |
 | P677 | "Choose…" | Picks the folder | `renderer/components/tabs/recording-tab.tsx:555-558` | [x] | [x] | [x] |
-| P678 | "Show in Finder" / "Show in Explorer" / file-manager label | Reveals the folder *(label per platform)* | `renderer/components/tabs/recording-tab.tsx:559-568; renderer/lib/platform.ts:114-124` | [x] | [ ] | [x] |
-| P679 | "Use default" | Resets to the default folder | `renderer/components/tabs/recording-tab.tsx:569-582` | [x] | [ ] | [x] |
+| P678 | "Show in Finder" / "Show in Explorer" / file-manager label | Reveals the folder *(label per platform)* | `renderer/components/tabs/recording-tab.tsx:559-568; renderer/lib/platform.ts:114-124` | [x] | [x] | [x] |
+| P679 | "Use default" | Resets to the default folder | `renderer/components/tabs/recording-tab.tsx:569-582` | [x] | [x] | [x] |
 | P680 | "Keep original recording" switch | Also keeps the capture MKV | `renderer/components/tabs/recording-tab.tsx:585-595` | [x] | [x] | [x] |
 
 
@@ -2203,7 +2258,7 @@ until the runtime, visual and accessibility checks above can run.
 | P749 | "Title" + character counter | Broadcast title; required-error after touch | `renderer/components/streaming/broadcast-info-fields.tsx:79` | [x] | [x] | [x] |
 | P750 | "Description" textarea | Optional broadcast description | `renderer/components/streaming/broadcast-info-fields.tsx:102` | [x] | [x] | [x] |
 | P751 | "Privacy" segmented + hint ("Twitch, Kick and X are always public.") | YouTube privacy choice | `renderer/components/streaming/broadcast-info-fields.tsx:117` | [x] | [x] | [x] |
-| P752 | "Made for kids" switch (when provided) | YouTube kids flag | `renderer/components/streaming/broadcast-info-fields.tsx:135` | [x] | [ ] | [x] |
+| P752 | "Made for kids" switch (when provided) | YouTube kids flag | `renderer/components/streaming/broadcast-info-fields.tsx:135` | [x] | [x] | [x] |
 
 ### Category combobox (category-combobox.tsx)
 
@@ -2584,9 +2639,9 @@ until the runtime, visual and accessibility checks above can run.
 | P990 | Header "Sidekick" + "Alpha" + listening indicator + status | Sidekick identity and state | `renderer/components/stream-manager/stream-manager.tsx:1057` | [x] | [x] | [x] |
 | P991 | "Sidekick Live" switch | Turns Sidekick on/off (consent first) | `renderer/components/cohost-status.tsx:101` | [x] | [x] | [x] |
 | P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [x] | [x] |
-| P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [x] |
+| P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [x] | [x] |
 | P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [x] | [x] |
-| P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [x] |
+| P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [x] | [x] |
 | P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [x] | [x] |
 | P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [x] | [x] |
 | P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [x] | [x] |
@@ -2735,7 +2790,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1098 | "Zoom in on the bubble" button + "Bubble" dialog | Shows a larger bubble preview and picker | `renderer/components/buddy-persona-section.tsx:146` | [x] | [x] | [x] |
 | P1099 | "Personality" textarea + example chips | Sets the personality text | `renderer/components/buddy-persona-section.tsx:319` | [x] | [x] | [x] |
 | P1100 | "About you" textarea | Facts Sidekick uses to answer viewers | `renderer/components/buddy-persona-section.tsx:382` | [x] | [x] | [x] |
-| P1101 | Save error alert | Shows a failed save | `renderer/components/buddy-persona-section.tsx:122` | [x] | [ ] | [x] |
+| P1101 | Save error alert | Shows a failed save | `renderer/components/buddy-persona-section.tsx:122` | [x] | [x] | [x] |
 
 ### Avatar → Profile: Look, Still/Alive and living preview (buddy-pet-settings.tsx, buddy-avatar-section.tsx, buddy-look-section.tsx, buddy-look-tiles.tsx, buddy-pet-preview.tsx, buddy-test-dialog.tsx)
 
@@ -2878,7 +2933,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1206 | Retention quiet alert | Explains what is kept | `renderer/components/community/community-tab.tsx:645` | [x] | [x] | [x] |
 | P1207 | Premium: "Sidekick remembers" switch | Keeps facts viewers share | `renderer/components/community/community-tab.tsx:666` | [x] | [x] | [x] |
 | P1208 | Premium: "Community sync" switch (always disabled) | Placeholder for syncing across computers | `renderer/components/community/community-tab.tsx:680` | [x] | [x] | [x] |
-| P1209 | "Your data": disclosure line + "Copy" / "Copied" | Copies the viewer disclosure line | `renderer/components/community/community-tab.tsx:711` | [x] | [ ] | [x] |
+| P1209 | "Your data": disclosure line + "Copy" / "Copied" | Copies the viewer disclosure line | `renderer/components/community/community-tab.tsx:711` | [x] | [x] | [x] |
 | P1210 | "Export…" / "Import…" | Saves or loads the community file | `renderer/components/community/community-tab.tsx:724` | [x] | [x] | [x] |
 | P1211 | "Forget everyone…" + confirm "Forget everyone?" | Wipes all community data | `renderer/components/community/community-tab.tsx:746` | [x] | [x] | [x] |
 
@@ -3180,7 +3235,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1432 | "Fallback video encoder" (Beta) select: Automatic / Intel Quick Sync / Software only | Chooses the fallback H.264 encoder *(Windows with Intel Quick Sync only (hidden unless `quickSyncAvailable`, :35))* | `renderer/components/settings/encoder-preference-field.tsx:42 (used renderer/components/tabs/recording-tab.tsx:468)` | n/a | [ ] | n/a |
+| P1432 | "Fallback video encoder" (Beta) select: Automatic / Intel Quick Sync / Software only | Chooses the fallback H.264 encoder *(Windows with Intel Quick Sync only (hidden unless `quickSyncAvailable`, :35))* | `renderer/components/settings/encoder-preference-field.tsx:42 (used renderer/components/tabs/recording-tab.tsx:468)` | n/a | [x] | n/a |
 
 
 ## Dialogs
