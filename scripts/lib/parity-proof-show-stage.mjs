@@ -179,6 +179,27 @@ export const SCENARIOS = [
     finally: [...CANCEL, UNSEED]
   },
   {
+    // P376: nothing to share. A pushed `devices.changed` lists no screens or windows; the real list is read again after
+    // (Sources' Refresh).
+    id: 'ss-share-nothing',
+    open: STUDIO,
+    steps: [
+      SCROLL_TOP,
+      seed('open'),
+      { event: 'devices.changed', payload: { devices: [], warnings: [] }, wait: 800 },
+      SCROLL_DOWN,
+      { click: { name: 'Share screen…', role: 'button' }, wait: 1500 }
+    ],
+    close: CANCEL,
+    finally: [
+      ...CANCEL,
+      UNSEED,
+      { cmd: ['open-tab', { tab: 'sources' }], wait: 800 },
+      { click: { id: 'sources-refresh', role: 'button' }, opt: true, wait: 1500 },
+      { cmd: ['open-tab', { tab: 'studio' }], wait: 800 }
+    ]
+  },
+  {
     // P381, P383: a guest's menu.
     id: 'ss-guest-menu',
     open: STUDIO,
@@ -347,6 +368,12 @@ export const ROWS = [
   control('P373', '"Share screen…"', OPEN, '^Share screen…$', 'button'),
   control('P374', '"Stop sharing"', ['ss-screens'], '^Stop sharing$', 'button'),
   text('P375', 'Dialog "Share a screen"', ['ss-share-dialog'], '^Share a screen$', 'dialog'),
+  text(
+    'P376',
+    '"Nothing to share…"',
+    ['ss-share-nothing'],
+    '^Nothing to share\\. Check Screen Recording in System Settings\\.$'
+  ),
   control('P377', '"Hide screen"', ['ss-screens'], '^Hide screen', 'button'),
   text('P378', '"On stage" list', OPEN, '^On stage$', 'list'),
   text('P378', '"Backstage" list', OPEN, '^Backstage$', 'list'),
