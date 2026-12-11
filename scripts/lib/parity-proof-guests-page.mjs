@@ -62,6 +62,28 @@ const LOCKED = (() => {
   return r
 })()
 
+// A paid plan whose cloud isn't on yet: the rollout's lock, with no View Premium.
+const CLOUD_NOT_YET = (() => {
+  const r = room()
+  r.entitled = false
+  r.plan = 'premium'
+  r.allowance = { enabled: true, talkShows: true }
+  r.room.phase = 'closed'
+  return r
+})()
+// Entitled, but the allowance has no talk shows yet and the room is closed: the Guests page leaves the sidebar, and the
+// page itself (opened directly) shows the rollout's lock.
+const NO_TALK_SHOWS = (() => {
+  const r = room()
+  r.entitled = true
+  r.plan = 'premium'
+  r.allowance = { enabled: true, talkShows: false }
+  r.room.phase = 'closed'
+  return r
+})()
+const NO_VIEW_PREMIUM = { check: { lacks: [{ role: 'button', label: 'View Premium' }] } }
+const SIDEBAR_GUESTS = { role: 'button', label: 'Guests' }
+
 const NOW = '2026-12-11T10:00:00.000Z'
 const RECORDING = {
   event: 'recording.status',
@@ -157,6 +179,18 @@ export const SCENARIOS = [
   state('gp-closed', [seed('closed')]),
   // P896: no plan (Talk shows with guests come with Videorc Premium.), with View Premium; the room closed.
   state('gp-locked', [seed('closed'), ...push(LOCKED)]),
+  // P938: a paid plan whose cloud isn't on yet; no upsell.
+  state('gp-locked-cloud', [seed('closed'), ...push(CLOUD_NOT_YET), NO_VIEW_PREMIUM]),
+  // P938: no talk shows in the allowance yet; no upsell.
+  state('gp-locked-rollout', [seed('closed'), ...push(NO_TALK_SHOWS), NO_VIEW_PREMIUM]),
+  // P937: the Guests row shows with talk shows in the allowance, and leaves the sidebar without them (room closed).
+  state('gp-visible', [seed('closed'), ...push(LOCKED), { check: { has: [SIDEBAR_GUESTS] } }]),
+  {
+    id: 'gp-hidden',
+    open: { tab: 'studio' },
+    steps: [seed('closed'), ...push(NO_TALK_SHOWS), { check: { lacks: [SIDEBAR_GUESTS] } }],
+    finally: [UNSEED]
+  },
   // P939: recording holds a closed room.
   state('gp-session', [seed('closed'), RECORDING], [], [IDLE])
 ]
@@ -198,6 +232,26 @@ export const ROWS = [
     '^Talk shows with guests come with Videorc Premium\\.$'
   ),
   control('P896', 'Its "View Premium"', ['gp-locked'], '^View Premium$', 'button'),
+  text(
+    'P938',
+    'The cloud-not-yet lock',
+    ['gp-locked-cloud'],
+    "^Videorc Cloud isn't on for your account yet\\.$"
+  ),
+  text(
+    'P938',
+    'The talk-shows-not-yet lock',
+    ['gp-locked-rollout'],
+    "^Talk shows aren't on for your account yet\\.$"
+  ),
+  control('P937', '"Guests" in the sidebar (talk shows on)', ['gp-visible'], '^Guests$', 'button'),
+  control(
+    'P937',
+    'The sidebar without "Guests" (no talk shows)',
+    ['gp-hidden'],
+    '^Studio$',
+    'button'
+  ),
   text(
     'P896',
     'The session lock',
