@@ -10,8 +10,11 @@
 //! same 46–47 ms in every Health log line.
 //!
 //! `timeBeginPeriod` is per process on current Windows (10 2004 and later),
-//! counted per call, and undone by the matching `timeEndPeriod`: held only
-//! while a compositor run renders, so an idle app keeps the default clock.
+//! counted per call, and undone by the matching `timeEndPeriod`, so each
+//! frame loop holds its own guard: the CPU compositor run, the D3D11 session
+//! pump and the encoder bridge writer. One is held whenever any of them runs,
+//! which is the whole time the Studio Preview is live, minimized included. On
+//! a laptop that costs some battery, the price of even frame pacing.
 //! Windows 11 also ignores the request from a process it treats as not
 //! visible, which the windowless backend always is: measured on the desktop,
 //! `timeBeginPeriod(1)` alone left p95 at 46.4 ms; after the process opts out

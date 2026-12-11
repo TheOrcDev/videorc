@@ -2698,9 +2698,18 @@ impl CompositorCaptureLeaseGuard {
         }
     }
 
+    /// Releases the lease on a task of its own: a caller cancelled during
+    /// the await (a start cancelled in its give-back) still ends with the run
+    /// returned. A second release after a half-done one would find the lease
+    /// gone and return nothing, so Drop cannot be the backstop here.
     async fn release(mut self) {
         self.released = true;
-        let _ = release_compositor_capture_lease(&self.state, &self.session_id).await;
+        let state = self.state.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        let _ = tokio::spawn(async move {
+            let _ = release_compositor_capture_lease(&state, &session_id).await;
+        })
+        .await;
     }
 }
 
@@ -2751,10 +2760,17 @@ impl RestartedCompositorRunGuard {
         }
     }
 
-    /// Whether the run was still this session's and is now stopped.
+    /// Whether the run was still this session's and is now stopped. The stop
+    /// runs on a task of its own, so a caller cancelled during the await
+    /// still ends with the run stopped and the Preview reconciled; a second
+    /// stop after a half-done one finds no run and reconciles nothing.
     async fn stop(mut self) -> bool {
         self.stopped = true;
-        stop_restarted_session_compositor(&self.state, &self.run_id).await
+        let state = self.state.clone();
+        let run_id = std::mem::take(&mut self.run_id);
+        tokio::spawn(async move { stop_restarted_session_compositor(&state, &run_id).await })
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -2798,7 +2814,9 @@ async fn stop_restarted_session_compositor(state: &AppState, run_id: &str) -> bo
 /// first: a Preview reconciled while a capture still holds the permit
 /// retires its run instead of restarting it. A cancelled start drops the
 /// start's future (and the permit in it) before this slot, whose guards then
-/// schedule the same give-back.
+/// schedule the same give-back. A start cancelled during the give-back itself
+/// still ends with the compositor back: each guard's release or stop runs on
+/// a task of its own (W209).
 #[derive(Debug, Default)]
 struct StartingSessionCompositor {
     capture_lease: Option<CompositorCaptureLeaseGuard>,
@@ -38986,6 +39004,78 @@ mod tests {
         tear_down_the_preview(&state).await;
 
         preview.expect("the cancelled start's run is stopped and the Preview draws again");
+    }
+
+    /// Refuses a start that took the compositor, then cancels its give-back
+    /// midway: the compositor lifecycle lock is held so the stop or the
+    /// release waits on it, the give-back's future is dropped there, and the
+    /// slot it emptied drops with it. The lock is free again on return. The
+    /// run the start held.
+    async fn cancel_the_give_back_midway(state: &AppState, takes: StartTakes) -> String {
+        let mut starting = StartingSessionCompositor::default();
+        a_start_that_takes_the_compositor(state, &mut starting, takes, None)
+            .await
+            .expect_err("the start is refused");
+        let session_run = crate::compositor::compositor_status(state)
+            .await
+            .run_id
+            .expect("the start holds a run");
+        let lifecycle = state.compositor_lifecycle.lock().await;
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            starting.give_back_after_refused_start(state),
+        )
+        .await
+        .expect_err("the give-back waits on the compositor");
+        drop(starting);
+        drop(lifecycle);
+        session_run
+    }
+
+    /// W209 (#3033 follow-up): a start cancelled during its give-back, after
+    /// the refusal, still stops its own run and the Preview draws again. The
+    /// slot's guards were already taken, so their Drop cannot be the
+    /// backstop: the stop runs on a task the cancel does not drop.
+    #[tokio::test]
+    async fn a_start_cancelled_during_its_give_back_still_stops_its_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let session_run = cancel_the_give_back_midway(&state, StartTakes::ItsOwnRun).await;
+        assert_ne!(session_run, preview_run);
+        let preview = the_preview_draws_again(&state, &session_run).await;
+        tear_down_the_preview(&state).await;
+
+        preview.expect("the cancelled give-back still stops the run and the Preview draws again");
+    }
+
+    /// W209: the same cancel while the start gives back the Preview's armed
+    /// run still releases the lease, and the run draws for the Preview again.
+    #[tokio::test]
+    async fn a_start_cancelled_during_its_give_back_still_releases_the_preview_run() {
+        let state = test_state();
+        let preview_run = a_live_preview(&state).await;
+
+        let session_run = cancel_the_give_back_midway(&state, StartTakes::ThePreviewRun).await;
+        assert_eq!(session_run, preview_run);
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            while crate::compositor::compositor_capture_lease_run_id(&state)
+                .await
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let status = crate::compositor::compositor_status(&state).await;
+        tear_down_the_preview(&state).await;
+
+        released.expect("the cancelled give-back still releases the lease");
+        assert_eq!(status.run_id.as_deref(), Some(preview_run.as_str()));
+        assert_eq!(
+            status.frame_pipeline.consumer.as_deref(),
+            Some("native-preview")
+        );
     }
 
     /// W201: a start refused after it armed the Preview's run in place gives

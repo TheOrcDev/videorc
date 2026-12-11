@@ -2827,6 +2827,10 @@ mod runtime {
         let mut previous_tick_started: Option<Instant> = None;
         // Due time of the coming tick; every pace below sleeps to the next one.
         let mut next_tick_due = Instant::now();
+        // #2786: `pace_render_tick` sleeps on the system timer, so hold the
+        // 1 ms period for the pump's life. Starting this session suspends the
+        // CPU compositor and its guard with it.
+        let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
         while !stop.load(Ordering::Relaxed) {
             let frame_started_at = Instant::now();
             next_tick_due = super::windows_d3d11_next_render_tick_due(
