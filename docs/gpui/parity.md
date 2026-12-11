@@ -1348,6 +1348,25 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   read again after (Sources' Refresh).
 - **Ticked**: P376.
 
+## Windows Studio Audio (2026-12-11, #2786)
+
+- **Proof**: `scripts/lib/parity-proof-studio-audio.mjs`, PASS 23/23 (`--mitm --keywalk`). The microphone is the debug
+  build's synthetic one (`VIDEORC_CAPTION_CONTRACT_TEST=1`), which sends silence: no device is read and nothing plays.
+  Muted (the toggle clicked, then the chip and the dimmed meter), the mute key's chip, Gain at +6 dB with its "Reset to
+  0.0 dB" readout, and System audio on with its "On" chip, meter, Clips-off line and Gain. The takeover hint is a pushed
+  `screens.active.changed` with `screens.active` answered by backend-mitm, so nothing goes on air. "Level unavailable"
+  is the pushed live session of `os-integration-parity-seed`. The echo alert is a pushed `recording.status` (streaming)
+  and a `health.event` (`system-audio-echo-paused`) for that session; Resume is never pressed. Ctrl+↓ moves from the
+  Microphone strip to System audio's and Ctrl+↑ back, and a watchdog notice's "Open Audio" lands on the microphone
+  picker.
+- **Fixed**:
+  - P219: "Open Audio" focused the Microphone strip, not its picker. Electron focuses the picker
+    (`data-section-focus-control`), never the mute in the header, where a stray Space would mute a live microphone.
+    The picker's trigger now takes the Audio section's own focus handle (`Select::track_focus`).
+  - P206: the Audio section read the takeover on air only at launch and on a reconnect, so a takeover started while
+    the Studio was open never showed "Muted for takeover" or its hint. It now follows `screens.active.changed`.
+- **Ticked**: P200–P214, P217, P218, P219 (P215 and P216 are n/a on Windows).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1643,26 +1662,26 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P200 | "Microphone" row title | Microphone channel strip | `renderer/components/studio/audio-section.tsx:368` | [x] | [ ] | [x] |
-| P201 | "Muted"/takeover status badge | Says microphone is muted or held by takeover | `renderer/components/studio/audio-section.tsx:334` | [x] | [ ] | [x] |
-| P202 | Mute shortcut keys chip | Shows bound global mic-mute key | `renderer/components/studio/audio-section.tsx:340` | [x] | [ ] | [x] |
-| P203 | "Mute microphone" toggle | Mutes/unmutes mic; tooltip with shortcut | `renderer/components/studio/audio-section.tsx:341` | [x] | [ ] | [x] |
-| P204 | Microphone picker ("Off", "Finding microphones…") | Switches microphone live | `renderer/components/studio/audio-section.tsx:375` | [x] | [ ] | [x] |
-| P205 | Microphone level meter | Live level; dims when muted | `renderer/components/studio/audio-section.tsx:397` | [x] | [ ] | [x] |
-| P206 | Takeover hold hint | Why takeover is silencing the mic | `renderer/components/studio/audio-section.tsx:408` | [x] | [ ] | [x] |
-| P207 | Microphone "Gain" fader | −24…+24 dB, detent 0; readout resets "Reset to 0 dB" | `renderer/components/audio/gain-faders.tsx:42` | [x] | [ ] | [x] |
-| P208 | Session level unavailable line | Says bus sends no level | `renderer/components/studio/audio-section.tsx:416` | [x] | [ ] | [x] |
-| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:490` | [x] | [ ] | n/a |
-| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [ ] | n/a |
-| P211 | System audio status chip | On/Off/joining state words *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:505` | [x] | [ ] | n/a |
-| P212 | System audio meter | Level while recording/live/Clips bus runs *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:511` | [x] | [ ] | n/a |
-| P213 | Clips-off idle line | Says level shows only with Clips/session *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:220` | [x] | [ ] | n/a |
-| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | n/a |
+| P200 | "Microphone" row title | Microphone channel strip | `renderer/components/studio/audio-section.tsx:368` | [x] | [x] | [x] |
+| P201 | "Muted"/takeover status badge | Says microphone is muted or held by takeover | `renderer/components/studio/audio-section.tsx:334` | [x] | [x] | [x] |
+| P202 | Mute shortcut keys chip | Shows bound global mic-mute key | `renderer/components/studio/audio-section.tsx:340` | [x] | [x] | [x] |
+| P203 | "Mute microphone" toggle | Mutes/unmutes mic; tooltip with shortcut | `renderer/components/studio/audio-section.tsx:341` | [x] | [x] | [x] |
+| P204 | Microphone picker ("Off", "Finding microphones…") | Switches microphone live | `renderer/components/studio/audio-section.tsx:375` | [x] | [x] | [x] |
+| P205 | Microphone level meter | Live level; dims when muted | `renderer/components/studio/audio-section.tsx:397` | [x] | [x] | [x] |
+| P206 | Takeover hold hint | Why takeover is silencing the mic | `renderer/components/studio/audio-section.tsx:408` | [x] | [x] | [x] |
+| P207 | Microphone "Gain" fader | −24…+24 dB, detent 0; readout resets "Reset to 0 dB" | `renderer/components/audio/gain-faders.tsx:42` | [x] | [x] | [x] |
+| P208 | Session level unavailable line | Says bus sends no level | `renderer/components/studio/audio-section.tsx:416` | [x] | [x] | [x] |
+| P209 | "System audio" row | Switch, level, gain, issues *(macOS always; Linux/older Windows hidden (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:490` | [x] | [x] | n/a |
+| P210 | "System audio" switch | Turns system audio capture on/off; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:479` | [x] | [x] | n/a |
+| P211 | System audio status chip | On/Off/joining state words *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:505` | [x] | [x] | n/a |
+| P212 | System audio meter | Level while recording/live/Clips bus runs *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:511` | [x] | [x] | n/a |
+| P213 | Clips-off idle line | Says level shows only with Clips/session *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:220` | [x] | [x] | n/a |
+| P214 | System audio "Gain" fader | System audio gain with reset readout *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [x] | n/a |
 | P215 | Alert "System audio needs Screen Recording permission." + "Open Permissions" | Permission missing; opens Settings → Permissions *(macOS (permission))* | `renderer/components/studio/audio-section.tsx:464` | [x] | n/a | n/a |
 | P216 | Issue alert + "Open Permissions" (unavailable) | System audio unavailable fix *(macOS only)* | `renderer/components/studio/audio-section.tsx:470` | [x] | n/a | n/a |
-| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [ ] | n/a |
-| P218 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/studio/audio-section.tsx:240` | [x] | [ ] | [x] |
-| P219 | "Open Audio" focus target | Notifications land on mic picker | `renderer/components/studio/audio-section.tsx:82` | [x] | [ ] | [x] |
+| P217 | Echo alert + "Resume" | Echo guard paused system audio; resume *(all where shown)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/studio/audio-section.tsx:474` | [x] | [x] | n/a |
+| P218 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/studio/audio-section.tsx:240` | [x] | [x] | [x] |
+| P219 | "Open Audio" focus target | Notifications land on mic picker | `renderer/components/studio/audio-section.tsx:82` | [x] | [x] | [x] |
 
 ### Quick settings (quick-settings.tsx)
 

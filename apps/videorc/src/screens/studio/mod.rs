@@ -291,11 +291,11 @@ impl StudioPage {
         self.reveal_section(StudioSection::Scenes, cx);
     }
 
-    /// Open Audio (P172 / P180), from the session's door or the bell: the
-    /// Microphone strip focused and its row in view.
+    /// Open Audio (P172 / P180, P219), from the session's door or the bell:
+    /// the Microphone picker focused and its row in view.
     pub fn reveal_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let strip = self.audio.read(cx).focus_handle(cx);
-        strip.focus(window, cx);
+        let picker = self.audio.read(cx).open_audio_focus();
+        picker.focus(window, cx);
         self.reveal_section(StudioSection::Audio, cx);
     }
 
