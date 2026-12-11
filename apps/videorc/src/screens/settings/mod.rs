@@ -585,8 +585,8 @@ impl SettingsScreen {
         cx.notify();
     }
 
-    /// The SRT input switch: on, the camera list gains the SRT Camera, so
-    /// it reads again.
+    /// The SRT input switch: the camera list gains or loses the SRT Camera,
+    /// so it reads again.
     fn set_srt_input(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.srt_error = None;
         let studio = self.studio.clone();

@@ -500,7 +500,8 @@ impl<B: StudioBackend> Studio<B> {
                     state.preflight = Some(preflight);
                     state.open = true;
                 });
-                // Cleared for the check above; the dialog it opened gets it back.
+                // Cleared above for a new attempt; a dialog reopened for the
+                // same attempt gets the choice back.
                 if without_captions {
                     self.set_captions_suppressed_for_session(true);
                 }

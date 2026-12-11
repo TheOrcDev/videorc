@@ -1,7 +1,8 @@
 //! The SRT Camera's own settings on its row in Sources → Video → Camera
 //! (plan 255, `components/sources/srt-camera-fields.tsx`): the port, the
 //! passphrase every sender needs, the Connection and the lip-sync note.
-//! The words and the lock come from `sources_page::SrtCameraFieldsView`.
+//! The words come from `srt_input::copy`; the values and the lock from
+//! `sources_page::SrtCameraFieldsView`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -42,7 +43,8 @@ pub(super) struct SrtUi {
     port_refused: Option<&'static str>,
     /// The last change's refusal (`change.problem`).
     problem: Option<String>,
-    /// Counts copies, so only the last one's moment ends "Copied".
+    /// Counts copies, so only the last copy's timer turns "Copied" back to
+    /// "Copy".
     copied: u32,
     renew: DialogHandle,
     renewing: bool,

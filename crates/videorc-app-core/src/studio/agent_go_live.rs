@@ -3,8 +3,9 @@
 //!
 //! Runs the Go Live dialog's own preflight, gate, and confirm without opening
 //! the dialog (`GoLiveState::open` stays false), honours `destinations`,
-//! `title`, `allowPartial`, `withoutCaptions`, `allowNonPublic`, `allowNoSignal`, and stops
-//! cleanly if `agent.intent.cancel` arrives before confirm or before start.
+//! `title`, `allowPartial`, `withoutCaptions`, `allowNonPublic`,
+//! `allowNoSignal`, and stops cleanly if `agent.intent.cancel` arrives before
+//! confirm or before start.
 
 use std::collections::HashSet;
 use std::sync::Arc;

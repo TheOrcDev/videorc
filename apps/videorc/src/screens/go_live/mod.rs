@@ -107,9 +107,10 @@ pub struct GoLiveDialog {
     /// The privacy step, nested over the dialog (layer 1), so Escape and its
     /// safe answer come back to Go Live.
     privacy_dialog: DialogHandle,
-    /// Plan 255 D15: the SRT Camera's "Go live anyway?", what it was
-    /// answered for while the dialog is open, nested as the privacy step.
+    /// Plan 255 D15: the SRT Camera's "Go live anyway?", and what it was
+    /// answered for while the dialog is open.
     srt_ask: NoSignalAsk,
+    /// The ask, nested over the dialog as the privacy step is.
     srt_dialog: DialogHandle,
     /// A refused sender's detail line, under the ask.
     srt_detail: Option<String>,
@@ -340,8 +341,9 @@ impl GoLiveDialog {
         );
         let srt_detail =
             srt_input::ask_detail(snapshot.srt_input.state.as_ref()).map(str::to_string);
-        // The signal came back while the ask was up: back to the dialog
-        // without going live; the next Go live goes straight through.
+        // Nothing left to ask while the ask was up (the signal came back, or
+        // the camera no longer streams): back to the dialog without going
+        // live; the next Go live goes straight through.
         let srt_path = self.srt_ask.path;
         if let Some(path) = srt_path {
             self.srt_ask

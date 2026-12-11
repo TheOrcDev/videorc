@@ -1875,6 +1875,8 @@ impl<B: StudioBackend> Studio<B> {
                 self.resync().await;
                 self.follow_live_audio().await;
                 self.kick_remote_lists(true);
+                self.lock().srt_input.mark_stale();
+                self.srt_input_kick.notify_one();
             }
             BackendEvent::ConnectionClosed { reason } => {
                 {

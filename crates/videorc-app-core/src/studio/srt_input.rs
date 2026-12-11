@@ -2,9 +2,10 @@
 //! (`hooks/srt-input-host.tsx`, `lib/srt-input-view.ts`).
 //!
 //! Once connected, the core reads `srtInput.get` until an answer lands
-//! (Go Live can't ask about the camera's signal before it knows), then
-//! follows `srtInput.changed`. Every read and change carries a revision, so
-//! an answer older than the last event or change is dropped.
+//! (until then Go Live asks as if there were no signal), then follows
+//! `srtInput.changed`. Lagged events read it again. Every read and change
+//! carries a revision, so an answer older than the last event or change is
+//! dropped.
 
 use std::time::Duration;
 
@@ -139,6 +140,8 @@ impl SrtInputView {
 pub(super) struct SrtInputCore {
     pub view: SrtInputView,
     revision: u64,
+    /// Events were lost: the state may be old until the next answer.
+    stale: bool,
 }
 
 impl SrtInputCore {
@@ -152,7 +155,17 @@ impl SrtInputCore {
     /// `srtInput.changed`: the newest state, whatever is in flight.
     pub fn changed(&mut self, state: SrtInputState) {
         self.revision += 1;
+        self.stale = false;
         self.view.state = Some(state);
+    }
+
+    /// Events were lost: the next read runs even with a state.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    pub fn wants_read(&self) -> bool {
+        self.stale || self.view.state.is_none()
     }
 
     /// An answer for `revision`; dropped when an event or change came
@@ -161,6 +174,7 @@ impl SrtInputCore {
         if revision != self.revision {
             return false;
         }
+        self.stale = false;
         self.view.state = Some(state);
         true
     }
@@ -168,6 +182,7 @@ impl SrtInputCore {
     /// The connection closed: nothing is known until the next one reads.
     pub fn forget(&mut self) {
         self.revision += 1;
+        self.stale = false;
         self.view = SrtInputView::default();
     }
 }
@@ -316,8 +331,9 @@ impl NoSignalAsk {
         self.go_on(path, facts).map(|anyway| (path, anyway))
     }
 
-    /// The facts for the path the ask is up for, as they are now: the
-    /// signal came back, so the ask closes without going live.
+    /// The facts for the path the ask is up for, as they are now. Nothing
+    /// left to ask (the signal came back, or the camera no longer streams):
+    /// the ask closes without going live.
     pub fn follow(&mut self, facts: Option<&AskFacts>) {
         if facts.is_none() {
             self.path = None;
@@ -364,13 +380,13 @@ pub fn targets_left_out(saved: &Value, sent: &Value) -> Vec<String> {
 }
 
 impl<B: StudioBackend> Studio<B> {
-    /// Reads the state once kicked (a new connection), until it lands.
-    /// [`Self::drive`] runs it.
+    /// Reads the state once kicked (a new connection, lost events), until
+    /// it lands. [`Self::drive`] runs it.
     pub(super) async fn read_srt_input_when_kicked(&self) {
         loop {
             self.srt_input_kick.notified().await;
             let mut delay = FIRST_READ_RETRY;
-            while self.is_connected() && self.lock().srt_input.view.state.is_none() {
+            while self.is_connected() && self.lock().srt_input.wants_read() {
                 let revision = self.lock().srt_input.begin();
                 let answer = self
                     .backend
@@ -435,6 +451,7 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `srtCameraHasNoSignal` on the exact `session.start` parameters.
+    /// Never in an open talk show.
     pub(super) fn srt_camera_has_no_signal(&self, params: &StartSessionParams) -> bool {
         if self.talk_show_room_open() {
             return false;
@@ -470,7 +487,7 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    /// `set(params)`: the setting changed. `Err` carries the sentence the
+    /// `set(params)`: asks for the change. `Err` carries the sentence the
     /// surface shows.
     pub async fn set_srt_input(&self, params: SrtInputSetParams) -> Result<(), String> {
         let params = serde_json::to_value(params).unwrap_or_else(|_| json!({}));
@@ -581,6 +598,22 @@ mod tests {
 
         core.forget();
         assert_eq!(core.view, SrtInputView::default());
+    }
+
+    #[test]
+    fn lost_events_read_the_state_again_until_an_answer_lands() {
+        let mut core = SrtInputCore::default();
+        assert!(core.wants_read());
+        core.changed(state(true, true));
+        assert!(!core.wants_read());
+        core.mark_stale();
+        assert!(core.wants_read(), "the state may be old");
+        let read = core.begin();
+        assert!(core.answered(read, state(true, true)));
+        assert!(!core.wants_read());
+        core.mark_stale();
+        core.changed(state(true, true));
+        assert!(!core.wants_read(), "a fresh event counts as an answer");
     }
 
     #[test]

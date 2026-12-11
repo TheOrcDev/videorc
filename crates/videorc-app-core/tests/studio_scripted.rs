@@ -14,6 +14,7 @@ use videorc_app_core::client::methods::RemoteIntentAckParams;
 use videorc_app_core::client::{BackendEvent, RpcError};
 use videorc_app_core::studio::inspector::StartGates;
 use videorc_app_core::studio::session::READY_TO_START_MESSAGE;
+use videorc_app_core::studio::srt_input::GoOnPath;
 use videorc_app_core::studio::transport::{RecordButtonState, TransportView};
 use videorc_app_core::studio::{
     Connection, HealthTone, SessionActivity, SessionEffect, SessionPhase, SessionStartFailureKind,
@@ -103,6 +104,9 @@ struct Script {
     resolver_calls: Vec<Value>,
     scene_load: Option<Value>,
     scene_loads: Vec<Value>,
+    /// Plan 255: how `srtInput.get` answers, in order (none left: not
+    /// connected).
+    srt_answers: VecDeque<Result<Value, RpcError>>,
     /// A livestream RPC waits for a permit here when set.
     livestream_gate: Option<Arc<Semaphore>>,
     /// One livestream method waits for a permit here; the rest answer.
@@ -187,6 +191,10 @@ impl StudioBackend for Scripted {
                 script.camera_requests.push((method.to_string(), params));
                 Ok(status)
             }
+            "srtInput.get" => script
+                .srt_answers
+                .pop_front()
+                .unwrap_or_else(|| Err(RpcError::not_connected(method))),
             _ => Err(RpcError::not_connected(method)),
         }
     }
@@ -7939,6 +7947,10 @@ async fn a_go_live_without_the_srt_cameras_signal_asks_again_before_it_starts() 
     assert!(state.open, "Go Live opens again: {state:?}");
     assert_eq!(state.excluded, vec!["custom".to_string()]);
     assert!(studio.snapshot().captions_suppressed_for_session);
+    assert!(
+        studio.go_live_srt_ask(GoOnPath::Confirm).is_some(),
+        "the reopened dialog asks, as the start refuses"
+    );
     let validated = backend
         .script
         .lock()
@@ -7968,6 +7980,7 @@ async fn a_retry_checks_the_srt_camera_again_and_reopens_go_live() {
     });
     studio.open_go_live().await;
     studio.resolve_go_live_blocker("custom", "exclude").await;
+    assert_eq!(studio.go_live_srt_ask(GoOnPath::Confirm), None);
     studio.confirm_go_live(false).await;
     assert_eq!(backend.count("session.start"), 1);
     assert!(studio.snapshot().session.start_failure.is_some());
@@ -7987,4 +8000,59 @@ async fn a_retry_checks_the_srt_camera_again_and_reopens_go_live() {
     let state = studio.go_live_now();
     assert!(state.open, "{state:?}");
     assert_eq!(state.excluded, vec!["custom".to_string()]);
+}
+
+/// Plan 255: the SRT input is read once connected, again after a failed
+/// read, and again after lost events (a missed `srtInput.changed` would
+/// leave the signal old).
+#[tokio::test]
+async fn the_srt_input_is_read_until_it_lands_and_again_after_lost_events() {
+    let state = |signal: &str| match srt_input_changed(signal) {
+        BackendEvent::Untyped { payload, .. } => payload,
+        _ => unreachable!(),
+    };
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.srt_answers = VecDeque::from([
+            Err(RpcError::new("srtInput.get", "internal", "Busy.")),
+            Ok(state("receiving")),
+            Ok(state("waiting")),
+        ]);
+    });
+    let studio = new_studio(&backend);
+    let (events, receiver) = broadcast::channel(16);
+    let driver = tokio::spawn(Arc::clone(&studio).drive(receiver));
+    let signal = || {
+        studio
+            .snapshot()
+            .srt_input
+            .state
+            .map(|state| state.status.signal)
+    };
+    let until = |wanted: videorc_protocol::SrtCameraSignal| async move {
+        while signal() != Some(wanted) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+
+    events.send(ready()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        until(videorc_protocol::SrtCameraSignal::Receiving),
+    )
+    .await
+    .expect("the read lands after its retry");
+    assert_eq!(backend.count("srtInput.get"), 2);
+
+    events
+        .send(BackendEvent::ClientLagged { skipped: 3 })
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        until(videorc_protocol::SrtCameraSignal::Waiting),
+    )
+    .await
+    .expect("lost events read it again");
+    assert_eq!(backend.count("srtInput.get"), 3);
+    driver.abort();
 }

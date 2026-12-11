@@ -217,8 +217,6 @@ mod tests {
         );
     }
 
-    /// Plan 255 D6: the SRT Camera's sender picks its rate; its status line
-    /// gives it.
     #[test]
     fn says_nothing_for_the_srt_camera_whatever_its_sender_sends() {
         let srt = json!({"state": "live", "cameraId": videorc_protocol::SRT_CAMERA_ID,
