@@ -1251,6 +1251,24 @@ Use stream key), and the link opens YouTube Studio. The debug-only `studio-go-li
 `scripts/lib/parity-proof-go-live-dialog.mjs`: YouTube refused with its API paused, Custom RTMP ready; the alert, the
 failure, both buttons and "Ready: Custom RTMP" PASS 5/5. Nothing in the alert is pressed and nothing goes live.
 
+## Windows Studio and Scene: the runtime notice's buttons, Hide screen and the banner list (2026-12-11, #2786)
+
+P173, P175, P330 and P596 are ticked on Windows. No app change.
+
+P173 and P175: `scripts/lib/parity-proof-studio-notices.mjs` gained rows and two states (PASS 21/21). On the seeded
+failed recording's notice, "Open Library" is pressed and the Library's heading shows, and "Dismiss" is pressed and the
+notice goes while the Studio stays.
+
+P330: new `scripts/lib/parity-proof-studio-hide-toggle.mjs` (PASS 3/3). The backend proxy answers `screen.hide`,
+`screen.show` and `screen.privacy.get`, so the screen is never really hidden. Hide screen becomes Show screen once the
+answer is hidden, Show screen puts Hide screen back, and a refused hide toasts "Couldn't hide your screen".
+
+P596: new `scripts/lib/parity-proof-scene-banner-list.mjs` (PASS 5/5). The Scene page's "Banners" list names each banner
+with "Showing" and its Hide, and pressing a row selects that banner (the inspector's heading names it). P605 stays open:
+the Opacity slider is named and moves with its arrow keys, but its "100%" readout is a bare string and the slider
+carries no value, so a screen reader never hears how opaque the banner is. Both are in the kit's `PowerSlider`, a file
+synced from videorc-ui, so the fix belongs there (as the Output steppers' names do).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1499,9 +1517,9 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P171 | Runtime alert (destructive/warning, role=alert) | Recording failed or degraded, backend message | `renderer/components/studio/session-runtime-alert.tsx:35` | [x] | [x] | [x] |
 | P172 | "Open Audio" | Focuses Studio microphone row (lost/silent mic) | `renderer/components/studio/session-runtime-alert.tsx:50` | [x] | [x] | [x] |
-| P173 | "Open Library" | Opens Library for the saved file | `renderer/components/studio/session-runtime-alert.tsx:60` | [x] | [ ] | [x] |
+| P173 | "Open Library" | Opens Library for the saved file | `renderer/components/studio/session-runtime-alert.tsx:60` | [x] | [x] | [x] |
 | P174 | Reveal ("Show in Finder"/"Show in Explorer"/"Show in folder") | Reveals saved recording *(label per OS (apps/desktop/src/renderer/src/lib/platform.ts))* | `renderer/components/studio/session-runtime-alert.tsx:65` | [x] | [x] | [x] |
-| P175 | "Dismiss" | Clears notice | `renderer/components/studio/session-runtime-alert.tsx:70` | [x] | [ ] | [x] |
+| P175 | "Dismiss" | Clears notice | `renderer/components/studio/session-runtime-alert.tsx:70` | [x] | [x] | [x] |
 
 ### Watchdog alert card (watchdog-alert-card.tsx)
 
@@ -1697,7 +1715,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P330 | Hide/Show toggle | One shared hide state; error toast on failure | `renderer/components/studio/screen-privacy-control.tsx:63` | [x] | [ ] | [x] |
+| P330 | Hide/Show toggle | One shared hide state; error toast on failure | `renderer/components/studio/screen-privacy-control.tsx:63` | [x] | [x] | [x] |
 | P331 | Default key | Control+Alt+H unless changed | `shared/global-shortcuts.ts:3` | [x] | [x] | [x] |
 | P332 | Disabled reason | Refused hide or offline | `renderer/components/studio/screen-privacy-control.tsx:59` | [x] | [x] | [x] |
 | P333 | Room privacy chip + tooltip | Room's own status and observations | `renderer/components/studio/screen-privacy-control.tsx:80` | [x] | [x] | [x] |
@@ -2065,7 +2083,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P596 | "Banners" section list (thumbnail, name, timing chip, "Showing") | Lists every banner; click selects it on the stage | `renderer/components/scene/banner-inspector.tsx:148-229; banner-timing-chip.tsx` | [x] | [ ] | [x] |
+| P596 | "Banners" section list (thumbnail, name, timing chip, "Showing") | Lists every banner; click selects it on the stage | `renderer/components/scene/banner-inspector.tsx:148-229; banner-timing-chip.tsx` | [x] | [x] | [x] |
 | P597 | Row "Show" / "Hide" ("Show {name}") | Toggles the banner; the limit reason is "Four banners are showing…" | `renderer/components/scene/banner-inspector.tsx:213-225; renderer/lib/banners.ts:15` | [x] | [x] | [x] |
 | P598 | Offline alert | Shown while reconnecting | `renderer/components/scene/banner-inspector.tsx:181` | [x] | [x] | [x] |
 | P599 | "Loading banners…" | Shown before the list loads | `renderer/components/scene/banner-inspector.tsx:230-237` | [x] | [x] | [x] |
