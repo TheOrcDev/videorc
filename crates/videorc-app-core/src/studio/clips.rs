@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use videorc_protocol::{
-    ArrangementMode, LayoutPreset, RecordingState, ReplayBufferState, ReplayParams, SRT_CAMERA_ID,
-    StartSessionParams,
+    ArrangementMode, LayoutPreset, LayoutSettings, RecordingState, ReplayBufferState, ReplayParams,
+    SRT_CAMERA_ID, Scene, SceneSourceKind, SourceSelection, StartSessionParams,
 };
 
 use super::preview_scene::layout_preset_needs_screen;
@@ -762,6 +762,42 @@ pub fn after_sources_not_ready(
 }
 
 // --- The buffer-only start ------------------------------------------------
+
+/// Whether the committed scene a start would send disagrees with the camera
+/// the same start selects: the selected camera has no layer in a layout that
+/// shows one, or a camera layer names another camera. The scene is the
+/// Studio's copy of the last idle commit; at launch on a slow machine that
+/// commit can land before the working camera does, and a ring started with
+/// it ran without the camera until the next scene commit, which never comes
+/// while only the ring runs (laptop report 2026-12-10: "camera layers:
+/// none" with the camera selected and live). The backend's own scene for a
+/// layout adds the camera layer exactly when this expects one
+/// (`build_scene_from_capture_config`).
+pub fn scene_misses_selected_camera(
+    scene: Option<&Scene>,
+    sources: &SourceSelection,
+    layout: &LayoutSettings,
+) -> bool {
+    let Some(scene) = scene else {
+        return false;
+    };
+    let mut cameras = scene
+        .sources
+        .iter()
+        .filter(|source| source.kind == SceneSourceKind::Camera);
+    let layout_shows_camera = layout.arrangement_mode == ArrangementMode::Freeform
+        || !matches!(
+            layout.layout_preset,
+            LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
+        );
+    let selected = sources.camera_id.as_deref();
+    let missing = layout_shows_camera
+        && selected.is_some()
+        && !cameras
+            .clone()
+            .any(|source| source.device_id.as_deref() == selected);
+    missing || cameras.any(|source| source.device_id.as_deref() != selected)
+}
 
 /// `startBufferOnlySession`'s request: the Record session's params with no
 /// file and no stream, the ring attached, no captions and no simulcast.
