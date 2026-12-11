@@ -151,6 +151,8 @@ pub struct SettingsScreen {
     tab: SettingsTab,
     chat: Loaded<ChatEmotes>,
     usage: Loaded<UsageStats>,
+    /// The SRT input switch's last refusal (plan 255).
+    srt_error: Option<String>,
     remote: Option<RemoteControlStatus>,
     phone: Option<RemoteLanStatus>,
     agents: Option<AgentsStatus>,
@@ -227,6 +229,7 @@ impl SettingsScreen {
                         .iter()
                         .map(|scene| (scene.id.clone(), scene.name.clone()))
                         .collect::<Vec<_>>(),
+                    state.srt_input.clone(),
                 )
             };
             let mut previous = relevant(&changes.borrow());
@@ -384,6 +387,7 @@ impl SettingsScreen {
             tab,
             chat: Loaded::default(),
             usage: Loaded::default(),
+            srt_error: None,
             remote: None,
             phone: None,
             agents: None,
@@ -574,6 +578,33 @@ impl SettingsScreen {
                     this.error = Some(failure.into());
                 }
                 this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The SRT input switch: on, the camera list gains the SRT Camera, so
+    /// it reads again.
+    fn set_srt_input(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.srt_error = None;
+        let studio = self.studio.clone();
+        let job = self.runtime.spawn(async move {
+            let params = videorc_app_core::protocol::SrtInputSetParams {
+                enabled: Some(enabled),
+                ..Default::default()
+            };
+            let result = studio.set_srt_input(params).await;
+            if result.is_ok() {
+                let _ = studio.refresh_sources().await;
+            }
+            result
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = entity.update(cx, |this, cx| {
+                this.srt_error = result.err();
                 cx.notify();
             });
         })

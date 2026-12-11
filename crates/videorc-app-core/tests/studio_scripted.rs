@@ -7500,7 +7500,7 @@ async fn a_rejected_split_goes_live_on_one_shared_encode_at_the_streams_profile(
         (1920, 1080, 6000)
     );
 
-    studio.confirm_go_live().await;
+    studio.confirm_go_live(false).await;
     let started = backend.script.lock().unwrap().started_with.clone();
     assert_eq!(started.len(), 1, "one start");
     let recording = &started[0].output.video;
@@ -7616,7 +7616,7 @@ async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it(
     assert_eq!(probes[1]["streamProfile"]["height"], json!(720));
 
     let mut notices = studio.notices();
-    studio.confirm_go_live().await;
+    studio.confirm_go_live(false).await;
     let titles = shown_titles(&mut notices);
     assert!(
         titles.iter().any(|t| t == "Streaming at 720p · 30 fps"),
@@ -7826,4 +7826,165 @@ async fn a_camera_pick_after_launch_is_not_started_again_by_the_launch() {
     let script = backend.script.lock().unwrap();
     let (_, params) = script.camera_requests.last().unwrap();
     assert_eq!(params["sources"]["cameraId"], "camera:2");
+}
+
+/// Plan 255 D15: the SRT Camera's state as `srtInput.changed` sends it.
+fn srt_input_changed(signal: &str) -> BackendEvent {
+    BackendEvent::Untyped {
+        event: "srtInput.changed".into(),
+        payload: json!({
+            "supported": true, "enabled": true, "port": 9000,
+            "connection": "wifi", "latencyMs": 120, "passphrase": "secret",
+            "cameraId": videorc_protocol::SRT_CAMERA_ID,
+            "cameraName": "SRT Camera (port 9000)",
+            "status": {"listening": true, "signal": signal, "senderConnected": false,
+                       "senderSession": 0, "framesDecoded": 0,
+                       "detail": "Waiting for SRT stream on port 9000"}
+        }),
+    }
+}
+
+/// A Studio going live with the SRT Camera to Twitch and a second Custom
+/// RTMP destination, every output check and destinations' check answered.
+async fn srt_go_live_studio(signal: &str) -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let mut config = capture_config_with_twitch();
+    config["streamEnabled"] = json!(true);
+    config["sources"] = json!({
+        "cameraId": videorc_protocol::SRT_CAMERA_ID, "cameraName": "SRT Camera",
+        "screenId": "screen:screencapturekit:1", "screenName": "screen:screencapturekit:1"
+    });
+    config["layout"] = json!({"layoutPreset": "camera-only"});
+    let mut custom = config["streaming"]["targets"][0].clone();
+    custom["id"] = json!("custom");
+    custom["platform"] = json!("custom");
+    custom["label"] = json!("Custom RTMP");
+    config["streaming"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(custom);
+    config["streaming"]["mode"] = json!("multi");
+    config["streaming"]["enabledTargetIds"] = json!(["twitch", "custom"]);
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(config.to_string()),
+        );
+        script.device_ids = Some(vec![
+            videorc_protocol::SRT_CAMERA_ID.to_string(),
+            "screen:screencapturekit:1".to_string(),
+        ]);
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let row = |id: &str, platform: &str, label: &str| {
+        json!({
+            "targetId": id, "platform": platform, "label": label,
+            "authMode": "manual-rtmp", "ready": true, "message": "",
+            "chatRead": "unavailable", "chatWrite": "unavailable", "chatMessage": "",
+        })
+    };
+    let video = json!({ "preset": "tutorial-1080p30", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000 });
+    for _ in 0..12 {
+        answer_livestream(
+            &backend,
+            "stream.output.topology.probe",
+            json!({
+                "streamProfile": video, "recordingProfile": video, "outputRoles": ["shared"],
+                "effectiveBridgeOutput": "nv12", "effectiveEncodeBackend": "video-toolbox",
+                "probeState": "not-required",
+            }),
+        );
+        answer_livestream(
+            &backend,
+            "streamTargets.confirmation.validate",
+            json!({
+                "valid": true,
+                "destinations": [row("twitch", "twitch", "Twitch"), row("custom", "custom", "Custom RTMP")],
+                "issues": [],
+            }),
+        );
+    }
+    studio.handle_event(srt_input_changed(signal)).await;
+    (backend, studio)
+}
+
+/// Plan 255 D15 (C3, C4): Go live with the SRT Camera showing no signal and
+/// no "Go live anyway" is refused right before `session.start`, quietly (no
+/// failure to retry). The toast says Go Live opens again, and it does as
+/// the same attempt: the destination left out stays out and "Go live
+/// without captions" stays chosen. "Go live anyway" then starts.
+#[tokio::test]
+async fn a_go_live_without_the_srt_cameras_signal_asks_again_before_it_starts() {
+    let (backend, studio) = srt_go_live_studio("waiting").await;
+    studio.open_go_live().await;
+    assert!(studio.go_live_now().open, "{:?}", studio.go_live_now());
+    studio.resolve_go_live_blocker("custom", "exclude").await;
+    studio.set_captions_suppressed_for_session(true);
+    let mut notices = studio.notices();
+
+    studio.confirm_go_live(false).await;
+
+    assert_eq!(
+        backend.count("session.start"),
+        0,
+        "refused before the start"
+    );
+    let snapshot = studio.snapshot();
+    assert_eq!(snapshot.session.start_failure, None, "no failure to retry");
+    assert_eq!(snapshot.session.phase, SessionPhase::Idle);
+    let ids = shown_ids(&mut notices);
+    assert_eq!(ids, vec!["srt-no-signal-start".to_string()], "{ids:?}");
+    let state = studio.go_live_now();
+    assert!(state.open, "Go Live opens again: {state:?}");
+    assert_eq!(state.excluded, vec!["custom".to_string()]);
+    assert!(studio.snapshot().captions_suppressed_for_session);
+    let validated = backend
+        .script
+        .lock()
+        .unwrap()
+        .livestream_calls
+        .iter()
+        .rfind(|(method, _)| method == "streamTargets.confirmation.validate")
+        .map(|(_, params)| params["streaming"]["enabledTargetIds"].clone());
+    assert_eq!(validated, Some(json!(["twitch"])), "checked without it");
+
+    studio.confirm_go_live(true).await;
+    assert_eq!(backend.count("session.start"), 1, "Go live anyway starts");
+}
+
+/// Plan 255 D15 (C5): the failure's Retry never carries "Go live anyway".
+/// The signal went while the failure waited, so the Retry is refused the
+/// same quiet way and Go Live opens again without what the start left out.
+#[tokio::test]
+async fn a_retry_checks_the_srt_camera_again_and_reopens_go_live() {
+    let (backend, studio) = srt_go_live_studio("receiving").await;
+    backend.with(|script| {
+        script.start_answers.push_back(Err(RpcError::new(
+            "session.start",
+            "session-start-failed",
+            "The encoder didn't start.",
+        )));
+    });
+    studio.open_go_live().await;
+    studio.resolve_go_live_blocker("custom", "exclude").await;
+    studio.confirm_go_live(false).await;
+    assert_eq!(backend.count("session.start"), 1);
+    assert!(studio.snapshot().session.start_failure.is_some());
+
+    studio.handle_event(srt_input_changed("waiting")).await;
+    let mut notices = studio.notices();
+    assert!(matches!(
+        studio.retry_start().await,
+        StartOutcome::Refused { .. }
+    ));
+
+    assert_eq!(backend.count("session.start"), 1, "the Retry didn't start");
+    assert_eq!(
+        shown_ids(&mut notices),
+        vec!["srt-no-signal-start".to_string()]
+    );
+    let state = studio.go_live_now();
+    assert!(state.open, "{state:?}");
+    assert_eq!(state.excluded, vec!["custom".to_string()]);
 }

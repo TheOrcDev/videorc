@@ -2261,7 +2261,7 @@ impl SmokeCommandHandler for StudioSmoke {
                         .unwrap_or("state")
                     {
                         "open" => self.studio.open_go_live().await,
-                        "confirm" => self.studio.confirm_go_live().await,
+                        "confirm" => self.studio.confirm_go_live(false).await,
                         "cancel" => self.studio.cancel_go_live().await,
                         // Debug-only: the dialog open on a fake preflight and
                         // output check (no platform call), for the per-line

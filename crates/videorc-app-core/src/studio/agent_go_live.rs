@@ -3,7 +3,7 @@
 //!
 //! Runs the Go Live dialog's own preflight, gate, and confirm without opening
 //! the dialog (`GoLiveState::open` stays false), honours `destinations`,
-//! `title`, `allowPartial`, `withoutCaptions`, `allowNonPublic`, and stops
+//! `title`, `allowPartial`, `withoutCaptions`, `allowNonPublic`, `allowNoSignal`, and stops
 //! cleanly if `agent.intent.cancel` arrives before confirm or before start.
 
 use std::collections::HashSet;
@@ -118,6 +118,10 @@ pub struct HeadlessGoLiveInput<'a> {
     pub entitlement_reason: Option<String>,
     pub allow_partial: bool,
     pub allow_non_public: bool,
+    /// Plan 255 D15: this attempt streams the SRT Camera with no signal.
+    pub srt_no_signal: bool,
+    /// Go live anyway (the dialog's "Go live anyway?").
+    pub allow_no_signal: bool,
 }
 
 /// Applies the dialog's confirm gate headlessly (`decideHeadlessGoLive`).
@@ -131,6 +135,8 @@ pub fn decide_headless_go_live(input: HeadlessGoLiveInput<'_>) -> HeadlessDecisi
         entitlement_reason,
         allow_partial,
         allow_non_public,
+        srt_no_signal,
+        allow_no_signal,
     } = input;
     let gate = golive::confirm_gate(
         Some(preflight),
@@ -141,6 +147,11 @@ pub fn decide_headless_go_live(input: HeadlessGoLiveInput<'_>) -> HeadlessDecisi
         false,
     );
     if !gate.blocked {
+        if srt_no_signal && !allow_no_signal {
+            return HeadlessDecision::Refuse(
+                super::srt_input::copy::HEADLESS_NO_SIGNAL.to_string(),
+            );
+        }
         if !gate.non_public_youtube.is_empty() && !allow_non_public {
             return HeadlessDecision::Refuse(go_live_privacy::headless_refusal(
                 &gate.non_public_youtube,
@@ -317,6 +328,7 @@ impl<B: StudioBackend> Studio<B> {
         let allow_partial = args.get("allowPartial").and_then(Value::as_bool) == Some(true);
         let without_captions = args.get("withoutCaptions").and_then(Value::as_bool) == Some(true);
         let allow_non_public = args.get("allowNonPublic").and_then(Value::as_bool) == Some(true);
+        let allow_no_signal = args.get("allowNoSignal").and_then(Value::as_bool) == Some(true);
 
         let all_targets = stream_targets(&snapshot.settings.capture_doc);
         let mut excluded = match headless_exclusions(&all_targets, destinations.as_deref()) {
@@ -387,6 +399,8 @@ impl<B: StudioBackend> Studio<B> {
             entitlement_reason: entitlement_reason.clone(),
             allow_partial,
             allow_non_public,
+            srt_no_signal: self.srt_ask_facts(&sent_doc).is_some(),
+            allow_no_signal,
         });
         if let HeadlessDecision::Exclude(extra) = decision {
             excluded.extend(extra);
@@ -405,6 +419,8 @@ impl<B: StudioBackend> Studio<B> {
                 entitlement_reason: entitlement_reason.clone(),
                 allow_partial: false,
                 allow_non_public,
+                srt_no_signal: self.srt_ask_facts(&sent_doc).is_some(),
+                allow_no_signal,
             });
         }
 
@@ -467,6 +483,8 @@ impl<B: StudioBackend> Studio<B> {
                 entitlement_reason,
                 allow_partial: false,
                 allow_non_public,
+                srt_no_signal: self.srt_ask_facts(&sent).is_some(),
+                allow_no_signal,
             });
             let msg = match blocked {
                 HeadlessDecision::Refuse(message) => message,
@@ -527,6 +545,9 @@ impl<B: StudioBackend> Studio<B> {
         self.edit_go_live_state(|state| {
             *state = GoLiveState::default();
         });
+        // The start asks once more, on the composition it sends: the SRT
+        // Camera's hold can run out during the checks above.
+        let srt_refusal = (!allow_no_signal).then_some(super::srt_input::copy::HEADLESS_NO_SIGNAL);
         let outcome = self
             .start_via(
                 SessionStartIntent::livestream(record),
@@ -535,6 +556,7 @@ impl<B: StudioBackend> Studio<B> {
                     rpc: super::StartRpc::SessionStart,
                     owner: Some(streaming.clone()),
                     output_video: self.session_output_video(&output),
+                    srt_refusal,
                 },
             )
             .await;
@@ -545,9 +567,14 @@ impl<B: StudioBackend> Studio<B> {
             .session_id
             .clone()
             .filter(|id| !id.is_empty());
-        let (super::StartOutcome::Started, Some(session_id)) = (outcome, session_id) else {
+        let (super::StartOutcome::Started, Some(session_id)) = (&outcome, session_id) else {
             self.settle_prepared_platforms(streaming).await;
-            return AgentIntentOutcome::refused(copy::DID_NOT_START);
+            return AgentIntentOutcome::refused(
+                match srt_refusal.filter(|_| super::srt_input::refused_by(&outcome, srt_refusal)) {
+                    Some(refusal) => refusal,
+                    None => copy::DID_NOT_START,
+                },
+            );
         };
         self.activate_platforms(streaming.clone(), Some(session_id), run)
             .await;

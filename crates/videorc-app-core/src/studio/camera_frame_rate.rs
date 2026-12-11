@@ -74,15 +74,16 @@ pub fn next_camera_frame_rate_watch(
     let (Some(expected_fps), Some(fps)) = (expected_fps, fps) else {
         return CameraFrameRateWatch::default();
     };
-    if status.get("state").and_then(Value::as_str) != Some("live")
+    let camera_id = status.get("cameraId").and_then(Value::as_str);
+    // The SRT Camera's sender picks its rate, and its status line gives it
+    // (plan 255 D6).
+    if camera_id == Some(videorc_protocol::SRT_CAMERA_ID)
+        || status.get("state").and_then(Value::as_str) != Some("live")
         || status.get("noVideo") == Some(&Value::Bool(true))
     {
         return CameraFrameRateWatch::default();
     }
-    let camera_id = status
-        .get("cameraId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let camera_id = camera_id.map(str::to_string);
     let idle = CameraFrameRateWatch::default();
     let current = if watch.camera_id == camera_id && watch.expected_fps == Some(expected_fps) {
         watch
@@ -214,6 +215,19 @@ mod tests {
             next_camera_frame_rate_watch(&watch, &stopped, 11_000),
             CameraFrameRateWatch::default()
         );
+    }
+
+    /// Plan 255 D6: the SRT Camera's sender picks its rate; its status line
+    /// gives it.
+    #[test]
+    fn says_nothing_for_the_srt_camera_whatever_its_sender_sends() {
+        let srt = json!({"state": "live", "cameraId": videorc_protocol::SRT_CAMERA_ID,
+                         "targetFps": 30, "sourceFps": 23.976});
+        let mut watch = CameraFrameRateWatch::default();
+        for at in (0..=6_000).step_by(250) {
+            watch = next_camera_frame_rate_watch(&watch, &srt, at);
+        }
+        assert_eq!(watch, CameraFrameRateWatch::default());
     }
 
     #[test]

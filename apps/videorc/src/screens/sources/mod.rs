@@ -67,6 +67,8 @@ use crate::app::permissions::Permissions;
 use crate::app::shell::Shell;
 use crate::screens::studio::audio::meter::segmented_meter;
 
+mod srt_camera;
+
 pub type AppStudio = Studio<BackendClient>;
 
 actions!(sources_audio, [FocusPreviousStrip, FocusNextStrip]);
@@ -516,6 +518,7 @@ pub struct SourcesPanel {
     model: SourcesModel,
     shell: Option<WeakEntity<Shell>>,
     ui: SourcesUi,
+    srt: srt_camera::SrtUi,
     refreshing: bool,
     board: Option<SoundsBoard>,
     board_loading: bool,
@@ -712,6 +715,7 @@ impl SourcesPanel {
             model,
             shell: None,
             ui: SourcesUi::default(),
+            srt: srt_camera::SrtUi::default(),
             refreshing: false,
             board: None,
             board_loading: false,
@@ -1330,7 +1334,8 @@ impl SourcesPanel {
     /// One Video `SourceItem` (`video-sources.tsx`): the header row with its
     /// icon and status, then the body under the title: picker, facts (or
     /// the camera's shortfall), the scene line with Open Scenes, the
-    /// Synthetic or Low-light switch, and the status hint last.
+    /// Synthetic or Low-light switch, the SRT Camera's fields, and the
+    /// status hint last.
     #[allow(clippy::too_many_arguments)]
     fn render_video_row(
         &self,
@@ -1446,6 +1451,9 @@ impl SourcesPanel {
                         });
                     }),
             ));
+        }
+        if let Some(srt) = video.srt.as_ref() {
+            body = body.child(self.render_srt_fields(srt, t, cx));
         }
         if let Some(hint) = video.status.as_ref().and_then(|s| s.hint.as_ref()) {
             body = body.child(hint_line(
@@ -1922,6 +1930,7 @@ impl SourcesPanel {
 impl Render for SourcesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_sliders(window, cx);
+        self.sync_srt_port(window, cx);
         let t = theme::current(window, cx).theme();
         let page = self.model.page.clone();
         let audio = self.model.audio.clone();
@@ -2066,6 +2075,7 @@ impl Render for SourcesPanel {
                         ),
                 ),
             )
+            .child(self.render_srt_renew_dialog(cx))
     }
 }
 

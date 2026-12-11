@@ -149,6 +149,7 @@ pub mod sources;
 pub mod sources_audio;
 pub mod sources_page;
 pub mod sources_section;
+pub mod srt_input;
 mod stream_details;
 pub mod warm_microphone;
 #[cfg(debug_assertions)]
@@ -647,6 +648,8 @@ pub struct StudioSnapshot {
     pub entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     /// S1.6b part 5b: the camera's low-light compensation (issue #1066).
     pub camera_low_light: camera_low_light::CameraLowLightView,
+    /// Plan 255: the SRT input setting and its camera's status.
+    pub srt_input: srt_input::SrtInputView,
     /// The standing-by microphone's last answer (`audio.mic.arm`), while a
     /// meter page wants it: the Sources page's idle "Live level
     /// unavailable" line reads its failed open (P436).
@@ -723,6 +726,10 @@ pub(crate) struct StartVia {
     /// 090): the stream's one shared encode, or the stepped-down profile.
     /// `None` records at the saved Output (`sessionCaptureConfig.video`).
     pub(crate) output_video: Option<VideoSettings>,
+    /// Plan 255 D15 (`GoLiveStartGate`): the refusal a start gives, quietly,
+    /// when the SRT Camera it streams has no signal right before the
+    /// request. `None` skips the check ("Go live anyway").
+    pub(crate) srt_refusal: Option<&'static str>,
 }
 
 /// "Go live without captions this time": for the next start, then for the
@@ -917,6 +924,7 @@ struct Inner {
     captions_skip: Option<CaptionsSkip>,
     entitlements: Option<videorc_protocol::EntitlementsSnapshot>,
     low_light: camera_low_light::LowLightCore,
+    srt_input: srt_input::SrtInputCore,
     /// The standing-by microphone's effect (`audio.mic.arm`).
     warm_mic: warm_microphone::WarmMicCore,
     /// S1.6b part 5c: System audio's issue (by session) and its join latch.
@@ -1065,6 +1073,34 @@ impl Inner {
             families,
             pending: self.journal.keys().into_iter().collect(),
         }
+    }
+
+    /// The start's vertical leg (`buildSimulcastParams`): the 9:16 layout of
+    /// the scene on stream over the start's own config (its flags, its
+    /// destinations, the layout at the output boundary).
+    fn start_simulcast(
+        &self,
+        view: &SettingsView,
+        intent: SessionStartIntent,
+        streaming: Option<Value>,
+    ) -> Option<Value> {
+        let session = vertical_stream::session_capture_config(
+            &view.capture_doc,
+            intent.record,
+            intent.stream,
+            streaming,
+            camera_background::camera_output_layout(
+                &view.capture_doc["layout"],
+                view.capture.sources.camera_id.as_deref(),
+                &view.studio,
+            ),
+        );
+        let scene_on_stream = self
+            .scenes
+            .on_stream
+            .clone()
+            .and_then(|id| self.stored_scene(&id));
+        vertical_stream::start_simulcast(&session, scene_on_stream.as_ref())
     }
 
     /// Stages `writes` (S3.0d): refused as a whole before the snapshot is in
@@ -1263,6 +1299,8 @@ pub struct Studio<B: StudioBackend> {
     remote_intent_kick: Notify,
     /// The remotes' lists want reading on this connection (`remote_lists`).
     remote_lists_kick: Notify,
+    /// A new connection wants the SRT input read (`srt_input`).
+    srt_input_kick: Notify,
     /// The takeover on air, for its microphone mute (`takeover_mute`).
     takeover_pending: Mutex<takeover_mute::TakeoverPending>,
     /// The takeover changed or wants reading; the driver commits it.
@@ -1348,6 +1386,7 @@ impl<B: StudioBackend> Studio<B> {
             captions_skip: None,
             entitlements: None,
             low_light: camera_low_light::LowLightCore::default(),
+            srt_input: srt_input::SrtInputCore::default(),
             warm_mic: warm_microphone::WarmMicCore::default(),
             system_audio_issue: None,
             system_audio_join: None,
@@ -1456,6 +1495,7 @@ impl<B: StudioBackend> Studio<B> {
             remote_publish_kick: Notify::new(),
             remote_intent_kick: Notify::new(),
             remote_lists_kick: Notify::new(),
+            srt_input_kick: Notify::new(),
             takeover_pending: Mutex::new(takeover_mute::TakeoverPending::default()),
             takeover_kick: Notify::new(),
             takeover_commit: tokio::sync::Mutex::new(()),
@@ -1575,6 +1615,7 @@ impl<B: StudioBackend> Studio<B> {
             () = self.publish_remote_surface_when_kicked() => {}
             () = self.run_remote_intents_when_kicked() => {}
             () = self.read_remote_lists_when_kicked() => {}
+            () = self.read_srt_input_when_kicked() => {}
             () = self.drive_takeover_mute() => {}
             () = self.drive_chat_overlay() => {}
             () = self.connect_agent_link_when_kicked() => {}
@@ -1731,6 +1772,7 @@ impl<B: StudioBackend> Studio<B> {
                 // The remotes' lists on this backend, read once beside the
                 // events (`remote_lists`).
                 self.kick_remote_lists(false);
+                self.srt_input_kick.notify_one();
                 // Plan 209 S6: register this Studio socket as the agent-intent
                 // listener (`agent.intent.listen`) and read `agents.status`.
                 self.kick_agent_connect();
@@ -1841,6 +1883,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.bootstrapped = false;
                     inner.health.clear_backend();
                     inner.sources.forget_devices();
+                    inner.srt_input.forget();
                 }
                 self.forget_remote_connection();
                 self.agent_lock().forget_connection();
@@ -1852,6 +1895,9 @@ impl<B: StudioBackend> Studio<B> {
             // A remote's key press: the driver runs it beside the events
             // (a Record start never holds them up) and acks it.
             BackendEvent::RemoteIntent(envelope) => self.queue_remote_intent(*envelope),
+            BackendEvent::Untyped { event, payload } if event == srt_input::CHANGED_EVENT => {
+                self.srt_input_changed(payload);
+            }
             // L2's S1.4 adds `ui.settings.changed`; the client passes it on
             // as JSON until the protocol names it.
             BackendEvent::Untyped { event, payload }
@@ -2664,16 +2710,32 @@ impl<B: StudioBackend> Studio<B> {
                 ),
             }
         };
-        self.start_via(
-            failure.intent,
-            streaming,
-            StartVia {
-                rpc,
-                output_video,
-                ..StartVia::default()
-            },
-        )
-        .await
+        // Plan 255 D15: a Retry is the streamer's own start, never with "Go
+        // live anyway"; refused, Go Live asks again without what it left out.
+        let srt_refusal = Some(srt_input::copy::NO_SIGNAL);
+        let sent = streaming
+            .as_ref()
+            .and_then(|streaming| serde_json::to_value(streaming).ok());
+        let outcome = self
+            .start_via(
+                failure.intent,
+                streaming,
+                StartVia {
+                    rpc,
+                    output_video,
+                    srt_refusal,
+                    ..StartVia::default()
+                },
+            )
+            .await;
+        if srt_input::refused_by(&outcome, srt_refusal) {
+            let saved = self.snapshot().settings.capture_doc;
+            let left_out = sent
+                .map(|sent| srt_input::targets_left_out(&saved["streaming"], &sent))
+                .unwrap_or_default();
+            self.ask_again_after_srt_refusal(left_out).await;
+        }
+        outcome
     }
 
     /// `runStartSession` (`use-studio.tsx`): the optimistic
@@ -2896,29 +2958,16 @@ impl<B: StudioBackend> Studio<B> {
                 None
             });
             // Plan 231 D4 (S1.6b part 4c-2): the vertical stream starts on
-            // the 9:16 layout of the scene on stream (`buildSimulcastParams`
-            // over the start's own config: its flags, its destinations, the
-            // layout at the output boundary).
-            let simulcast = {
-                let session = vertical_stream::session_capture_config(
-                    &view.capture_doc,
-                    intent.record,
-                    intent.stream,
+            // the 9:16 layout of the scene on stream.
+            let simulcast = inner
+                .start_simulcast(
+                    &view,
+                    intent,
                     streaming
                         .as_ref()
                         .and_then(|streaming| serde_json::to_value(streaming).ok()),
-                    camera_background::camera_output_layout(
-                        &view.capture_doc["layout"],
-                        view.capture.sources.camera_id.as_deref(),
-                        &view.studio,
-                    ),
-                );
-                let scene_on_stream = inner
-                    .scenes
-                    .on_stream
-                    .clone()
-                    .and_then(|id| inner.stored_scene(&id));
-                vertical_stream::start_simulcast(&session, scene_on_stream.as_ref()).and_then(
+                )
+                .and_then(
                     |leg| match serde_json::from_value::<videorc_protocol::SimulcastParams>(leg) {
                         Ok(leg) => Some(leg),
                         Err(error) => {
@@ -2930,8 +2979,7 @@ impl<B: StudioBackend> Studio<B> {
                             None
                         }
                     },
-                )
-            };
+                );
             (
                 build_start_params(&view.capture, &view.studio, intent, streaming).map(
                     |mut params| {
@@ -2982,6 +3030,20 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.prepare_session_capture(&params.sources, &params.output.video)
             .await;
+        // Plan 255 D15: no await between this check and the request, so
+        // what it reads is what goes live. A cloud resume picks up a show
+        // already live: no Go Live to ask in. Refused quietly: the caller
+        // answers with the refusal (`GoLiveStartRefused`).
+        if !resuming
+            && let Some(message) = via.srt_refusal
+            && self.srt_camera_has_no_signal(&params)
+        {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Refused {
+                message: message.to_string(),
+            };
+        }
         // S1.6b part 5d (plan 069): the audio this start sends seeds the
         // live sync of the session it starts (`startAudioSnapshot`); while
         // it is on its way the sync waits for it.
@@ -4156,6 +4218,7 @@ impl<B: StudioBackend> Studio<B> {
             },
             entitlements: inner.entitlements.clone(),
             camera_low_light: inner.low_light.view.clone(),
+            srt_input: inner.srt_input.view.clone(),
             warm_microphone: inner.warm_mic.status.clone(),
             system_audio,
             takeover_mute_ownership,
