@@ -1104,6 +1104,36 @@ cell read the raw start ("Clock: 2026-11-28T19:00:00Z"). It now reads "Session: 
 streams" and "Past streams" headings with "Last checked …", the Past tab, and the YouTube and X sections. The Upcoming
 tab is not named in a row, because it shares its name with the page's own Upcoming tab above it.
 
+## Windows Stream Manager keys, person menu and jump chip (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sm-window.mjs` gained seven states and now passes 21/21 rows. P955, P968, P969 and P970 are
+ticked on Windows. Ctrl+F puts the focus in Search chat and Ctrl+L in the composer (each checked by the focused node);
+Ctrl+J at 720 px brings Sidekick's pane forward. A right-click on a chat row (the driver's `ui-click` with `button:
+'right'`) opens the person menu: "About Ada", "Same person as…" and "Mark as bot", and on an X row "Same person as…" is
+disabled. Mark as bot shows "Ada is marked as a bot" with Undo; the proxy answers `cohost.community.person` and
+`cohost.community.update`, so no community record is written. With 40 messages scrolled up the jump chip reads "Chat
+paused: reading back. Jump to the newest" ("Latest"). The counted words ("12 new", "New chat") are
+`chat::view::jump_chip`'s unit tests: the parity seed replaces the whole chat, which resets the count, so the proof does
+not fake them.
+
+## Windows Connect an agent dialog (2026-12-11, #2786)
+
+P1424 and P1425 are ticked on Windows (`parity-proof-settings-remote.mjs`, `rm-connect` and `rm-connect-show`). App fix:
+the app looked for the agent bridge (`videorc-mcp`) only in the backend's folder. Under the proof's `--mitm` the backend
+is Node, so Connect an agent… stayed disabled with "missing its agent bridge". `agent_bridge::bundled_dir` now falls
+back to the app's own folder when only that folder has the bridge (with a test). A packaged app keeps both in one
+folder, so it is unchanged. The proof now places `videorc-mcp.exe` beside the app. The second step's token is a proxy
+answer to `agents.create`, so no agent token is minted; "Add to Claude Desktop" and Copy are never pressed.
+
+## Windows Rename scene dialog (2026-12-11, #2786)
+
+New `scripts/lib/parity-proof-scene-rename.mjs`: PASS 8/8 rows; P312 and P477 are ticked on Windows. It opens Rename…
+from Demo's menu on the Scene page and shows the dialog, the Name field, "Names must be unique.", Rename and Cancel;
+then a taken name ("Talking head") and an empty name, each pressed with Rename so the dialog's inline error shows. No
+scene is renamed. App fix: the "Name" caption and the helper/error line under the field were bare strings, so a screen
+reader never heard "Names must be unique." or either error. They are now text nodes (`static_text`,
+`static_text_with_id`).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1523,7 +1553,7 @@ until the runtime, visual and accessibility checks above can run.
 | P309 | Screen Recording alert | Shown when grant missing *(macOS)* | `renderer/components/scene/scene-picker-dialog.tsx:227` | [x] | n/a | n/a |
 | P310 | No-match empty | "Nothing matches “…”." *(Linux and Windows: n/a, it needs a typed query, and the search field is macOS-only (scene-picker-dialog.tsx:183-211))* | `renderer/components/scene/scene-picker-dialog.tsx:230` | [x] | n/a | n/a |
 | P311 | Layout note + "Cancel" | Layout hides screen note; cancel | `renderer/components/scene/scene-picker-dialog.tsx:322` | [x] | [x] | [x] |
-| P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [ ] | [x] |
+| P312 | Dialog "Rename scene" | Name field (unique, ≤80), Enter, "Rename"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:564` | [x] | [x] | [x] |
 | P313 | Dialog "Set key" | Records global scene key; "Done" *(all; Wayland warning (scene-dialogs.tsx:648))* | `renderer/components/scene/scene-dialogs.tsx:643` | [x] | [x] | [x] |
 | P314 | Dialog "Guests in the room" | Over/below/side placement; "Save"/"Cancel" | `renderer/components/scene/scene-dialogs.tsx:482` | [x] | [x] | [x] |
 | P315 | Dialog "Resolve scene sources" | Pick Camera and Screen / window; "Apply scene" | `renderer/components/scene/scene-dialogs.tsx:715` | [x] | [x] | [x] |
@@ -1759,7 +1789,7 @@ until the runtime, visual and accessibility checks above can run.
 | P474 | "Duplicate" | Copies the scene to the end of the list | `renderer/components/scene/scene-dialogs.tsx:343-356` | [x] | [x] | [x] |
 | P475 | "Delete" (destructive) | Opens Delete confirm; last scene and live scene are protected | `renderer/components/scene/scene-dialogs.tsx:357-366` | [x] | [x] | [x] |
 | P476 | Dialog "Delete scene?" / "Delete scene" | Confirms the delete and names the next scene on stream | `renderer/components/scene/scene-dialogs.tsx:437-450, 260-269` | [x] | [x] | [x] |
-| P477 | Dialog "Rename scene": "Name" input, "Cancel", "Rename" | Unique name, 1–80 chars; Enter submits; shows an inline error | `renderer/components/scene/scene-dialogs.tsx:533-598` | [x] | [ ] | [x] |
+| P477 | Dialog "Rename scene": "Name" input, "Cancel", "Rename" | Unique name, 1–80 chars; Enter submits; shows an inline error | `renderer/components/scene/scene-dialogs.tsx:533-598` | [x] | [x] | [x] |
 | P478 | Dialog "Set key": "Key" recorder, "Done" | Records the scene's global shortcut, checks for conflicts | `renderer/components/scene/scene-dialogs.tsx:618-683` | [x] | [x] | [x] |
 | P479 | Set key Wayland warning alert | Says global keys don't work in this session *(Linux Wayland only)* | `renderer/components/scene/scene-dialogs.tsx:605-612, 648-652` | n/a | n/a | [x] |
 | P480 | Dialog "Guests in the room": "Guests" segmented control ("Beside", "Below", "Over the scene"), "Cancel", "Save" | Sets where talk-show guests go | `renderer/components/scene/scene-dialogs.tsx:462-530; renderer/lib/scene-guest-roles.ts:26-30` | [x] | [x] | [x] |
@@ -2465,7 +2495,7 @@ until the runtime, visual and accessibility checks above can run.
 | P952 | Below-Wide tabs "Chat" / "Activity" / "Sidekick" | Pick single pane | `renderer/components/stream-manager/stream-manager.tsx:1357` | [x] | [x] | [x] |
 | P953 | Wide right tabs "Activity" / "Sidekick" | Right pane beside chat | `renderer/components/stream-manager/stream-manager.tsx:1389` | [x] | [x] | [x] |
 | P954 | Tab unseen badge (count, "99+", "New"), status dot, "On stream" dot | Unread and state on tabs | `renderer/components/stream-manager/stream-manager.tsx:252` | [x] | [x] | [x] |
-| P955 | ⌘J / ⌘F / ⌘L | Focus Sidekick / search chat / write in chat | `renderer/components/stream-manager/stream-manager.tsx:932` | [x] | [ ] | [x] |
+| P955 | ⌘J / ⌘F / ⌘L | Focus Sidekick / search chat / write in chat | `renderer/components/stream-manager/stream-manager.tsx:932` | [x] | [x] | [x] |
 | P956 | Auto-reveal Sidekick pane on new card | Brings cards forward, restores after | `renderer/components/stream-manager/stream-manager.tsx:901` | [x] | [ ] | [x] |
 
 ### Stream Manager — chat pane filters and list (chat-pane.tsx)
@@ -2483,9 +2513,9 @@ until the runtime, visual and accessibility checks above can run.
 | P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | Empty chat | `renderer/components/stream-manager/chat-pane.tsx:1452` | [x] | [x] | [x] |
 | P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | Roving-focus row actions | `renderer/components/stream-manager/chat-pane.tsx:403; renderer/lib/chat-list-keys.ts:23` | [x] | [x] | [x] |
 | P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions | `renderer/components/comment-row.tsx:941` | [x] | [x] | [x] |
-| P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | Community person actions | `renderer/components/stream-manager/chat-pane.tsx:1489` | [x] | [ ] | [x] |
-| P969 | "Mark as bot" toast + "Undo" | Marks bot with undo | `renderer/components/stream-manager/stream-manager.tsx:1549` | [x] | [ ] | [x] |
-| P970 | Jump chip ("N new"/"New chat"/"Latest") | Return to newest message | `renderer/components/chat-jump-chip.tsx:30` | [x] | [ ] | [x] |
+| P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | Community person actions | `renderer/components/stream-manager/chat-pane.tsx:1489` | [x] | [x] | [x] |
+| P969 | "Mark as bot" toast + "Undo" | Marks bot with undo | `renderer/components/stream-manager/stream-manager.tsx:1549` | [x] | [x] | [x] |
+| P970 | Jump chip ("N new"/"New chat"/"Latest") | Return to newest message | `renderer/components/chat-jump-chip.tsx:30` | [x] | [x] | [x] |
 
 ### Stream Manager — composer (chat-pane.tsx Composer)
 
@@ -3101,8 +3131,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1421 | "Agent apps" → "Connect an agent…" | Opens the connect dialog | `renderer/components/settings/agents-section.tsx:152` | [x] | [x] | [x] |
 | P1422 | "Your agents" list + "Remove…" + confirm "Remove {agent}?" | Revokes an agent | `renderer/components/settings/agents-section.tsx:174` | [x] | [x] | [x] |
 | P1423 | Activity: "Activity from" select (All agents / per agent) + list / "No actions yet." | Agent action log | `renderer/components/settings/agents-section.tsx:287` | [x] | [x] | [x] |
-| P1424 | Dialog "Connect an agent": "App" select, "Name" input, "Cancel" / "Connect" | Creates an agent token | `renderer/components/settings/connect-agent-dialog.tsx:169` | [x] | [ ] | [x] |
-| P1425 | Dialog "Connect {name}": "Show/Hide token", "Copy", "Add to {app}", "Done" | Shows the setup line once | `renderer/components/settings/connect-agent-dialog.tsx:281` | [x] | [ ] | [x] |
+| P1424 | Dialog "Connect an agent": "App" select, "Name" input, "Cancel" / "Connect" | Creates an agent token | `renderer/components/settings/connect-agent-dialog.tsx:169` | [x] | [x] | [x] |
+| P1425 | Dialog "Connect {name}": "Show/Hide token", "Copy", "Add to {app}", "Done" | Shows the setup line once | `renderer/components/settings/connect-agent-dialog.tsx:281` | [x] | [x] | [x] |
 
 ### Settings → About (settings/about-settings.tsx)
 

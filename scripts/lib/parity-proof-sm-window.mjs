@@ -1,6 +1,7 @@
-// Windows parity proof for the Stream Manager window's remaining lines (docs/gpui/parity.md P940, P942, P943, P964,
-// P1001): its header, the Wide / Medium / Narrow layouts, the history bar with Back to live, the filtered-empty chat
-// and Sidekick's empty pane.
+// Windows parity proof for the Stream Manager window's remaining lines (docs/gpui/parity.md P940, P942, P943, P955,
+// P964, P968, P969, P970, P1001): its header, the Wide / Medium / Narrow layouts, the history bar with Back to live,
+// the filtered-empty chat, Sidekick's empty pane, Ctrl+F / Ctrl+L / Ctrl+J, the person menu, Mark as bot's Undo and
+// the jump chip.
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area sm-window \
 //     --scenarios scripts/lib/parity-proof-sm-window.mjs --rows scripts/lib/parity-proof-sm-window.mjs
@@ -70,6 +71,59 @@ const LIVE = {
   commandFailures: []
 }
 const SEED_LIVE = { cmd: ['studio-stream-manager-parity-seed', LIVE], wait: 600 }
+const X_MESSAGE = {
+  id: 'm-x',
+  platform: 'x',
+  sessionId: SESSION,
+  authorId: 'u-cy',
+  authorName: 'Cy',
+  messageText: 'Watching from X',
+  eventType: 'message',
+  receivedAt: '2026-11-30T10:02:30Z'
+}
+const SEED_LIVE_X = {
+  cmd: [
+    'studio-stream-manager-parity-seed',
+    { ...LIVE, chat: { ...LIVE.chat, messages: [...MESSAGES, X_MESSAGE] } }
+  ],
+  wait: 600
+}
+// Enough chat to scroll: 40 messages. The chip's counted words ("12 new", "New chat") are `chat::view::jump_chip`'s
+// tests: the parity seed replaces the whole chat, which resets the count.
+const many = (count) =>
+  Array.from({ length: count }, (_, i) => ({
+    id: `many-${i}`,
+    platform: 'twitch',
+    sessionId: SESSION,
+    authorId: `u-${i % 5}`,
+    authorName: ['Ada', 'Bo', 'Cy', 'Dee', 'Eli'][i % 5],
+    messageText: `Message number ${i + 1} about the stream`,
+    eventType: 'message',
+    receivedAt: new Date(Date.UTC(2026, 10, 30, 10, 0, i * 5)).toISOString()
+  }))
+const SEED_MANY = (count) => ({
+  cmd: [
+    'studio-stream-manager-parity-seed',
+    { ...LIVE, chat: { ...LIVE.chat, messages: many(count) } }
+  ],
+  wait: 600
+})
+const SCROLL_UP = { scroll: { label: 'Chat messages', role: 'list', dy: -2000 }, wait: 500 }
+const JUMP = (state) => `Chat paused: ${state}. Jump to the newest`
+// A right-click on a row's name line opens the person menu (raw `ui-click` with `button: 'right'`).
+const PERSON_MENU = (label) => [
+  { click: { gpui: { label, role: 'button', button: 'right' } }, wait: 500 }
+]
+// The person menu is walked with arrows, not Tab.
+const MENU_WALK = { menuWalk: 4 }
+const ADA_ROW = 'Ada on Twitch: How does the new filter bar handle links?'
+// Mark as bot answered by the proxy, so no community record is written.
+const COMMUNITY_FAKE = {
+  mitm: {
+    'cohost.community.person': { ok: true, payload: { id: 'person-ada' } },
+    'cohost.community.update': { ok: true, payload: {} }
+  }
+}
 const COHOST_EMPTY = {
   cmd: [
     'studio-cohost-parity-seed',
@@ -115,14 +169,15 @@ const HISTORY = {
   wait: 600
 }
 
-const state = (id, steps, windowSteps = []) => ({
+const state = (id, steps, windowSteps = [], extra = {}) => ({
   id,
   open: STUDIO_TAB,
   window: SM,
   steps,
   windowSteps,
   close: [],
-  finally: CLEAR_ALL
+  finally: CLEAR_ALL,
+  ...extra
 })
 const check = (spec) => ({ check: { timeoutMs: 4000, ...spec } })
 
@@ -168,6 +223,69 @@ export const SCENARIOS = [
     'smw-sidekick-empty',
     [...OPEN(1120), COHOST_EMPTY],
     [{ click: { name: 'Sidekick', role: 'tab' }, wait: 600 }]
+  ),
+  // P955: Ctrl+F searches chat, Ctrl+L writes in chat (Wide), Ctrl+J brings Sidekick forward (Medium, one pane).
+  state(
+    'smw-key-search',
+    [...OPEN(1120), SEED_LIVE],
+    [{ key: 'f', mods: ['cmd'], wait: 600 }, check({ focused: 'text-input Search chat' })]
+  ),
+  state(
+    'smw-key-write',
+    [...OPEN(1120), SEED_LIVE],
+    [
+      { key: 'l', mods: ['cmd'], wait: 600 },
+      check({ focused: 'text-input Message or local command' })
+    ]
+  ),
+  // P968: the person menu on a Twitch row, and on an X row where "Same person as…" is off.
+  state(
+    'smw-person-menu',
+    [...OPEN(1120), SEED_LIVE],
+    [...PERSON_MENU(ADA_ROW), check({ has: [{ role: 'menu-item', label: 'About Ada' }] })]
+  ),
+  state(
+    'smw-person-menu-x',
+    [...OPEN(1120), SEED_LIVE_X],
+    [
+      ...PERSON_MENU('Cy on X: Watching from X'),
+      check({ has: [{ role: 'menu-item', label: 'About Cy' }] })
+    ],
+    MENU_WALK
+  ),
+  // P969: Mark as bot, then its toast with Undo.
+  {
+    ...state(
+      'smw-mark-bot',
+      [...OPEN(1120), SEED_LIVE, COMMUNITY_FAKE],
+      [
+        ...PERSON_MENU(ADA_ROW),
+        { click: { name: 'Mark as bot', role: 'menu-item' }, wait: 800 },
+        check({ has: [{ role: 'button', label: 'Undo' }] })
+      ]
+    ),
+    finally: [{ mitmClear: true }, ...CLEAR_ALL]
+  },
+  // P970: the jump chip, reading back ("Latest").
+  state(
+    'smw-jump-latest',
+    [...OPEN(1120), SEED_MANY(40)],
+    [SCROLL_UP, check({ has: [{ role: 'button', label: JUMP('reading back') }] })]
+  ),
+  state(
+    'smw-key-sidekick',
+    [...OPEN(720), COHOST_EMPTY],
+    [
+      { key: 'j', mods: ['cmd'], wait: 600 },
+      check({
+        has: [
+          {
+            role: 'label',
+            label: "Sidekick reads chat during a live stream: questions, flags and the room's mood."
+          }
+        ]
+      })
+    ]
   )
 ]
 
@@ -178,6 +296,14 @@ const text = (row, title, states, label, role = null) => ({
   states,
   label,
   ...(role ? { role } : {})
+})
+const menuItem = (row, title, states, label) => ({
+  row,
+  title,
+  kind: 'menu-item',
+  states,
+  label,
+  role: 'menu-item'
 })
 const control = (row, title, states, label, role) => ({
   row,
@@ -214,6 +340,43 @@ export const ROWS = [
     'P1001',
     "Sidekick's empty pane",
     ['smw-sidekick-empty'],
+    '^Sidekick reads chat during a live stream'
+  ),
+  menuItem('P968', '"About Ada"', ['smw-person-menu'], '^About Ada$'),
+  menuItem('P968', '"Same person as…"', ['smw-person-menu'], '^Same person as…$'),
+  menuItem('P968', '"Mark as bot"', ['smw-person-menu'], '^Mark as bot$'),
+  // Off on X (no arrow stop), so judged as present and disabled.
+  {
+    ...text(
+      'P968',
+      'X: "Same person as…" is off',
+      ['smw-person-menu-x'],
+      '^Same person as…$',
+      'menu-item'
+    ),
+    disabled: true
+  },
+  text('P969', 'The toast', ['smw-mark-bot'], '^Ada is marked as a bot$'),
+  control('P969', '"Undo"', ['smw-mark-bot'], '^Undo$', 'button'),
+  control(
+    'P970',
+    '"Latest"',
+    ['smw-jump-latest'],
+    '^Chat paused: reading back\\. Jump to the newest$',
+    'button'
+  ),
+  text('P955', 'Ctrl+F: search chat', ['smw-key-search'], '^Search chat$', 'text-input'),
+  text(
+    'P955',
+    'Ctrl+L: write in chat',
+    ['smw-key-write'],
+    '^Message or local command$',
+    'text-input'
+  ),
+  text(
+    'P955',
+    'Ctrl+J: Sidekick comes forward',
+    ['smw-key-sidekick'],
     '^Sidekick reads chat during a live stream'
   )
 ]

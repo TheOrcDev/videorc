@@ -604,7 +604,14 @@ fn main() -> Result<()> {
     let agent_bridge = videorc_app_core::desktop::agent_bridge::BridgeLocation {
         packaged: smoke::shell::packaged(),
         platform: videorc_app_core::desktop::agent_bridge::BridgePlatform::current(),
-        bundled_dir: bridge_dir,
+        bundled_dir: videorc_app_core::desktop::agent_bridge::bundled_dir(
+            &bridge_dir,
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(std::path::Path::parent),
+            videorc_app_core::desktop::agent_bridge::BridgePlatform::current(),
+        ),
         home_dir: videorc_app_core::paths::home_dir(),
         local_app_data: std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from),
         app_executable: std::env::current_exe().ok(),

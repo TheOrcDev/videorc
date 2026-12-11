@@ -282,6 +282,9 @@ const place = (name) => {
 }
 const exe = process.platform === 'win32' ? '.exe' : ''
 const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
+// Connect an agent's bridge beside the app, when the build has one: under `--mitm` the app's backend is Node, so the
+// app looks for the bridge beside itself (`agent_bridge::bundled_dir`).
+if (existsSync(join(buildDir, `videorc-mcp${exe}`))) place(`videorc-mcp${exe}`)
 const stateDir = mkdtempSync(join(tmpdir(), 'parity-proof-'))
 const shotsDir = join(stateDir, 'shots')
 mkdirSync(shotsDir, { recursive: true })
