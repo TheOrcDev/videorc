@@ -299,8 +299,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
 - **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
   read.
 - **P1510**: the text context menu has no spelling items on Windows.
-- **Arrow walks not run**: P1359's marker cluster menu (its state presses the player's Play). P1369's walk ran later
-  (2026-12-11, "Library Cloud: the recording menu's arrow walk" below).
+- **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
+  P1359's marker cluster menu in a state of its own that never presses Play.
 
 ## Windows Destination card (2026-12-09, #2786)
 
@@ -1274,64 +1274,71 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
 ## Windows Clean cut review: a selection and the keys (2026-12-11, #2786)
 
 - **Proof**: three more states in `scripts/lib/parity-proof-clean-cut.mjs`, all passing (3/3). A drag from the second
-"we" to "tiny" selects four words in no cut, and "Cut selection" comes on (P1244). Backspace then cuts them into the
-draft, and Undo comes on. From the review's body, ↓ selects the first cut and Enter keeps it, and Undo comes on. -
-**Ticked**: P1244. - **Left open**: P1247. ↑ ↓ and Enter are proved, but Space plays sound and is never pressed, and ← →
-seek a player with nothing to play (the fake recordings have no files), so nothing shows the seek.
+  "we" to "tiny" selects four words in no cut, and "Cut selection" comes on (P1244). Backspace then cuts them into the
+  draft, and Undo comes on. From the review's body, ↓ selects the first cut and Enter keeps it, and Undo comes on.
+- **Ticked**: P1244.
+- **Left open**: P1247. ↑ ↓ and Enter are proved, but Space plays sound and is never pressed, and ← → seek a player with
+  nothing to play (the fake recordings have no files), so nothing shows the seek.
 
 ## Windows Library Cloud: the recording menu's arrow walk (2026-12-11, #2786)
 
 - **Proof**: the four Cloud recording actions states in `scripts/lib/parity-proof-library-cloud.mjs` now walk the open
-menu with eight ArrowDown presses, and each item row names its trigger (Cloud recording actions, reached by Tab in the
-populated list). All 7 P1369 rows pass: Open in Library, Show in Explorer, Open on videorc.com, Show markers, Download
-to Library, Try the download again and Cancel download are each highlighted in turn. No item is chosen; Escape closes
-the menu. - **Ticked**: P1369. - **Left open**: P1359's cluster menu. Its state presses the Library player's Play and
-Mute, which this run never does.
+  menu with eight ArrowDown presses, and each item row names its trigger (Cloud recording actions, reached by Tab in the
+  populated list). All 7 P1369 rows pass: Open in Library, Show in Explorer, Open on videorc.com, Show markers, Download
+  to Library, Try the download again and Cancel download are each highlighted in turn. No item is chosen; Escape closes
+  the menu.
+- **Ticked**: P1369.
+- **P1359**: the cluster menu has a state of its own now, `library-player-cluster-menu`. It opens the menu without
+  pressing Play or Mute and walks the items with arrows (4 of 4 highlighted). With the timeline and its single pin, the
+  3 P1359 rows pass, and P1359 is ticked.
 
 ## Windows Guests page: the other locks and the sidebar row (2026-12-11, #2786)
 
 - **Proof**: four more states in `scripts/lib/parity-proof-guests-page.mjs`, PASS 49/49 rows. `gp-locked-cloud` is a
-paid plan whose cloud isn't on yet ("Videorc Cloud isn't on for your account yet."), and `gp-locked-rollout` is an
-entitled account whose allowance has no talk shows ("Talk shows aren't on for your account yet."). Both check that View
-Premium is absent: only the no-plan lock upsells. `gp-visible` checks the sidebar's Guests row while the allowance has
-talk shows, and `gp-hidden` checks it is gone without them while the room is closed. - **Ticked**: P937, P938. P938's
-fourth reason ("Videorc can't check Videorc Cloud right now.") needs no cloud status at all, which only an older backend
-gives; `guests/view_tests.rs` covers it.
+  paid plan whose cloud isn't on yet ("Videorc Cloud isn't on for your account yet."), and `gp-locked-rollout` is an
+  entitled account whose allowance has no talk shows ("Talk shows aren't on for your account yet."). Both check that
+  View Premium is absent: only the no-plan lock upsells. `gp-visible` checks the sidebar's Guests row while the
+  allowance has talk shows, and `gp-hidden` checks it is gone without them while the room is closed.
+- **Ticked**: P937, P938. P938's fourth reason ("Videorc can't check Videorc Cloud right now.") needs no cloud status at
+  all, which only an older backend gives; `guests/view_tests.rs` covers it.
 
 ## Windows Output: cloud Clips while a room is open (2026-12-11, #2786)
 
 - **Proof**: `scripts/lib/parity-proof-library-cloud.mjs` gained `output-cloud-clips-on` and
-`output-cloud-clips-failed`, and P666-P668 rows on the section's states: 9/9 pass. The seeded room shows Horizontal /
-Vertical and Enable cloud Clips (P666, P667). With Clips on, Disable Clips shows, along with each job's buttons: Cancel
-clip (running), Retry clip and Discard staging files (interrupted), and Dismiss job (complete) (P667, P668). - **Proof
-note**: the debug seed answers clip actions itself and never fails, and with no buffer generation Retry clip is
-disabled. So the error alert is shown with the seed's error, the panel field a refused action sets, carrying the same
-words. - **Ticked**: P666, P667, P668.
+  `output-cloud-clips-failed`, and P666-P668 rows on the section's states: 9/9 pass. The seeded room shows Horizontal /
+  Vertical and Enable cloud Clips (P666, P667). With Clips on, Disable Clips shows, along with each job's buttons:
+  Cancel clip (running), Retry clip and Discard staging files (interrupted), and Dismiss job (complete) (P667, P668).
+- **Proof note**: the debug seed answers clip actions itself and never fails, and with no buffer generation Retry clip
+  is disabled. So the error alert is shown with the seed's error, the panel field a refused action sets, carrying the
+  same words.
+- **Ticked**: P666, P667, P668.
 
 ## Windows "Videorc Cloud is on" and its Open Destinations (P782) (2026-12-11, #2786)
 
 - **App change**: GPUI never raised "Videorc Cloud is on". `notices::sources::cloud::cloud_announce` existed, but
-nothing called it. The notification hub now raises it the way Electron's announce effect in `use-studio.tsx` does: once
-the cloud status says it is due (`announce`), never during a session, and once per run. It then tells the backend it
-showed (`cloud.announce.seen`, the new `Studio::cloud_announce_seen`), so the next launch doesn't show it again. -
-**Proof**: new `scripts/lib/parity-proof-cloud-announce.mjs`, PASS 2/2. A pushed `cloud.state` with `announce` lists the
-notice in the notification centre. Its Open Destinations opens Destinations on Setup with Videorc Cloud in view. The
-proxy answers `cloud.announce.seen`, so nothing reaches Videorc Cloud. - **Proof note**: Escape doesn't close the
-notification centre the bell opened, and the next look's bell press would close it. The state closes it with the bell
-instead. - **Ticked**: P782.
+  nothing called it. The notification hub now raises it the way Electron's announce effect in `use-studio.tsx` does:
+  once the cloud status says it is due (`announce`), never during a session, and once per run. It then tells the backend
+  it showed (`cloud.announce.seen`, the new `Studio::cloud_announce_seen`), so the next launch doesn't show it again.
+- **Proof**: new `scripts/lib/parity-proof-cloud-announce.mjs`, PASS 2/2. A pushed `cloud.state` with `announce` lists
+  the notice in the notification centre. Its Open Destinations opens Destinations on Setup with Videorc Cloud in view.
+  The proxy answers `cloud.announce.seen`, so nothing reaches Videorc Cloud.
+- **Proof note**: Escape doesn't close the notification centre the bell opened, and the next look's bell press would
+  close it. The state closes it with the bell instead.
+- **Ticked**: P782.
 
 ## Windows About: the Windows feed's account page (P1557) (2026-12-11, #2786)
 
 - **App change (debug only)**: the `os-integration-2-parity-seed` `updaterStatus` takes a `reason` for `unsupported`
-(`windows-feed-unpublished` or `linux-version-unknown`), so the About page can show the state a Windows build reaches
-when no update is published for it. - **Proof**: `ab-feed-unpublished` in `scripts/lib/parity-proof-settings-about.mjs`:
-2/2 P1557 rows pass. The Updates row says no Windows update is published yet and offers Open account page, which is
-never pressed. Differential download being off is the updater's own behaviour, and its unit tests (`updater/windows.rs`)
-cover it. - **Copy difference**: Electron's line is "No Windows update is published for you yet. Sign in to get Windows
-Alpha updates on their own, or download the newest build from your account page." GPUI's (`videorc-updater`
-`about_view.rs`) leaves out the sign-in sentence. GPUI's Windows pilot is set by the operator, not by an account's
-sign-in, so the sentence would promise something this build doesn't do. It is left as is for an owner call. -
-**Ticked**: P1557.
+  (`windows-feed-unpublished` or `linux-version-unknown`), so the About page can show the state a Windows build reaches
+  when no update is published for it.
+- **Proof**: `ab-feed-unpublished` in `scripts/lib/parity-proof-settings-about.mjs`: 2/2 P1557 rows pass. The Updates
+  row says no Windows update is published yet and offers Open account page, which is never pressed. Differential
+  download being off is the updater's own behaviour, and its unit tests (`updater/windows.rs`) cover it.
+- **Copy difference**: Electron's line is "No Windows update is published for you yet. Sign in to get Windows Alpha
+  updates on their own, or download the newest build from your account page." GPUI's (`videorc-updater` `about_view.rs`)
+  leaves out the sign-in sentence. GPUI's Windows pilot is set by the operator, not by an account's sign-in, so the
+  sentence would promise something this build doesn't do. It is left as is for an owner call.
+- **Ticked**: P1557.
 
 ## Counts
 
