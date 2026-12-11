@@ -1558,7 +1558,23 @@ impl Shell {
                         },
                         "downloaded" => UpdateStatus::Downloaded { version },
                         "error" => UpdateStatus::Error { message },
-                        "unsupported" => UpdateStatus::Unsupported { reason: None },
+                        // `reason`: why (the Windows feed's account page, or
+                        // Linux's version check), else a build that doesn't
+                        // update itself.
+                        "unsupported" => UpdateStatus::Unsupported {
+                            reason: match map.get("reason").and_then(Value::as_str) {
+                                None => None,
+                                Some("windows-feed-unpublished") => Some(
+                                    videorc_app_core::updater::UnsupportedReason::WindowsFeedUnpublished,
+                                ),
+                                Some("linux-version-unknown") => Some(
+                                    videorc_app_core::updater::UnsupportedReason::LinuxVersionUnknown,
+                                ),
+                                Some(other) => {
+                                    return Err(format!("unknown updaterStatus.reason {other:?}"));
+                                }
+                            },
+                        },
                         other => return Err(format!("unknown updaterStatus.kind {other:?}")),
                     })
                 }

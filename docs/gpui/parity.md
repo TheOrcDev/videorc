@@ -713,7 +713,8 @@ P1558 and P1559.
 - **App changes**: `smoke/shell.rs` reports the display affinity as Windows' `sharingType`. The capture-state smoke
   seam (`app/capture.rs`) holds a seeded cloud room until the smoke clears it: on Windows the clips ring's status
   republishes replaced it mid-check.
-- **Not judged here**: P1557 (the Windows feed states) and the real Settings panes.
+- **Not judged here**: the real Settings panes. P1557 (the Windows feed states) was judged later (2026-12-11, "About:
+  the Windows feed's account page" below).
 
 ## Windows Studio Scenes section and scene cards (2026-12-10, #2786)
 
@@ -1318,6 +1319,19 @@ notice in the notification centre. Its Open Destinations opens Destinations on S
 proxy answers `cloud.announce.seen`, so nothing reaches Videorc Cloud. - **Proof note**: Escape doesn't close the
 notification centre the bell opened, and the next look's bell press would close it. The state closes it with the bell
 instead. - **Ticked**: P782.
+
+## Windows About: the Windows feed's account page (P1557) (2026-12-11, #2786)
+
+- **App change (debug only)**: the `os-integration-2-parity-seed` `updaterStatus` takes a `reason` for `unsupported`
+(`windows-feed-unpublished` or `linux-version-unknown`), so the About page can show the state a Windows build reaches
+when no update is published for it. - **Proof**: `ab-feed-unpublished` in `scripts/lib/parity-proof-settings-about.mjs`:
+2/2 P1557 rows pass. The Updates row says no Windows update is published yet and offers Open account page, which is
+never pressed. Differential download being off is the updater's own behaviour, and its unit tests (`updater/windows.rs`)
+cover it. - **Copy difference**: Electron's line is "No Windows update is published for you yet. Sign in to get Windows
+Alpha updates on their own, or download the newest build from your account page." GPUI's (`videorc-updater`
+`about_view.rs`) leaves out the sign-in sentence. GPUI's Windows pilot is set by the operator, not by an account's
+sign-in, so the sentence would promise something this build doesn't do. It is left as is for an owner call. -
+**Ticked**: P1557.
 
 ## Counts
 
@@ -3560,7 +3574,7 @@ are in `briefs/gpui-remaining-gaps.md`.
 | P1554 | Update ready system notification "Videorc {v} is ready" | "Restart Videorc to finish updating…"; never during capture *(macOS / Windows)* | `main/updater.ts:380; main/updater-status.ts:133` | [x] | [x] | n/a |
 | P1555 | Settings → About update row ("Check for updates", "Check again", "Restart & install {v}") | Check, install, or show reason; install refused while capturing *(macOS / Windows)* | `renderer/lib/about-update-view.ts:32; main/updater.ts:571` | [x] | [x] | n/a |
 | P1556 | Linux update notice ("Open downloads page") | Points to videorc.com only, no auto-install *(Linux only)* | `main/updater.ts:75; renderer/src/lib/about-update-view.ts:81` | n/a | n/a | [x] |
-| P1557 | Windows feed states ("Open account page") | Pilot/alpha feed gating; differential download off *(Windows only)* | `main/updater.ts:99; renderer/src/lib/about-update-view.ts:97` | n/a | [ ] | n/a |
+| P1557 | Windows feed states ("Open account page") | Pilot/alpha feed gating; differential download off *(Windows only)* | `main/updater.ts:99; renderer/src/lib/about-update-view.ts:97` | n/a | [x] | n/a |
 | P1558 | Watchdog system notification | Stream alert when Studio isn't front; click focuses its card | `main/index.ts:19698; main/watchdog-notify.ts:1` | [x] | [x] | [x] |
 | P1559 | Aux-window key forwarding | Page keys and ⇧⌘N/J/C work from Notes, Stream Manager and Captions | `main/index.ts:3711` | [x] | [x] | [x] |
 
