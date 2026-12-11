@@ -6,6 +6,7 @@ use videorc_app_core::{
     studio::families,
 };
 use videorc_kit::{
+    badge::{Badge, BadgeVariant},
     button::{Button, ButtonVariant},
     icon::{IconName, icon},
     label::static_text,
@@ -81,6 +82,7 @@ impl SettingsScreen {
             stream_manager_enabled: true,
             chat: &self.chat,
             usage: &self.usage,
+            srt_input: snapshot.srt_input.state.as_ref(),
             // `firstRunReplayLocked`: a recording or livestream, never the
             // Clips ring alone (#2478). Clips is on by default, so with the
             // phase alone both buttons were off at every launch.
@@ -261,6 +263,34 @@ impl SettingsScreen {
                         .child(usage),
                 ),
             );
+        // `srt-input-section.tsx`: the opt-in alone; the camera's own
+        // settings live on its row in Sources.
+        let srt_input =
+            model.srt_input.map(|enabled| {
+                use videorc_app_core::studio::srt_input::copy as srt;
+                let entity = cx.entity();
+                let switch = Switch::new("srt-input-switch")
+                    .accessibility_label(srt::TITLE)
+                    .checked(enabled)
+                    .disabled(!self.studio.is_connected() || snapshot.srt_input.pending)
+                    .on_change(move |enabled, _, cx| {
+                        entity.update(cx, |this, cx| this.set_srt_input(enabled, cx))
+                    });
+                PanelSection::new("srt-input")
+                    .title(srt::TITLE)
+                    .description(static_text(srt::DESCRIPTION))
+                    .action(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(Badge::new(srt::BETA).variant(BadgeVariant::Outline))
+                            .child(switch),
+                    )
+                    .children(self.srt_error.clone().map(|error| {
+                        videorc_kit::alert::Alert::new("srt-input-error").title(error)
+                    }))
+            });
         let setup = PanelSection::new(c::SETUP)
             .title(c::SETUP)
             .description(static_text(c::SETUP_DESCRIPTION))
@@ -345,13 +375,17 @@ impl SettingsScreen {
             .pair(true)
             .child(div().child(appearance).child(chat).child(setup))
             .child(
-                div().child(import).child(privacy).child(
-                    PanelSection::new(c::ELSEWHERE)
-                        .title(c::ELSEWHERE)
-                        .description(static_text(c::ELSEWHERE_DESCRIPTION))
-                        .last(true)
-                        .child(elsewhere),
-                ),
+                div()
+                    .child(import)
+                    .children(srt_input)
+                    .child(privacy)
+                    .child(
+                        PanelSection::new(c::ELSEWHERE)
+                            .title(c::ELSEWHERE)
+                            .description(static_text(c::ELSEWHERE_DESCRIPTION))
+                            .last(true)
+                            .child(elsewhere),
+                    ),
             )
             .into_any_element()
     }

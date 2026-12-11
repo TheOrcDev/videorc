@@ -442,8 +442,9 @@ pub fn entitlement_lock(
 /// What a press of the Go Live primary (or ⌘↵) does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryPress {
-    /// The button wouldn't take a click, or the privacy step is up (its
-    /// keys are its own: ⌘↵ never answers it).
+    /// The button wouldn't take a click, or a step is up over the dialog
+    /// (the privacy step, the SRT Camera's "Go live anyway?"): its keys
+    /// are its own, ⌘↵ never answers it.
     Nothing,
     /// "Go live on {ready}" after a partial setup: no privacy step.
     ContinuePartial,
@@ -455,14 +456,14 @@ pub enum PrimaryPress {
 
 /// `confirm` and `onKeyDown`: `can_press` is the primary's enabled state,
 /// `asks_privacy` that the privacy step has words (some YouTube destination
-/// isn't Public), `privacy_open` that it is up.
+/// isn't Public), `step_open` that it or the SRT Camera's ask is up.
 pub fn primary_press(
     can_press: bool,
     partial: bool,
     asks_privacy: bool,
-    privacy_open: bool,
+    step_open: bool,
 ) -> PrimaryPress {
-    if privacy_open || !can_press {
+    if step_open || !can_press {
         PrimaryPress::Nothing
     } else if partial {
         PrimaryPress::ContinuePartial

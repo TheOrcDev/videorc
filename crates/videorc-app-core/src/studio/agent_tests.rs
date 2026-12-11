@@ -504,6 +504,8 @@ fn headless_go_live_decisions_match_electron() {
         entitlement_reason: None,
         allow_partial: false,
         allow_non_public: false,
+        srt_no_signal: false,
+        allow_no_signal: false,
     });
     assert!(matches!(refused, HeadlessDecision::Refuse(_)));
 
@@ -516,8 +518,47 @@ fn headless_go_live_decisions_match_electron() {
         entitlement_reason: None,
         allow_partial: false,
         allow_non_public: true,
+        srt_no_signal: false,
+        allow_no_signal: false,
     });
     assert_eq!(confirmed, HeadlessDecision::Confirm);
+
+    // Plan 255 D15: once the gate passes, an SRT Camera with no signal
+    // refuses before the non-public check, unless allowNoSignal.
+    let srt = |preflight: &Preflight, allow_no_signal: bool, allow_non_public: bool| {
+        decide_headless_go_live(HeadlessGoLiveInput {
+            preflight,
+            draft: Some(&draft),
+            sent_targets: &targets,
+            captions_blocks_start: false,
+            captions_description: "",
+            entitlement_reason: None,
+            allow_partial: false,
+            allow_non_public,
+            srt_no_signal: true,
+            allow_no_signal,
+        })
+    };
+    let no_signal = HeadlessDecision::Refuse(
+        "The SRT Camera has no signal. Pass allowNoSignal: true to go live anyway.".into(),
+    );
+    assert_eq!(srt(&preflight, false, false), no_signal);
+    assert_eq!(srt(&preflight, false, true), no_signal);
+    assert!(
+        matches!(srt(&preflight, true, false), HeadlessDecision::Refuse(m) if m != "The SRT Camera has no signal. Pass allowNoSignal: true to go live anyway."),
+        "then the non-public check"
+    );
+    assert_eq!(srt(&preflight, true, true), HeadlessDecision::Confirm);
+    let blocked = Preflight {
+        valid: false,
+        destinations: vec![],
+        issues: vec![],
+    };
+    assert_ne!(
+        srt(&blocked, false, true),
+        no_signal,
+        "a blocked gate refuses with its own fix first"
+    );
 }
 
 #[test]

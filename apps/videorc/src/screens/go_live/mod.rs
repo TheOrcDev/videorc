@@ -28,6 +28,7 @@ use videorc_app_core::livestream::x_categories::{
 };
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::go_live::{GoLiveState, go_live_captions_readiness};
+use videorc_app_core::studio::srt_input::{self, GoOnPath, NoSignalAsk};
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::StatusBadge;
 use videorc_kit::alert::{Alert, AlertVariant};
@@ -106,6 +107,13 @@ pub struct GoLiveDialog {
     /// The privacy step, nested over the dialog (layer 1), so Escape and its
     /// safe answer come back to Go Live.
     privacy_dialog: DialogHandle,
+    /// Plan 255 D15: the SRT Camera's "Go live anyway?", and what it was
+    /// answered for while the dialog is open.
+    srt_ask: NoSignalAsk,
+    /// The ask, nested over the dialog as the privacy step is.
+    srt_dialog: DialogHandle,
+    /// A refused sender's detail line, under the ask.
+    srt_detail: Option<String>,
     /// The dialog's own focus when there is no title to take it (no
     /// destination on, a partial setup): its keys work before any click.
     body_focus: FocusHandle,
@@ -170,6 +178,9 @@ impl GoLiveDialog {
             overlay_notices: Vec::new(),
             privacy_step: None,
             privacy_dialog: DialogHandle::new(false),
+            srt_ask: NoSignalAsk::default(),
+            srt_dialog: DialogHandle::new(false),
+            srt_detail: None,
             body_focus: cx.focus_handle(),
         };
         panel.rebuild(cx);
@@ -328,7 +339,19 @@ impl GoLiveDialog {
                 .map(|d| d.title.clone())
                 .unwrap_or_default(),
         );
+        let srt_detail =
+            srt_input::ask_detail(snapshot.srt_input.state.as_ref()).map(str::to_string);
+        // Nothing left to ask while the ask was up (the signal came back, or
+        // the camera no longer streams): back to the dialog without going
+        // live; the next Go live goes straight through.
+        let srt_path = self.srt_ask.path;
+        if let Some(path) = srt_path {
+            self.srt_ask
+                .follow(self.studio.go_live_srt_ask(path).as_ref());
+        }
         let changed = self.state != state
+            || self.srt_detail != srt_detail
+            || self.srt_ask.path != srt_path
             || self.instant_youtube != instant_youtube
             || self.instant_x != instant_x
             || self.x_category_id != x_category_id
@@ -354,6 +377,7 @@ impl GoLiveDialog {
             || self.output_alert != output_alert
             || self.overlay_notices != overlay_notices;
         self.state = state;
+        self.srt_detail = srt_detail;
         self.advice = advice;
         self.output_alert = output_alert;
         self.overlay_notices = overlay_notices;
@@ -559,6 +583,16 @@ impl GoLiveDialog {
         {
             self.privacy_dialog.close(window, cx);
         }
+        // The SRT Camera's ask likewise, and a closed dialog forgets it.
+        if !self.state.open || !self.can_confirm() {
+            self.srt_ask.path = None;
+        }
+        if !self.state.open {
+            self.srt_ask = NoSignalAsk::default();
+        }
+        if self.srt_dialog.is_open() && self.srt_ask.path.is_none() {
+            self.srt_dialog.close(window, cx);
+        }
         if self.state.open {
             if self.dismissing {
                 // Kit already closed; studio cancel is in flight.
@@ -624,15 +658,52 @@ impl GoLiveDialog {
             self.can_confirm(),
             self.state.partial.is_some(),
             self.privacy_step.is_some(),
-            self.privacy_dialog.is_open(),
+            self.privacy_dialog.is_open() || self.srt_dialog.is_open(),
         ) {
             PrimaryPress::Nothing => {}
             PrimaryPress::AskPrivacy => {
                 self.privacy_dialog.open(window, cx);
                 cx.notify();
             }
-            PrimaryPress::ContinuePartial | PrimaryPress::GoLive => self.confirm(),
+            PrimaryPress::ContinuePartial => self.go_on(GoOnPath::Partial, window, cx),
+            PrimaryPress::GoLive => self.go_on(GoOnPath::Confirm, window, cx),
         }
+    }
+
+    /// `goOn` (plan 255 D15): the one place the dialog goes on, after every
+    /// other step. The SRT Camera's ask wraps it while what this path
+    /// streams shows the camera without a signal, unless "Go live anyway"
+    /// was said for these same facts while the dialog is open.
+    fn go_on(&mut self, path: GoOnPath, window: &mut Window, cx: &mut Context<Self>) {
+        let facts = self.studio.go_live_srt_ask(path);
+        match self.srt_ask.go_on(path, facts) {
+            Some(go_live_anyway) => self.confirm(path, go_live_anyway),
+            None => self.srt_dialog.open(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// "Go live anyway", for the facts as they are now.
+    fn go_live_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.srt_ask.path else {
+            return;
+        };
+        if let Some((path, go_live_anyway)) = self
+            .srt_ask
+            .go_live_anyway(self.studio.go_live_srt_ask(path))
+        {
+            self.confirm(path, go_live_anyway);
+        }
+        self.close_srt_ask(window, cx);
+    }
+
+    /// "Go back" (and Escape): back to the dialog.
+    fn close_srt_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.srt_ask.path = None;
+        if self.srt_dialog.is_open() {
+            self.srt_dialog.close(window, cx);
+        }
+        cx.notify();
     }
 
     /// The privacy step's "Change privacy" / "Go back" (and Escape): back to
@@ -659,17 +730,14 @@ impl GoLiveDialog {
         });
     }
 
-    fn confirm(&self) {
+    fn confirm(&self, path: GoOnPath, go_live_anyway: bool) {
         let studio = self.studio.clone();
-        if self.state.partial.is_some() {
-            self.runtime.spawn(async move {
-                studio.continue_go_live_partial().await;
-            });
-        } else {
-            self.runtime.spawn(async move {
-                studio.confirm_go_live().await;
-            });
-        }
+        self.runtime.spawn(async move {
+            match path {
+                GoOnPath::Partial => studio.continue_go_live_partial(go_live_anyway).await,
+                GoOnPath::Confirm => studio.confirm_go_live(go_live_anyway).await,
+            }
+        });
     }
 
     fn resolve(&self, target_id: String, resolution: &'static str) {
@@ -1387,6 +1455,7 @@ impl Render for GoLiveDialog {
         div()
             .child(dialog)
             .child(self.privacy_step_dialog(cx))
+            .child(self.srt_ask_dialog(t, cx))
             .into_any_element()
     }
 }
@@ -1436,11 +1505,69 @@ impl GoLiveDialog {
                         entity.update(cx, |this, cx| {
                             this.close_privacy_step(window, cx);
                             if this.can_confirm() {
-                                this.confirm();
+                                this.go_on(GoOnPath::Confirm, window, cx);
                             }
                         })
                     }),
             )
             .into_any_element()
+    }
+
+    /// "Go live anyway?" (plan 255 D15, `ConfirmDialog` nested in the Go
+    /// Live dialog): the SRT Camera has no signal. "Go back" and Escape
+    /// return to the dialog; a sender refused just now says why.
+    fn srt_ask_dialog(
+        &self,
+        t: &videorc_kit::tokens::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.srt_dialog.is_open() {
+            return div().into_any_element();
+        }
+        let entity = cx.entity();
+        let owner = entity.downgrade();
+        Dialog::new(
+            "go-live-srt-no-signal",
+            &self.srt_dialog,
+            srt_input::copy::NO_SIGNAL_TITLE,
+        )
+        .layer(1)
+        .close_button(false)
+        .description(srt_input::copy::NO_SIGNAL)
+        .on_open_change(move |open, _, window, cx| {
+            if !open {
+                after_open_change(&owner, window, cx, |this, window, cx| {
+                    this.close_srt_ask(window, cx)
+                });
+            }
+        })
+        .when_some(self.srt_detail.clone(), |dialog, detail| {
+            dialog.child(
+                div()
+                    .type_scale(text::META)
+                    .text_color(hsla(t.muted_foreground))
+                    .child(static_text_with_id("go-live-srt-no-signal-detail", detail)),
+            )
+        })
+        .footer(
+            Button::new("go-live-srt-no-signal-cancel")
+                .label(srt_input::copy::GO_BACK)
+                .variant(ButtonVariant::Ghost)
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.close_srt_ask(window, cx))
+                    }
+                }),
+        )
+        .footer(
+            Button::new("go-live-srt-no-signal-confirm")
+                .label(srt_input::copy::GO_LIVE_ANYWAY)
+                .variant(ButtonVariant::Default)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| this.go_live_anyway(window, cx))
+                }),
+        )
+        .into_any_element()
     }
 }
