@@ -159,8 +159,10 @@ impl SrtInputCore {
         self.view.state = Some(state);
     }
 
-    /// Events were lost: the next read runs even with a state.
+    /// Events were lost: the next read runs even with a state, and a read
+    /// already in flight no longer counts.
     pub fn mark_stale(&mut self) {
+        self.revision += 1;
         self.stale = true;
     }
 
@@ -606,8 +608,11 @@ mod tests {
         assert!(core.wants_read());
         core.changed(state(true, true));
         assert!(!core.wants_read());
+        let in_flight = core.begin();
         core.mark_stale();
         assert!(core.wants_read(), "the state may be old");
+        assert!(!core.answered(in_flight, state(true, true)));
+        assert!(core.wants_read(), "a read sent before the loss is dropped");
         let read = core.begin();
         assert!(core.answered(read, state(true, true)));
         assert!(!core.wants_read());
