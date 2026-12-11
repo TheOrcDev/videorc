@@ -7963,6 +7963,17 @@ async fn a_go_live_without_the_srt_cameras_signal_asks_again_before_it_starts() 
 
     studio.confirm_go_live(true).await;
     assert_eq!(backend.count("session.start"), 1, "Go live anyway starts");
+    let sent =
+        serde_json::to_value(&backend.script.lock().unwrap().started_with[0].streaming).unwrap();
+    let ids = sent["enabledTargetIds"].as_array().unwrap();
+    let on: Vec<_> = sent["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|target| target["enabled"] != false && ids.contains(&target["id"]))
+        .map(|target| target["id"].clone())
+        .collect();
+    assert_eq!(on, vec![json!("twitch")], "the start still leaves it out");
 }
 
 /// Plan 255 D15 (C5): the failure's Retry never carries "Go live anyway".

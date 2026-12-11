@@ -142,6 +142,8 @@ pub(super) struct SrtInputCore {
     revision: u64,
     /// Events were lost: the state may be old until the next answer.
     stale: bool,
+    /// The changes sent and not yet answered.
+    changes: usize,
 }
 
 impl SrtInputCore {
@@ -186,6 +188,30 @@ impl SrtInputCore {
         self.revision += 1;
         self.stale = false;
         self.view = SrtInputView::default();
+    }
+
+    /// A change starts: its answer counts only if nothing newer came first.
+    pub fn change_started(&mut self) -> u64 {
+        self.changes += 1;
+        self.view.pending = true;
+        self.begin()
+    }
+
+    pub fn change_ended(&mut self) {
+        self.changes = self.changes.saturating_sub(1);
+        self.view.pending = self.changes > 0;
+    }
+
+    /// [`ask_facts`] on the state. While stale, the signal is unknown: the
+    /// lost events may have said the picture stopped.
+    pub fn ask_facts(&self, going: &Value) -> Option<AskFacts> {
+        let mut state = self.view.state.clone();
+        if self.stale
+            && let Some(state) = &mut state
+        {
+            state.status.signal = SrtCameraSignal::Waiting;
+        }
+        ask_facts(state.as_ref(), going)
     }
 }
 
@@ -438,7 +464,7 @@ impl<B: StudioBackend> Studio<B> {
             "simulcast": inner.start_simulcast(&view, intent, Some(streaming.clone())),
             "streaming": streaming,
         });
-        ask_facts(inner.srt_input.view.state.as_ref(), &going)
+        inner.srt_input.ask_facts(&going)
     }
 
     /// The Go Live dialog's facts for `path`: "Go live on {ready}" sends the
@@ -459,7 +485,7 @@ impl<B: StudioBackend> Studio<B> {
             return false;
         }
         let going = serde_json::to_value(params).unwrap_or_default();
-        ask_facts(self.lock().srt_input.view.state.as_ref(), &going).is_some()
+        self.lock().srt_input.ask_facts(&going).is_some()
     }
 
     /// `askAgainAfterSrtRefusal`: after a start the check refused, the
@@ -511,11 +537,7 @@ impl<B: StudioBackend> Studio<B> {
         if !self.is_connected() {
             return Err(crate::editor::inspector::copy::OFFLINE_LOCK_REASON.to_string());
         }
-        let revision = {
-            let mut inner = self.lock();
-            inner.srt_input.view.pending = true;
-            inner.srt_input.begin()
-        };
+        let revision = self.lock().srt_input.change_started();
         self.publish();
         let answer = self
             .backend
@@ -524,7 +546,7 @@ impl<B: StudioBackend> Studio<B> {
             .and_then(|value| super::backend::read_json::<SrtInputState>(method, value));
         let result = {
             let mut inner = self.lock();
-            inner.srt_input.view.pending = false;
+            inner.srt_input.change_ended();
             match answer {
                 Ok(state) => {
                     inner.srt_input.answered(revision, state);
@@ -619,6 +641,34 @@ mod tests {
         core.mark_stale();
         core.changed(state(true, true));
         assert!(!core.wants_read(), "a fresh event counts as an answer");
+    }
+
+    #[test]
+    fn a_stale_signal_asks_as_before_the_first_read() {
+        let mut core = SrtInputCore::default();
+        let going = going(json!({}));
+        core.changed(with_signal(SrtCameraSignal::Receiving));
+        assert_eq!(core.ask_facts(&going), None);
+        core.mark_stale();
+        assert_eq!(
+            core.ask_facts(&going).map(|facts| facts.signal),
+            Some(SrtCameraSignal::Waiting),
+            "the lost events may have said the picture stopped"
+        );
+        let read = core.begin();
+        assert!(core.answered(read, with_signal(SrtCameraSignal::Receiving)));
+        assert_eq!(core.ask_facts(&going), None);
+    }
+
+    #[test]
+    fn changes_keep_the_controls_pending_until_the_last_one_ends() {
+        let mut core = SrtInputCore::default();
+        core.change_started();
+        core.change_started();
+        core.change_ended();
+        assert!(core.view.pending, "the second change still runs");
+        core.change_ended();
+        assert!(!core.view.pending);
     }
 
     #[test]

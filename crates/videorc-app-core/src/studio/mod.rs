@@ -1871,14 +1871,16 @@ impl<B: StudioBackend> Studio<B> {
                 self.post(commands);
             }
             BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. } => {
-                // State built from events must be read again.
+                // State built from events must be read again. The SRT signal
+                // first: Go Live must not trust it while the rest reads.
+                self.lock().srt_input.mark_stale();
+                self.publish();
+                self.srt_input_kick.notify_one();
                 let _ =
                     self.handle_dashboard_event(crate::client::names::EVENTS_LAGGED, &Value::Null);
                 self.resync().await;
                 self.follow_live_audio().await;
                 self.kick_remote_lists(true);
-                self.lock().srt_input.mark_stale();
-                self.srt_input_kick.notify_one();
             }
             BackendEvent::ConnectionClosed { reason } => {
                 {

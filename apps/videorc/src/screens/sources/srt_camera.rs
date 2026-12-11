@@ -46,8 +46,11 @@ pub(super) struct SrtUi {
     /// Counts copies, so only the last copy's timer turns "Copied" back to
     /// "Copy".
     copied: u32,
+    /// Counts changes, so only the last change's answer shows.
+    changes: u32,
     renew: DialogHandle,
-    renewing: bool,
+    /// The renewal that runs, by its change count.
+    renewing: Option<u32>,
 }
 
 impl Default for SrtUi {
@@ -58,8 +61,9 @@ impl Default for SrtUi {
             port_refused: None,
             problem: None,
             copied: 0,
+            changes: 0,
             renew: DialogHandle::new(false),
-            renewing: false,
+            renewing: None,
         }
     }
 }
@@ -168,15 +172,18 @@ impl SourcesPanel {
 
     /// `useSrtInputChange.run`: one change, its refusal kept to show. A
     /// change that renames the camera entry reads the camera list again.
-    /// A renewal's dialog closes once it goes through.
+    /// A renewal's dialog closes once it goes through. Gives the change's
+    /// number.
     fn run_srt_change(
         &mut self,
         change: impl Future<Output = Result<(), String>> + Send + 'static,
         camera_list_changes: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u32 {
         self.srt.problem = None;
+        self.srt.changes += 1;
+        let number = self.srt.changes;
         let studio = self.studio.clone();
         let job = self.runtime.spawn(async move {
             let result = change.await;
@@ -188,15 +195,21 @@ impl SourcesPanel {
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update_in(cx, |panel, window, cx| {
-                if std::mem::take(&mut panel.srt.renewing) && result.is_ok() {
-                    panel.srt.renew.close(window, cx);
+                if panel.srt.renewing == Some(number) {
+                    panel.srt.renewing = None;
+                    if result.is_ok() {
+                        panel.srt.renew.close(window, cx);
+                    }
                 }
-                panel.srt.problem = result.err();
+                if panel.srt.changes == number {
+                    panel.srt.problem = result.err();
+                }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+        number
     }
 
     fn copy_srt_passphrase(&mut self, passphrase: String, cx: &mut Context<Self>) {
@@ -224,23 +237,22 @@ impl SourcesPanel {
             .srt
             .as_ref()
             .is_none_or(|fields| fields.locked);
-        if self.srt.renewing || locked {
+        if self.srt.renewing.is_some() || locked {
             return;
         }
-        self.srt.renewing = true;
         let studio = self.studio.clone();
-        self.run_srt_change(
+        self.srt.renewing = Some(self.run_srt_change(
             async move { studio.renew_srt_passphrase().await },
             false,
             window,
             cx,
-        );
+        ));
     }
 
     /// Cancel, Escape or the backdrop: the dialog stays up while the save
     /// runs, and forgets its refusal once it closes.
     fn srt_renew_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.srt.renewing {
+        if self.srt.renewing.is_some() {
             self.srt.renew.open(window, cx);
         } else {
             self.srt.problem = None;
@@ -425,7 +437,7 @@ impl SourcesPanel {
     /// "Make a new passphrase?": it stays up until the save settles, and a
     /// failed save stays up with its reason.
     pub(super) fn render_srt_renew_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let renewing = self.srt.renewing;
+        let renewing = self.srt.renewing.is_some();
         let locked = self
             .model
             .page
@@ -451,7 +463,7 @@ impl SourcesPanel {
                     .variant(ButtonVariant::Ghost)
                     .disabled(renewing)
                     .on_click(cx.listener(|panel, _, window, cx| {
-                        if !panel.srt.renewing {
+                        if panel.srt.renewing.is_none() {
                             panel.srt.renew.close(window, cx);
                         }
                     })),

@@ -482,8 +482,9 @@ impl<B: StudioBackend> Studio<B> {
             self.refuse_go_live(reason);
             return;
         }
-        // "Go live without captions" belongs to one attempt.
-        self.set_captions_suppressed_for_session(false);
+        // "Go live without captions" belongs to one attempt; a dialog
+        // reopened for the same attempt keeps it, for the output check too.
+        self.set_captions_suppressed_for_session(without_captions);
         // Session-only checks are asked again for each Go Live.
         self.output_memory().results.clear();
         self.edit_go_live(|state| {
@@ -500,13 +501,9 @@ impl<B: StudioBackend> Studio<B> {
                     state.preflight = Some(preflight);
                     state.open = true;
                 });
-                // Cleared above for a new attempt; a dialog reopened for the
-                // same attempt gets the choice back.
-                if without_captions {
-                    self.set_captions_suppressed_for_session(true);
-                }
             }
             Err(message) => {
+                self.set_captions_suppressed_for_session(false);
                 self.edit_go_live(|state| state.pending = false);
                 self.go_live_failed(message);
             }
