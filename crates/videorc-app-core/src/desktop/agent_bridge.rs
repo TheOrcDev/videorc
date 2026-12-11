@@ -88,6 +88,22 @@ pub enum CopyOutcome {
     Busy,
 }
 
+/// The folder the bridge ships in: the backend's, else this app's own when
+/// only the app's folder has it (a development launch whose backend is a
+/// proxy elsewhere, such as the parity proof's `--mitm` Node). A packaged
+/// app keeps both in one folder, so it always reads the backend's.
+pub fn bundled_dir(
+    backend_dir: &Path,
+    app_dir: Option<&Path>,
+    platform: BridgePlatform,
+) -> PathBuf {
+    let has_bridge = |dir: &Path| dir.join(platform.file()).is_file();
+    match app_dir {
+        Some(app) if !has_bridge(backend_dir) && has_bridge(app) => app.to_path_buf(),
+        _ => backend_dir.to_path_buf(),
+    }
+}
+
 /// `bundledAgentBridgePath`.
 pub fn bundled_path(location: &BridgeLocation) -> PathBuf {
     location.bundled_dir.join(location.platform.file())
@@ -327,6 +343,24 @@ mod tests {
             bundled_path(&location(dir, true, BridgePlatform::Windows))
                 .ends_with("videorc-mcp.exe")
         );
+    }
+
+    #[test]
+    fn the_bridge_folder_is_the_backends_else_the_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, app) = (dir.path().join("backend"), dir.path().join("app"));
+        std::fs::create_dir_all(&backend).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let platform = BridgePlatform::Windows;
+        // Neither has it: the backend's folder, whose path the warning names.
+        assert_eq!(bundled_dir(&backend, Some(&app), platform), backend);
+        // Only the app's folder has it.
+        std::fs::write(app.join("videorc-mcp.exe"), b"x").unwrap();
+        assert_eq!(bundled_dir(&backend, Some(&app), platform), app);
+        assert_eq!(bundled_dir(&backend, None, platform), backend);
+        // Both have it: the backend's wins.
+        std::fs::write(backend.join("videorc-mcp.exe"), b"x").unwrap();
+        assert_eq!(bundled_dir(&backend, Some(&app), platform), backend);
     }
 
     #[cfg(unix)]

@@ -9,6 +9,7 @@ use videorc_app_core::scenes::model::scene_name_error;
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::input::Input;
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 
@@ -117,7 +118,11 @@ impl SceneDialogs {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(div().type_scale(text::LABEL).child(copy::NAME_LABEL))
+                    .child(
+                        div()
+                            .type_scale(text::LABEL)
+                            .child(static_text(copy::NAME_LABEL)),
+                    )
                     .child(
                         Input::new("scene-preset-name", &self.rename_input)
                             .accessibility_label(copy::NAME_LABEL)
@@ -129,7 +134,7 @@ impl SceneDialogs {
                             .id("scene-preset-error")
                             .type_scale(text::META)
                             .text_color(line_ink(invalid))
-                            .child(line),
+                            .child(static_text_with_id("scene-preset-error-line", line)),
                     ),
             )
             .footer(

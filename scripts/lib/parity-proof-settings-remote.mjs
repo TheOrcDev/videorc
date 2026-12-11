@@ -6,7 +6,9 @@
 // phone listener and agent bridge stay off. The pairing ticket (`remote.lan.pairing.begin`) is a
 // mitm answer, so nothing pairs. No switch is pressed (a press would ask the backend), except
 // Remote control's while phones are paired, which only asks first and is cancelled. Confirm
-// buttons and Connect are never pressed, so nothing is removed and no agent token is minted.
+// buttons are never pressed, so nothing is removed. Connect is pressed once, against a mitm answer to
+// `agents.create`, so no agent token is minted; "Add to …" and Copy are never pressed. A build with
+// `videorc-mcp` beside the app has the bridge (the proof places it there), so Connect an agent… opens.
 //
 //   node scripts/parity-proof.mjs --mitm --keywalk --build target/debug --area settings-remote \
 //     --scenarios scripts/lib/parity-proof-settings-remote.mjs \
@@ -228,6 +230,27 @@ export const SCENARIOS = [
     expect: ['Connect an agent', 'Connect'],
     close: [ESC],
     finally: [ESC, ...ALL_OFF]
+  },
+  {
+    // P1425: Connect's second step, with a fake token from the proxy (never shown, copied or added).
+    id: 'rm-connect-show',
+    open: REMOTE,
+    steps: [
+      ...ALL_ON,
+      {
+        mitm: {
+          'agents.create': ok({
+            token: 'proof-token-not-real',
+            agent: { id: 'proof-agent-2', name: 'Proof Desk' }
+          })
+        }
+      },
+      { click: { name: 'Connect an agent…' }, wait: 1000 },
+      { click: { name: 'Connect', role: 'button' }, wait: 1200 }
+    ],
+    expect: ['Connect Proof Desk', 'Show token'],
+    close: [ESC],
+    finally: [ESC, ...ALL_OFF]
   }
 ]
 
@@ -321,13 +344,11 @@ export const ROWS = [
   text('P1423', '"No actions yet."', ['rm-no-actions'], '^No actions yet\\.$'),
   control('P1424', 'Dialog "Connect an agent": "Name"', ['rm-connect'], '^Name$', 'text-input'),
   control('P1424', '"App"', ['rm-connect'], '^App$', 'combo-box'),
-  // A debug build has no agent bridge beside it, so Connect waits (DISABLED), with the reason shown.
   control('P1424', '"Connect"', ['rm-connect'], '^Connect$'),
   control('P1424', '"Cancel"', ['rm-connect'], '^Cancel$'),
-  text(
-    'P1420',
-    '"Bridge missing" status',
-    ['rm-connect'],
-    '^This copy of Videorc is missing its agent bridge'
-  )
+  text('P1425', 'Dialog "Connect Proof Desk"', ['rm-connect-show'], '^Connect Proof Desk$'),
+  control('P1425', '"Show token"', ['rm-connect-show'], '^Show token$'),
+  control('P1425', '"Copy"', ['rm-connect-show'], '^Copy$'),
+  control('P1425', '"Add to Claude Desktop"', ['rm-connect-show'], '^Add to Claude Desktop$'),
+  control('P1425', '"Done"', ['rm-connect-show'], '^Done$')
 ]
