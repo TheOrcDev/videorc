@@ -1,4 +1,5 @@
-// Parity proof scenarios and rows for Studio runtime alerts (P171, P172, P174),
+// Parity proof scenarios and rows for Studio runtime alerts (P171-P175: Open Library is pressed and lands on the
+// Library; Dismiss is pressed and the notice goes),
 // Cloud resume notice + End livestream dialog (P183-P187), and empty Takeover
 // state (P269). Uses the debug-only allowlisted `studio-notices-seed` command.
 
@@ -32,6 +33,26 @@ export const SCENARIOS = [
           }
         ]
       }
+    ],
+    finally: clearNotices
+  },
+  // P173: Open Library opens the Library (back to the Studio after).
+  {
+    id: 'studio-runtime-open-library',
+    steps: [
+      { cmd: ['studio-notices-seed', { clear: true, runtimeNotice: 'failed' }], wait: 600 },
+      { click: { id: 'session-runtime-open-library', role: 'button' }, wait: 900 },
+      { check: { has: [{ role: 'heading', label: 'Library' }], timeoutMs: 4000 }, wait: 0 }
+    ],
+    finally: [{ cmd: ['open-tab', { tab: 'studio' }], wait: 800 }, ...clearNotices]
+  },
+  // P175: Dismiss clears the notice.
+  {
+    id: 'studio-runtime-dismissed',
+    steps: [
+      { cmd: ['studio-notices-seed', { clear: true, runtimeNotice: 'failed' }], wait: 600 },
+      { click: { id: 'session-runtime-dismiss', role: 'button' }, wait: 600 },
+      { check: { lacks: ['Recording stopped unexpectedly'], timeoutMs: 3000 }, wait: 0 }
     ],
     finally: clearNotices
   },
@@ -155,6 +176,40 @@ export const ROWS = [
     states: ['studio-runtime-failed'],
     id: 'session-runtime-reveal',
     label: '^Show in (Finder|Explorer|folder)$',
+    role: 'button'
+  },
+  {
+    row: 'P173',
+    title: '"Open Library" on the failed recording alert',
+    kind: 'control',
+    states: ['studio-runtime-failed'],
+    id: 'session-runtime-open-library',
+    label: '^Open Library$',
+    role: 'button'
+  },
+  {
+    row: 'P173',
+    title: 'Pressed, the Library opens',
+    kind: 'text',
+    states: ['studio-runtime-open-library'],
+    label: '^Library$',
+    role: 'heading'
+  },
+  {
+    row: 'P175',
+    title: '"Dismiss" on the failed recording alert',
+    kind: 'control',
+    states: ['studio-runtime-failed'],
+    id: 'session-runtime-dismiss',
+    label: '^Dismiss$',
+    role: 'button'
+  },
+  {
+    row: 'P175',
+    title: 'Pressed, the notice goes (the Studio stays)',
+    kind: 'text',
+    states: ['studio-runtime-dismissed'],
+    label: '^Record$',
     role: 'button'
   },
   {
