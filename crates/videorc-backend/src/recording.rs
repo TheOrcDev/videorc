@@ -77,10 +77,9 @@ use crate::h264_profile::{
 #[cfg(target_os = "windows")]
 use crate::mpeg_ts::{MpegTsH264Writer, timing_to_90khz};
 use crate::pipeline::{RecordingPipeline, container_for_outputs, container_key};
-#[cfg(target_os = "windows")]
-use crate::preview_camera::preview_camera_frame_source;
 use crate::preview_camera::{
-    preview_camera_latest_frame_info, reset_preview_camera_capture_timings,
+    preview_camera_frame_source, preview_camera_latest_frame_info,
+    reset_preview_camera_capture_timings,
 };
 use crate::preview_screen::preview_screen_latest_frame_info;
 #[cfg(any(target_os = "windows", test))]
@@ -4473,6 +4472,73 @@ fn recording_start_rejected_status(
     }
 }
 
+/// One log line at a session's start on the compositor path: the startup
+/// scene's camera layers against the selected and the live camera. The
+/// compositor draws a camera layer only when it is visible and its device is
+/// the live camera's key, so a mismatch here is a camera missing from the
+/// picture until the next scene commit (#2786: a Clips ring started with the
+/// scene committed before the camera was chosen, and the D3D11 path then
+/// failed its camera-upload check at every launch).
+fn startup_scene_camera_note(
+    scene_from: &str,
+    scene: &Scene,
+    selected_camera: Option<&str>,
+    live_camera: Option<(&str, u64)>,
+) -> String {
+    let layers = scene
+        .sources
+        .iter()
+        .filter(|source| matches!(source.kind, SceneSourceKind::Camera))
+        .map(|source| {
+            let device = source.device_id.as_deref().unwrap_or("none");
+            let matches_live =
+                live_camera.is_some_and(|(id, _)| Some(id) == source.device_id.as_deref());
+            format!(
+                "{} device={device} matches_live={matches_live}",
+                if source.visible { "visible" } else { "hidden" }
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "[session-start] startup scene ({scene_from}) camera layers: {}; selected camera {}; live camera {}",
+        if layers.is_empty() {
+            "none".to_string()
+        } else {
+            layers.join(", ")
+        },
+        selected_camera.unwrap_or("none"),
+        live_camera.map_or_else(
+            || "none".to_string(),
+            |(id, generation)| format!("{id} (generation {generation})")
+        ),
+    )
+}
+
+/// Logs [`startup_scene_camera_note`] against the live camera now.
+async fn log_startup_scene_cameras(
+    state: &AppState,
+    scene_from: &str,
+    scene: &Scene,
+    selected_camera: Option<&str>,
+) {
+    let live_camera = preview_camera_frame_source(state).await.and_then(|source| {
+        source
+            .source_key()
+            .map(|key| (key.id.clone(), source.generation()))
+    });
+    state.emit_log(
+        "info",
+        startup_scene_camera_note(
+            scene_from,
+            scene,
+            selected_camera,
+            live_camera
+                .as_ref()
+                .map(|(id, generation)| (id.as_str(), *generation)),
+        ),
+    );
+}
+
 struct RecordingStartupSceneLease {
     scene_revision: u64,
     _scene_commit: OwnedMutexGuard<()>,
@@ -5963,6 +6029,17 @@ async fn start_session_with_timeline(
                     ),
                     None => (None, live_sources),
                 };
+                // Without the app's scene the pump draws the compositor's own
+                // committed scene, and its camera failure names that side.
+                if let Some(scene) = params.scene.as_ref() {
+                    log_startup_scene_cameras(
+                        &state,
+                        "the app's",
+                        scene,
+                        params.sources.camera_id.as_deref(),
+                    )
+                    .await;
+                }
                 timeline.mark(RecordingStartPhase::D3d11PumpStart);
                 match WindowsD3d11SessionPump::start(
                     &state.windows_d3d11_media,
@@ -6695,6 +6772,17 @@ async fn start_session_with_timeline(
                     protected_overlay_window_ids: Vec::new(),
                 })
             });
+            log_startup_scene_cameras(
+                &state,
+                if params.scene.is_some() {
+                    "the app's"
+                } else {
+                    "built from the capture config"
+                },
+                &scene,
+                params.sources.camera_id.as_deref(),
+            )
+            .await;
             let startup_source_requirements = recording_startup_source_requirements(&scene);
             let capture_requirements = source_iso_startup_capture_requirements(
                 startup_source_requirements,
@@ -37897,6 +37985,61 @@ mod tests {
             assert_eq!(args, &expected, "{name}");
         }
         assert_eq!(pairs, 338, "every pair the golden holds was dropped");
+    }
+
+    /// #2786: the session-start line names the startup scene's camera
+    /// layers against the selected and live camera, so a laptop log shows
+    /// whether a camera is missing from the picture and why.
+    #[test]
+    fn the_startup_scene_camera_note_says_which_camera_is_missing() {
+        let params = base_params(true, false);
+        let scene = |sources: SourceSelection| {
+            scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources,
+                layout: params.layout.clone(),
+                video: Some(params.output.video.clone()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            })
+        };
+        let with_camera = scene(params.sources.clone());
+        assert_eq!(
+            startup_scene_camera_note(
+                "the app's",
+                &with_camera,
+                Some("camera:avfoundation:0"),
+                Some(("camera:avfoundation:0", 3)),
+            ),
+            "[session-start] startup scene (the app's) camera layers: visible \
+             device=camera:avfoundation:0 matches_live=true; selected camera \
+             camera:avfoundation:0; live camera camera:avfoundation:0 (generation 3)"
+        );
+        // The laptop's case: a scene committed before the camera was chosen.
+        let without_camera = scene(SourceSelection {
+            camera_id: None,
+            ..params.sources.clone()
+        });
+        assert_eq!(
+            startup_scene_camera_note(
+                "built from the capture config",
+                &without_camera,
+                Some("camera:avfoundation:0"),
+                None
+            ),
+            "[session-start] startup scene (built from the capture config) camera layers: \
+             none; selected camera camera:avfoundation:0; live camera none"
+        );
+        // A layer for another camera than the live one.
+        assert!(
+            startup_scene_camera_note(
+                "the app's",
+                &with_camera,
+                Some("camera:avfoundation:0"),
+                Some(("camera:avfoundation:9", 1)),
+            )
+            .contains("device=camera:avfoundation:0 matches_live=false")
+        );
     }
 
     fn base_params(record_enabled: bool, stream_enabled: bool) -> StartSessionParams {
