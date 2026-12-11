@@ -4935,6 +4935,10 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     // proof the D3D11 writer gives, so its software first frame is paid
     // before `Recording` and FFmpeg's progress report can be a watchdog.
 
+    // #2786: the writer paces each tick with `thread::sleep`, so it holds
+    // the 1 ms timer period for its loop. On the direct D3D11 path no
+    // compositor run holds one for it.
+    let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
     let mut stop_catch_up_ticks = 0_u64;
     while !stop.load(Ordering::Relaxed) {
         // #1075: after the user's Stop, write the ticks still owed up to the
