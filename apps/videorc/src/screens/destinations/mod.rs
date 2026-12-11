@@ -475,7 +475,7 @@ impl DestinationsPanel {
                     return;
                 }
                 reveal.set(false);
-                window.focus(&focus, cx);
+                focus_after_draw(focus.clone(), window, cx);
                 let view = scroll.bounds();
                 let offset = scroll.offset();
                 if let Some(y) = cloud_reveal_offset(
@@ -511,7 +511,7 @@ impl DestinationsPanel {
                 if !take_reveal(&reveal, &key) {
                     return;
                 }
-                window.focus(&focus, cx);
+                focus_after_draw(focus.clone(), window, cx);
                 let view = scroll.bounds();
                 let offset = scroll.offset();
                 if let Some(y) = cloud_reveal_offset(
@@ -1834,7 +1834,9 @@ fn destination_failure_alert(
     Alert::new("dest-failure")
         .variant(AlertVariant::Destructive)
         .title(page_copy::FAILURE_TITLE)
-        .description(description)
+        // A text node, so the lines (which destinations, and why) reach
+        // screen readers, not only the title (P685).
+        .description(static_text_with_id("dest-failure-lines", description))
         .action(
             div()
                 .flex()
@@ -2174,6 +2176,15 @@ fn cloud_reveal_offset(
         view_bottom - bottom
     };
     Some((offset_y + delta).clamp(-max_scroll, 0.0))
+}
+
+/// Focuses `focus` once the current draw is done. A reveal asks for it
+/// mid-draw, and the control that asked (the Go Live panel's Open) often
+/// stops drawing in that same frame: the window's focus-lost fallback
+/// (`tab_focus::keep_focus`) then runs at the end of the draw and moves
+/// the focus to the window root, over a focus set during it (P691).
+fn focus_after_draw(focus: FocusHandle, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| window.focus(&focus, cx));
 }
 
 /// The Chat commands section's reveal key (`CHAT_COMMANDS_SECTION_ID`).

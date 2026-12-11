@@ -80,12 +80,12 @@ impl DestinationsPanel {
             SettingsGroup::new()
                 .row(
                     SettingsRow::new("stream-report-email", EMAIL_LABEL)
-                        .description(view.email_description.clone())
+                        .description_balanced(view.email_description.clone())
                         .child(email_child),
                 )
                 .row(
                     SettingsRow::new("stream-report-history", HISTORY_LABEL)
-                        .description(view.history_description)
+                        .description_balanced(view.history_description)
                         .child(
                             Switch::new("stream-report-history")
                                 .accessibility_label(HISTORY_LABEL)
@@ -103,7 +103,7 @@ impl DestinationsPanel {
                 )
                 .row(
                     SettingsRow::new("stream-report-your-streams", YOUR_STREAMS)
-                        .description(YOUR_STREAMS_DESCRIPTION)
+                        .description_balanced(YOUR_STREAMS_DESCRIPTION)
                         .child(
                             Button::new("stream-report-open")
                                 .label(OPEN)
@@ -113,7 +113,7 @@ impl DestinationsPanel {
                 )
                 .row(
                     SettingsRow::new("stream-report-send-last", SEND_LAST)
-                        .description(view.send_line.clone())
+                        .description_balanced(view.send_line.clone())
                         .child(
                             Button::new("stream-report-send")
                                 .label(view.send_label)

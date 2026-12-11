@@ -1461,7 +1461,11 @@ impl OutputPanel {
             // The tone rides on the icon; the words stay monochrome.
             row = row.child(icon(IconName::WarningFill, 14., hsla(t.warning)));
         }
-        row = row.child(line.text.clone());
+        // A text node, so a screen reader reads the check's words (P655).
+        row = row.child(static_text_with_id(
+            "output-performance-line",
+            line.text.clone(),
+        ));
         if let Some((preset, label)) = line.apply.clone() {
             let preset = SharedString::from(preset_id(&preset));
             row = row.child(
@@ -1605,7 +1609,7 @@ impl OutputPanel {
         let mut rows = GroupedList::new()
             .item(
                 SettingsRow::new("output-clips-switch", clips_copy::copy::KEEP_LAST_SECONDS)
-                    .description(model.clips_description.clone())
+                    .description_balanced(model.clips_description.clone())
                     .child(
                         Switch::new("output-clips-enabled")
                             .accessibility_label(clips_copy::copy::KEEP_LAST_SECONDS)
@@ -1617,7 +1621,7 @@ impl OutputPanel {
             )
             .item(
                 SettingsRow::new("output-clips-disk", clips_copy::copy::DISK_USE)
-                    .description(model.disk_detail.clone())
+                    .description_balanced(model.disk_detail.clone())
                     // `text-sm tabular-nums text-muted-foreground`.
                     .child(
                         div()
@@ -1626,7 +1630,10 @@ impl OutputPanel {
                             .line_height(px(20.))
                             .text_color(hsla(t.muted_foreground))
                             .tabular_nums()
-                            .child(model.disk_estimate.clone()),
+                            .child(static_text_with_id(
+                                "output-clips-disk-estimate",
+                                model.disk_estimate.clone(),
+                            )),
                     ),
             );
         for row in self.clip_key_rows(t, cx) {
@@ -1634,7 +1641,7 @@ impl OutputPanel {
         }
         rows = rows.item(
             SettingsRow::new("output-clips-folder", clips_copy::copy::WHERE_CLIPS_GO)
-                .description(clips_copy::copy::WHERE_CLIPS_GO_DESCRIPTION),
+                .description_balanced(clips_copy::copy::WHERE_CLIPS_GO_DESCRIPTION),
         );
         PanelSection::new("output-clips")
             .icon(icon(
@@ -2276,13 +2283,17 @@ impl Render for OutputPanel {
             .flex()
             .flex_col()
             .min_w(px(0.))
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .child(model.folder.path.clone()),
-            )
-            .children(model.folder.detail.clone());
+            .child(div().min_w(px(0.)).truncate().child(static_text_with_id(
+                "recordings-folder-path",
+                model.folder.path.clone(),
+            )))
+            .children(
+                model
+                    .folder
+                    .detail
+                    .clone()
+                    .map(|detail| static_text_with_id("recordings-folder-detail", detail)),
+            );
         let folder = PanelSection::new("output-recordings")
             .title("Where recordings go")
             .description(FOLDER_SECTION_DESCRIPTION)
@@ -2297,7 +2308,7 @@ impl Render for OutputPanel {
                     )
                     .item(
                         SettingsRow::new("keep-original", "Keep original recording")
-                            .description(KEEP_ORIGINAL_DESCRIPTION)
+                            .description_balanced(KEEP_ORIGINAL_DESCRIPTION)
                             .child(
                                 Switch::new("keep-original-recording")
                                     .accessibility_label("Keep original recording")

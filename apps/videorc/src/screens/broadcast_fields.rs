@@ -67,7 +67,11 @@ pub fn broadcast_info_fields(
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
                 .tabular_nums()
-                .child(fields.title_counter),
+                // A text node, so a screen reader hears how much is left.
+                .child(videorc_kit::label::static_text_with_id(
+                    SharedString::from(format!("{id}-title-counter")),
+                    fields.title_counter,
+                )),
         )
         .child(
             Input::new(SharedString::from(format!("{id}-title")), fields.title)

@@ -16,6 +16,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::checkbox::{Checkbox, CheckboxChecked};
 use videorc_kit::dialog::{Dialog, DialogSize};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::settings_row::{SettingsGroup, SettingsRow};
@@ -294,7 +295,8 @@ impl GuestsPanel {
             .clone()
             .or_else(|| self.iso_status_failed.then(|| STATUS_CHECK_FAILED.into()));
 
-        let mut row = SettingsRow::new("guests-iso-row", ISO_SWITCH_LABEL).description(description);
+        let mut row =
+            SettingsRow::new("guests-iso-row", ISO_SWITCH_LABEL).description_balanced(description);
         if let Some(error) = row_error {
             row = row.error(error);
         }
@@ -319,7 +321,7 @@ impl GuestsPanel {
 
         let mut section = PanelSection::new("guests-iso")
             .title(ISO_SECTION)
-            .description(ISO_DESCRIPTION)
+            .description_text(ISO_DESCRIPTION)
             .last(true)
             .child(SettingsGroup::new().row(row));
 
@@ -407,21 +409,33 @@ impl GuestsPanel {
                     .flex_col()
                     .gap(px(12.))
                     .type_scale(text::META)
-                    .child("• Your camera, microphone and screen, each as its own file.")
-                    .child(
-                        "• Your show sounds (soundboard and computer audio) combined in one file.",
-                    )
-                    .child(
-                        "• Each guest who agrees: their camera, microphone, screen and screen audio, each as its own file.",
-                    )
-                    .child(
-                        "Guests are asked on their page first. Only guests who agree are recorded separately, and a guest who stops agreeing stops being recorded.",
-                    )
-                    .child(format!(
-                        "{} Files are kept as long as the show's recording, then deleted.",
-                        iso_limits_line(limits)
+                    .child(static_text_with_id(
+                        "guests-iso-enable-host",
+                        "• Your camera, microphone and screen, each as its own file.",
                     ))
-                    .child(iso_cost_line(limits, micros))
+                    .child(static_text_with_id(
+                        "guests-iso-enable-sounds",
+                        "• Your show sounds (soundboard and computer audio) combined in one file.",
+                    ))
+                    .child(static_text_with_id(
+                        "guests-iso-enable-guests",
+                        "• Each guest who agrees: their camera, microphone, screen and screen audio, each as its own file.",
+                    ))
+                    .child(static_text_with_id(
+                        "guests-iso-enable-asked",
+                        "Guests are asked on their page first. Only guests who agree are recorded separately, and a guest who stops agreeing stops being recorded.",
+                    ))
+                    .child(static_text_with_id(
+                        "guests-iso-enable-limits",
+                        format!(
+                            "{} Files are kept as long as the show's recording, then deleted.",
+                            iso_limits_line(limits)
+                        ),
+                    ))
+                    .child(static_text_with_id(
+                        "guests-iso-enable-cost",
+                        iso_cost_line(limits, micros),
+                    ))
                     .child(
                         div()
                             .flex()

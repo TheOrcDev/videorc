@@ -113,7 +113,12 @@ impl SettingsScreen {
                         .line_height(px(20.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground))
-                        .child(row.label),
+                        // Text nodes, so a screen reader hears each access,
+                        // what it is for and why it is off.
+                        .child(videorc_kit::label::static_text_with_id(
+                            ("permission-label", index),
+                            row.label,
+                        )),
                 )
                 .child(
                     StatusBadge::new(row.status)
@@ -141,14 +146,19 @@ impl SettingsScreen {
                         .flex_col()
                         .gap(px(2.))
                         .child(heading)
-                        .child(
-                            div()
-                                .type_scale(text::META)
-                                .text_color(muted)
-                                .child(row.purpose),
-                        )
+                        .child(div().type_scale(text::META).text_color(muted).child(
+                            videorc_kit::label::static_text_with_id(
+                                ("permission-purpose", index),
+                                row.purpose,
+                            ),
+                        ))
                         .children(row.detail.clone().map(|detail| {
-                            div().type_scale(text::META).text_color(muted).child(detail)
+                            div().type_scale(text::META).text_color(muted).child(
+                                videorc_kit::label::static_text_with_id(
+                                    ("permission-detail", index),
+                                    detail,
+                                ),
+                            )
                         })),
                 );
             if let (Some(pane), Some(action), Some(label)) =
@@ -170,7 +180,7 @@ impl SettingsScreen {
         // Leading RefreshIcon, then the words.
         let mut section = PanelSection::new(view::copy::SYSTEM_ACCESS)
             .title(view::copy::SYSTEM_ACCESS)
-            .description(model.description)
+            .description_text(model.description)
             .last(true)
             .action(
                 Button::new("refresh-permissions")
@@ -195,7 +205,7 @@ impl SettingsScreen {
             section = section.child(list).child(
                 GroupedList::new().item(
                     SettingsRow::new("privacy-settings", view::copy::CHANGE_A_PERMISSION)
-                        .description(model.change_description)
+                        .description_balanced(model.change_description)
                         .child(
                             Button::new("open-system-settings")
                                 .label(model.open_settings)

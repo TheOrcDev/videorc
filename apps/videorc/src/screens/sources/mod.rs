@@ -256,7 +256,7 @@ fn hint_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.foreground))
-        .child(words.into())
+        .child(static_text(words))
 }
 
 /// The Synthetic and Low-light rows in a body: an `text-xs font-medium`
@@ -1245,7 +1245,10 @@ impl SourcesPanel {
                 Alert::new(format!("alert-{}", pane.as_str()))
                     .variant(AlertVariant::Warning)
                     .title(alert.title.clone())
-                    .description(alert.description.clone())
+                    .description(static_text_with_id(
+                        format!("alert-{}-description", pane.as_str()),
+                        alert.description.clone(),
+                    ))
                     .action(
                         Button::new(format!("alert-action-{}", pane.as_str()))
                             .label(if pending {
@@ -1383,11 +1386,7 @@ impl SourcesPanel {
                     .gap(px(12.))
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .child(SharedString::from(scene.line.clone())),
-                    )
+                    .child(div().min_w(px(0.)).child(static_text(scene.line.clone())))
                     .child(
                         // The 24 px Xs button centred on the 16 px first
                         // line: a real button, never a text link (owner,
@@ -1542,7 +1541,7 @@ impl SourcesPanel {
             SettingsRow::new("noise-reduction", audio_copy::NOISE_REDUCTION)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(mic.noise_reduction.description.clone())
+                .description_balanced(mic.noise_reduction.description.clone())
                 .child(
                     Switch::new("noise-reduction-switch")
                         .accessibility_label(audio_copy::NOISE_REDUCTION)
@@ -1610,7 +1609,7 @@ impl SourcesPanel {
                 let entity = cx.entity();
                 area = area.child(
                     SettingsRow::new("keep-ready", audio_copy::KEEP_READY)
-                        .description(keep.description.clone())
+                        .description_balanced(keep.description.clone())
                         .child(
                             Switch::new("keep-ready-switch")
                                 .accessibility_label(audio_copy::KEEP_READY)
@@ -1776,7 +1775,7 @@ impl SourcesPanel {
             item_more(t)
                 .child(
                     SettingsRow::new("echo-guard", audio_copy::ECHO_GUARD)
-                        .description(system.echo_guard_description.clone())
+                        .description_balanced(system.echo_guard_description.clone())
                         .child(
                             Switch::new("echo-guard-switch")
                                 .accessibility_label(audio_copy::ECHO_GUARD)
@@ -1882,7 +1881,7 @@ impl SourcesPanel {
             SettingsRow::new("hear-sounds", audio_copy::HEAR_SOUNDS)
                 // Electron: a bare horizontal Field inside the strip, no inset.
                 .flush(true)
-                .description(audio_copy::HEAR_SOUNDS_DESCRIPTION)
+                .description_balanced(audio_copy::HEAR_SOUNDS_DESCRIPTION)
                 .child(
                     Switch::new("hear-sounds-switch")
                         .accessibility_label(audio_copy::HEAR_SOUNDS)
@@ -1943,7 +1942,9 @@ impl Render for SourcesPanel {
                     .flex_1()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(page.description),
+                    // A text node, so a screen reader hears that changes
+                    // apply live.
+                    .child(static_text_with_id("sources-intro", page.description)),
             )
             .child(
                 Button::new("sources-refresh")
@@ -1961,7 +1962,7 @@ impl Render for SourcesPanel {
         // The Video column: Screen and Camera, one grouped list.
         let video = PanelSection::new("sources-video")
             .title(page_copy::VIDEO)
-            .description(page.video_description)
+            .description_text(page.video_description)
             .last(true)
             .child(
                 GroupedList::new()
@@ -1997,7 +1998,7 @@ impl Render for SourcesPanel {
         channels = channels.item(self.render_sounds(&audio.sounds, t, cx));
         let audio_col = PanelSection::new("sources-audio")
             .title(audio_copy::AUDIO)
-            .description(audio.description)
+            .description_text(audio.description)
             .last(true)
             // `microphone.processingDetail ? <Alert>…` above the mixer: the
             // room is open. A polite status line named by its title.

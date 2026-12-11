@@ -125,7 +125,12 @@ pub fn render_status(
                         .line_height(px(20.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hsla(t.foreground))
-                        .child(name.clone()),
+                        // Text nodes, so a screen reader hears the name and
+                        // where viewers see the avatar.
+                        .child(videorc_kit::label::static_text_with_id(
+                            "avatar-name",
+                            name.clone(),
+                        )),
                 )
                 // The dot in its tone, and where viewers see the avatar in
                 // 12 px / 500 primary text (`font-medium text-foreground`).
@@ -142,7 +147,10 @@ pub fn render_status(
                                 .line_height(px(16.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(hsla(t.foreground))
-                                .child(placement.label()),
+                                .child(videorc_kit::label::static_text_with_id(
+                                    "avatar-placement-label",
+                                    placement.label(),
+                                )),
                         ),
                 ),
         )

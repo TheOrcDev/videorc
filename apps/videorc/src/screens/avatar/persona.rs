@@ -613,7 +613,7 @@ pub(super) fn render_persona(
 
     let mut section = PanelSection::new("avatar-persona")
         .title(words::PERSONA_TITLE)
-        .description(words::PERSONA_DESCRIPTION)
+        .description_text(words::PERSONA_DESCRIPTION)
         .child(header);
     if let Some(error) = screen.save_error(SaveSection::Persona) {
         section = section.child(
@@ -712,7 +712,7 @@ fn field(
                 .line_height(px(20.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(hsla(t.foreground))
-                .child(label),
+                .child(videorc_kit::label::static_text(label)),
         )
         .children(description.map(|line| meta(line, t)))
         .child(control)
@@ -723,14 +723,15 @@ fn meta(line: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
-        .child(line.into())
+        // Text nodes, so a screen reader hears the lines, counters and errors.
+        .child(videorc_kit::label::static_text(line))
 }
 
 fn error_line(line: &'static str, t: &Theme) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.destructive))
-        .child(line)
+        .child(videorc_kit::label::static_text(line))
 }
 
 #[cfg(test)]

@@ -174,7 +174,10 @@ impl Centre {
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
                     .line_clamp(2)
-                    .child(detail.clone()),
+                    .child(videorc_kit::label::static_text_with_id(
+                        SharedString::from(format!("{}/detail", entry.key)),
+                        detail.clone(),
+                    )),
             );
         }
         let mut buttons = div().flex().items_center().gap(px(4.));

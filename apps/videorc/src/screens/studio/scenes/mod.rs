@@ -1764,7 +1764,12 @@ impl Render for ScenesSection {
                         div()
                             .type_scale(text::META)
                             .text_color(hsla(t.muted_foreground))
-                            .child(ScenesSectionView::room_open_line()),
+                            // A text node, so a screen reader hears why the
+                            // scenes are gone.
+                            .child(videorc_kit::label::static_text_with_id(
+                                "scenes-room-open-line",
+                                ScenesSectionView::room_open_line(),
+                            )),
                     )
                     .when_some(host, |row, host| {
                         row.child(
@@ -1776,7 +1781,7 @@ impl Render for ScenesSection {
                                     div()
                                         .type_scale(text::META)
                                         .text_color(hsla(t.muted_foreground))
-                                        .child(USE_SCENES),
+                                        .child(videorc_kit::label::static_text(USE_SCENES)),
                                 )
                                 .child(
                                     Switch::new("room-use-scenes")

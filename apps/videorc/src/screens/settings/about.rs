@@ -45,7 +45,11 @@ impl SettingsScreen {
             UpdateRowView::Error { title, description } => Alert::new("update-error")
                 .variant(AlertVariant::Warning)
                 .title(title)
-                .description(description)
+                // A text node, so a screen reader hears why the check failed.
+                .description(videorc_kit::label::static_text_with_id(
+                    "update-error-description",
+                    description,
+                ))
                 .action(
                     Button::new("update-try-again")
                         .label(u::copy::TRY_AGAIN)
@@ -60,7 +64,7 @@ impl SettingsScreen {
             } => GroupedList::new()
                 .item(
                     SettingsRow::new("updates", u::copy::UPDATES)
-                        .description(description)
+                        .description_balanced(description)
                         .children(control.map(|control| update_control(control, ink))),
                 )
                 .into_any_element(),
@@ -103,12 +107,13 @@ impl SettingsScreen {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child("Version")
-                                    .child(
-                                        div()
-                                            .font_family(videorc_kit::theme::FONT_MONO)
-                                            .child(crate::app::update_feed::running_version()),
-                                    ),
+                                    .child(videorc_kit::label::static_text("Version"))
+                                    .child(div().font_family(videorc_kit::theme::FONT_MONO).child(
+                                        videorc_kit::label::static_text_with_id(
+                                            "about-version",
+                                            crate::app::update_feed::running_version(),
+                                        ),
+                                    )),
                             )
                             .child(
                                 Badge::new(a::release_track_label(platform, packaged))
@@ -124,7 +129,7 @@ impl SettingsScreen {
             );
         let about = PanelSection::new(a::copy::ABOUT_AND_UPDATES)
             .title(a::copy::ABOUT_AND_UPDATES)
-            .description(a::copy::ABOUT_DESCRIPTION)
+            .description_text(a::copy::ABOUT_DESCRIPTION)
             .last(true)
             .child(identity)
             .child(updates);
@@ -143,12 +148,12 @@ impl SettingsScreen {
         }
         let support = PanelSection::new(a::copy::SUPPORT)
             .title(a::copy::SUPPORT)
-            .description(a::copy::SUPPORT_DESCRIPTION)
+            .description_text(a::copy::SUPPORT_DESCRIPTION)
             .last(true)
             .child(
                 GroupedList::new().item(
                     SettingsRow::new("support-bundle", a::copy::SUPPORT_BUNDLE)
-                        .description(a::copy::SUPPORT_BUNDLE_DESCRIPTION)
+                        .description_balanced(a::copy::SUPPORT_BUNDLE_DESCRIPTION)
                         .child(
                             Button::new("open-health")
                                 .label(OPEN_HEALTH)

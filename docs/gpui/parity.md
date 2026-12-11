@@ -854,6 +854,236 @@ pressed; nothing plays.
 - **App change**: each chat platform chip by the stream's title carries its tooltip's words for screen readers
   ("Twitch: 60 messages"), not only the mark's platform name (P1224).
 
+## Windows Stream Manager composer and Sidekick cards, rerun (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sm-cards-composer.mjs` ran again with `pnpm proof:parity --mitm --keywalk`: PASS 43/43 rows.
+The nine lines the rejudged sweep had unticked are ticked on Windows again: P972, P974, P977, P979, P992, P994 and
+P996–P998. #3013 (W177) made the composer's words text nodes and each Sidekick card frame a named group (a name on a
+role-less element never reached the tree; the sweep had read that as the cards being below the fold). No app change in
+this rerun.
+
+## Windows Destinations → Chat commands (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-chat-commands.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 18/18 rows over 9
+states. 10 lines are ticked on Windows: P797–P802 and P804–P807 (P803 was already). The launch's `chatCommands.list`
+is refused at the proxy, so the section opens on its failed read; Try again then reads a list the proxy holds for two
+minutes, so "Loading chat commands…" stays up for every look. Every later list is a pushed `chatCommands.changed` (two
+made-up commands, or none), and offline is the debug `studio-destinations-parity-seed` flag. The Stream Manager's
+"Chat commands…" is pressed in its own window, and a check on the main window proves the section came into view.
+No switch is flipped, nothing is saved or deleted (the editor and the Delete question close with Cancel), and nothing
+goes live. No app change.
+
+## Windows Destinations → Stream details (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-stream-details-fields.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 22/22 rows.
+10 lines are ticked on Windows: P734–P737, P741–P743, P745, P747 and P748. The launch's `streamTargets.metadata.get` is
+refused at the proxy, and the draft every state reads comes from a pushed `streamTargets.metadata.changed`; the Twitch
+and Kick accounts come from the debug destinations seed. Nothing is saved, no thumbnail is chosen, and nothing goes
+live. `scripts/lib/parity-proof-destinations.mjs` still passes 34/34 (its thumbnail states now sign YouTube in).
+
+- **App change**: a field's label (`videorc_kit::field::Field`) is a text node, so "Title", "Description" and the other
+  field names reach the tree (P735).
+- **App change**: the thumbnail row shows only while YouTube is a destination, and Choose is off until the YouTube
+  account is signed in, as Electron's `ThumbnailField` does (P745).
+
+## Windows Destinations → Go Live panel (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-go-live-panel.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 18/18 rows. 10 lines
+are ticked on Windows: P766–P771 and P773–P776. FFmpeg reads missing because the launch's `health.ping` is patched at
+the proxy; "Checking…" is a `stream.output.topology.probe` the proxy holds, pressed again with Retry. The output check's
+ready and failed answers come from a new `outputCheck` field on the debug destinations seed. The Recording row is shown
+beside a YouTube 4K target (3840×2160 at 30,000 kbps) with captions on. Nothing goes live.
+
+- P772 (the live "Stream" row) stays open: GPUI's `build_ready` passes `live: None`, so the row never shows.
+- P773 is proved by its summary row only, not by each destination's line.
+
+## Windows Destinations → Watchdog settings (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-watchdog-section.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 22/22 rows. 8
+lines are ticked on Windows: P783–P790. The settings are the backend's own (every check on). Premium is a pushed
+`cloud.state` that reads entitled, put back after each state; on Basic the phone's Premium lock shows and the Phone
+and AI switches are off. Show QR code is pressed (it only draws the code) and closed with Hide code. No switch is
+flipped, Copy link and View Premium are never pressed, and nothing reaches a phone. No app change.
+
+## Windows Output → Local recording (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-output-local.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 18/19 rows. 7 lines
+are ticked on Windows: P651, P652 and P654–P658. The lock is a pushed `recording.status`. The plan's lock (P656) shows
+only past the plan's limit, and every plan's limit is 3840 × 2160 at 60 fps, so that state writes a 7680 × 4320
+config. The performance line is now a text node (`output-performance-line`); before, a screen reader never heard it.
+P659 stays open: the four inputs are named and reachable, but a refused width (typed, then Enter, then Tab) shows no
+refusal. The field goes back to 1920 and focus moves to Height. That needs a look at the commit path, not the tree.
+
+## Windows Output → Clips and Where recordings go (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-output-clips.mjs` ran read-only: PASS 19/19 rows. 10 lines are ticked on Windows: P660–P665,
+P676, P677 and P680. App change: these rows' descriptions were plain strings, which never reach the tree. They are
+now balanced descriptions (the Clips line, the disk detail, "Where clips go", "Keep original recording"), and the disk
+estimate, folder path and folder detail are text nodes with ids. Nothing is changed and Choose… is never pressed.
+P678 and P679 (Show in Explorer and Use default) stay open: they need a chosen folder, and faking one means a
+`ui.settings.changed` with a high revision, which would break settings sync for the rest of the run.
+
+## Windows Destinations → Videorc Cloud and After the stream (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-cloud-report.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 18/20 rows. The other
+2 read DISABLED, as they should: "Testing…" and "Sending…" are the busy buttons. 11 lines are ticked on Windows:
+P777–P781 and P791–P796. Videorc Cloud is a pushed `cloud.state`. The report settings are the proxy's answers to
+`streamReport.email.get`, read again on a pushed `account.changed`; the launch's read is refused, so Try again shows
+first. Send is pressed only while the proxy answers `streamReport.email.sendLast` itself, so nothing is emailed.
+Test, Open, Sign in and View Premium are never pressed. App change: the stream-through, test, hold and report rows'
+descriptions are balanced descriptions now, so the hours, the test result and the "Sent to …" line are in the tree.
+
+## Windows Destinations page shell (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-destinations-shell.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 17/17 rows. 8
+lines are ticked on Windows: P681, P682, P684, P685 and P687–P690. The three views, the last view kept on reopen, both
+loading lines (held by the debug `destinations-upcoming-parity-seed` and `studio-discord-parity-seed`), the plan's
+lock (`studio-destinations-parity-seed` `livestreamingLocked`), the failure alert, Continue streaming, the session
+lock (a pushed `recording.status`), the scheduled event with Use instant broadcast, and the cap notice at 5 on. App
+change: the failure alert's per-destination lines were a bare string; they are a text node now
+(`dest-failure-lines`), so P685 names Twitch and Kick to a screen reader. Nothing goes live and no destination is
+changed for good: each state writes loopback targets and puts the proof's one Custom RTMP back.
+
+## Windows Guests page (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-guests-page.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 38/38 rows. 30 lines
+are ticked on Windows: P897–P901, P906–P916, P918–P927, P930, P931 and P939. The room is the debug
+`gallery-seed-show-stage` open room (no LiveKit, no network). A join request, the room's message, a full room and an
+empty one are pushed `cloud.state` events, and a running session is a pushed `recording.status`. The ⋯ menu is walked
+with the arrow keys (`menuWalk`), since Tab never reaches menu items. Every question is cancelled: nobody is let in,
+muted, renamed, removed or banned, and no link is made or copied. App change: the room's line, what the room sends,
+the consent and declined lines, the backstage time and the door switch's line were bare strings; they are text nodes
+or balanced descriptions now. P896 has no row yet. P928's dialog passes, but its "New link" toast needs a real ban,
+so it stays open. P929 needs an unmute and stays open too.
+
+## Windows status bar and notification centre (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-shell-bell.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 24/24 rows. 16 lines are
+ticked on Windows: P036–P042 and P1026–P1034. The entries are the debug `studio-watchdog-seed` (an open alert, under
+Now) and pushed `replay.saved` and `replay.saveFailed` events (finished work, under Earlier). The recording is a
+pushed `recording.status`, so nothing records. No entry action is pressed; Delete clears one fake entry. App changes:
+a saved clip's "Show in Explorer" was always off ("Unavailable in this build"). The centre now keeps each saved clip's
+path from `replay.saved` and reveals it (P1032). An entry's detail line was a bare string; it is a text node now
+(`{key}/detail`). The bell is opened with `unless: 'Clear all'`, since a second press would close it.
+
+## Windows Settings › About (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-settings-about.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 21/22 rows. The one
+row that didn't pass reads DISABLED, which is right: "Checking…" is the busy button while a check runs. P1426–P1431 are
+ticked on Windows. P1431's external link is the row of a build that doesn't update itself ("Open downloads page"). The
+updater's states come from the debug `os-integration-2-parity-seed` `updaterStatus`, which is cleared after each state.
+What's new… is pressed and closed with Escape. Nothing else is pressed, so nothing opens, checks or installs. App
+changes, so that every line reaches the tree as text: the update error's description, the version (`about-version`), the
+Updates and Support bundle rows' descriptions, and the About and Support section lines.
+
+## Windows Settings › Shortcuts (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-settings-shortcuts.mjs`: PASS 20/20 rows. P1402–P1404 and P1406 are ticked on Windows. P1405
+is Linux Wayland only. All nine Global shortcuts fields are read by name, Turn system audio on or off included. A field
+is armed by clicking it and read as "press the new shortcut", then Escape cancels it, so nothing is saved. App changes:
+the "cancels," and "clears." hint words, the Global and App section lines, and the unavailable and per-field messages
+were bare strings; they are text nodes now.
+
+## Windows Avatar page: shell, persona, reactions and motion (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-avatar-page.mjs`: PASS 47/47 rows. 18 lines are ticked on Windows: P1049–P1054, P1094–P1100,
+P1127, P1128 and P1130–P1132. The page key is Ctrl+7, since the proof profile has no Guests row. It puts the focus on
+the page's title. The avatar is the debug `studio-avatar-parity-seed` persona "Flint". Off stream is the proxy's
+`overlays.layout.get` answer with `buddy.showOnStream` false, re-read through `account.changed`. The creator is the
+seed's creator, open in Profile's place. Start over, the Bubble zoom and the selects are opened and closed with Escape
+or Keep. No reaction is tried and nothing that plays sound is pressed, so P1129 ("Try the … reaction") stays open. App
+changes, so that every line reaches the tree as text: the avatar's name and placement line, the persona and reaction
+field labels, meta lines and errors, and the Name and personality, Reactions and Motion section lines.
+
+## Windows Studio: Vertical stream panel and the bottom row (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-vertical-stream.mjs`: PASS 14/14 rows. P334–P339, P272 and P273 are ticked on Windows. The
+room is the debug `gallery-seed-show-stage` (open). The panel shows beside a loopback TikTok vertical destination that
+the proof arms and then disarms. Ready is before a stream. On air is a pushed live session, so nothing streams. The gap
+line names the layouts the missing camera and screen turn off. App changes, so that every line reaches the tree as text:
+the LAYOUT and SCREEN labels, the layout's description and gap lines, the framing line, and the panel's description. The
+Scenes section's room-open line ("Scenes are off while the room is open…", P272) and its "Use scenes" word were bare
+strings; they are text nodes now.
+
+## Windows Guests: Separate files (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-guests-iso.mjs` ran on the Guests page with the room open (`gallery-seed-show-stage`): PASS
+22/23 rows. P932–P936 are ticked on Windows. The one row that didn't pass reads DISABLED, which is right: "Turn on
+separate files" before the box is ticked. Ticked, the button is on; Cancel closes the dialog, so nothing is turned on.
+`cloud.iso.status` comes from the proxy, built on `protocol-fixtures/cloud-source-iso.json`: off; or on for this show,
+with Ada agreed and Grace not, a saved take, a refusal and a take that couldn't be read. The switch opens the question,
+and Cancel closes it. App changes, so that every line reaches the tree as text: the row's limits line, the section line,
+and each of the question's lines (`guests-iso-enable-*`).
+
+## Windows Output quality and broadcast fields (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-stream-quality.mjs`: PASS 9/9 rows. P764 and P765 are ticked on Windows. The states: the
+untouched default with the recording note; YouTube on, with "YouTube · 4K · 30 fps" and its latency note; a saved custom
+profile; and "Use default" in a Custom RTMP destination's own card. No choice is pressed. The Custom RTMP destination
+and the default profile are put back afterwards. `scripts/lib/parity-proof-stream-details-fields.mjs` adds the broadcast
+fields: PASS 29/29, with P749–P751 ticked. App changes: the title's counter was a bare string; it is a text node now
+(`{id}-title-counter`). A title the streamer emptied showed no error: an edit drops the backend's validation until the
+draft is checked again. Stream details now judge the typed title and description themselves, as Electron's
+`broadcastInfoIssues` does (`details::info_issues`, with the backend's issue as the fallback), so "Add a title before
+you go live." shows after the edit (`sd-no-title`; nothing is saved).
+
+## Windows Captions reader window (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-captions-reader.mjs`: PASS 7/7 rows. P646–P650 are ticked on Windows. The reader is opened
+with the debug `captions-window-open`. With captions off, it shows its line and the "Off" dot. Then pushed
+`captions.status` (listening) and `captions.update` finals fill the feed. Last, the caption position and size are
+configured to top and large, then put back to bottom and medium. Keep on top's Tab column reads UNPROVEN: the walk in
+that window never moved the focus. Its name and its `focus` action pass.
+
+## Windows Guests page: locks (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-guests-page.mjs` gained `gp-locked` and a session-lock row: PASS 41/41 rows. `gp-locked` is
+the cloud status with no plan, which shows "Talk shows with guests come with Videorc Premium." and View Premium. The
+session lock is a pushed recording holding a closed room. P896 stays open: its third alert, the offline one ("Videorc is
+reconnecting…"), follows the real backend connection, and the proxy can't fake that.
+
+## Windows Destinations: Open focuses the card (P691) (2026-12-11, #2786)
+
+The `ds-open` state now checks the focus: PASS 17/17, and P691 is ticked on Windows. App fix: the reveal focused the
+card in the middle of the draw. The Go Live panel's Open stopped drawing in that same frame, so the window's focus-lost
+fallback (`tab_focus::keep_focus`) ran at the end of the draw and moved the focus to the window root. The reveal now
+focuses the card once the draw is done (`focus_after_draw`, used by the Cloud section's reveal too).
+
+## Windows Settings › Permissions (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-settings-permissions.mjs`: PASS 11/11 rows. P1398–P1400 are ticked on Windows (P1401 is Linux
+only). It reads the access this PC has, then a camera denied by the debug `os-integration-2-parity-seed`
+`permissionsOverride`: "Not granted", the Windows fix path, and the row's "Camera: Open Windows Settings…" button. No
+button is pressed. App changes, so that every line reaches the tree as text: each row's label, purpose and detail
+(`permission-label`, `-purpose`, `-detail`), the section line, and the Change a permission row's description.
+
+## Windows Studio Quick settings rows (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-quick-settings.mjs`: PASS 5/5 rows. P252, P255 and P256 are ticked on Windows. The camera is
+the debug fixture camera, put back to none afterwards. The Background row opens its popover, which Escape closes. The
+Chat row reads "Stream Manager · Ctrl+Shift+J" while idle. On air it reads "{n} new", as Electron's `chatDoorNewLabel`
+does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
+`liveChat.snapshot`; both are cleared afterwards. The snapshot's messages are the starting point, so the proof reads
+"Chat, 0 new".
+
+## Windows Notes window lines (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-notes-dialogs.mjs` (`notes-default-controls` and `notes-save-failed`) adds rows for the
+textarea, the word count, the save state ("Saved", and "Not saved" after the debug `notes-window-parity-seed`
+`saveFailed`) and "Hidden from recordings and streams". P1038 and P1042–P1044 are ticked on Windows.
+
+## Windows Sources page frame (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sources-page.mjs`: PASS 11/12 rows. P401, P402, P404, P407, P408 and P410 are ticked on
+Windows. The one row that didn't pass reads DISABLED, which is right: "Refreshing…" is the busy button while the proxy
+holds `devices.list`. The permission alerts show only for a source someone chose, so the debug fixture camera and
+microphone are chosen first, then denied by `permissionsOverride`. That gives "Camera permission is required for
+Videorc." and the microphone's, the Windows fix path, and "Open Camera settings" / "Open Microphone settings". All of it
+is put back afterwards. The device warning is the proxy's own `devices.list` answer: no devices and one warning. A patch
+of the backend's answer can't hold, because the backend also pushes its list as `devices.changed`, which replaces it.
+P409 (the reveal helper) stays open: GPUI on Windows has no helper to reveal. App change: the page's intro line is a
+text node (`sources-intro`).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -917,13 +1147,13 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P036 | Session state ("Ready", "Recording", "On air", "· Rec", clock) | Session words and elapsed time; click opens Health | `renderer/components/status-bar-session.tsx:53` | [x] | [ ] | [x] |
-| P037 | Tooltip "Open Health" | Tooltip on the state button | `renderer/components/status-bar-session.tsx:71` | [x] | [ ] | [x] |
-| P038 | "Search" hint (⌘K) | Opens command palette | `renderer/components/app-shell.tsx:736` | [x] | [ ] | [x] |
-| P039 | "Preview" hint (⌘P), pressed when open | Toggles Preview window | `renderer/components/app-shell.tsx:741` | [x] | [ ] | [x] |
-| P040 | "Notes" hint (⇧⌘N), pressed when open | Toggles Notes window; hidden if VIDEORC_NOTES_WINDOW=0 | `renderer/components/app-shell.tsx:750` | [x] | [ ] | [x] |
-| P041 | "Stream Manager" hint (⇧⌘J), pressed when open | Toggles Stream Manager; hidden if VIDEORC_COMMENTS_WINDOW=0 | `renderer/components/app-shell.tsx:760` | [x] | [ ] | [x] |
-| P042 | Bell (⇧⌘B), unread count text | Opens the notification centre popover; tooltip "Notifications" | `renderer/components/notifications/notification-bell.tsx:153; main-notification-bell.tsx:13` | [x] | [ ] | [x] |
+| P036 | Session state ("Ready", "Recording", "On air", "· Rec", clock) | Session words and elapsed time; click opens Health | `renderer/components/status-bar-session.tsx:53` | [x] | [x] | [x] |
+| P037 | Tooltip "Open Health" | Tooltip on the state button | `renderer/components/status-bar-session.tsx:71` | [x] | [x] | [x] |
+| P038 | "Search" hint (⌘K) | Opens command palette | `renderer/components/app-shell.tsx:736` | [x] | [x] | [x] |
+| P039 | "Preview" hint (⌘P), pressed when open | Toggles Preview window | `renderer/components/app-shell.tsx:741` | [x] | [x] | [x] |
+| P040 | "Notes" hint (⇧⌘N), pressed when open | Toggles Notes window; hidden if VIDEORC_NOTES_WINDOW=0 | `renderer/components/app-shell.tsx:750` | [x] | [x] | [x] |
+| P041 | "Stream Manager" hint (⇧⌘J), pressed when open | Toggles Stream Manager; hidden if VIDEORC_COMMENTS_WINDOW=0 | `renderer/components/app-shell.tsx:760` | [x] | [x] | [x] |
+| P042 | Bell (⇧⌘B), unread count text | Opens the notification centre popover; tooltip "Notifications" | `renderer/components/notifications/notification-bell.tsx:153; main-notification-bell.tsx:13` | [x] | [x] | [x] |
 
 ### Shell: window frame, title bar, toolbar, tabs, shell keys
 
@@ -1178,11 +1408,11 @@ until the runtime, visual and accessibility checks above can run.
 | P249 | "Open Sources" cog | Opens Sources page | `renderer/components/studio/quick-settings.tsx:89` | [x] | [x] | [x] |
 | P250 | Camera switch status | Preparing/unavailable/check line | `renderer/components/studio/quick-settings.tsx:87` | [x] | [x] | [x] |
 | P251 | Stand-in line | Another camera stands in for missing pick | `renderer/components/studio/quick-settings.tsx:239` | [x] | [x] | [x] |
-| P252 | "Background" row (thumbnail · value) | Opens camera background popover *(all; effects disabled Win/Linux (apps/desktop/src/renderer/src/lib/camera-background-view.ts:108))* | `renderer/components/camera-background/camera-background-popover.tsx:81` | [x] | [ ] | [x] |
+| P252 | "Background" row (thumbnail · value) | Opens camera background popover *(all; effects disabled Win/Linux (apps/desktop/src/renderer/src/lib/camera-background-view.ts:108))* | `renderer/components/camera-background/camera-background-popover.tsx:81` | [x] | [x] | [x] |
 | P253 | Background stage warning line | Effect stage covering or can't run | `renderer/components/studio/quick-settings.tsx:284` | [x] | [x] | [x] |
 | P254 | System effect info line | macOS Video Effects / Windows Studio Effects altering camera *(macOS + Windows)* | `renderer/components/studio/quick-settings.tsx:254` | [x] | [x] | n/a |
-| P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [x] | [ ] | [x] |
-| P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [ ] | [x] |
+| P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [x] | [x] | [x] |
+| P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [x] | [x] |
 
 ### Camera background popover (opened from Camera row)
 
@@ -1218,8 +1448,8 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P272 | Scenes off notice | "Scenes are off while the room is open…" | `renderer/components/studio/studio-dashboard-bottom-row.tsx:24` | [x] | [ ] | [x] |
-| P273 | Order | Scenes, Soundboard, Vertical stream | `renderer/components/studio/studio-dashboard-bottom-row.tsx:22` | [x] | [ ] | [x] |
+| P272 | Scenes off notice | "Scenes are off while the room is open…" | `renderer/components/studio/studio-dashboard-bottom-row.tsx:24` | [x] | [x] | [x] |
+| P273 | Order | Scenes, Soundboard, Vertical stream | `renderer/components/studio/studio-dashboard-bottom-row.tsx:22` | [x] | [x] | [x] |
 
 ### Scenes section (scene-presets.tsx, scenes-gallery.tsx)
 
@@ -1309,12 +1539,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P334 | "Vertical stream" panel | Shows when simulcast armed | `renderer/components/studio/vertical-leg-monitor.tsx:27` | [x] | [ ] | [x] |
-| P335 | "On air" / "Ready" badge | Session state | `renderer/components/studio/vertical-leg-monitor.tsx:29` | [x] | [ ] | [x] |
-| P336 | Description | Live edits affect vertical stream only | `renderer/components/studio/vertical-leg-monitor.tsx:35` | [x] | [ ] | [x] |
-| P337 | "Vertical stream layout" select | Six 9:16 layouts; gaps disabled | `renderer/components/studio/vertical-stream-layout-control.tsx:185` | [x] | [ ] | [x] |
-| P338 | Gap reason line | Why layouts unavailable | `renderer/components/studio/vertical-stream-layout-control.tsx:226` | [x] | [ ] | [x] |
-| P339 | Fill / Fit | Vertical framing | `renderer/components/studio/vertical-stream-layout-control.tsx:228` | [x] | [ ] | [x] |
+| P334 | "Vertical stream" panel | Shows when simulcast armed | `renderer/components/studio/vertical-leg-monitor.tsx:27` | [x] | [x] | [x] |
+| P335 | "On air" / "Ready" badge | Session state | `renderer/components/studio/vertical-leg-monitor.tsx:29` | [x] | [x] | [x] |
+| P336 | Description | Live edits affect vertical stream only | `renderer/components/studio/vertical-leg-monitor.tsx:35` | [x] | [x] | [x] |
+| P337 | "Vertical stream layout" select | Six 9:16 layouts; gaps disabled | `renderer/components/studio/vertical-stream-layout-control.tsx:185` | [x] | [x] | [x] |
+| P338 | Gap reason line | Why layouts unavailable | `renderer/components/studio/vertical-stream-layout-control.tsx:226` | [x] | [x] | [x] |
+| P339 | Fill / Fit | Vertical framing | `renderer/components/studio/vertical-stream-layout-control.tsx:228` | [x] | [x] | [x] |
 
 ### Soundboard (soundboard-section.tsx)
 
@@ -1401,10 +1631,10 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P401 | "Sources" title + description | "Changes apply live." / Linux: change while idle *(Linux copy differs)* | `renderer/lib/platform-copy.ts:104` | [x] | [ ] | [x] |
-| P402 | "Refresh"/"Refreshing…" | Re-reads screens, windows, cameras, microphones | `renderer/components/tabs/sources-tab.tsx:35` | [x] | [ ] | [x] |
+| P401 | "Sources" title + description | "Changes apply live." / Linux: change while idle *(Linux copy differs)* | `renderer/lib/platform-copy.ts:104` | [x] | [x] | [x] |
+| P402 | "Refresh"/"Refreshing…" | Re-reads screens, windows, cameras, microphones | `renderer/components/tabs/sources-tab.tsx:35` | [x] | [x] | [x] |
 | P403 | Refresh re-asks portal share | Re-opens share dialog after it ended unanswered *(Linux only (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:38))* | `renderer/components/tabs/sources-tab.tsx:44` | n/a | n/a | [x] |
-| P404 | Layout | Video beside Audio at lg; stacked narrower | `renderer/components/tabs/sources-tab.tsx:71` | [x] | [ ] | [x] |
+| P404 | Layout | Video beside Audio at lg; stacked narrower | `renderer/components/tabs/sources-tab.tsx:71` | [x] | [x] | [x] |
 
 ### Permission alerts (source-permission-alerts.tsx)
 
@@ -1412,26 +1642,26 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P405 | Screen Recording alert | "Screen Recording permission is required for Videorc." *(macOS (not Windows: system-access.ts:285; none on Linux: system-access.ts:254))* | `renderer/lib/source-permissions.ts:110` | [x] | n/a | n/a |
 | P406 | "Reopen Videorc to record your screen." | Grant needs relaunch *(macOS)* | `renderer/lib/source-permissions.ts:114` | [x] | n/a | n/a |
-| P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* *(Linux: n/a, no permission rows there (system-access.ts:254; GPUI system_access.rs:332), so no alert)* | `renderer/lib/source-permissions.ts:63` | [x] | [ ] | n/a |
-| P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* *(Linux: n/a, no permission rows there, so no Fix button (system-access.ts:254))* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [ ] | n/a |
+| P407 | Camera / Microphone alerts | Permission required; OS-specific fix path *(macOS + Windows wording (source-permissions.ts:55))* *(Linux: n/a, no permission rows there (system-access.ts:254; GPUI system_access.rs:332), so no alert)* | `renderer/lib/source-permissions.ts:63` | [x] | [x] | n/a |
+| P408 | Fix button (actionLabel) | Allow access / opens OS privacy settings *(per OS)* *(Linux: n/a, no permission rows there, so no Fix button (system-access.ts:254))* | `renderer/components/sources/source-permission-alerts.tsx:64` | [x] | [x] | n/a |
 | P409 | Reveal helper button | "Show helper in …" reveal target *(per OS)* *(Linux: n/a. Electron never shows it on Linux: `revealLabel` is null in every branch of `renderer/lib/source-permissions.ts` (:85, :120, :129))* | `renderer/components/sources/source-permission-alerts.tsx:72` | [x] | [ ] | n/a |
-| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [ ] | [x] |
+| P410 | "Videorc couldn't check every device." + "Open Health" | Device warnings; opens Health | `renderer/components/sources/source-permission-alerts.tsx:82` | [x] | [x] | [x] |
 
 ### Video column (video-sources.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P411 | "Video" section description | "What people see." (+ fresh-frames note live) | `renderer/components/sources/video-sources.tsx:108` | [x] | [ ] | [x] |
-| P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [ ] | [x] |
+| P411 | "Video" section description | "What people see." (+ fresh-frames note live) | `renderer/components/sources/video-sources.tsx:108` | [x] | [x] | [x] |
+| P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [x] | [x] |
 | P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [ ] | [x] |
-| P414 | Screen facts line | Resolution/fps facts | `renderer/components/sources/video-sources.tsx:141` | [x] | [ ] | [x] |
-| P415 | Scene line + "Open Scenes" | Which scene's screen; scrolls Studio Scenes | `renderer/components/sources/video-sources.tsx:144` | [x] | [ ] | [x] |
+| P414 | Screen facts line | Resolution/fps facts | `renderer/components/sources/video-sources.tsx:141` | [x] | [x] | [x] |
+| P415 | Scene line + "Open Scenes" | Which scene's screen; scrolls Studio Scenes | `renderer/components/sources/video-sources.tsx:144` | [x] | [x] | [x] |
 | P416 | "Synthetic diagnostic source" switch | Frame-number test screen *(dev builds only (:429))* | `renderer/components/sources/video-sources.tsx:162` | dev | dev | dev |
-| P417 | "Camera" row status chip | Camera state incl. low fps, stand-in | `renderer/components/sources/video-sources.tsx:183` | [x] | [ ] | [x] |
-| P418 | "Camera" picker ("Off") | Switches camera live | `renderer/components/sources/video-sources.tsx:190` | [x] | [ ] | [x] |
-| P419 | Camera format shortfall alert | Camera can't meet requested rate | `renderer/components/sources/video-sources.tsx:207` | [x] | [ ] | [x] |
-| P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [ ] | [x] |
-| P421 | "Low-light compensation" switch | Brightens picture; may halve fps *(Windows only (crates/videorc-backend/src/camera_low_light.rs:564))* | `renderer/components/sources/video-sources.tsx:214` | n/a | [ ] | n/a |
+| P417 | "Camera" row status chip | Camera state incl. low fps, stand-in | `renderer/components/sources/video-sources.tsx:183` | [x] | [x] | [x] |
+| P418 | "Camera" picker ("Off") | Switches camera live | `renderer/components/sources/video-sources.tsx:190` | [x] | [x] | [x] |
+| P419 | Camera format shortfall alert | Camera can't meet requested rate | `renderer/components/sources/video-sources.tsx:207` | [x] | [x] | [x] |
+| P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [x] | [x] |
+| P421 | "Low-light compensation" switch | Brightens picture; may halve fps *(Windows only (crates/videorc-backend/src/camera_low_light.rs:564))* | `renderer/components/sources/video-sources.tsx:214` | n/a | [x] | n/a |
 | P422 | Picker search / finding text | "Search …", "Finding screens and windows…" etc. | `renderer/lib/source-select-state.ts:52` | [x] | [ ] | [x] |
 
 ### Source item shell (source-item.tsx)
@@ -1738,36 +1968,36 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P646 | Header "Captions reader" + status dot | Window title and caption state | `renderer/components/captions-reader.tsx:62-65` | [x] | [ ] | [x] |
-| P647 | "Keep on top" pin | Toggles always-on-top | `renderer/components/captions-reader.tsx:66-68; renderer/components/pin-window-button.tsx:10` | [x] | [ ] | [x] |
-| P648 | Notice line ("Starting captions…", "Live captions are off…", errors) | Status or empty states; errors use role alert | `renderer/components/captions-reader.tsx:78-96; renderer/lib/captions-page-view.ts:78-116` | [x] | [ ] | [x] |
-| P649 | Caption feed (last 8 lines, auto-scroll) | Latest line styled, larger | `renderer/components/captions-reader.tsx:42-47, 97-118` | [x] | [ ] | [x] |
-| P650 | Top / bottom alignment and text size | Follows the caption position and size settings | `renderer/components/captions-reader.tsx:55, 74` | [x] | [ ] | [x] |
+| P646 | Header "Captions reader" + status dot | Window title and caption state | `renderer/components/captions-reader.tsx:62-65` | [x] | [x] | [x] |
+| P647 | "Keep on top" pin | Toggles always-on-top | `renderer/components/captions-reader.tsx:66-68; renderer/components/pin-window-button.tsx:10` | [x] | [x] | [x] |
+| P648 | Notice line ("Starting captions…", "Live captions are off…", errors) | Status or empty states; errors use role alert | `renderer/components/captions-reader.tsx:78-96; renderer/lib/captions-page-view.ts:78-116` | [x] | [x] | [x] |
+| P649 | Caption feed (last 8 lines, auto-scroll) | Latest line styled, larger | `renderer/components/captions-reader.tsx:42-47, 97-118` | [x] | [x] | [x] |
+| P650 | Top / bottom alignment and text size | Follows the caption position and size settings | `renderer/components/captions-reader.tsx:55, 74` | [x] | [x] | [x] |
 
 ### Output ⌘5: Local recording (components/tabs/recording-tab.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P651 | Session lock alert | Settings are locked while live | `renderer/components/tabs/recording-tab.tsx:264` | [x] | [ ] | [x] |
-| P652 | "Save a local recording" switch | Saves an MP4, or stream only | `renderer/components/tabs/recording-tab.tsx:266-284` | [x] | [ ] | [x] |
+| P651 | Session lock alert | Settings are locked while live | `renderer/components/tabs/recording-tab.tsx:264` | [x] | [x] | [x] |
+| P652 | "Save a local recording" switch | Saves an MP4, or stream only | `renderer/components/tabs/recording-tab.tsx:266-284` | [x] | [x] | [x] |
 | P653 | "Separate source recordings" switch + warnings | Also saves Screen and Camera files *(macOS only (lib/capture.ts:255-257))* | `renderer/components/tabs/recording-tab.tsx:290-343` | [x] | n/a | n/a |
-| P654 | "Recording preset" select | Quality preset ("Editing a value below switches the preset to Custom.") | `renderer/components/tabs/recording-tab.tsx:346-368` | [x] | [ ] | [x] |
-| P655 | Performance check line + "Use {preset}" + "Check this computer" / "Check again" | Verifies that the quality holds on this machine | `renderer/components/tabs/recording-tab.tsx:369-415; renderer/lib/performance-check-line.ts` | [x] | [ ] | [x] |
-| P656 | Entitlement lock alert | The quality needs a plan | `renderer/components/tabs/recording-tab.tsx:416-421` | [x] | [ ] | [x] |
-| P657 | Compatibility alert (destructive or warning) | The profile can't run or is risky *(per platform (lib/capture.ts:1075))* | `renderer/components/tabs/recording-tab.tsx:422-426` | [x] | [ ] | [x] |
-| P658 | "Resolution" "4K" / "1440p" / "1080p" / "720p" | One-click canvas size per orientation | `renderer/components/tabs/recording-tab.tsx:429-448; renderer/lib/capture.ts:542-554` | [x] | [ ] | [x] |
+| P654 | "Recording preset" select | Quality preset ("Editing a value below switches the preset to Custom.") | `renderer/components/tabs/recording-tab.tsx:346-368` | [x] | [x] | [x] |
+| P655 | Performance check line + "Use {preset}" + "Check this computer" / "Check again" | Verifies that the quality holds on this machine | `renderer/components/tabs/recording-tab.tsx:369-415; renderer/lib/performance-check-line.ts` | [x] | [x] | [x] |
+| P656 | Entitlement lock alert | The quality needs a plan | `renderer/components/tabs/recording-tab.tsx:416-421` | [x] | [x] | [x] |
+| P657 | Compatibility alert (destructive or warning) | The profile can't run or is risky *(per platform (lib/capture.ts:1075))* | `renderer/components/tabs/recording-tab.tsx:422-426` | [x] | [x] | [x] |
+| P658 | "Resolution" "4K" / "1440p" / "1080p" / "720p" | One-click canvas size per orientation | `renderer/components/tabs/recording-tab.tsx:429-448; renderer/lib/capture.ts:542-554` | [x] | [x] | [x] |
 | P659 | "Width" / "Height" / "FPS" / "Bitrate kbps" inputs | Exact values; Enter commits, Escape reverts, shows a refusal error | `renderer/components/tabs/recording-tab.tsx:601-681` | [x] | [ ] | [x] |
-| P660 | "Fallback video encoder" (Beta): "Automatic" / "Intel Quick Sync" / "Software only" | Backup H.264 encoder *(Windows with Intel Quick Sync only)* | `renderer/components/settings/encoder-preference-field.tsx:14-73; recording-tab.tsx:468-479` | n/a | [ ] | n/a |
+| P660 | "Fallback video encoder" (Beta): "Automatic" / "Intel Quick Sync" / "Software only" | Backup H.264 encoder *(Windows with Intel Quick Sync only)* | `renderer/components/settings/encoder-preference-field.tsx:14-73; recording-tab.tsx:468-479` | n/a | [x] | n/a |
 
 ### Output ⌘5: Clips (recording-tab.tsx, cloud-clips-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P661 | "Keep the last seconds" switch + state line | Keeps a one-minute buffer while open; shows a blocked reason | `renderer/components/tabs/recording-tab.tsx:133-153` | [x] | [ ] | [x] |
-| P662 | "Disk use" "about {size}" | Estimated buffer size on disk | `renderer/components/tabs/recording-tab.tsx:154-160` | [x] | [ ] | [x] |
-| P663 | "Save a 30-second clip" key recorder | Global clip key, conflict check | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:123` | [x] | [ ] | [x] |
-| P664 | "Save a 1-minute clip" key recorder | Global long-clip key | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:124` | [x] | [ ] | [x] |
-| P665 | "Where clips go" row | Says clips go to a Clips subfolder | `renderer/components/tabs/recording-tab.tsx:186-190` | [x] | [ ] | [x] |
+| P661 | "Keep the last seconds" switch + state line | Keeps a one-minute buffer while open; shows a blocked reason | `renderer/components/tabs/recording-tab.tsx:133-153` | [x] | [x] | [x] |
+| P662 | "Disk use" "about {size}" | Estimated buffer size on disk | `renderer/components/tabs/recording-tab.tsx:154-160` | [x] | [x] | [x] |
+| P663 | "Save a 30-second clip" key recorder | Global clip key, conflict check | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:123` | [x] | [x] | [x] |
+| P664 | "Save a 1-minute clip" key recorder | Global long-clip key | `renderer/components/tabs/recording-tab.tsx:161-185; renderer/lib/global-shortcuts.ts:124` | [x] | [x] | [x] |
+| P665 | "Where clips go" row | Says clips go to a Clips subfolder | `renderer/components/tabs/recording-tab.tsx:186-190` | [x] | [x] | [x] |
 | P666 | Cloud "Clips" (room open): "Clip program orientation" Horizontal / Vertical | Replaces the native section while a room is open | `renderer/components/tabs/cloud-clips-section.tsx:60-81; recording-tab.tsx:103-108` | [x] | [ ] | [x] |
 | P667 | Cloud "Enable cloud Clips" / "Disable Clips" | Opt into the cloud buffer | `renderer/components/tabs/cloud-clips-section.tsx:84-127` | [x] | [ ] | [x] |
 | P668 | Cloud jobs "Cancel clip" / "Retry clip" / "Dismiss job" / "Discard staging files" + error alert | Manages clip jobs | `renderer/components/tabs/cloud-clips-section.tsx:140-191` | [x] | [ ] | [x] |
@@ -1788,11 +2018,11 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [ ] | [x] |
-| P677 | "Choose…" | Picks the folder | `renderer/components/tabs/recording-tab.tsx:555-558` | [x] | [ ] | [x] |
+| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [x] | [x] |
+| P677 | "Choose…" | Picks the folder | `renderer/components/tabs/recording-tab.tsx:555-558` | [x] | [x] | [x] |
 | P678 | "Show in Finder" / "Show in Explorer" / file-manager label | Reveals the folder *(label per platform)* | `renderer/components/tabs/recording-tab.tsx:559-568; renderer/lib/platform.ts:114-124` | [x] | [ ] | [x] |
 | P679 | "Use default" | Resets to the default folder | `renderer/components/tabs/recording-tab.tsx:569-582` | [x] | [ ] | [x] |
-| P680 | "Keep original recording" switch | Also keeps the capture MKV | `renderer/components/tabs/recording-tab.tsx:585-595` | [x] | [ ] | [x] |
+| P680 | "Keep original recording" switch | Also keeps the capture MKV | `renderer/components/tabs/recording-tab.tsx:585-595` | [x] | [x] | [x] |
 
 
 ## Destinations ⌘6, Guests ⌘7, Stream Manager and Notes
@@ -1801,17 +2031,17 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P681 | "Setup" / "Upcoming" / "Discord" view strip | Switches Destinations view; reopens the last one used | `renderer/components/tabs/streaming-tab.tsx:125 (labels renderer/lib/livestream-tabs.ts:16)` | [x] | [ ] | [x] |
-| P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [ ] | [x] |
+| P681 | "Setup" / "Upcoming" / "Discord" view strip | Switches Destinations view; reopens the last one used | `renderer/components/tabs/streaming-tab.tsx:125 (labels renderer/lib/livestream-tabs.ts:16)` | [x] | [x] | [x] |
+| P682 | "Loading upcoming streams…" / "Loading Discord settings…" / "Loading guests…" | Lazy-view loading status | `renderer/components/tabs/streaming-tab.tsx:120,138,143` | [x] | [x] | [x] |
 | P683 | Linux keyring alert (LinuxSetupAlert) | Says what to install before Sign in fails *(Linux only (apps/desktop/src/renderer/src/hooks/use-linux-desktop-check.ts:22))* | `renderer/components/tabs/streaming-tab.tsx:310` | n/a | n/a | [x] |
-| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [ ] | [x] |
-| P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [ ] | [x] |
+| P684 | Livestreaming LockAlert | Entitlement lock reason and unlock action | `renderer/components/tabs/streaming-tab.tsx:312` | [x] | [x] | [x] |
+| P685 | "Some destinations aren’t on air" banner | Lists failed/reconnecting/not-receiving/skipped destinations while live | `renderer/components/tabs/streaming-tab.tsx:508` | [x] | [x] | [x] |
 | P686 | "End livestream" (banner) | Opens End livestream dialog for whole session | `renderer/components/tabs/streaming-tab.tsx:541` | [x] | [x] | [x] |
-| P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [ ] | [x] |
-| P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [ ] | [x] |
-| P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [ ] | [x] |
-| P690 | "Destinations" section + cap notice alert | Lists destination cards; explains destination cap | `renderer/components/tabs/streaming-tab.tsx:353,358` | [x] | [ ] | [x] |
-| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [x] | [ ] | [x] |
+| P687 | "Continue streaming" (banner) | Dismisses this set of problems until new ones | `renderer/components/tabs/streaming-tab.tsx:544` | [x] | [x] | [x] |
+| P688 | Session lock alert | "Destinations, stream quality, Videorc Cloud and stream details" locked while live | `renderer/components/tabs/streaming-tab.tsx:325,454` | [x] | [x] | [x] |
+| P689 | Scheduled-event alert + "Use instant broadcast" | Drops the chosen scheduled event from the destination | `renderer/components/tabs/streaming-tab.tsx:327,346` | [x] | [x] | [x] |
+| P690 | "Destinations" section + cap notice alert | Lists destination cards; explains destination cap | `renderer/components/tabs/streaming-tab.tsx:353,358` | [x] | [x] | [x] |
+| P691 | Auto-open first destination needing setup / open-by-name | Expands, scrolls and focuses a destination card | `renderer/components/tabs/streaming-tab.tsx:265,277,285` | [x] | [x] | [x] |
 
 ### Destination card (destination-card.tsx)
 
@@ -1869,29 +2099,29 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P734 | "Stream details" status badge | Unsaved / validation status | `renderer/components/tabs/streaming-tab.tsx:623` | [x] | [ ] | [x] |
-| P735 | "Save" / "Saving…" | Saves stream metadata draft | `renderer/components/tabs/streaming-tab.tsx:628` | [x] | [ ] | [x] |
-| P736 | "Loading stream details…" | Draft loading state | `renderer/components/tabs/streaming-tab.tsx:645` | [x] | [ ] | [x] |
-| P737 | Thumbnail (only with YouTube on) | YouTube thumbnail; disabled unless YouTube signed in | `renderer/components/tabs/streaming-tab.tsx:655` | [x] | [ ] | [x] |
+| P734 | "Stream details" status badge | Unsaved / validation status | `renderer/components/tabs/streaming-tab.tsx:623` | [x] | [x] | [x] |
+| P735 | "Save" / "Saving…" | Saves stream metadata draft | `renderer/components/tabs/streaming-tab.tsx:628` | [x] | [x] | [x] |
+| P736 | "Loading stream details…" | Draft loading state | `renderer/components/tabs/streaming-tab.tsx:645` | [x] | [x] | [x] |
+| P737 | Thumbnail (only with YouTube on) | YouTube thumbnail; disabled unless YouTube signed in | `renderer/components/tabs/streaming-tab.tsx:655` | [x] | [x] | [x] |
 | P738 | Per-destination accordion ("Details for each destination") | Rows per native destination with summary, "Needs attention" icon | `renderer/components/tabs/streaming-tab.tsx:684` | [x] | [x] | [x] |
 | P739 | "Turn on YouTube, Twitch, Kick or X…" empty line | No native destinations on | `renderer/components/tabs/streaming-tab.tsx:731` | [x] | [x] | [x] |
 | P740 | "Custom title and description" switch | Per-destination text override | `renderer/components/tabs/streaming-tab.tsx:786` | [x] | [x] | [x] |
-| P741 | Override "Title" | Destination title; Twitch/X notes beneath | `renderer/components/tabs/streaming-tab.tsx:805` | [x] | [ ] | [x] |
-| P742 | Override "Description" | YouTube-only description override | `renderer/components/tabs/streaming-tab.tsx:828` | [x] | [ ] | [x] |
-| P743 | Override "Privacy" ("Private"/"Unlisted"/"Public") | YouTube-only privacy override | `renderer/components/tabs/streaming-tab.tsx:839` | [x] | [ ] | [x] |
+| P741 | Override "Title" | Destination title; Twitch/X notes beneath | `renderer/components/tabs/streaming-tab.tsx:805` | [x] | [x] | [x] |
+| P742 | Override "Description" | YouTube-only description override | `renderer/components/tabs/streaming-tab.tsx:828` | [x] | [x] | [x] |
+| P743 | Override "Privacy" ("Private"/"Unlisted"/"Public") | YouTube-only privacy override | `renderer/components/tabs/streaming-tab.tsx:839` | [x] | [x] | [x] |
 | P744 | "Made for kids" switch | YouTube audience flag | `renderer/components/tabs/streaming-tab.tsx:856` | [x] | [x] | [x] |
-| P745 | Twitch "Category" combobox | Picks Twitch category | `renderer/components/tabs/streaming-tab.tsx:869` | [x] | [ ] | [x] |
+| P745 | Twitch "Category" combobox | Picks Twitch category | `renderer/components/tabs/streaming-tab.tsx:869` | [x] | [x] | [x] |
 | P746 | Twitch "Language" select | Picks stream language | `renderer/components/tabs/streaming-tab.tsx:891` | [x] | [x] | [x] |
-| P747 | Kick "Category" combobox | Picks required Kick category | `renderer/components/tabs/streaming-tab.tsx:917` | [x] | [ ] | [x] |
-| P748 | "Announce on X timeline" switch | Off skips the announcement post | `renderer/components/tabs/streaming-tab.tsx:950` | [x] | [ ] | [x] |
+| P747 | Kick "Category" combobox | Picks required Kick category | `renderer/components/tabs/streaming-tab.tsx:917` | [x] | [x] | [x] |
+| P748 | "Announce on X timeline" switch | Off skips the announcement post | `renderer/components/tabs/streaming-tab.tsx:950` | [x] | [x] | [x] |
 
 ### Broadcast info fields (broadcast-info-fields.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P749 | "Title" + character counter | Broadcast title; required-error after touch | `renderer/components/streaming/broadcast-info-fields.tsx:79` | [x] | [ ] | [x] |
-| P750 | "Description" textarea | Optional broadcast description | `renderer/components/streaming/broadcast-info-fields.tsx:102` | [x] | [ ] | [x] |
-| P751 | "Privacy" segmented + hint ("Twitch, Kick and X are always public.") | YouTube privacy choice | `renderer/components/streaming/broadcast-info-fields.tsx:117` | [x] | [ ] | [x] |
+| P749 | "Title" + character counter | Broadcast title; required-error after touch | `renderer/components/streaming/broadcast-info-fields.tsx:79` | [x] | [x] | [x] |
+| P750 | "Description" textarea | Optional broadcast description | `renderer/components/streaming/broadcast-info-fields.tsx:102` | [x] | [x] | [x] |
+| P751 | "Privacy" segmented + hint ("Twitch, Kick and X are always public.") | YouTube privacy choice | `renderer/components/streaming/broadcast-info-fields.tsx:117` | [x] | [x] | [x] |
 | P752 | "Made for kids" switch (when provided) | YouTube kids flag | `renderer/components/streaming/broadcast-info-fields.tsx:135` | [x] | [ ] | [x] |
 
 ### Category combobox (category-combobox.tsx)
@@ -1919,75 +2149,75 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P764 | "Stream quality" segmented (1080p30, 1080p60, "YouTube · 4K30", "Use default") | Picks stream preset; 4K only with YouTube | `renderer/components/streaming/stream-quality-control.tsx:26` | [x] | [ ] | [x] |
-| P765 | Hint ("Using a saved custom profile.", 4K latency note) | Explains quality/recording interplay | `renderer/components/streaming/stream-quality-control.tsx:41` | [x] | [ ] | [x] |
+| P764 | "Stream quality" segmented (1080p30, 1080p60, "YouTube · 4K30", "Use default") | Picks stream preset; 4K only with YouTube | `renderer/components/streaming/stream-quality-control.tsx:26` | [x] | [x] | [x] |
+| P765 | Hint ("Using a saved custom profile.", 4K latency note) | Explains quality/recording interplay | `renderer/components/streaming/stream-quality-control.tsx:41` | [x] | [x] | [x] |
 
 ### Go Live panel (go-live-panel.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P766 | Compatibility warning alert | Video profile blocking/warning reason | `renderer/components/streaming/go-live-panel.tsx:157` | [x] | [ ] | [x] |
-| P767 | "Output quality" section | Default stream quality for all destinations | `renderer/components/streaming/go-live-panel.tsx:164` | [x] | [ ] | [x] |
-| P768 | "Ready to go live" checklist | Plain-word readiness rows | `renderer/components/streaming/go-live-panel.tsx:308` | [x] | [ ] | [x] |
-| P769 | "Destinations" row + "{label} · {hint}" links | N of M ready; link opens/focuses card | `renderer/components/streaming/go-live-panel.tsx:309,323` | [x] | [ ] | [x] |
-| P770 | "Stream settings" row ("Checked"/"Checking…"/"Couldn't check") | Output-path preflight; detail on hover | `renderer/components/streaming/go-live-panel.tsx:404` | [x] | [ ] | [x] |
-| P771 | "Retry" (stream settings) | Re-runs output topology preflight | `renderer/components/streaming/go-live-panel.tsx:424` | [x] | [ ] | [x] |
+| P766 | Compatibility warning alert | Video profile blocking/warning reason | `renderer/components/streaming/go-live-panel.tsx:157` | [x] | [x] | [x] |
+| P767 | "Output quality" section | Default stream quality for all destinations | `renderer/components/streaming/go-live-panel.tsx:164` | [x] | [x] | [x] |
+| P768 | "Ready to go live" checklist | Plain-word readiness rows | `renderer/components/streaming/go-live-panel.tsx:308` | [x] | [x] | [x] |
+| P769 | "Destinations" row + "{label} · {hint}" links | N of M ready; link opens/focuses card | `renderer/components/streaming/go-live-panel.tsx:309,323` | [x] | [x] | [x] |
+| P770 | "Stream settings" row ("Checked"/"Checking…"/"Couldn't check") | Output-path preflight; detail on hover | `renderer/components/streaming/go-live-panel.tsx:404` | [x] | [x] | [x] |
+| P771 | "Retry" (stream settings) | Re-runs output topology preflight | `renderer/components/streaming/go-live-panel.tsx:424` | [x] | [x] | [x] |
 | P772 | "Stream" row (live) | Healthy / problem label; sentence on hover | `renderer/components/streaming/go-live-panel.tsx:472` | [x] | [ ] | [x] |
-| P773 | "Quality" row (+ per-destination lines) | Summarises output quality / "Varies by destination" | `renderer/components/streaming/go-live-panel.tsx:346` | [x] | [ ] | [x] |
-| P774 | "Captions" row | Caption output rule blocker *(Linux: n/a. GPUI: live captions never run on Linux, so the row is absent and the Captions page says why ("Live captions aren't available on Linux yet"); `captions_input` in `crates/videorc-app-core/src/livestream/ready.rs`)* | `renderer/components/streaming/go-live-panel.tsx:354` | [x] | [ ] | n/a |
-| P775 | "Recording" / "Upload needed" / "Disk" info rows | Recording quality, Mbps, GB per hour | `renderer/components/streaming/go-live-panel.tsx:367,375,378` | [x] | [ ] | [x] |
-| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [x] | [ ] | [x] |
+| P773 | "Quality" row (+ per-destination lines) | Summarises output quality / "Varies by destination" | `renderer/components/streaming/go-live-panel.tsx:346` | [x] | [x] | [x] |
+| P774 | "Captions" row | Caption output rule blocker *(Linux: n/a. GPUI: live captions never run on Linux, so the row is absent and the Captions page says why ("Live captions aren't available on Linux yet"); `captions_input` in `crates/videorc-app-core/src/livestream/ready.rs`)* | `renderer/components/streaming/go-live-panel.tsx:354` | [x] | [x] | n/a |
+| P775 | "Recording" / "Upload needed" / "Disk" info rows | Recording quality, Mbps, GB per hour | `renderer/components/streaming/go-live-panel.tsx:367,375,378` | [x] | [x] | [x] |
+| P776 | "FFmpeg · Missing" row | Navigates to Health page | `renderer/components/streaming/go-live-panel.tsx:384` | [x] | [x] | [x] |
 
 ### Videorc Cloud section (cloud-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P777 | Premium / unavailable LockAlert ("View Premium") | Explains cloud lock | `renderer/components/streaming/cloud-section.tsx:101` | [x] | [ ] | [x] |
-| P778 | "Stream through Videorc Cloud" switch (+ hours lines) | Routes Go Live through cloud | `renderer/components/streaming/cloud-section.tsx:120` | [x] | [ ] | [x] |
-| P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [ ] | [x] |
-| P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [ ] | [x] |
-| P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [ ] | [x] |
+| P777 | Premium / unavailable LockAlert ("View Premium") | Explains cloud lock | `renderer/components/streaming/cloud-section.tsx:101` | [x] | [x] | [x] |
+| P778 | "Stream through Videorc Cloud" switch (+ hours lines) | Routes Go Live through cloud | `renderer/components/streaming/cloud-section.tsx:120` | [x] | [x] | [x] |
+| P779 | "Test Videorc Cloud" → "Test"/"Testing…" | 10 s test upload; result in description | `renderer/components/streaming/cloud-section.tsx:132` | [x] | [x] | [x] |
+| P780 | "If this computer drops, show" select ("Be right back card", screens) | Hold image while disconnected | `renderer/components/streaming/cloud-section.tsx:156` | [x] | [x] | [x] |
+| P781 | "End the stream after" segmented | Max hold duration | `renderer/components/streaming/cloud-section.tsx:185` | [x] | [x] | [x] |
 | P782 | Scroll-to-section on "Open Destinations" notice | Brings section into view | `renderer/components/streaming/cloud-section.tsx:56` | [x] | [ ] | [x] |
 
 ### Watchdog section (watchdog-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P783 | Check switches: "Microphone muted", "Microphone silent", "No voice", "Viewers hear nothing", "Black picture", "Picture stopped", "Destination down", "Platform reports a problem", "Connection too slow", "Sound and picture drift", "Chat says there is a problem", "Long Be right back", "Still there?", "Cloud program not reporting", "Not reaching the room" | Enable/disable each live check | `renderer/components/streaming/watchdog-section.tsx:26 (rows), :186 (switches)` | [x] | [ ] | [x] |
-| P784 | "Alert me after" (15 s/30 s/1 min/2 min) | Muted-mic alert delay | `renderer/components/streaming/watchdog-section.tsx:203` | [x] | [ ] | [x] |
-| P785 | "System notifications" switch | OS notifications when unfocused/critical | `renderer/components/streaming/watchdog-section.tsx:215` | [x] | [ ] | [x] |
-| P786 | Phone Premium LockAlert | "Alerts on your phone come with Premium." | `renderer/components/streaming/watchdog-section.tsx:224` | [x] | [ ] | [x] |
-| P787 | "Phone" switch (+ device count) | Push alerts to phone | `renderer/components/streaming/watchdog-section.tsx:241` | [x] | [ ] | [x] |
-| P788 | "Show QR code" / "Hide code" | Toggles QR to videorc.com/live | `renderer/components/streaming/watchdog-section.tsx:259` | [x] | [ ] | [x] |
-| P789 | "Copy link" | Copies live alerts URL | `renderer/components/streaming/watchdog-section.tsx:262` | [x] | [ ] | [x] |
-| P790 | "AI reads chat for problems" switch | AI reads chat for A/V reports | `renderer/components/streaming/watchdog-section.tsx:270` | [x] | [ ] | [x] |
+| P783 | Check switches: "Microphone muted", "Microphone silent", "No voice", "Viewers hear nothing", "Black picture", "Picture stopped", "Destination down", "Platform reports a problem", "Connection too slow", "Sound and picture drift", "Chat says there is a problem", "Long Be right back", "Still there?", "Cloud program not reporting", "Not reaching the room" | Enable/disable each live check | `renderer/components/streaming/watchdog-section.tsx:26 (rows), :186 (switches)` | [x] | [x] | [x] |
+| P784 | "Alert me after" (15 s/30 s/1 min/2 min) | Muted-mic alert delay | `renderer/components/streaming/watchdog-section.tsx:203` | [x] | [x] | [x] |
+| P785 | "System notifications" switch | OS notifications when unfocused/critical | `renderer/components/streaming/watchdog-section.tsx:215` | [x] | [x] | [x] |
+| P786 | Phone Premium LockAlert | "Alerts on your phone come with Premium." | `renderer/components/streaming/watchdog-section.tsx:224` | [x] | [x] | [x] |
+| P787 | "Phone" switch (+ device count) | Push alerts to phone | `renderer/components/streaming/watchdog-section.tsx:241` | [x] | [x] | [x] |
+| P788 | "Show QR code" / "Hide code" | Toggles QR to videorc.com/live | `renderer/components/streaming/watchdog-section.tsx:259` | [x] | [x] | [x] |
+| P789 | "Copy link" | Copies live alerts URL | `renderer/components/streaming/watchdog-section.tsx:262` | [x] | [x] | [x] |
+| P790 | "AI reads chat for problems" switch | AI reads chat for A/V reports | `renderer/components/streaming/watchdog-section.tsx:270` | [x] | [x] | [x] |
 
 ### Stream report email — "After the stream" (stream-report-email-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P791 | Signed-out LockAlert (Sign in) | Reports need a Videorc account | `renderer/components/streaming/stream-report-email-section.tsx:113` | [x] | [ ] | [x] |
-| P792 | "Email me a report after each stream" switch | Toggle post-stream email report | `renderer/components/streaming/stream-report-email-section.tsx:123` | [x] | [ ] | [x] |
-| P793 | "Try again" | Re-reads settings after failed load | `renderer/components/streaming/stream-report-email-section.tsx:127` | [x] | [ ] | [x] |
-| P794 | "Save my streams on videorc.com" switch | Keep stream history online 90 days | `renderer/components/streaming/stream-report-email-section.tsx:141` | [x] | [ ] | [x] |
-| P795 | "Your streams" → "Open" | Opens videorc.com/live | `renderer/components/streaming/stream-report-email-section.tsx:154` | [x] | [ ] | [x] |
-| P796 | "Send the last one" → "Send"/"Sending…" | Emails last report; result line beneath | `renderer/components/streaming/stream-report-email-section.tsx:168` | [x] | [ ] | [x] |
+| P791 | Signed-out LockAlert (Sign in) | Reports need a Videorc account | `renderer/components/streaming/stream-report-email-section.tsx:113` | [x] | [x] | [x] |
+| P792 | "Email me a report after each stream" switch | Toggle post-stream email report | `renderer/components/streaming/stream-report-email-section.tsx:123` | [x] | [x] | [x] |
+| P793 | "Try again" | Re-reads settings after failed load | `renderer/components/streaming/stream-report-email-section.tsx:127` | [x] | [x] | [x] |
+| P794 | "Save my streams on videorc.com" switch | Keep stream history online 90 days | `renderer/components/streaming/stream-report-email-section.tsx:141` | [x] | [x] | [x] |
+| P795 | "Your streams" → "Open" | Opens videorc.com/live | `renderer/components/streaming/stream-report-email-section.tsx:154` | [x] | [x] | [x] |
+| P796 | "Send the last one" → "Send"/"Sending…" | Emails last report; result line beneath | `renderer/components/streaming/stream-report-email-section.tsx:168` | [x] | [x] | [x] |
 
 ### Chat commands section (chat-commands-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P797 | Offline alert | Videorc reconnecting; section disabled | `renderer/components/streaming/chat-commands-section.tsx:90` | [x] | [ ] | [x] |
-| P798 | "Answer !commands" switch | Lists commands in chat | `renderer/components/streaming/chat-commands-section.tsx:94` | [x] | [ ] | [x] |
-| P799 | Command row "!name" (click/Enter) | Opens editor | `renderer/components/streaming/chat-commands-section.tsx:207` | [x] | [ ] | [x] |
-| P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [ ] | [x] |
-| P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [ ] | [x] |
-| P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [ ] | [x] |
+| P797 | Offline alert | Videorc reconnecting; section disabled | `renderer/components/streaming/chat-commands-section.tsx:90` | [x] | [x] | [x] |
+| P798 | "Answer !commands" switch | Lists commands in chat | `renderer/components/streaming/chat-commands-section.tsx:94` | [x] | [x] | [x] |
+| P799 | Command row "!name" (click/Enter) | Opens editor | `renderer/components/streaming/chat-commands-section.tsx:207` | [x] | [x] | [x] |
+| P800 | "Answer !{name}" switch | Enable/disable one command | `renderer/components/streaming/chat-commands-section.tsx:214` | [x] | [x] | [x] |
+| P801 | ⋯ menu "Edit…" / "Delete" | Row actions (hover reveal) | `renderer/components/streaming/chat-commands-section.tsx:197,221` | [x] | [x] | [x] |
+| P802 | "No commands yet." | Empty state | `renderer/components/streaming/chat-commands-section.tsx:118` | [x] | [x] | [x] |
 | P803 | "Couldn't read your chat commands." + "Try again" | Load failure + retry | `renderer/components/streaming/chat-commands-section.tsx:124` | [x] | [x] | [x] |
-| P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [ ] | [x] |
-| P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [ ] | [x] |
-| P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [ ] | [x] |
-| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [ ] | [x] |
+| P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [x] | [x] |
+| P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [x] | [x] |
+| P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [x] | [x] |
+| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [x] | [x] |
 
 ### Chat command dialog (chat-command-dialog.tsx)
 
@@ -2107,11 +2337,11 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P896 | Offline / LockAlert ("View Premium") / session lock | Why the room is unavailable | `renderer/components/guests/guests-tab.tsx:145` | [x] | [ ] | [x] |
-| P897 | Room row (status dot, phase label, "Backstage time counts after 30 min") | Room phase | `renderer/components/guests/guests-tab.tsx:157` | [x] | [ ] | [x] |
-| P898 | Count badges ("N want to join", "N on stage", "N backstage") | Room counts | `renderer/components/guests/guests-tab.tsx:171` | [x] | [ ] | [x] |
-| P899 | "Open the room" / "Opening…" | Opens cloud room with title/platforms | `renderer/components/guests/guests-tab.tsx:188` | [x] | [ ] | [x] |
-| P900 | "Sends" profile chips / output-plan description | What the room sends (hover sentence) | `renderer/components/guests/guests-tab.tsx:209` | [x] | [ ] | [x] |
-| P901 | Room message warning alert | Backend room message | `renderer/components/guests/guests-tab.tsx:240` | [x] | [ ] | [x] |
+| P897 | Room row (status dot, phase label, "Backstage time counts after 30 min") | Room phase | `renderer/components/guests/guests-tab.tsx:157` | [x] | [x] | [x] |
+| P898 | Count badges ("N want to join", "N on stage", "N backstage") | Room counts | `renderer/components/guests/guests-tab.tsx:171` | [x] | [x] | [x] |
+| P899 | "Open the room" / "Opening…" | Opens cloud room with title/platforms | `renderer/components/guests/guests-tab.tsx:188` | [x] | [x] | [x] |
+| P900 | "Sends" profile chips / output-plan description | What the room sends (hover sentence) | `renderer/components/guests/guests-tab.tsx:209` | [x] | [x] | [x] |
+| P901 | Room message warning alert | Backend room message | `renderer/components/guests/guests-tab.tsx:240` | [x] | [x] | [x] |
 
 ### Guests — On the program (guests-tab.tsx RoomProgramOptIns)
 
@@ -2126,38 +2356,38 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P906 | Read-only "Invite link" field | Shows link; selects on focus | `renderer/components/guests/guests-tab.tsx:393` | [x] | [ ] | [x] |
-| P907 | "Copy" / "Copied" | Copies invite link | `renderer/components/guests/guests-tab.tsx:405` | [x] | [ ] | [x] |
-| P908 | "New link" / "Making…" | Rotates invite (may ask first) | `renderer/components/guests/guests-tab.tsx:421` | [x] | [ ] | [x] |
-| P909 | "Let anyone with the link in backstage" switch | Door open/closed | `renderer/components/guests/guests-tab.tsx:442` | [x] | [ ] | [x] |
-| P910 | Consent line "Guests read this before they ask to join…" | Shows guest consent text | `renderer/components/guests/guests-tab.tsx:456` | [x] | [ ] | [x] |
-| P911 | Dialog "Make a new link?" | Confirms rotation | `renderer/components/guests/guests-tab.tsx:459` | [x] | [ ] | [x] |
-| P912 | Limits description | Room limits line | `renderer/components/guests/guests-tab.tsx:387` | [x] | [ ] | [x] |
+| P906 | Read-only "Invite link" field | Shows link; selects on focus | `renderer/components/guests/guests-tab.tsx:393` | [x] | [x] | [x] |
+| P907 | "Copy" / "Copied" | Copies invite link | `renderer/components/guests/guests-tab.tsx:405` | [x] | [x] | [x] |
+| P908 | "New link" / "Making…" | Rotates invite (may ask first) | `renderer/components/guests/guests-tab.tsx:421` | [x] | [x] | [x] |
+| P909 | "Let anyone with the link in backstage" switch | Door open/closed | `renderer/components/guests/guests-tab.tsx:442` | [x] | [x] | [x] |
+| P910 | Consent line "Guests read this before they ask to join…" | Shows guest consent text | `renderer/components/guests/guests-tab.tsx:456` | [x] | [x] | [x] |
+| P911 | Dialog "Make a new link?" | Confirms rotation | `renderer/components/guests/guests-tab.tsx:459` | [x] | [x] | [x] |
+| P912 | Limits description | Room limits line | `renderer/components/guests/guests-tab.tsx:387` | [x] | [x] | [x] |
 
 ### Guests — Who's here (guests-tab.tsx, room-person.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P913 | "The room is full…" alert | Room capacity reached | `renderer/components/guests/guests-tab.tsx:251` | [x] | [ ] | [x] |
-| P914 | "Nobody has joined yet. Share the link." | Empty state (+ declined line) | `renderer/components/guests/guests-tab.tsx:493` | [x] | [ ] | [x] |
-| P915 | Groups "Wants to join" / "On stage" / "Backstage" with counts | People lists | `renderer/components/guests/guests-tab.tsx:521` | [x] | [ ] | [x] |
-| P916 | Request row (initial, device icon) + "Let in" / "Decline" | Admit or decline guest | `renderer/components/guests/room-person.tsx:255,293,301` | [x] | [ ] | [x] |
+| P913 | "The room is full…" alert | Room capacity reached | `renderer/components/guests/guests-tab.tsx:251` | [x] | [x] | [x] |
+| P914 | "Nobody has joined yet. Share the link." | Empty state (+ declined line) | `renderer/components/guests/guests-tab.tsx:493` | [x] | [x] | [x] |
+| P915 | Groups "Wants to join" / "On stage" / "Backstage" with counts | People lists | `renderer/components/guests/guests-tab.tsx:521` | [x] | [x] | [x] |
+| P916 | Request row (initial, device icon) + "Let in" / "Decline" | Admit or decline guest | `renderer/components/guests/room-person.tsx:255,293,301` | [x] | [x] | [x] |
 | P917 | Person thumb (live camera, green rim when talking, camera-off letter) | Person picture | `renderer/components/guests/room-person.tsx:65` | [x] | [x] | [x] |
-| P918 | Connection dot (tooltip) | Weak connection indicator | `renderer/components/guests/room-person.tsx:115` | [x] | [ ] | [x] |
-| P919 | "Away" badge / mic-held or mic-off badge | State words beside icons | `renderer/components/guests/room-person.tsx:145,154` | [x] | [ ] | [x] |
-| P920 | Mic toggle ("Mute {name}"/"Let {name} unmute"; host self-mute) | Host mic hold / own mute | `renderer/components/guests/room-person.tsx:170,393` | [x] | [ ] | [x] |
-| P921 | Screen-share toggle | Allow/disallow/stop guest screen share | `renderer/components/guests/room-person.tsx:219` | [x] | [ ] | [x] |
-| P922 | ⋯ "More for {name}" menu | Moderation items | `renderer/components/guests/room-person.tsx:414` | [x] | [ ] | [x] |
+| P918 | Connection dot (tooltip) | Weak connection indicator | `renderer/components/guests/room-person.tsx:115` | [x] | [x] | [x] |
+| P919 | "Away" badge / mic-held or mic-off badge | State words beside icons | `renderer/components/guests/room-person.tsx:145,154` | [x] | [x] | [x] |
+| P920 | Mic toggle ("Mute {name}"/"Let {name} unmute"; host self-mute) | Host mic hold / own mute | `renderer/components/guests/room-person.tsx:170,393` | [x] | [x] | [x] |
+| P921 | Screen-share toggle | Allow/disallow/stop guest screen share | `renderer/components/guests/room-person.tsx:219` | [x] | [x] | [x] |
+| P922 | ⋯ "More for {name}" menu | Moderation items | `renderer/components/guests/room-person.tsx:414` | [x] | [x] | [x] |
 
 ### Guests — Moderation (guest-moderation.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P923 | ⋯ "Rename…" | Opens Rename guest dialog | `renderer/components/guests/guest-moderation.tsx:93` | [x] | [ ] | [x] |
-| P924 | ⋯ "Remove…" | Asks to remove guest | `renderer/components/guests/guest-moderation.tsx:99` | [x] | [ ] | [x] |
-| P925 | ⋯ "Ban…" | Asks to ban guest (rotates link) | `renderer/components/guests/guest-moderation.tsx:105` | [x] | [ ] | [x] |
-| P926 | Dialog "Rename guest" ("Name", "Cancel", "Save") | Renames guest tile | `renderer/components/guests/guest-moderation.tsx:191` | [x] | [ ] | [x] |
-| P927 | Dialog "Remove {name}?" | Confirms remove | `renderer/components/guests/guest-moderation.tsx:139` | [x] | [ ] | [x] |
+| P923 | ⋯ "Rename…" | Opens Rename guest dialog | `renderer/components/guests/guest-moderation.tsx:93` | [x] | [x] | [x] |
+| P924 | ⋯ "Remove…" | Asks to remove guest | `renderer/components/guests/guest-moderation.tsx:99` | [x] | [x] | [x] |
+| P925 | ⋯ "Ban…" | Asks to ban guest (rotates link) | `renderer/components/guests/guest-moderation.tsx:105` | [x] | [x] | [x] |
+| P926 | Dialog "Rename guest" ("Name", "Cancel", "Save") | Renames guest tile | `renderer/components/guests/guest-moderation.tsx:191` | [x] | [x] | [x] |
+| P927 | Dialog "Remove {name}?" | Confirms remove | `renderer/components/guests/guest-moderation.tsx:139` | [x] | [x] | [x] |
 | P928 | Dialog "Ban {name}?" + toast "New link. Share it again…" | Confirms ban; announces new link | `renderer/components/guests/guest-moderation.tsx:152` | [x] | [ ] | [x] |
 | P929 | Unmute toast "{name} can talk again once they unmute." | Explains unmute lets go only | `renderer/components/guests/guest-moderation.tsx:74` | [x] | [ ] | [x] |
 
@@ -2165,18 +2395,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P930 | "Close the room" / "Closing…" | Closes room (asks if anyone in/live) | `renderer/components/guests/close-room-button.tsx:45` | [x] | [ ] | [x] |
-| P931 | Dialog "Close the room?" | "Your guests leave and the recording finalizes." | `renderer/components/guests/close-room-button.tsx:65` | [x] | [ ] | [x] |
+| P930 | "Close the room" / "Closing…" | Closes room (asks if anyone in/live) | `renderer/components/guests/close-room-button.tsx:45` | [x] | [x] | [x] |
+| P931 | Dialog "Close the room?" | "Your guests leave and the recording finalizes." | `renderer/components/guests/close-room-button.tsx:65` | [x] | [x] | [x] |
 
 ### Guests — Separate files / cloud ISO (cloud-iso-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P932 | "Record separate files" switch | Opens consent to enable; off disables | `renderer/components/guests/cloud-iso-section.tsx:183` | [x] | [ ] | [x] |
-| P933 | "Guests" consent list | Per-guest agreement status dots | `renderer/components/guests/cloud-iso-section.tsx:203` | [x] | [ ] | [x] |
-| P934 | "Files" list | Per-person/source file status this take | `renderer/components/guests/cloud-iso-section.tsx:217` | [x] | [ ] | [x] |
-| P935 | Notes / "A take's separate files couldn't be read." | Warnings | `renderer/components/guests/cloud-iso-section.tsx:235` | [x] | [ ] | [x] |
-| P936 | Dialog "Record separate files?" + cost line + "I agree…" checkbox + "Turn on separate files" | Consent and enable ISO | `renderer/components/guests/cloud-iso-section.tsx:246` | [x] | [ ] | [x] |
+| P932 | "Record separate files" switch | Opens consent to enable; off disables | `renderer/components/guests/cloud-iso-section.tsx:183` | [x] | [x] | [x] |
+| P933 | "Guests" consent list | Per-guest agreement status dots | `renderer/components/guests/cloud-iso-section.tsx:203` | [x] | [x] | [x] |
+| P934 | "Files" list | Per-person/source file status this take | `renderer/components/guests/cloud-iso-section.tsx:217` | [x] | [x] | [x] |
+| P935 | Notes / "A take's separate files couldn't be read." | Warnings | `renderer/components/guests/cloud-iso-section.tsx:235` | [x] | [x] | [x] |
+| P936 | Dialog "Record separate files?" + cost line + "I agree…" checkbox + "Turn on separate files" | Consent and enable ISO | `renderer/components/guests/cloud-iso-section.tsx:246` | [x] | [x] | [x] |
 
 ### Guests — Allowance gating (lib/guests-view.ts, lib/livestream-tabs.ts)
 
@@ -2184,7 +2414,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P937 | Guests page visibility | Shown with talk-show allowance or open room | `renderer/lib/livestream-tabs.ts:23` | [x] | [ ] | [x] |
 | P938 | Lock reasons ("Talk shows with guests come with Videorc Premium.", "Videorc Cloud isn't on…", "Talk shows aren't on…", "Videorc can't check…") | Explains lock; upsell only for no plan | `renderer/lib/guests-view.ts:51` | [x] | [ ] | [x] |
-| P939 | "The room opens once your recording or livestream ends." | Session holds camera | `renderer/lib/guests-view.ts:100` | [x] | [ ] | [x] |
+| P939 | "The room opens once your recording or livestream ends." | Session holds camera | `renderer/lib/guests-view.ts:100` | [x] | [x] | [x] |
 
 ### Stream Manager — window and tiers
 
@@ -2242,14 +2472,14 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P971 | "To: {All/None/platforms}" send-to menu + "Every writable destination" | Choose chat destinations | `renderer/components/stream-manager/chat-pane.tsx:1184` | [x] | [x] | [x] |
-| P972 | Mode tag ("Local · current session", "Sidekick", "All chats", "Local") | Shows local command target | `renderer/components/stream-manager/chat-pane.tsx:1170` | [x] | [ ] | [x] |
+| P972 | Mode tag ("Local · current session", "Sidekick", "All chats", "Local") | Shows local command target | `renderer/components/stream-manager/chat-pane.tsx:1170` | [x] | [x] | [x] |
 | P973 | Message input ("Message, /marker [title] or /clip…") | Type message or command; Enter sends | `renderer/components/stream-manager/chat-pane.tsx:1233` | [x] | [x] | [x] |
-| P974 | Character counter (n/max, marker n/120) | Length and over-limit icon | `renderer/components/stream-manager/chat-pane.tsx:1280` | [x] | [ ] | [x] |
+| P974 | Character counter (n/max, marker n/120) | Length and over-limit icon | `renderer/components/stream-manager/chat-pane.tsx:1280` | [x] | [x] | [x] |
 | P975 | Send button (varied aria labels) | Sends message / runs command | `renderer/components/stream-manager/chat-pane.tsx:1301` | [x] | [x] | [x] |
 | P976 | Completions: /hide, /show, /marker, /clip, /clip 60, /banner, /sound, /buddy, /help, !commands, "Edit chat commands…" | Arrow/Tab/Enter completion list | `renderer/components/stream-manager/chat-pane.tsx:755,1325` | [x] | [x] | [x] |
-| P977 | Marker voice status line | Sidekick connecting for markers | `renderer/components/stream-manager/chat-pane.tsx:1346` | [x] | [ ] | [x] |
+| P977 | Marker voice status line | Sidekick connecting for markers | `renderer/components/stream-manager/chat-pane.tsx:1346` | [x] | [x] | [x] |
 | P978 | Notice line + "Undo" (marker) | Command result; undo saved marker | `renderer/components/stream-manager/chat-pane.tsx:1354` | [x] | [x] | [x] |
-| P979 | "Sidekick's draft. Enter sends it." | Question reply draft hint | `renderer/components/stream-manager/chat-pane.tsx:1384` | [x] | [ ] | [x] |
+| P979 | "Sidekick's draft. Enter sends it." | Question reply draft hint | `renderer/components/stream-manager/chat-pane.tsx:1384` | [x] | [x] | [x] |
 | P980 | Destination status + "Retry" | Failed send retry | `renderer/components/stream-manager/chat-pane.tsx:1392,1398` | [x] | [x] | [x] |
 | P981 | Sidekick-off nudge "Turn on" / "Dismiss" | Offer to enable Sidekick | `renderer/components/cohost-nudge.tsx — renderer/components/cohost-nudge.tsx:30` | [x] | [x] | [x] |
 | P982 | "Sending…" delivery badge | In-flight send (text on hover) | `renderer/components/stream-manager/chat-pane.tsx:1428` | [x] | [x] | [x] |
@@ -2272,13 +2502,13 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P990 | Header "Sidekick" + "Alpha" + listening indicator + status | Sidekick identity and state | `renderer/components/stream-manager/stream-manager.tsx:1057` | [x] | [x] | [x] |
 | P991 | "Sidekick Live" switch | Turns Sidekick on/off (consent first) | `renderer/components/cohost-status.tsx:101` | [x] | [x] | [x] |
-| P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [ ] | [x] |
+| P992 | "N waiting" + polite announcement | Cards waiting count | `renderer/components/stream-manager/buddy-cards-area.tsx:51` | [x] | [x] | [x] |
 | P993 | Card keys Enter primary; Esc/⌫/Del decline; 1–3 choose | Keyboard answers when nothing focused | `renderer/components/stream-manager/buddy-card.tsx:44; removal-cards.tsx:53,74` | [x] | [ ] | [x] |
-| P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [ ] | [x] |
+| P994 | "Which comment did you mean?" chooser + "Cancel" | Voice-command disambiguation | `renderer/components/stream-manager/command-cards.tsx:157` | [x] | [x] | [x] |
 | P995 | "Show this comment on stream?" / "Remember this?" ("Show"/"Save"/"Yes", "Cancel") | Confirm flagged/command action | `renderer/components/stream-manager/command-cards.tsx:206` | [x] | [ ] | [x] |
-| P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [ ] | [x] |
-| P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [ ] | [x] |
-| P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [ ] | [x] |
+| P996 | "Remove {author}'s message from {platform}?" ("Remove"/"Remove now", "Cancel", timer) | Confirms Sidekick removal | `renderer/components/stream-manager/removal-cards.tsx:147` | [x] | [x] | [x] |
+| P997 | "{name} wants to post" ("Send"/"Dismiss") | Approve proposed post | `renderer/components/stream-manager/buddy-utterance-cards.tsx:206` | [x] | [x] | [x] |
+| P998 | "{name}'s milestone" ("Show on stream") | Put milestone card on stream | `renderer/components/stream-manager/buddy-utterance-cards.tsx:184` | [x] | [x] | [x] |
 | P999 | "Linked A and B" ("Undo"/"Keep") | Undo community link | `renderer/components/stream-manager/link-made-cards.tsx:46` | [x] | [x] | [x] |
 | P1000 | "Reconnect {platform} to let Sidekick remove messages." + "Reconnect" | Missing moderation scope | `renderer/components/stream-manager/remove-messages-reconnect.tsx:38` | [x] | [x] | [x] |
 | P1001 | Sidekick empty "Sidekick reads chat during a live stream…" | Pane empty state | `renderer/components/stream-manager/stream-manager.tsx:1232` | [x] | [ ] | [x] |
@@ -2321,15 +2551,15 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1026 | Bell button (count "9+", tooltip with shortcut, live announcements) | Toggles notification popover | `renderer/components/notifications/notification-bell.tsx:135` | [x] | [ ] | [x] |
-| P1027 | ⌘⇧B / Ctrl+Shift+B | Toggles notifications | `renderer/lib/shortcuts.ts:41; renderer/components/notifications/stream-manager-notification-bell.tsx:33` | [x] | [ ] | [x] |
-| P1028 | Header "Notifications" + "Clear all" | Clears all clearable entries | `renderer/components/notifications/notification-center.tsx:181,183` | [x] | [ ] | [x] |
-| P1029 | "No notifications" / "Problems and finished work show up here." | Empty state | `renderer/components/notifications/notification-center.tsx:195` | [x] | [ ] | [x] |
-| P1030 | "Now" / "Earlier" groups | Groups entries | `renderer/components/notifications/notification-center.tsx:209` | [x] | [ ] | [x] |
-| P1031 | Entry row (icon, title, unread dot, time, detail) | One notification | `renderer/components/notifications/notification-entry.tsx:61` | [x] | [ ] | [x] |
-| P1032 | Entry action buttons | Run notification's actions (spinner while busy) | `renderer/components/notifications/notification-entry.tsx:114` | [x] | [ ] | [x] |
-| P1033 | "Clear {title}" X | Clears one entry | `renderer/components/notifications/notification-entry.tsx:136` | [x] | [ ] | [x] |
-| P1034 | Keys ↑/↓, Enter (first action), ⌫/Del (clear) | Keyboard list navigation | `renderer/components/notifications/notification-center.tsx:143` | [x] | [ ] | [x] |
+| P1026 | Bell button (count "9+", tooltip with shortcut, live announcements) | Toggles notification popover | `renderer/components/notifications/notification-bell.tsx:135` | [x] | [x] | [x] |
+| P1027 | ⌘⇧B / Ctrl+Shift+B | Toggles notifications | `renderer/lib/shortcuts.ts:41; renderer/components/notifications/stream-manager-notification-bell.tsx:33` | [x] | [x] | [x] |
+| P1028 | Header "Notifications" + "Clear all" | Clears all clearable entries | `renderer/components/notifications/notification-center.tsx:181,183` | [x] | [x] | [x] |
+| P1029 | "No notifications" / "Problems and finished work show up here." | Empty state | `renderer/components/notifications/notification-center.tsx:195` | [x] | [x] | [x] |
+| P1030 | "Now" / "Earlier" groups | Groups entries | `renderer/components/notifications/notification-center.tsx:209` | [x] | [x] | [x] |
+| P1031 | Entry row (icon, title, unread dot, time, detail) | One notification | `renderer/components/notifications/notification-entry.tsx:61` | [x] | [x] | [x] |
+| P1032 | Entry action buttons | Run notification's actions (spinner while busy) | `renderer/components/notifications/notification-entry.tsx:114` | [x] | [x] | [x] |
+| P1033 | "Clear {title}" X | Clears one entry | `renderer/components/notifications/notification-entry.tsx:136` | [x] | [x] | [x] |
+| P1034 | Keys ↑/↓, Enter (first action), ⌫/Del (clear) | Keyboard list navigation | `renderer/components/notifications/notification-center.tsx:143` | [x] | [x] | [x] |
 | P1035 | Footer quiet line + "Settings" (main window) | Quiet-while-live state; opens settings *(removed: Electron retired the footer with Quiet while recording or live, #1909)* | `renderer/components/notifications/main-notification-center.tsx:30,41` | removed | removed | removed |
 | P1036 | Footer quiet line + "Settings" (Stream Manager) | Opens main window settings *(removed: Electron retired the footer with Quiet while recording or live, #1909)* | `renderer/components/notifications/stream-manager-notification-center.tsx:33,44` | removed | removed | removed |
 
@@ -2338,13 +2568,13 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1037 | Window header "Notes" | Title row; default 640×420, min 360×240 | `renderer/components/notes-window.tsx:215; main/index.ts:3780` | [x] | [x] | [x] |
-| P1038 | Notes textarea ("Notes for this recording…") | Teleprompter text; autosaves; Esc blurs | `renderer/components/notes-window.tsx:216` | [x] | [ ] | [x] |
+| P1038 | Notes textarea ("Notes for this recording…") | Teleprompter text; autosaves; Esc blurs | `renderer/components/notes-window.tsx:216` | [x] | [x] | [x] |
 | P1039 | "These notes can appear in your recording" alert | Capture protection unavailable/failed *(Linux (unsupported) or failure (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:249` | [x] | [x] | [x] |
 | P1040 | "Couldn't open your notes…" + "Retry" | Load failure retry | `renderer/components/notes-window.tsx:263` | [x] | [x] | [x] |
 | P1041 | "Couldn't save your notes…" + "Retry" | Save failure retry | `renderer/components/notes-window.tsx:289` | [x] | [x] | [x] |
-| P1042 | Word count | "N words" in footer | `renderer/components/notes-window.tsx:318` | [x] | [ ] | [x] |
-| P1043 | Save state ("Saved"/"Saving…"/"Not saved") | Autosave status | `renderer/components/notes-window.tsx:320` | [x] | [ ] | [x] |
-| P1044 | "Hidden from recordings and streams" | Capture protection holds *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:324` | [x] | [ ] | n/a |
+| P1042 | Word count | "N words" in footer | `renderer/components/notes-window.tsx:318` | [x] | [x] | [x] |
+| P1043 | Save state ("Saved"/"Saving…"/"Not saved") | Autosave status | `renderer/components/notes-window.tsx:320` | [x] | [x] | [x] |
+| P1044 | "Hidden from recordings and streams" | Capture protection holds *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:102))* | `renderer/components/notes-window.tsx:324` | [x] | [x] | n/a |
 | P1045 | "Text size" ("Small"/"Medium"/"Large") | 18/24/32 px text, saved | `renderer/components/notes-window.tsx:333` | [x] | [x] | [x] |
 | P1046 | Pin error ("Couldn't keep on top"/"Keep on top isn't available") | Why pin failed | `renderer/components/notes-window.tsx:348` | [x] | [x] | [x] |
 | P1047 | "Keep on top" pin | Always-on-top toggle | `renderer/components/notes-window.tsx:360` | [x] | [x] | [x] |
@@ -2357,12 +2587,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1049 | Page key ⌘7/⌘8 ("Avatar") | Opens the Avatar page. Key assigned by the sidebar digit order | `shared/sidebar-pages.ts:144` | [x] | [ ] | [x] |
-| P1050 | Tab strip "Profile" / "Greetings" | Switches the Avatar sections. The shell remembers the last tab | `renderer/components/tabs/avatar-tab.tsx:60 (labels renderer/lib/avatar-tabs.ts:23)` | [x] | [ ] | [x] |
-| P1051 | Avatar emblem + name + placement line | Shows the avatar's picture, its name and where it appears | `renderer/components/tabs/avatar-tab.tsx:105` | [x] | [ ] | [x] |
-| P1052 | "Place on Scene" button + shortcut chip | Opens the Scene page | `renderer/components/tabs/avatar-tab.tsx:125` | [x] | [ ] | [x] |
-| P1053 | Quiet alert "{name} isn't on stream yet…" | Explains how to turn the avatar on in Stream Manager | `renderer/components/tabs/avatar-tab.tsx:142` | [x] | [ ] | [x] |
-| P1054 | Alive creator overlay | Hides Profile and shows the pet creator while it is open | `renderer/components/tabs/avatar-tab.tsx:69` | [x] | [ ] | [x] |
+| P1049 | Page key ⌘7/⌘8 ("Avatar") | Opens the Avatar page. Key assigned by the sidebar digit order | `shared/sidebar-pages.ts:144` | [x] | [x] | [x] |
+| P1050 | Tab strip "Profile" / "Greetings" | Switches the Avatar sections. The shell remembers the last tab | `renderer/components/tabs/avatar-tab.tsx:60 (labels renderer/lib/avatar-tabs.ts:23)` | [x] | [x] | [x] |
+| P1051 | Avatar emblem + name + placement line | Shows the avatar's picture, its name and where it appears | `renderer/components/tabs/avatar-tab.tsx:105` | [x] | [x] | [x] |
+| P1052 | "Place on Scene" button + shortcut chip | Opens the Scene page | `renderer/components/tabs/avatar-tab.tsx:125` | [x] | [x] | [x] |
+| P1053 | Quiet alert "{name} isn't on stream yet…" | Explains how to turn the avatar on in Stream Manager | `renderer/components/tabs/avatar-tab.tsx:142` | [x] | [x] | [x] |
+| P1054 | Alive creator overlay | Hides Profile and shows the pet creator while it is open | `renderer/components/tabs/avatar-tab.tsx:69` | [x] | [x] | [x] |
 
 ### Avatar → Profile: My avatars (buddy-library-section.tsx)
 
@@ -2417,13 +2647,13 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1094 | Section "Name and personality" | Edits the persona | `renderer/components/buddy-persona-section.tsx:103` | [x] | [ ] | [x] |
-| P1095 | "Name" input (Enter blurs and saves) | Renames the avatar | `renderer/components/buddy-persona-section.tsx:273` | [x] | [ ] | [x] |
-| P1096 | "Start over" + confirm "Start over with a new avatar?" ("Keep {name}" / "Start over") | Deletes the local persona and starts again | `renderer/components/buddy-persona-section.tsx:109` | [x] | [ ] | [x] |
-| P1097 | "Bubble" style picker (Speech / Thought / Shout) | Sets the speech-bubble style | `renderer/components/buddy-persona-section.tsx:132` | [x] | [ ] | [x] |
-| P1098 | "Zoom in on the bubble" button + "Bubble" dialog | Shows a larger bubble preview and picker | `renderer/components/buddy-persona-section.tsx:146` | [x] | [ ] | [x] |
-| P1099 | "Personality" textarea + example chips | Sets the personality text | `renderer/components/buddy-persona-section.tsx:319` | [x] | [ ] | [x] |
-| P1100 | "About you" textarea | Facts Sidekick uses to answer viewers | `renderer/components/buddy-persona-section.tsx:382` | [x] | [ ] | [x] |
+| P1094 | Section "Name and personality" | Edits the persona | `renderer/components/buddy-persona-section.tsx:103` | [x] | [x] | [x] |
+| P1095 | "Name" input (Enter blurs and saves) | Renames the avatar | `renderer/components/buddy-persona-section.tsx:273` | [x] | [x] | [x] |
+| P1096 | "Start over" + confirm "Start over with a new avatar?" ("Keep {name}" / "Start over") | Deletes the local persona and starts again | `renderer/components/buddy-persona-section.tsx:109` | [x] | [x] | [x] |
+| P1097 | "Bubble" style picker (Speech / Thought / Shout) | Sets the speech-bubble style | `renderer/components/buddy-persona-section.tsx:132` | [x] | [x] | [x] |
+| P1098 | "Zoom in on the bubble" button + "Bubble" dialog | Shows a larger bubble preview and picker | `renderer/components/buddy-persona-section.tsx:146` | [x] | [x] | [x] |
+| P1099 | "Personality" textarea + example chips | Sets the personality text | `renderer/components/buddy-persona-section.tsx:319` | [x] | [x] | [x] |
+| P1100 | "About you" textarea | Facts Sidekick uses to answer viewers | `renderer/components/buddy-persona-section.tsx:382` | [x] | [x] | [x] |
 | P1101 | Save error alert | Shows a failed save | `renderer/components/buddy-persona-section.tsx:122` | [x] | [ ] | [x] |
 
 ### Avatar → Profile: Look, Still/Alive and living preview (buddy-pet-settings.tsx, buddy-avatar-section.tsx, buddy-look-section.tsx, buddy-look-tiles.tsx, buddy-pet-preview.tsx, buddy-test-dialog.tsx)
@@ -2460,12 +2690,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1127 | Section "Reactions" grouped as Viewers / Regulars / Your stream | Maps stream events to avatar reactions | `renderer/components/buddy-reactions-section.tsx:66` | [x] | [ ] | [x] |
-| P1128 | Per-trigger reaction select (Follow, Sub, Gifted subs, Raid…) | Picks the reaction for each event | `renderer/components/buddy-reactions-section.tsx:114` | [x] | [ ] | [x] |
+| P1127 | Section "Reactions" grouped as Viewers / Regulars / Your stream | Maps stream events to avatar reactions | `renderer/components/buddy-reactions-section.tsx:66` | [x] | [x] | [x] |
+| P1128 | Per-trigger reaction select (Follow, Sub, Gifted subs, Raid…) | Picks the reaction for each event | `renderer/components/buddy-reactions-section.tsx:114` | [x] | [x] | [x] |
 | P1129 | "Try the … reaction" button | Plays the reaction in the preview | `renderer/components/buddy-reactions-section.tsx:131` | [x] | [ ] | [x] |
-| P1130 | Section "Motion": slider + tick buttons "Off" / "Calm" / "Lively" | Sets how much the avatar moves | `renderer/components/buddy-motion-section.tsx:57` | [x] | [ ] | [x] |
-| P1131 | "Sleep after" select | Idle time before the avatar sleeps | `renderer/components/buddy-motion-section.tsx:109` | [x] | [ ] | [x] |
-| P1132 | "Breathing" switch | Slow breathing between events | `renderer/components/buddy-motion-section.tsx:146` | [x] | [ ] | [x] |
+| P1130 | Section "Motion": slider + tick buttons "Off" / "Calm" / "Lively" | Sets how much the avatar moves | `renderer/components/buddy-motion-section.tsx:57` | [x] | [x] | [x] |
+| P1131 | "Sleep after" select | Idle time before the avatar sleeps | `renderer/components/buddy-motion-section.tsx:109` | [x] | [x] | [x] |
+| P1132 | "Breathing" switch | Slow breathing between events | `renderer/components/buddy-motion-section.tsx:146` | [x] | [x] | [x] |
 
 ### Alive creator (buddy-pet-creator.tsx)
 
@@ -2815,20 +3045,20 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1398 | "System access" + "Refresh" | Re-checks permissions | `renderer/components/settings/permissions-settings.tsx:32` | [x] | [ ] | [x] |
-| P1399 | Access rows (Screen Recording, System audio, Microphone, Camera) + status + action button | Grant or fix each permission *(macOS and Windows; row set differs on Windows (lib/system-access.ts:266))* | `renderer/components/system-access-list.tsx:62` | [x] | [ ] | n/a |
-| P1400 | "Change a permission" + "Open System Settings…"/"Open Windows Settings…" | Opens the OS privacy settings *(macOS and Windows (lib/platform.ts:36))* | `renderer/components/settings/permissions-settings.tsx:51` | [x] | [ ] | n/a |
+| P1398 | "System access" + "Refresh" | Re-checks permissions | `renderer/components/settings/permissions-settings.tsx:32` | [x] | [x] | [x] |
+| P1399 | Access rows (Screen Recording, System audio, Microphone, Camera) + status + action button | Grant or fix each permission *(macOS and Windows; row set differs on Windows (lib/system-access.ts:266))* | `renderer/components/system-access-list.tsx:62` | [x] | [x] | n/a |
+| P1400 | "Change a permission" + "Open System Settings…"/"Open Windows Settings…" | Opens the OS privacy settings *(macOS and Windows (lib/platform.ts:36))* | `renderer/components/settings/permissions-settings.tsx:51` | [x] | [x] | n/a |
 | P1401 | Empty "Nothing to grant here" | No permissions to list *(Linux only (lib/system-access.ts:254))* | `renderer/components/settings/permissions-settings.tsx:68` | n/a | n/a | [x] |
 
 ### Settings → Shortcuts (settings/shortcuts-settings.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1402 | "Global shortcuts" recorder fields (Hide screen, Record, Go live, Mute/unmute mic, System audio, 30s/1-min clip, Next/Previous scene) | Records system-wide hotkeys | `renderer/components/settings/shortcuts-settings.tsx:118` | [x] | [ ] | [x] |
-| P1403 | "Scenes" recorder fields per scene | Hotkey per scene | `renderer/components/settings/shortcuts-settings.tsx:136` | [x] | [ ] | [x] |
-| P1404 | Hint: Esc cancels, Backspace clears | Recorder keys | `renderer/components/settings/shortcuts-settings.tsx:156` | [x] | [ ] | [x] |
+| P1402 | "Global shortcuts" recorder fields (Hide screen, Record, Go live, Mute/unmute mic, System audio, 30s/1-min clip, Next/Previous scene) | Records system-wide hotkeys | `renderer/components/settings/shortcuts-settings.tsx:118` | [x] | [x] | [x] |
+| P1403 | "Scenes" recorder fields per scene | Hotkey per scene | `renderer/components/settings/shortcuts-settings.tsx:136` | [x] | [x] | [x] |
+| P1404 | Hint: Esc cancels, Backspace clears | Recorder keys | `renderer/components/settings/shortcuts-settings.tsx:156` | [x] | [x] | [x] |
 | P1405 | Unavailable warning alert | Global shortcuts don't work under Wayland *(Linux Wayland only (apps/desktop/src/main/global-shortcut-lifecycle.ts:33))* | `renderer/components/settings/shortcuts-settings.tsx:113` | n/a | n/a | [x] |
-| P1406 | "App shortcuts" grouped lists (read-only key chips) | Reference list of in-app keys | `renderer/components/settings/shortcuts-settings.tsx:161` | [x] | [ ] | [x] |
+| P1406 | "App shortcuts" grouped lists (read-only key chips) | Reference list of in-app keys | `renderer/components/settings/shortcuts-settings.tsx:161` | [x] | [x] | [x] |
 
 ### Settings → Remote (settings/remote-settings.tsx, phone-remote-section.tsx, settings/agents-section.tsx, settings/connect-agent-dialog.tsx)
 
@@ -2858,12 +3088,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1426 | "Support bundle" → open Health | Goes to the Health export | `renderer/components/settings/about-settings.tsx:48` | [x] | [ ] | [x] |
-| P1427 | "Links": Website, Privacy policy, Terms of service, Source code and licenses | Opens web links | `renderer/components/settings/about-settings.tsx:57` | [x] | [ ] | [x] |
-| P1428 | "About & updates" version + release track | Shows version and channel *(Track label per platform (releaseTrackLabel :96))* | `renderer/components/settings/about-settings.tsx:82` | [x] | [ ] | [x] |
-| P1429 | "What's new…" | Opens the changelog dialog | `renderer/components/settings/about-settings.tsx:101` | [x] | [ ] | [x] |
-| P1430 | Update error alert + "Try again" | Update check failure | `renderer/components/settings/about-settings.tsx:109` | [x] | [ ] | [x] |
-| P1431 | "Updates" row: check / "Checking…" / "Update download" progress / install / external link | Updater control states | `renderer/components/settings/about-settings.tsx:140` | [x] | [ ] | [x] |
+| P1426 | "Support bundle" → open Health | Goes to the Health export | `renderer/components/settings/about-settings.tsx:48` | [x] | [x] | [x] |
+| P1427 | "Links": Website, Privacy policy, Terms of service, Source code and licenses | Opens web links | `renderer/components/settings/about-settings.tsx:57` | [x] | [x] | [x] |
+| P1428 | "About & updates" version + release track | Shows version and channel *(Track label per platform (releaseTrackLabel :96))* | `renderer/components/settings/about-settings.tsx:82` | [x] | [x] | [x] |
+| P1429 | "What's new…" | Opens the changelog dialog | `renderer/components/settings/about-settings.tsx:101` | [x] | [x] | [x] |
+| P1430 | Update error alert + "Try again" | Update check failure | `renderer/components/settings/about-settings.tsx:109` | [x] | [x] | [x] |
+| P1431 | "Updates" row: check / "Checking…" / "Update download" progress / install / external link | Updater control states | `renderer/components/settings/about-settings.tsx:140` | [x] | [x] | [x] |
 
 ### Encoder preference (settings/encoder-preference-field.tsx; rendered on Output, not Settings)
 
