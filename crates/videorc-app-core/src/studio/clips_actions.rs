@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use videorc_protocol::{
     ClipMarkParams, ClipMarkedEvent, RecordingStatus, ReplayBufferState, ReplayStateEvent,
-    SessionStopParams,
+    SessionStopParams, StartSessionParams,
 };
 
 use super::backend::StudioBackend;
@@ -607,6 +607,10 @@ impl<B: StudioBackend> Studio<B> {
                             )
                         })
                     };
+                    let params = match params {
+                        Ok(params) => Ok(self.ring_scene_with_its_camera(params).await),
+                        Err(message) => Err(message),
+                    };
                     match params {
                         Err(message) => Err((None, message)),
                         Ok(params) => {
@@ -733,6 +737,44 @@ impl<B: StudioBackend> Studio<B> {
     /// scene at all, so the Scene page listed no sources and the Clips ring
     /// waited for a camera that never started. The app's follower calls
     /// this on the triggers the feed uses.
+    /// The ring's start sends the committed scene (`start_scene`). When
+    /// that copy leaves out the camera the start selects
+    /// ([`clips::scene_misses_selected_camera`]), the scene is reloaded from
+    /// the capture config first and the start sends the new commit: a ring
+    /// started with the stale scene ran without the camera until the next
+    /// scene commit, and the idle reloads that would bring it are refused
+    /// while the ring runs. A reload that fails keeps the scene it had.
+    async fn ring_scene_with_its_camera(
+        &self,
+        mut params: StartSessionParams,
+    ) -> StartSessionParams {
+        if !clips::scene_misses_selected_camera(
+            params.scene.as_ref(),
+            &params.sources,
+            &params.layout,
+        ) {
+            return params;
+        }
+        self.config.logger.info(
+            "[clips] the committed scene leaves out the selected camera; reloading it before the ring starts",
+        );
+        if let Err(error) = self.load_scene_from_capture_config().await {
+            self.config.logger.warn(format!(
+                "[clips] the scene reload before the ring failed: {} ({})",
+                error.message, error.code
+            ));
+            return params;
+        }
+        match self.lock().start_scene() {
+            Ok(Some(scene)) => params.scene = Some(scene),
+            Ok(None) => {}
+            Err(error) => self.config.logger.warn(format!(
+                "[clips] the working background isn't sendable: {error}"
+            )),
+        }
+        params
+    }
+
     pub async fn reload_scene_from_capture_config(&self) -> Result<(), crate::client::RpcError> {
         self.load_scene_from_capture_config().await
     }
