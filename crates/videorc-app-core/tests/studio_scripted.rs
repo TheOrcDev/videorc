@@ -7554,7 +7554,14 @@ async fn a_cpu_compositor_without_room_steps_the_stream_down_and_retry_keeps_it(
         },
     }))
     .unwrap();
-    studio.seed_go_live_for_smoke(Preflight::default(), None, None, None, Some(performance));
+    studio.seed_go_live_for_smoke(
+        Preflight::default(),
+        None,
+        None,
+        None,
+        Some(performance),
+        None,
+    );
     studio.cancel_go_live().await;
 
     let preflight = json!({

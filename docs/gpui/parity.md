@@ -418,8 +418,9 @@ privacy: nothing went live.
 - **A debug panic fixed on the way**: `StatusBadge` named its words' nodes after the words, so two equal badges under
   one parent (three "Ready" rows here) were one accessibility id twice, a debug-build panic. `StatusBadge::id` now
   scopes them; the Go Live rows, Health's checks, Settings → Permissions and First run's lists set it.
-- **P835** ("Some destinations couldn't be set up") has no row: a partial setup comes only from a real start that
-  fails on one platform, which the proof doesn't fake.
+- **P835** ("Some destinations couldn't be set up") had no row: a partial setup comes only from a real start that
+  fails on one platform. Ticked on 2026-12-11 through a seeded partial setup ("Windows Go Live: a partial setup"
+  below).
 
 ## Windows Images page (2026-12-10, #2786)
 
@@ -1238,6 +1239,17 @@ passes Electron's `liveOutputActive` (`isSessionActive && streamEnabled`) with t
 `scripts/lib/parity-proof-go-live-panel.mjs` push a streaming `recording.status` (so nothing streams) and a
 `diagnostics.stats`: with no bottleneck and full rates the row reads "Stream, Healthy"; with the capture device lost it
 reads "Stream, Capture device lost" with its sentence, "A disconnected capture device is interrupting the stream."
+
+## Windows Go Live: a partial setup (2026-12-11, #2786)
+
+P835 is ticked on Windows. App fix: the dialog's "Some destinations couldn't be set up" alert listed each failure and
+the ready ones, but a failure whose way out is the stream key (YouTube's API paused, plan 094 G5: `manualFallback`) had
+no "Use stream key" button and no "YouTube Studio → Go live → Stream key" link, as Electron's has. Both are under that
+failure's line now: Use stream key flips the destination to its stream key (the same resolve as the destination row's
+Use stream key), and the link opens YouTube Studio. The debug-only `studio-go-live {action: "seed"}` takes a `partial`
+(failures and ready labels), so the alert can be shown without a real start. New state `gl-partial` in
+`scripts/lib/parity-proof-go-live-dialog.mjs`: YouTube refused with its API paused, Custom RTMP ready; the alert, the
+failure, both buttons and "Ready: Custom RTMP" PASS 5/5. Nothing in the alert is pressed and nothing goes live.
 
 ## Counts
 
@@ -2410,7 +2422,7 @@ until the runtime, visual and accessibility checks above can run.
 | P832 | "Publish in Live Producer" alert | Facebook/Instagram manual publish step | `renderer/components/go-live-dialog.tsx:1041` | [x] | [x] | [x] |
 | P833 | Output advice alerts ("This computer may not keep up", "… may stutter while live", "Streaming at …", "Recording will match the stream") | Performance step-down advice (the start steps a stream down and shares one encode, #2870) | `renderer/components/go-live-dialog.tsx:597` | [x] | [x] | [x] |
 | P834 | "Overlays this time" alert | Overlays/banners this session can't honour | `renderer/components/go-live-dialog.tsx:436` | [x] | [x] | [x] |
-| P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [ ] | [x] |
+| P835 | "Some destinations couldn't be set up" alert + "Use stream key" + Studio link | Partial setup failures | `renderer/components/go-live-dialog.tsx:458` | [x] | [x] | [x] |
 | P836 | "Cancel" | Closes dialog | `renderer/components/go-live-dialog.tsx:500` | [x] | [x] | [x] |
 | P837 | Primary "Go live" / "Go live on N destinations" / "Go live on {ready}" + key chip | Starts livestream; pending label names phase | `renderer/components/go-live-dialog.tsx:510,534` | [x] | [x] | [x] |
 | P838 | Disabled reason "Fix the items above, then go live." | Hover/focus reason when blocked | `renderer/components/go-live-dialog.tsx:533` | [x] | [x] | [x] |

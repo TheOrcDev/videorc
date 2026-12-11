@@ -1284,28 +1284,69 @@ impl Render for GoLiveDialog {
         }
 
         if let Some(partial) = &self.state.partial {
-            let lines: Vec<String> = partial
-                .failures
-                .iter()
-                .map(|f| {
-                    copy::setup_failure(
-                        platform_label(&f.platform),
-                        &destination_label(&f.label),
-                        &f.message,
-                    )
-                })
-                .collect();
+            // Each failure's line; YouTube's paused API (plan 094, G5) adds
+            // "Use stream key" (the destination flips to its stream key, a
+            // saved change) and the link to where the key is (P835).
+            let mut description = div().flex().flex_col().gap(px(6.));
+            for (index, failure) in partial.failures.iter().enumerate() {
+                let line = copy::setup_failure(
+                    platform_label(&failure.platform),
+                    &destination_label(&failure.label),
+                    &failure.message,
+                );
+                description = description.child(static_text_with_id(
+                    SharedString::from(format!("go-live-partial-line-{index}")),
+                    line,
+                ));
+                if failure.manual_fallback {
+                    let id = failure.target_id.clone();
+                    description = description.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new(format!("go-live-partial-manual-{id}"))
+                                    .label(dest_copy::USE_STREAM_KEY)
+                                    .variant(ButtonVariant::Outline)
+                                    .disabled(pending)
+                                    .on_click({
+                                        let entity = entity.clone();
+                                        move |_, _, cx| {
+                                            entity.update(cx, |this, _| {
+                                                this.resolve(id.clone(), "manual-rtmp")
+                                            })
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(format!(
+                                    "go-live-partial-studio-{}",
+                                    failure.target_id
+                                ))
+                                .label(dest_copy::YOUTUBE_STREAM_KEY_LINK_LABEL)
+                                .variant(ButtonVariant::Link)
+                                .size(ButtonSize::Xs)
+                                .on_click(|_, _, cx| {
+                                    crate::app::menus::open_url_or_capture(
+                                        dest_copy::YOUTUBE_STREAM_KEY_URL,
+                                        cx,
+                                    )
+                                }),
+                            ),
+                    );
+                }
+            }
+            description = description.child(static_text_with_id(
+                SharedString::from(format!("go-live-partial-line-{}", partial.failures.len())),
+                copy::ready_list(&partial.ready_labels.join(", ")),
+            ));
             body = body.child(
                 Alert::new("go-live-partial")
                     .variant(AlertVariant::Warning)
                     .title(copy::SOME_COULDNT_BE_SET_UP)
-                    .description(alert_lines(
-                        "go-live-partial",
-                        &lines
-                            .into_iter()
-                            .chain([copy::ready_list(&partial.ready_labels.join(", "))])
-                            .collect::<Vec<_>>(),
-                    )),
+                    .description(description),
             );
         }
 
