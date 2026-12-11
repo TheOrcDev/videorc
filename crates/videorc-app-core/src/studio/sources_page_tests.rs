@@ -761,6 +761,17 @@ fn the_srt_camera_chip_follows_the_signal() {
             videorc_protocol::SrtCameraSignal::Receiving;
     });
     assert_eq!(chip(receiving), ("Receiving".to_string(), ChipTone::Good));
+    let no_picture = srt_page(|snapshot| {
+        snapshot.srt_input.state.as_mut().unwrap().status.signal =
+            videorc_protocol::SrtCameraSignal::UnsupportedCodec;
+    });
+    assert_eq!(chip(no_picture), ("No picture".to_string(), ChipTone::Warn));
+    let starting = SourceStatus::new("Starting", ChipTone::Neutral);
+    assert_eq!(
+        srt_camera_status(None, Some(starting.clone())),
+        Some(starting.clone()),
+        "any status but Receiving stands"
+    );
 }
 
 #[test]

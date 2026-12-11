@@ -569,12 +569,10 @@ impl<B: StudioBackend> Studio<B> {
             .filter(|id| !id.is_empty());
         let (super::StartOutcome::Started, Some(session_id)) = (&outcome, session_id) else {
             self.settle_prepared_platforms(streaming).await;
-            return AgentIntentOutcome::refused(
-                match srt_refusal.filter(|_| super::srt_input::refused_by(&outcome, srt_refusal)) {
-                    Some(refusal) => refusal,
-                    None => copy::DID_NOT_START,
-                },
-            );
+            return AgentIntentOutcome::refused(match srt_refusal {
+                Some(refusal) if super::srt_input::refused_by(&outcome, srt_refusal) => refusal,
+                _ => copy::DID_NOT_START,
+            });
         };
         self.activate_platforms(streaming.clone(), Some(session_id), run)
             .await;

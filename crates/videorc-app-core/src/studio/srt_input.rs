@@ -35,7 +35,6 @@ pub mod copy {
     pub const LIP_SYNC_NOTE: &str =
         "This camera arrives late. Set the microphone sync offset in the audio mixer to match.";
     pub const PORT_REFUSED: &str = "Choose a port from 1024 to 65535.";
-    pub const NOT_IN_THIS_STUDIO: &str = "The SRT input isn't available in this Studio.";
 
     pub const PORT: &str = "Port";
     pub const PORT_DESCRIPTION: &str = "Senders connect to this computer on this port.";
@@ -45,7 +44,6 @@ pub mod copy {
     pub const PASSPHRASE_NOT_LOADED: &str = "Not loaded";
     pub const COPY: &str = "Copy";
     pub const COPIED: &str = "Copied";
-    pub const COPY_FAILED: &str = "Couldn't copy the passphrase.";
     pub const NEW_PASSPHRASE: &str = "New passphrase";
     pub const RENEW_TITLE: &str = "Make a new passphrase?";
     pub const RENEW_DESCRIPTION: &str =
@@ -88,10 +86,11 @@ pub const CONNECTION_OPTIONS: [(SrtInputConnection, &str, &str); 3] = [
 
 /// The wire name of a Connection, as [`CONNECTION_OPTIONS`] lists it.
 pub fn connection_id(connection: SrtInputConnection) -> &'static str {
-    CONNECTION_OPTIONS
-        .iter()
-        .find(|(value, ..)| *value == connection)
-        .map_or("wifi", |(_, id, _)| id)
+    match connection {
+        SrtInputConnection::CableOrThisComputer => "cableOrThisComputer",
+        SrtInputConnection::Wifi => "wifi",
+        SrtInputConnection::Internet => "internet",
+    }
 }
 
 /// The Connection a Select value names.
@@ -133,13 +132,6 @@ impl SrtInputView {
     pub fn enabled(&self) -> Option<&SrtInputState> {
         self.supported().filter(|state| state.enabled)
     }
-
-    /// The last sender was turned away: the detail line says why.
-    pub fn refused(&self) -> bool {
-        self.state
-            .as_ref()
-            .is_some_and(|state| state.status.refusal.is_some())
-    }
 }
 
 /// [`SrtInputView`] and the revision that drops stale answers.
@@ -178,32 +170,6 @@ impl SrtInputCore {
         self.revision += 1;
         self.view = SrtInputView::default();
     }
-}
-
-/// `srtCameraSourceStatus`: while the camera's pipeline reads "Receiving"
-/// (its pacer keeps it busy with the held frame or the still), the SRT
-/// signal decides the badge. `None` keeps the pipeline's badge.
-pub fn source_status_override(
-    state: Option<&SrtInputState>,
-    pipeline_label: Option<&str>,
-    receiving_label: &str,
-) -> Option<(&'static str, SrtBadgeTone)> {
-    if pipeline_label != Some(receiving_label) {
-        return None;
-    }
-    match state?.status.signal {
-        SrtCameraSignal::Receiving => None,
-        SrtCameraSignal::Holding => Some(("No frames", SrtBadgeTone::Warn)),
-        SrtCameraSignal::Waiting => Some(("No signal", SrtBadgeTone::Neutral)),
-        SrtCameraSignal::UnsupportedCodec => Some(("No picture", SrtBadgeTone::Warn)),
-    }
-}
-
-/// The tone of [`source_status_override`]'s badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SrtBadgeTone {
-    Warn,
-    Neutral,
 }
 
 /// A composition that streams.
@@ -424,8 +390,12 @@ impl<B: StudioBackend> Studio<B> {
                             "[srt-input] status failed ({}): {}",
                             error.code, error.message
                         ));
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 2).min(MAX_READ_RETRY);
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {
+                                delay = (delay * 2).min(MAX_READ_RETRY);
+                            }
+                            () = self.srt_input_kick.notified() => delay = FIRST_READ_RETRY,
+                        }
                     }
                 }
             }
@@ -874,34 +844,5 @@ mod tests {
         });
         assert_eq!(targets_left_out(&saved, &sent), vec!["b", "c"]);
         assert!(targets_left_out(&saved, &saved).is_empty());
-    }
-
-    #[test]
-    fn the_badge_follows_the_signal_only_while_the_pipeline_receives() {
-        let mut srt = state(true, true);
-        let badge = |srt: &SrtInputState, label| {
-            source_status_override(Some(srt), Some(label), "Receiving")
-        };
-        assert_eq!(
-            badge(&srt, "Receiving"),
-            Some(("No signal", SrtBadgeTone::Neutral))
-        );
-        assert_eq!(badge(&srt, "Starting"), None, "any other status stands");
-        srt.status.signal = SrtCameraSignal::Holding;
-        assert_eq!(
-            badge(&srt, "Receiving"),
-            Some(("No frames", SrtBadgeTone::Warn))
-        );
-        srt.status.signal = SrtCameraSignal::UnsupportedCodec;
-        assert_eq!(
-            badge(&srt, "Receiving"),
-            Some(("No picture", SrtBadgeTone::Warn))
-        );
-        srt.status.signal = SrtCameraSignal::Receiving;
-        assert_eq!(badge(&srt, "Receiving"), None);
-        assert_eq!(
-            source_status_override(None, Some("Receiving"), "Receiving"),
-            None
-        );
     }
 }

@@ -30,7 +30,7 @@
 //! through the same core state, so the two never disagree.
 
 use serde_json::Value;
-use videorc_protocol::{Device, DeviceStatus, SRT_CAMERA_ID, SrtInputState};
+use videorc_protocol::{Device, DeviceStatus, SRT_CAMERA_ID, SrtCameraSignal, SrtInputState};
 
 use super::StudioSnapshot;
 use super::camera_frame_rate::{
@@ -45,7 +45,7 @@ use super::source_selection::{
     picker_view, source_stand_in, stand_in_line,
 };
 use super::sources_section::SourceRowView;
-use super::srt_input::{self, SrtBadgeTone, SrtInputView};
+use super::srt_input::{self, SrtInputView};
 use crate::desktop::permissions::SystemPermissionPane;
 use crate::scenes::v2::layout_shows_screen;
 
@@ -837,17 +837,18 @@ fn srt_camera_status(
     pipeline: Option<SourceStatus>,
 ) -> Option<SourceStatus> {
     let pipeline = pipeline?;
-    let Some((label, tone)) =
-        srt_input::source_status_override(state, Some(pipeline.label.as_str()), copy::RECEIVING)
-    else {
+    if pipeline.label != copy::RECEIVING {
         return Some(pipeline);
+    }
+    let (label, tone) = match state.map(|state| state.status.signal) {
+        None | Some(SrtCameraSignal::Receiving) => return Some(pipeline),
+        Some(SrtCameraSignal::Holding) => ("No frames", ChipTone::Warn),
+        Some(SrtCameraSignal::Waiting) => ("No signal", ChipTone::Neutral),
+        Some(SrtCameraSignal::UnsupportedCodec) => ("No picture", ChipTone::Warn),
     };
     Some(SourceStatus {
         label: label.to_string(),
-        tone: match tone {
-            SrtBadgeTone::Warn => ChipTone::Warn,
-            SrtBadgeTone::Neutral => ChipTone::Neutral,
-        },
+        tone,
         ..pipeline
     })
 }
