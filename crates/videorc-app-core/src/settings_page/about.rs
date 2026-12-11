@@ -248,6 +248,44 @@ impl WhatsNew {
     }
 }
 
+/// (major, minor, patch, is final, pre-release rank, pre-release number).
+pub type ChangelogVersionKey = (u64, u64, u64, bool, u8, u64);
+
+/// A release version's sort key, as videorc-web's `compareChangelogVersions`
+/// orders them: major.minor.patch, then alpha < beta < the final release
+/// (`0.38.0-beta.1` < `0.38.0`). `None` for anything that is not
+/// `X.Y.Z` or `X.Y.Z-alpha.N` / `X.Y.Z-beta.N`.
+pub fn changelog_version_key(version: &str) -> Option<(u64, u64, u64, bool, u8, u64)> {
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut numbers = core.split('.').map(|part| {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            part.parse::<u64>().ok()
+        }
+    });
+    let (major, minor, patch) = (numbers.next()??, numbers.next()??, numbers.next()??);
+    if numbers.next().is_some() {
+        return None;
+    }
+    let Some(pre) = pre else {
+        return Some((major, minor, patch, true, 0, 0));
+    };
+    let (tag, number) = pre.split_once('.')?;
+    let rank = match tag {
+        "alpha" => 0,
+        "beta" => 1,
+        _ => return None,
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((major, minor, patch, false, rank, number.parse().ok()?))
+}
+
 /// `formatChangelogVersion`: "0.9.2-beta.1" → "0.9.2 Beta 1".
 pub fn format_changelog_version(version: &str) -> String {
     let mut parts = version.splitn(2, '-');
@@ -291,6 +329,29 @@ pub fn skipped_releases_line(versions: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changelog_version_key_orders_like_the_web() {
+        let key = |v: &str| changelog_version_key(v).unwrap();
+        assert!(key("1.0.0") > key("1.0.0-beta.2"));
+        assert!(key("1.0.0-beta.1") < key("1.0.0-beta.2"));
+        assert!(key("1.0.0-alpha.9") < key("1.0.0-beta.1"));
+        assert!(key("0.10.0-beta.1") > key("0.9.2-beta.1"));
+        assert!(key("0.38.0-beta.1") < key("0.38.0"));
+        assert!(key("0.38.1") > key("0.38.0-beta.1"));
+        assert_eq!(key("0.9.2-beta.1"), key("0.9.2-beta.1"));
+        for bad in [
+            "",
+            "0.38",
+            "0.38.1.2",
+            "v0.38.1",
+            "0.38.1-rc.1",
+            "0.38.1-beta",
+            "0.x.1",
+        ] {
+            assert_eq!(changelog_version_key(bad), None, "{bad}");
+        }
+    }
 
     fn entry(version: &str, platforms: Option<Value>) -> Value {
         let mut entry = json!({
