@@ -1340,6 +1340,14 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   sentence would promise something this build doesn't do. It is left as is for an owner call.
 - **Ticked**: P1557.
 
+## Windows Show stage: nothing to share (P376) (2026-12-11, #2786)
+
+- **Proof**: `ss-share-nothing` in `scripts/lib/parity-proof-show-stage.mjs`, PASS. With the seeded open room, a pushed
+  `devices.changed` lists no screens or windows, and Share screen… opens the dialog with "Nothing to share. Check Screen
+  Recording in System Settings.", Electron's words on every OS. The dialog is cancelled, and the real device list is
+  read again after (Sources' Refresh).
+- **Ticked**: P376.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1852,7 +1860,7 @@ until the runtime, visual and accessibility checks above can run.
 | P373 | "Share screen…" | Lists display sources; opens "Share a screen" dialog | `renderer/components/studio/show-stage.tsx:714` | [x] | [x] | [x] |
 | P374 | "Stop sharing" | Stops host screen share | `renderer/components/studio/show-stage.tsx:703` | [x] | [x] | [x] |
 | P375 | Dialog "Share a screen" | Thumbnail grid of screens/windows to share | `renderer/components/studio/show-stage.tsx:764` | [x] | [x] | [x] |
-| P376 | Empty "Nothing to share. Check Screen Recording in System Settings." | No sources listed *(all (macOS wording))* *(Linux: n/a, the backend always lists "Screen (portal)" and "Window (portal)" (`linux_portal_capture.rs` `portal_capture_devices`) and "Share a screen" keeps them, off with the backend's reason, when no portal can share the screen (`source_selection.rs` `share_choices`, linux-lab/portal-entries-unavailable), so the list is never empty)* | `renderer/components/studio/show-stage.tsx:774` | [x] | [ ] | n/a |
+| P376 | Empty "Nothing to share. Check Screen Recording in System Settings." | No sources listed *(all (macOS wording))* *(Linux: n/a, the backend always lists "Screen (portal)" and "Window (portal)" (`linux_portal_capture.rs` `portal_capture_devices`) and "Share a screen" keeps them, off with the backend's reason, when no portal can share the screen (`source_selection.rs` `share_choices`, linux-lab/portal-entries-unavailable), so the list is never empty)* | `renderer/components/studio/show-stage.tsx:774` | [x] | [x] | n/a |
 | P377 | "Hide screen"/"Show screen" + key + chip | Same privacy state on stage | `renderer/components/studio/show-stage.tsx:819` | [x] | [x] | [x] |
 | P378 | "On stage n" / "Backstage n" lists | Everyone in room | `renderer/components/studio/show-stage.tsx:1457` | [x] | [x] | [x] |
 | P379 | "Bring on" / "Send backstage" | Moves guest on or off stage | `renderer/components/studio/show-stage.tsx:1564` | [x] | [x] | [x] |
