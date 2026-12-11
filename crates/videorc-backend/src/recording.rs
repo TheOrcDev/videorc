@@ -32355,9 +32355,11 @@ impl ParsedStreamHealthDelta {
 /// started, and the process starts before the first encoded frame reaches it
 /// (the bridge FIFO, the Media Foundation output-type renegotiation). Every
 /// start therefore read 0.90 to 0.95x for several seconds, below the 0.98x
-/// that marks a recording at risk, with no frame dropped. This measures from
-/// the first progress report that carries media instead, so the start-up wait
-/// is not counted against the encoder.
+/// that marks a recording at risk, with no frame dropped. Measuring from the
+/// first media was not enough either: on a 15 W laptop the Quick Sync encoder
+/// still pauses about 0.2 s within the first second or two of media, which
+/// alone reads 0.93x at 3 s. So the pace is measured from a baseline taken
+/// once media has flowed for [`ENCODER_PACE_SETTLE`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EncoderPace {
     /// No report has carried media yet. Paths without `out_time_us` keep
@@ -32365,20 +32367,25 @@ enum EncoderPace {
     NoMediaClock,
     /// Media is flowing, but not for long enough to judge the pace.
     Warming,
-    /// Media seconds per wall second since the first media report.
+    /// Media seconds per wall second since the baseline.
     Measured(f64),
 }
 
-/// The shortest span [`MediaPaceSinceFirstOutput`] judges. The media clock
-/// moves in whole frames, so a short span is noisy: at 30 fps, one frame
-/// each end over 3 s is about 2 %.
+/// How long media must flow before the pace baseline is taken: a one-time
+/// start-up pause before it is not counted against the encoder.
+const ENCODER_PACE_SETTLE: Duration = Duration::from_secs(3);
+
+/// The shortest span from the baseline that is judged. The media clock moves
+/// in whole frames, so a short span is noisy: at 30 fps, one frame each end
+/// over 3 s is about 2 %.
 const ENCODER_PACE_MIN_SPAN: Duration = Duration::from_secs(3);
 
-/// Media time against wall time from the first progress report that carried
-/// media, for one FFmpeg process.
+/// Media time against wall time from a baseline taken once media has
+/// settled, for one FFmpeg process.
 #[derive(Debug, Default)]
 struct MediaPaceSinceFirstOutput {
-    first: Option<(Instant, u64)>,
+    first_media_at: Option<Instant>,
+    baseline: Option<(Instant, u64)>,
     latest: Option<(Instant, u64)>,
 }
 
@@ -32388,25 +32395,32 @@ impl MediaPaceSinceFirstOutput {
         if media_micros == 0 {
             return;
         }
-        if self.first.is_none() {
-            self.first = Some((at, media_micros));
+        let first_media_at = *self.first_media_at.get_or_insert(at);
+        if self.latest.is_some_and(|(_, latest)| media_micros < latest) {
+            return;
         }
-        if self.latest.is_none_or(|(_, latest)| media_micros >= latest) {
-            self.latest = Some((at, media_micros));
+        self.latest = Some((at, media_micros));
+        if self.baseline.is_none()
+            && at.saturating_duration_since(first_media_at) >= ENCODER_PACE_SETTLE
+        {
+            self.baseline = Some((at, media_micros));
         }
     }
 
     fn reading(&self) -> EncoderPace {
-        let (Some((first_at, first_micros)), Some((latest_at, latest_micros))) =
-            (self.first, self.latest)
-        else {
+        if self.first_media_at.is_none() {
             return EncoderPace::NoMediaClock;
+        }
+        let (Some((baseline_at, baseline_micros)), Some((latest_at, latest_micros))) =
+            (self.baseline, self.latest)
+        else {
+            return EncoderPace::Warming;
         };
-        let span = latest_at.saturating_duration_since(first_at);
+        let span = latest_at.saturating_duration_since(baseline_at);
         if span < ENCODER_PACE_MIN_SPAN {
             return EncoderPace::Warming;
         }
-        let media_seconds = latest_micros.saturating_sub(first_micros) as f64 / 1_000_000.0;
+        let media_seconds = latest_micros.saturating_sub(baseline_micros) as f64 / 1_000_000.0;
         EncoderPace::Measured(media_seconds / span.as_secs_f64())
     }
 }
@@ -57391,40 +57405,76 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert_eq!(new_session.duplicated_frames, None);
     }
 
+    /// A real-time encoder fed every 0.5 s from `from` for `seconds`, with
+    /// media starting at `media_micros`.
+    fn observe_real_time(
+        pace: &mut MediaPaceSinceFirstOutput,
+        from: Instant,
+        media_micros: u64,
+        seconds: u64,
+    ) {
+        for half in 0..=seconds * 2 {
+            pace.observe(
+                from + Duration::from_millis(half * 500),
+                media_micros + half * 500_000,
+            );
+        }
+    }
+
     #[test]
     fn encoder_pace_does_not_count_the_wait_before_the_first_media() {
         // Issue #3039: FFmpeg spawned 300 ms before the first encoded frame
-        // read 0.93x at 4 s with nothing dropped. From the first media report
-        // a real-time encoder reads 1.0x.
+        // read 0.93x at 4 s with nothing dropped.
         let spawned = Instant::now();
         let mut pace = MediaPaceSinceFirstOutput::default();
         pace.observe(spawned + Duration::from_millis(250), 0);
         assert_eq!(pace.reading(), EncoderPace::NoMediaClock);
-        let first_media = spawned + Duration::from_millis(800);
-        pace.observe(first_media, 500_000);
+        let first_media = spawned + Duration::from_millis(300);
+        observe_real_time(&mut pace, first_media, 100_000, 5);
         assert_eq!(pace.reading(), EncoderPace::Warming);
-        pace.observe(first_media + Duration::from_millis(2_500), 3_000_000);
-        assert_eq!(pace.reading(), EncoderPace::Warming);
-        pace.observe(first_media + Duration::from_secs(4), 4_500_000);
+        observe_real_time(
+            &mut pace,
+            first_media + Duration::from_secs(5),
+            5_100_000,
+            3,
+        );
         let EncoderPace::Measured(speed) = pace.reading() else {
-            panic!("four seconds of media must be judged");
+            panic!("eight seconds of media must be judged");
         };
         assert!((speed - 1.0).abs() < 1e-9, "{speed}");
-        // FFmpeg's own average at the same moment, from spawn.
-        let since_spawn = 4.5 / (first_media + Duration::from_secs(4) - spawned).as_secs_f64();
-        assert!(since_spawn < 0.98, "{since_spawn}");
+    }
+
+    #[test]
+    fn encoder_pace_does_not_count_a_pause_in_the_first_seconds_of_media() {
+        // The 15 W laptop's Quick Sync encoder: media starts, stands still
+        // for 0.2 s within the first second, then runs in real time. From the
+        // first media that read 0.93x at 3 s; it is not a slow encoder.
+        let first_media = Instant::now();
+        let mut pace = MediaPaceSinceFirstOutput::default();
+        pace.observe(first_media, 100_000);
+        pace.observe(first_media + Duration::from_millis(500), 600_000);
+        pace.observe(first_media + Duration::from_millis(1_000), 900_000);
+        observe_real_time(
+            &mut pace,
+            first_media + Duration::from_millis(1_500),
+            1_400_000,
+            8,
+        );
+        let EncoderPace::Measured(speed) = pace.reading() else {
+            panic!("nine seconds of media must be judged");
+        };
+        assert!((speed - 1.0).abs() < 1e-9, "{speed}");
     }
 
     #[test]
     fn encoder_pace_still_reads_a_slow_encoder_as_slow() {
         let first_media = Instant::now();
         let mut pace = MediaPaceSinceFirstOutput::default();
-        pace.observe(first_media, 1_000_000);
-        for second in 1..=10_u64 {
+        for half in 0..=20_u64 {
             // 0.8 media seconds per wall second.
             pace.observe(
-                first_media + Duration::from_secs(second),
-                1_000_000 + second * 800_000,
+                first_media + Duration::from_millis(half * 500),
+                1_000_000 + half * 400_000,
             );
         }
         let EncoderPace::Measured(speed) = pace.reading() else {
@@ -57432,12 +57482,13 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         };
         assert!((speed - 0.8).abs() < 1e-9, "{speed}");
 
-        // A media clock that stops is judged as stopped, never as the last pace.
+        // A media clock that stops is judged as stopped, never as the last
+        // pace: 5.6 media seconds over the 17 s since the baseline at 3 s.
         pace.observe(first_media + Duration::from_secs(20), 9_000_000);
         let EncoderPace::Measured(stalled) = pace.reading() else {
             panic!("a stall must still be judged");
         };
-        assert!((stalled - 0.4).abs() < 1e-9, "{stalled}");
+        assert!((stalled - 5.6 / 17.0).abs() < 1e-9, "{stalled}");
     }
 
     #[test]
