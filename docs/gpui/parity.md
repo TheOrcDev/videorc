@@ -398,8 +398,8 @@ consent dialog is answered Not now. No sound plays.
   nodes with ids of the row's own (`<row id>/title`, `<row id>/context`), so every list row now reads in the tree.
 - **P1250**: the keep/cut button is each condensed part's (Drop / Keep / Leave out / Bring back, Electron's
   `BlockRow`), proved in the condensed review.
-- **P1244** "Cut selection" is disabled until words are selected; the proof selects none, so it stays unticked.
-  **P1247** (the review's keys) has no row yet.
+- **P1244** "Cut selection" is disabled until words are selected. A later run (2026-12-11) drags over four words, and
+  Backspace cuts them (see "Clean cut review: a selection and the keys" below). **P1247** is half proved there.
 
 ## Windows Go Live dialog (2026-12-10, #2786)
 
@@ -1268,6 +1268,14 @@ with "Showing" and its Hide, and pressing a row selects that banner (the inspect
 the Opacity slider is named and moves with its arrow keys, but its "100%" readout is a bare string and the slider
 carries no value, so a screen reader never hears how opaque the banner is. Both are in the kit's `PowerSlider`, a file
 synced from videorc-ui, so the fix belongs there (as the Output steppers' names do).
+
+## Windows Clean cut review: a selection and the keys (2026-12-11, #2786)
+
+- **Proof**: three more states in `scripts/lib/parity-proof-clean-cut.mjs`, all passing (3/3). A drag from the second
+"we" to "tiny" selects four words in no cut, and "Cut selection" comes on (P1244). Backspace then cuts them into the
+draft, and Undo comes on. From the review's body, ↓ selects the first cut and Enter keeps it, and Undo comes on. -
+**Ticked**: P1244. - **Left open**: P1247. ↑ ↓ and Enter are proved, but Space plays sound and is never pressed, and ← →
+seek a player with nothing to play (the fake recordings have no files), so nothing shows the seek.
 
 ## Counts
 
@@ -3032,7 +3040,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1241 | Review: back button | Leaves the review | `renderer/components/clean-cut/clean-cut-review.tsx:705` | [x] | [x] | [x] |
 | P1242 | Review "Kind of cut" segmented | Switches between the clean and condensed drafts | `renderer/components/clean-cut/clean-cut-review.tsx:731` | [x] | [x] | [x] |
 | P1243 | "What plays" (Preview the cut / Original) | Chooses the playback source | `renderer/components/clean-cut/clean-cut-review.tsx:766` | [x] | [x] | [x] |
-| P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [ ] | [x] |
+| P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [x] | [x] |
 | P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [x] | [x] |
 | P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [x] | [x] |
 | P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [x] |
