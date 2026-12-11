@@ -1800,7 +1800,11 @@ impl CaptureDrop {
 }
 impl CaptureDiagnostics {
     /// Counts a dropped packet and logs it, at most once a second; the
-    /// interval line carries the totals.
+    /// interval line carries the totals. Info, not a warning: a microphone
+    /// that stays open between sessions fills its queue while the next
+    /// session starts, before the bus reads it (laptop run 11: 0.3 to 0.9 s
+    /// at each start, none of it in a take). A take that loses audio says so
+    /// in the bus and microphone end-of-capture lines.
     fn dropped(&mut self, cause: CaptureDrop, frames: u64, age: Duration, now: Instant) {
         match cause {
             CaptureDrop::Stale => self.stale_dropped_frames += frames,
@@ -1813,7 +1817,7 @@ impl CaptureDiagnostics {
             return;
         }
         self.last_drop_logged = Some(now);
-        tracing::warn!(
+        tracing::info!(
             cause = cause.label(),
             frames,
             age_ms = age.as_millis() as u64,
