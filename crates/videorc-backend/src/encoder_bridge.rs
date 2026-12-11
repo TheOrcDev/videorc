@@ -2487,6 +2487,23 @@ impl IsoBatchMember {
     }
 }
 
+/// Only the recording leg (or the shared leg) feeds the session's frame
+/// accounting: a dedicated stream writer must not double-count it, and
+/// neither may the Screen and Camera files' writers (#1631), which encode
+/// beside Combined under the same Recording role.
+fn bridge_accounts_session_frames(
+    role: EncoderBridgeOutputRole,
+    iso_member: Option<&IsoBatchMember>,
+) -> bool {
+    role != EncoderBridgeOutputRole::Stream
+        && !iso_member.is_some_and(|member| {
+            matches!(
+                member.role,
+                source_iso_batch::SCREEN | source_iso_batch::CAMERA
+            )
+        })
+}
+
 /// Plan 200 D1: a bridge lag above this, held for `ISO_SHED_LAG_HOLD`, sheds
 /// the separate files so Combined gets the encoder back. The measured case:
 /// three 4K30 hardware encodes ran at ~21 fps each and the bridge lag reached
@@ -4209,9 +4226,8 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             "stream output queue policy"
         );
     }
-    // Only the recording leg (or the shared leg) feeds the session's frame
-    // accounting; a dedicated stream writer must not double-count it.
-    let accounts_session_frames = output_queue_policy.role != EncoderBridgeOutputRole::Stream;
+    let accounts_session_frames =
+        bridge_accounts_session_frames(output_queue_policy.role, iso_member.as_ref());
     // #1267: build the Media Foundation encoder BEFORE waiting for FFmpeg to
     // open the video FIFO. FFmpeg opens its audio input first and reaches
     // this pipe only after its own start and the audio probe (about 0.5 s
@@ -10622,6 +10638,42 @@ mod tests {
     use crate::diagnostics::idle_diagnostics;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn only_combined_feeds_session_frame_accounting_during_an_iso_take() {
+        // #1631: the Screen and Camera writers run under the Recording role
+        // beside Combined; counting them tripled the session's fresh and MF
+        // submitted frames and diluted the repeat ratio the freeze signal reads.
+        let store = Arc::new(SourceIsoBatchStore::default());
+        let member = |role| IsoBatchMember {
+            store: store.clone(),
+            role,
+        };
+        assert!(bridge_accounts_session_frames(
+            EncoderBridgeOutputRole::Recording,
+            Some(&member(source_iso_batch::COMBINED)),
+        ));
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            assert!(!bridge_accounts_session_frames(
+                EncoderBridgeOutputRole::Recording,
+                Some(&member(role)),
+            ));
+        }
+        // Outside an ISO take nothing changes: Recording and Shared count,
+        // a dedicated stream writer never does.
+        assert!(bridge_accounts_session_frames(
+            EncoderBridgeOutputRole::Recording,
+            None
+        ));
+        assert!(bridge_accounts_session_frames(
+            EncoderBridgeOutputRole::Shared,
+            None
+        ));
+        assert!(!bridge_accounts_session_frames(
+            EncoderBridgeOutputRole::Stream,
+            None
+        ));
+    }
 
     fn store_recording_artifact_diagnostics(
         stats: &mut DiagnosticStats,
