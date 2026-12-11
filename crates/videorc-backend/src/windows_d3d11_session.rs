@@ -3441,11 +3441,21 @@ mod runtime {
                 && plan.camera_required
                 && composition.diagnostics.camera_upload_frames == 0
             {
+                // Which side was missing: the committed scene's camera is
+                // the live one only when it is the selected camera.
+                let committed_camera = match committed.as_ref() {
+                    None => "no committed scene",
+                    Some(committed) if committed.camera.is_some() => {
+                        "the live camera is the selected camera"
+                    }
+                    Some(_) => "the live camera is not the selected camera",
+                };
                 finish_with_error(
                     &snapshot,
                     &mut startup_tx,
-                    "D3D11 screen-camera composition did not report its measured camera upload"
-                        .to_string(),
+                    format!(
+                        "D3D11 screen-camera composition did not report its measured camera upload ({committed_camera})"
+                    ),
                 );
                 break;
             }
