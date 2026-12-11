@@ -71,7 +71,7 @@ impl DialogsHost {
                 let window_handle = window.window_handle();
                 cx.spawn(async move |entity, cx| {
                     let entries = job.await.ok().and_then(Result::ok).unwrap_or_default();
-                    let unseen = entries_since(entries, last_seen.as_deref());
+                    let unseen = entries_since(entries, last_seen.as_deref(), &version_owned);
                     let Some(whats_new) = WhatsNew::from_entries(unseen) else {
                         let _ = entity.update(cx, |this, _| {
                             this.mark_whats_new_seen(&version_owned);
@@ -260,16 +260,30 @@ impl DialogsHost {
     }
 }
 
+/// The changelog entries to show after an update, newest first: newer than
+/// the version seen last and not newer than the running one (a changelog on
+/// the web can already list a release this app is not). Versions compare by
+/// number like videorc-web's `?since=` filter, so a last seen version with no
+/// entry of its own (`0.38.0` against `0.38.0-beta.1`, or a release with no
+/// notes) still stops the list. No usable last seen version: the newest only.
 fn entries_since(
     entries: Vec<a::ChangelogEntry>,
     last_seen: Option<&str>,
+    running: &str,
 ) -> Vec<a::ChangelogEntry> {
-    let Some(seen) = last_seen.filter(|s| !s.is_empty()) else {
-        return entries.into_iter().take(1).collect();
+    let running = a::changelog_version_key(running);
+    let released = entries.into_iter().filter(|entry| {
+        match (a::changelog_version_key(&entry.version), running) {
+            (Some(version), Some(running)) => version <= running,
+            (None, Some(_)) => false,
+            (_, None) => true,
+        }
+    });
+    let Some(seen) = last_seen.and_then(a::changelog_version_key) else {
+        return released.take(1).collect();
     };
-    entries
-        .into_iter()
-        .take_while(|entry| entry.version != seen)
+    released
+        .filter(|entry| a::changelog_version_key(&entry.version).is_some_and(|v| v > seen))
         .collect()
 }
 
@@ -332,11 +346,77 @@ mod tests {
         }
     }
 
+    fn versions(entries: &[a::ChangelogEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.version.as_str()).collect()
+    }
+
+    fn history() -> Vec<a::ChangelogEntry> {
+        [
+            "0.38.0-beta.1",
+            "0.38.0-alpha.1",
+            "0.37.1-beta.1",
+            "0.37.0-beta.1",
+            "0.9.0-beta.1",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect()
+    }
+
     #[test]
     fn entries_since_stops_at_last_seen_version() {
         let all = vec![entry("0.39.0"), entry("0.38.1"), entry("0.38.0")];
-        let unseen = entries_since(all, Some("0.38.0"));
-        let versions: Vec<&str> = unseen.iter().map(|e| e.version.as_str()).collect();
-        assert_eq!(versions, vec!["0.39.0", "0.38.1"]);
+        let unseen = entries_since(all, Some("0.38.0"), "0.39.0");
+        assert_eq!(versions(&unseen), vec!["0.39.0", "0.38.1"]);
+    }
+
+    #[test]
+    fn last_seen_missing_from_the_list_still_stops_it() {
+        // 0.37.2 never had an entry: only what came after it shows.
+        let unseen = entries_since(history(), Some("0.37.2"), "0.38.0");
+        assert_eq!(versions(&unseen), vec!["0.38.0-beta.1", "0.38.0-alpha.1"]);
+    }
+
+    #[test]
+    fn last_seen_in_the_app_version_form_matches_its_release_id() {
+        // W218: the app stores `0.38.0`, the changelog says `0.38.0-beta.1`.
+        let unseen = entries_since(history(), Some("0.37.1"), "0.38.0");
+        assert_eq!(versions(&unseen), vec!["0.38.0-beta.1", "0.38.0-alpha.1"]);
+        let unseen = entries_since(history(), Some("0.37.1-beta.1"), "0.38.0-beta.1");
+        assert_eq!(versions(&unseen), vec!["0.38.0-beta.1", "0.38.0-alpha.1"]);
+    }
+
+    #[test]
+    fn running_version_with_no_entry_shows_nothing_new() {
+        // W218: 0.38.0 -> 0.38.1 with no 0.38.1 notes listed every release.
+        let unseen = entries_since(history(), Some("0.38.0"), "0.38.1");
+        assert!(unseen.is_empty(), "{:?}", versions(&unseen));
+        assert!(a::WhatsNew::from_entries(unseen).is_none());
+    }
+
+    #[test]
+    fn entries_newer_than_the_running_version_are_not_shown() {
+        let mut all = vec![entry("0.40.0-beta.1"), entry("0.39.0-beta.1")];
+        all.extend(history());
+        let unseen = entries_since(all, Some("0.37.1"), "0.38.1");
+        assert_eq!(versions(&unseen), vec!["0.38.0-beta.1", "0.38.0-alpha.1"]);
+        // The running release's own pre-release entry is not newer than it.
+        let all = vec![entry("0.39.0-beta.1"), entry("0.38.0-beta.1")];
+        let unseen = entries_since(all, Some("0.38.0-beta.1"), "0.39.0");
+        assert_eq!(versions(&unseen), vec!["0.39.0-beta.1"]);
+    }
+
+    #[test]
+    fn no_usable_last_seen_shows_the_newest_released_entry_only() {
+        let mut all = vec![entry("0.39.0-beta.1")];
+        all.extend(history());
+        assert_eq!(
+            versions(&entries_since(all.clone(), None, "0.38.0")),
+            vec!["0.38.0-beta.1"]
+        );
+        assert_eq!(
+            versions(&entries_since(all, Some("not-a-version"), "0.38.0")),
+            vec!["0.38.0-beta.1"]
+        );
     }
 }
