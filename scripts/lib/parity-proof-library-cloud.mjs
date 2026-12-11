@@ -5,6 +5,8 @@
 const libraryTab = { tab: 'library' }
 const outputTab = { tab: 'recording' }
 const OPEN_CLOUD_TAB = { click: { name: 'Cloud', role: 'tab' }, wait: 350 }
+// The cloud row's menu trigger, reached by Tab in the populated list (P1369's items are walked with arrows).
+const TRIGGER = { state: 'library-cloud-populated', label: 'Cloud recording actions' }
 const OPEN_LOCAL_TAB = { click: { name: 'Local', role: 'tab' }, wait: 300 }
 const SCROLL_TOP = { scroll: { dy: -3000 }, wait: 200 }
 
@@ -481,6 +483,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-downloaded',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -513,6 +516,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-in-cloud',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -537,6 +541,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-failed',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -569,6 +574,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-downloading',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -949,7 +955,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Open in Library$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -957,7 +964,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Show in (Finder|Explorer|folder)$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -965,7 +973,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Open on videorc\\.com$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -973,7 +982,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Show markers$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -981,7 +991,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-in-cloud'],
     label: '^Download to Library$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -989,7 +1000,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-failed'],
     label: '^Try the download again$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -997,7 +1009,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloading'],
     label: '^Cancel download$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1370',
