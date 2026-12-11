@@ -3441,14 +3441,14 @@ mod runtime {
                 && plan.camera_required
                 && composition.diagnostics.camera_upload_frames == 0
             {
-                // Which side was missing: the committed scene's camera is
-                // the live one only when it is the selected camera.
+                // Which side was missing: no committed snapshot, or one with or
+                // without a live camera source.
                 let committed_camera = match committed.as_ref() {
                     None => "no committed scene",
                     Some(committed) if committed.camera.is_some() => {
-                        "the live camera is the selected camera"
+                        "a live camera source was committed"
                     }
-                    Some(_) => "the live camera is not the selected camera",
+                    Some(_) => "no live camera source was committed",
                 };
                 finish_with_error(
                     &snapshot,

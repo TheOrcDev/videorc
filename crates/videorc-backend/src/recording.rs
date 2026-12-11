@@ -77,10 +77,9 @@ use crate::h264_profile::{
 #[cfg(target_os = "windows")]
 use crate::mpeg_ts::{MpegTsH264Writer, timing_to_90khz};
 use crate::pipeline::{RecordingPipeline, container_for_outputs, container_key};
-#[cfg(target_os = "windows")]
-use crate::preview_camera::preview_camera_frame_source;
 use crate::preview_camera::{
-    preview_camera_latest_frame_info, reset_preview_camera_capture_timings,
+    preview_camera_frame_source, preview_camera_latest_frame_info,
+    reset_preview_camera_capture_timings,
 };
 use crate::preview_screen::preview_screen_latest_frame_info;
 #[cfg(any(target_os = "windows", test))]
