@@ -634,7 +634,12 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(hsla(t.muted_foreground))
-                    .child(label.clone())
+                    // A text node, so a screen reader reads it (the reason
+                    // under a locked item, as Electron's `<p>`).
+                    .child(crate::label::static_text_with_id(
+                        SharedString::from(format!("{key}/row/{index}/label")),
+                        label.clone(),
+                    ))
                     .into_any_element(),
             ),
             Entry::Header(header) => rows.push(
@@ -660,7 +665,10 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                     .line_height(px(20.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hsla(t.foreground))
-                                    .child(header.title.clone()),
+                                    .child(crate::label::static_text_with_id(
+                                        SharedString::from(format!("{key}/row/{index}/title")),
+                                        header.title.clone(),
+                                    )),
                             ),
                     )
                     .children(

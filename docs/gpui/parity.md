@@ -805,6 +805,55 @@ goes live or plays a sound.
   stops, so the run takes `--max-tabs 250`. After the End livestream question closes, focus is nowhere until the next
   click, so the walks of the states after it were rerun on their own (same build).
 
+## Windows account row and menu (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-account-menu.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 18/18 rows over 6
+states. 11 lines are ticked on Windows: P024–P034. The profile starts signed out; "signed in" is a pushed
+`account.changed`, the plan a launch override of `entitlements.get` (Premium), chat waiting on the Videorc sign-in a
+pushed `liveChat.snapshot` with one provider that reads `needs-videorc-sign-in`, and the recording a pushed
+`recording.status`. No row is pressed (Sign in, Account, View Premium and Sign out would leave the app or change the
+account); the menu closes with Escape.
+
+- **Kit change**: a dropdown menu's header title and its label rows (the menu's "Not signed in", the reason under a
+  locked Sign out) are text nodes (P026, P034).
+- **Proof note**: the menu's rows are walked with the arrow keys (`menuWalk`); a Tab walk leaves the menu.
+
+## Windows Sidekick page shell and Overview (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sidekick-overview.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 30/30 rows over 6
+states. 12 lines are ticked on Windows: P1162–P1173. The account is signed in by a launch override of `account.get`
+(signed out by a pushed `account.changed` for the Sign in lock); Premium, the Sidekick settings and its state are the
+debug `studio-cohost-parity-seed`. The consent dialog is answered Not now, and the failed turn-on is a refused
+`ui.settings.set` at the proxy, its toast dismissed, never retried. Open Stream Manager, Sign in and View Premium are
+never pressed; no microphone is opened and nothing goes live.
+
+- **App changes**: the status row's label, reason and detail, each power's title, and every Sidekick field's
+  description are text nodes (P1164, P1170, and the descriptions on every Sidekick tab).
+- **P1167**: View Premium shows only signed in on Basic and Sign in only signed out, so each lock is its own state.
+
+## Windows Sidekick → Chat (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sidekick-chat.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 24/24 rows over 4
+states. 10 lines are ticked on Windows: P1174–P1183. The backend proxy answers a signed-in Premium account with Sidekick
+Live and cloud AI, and Sidekick's settings (two chat rules); the lock is a pushed `account.changed` that signs out, and
+the failed save a refused `cohost.settings.set` while the Banter switch is pressed once (the refusal leaves it as it
+was). No other control is changed and no cloud AI is asked.
+
+- **App change**: every Sidekick field's title ("Chat rules", and the rest on each tab) is a text node (P1179).
+
+## Windows Sidekick → Reports (2026-12-11, #2786)
+
+`scripts/lib/parity-proof-sidekick-reports.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 22/22 rows over 5
+states. 10 lines are ticked on Windows: P1218–P1227. The proof profile has no sessions and no report, so the empty
+state is the tab as it opens. Every other state is answered by the backend proxy: `sessions.list` names two ended
+streams and `cohost.report.get` answers a made-up report (seven lines said on stream, so "Show all 7"), a report with
+none (Sidekick was off) or a refusal; a pushed `cohost.report.saved` makes the tab ask again. The account is signed in
+on Basic, so the audience summary is locked. Markers (the Library player), View Premium and the picker's rows are never
+pressed; nothing plays.
+
+- **App change**: each chat platform chip by the stream's title carries its tooltip's words for screen readers
+  ("Twitch: 60 messages"), not only the mark's platform name (P1224).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -851,17 +900,17 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P024 | Account trigger (avatar or icon + name / "Sign in") | Opens the account menu; ↑/↓ also open it | `renderer/components/account-menu-trigger.tsx:29; account-menu.tsx:180` | [x] | [ ] | [x] |
-| P025 | Needs-sign-in dot | Warning dot while chat or Sidekick waits on a Videorc sign-in | `renderer/components/account-menu-trigger.tsx:38` | [x] | [ ] | [x] |
-| P026 | Menu header (name / "Not signed in") | Avatar and display name | `renderer/components/account-menu-body.tsx:140` | [x] | [ ] | [x] |
-| P027 | Plan badge "Basic" / "Premium" / "Max" / "Developer" | Shows entitlement tier | `renderer/components/account-menu-body.tsx:149; renderer/lib/account.ts:56` | [x] | [ ] | [x] |
-| P028 | "Account" | Opens the web account page (signed in) | `renderer/components/account-menu-body.tsx:155` | [x] | [ ] | [x] |
-| P029 | "Sign in" | Starts Videorc sign-in (signed out) | `renderer/components/account-menu-body.tsx:160` | [x] | [ ] | [x] |
-| P030 | "View Premium" | Opens the Premium web page | `renderer/components/account-menu-body.tsx:165` | [x] | [ ] | [x] |
-| P031 | "Health" (with status dot) | Opens Health page | `renderer/components/account-menu-body.tsx:172` | [x] | [ ] | [x] |
-| P032 | "Settings" | Opens Settings | `renderer/components/account-menu-body.tsx:179` | [x] | [ ] | [x] |
-| P033 | "Sign out" | Signs out; disabled while recording or live | `renderer/components/account-menu-body.tsx:187` | [x] | [ ] | [x] |
-| P034 | "Sign out is locked while you're recording or live." | Reason line under the disabled Sign out | `renderer/components/account-menu-body.tsx:193` | [x] | [ ] | [x] |
+| P024 | Account trigger (avatar or icon + name / "Sign in") | Opens the account menu; ↑/↓ also open it | `renderer/components/account-menu-trigger.tsx:29; account-menu.tsx:180` | [x] | [x] | [x] |
+| P025 | Needs-sign-in dot | Warning dot while chat or Sidekick waits on a Videorc sign-in | `renderer/components/account-menu-trigger.tsx:38` | [x] | [x] | [x] |
+| P026 | Menu header (name / "Not signed in") | Avatar and display name | `renderer/components/account-menu-body.tsx:140` | [x] | [x] | [x] |
+| P027 | Plan badge "Basic" / "Premium" / "Max" / "Developer" | Shows entitlement tier | `renderer/components/account-menu-body.tsx:149; renderer/lib/account.ts:56` | [x] | [x] | [x] |
+| P028 | "Account" | Opens the web account page (signed in) | `renderer/components/account-menu-body.tsx:155` | [x] | [x] | [x] |
+| P029 | "Sign in" | Starts Videorc sign-in (signed out) | `renderer/components/account-menu-body.tsx:160` | [x] | [x] | [x] |
+| P030 | "View Premium" | Opens the Premium web page | `renderer/components/account-menu-body.tsx:165` | [x] | [x] | [x] |
+| P031 | "Health" (with status dot) | Opens Health page | `renderer/components/account-menu-body.tsx:172` | [x] | [x] | [x] |
+| P032 | "Settings" | Opens Settings | `renderer/components/account-menu-body.tsx:179` | [x] | [x] | [x] |
+| P033 | "Sign out" | Signs out; disabled while recording or live | `renderer/components/account-menu-body.tsx:187` | [x] | [x] | [x] |
+| P034 | "Sign out is locked while you're recording or live." | Reason line under the disabled Sign out | `renderer/components/account-menu-body.tsx:193` | [x] | [x] | [x] |
 | P035 | Toast "Couldn't open the account menu" | Shown when the lazy menu chunk fails to load *(GPUI: the account menu is built in-process (`apps/videorc/src/app/account_menu.rs`), so there is no lazy chunk to fail)* | `renderer/components/account-menu.tsx:128` | n/a | n/a | n/a |
 
 ### Shell: status bar and bell
@@ -2461,33 +2510,33 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1162 | Page key ⌘8/⌘9 ("Sidekick") | Opens the Sidekick page (key by digit order) | `shared/sidebar-pages.ts:144` | [x] | [ ] | [x] |
-| P1163 | Tab strip "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Switches the Sidekick sections | `renderer/components/tabs/buddy-tab.tsx:131 (renderer/lib/buddy-tabs.ts:28)` | [x] | [ ] | [x] |
-| P1164 | Status row: Sidekick mark + status line (dot, label, reason, detail) | Shows Sidekick Live's state | `renderer/components/tabs/buddy-tab.tsx:284` | [x] | [ ] | [x] |
-| P1165 | "Sidekick Live" switch (with disabled reason) | Turns Sidekick on or off. Asks for consent if needed | `renderer/components/cohost-status.tsx:123` | [x] | [ ] | [x] |
-| P1166 | "Open Stream Manager" + shortcut chip | Opens the comments window | `renderer/components/tabs/buddy-tab.tsx:304` | [x] | [ ] | [x] |
-| P1167 | Lock alert (Sign in / View Premium) | Explains why Sidekick is locked and offers the fix | `renderer/components/tabs/buddy-tab.tsx:207` | [x] | [ ] | [x] |
-| P1168 | Section "Sidekick Live" ("Alpha" badge) | Holds the listening setting | `renderer/components/tabs/buddy-tab.tsx:332` | [x] | [ ] | [x] |
-| P1169 | "Sidekick hears you while you're live" switch + allowance line | Turns microphone listening on or off | `renderer/components/cohost-settings-section.tsx:135` | [x] | [ ] | [x] |
-| P1170 | "What Sidekick does" rows + tab buttons (Chat / Voice) | Each power links to its settings tab | `renderer/components/tabs/buddy-tab.tsx:352` | [x] | [ ] | [x] |
-| P1171 | Section "Cloud AI": "Allow cloud AI" switch + uses list | Grants or revokes cloud-AI consent | `renderer/components/tabs/buddy-tab.tsx:431` | [x] | [ ] | [x] |
-| P1172 | Consent dialog "Turn on Sidekick Live?" ("Not now" / "Allow and turn on") | Asks for consent before Sidekick turns on | `renderer/components/buddy-consent-dialog.tsx:43` | [x] | [ ] | [x] |
-| P1173 | Error toast with "Retry" | Turning on failed | `renderer/components/tabs/buddy-tab.tsx:468` | [x] | [ ] | [x] |
+| P1162 | Page key ⌘8/⌘9 ("Sidekick") | Opens the Sidekick page (key by digit order) | `shared/sidebar-pages.ts:144` | [x] | [x] | [x] |
+| P1163 | Tab strip "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Switches the Sidekick sections | `renderer/components/tabs/buddy-tab.tsx:131 (renderer/lib/buddy-tabs.ts:28)` | [x] | [x] | [x] |
+| P1164 | Status row: Sidekick mark + status line (dot, label, reason, detail) | Shows Sidekick Live's state | `renderer/components/tabs/buddy-tab.tsx:284` | [x] | [x] | [x] |
+| P1165 | "Sidekick Live" switch (with disabled reason) | Turns Sidekick on or off. Asks for consent if needed | `renderer/components/cohost-status.tsx:123` | [x] | [x] | [x] |
+| P1166 | "Open Stream Manager" + shortcut chip | Opens the comments window | `renderer/components/tabs/buddy-tab.tsx:304` | [x] | [x] | [x] |
+| P1167 | Lock alert (Sign in / View Premium) | Explains why Sidekick is locked and offers the fix | `renderer/components/tabs/buddy-tab.tsx:207` | [x] | [x] | [x] |
+| P1168 | Section "Sidekick Live" ("Alpha" badge) | Holds the listening setting | `renderer/components/tabs/buddy-tab.tsx:332` | [x] | [x] | [x] |
+| P1169 | "Sidekick hears you while you're live" switch + allowance line | Turns microphone listening on or off | `renderer/components/cohost-settings-section.tsx:135` | [x] | [x] | [x] |
+| P1170 | "What Sidekick does" rows + tab buttons (Chat / Voice) | Each power links to its settings tab | `renderer/components/tabs/buddy-tab.tsx:352` | [x] | [x] | [x] |
+| P1171 | Section "Cloud AI": "Allow cloud AI" switch + uses list | Grants or revokes cloud-AI consent | `renderer/components/tabs/buddy-tab.tsx:431` | [x] | [x] | [x] |
+| P1172 | Consent dialog "Turn on Sidekick Live?" ("Not now" / "Allow and turn on") | Asks for consent before Sidekick turns on | `renderer/components/buddy-consent-dialog.tsx:43` | [x] | [x] | [x] |
+| P1173 | Error toast with "Retry" | Turning on failed | `renderer/components/tabs/buddy-tab.tsx:468` | [x] | [x] | [x] |
 
 ### Sidekick → Chat (cohost-settings-section.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1174 | Lock alert above both columns | Says why it is locked and what stays free | `renderer/components/tabs/buddy-tab.tsx:235` | [x] | [ ] | [x] |
-| P1175 | Section "Replies": "Answers" switch + cooldown slider | Auto-answers viewer questions | `renderer/components/cohost-settings-section.tsx:186` | [x] | [ ] | [x] |
-| P1176 | "Banter" switch + cooldown slider | Quiet-time remarks | `renderer/components/cohost-settings-section.tsx:196` | [x] | [ ] | [x] |
-| P1177 | "Write greetings with AI" switch | Sidekick rewrites greetings in the avatar's voice | `renderer/components/cohost-settings-section.tsx:209` | [x] | [ ] | [x] |
-| P1178 | "Reply tone" segmented (Friendly / Short / Professional) | Sets the tone of drafted replies | `renderer/components/cohost-settings-section.tsx:225` | [x] | [ ] | [x] |
-| P1179 | Section "Moderation": "Chat rules" list (edit, remove) | Edits the chat rules Sidekick enforces | `renderer/components/cohost-settings-section.tsx:351` | [x] | [ ] | [x] |
-| P1180 | "Add a rule…" input (Enter) | Adds a chat rule | `renderer/components/cohost-settings-section.tsx:400` | [x] | [ ] | [x] |
-| P1181 | "Flag sensitivity" (Relaxed / Balanced / Strict) | Sets the threshold for flags | `renderer/components/cohost-settings-section.tsx:426` | [x] | [ ] | [x] |
-| P1182 | "Put comments on stream automatically" segmented | Auto-shows chat cards on stream | `renderer/components/cohost-settings-section.tsx:447` | [x] | [ ] | [x] |
-| P1183 | Save error | Shows a failed save | `renderer/components/cohost-settings-section.tsx:239` | [x] | [ ] | [x] |
+| P1174 | Lock alert above both columns | Says why it is locked and what stays free | `renderer/components/tabs/buddy-tab.tsx:235` | [x] | [x] | [x] |
+| P1175 | Section "Replies": "Answers" switch + cooldown slider | Auto-answers viewer questions | `renderer/components/cohost-settings-section.tsx:186` | [x] | [x] | [x] |
+| P1176 | "Banter" switch + cooldown slider | Quiet-time remarks | `renderer/components/cohost-settings-section.tsx:196` | [x] | [x] | [x] |
+| P1177 | "Write greetings with AI" switch | Sidekick rewrites greetings in the avatar's voice | `renderer/components/cohost-settings-section.tsx:209` | [x] | [x] | [x] |
+| P1178 | "Reply tone" segmented (Friendly / Short / Professional) | Sets the tone of drafted replies | `renderer/components/cohost-settings-section.tsx:225` | [x] | [x] | [x] |
+| P1179 | Section "Moderation": "Chat rules" list (edit, remove) | Edits the chat rules Sidekick enforces | `renderer/components/cohost-settings-section.tsx:351` | [x] | [x] | [x] |
+| P1180 | "Add a rule…" input (Enter) | Adds a chat rule | `renderer/components/cohost-settings-section.tsx:400` | [x] | [x] | [x] |
+| P1181 | "Flag sensitivity" (Relaxed / Balanced / Strict) | Sets the threshold for flags | `renderer/components/cohost-settings-section.tsx:426` | [x] | [x] | [x] |
+| P1182 | "Put comments on stream automatically" segmented | Auto-shows chat cards on stream | `renderer/components/cohost-settings-section.tsx:447` | [x] | [x] | [x] |
+| P1183 | Save error | Shows a failed save | `renderer/components/cohost-settings-section.tsx:239` | [x] | [x] | [x] |
 
 ### Sidekick → Community (community/*.tsx)
 
@@ -2537,16 +2586,16 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1218 | Section "Stream report" | Shows what happened on the stream | `renderer/components/buddy-report-card.tsx:106` | [x] | [ ] | [x] |
-| P1219 | "Markers" button | Opens the session's markers dialog | `renderer/components/buddy-report-card.tsx:111` | [x] | [ ] | [x] |
-| P1220 | "Stream" select | Switches which session's report shows | `renderer/components/buddy-report-card.tsx:211` | [x] | [ ] | [x] |
-| P1221 | Error alert + "Try again" | Reloads the report | `renderer/components/buddy-report-card.tsx:146` | [x] | [ ] | [x] |
-| P1222 | Loading line / empty state | Shown with no report | `renderer/components/buddy-report-card.tsx:178` | [x] | [ ] | [x] |
-| P1223 | Off note alert | Says Sidekick was off | `renderer/components/buddy-report-card.tsx:247` | [x] | [ ] | [x] |
-| P1224 | Chat platform chips (tooltip counts) | Messages per platform | `renderer/components/buddy-report-card.tsx:446` | [x] | [ ] | [x] |
-| P1225 | Lists: "Said on stream", "Posted as you", "Missed questions", "Open promises", "Moments", "Alerts", "Commands", "Regulars back", "Milestones" | Report sections | `renderer/components/buddy-report-card.tsx:272` | [x] | [ ] | [x] |
-| P1226 | Summary lock alert | Premium lock for the summary | `renderer/components/buddy-report-card.tsx:582` | [x] | [ ] | [x] |
-| P1227 | "Show all {n}" / "Show fewer" | Expands a capped list | `renderer/components/buddy-report-card.tsx:673` | [x] | [ ] | [x] |
+| P1218 | Section "Stream report" | Shows what happened on the stream | `renderer/components/buddy-report-card.tsx:106` | [x] | [x] | [x] |
+| P1219 | "Markers" button | Opens the session's markers dialog | `renderer/components/buddy-report-card.tsx:111` | [x] | [x] | [x] |
+| P1220 | "Stream" select | Switches which session's report shows | `renderer/components/buddy-report-card.tsx:211` | [x] | [x] | [x] |
+| P1221 | Error alert + "Try again" | Reloads the report | `renderer/components/buddy-report-card.tsx:146` | [x] | [x] | [x] |
+| P1222 | Loading line / empty state | Shown with no report | `renderer/components/buddy-report-card.tsx:178` | [x] | [x] | [x] |
+| P1223 | Off note alert | Says Sidekick was off | `renderer/components/buddy-report-card.tsx:247` | [x] | [x] | [x] |
+| P1224 | Chat platform chips (tooltip counts) | Messages per platform | `renderer/components/buddy-report-card.tsx:446` | [x] | [x] | [x] |
+| P1225 | Lists: "Said on stream", "Posted as you", "Missed questions", "Open promises", "Moments", "Alerts", "Commands", "Regulars back", "Milestones" | Report sections | `renderer/components/buddy-report-card.tsx:272` | [x] | [x] | [x] |
+| P1226 | Summary lock alert | Premium lock for the summary | `renderer/components/buddy-report-card.tsx:582` | [x] | [x] | [x] |
+| P1227 | "Show all {n}" / "Show fewer" | Expands a capped list | `renderer/components/buddy-report-card.tsx:673` | [x] | [x] | [x] |
 
 ### Sidekick → Clean cut (clean-cut/*.tsx)
 
