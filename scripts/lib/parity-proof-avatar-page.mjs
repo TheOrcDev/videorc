@@ -1,9 +1,9 @@
 // Windows parity proof for the Avatar page's shell (docs/gpui/parity.md P1049-P1054), its Name and personality
-// section (P1094-P1100), Reactions (P1127, P1128) and Motion (P1130-P1132): the page key, the Profile and Greetings
+// section (P1094-P1101), Reactions (P1127, P1128) and Motion (P1130-P1132): the page key, the Profile and Greetings
 // tabs, the status row (the avatar's name and where viewers see it), Place on Scene with its key, the "isn't on stream
 // yet" note, the Alive creator taking Profile's place while it is open; the name, Start over with its question, the
-// bubble style with its zoom, Personality and About you; the reaction lists and selects; and the Motion slider with its
-// ticks, Sleep after and Breathing.
+// bubble style with its zoom, Personality and About you, and a refused save's alert; the reaction lists and selects;
+// and the Motion slider with its ticks, Sleep after and Breathing.
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area avatar-page \
 //     --scenarios scripts/lib/parity-proof-avatar-page.mjs \
@@ -53,6 +53,32 @@ export const SCENARIOS = [
   },
   // P1050-P1052: Profile as the proof profile has it.
   { id: 'av-profile', open: AVATAR, steps: [], close: [], finally: [] },
+  // P1101: a save the backend refuses shows the section's alert. The proxy answers `cohost.settings.set`, so nothing is
+  // written; the typed letter is taken back after.
+  {
+    id: 'av-save-error',
+    open: AVATAR,
+    steps: [
+      {
+        mitm: {
+          'cohost.settings.set': {
+            ok: false,
+            error: { code: 'io', message: 'Proof: the store refused.' }
+          }
+        }
+      },
+      { type: { selector: { name: 'Name', role: 'text-input' }, text: 'x' }, wait: 300 },
+      { key: 'Enter', wait: 1200 }
+    ],
+    close: [],
+    finally: [
+      { mitmClear: true, wait: 100 },
+      { cmd: ['ui-focus', { label: 'Name', role: 'text-input' }], optional: true, wait: 200 },
+      { key: 'End', wait: 100 },
+      { key: 'Backspace', wait: 200 },
+      { key: 'Enter', wait: 800 }
+    ]
+  },
   // P1096: Start over asks first (kept).
   {
     id: 'av-start-over',
@@ -136,6 +162,7 @@ export const ROWS = [
   text('P1094', 'Section "Name and personality"', PROFILE, '^Name and personality$', 'heading'),
   text('P1094', 'Its line', PROFILE, '^Name it, give it a personality and tell it about you\\.'),
   control('P1095', '"Name"', PROFILE, '^Name$', 'text-input'),
+  text('P1101', 'Save error alert', ['av-save-error'], '^Couldn.t save', 'alert'),
   control('P1096', '"Start over"', PROFILE, '^Start over$', 'button'),
   text('P1096', 'The question', ['av-start-over'], '^Start over with a new avatar\\?$', 'dialog'),
   control('P1096', 'Its "Keep …"', ['av-start-over'], '^Keep ', 'button'),

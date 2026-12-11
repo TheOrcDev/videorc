@@ -1,5 +1,6 @@
-// Windows parity proof of the Scene page's Camera inspector (P556, P559-P565, P567-P570, P572, #2786): placement,
-// lens and camera look, with the debug fixture camera in Screen + camera and the camera selected on the stage.
+// Windows parity proof of the Scene page's Camera inspector (P556, P559-P565, P567-P570, P572, P582, P583, #2786):
+// placement, lens, camera look and the green screen key, with the debug fixture camera in Screen + camera and the
+// camera selected on the stage.
 //
 // Every change is checked by what it did and put back: a choice goes back to the profile's own (Bottom right, Medium,
 // Rectangle, Original, Fill crop, no mirror), a slider moved one step with its arrow key goes back one step (checked by
@@ -92,6 +93,9 @@ export const SCENARIOS = [
   CHOICE('cam-size', 'Large', 'Medium'),
   // P561, P562: Rounded brings the Corner radius slider.
   CHOICE('cam-rounded', 'Rounded', 'Rectangle', [HAS({ role: 'slider', label: 'Corner radius' })]),
+  // P582, P583: Green screen (the one background choice Windows has) shows the key's three sliders and Hide edges;
+  // Off again after.
+  CHOICE('cam-green', 'Green screen', 'Off', [HAS({ role: 'slider', label: 'Similarity' })]),
   // P561, P563: a circle has no aspect.
   CHOICE('cam-circle', 'Circle', 'Rectangle', [LACKS(RADIO('Square'))]),
   // P563: a cropping aspect says what it crops.
@@ -171,6 +175,25 @@ const slider = (row, name, state) => [
 ]
 
 export const ROWS = [
+  control('P582', '"Similarity"', ['cam-green'], exact('Similarity'), 'slider'),
+  control('P582', '"Smoothness"', ['cam-green'], exact('Smoothness'), 'slider'),
+  control('P582', '"Spill removal"', ['cam-green'], exact('Spill removal'), 'slider'),
+  text('P583', '"Hide edges"', ['cam-green'], exact('Hide edges')),
+  ...['left', 'top', 'right', 'bottom'].map((side) =>
+    control(
+      'P583',
+      `Hide ${side} edge (%)`,
+      ['cam-green'],
+      exact(`Hide ${side} edge, percent of the camera`),
+      'text-input'
+    )
+  ),
+  text(
+    'P583',
+    'Its line (up to 25% a side)',
+    ['cam-green'],
+    "^Makes the camera's edges see-through"
+  ),
   control('P556', '"Reset camera settings"', OPEN, exact('Reset camera settings'), 'button'),
   text(
     'P556',
