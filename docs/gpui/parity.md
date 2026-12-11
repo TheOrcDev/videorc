@@ -894,7 +894,8 @@ the proxy; "Checking…" is a `stream.output.topology.probe` the proxy holds, pr
 ready and failed answers come from a new `outputCheck` field on the debug destinations seed. The Recording row is shown
 beside a YouTube 4K target (3840×2160 at 30,000 kbps) with captions on. Nothing goes live.
 
-- P772 (the live "Stream" row) stays open: GPUI's `build_ready` passes `live: None`, so the row never shows.
+- P772 (the live "Stream" row) was open: GPUI's `build_ready` passed `live: None`, so the row never showed. Fixed and
+  ticked on 2026-12-11 ("Windows Stream Manager toasts and reveal, and the live Stream row" below).
 - P773 is proved by its summary row only, not by each destination's line.
 
 ## Windows Destinations → Watchdog settings (2026-12-11, #2786)
@@ -1219,6 +1220,24 @@ rest) with the command `done` or `cancelled`, so the card goes only if the key c
 below stays, so the key went to the topmost card alone. PASS 12/12. Each look opens the window afresh: the Tab walk
 leaves the keyboard on a control, where only Esc answers a card (the line's "when nothing focused"). The digit keys that
 choose on a chooser are not pressed (nothing here may press a sound); `cards::card_key_answer`'s unit tests cover them.
+
+## Windows Stream Manager toasts and reveal, and the live Stream row (2026-12-11, #2786)
+
+P944, P956 and P772 are ticked on Windows.
+
+P944 and P956: new `scripts/lib/parity-proof-sm-toasts.mjs` (PASS 5/5). Every state comes from a `cohost.state` the
+backend proxy pushes, as Sidekick's engine would on a stream; the Stream Manager is 720 px wide, so Chat shows and the
+Sidekick pane is hidden. A new high-priority question toasts "Sidekick: casey is asking: … · Ctrl+J", a promise reminder
+"You promised: …", and a dead-air nudge its own words. With Sidekick live (the debug seed), a new card pushed while Chat
+shows brings the Sidekick pane forward (the card shows, Search chat goes), and a pushed state with the command done
+brings Chat back. Each reveal look opens the window afresh, since a card reveals once per window. No app change.
+
+P772, app fix: the Go Live panel's live "Stream" row never showed, because `build_ready` passed `live: None`. It now
+passes Electron's `liveOutputActive` (`isSessionActive && streamEnabled`) with the Health telemetry the inspector reads
+(the latest `diagnostics.stats`, `stream.health`, the stream targets and the recent drops). New states in
+`scripts/lib/parity-proof-go-live-panel.mjs` push a streaming `recording.status` (so nothing streams) and a
+`diagnostics.stats`: with no bottleneck and full rates the row reads "Stream, Healthy"; with the capture device lost it
+reads "Stream, Capture device lost" with its sentence, "A disconnected capture device is interrupting the stream."
 
 ## Counts
 
@@ -2298,7 +2317,7 @@ until the runtime, visual and accessibility checks above can run.
 | P769 | "Destinations" row + "{label} · {hint}" links | N of M ready; link opens/focuses card | `renderer/components/streaming/go-live-panel.tsx:309,323` | [x] | [x] | [x] |
 | P770 | "Stream settings" row ("Checked"/"Checking…"/"Couldn't check") | Output-path preflight; detail on hover | `renderer/components/streaming/go-live-panel.tsx:404` | [x] | [x] | [x] |
 | P771 | "Retry" (stream settings) | Re-runs output topology preflight | `renderer/components/streaming/go-live-panel.tsx:424` | [x] | [x] | [x] |
-| P772 | "Stream" row (live) | Healthy / problem label; sentence on hover | `renderer/components/streaming/go-live-panel.tsx:472` | [x] | [ ] | [x] |
+| P772 | "Stream" row (live) | Healthy / problem label; sentence on hover | `renderer/components/streaming/go-live-panel.tsx:472` | [x] | [x] | [x] |
 | P773 | "Quality" row (+ per-destination lines) | Summarises output quality / "Varies by destination" | `renderer/components/streaming/go-live-panel.tsx:346` | [x] | [x] | [x] |
 | P774 | "Captions" row | Caption output rule blocker *(Linux: n/a. GPUI: live captions never run on Linux, so the row is absent and the Captions page says why ("Live captions aren't available on Linux yet"); `captions_input` in `crates/videorc-app-core/src/livestream/ready.rs`)* | `renderer/components/streaming/go-live-panel.tsx:354` | [x] | [x] | n/a |
 | P775 | "Recording" / "Upload needed" / "Disk" info rows | Recording quality, Mbps, GB per hour | `renderer/components/streaming/go-live-panel.tsx:367,375,378` | [x] | [x] | [x] |
@@ -2560,7 +2579,7 @@ until the runtime, visual and accessibility checks above can run.
 | P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [x] |
 | P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [x] | [x] |
 | P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [x] | [x] |
-| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [ ] | [x] |
+| P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [x] | [x] |
 
 ### Stream Manager — stats bar (stats-bar.tsx)
 
@@ -2582,7 +2601,7 @@ until the runtime, visual and accessibility checks above can run.
 | P953 | Wide right tabs "Activity" / "Sidekick" | Right pane beside chat | `renderer/components/stream-manager/stream-manager.tsx:1389` | [x] | [x] | [x] |
 | P954 | Tab unseen badge (count, "99+", "New"), status dot, "On stream" dot | Unread and state on tabs | `renderer/components/stream-manager/stream-manager.tsx:252` | [x] | [x] | [x] |
 | P955 | ⌘J / ⌘F / ⌘L | Focus Sidekick / search chat / write in chat | `renderer/components/stream-manager/stream-manager.tsx:932` | [x] | [x] | [x] |
-| P956 | Auto-reveal Sidekick pane on new card | Brings cards forward, restores after | `renderer/components/stream-manager/stream-manager.tsx:901` | [x] | [ ] | [x] |
+| P956 | Auto-reveal Sidekick pane on new card | Brings cards forward, restores after | `renderer/components/stream-manager/stream-manager.tsx:901` | [x] | [x] | [x] |
 
 ### Stream Manager — chat pane filters and list (chat-pane.tsx)
 
