@@ -85,6 +85,11 @@ import {
 } from './lib/smart-scenes-gate.mjs'
 import { requestSmokeCommand, waitForRendererHook } from './lib/smoke-command-client.mjs'
 import {
+  noSmokeDeviceReason,
+  pickSmokeDevice,
+  realDevicesLaunchEnv
+} from './lib/smoke-fixture-devices.mjs'
+import {
   flashWindowsFixtureWindow,
   launchWindowsFixtureWindow,
   stopWindowsFixtureWindow,
@@ -192,6 +197,8 @@ try {
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     timeoutMs,
     env: {
+      // The run's own opt-in reaches the app, as this script's camera pick reads it.
+      ...realDevicesLaunchEnv(),
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_PRINT_BACKEND_READY: '1',
@@ -297,18 +304,17 @@ async function hideStep({ renderer, smoke, screen }) {
     fail(`the screen is already hidden before the step: ${JSON.stringify(privacyBefore)}`)
   // #1631: the Screen file is written only off the D3D11 media path (the
   // CPU compositor's ISO legs), and Separate source recordings need a camera
-  // beside the screen.
+  // beside the screen. Fixture camera only, unless the run sets
+  // VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1 (AGENTS.md, incident 2026-12-09).
   const cameraList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
-  const camera = (cameraList.devices ?? []).find(
-    (device) => device.kind === 'camera' && device.status === 'available'
-  )
+  const camera = pickSmokeDevice(cameraList.devices, 'camera')
   const screenFileSkip = options.noScreenFile
     ? '--no-screen-file: Separate source recordings off for this run'
     : options.media !== 'cpu'
       ? 'the D3D11 media path cannot write separate source files, so this run takes no Screen file; run with --media cpu to judge it'
       : camera
         ? null
-        : 'no available camera, and Separate source recordings need a camera and a screen, so no Screen file is written'
+        : `${noSmokeDeviceReason('camera')}, and Separate source recordings need a camera and a screen, so no Screen file is written`
   if (screenFileSkip) log(`  Screen file: SKIP (${screenFileSkip})`)
   else log(`  Screen file: Separate source recordings on, camera ${camera.name}`)
   const sessionEventsFrom = events.length

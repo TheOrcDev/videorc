@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { anchorFromFlash } from './scene-window-switch-frames.mjs'
@@ -474,4 +476,17 @@ test('the Windows fixture ready line parses', () => {
     }
   )
   assert.equal(parseWindowsFixtureReady('flash drawn_at_ms=1'), null)
+})
+
+test('the Hide screen smoke takes its camera through the fixture-device pick', () => {
+  // AGENTS.md (incident 2026-12-09): the backend lists real cameras before the
+  // fixture one, so a raw "first available camera" opens the webcam.
+  const source = readFileSync(
+    join(import.meta.dirname, '..', 'smoke-hide-screen-windows-app.mjs'),
+    'utf8'
+  )
+  assert.match(source, /pickSmokeDevice\(cameraList\.devices, 'camera'\)/)
+  assert.match(source, /noSmokeDeviceReason\('camera'\)/)
+  assert.match(source, /\.\.\.realDevicesLaunchEnv\(\)/)
+  assert.doesNotMatch(source, /device\.kind === 'camera' && device\.status === 'available'/)
 })
