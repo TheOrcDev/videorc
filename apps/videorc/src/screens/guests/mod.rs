@@ -830,6 +830,7 @@ impl Render for GuestsPanel {
                             .disabled(disabled || no_link)
                             .when(!disabled && no_link, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
+                                    .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
                             .on_click({
                                 let entity = entity.clone();
@@ -844,6 +845,7 @@ impl Render for GuestsPanel {
                             .disabled(disabled || !room_open || self.rotating)
                             .when(!disabled && !room_open, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
+                                    .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
                             .on_click({
                                 let entity = entity.clone();

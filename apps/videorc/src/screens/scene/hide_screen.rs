@@ -41,10 +41,17 @@ impl ScenePage {
 
         // P617: the key as one keycap (`ShortcutKeys`), or "Not set"; the
         // row opens Settings → Shortcuts.
+        // The row's spoken name carries the key too ("Shortcut, Ctrl+Alt+H"):
+        // the keycap alone is a picture to a screen reader.
+        let spoken_key: SharedString = if self.model.hide_accelerator.trim().is_empty() {
+            inspector_copy::NOT_SET.into()
+        } else {
+            accelerator_label(Some(self.model.hide_accelerator.as_str()), platform).into()
+        };
         let key: AnyElement = if self.model.hide_accelerator.trim().is_empty() {
             div()
                 .text_color(muted)
-                .child(inspector_copy::NOT_SET)
+                .child(videorc_kit::label::static_text(inspector_copy::NOT_SET))
                 .into_any_element()
         } else {
             Kbd::new(accelerator_label(
@@ -54,6 +61,7 @@ impl ScenePage {
             .into_any_element()
         };
         let shortcut = NavigableRow::with_control("hide-screen-shortcut", copy::SHORTCUT, key)
+            .spoken_value(spoken_key)
             .hint([view.shortcut_hint])
             .on_navigate(cx.listener(|this, _, _, cx| {
                 this.navigate(SceneNavigate::Settings(SettingsTab::Shortcuts), cx)
@@ -86,7 +94,7 @@ impl ScenePage {
         }
         let mut section = PanelSection::new("hide-screen")
             .title(copy::HIDE_SCREEN_TITLE)
-            .description(div().child(copy::HIDE_SCREEN_DESCRIPTION))
+            .description_text(copy::HIDE_SCREEN_DESCRIPTION)
             .child(settings);
 
         if view.mac {

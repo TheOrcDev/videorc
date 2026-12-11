@@ -353,6 +353,8 @@ pub struct OutputPanel {
     /// refused against.
     fields: Option<Vec<(quality::Field, Entity<InputState>)>>,
     field_refusal: Option<(quality::Field, &'static str, (u32, u32))>,
+    /// What the refused field held, so only an edit clears the refusal.
+    refused_draft: String,
     check_error: Option<String>,
     #[allow(dead_code)]
     shell: Option<WeakEntity<Shell>>,
@@ -485,6 +487,7 @@ impl OutputPanel {
             active: false,
             fields: None,
             field_refusal: None,
+            refused_draft: String::new(),
             check_error: None,
             shell: None,
             facts_ticket: 0,
@@ -1003,18 +1006,27 @@ impl OutputPanel {
         let mut fields = Vec::new();
         for (field, label) in quality::FIELDS {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(label));
-            cx.subscribe(&state, move |this, _, event: &InputEvent, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_field(field, cx),
-                InputEvent::Change
-                    if this
-                        .field_refusal
-                        .is_some_and(|(refused, ..)| refused == field) =>
-                {
-                    this.field_refusal = None;
-                    cx.notify();
-                }
-                _ => {}
-            })
+            cx.subscribe(
+                &state,
+                move |this, state, event: &InputEvent, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.commit_field(field, cx)
+                    }
+                    // Only an edit clears a refusal (Electron's onChange): the
+                    // input also reports a change as Enter commits, with the
+                    // refused words still in it.
+                    InputEvent::Change
+                        if this
+                            .field_refusal
+                            .is_some_and(|(refused, ..)| refused == field)
+                            && state.read(cx).value().as_ref() != this.refused_draft =>
+                    {
+                        this.field_refusal = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            )
             .detach();
             fields.push((field, state));
         }
@@ -1056,6 +1068,7 @@ impl OutputPanel {
             quality::Commit::Unchanged => {}
             quality::Commit::Refused(rule) => {
                 self.field_refusal = Some((field, rule, (video.width, video.height)));
+                self.refused_draft = draft;
                 cx.notify();
             }
             quality::Commit::Value(value) => {
