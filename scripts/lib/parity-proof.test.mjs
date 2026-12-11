@@ -23,6 +23,7 @@ import {
   buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
+  createRestoreTracker,
   fieldsProblem,
   flatTree,
   focusedKey,
@@ -1363,4 +1364,69 @@ test('treeProblem names the label that is missing, still there, or the wrong foc
     treeProblem(tree, { focused: 'button Search' }),
     'the focus is on heading Sources, wanted button Search'
   )
+})
+
+test('a look that throws after Bring to front landed still sends the banner back, once (P607)', async () => {
+  const scenario = ALL_SCENARIOS.find((entry) => entry.id === 'sc-banner-front')
+  const frontStep = scenario.steps.find((step) => step.click?.name === 'Bring to front')
+  assert.ok(
+    frontStep.restore?.some((step) => step.click?.name === 'Send to back'),
+    'the step names its restore'
+  )
+  // The tracker as the script drives it: `landed` after each click that landed, `closed`
+  // after `close` ran, `take` in the scenario's cleanup.
+  const sweep = async (looks) => {
+    const restores = createRestoreTracker()
+    const clicked = []
+    const click = (step) => {
+      clicked.push(step.click.name)
+      restores.landed(step)
+    }
+    const outcome = await runWithCleanup(
+      async () => {
+        for (const look of looks) {
+          for (const step of scenario.steps) click(step)
+          if (look === 'throws') throw new Error('Timed out waiting: the look failed')
+          for (const step of scenario.close) click(step)
+          restores.closed()
+        }
+      },
+      async () => {
+        for (const step of restores.take()) click(step)
+      }
+    )
+    return { clicked, outcome }
+  }
+
+  const thrown = await sweep(['dark', 'throws'])
+  assert.match(thrown.outcome.error.message, /the look failed/)
+  assert.equal(thrown.clicked.at(-1), 'Send to back', 'the cleanup sends the banner back')
+  assert.equal(
+    thrown.clicked.filter((name) => name === 'Send to back').length,
+    2,
+    "the first look's close, then the cleanup's restore"
+  )
+
+  const clean = await sweep(['dark', 'light'])
+  assert.equal(clean.outcome.error, undefined)
+  assert.equal(
+    clean.clicked.filter((name) => name === 'Send to back').length,
+    2,
+    'no restore after a close already sent it back'
+  )
+})
+
+test('a restore tracker restores a step that landed twice once, and nothing after closed', () => {
+  const restore = [{ click: { name: 'Send to back' } }]
+  const step = { click: { name: 'Bring to front' }, restore }
+  const restores = createRestoreTracker()
+  restores.landed({ click: { name: 'Select banner-lower-third' } })
+  assert.deepEqual(restores.take(), [], 'a step with no restore arms nothing')
+  restores.landed(step)
+  restores.landed(step)
+  assert.deepEqual(restores.take(), restore)
+  assert.deepEqual(restores.take(), [], 'take empties the tracker')
+  restores.landed(step)
+  restores.closed()
+  assert.deepEqual(restores.take(), [])
 })

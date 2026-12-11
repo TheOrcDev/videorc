@@ -28,7 +28,8 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendConnection, BackendHealth,
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
-    RecordingState, RecordingStatus, Scene, SessionStopParams, StartSessionParams, ToolStatus,
+    RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStopParams, StartSessionParams,
+    ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -4206,6 +4207,82 @@ async fn the_ring_starts_with_the_working_background() {
     assert_eq!(sent.asset_id, "live-silk-satin");
     assert_eq!(sent.visibility_percent, 20.0);
     assert!(sent.live.is_some(), "the live background rides along");
+}
+
+/// Laptop report 2026-12-10: at launch the idle commit landed before the
+/// working camera, the ring started with that committed scene ("camera
+/// layers: none" with the camera selected and live), and the camera stayed
+/// out of the picture until a scene switch: the idle reloads that would
+/// bring it are refused while the ring runs. The ring reloads the scene
+/// first and sends the new commit, which holds the camera.
+#[tokio::test]
+async fn the_ring_reloads_a_committed_scene_that_left_out_its_camera() {
+    let (backend, studio, _) = clips_studio(capture_config_with_camera()).await;
+    let background = json!({
+        "assetId": "live-silk-satin",
+        "managedAssetPath": "videorc-asset://background/live-silk-satin.webp",
+        "fit": "fill",
+        "scale": 100,
+        "offsetX": 0,
+        "offsetY": 0,
+        "blurPx": 0,
+        "dimPercent": 0,
+        "saturationPercent": 100,
+        "vignettePercent": 0,
+        "visibilityPercent": 20
+    });
+    // The reload's commit: the fixture's screen, the selected camera and the
+    // working background.
+    let mut reloaded = serde_json::to_value(scene()).unwrap();
+    let mut camera = reloaded["sources"][0].clone();
+    camera["id"] = json!("source:camera");
+    camera["name"] = json!("Camera");
+    camera["kind"] = json!("camera");
+    camera["deviceId"] = json!("camera:1");
+    reloaded["sources"].as_array_mut().unwrap().push(camera);
+    reloaded["background"] = background.clone();
+    backend.with(|script| {
+        script.scene_load = Some(json!({"sceneRevision": 99, "scene": reloaded}));
+    });
+    assert!(studio.set_working_background(Some(&background)).await);
+    settled(&studio).await;
+    // The committed copy has the screen only (the fixture's scene).
+    let committed = studio.snapshot().sources.scene.expect("a committed scene");
+    assert!(
+        committed
+            .sources
+            .iter()
+            .all(|source| source.kind != SceneSourceKind::Camera),
+        "the stale commit holds no camera"
+    );
+    for _ in 0..40 {
+        if backend.count("session.start") > 0 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(backend.count("session.start"), 1);
+    let script = backend.script.lock().unwrap();
+    assert!(
+        !script.scene_loads.is_empty(),
+        "the stale scene is reloaded before the ring starts"
+    );
+    let sent = script.started_with[0]
+        .scene
+        .as_ref()
+        .expect("the ring's start carries the scene");
+    assert!(
+        sent.sources
+            .iter()
+            .any(|source| source.kind == SceneSourceKind::Camera
+                && source.device_id.as_deref() == Some("camera:1")),
+        "the ring starts with the selected camera"
+    );
+    assert!(
+        sent.background.is_some(),
+        "and keeps the working background"
+    );
 }
 
 /// L6's preview-check-invisible on c54b5bb6d: with no screen preview

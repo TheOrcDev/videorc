@@ -94,7 +94,11 @@ const authorizeOutputDirectory = vi.fn(async (_handle: string) => ({
   displayName: 'Videos'
 }))
 
+const NOW = new Date('2026-11-15T12:00:00Z')
+
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(NOW)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   document.documentElement.dataset.platform = 'darwin'
   openOAuthUrl.mockClear()
@@ -332,6 +336,7 @@ describe('Library → Cloud recordings', () => {
   })
 
   it('after Stop recording, asks every 5 s until the new take is listed', async () => {
+    vi.useRealTimers()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     vi.setSystemTime(new Date('2026-11-14T12:10:00Z'))
     noteCloudRecording({ active: true, since: '2026-11-14T12:00:00Z' })

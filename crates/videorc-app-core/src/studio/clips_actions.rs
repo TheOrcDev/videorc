@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use videorc_protocol::{
     ClipMarkParams, ClipMarkedEvent, RecordingStatus, ReplayBufferState, ReplayStateEvent,
-    SessionStopParams,
+    SessionStopParams, StartSessionParams,
 };
 
 use super::backend::StudioBackend;
@@ -607,6 +607,10 @@ impl<B: StudioBackend> Studio<B> {
                             )
                         })
                     };
+                    let params = match params {
+                        Ok(params) => Ok(self.ring_scene_with_its_camera(params).await),
+                        Err(message) => Err(message),
+                    };
                     match params {
                         Err(message) => Err((None, message)),
                         Ok(params) => {
@@ -724,6 +728,77 @@ impl<B: StudioBackend> Studio<B> {
             Err(error) if is_scene_reload_superseded(&error) => {}
             Err(error) => self.report_ring_reload_failure(&error),
         }
+    }
+
+    /// The ring's start sends the committed scene (`start_scene`). When
+    /// that copy leaves out the camera the start selects
+    /// ([`clips::scene_misses_selected_camera`]), the scene is reloaded from
+    /// the capture config first and the start sends the new commit: a ring
+    /// started with the stale scene ran without the camera until the next
+    /// scene commit, and the idle reloads that would bring it are refused
+    /// while the ring runs. The reload follows the idle reload's rule
+    /// ([`Self::ring_may_reload_scene`]): while a start, a session, the scene
+    /// editor or the performance check holds the scene, the ring keeps it. A
+    /// reload that fails, or that a key or switch overtook, keeps the scene
+    /// it had.
+    async fn ring_scene_with_its_camera(
+        &self,
+        mut params: StartSessionParams,
+    ) -> StartSessionParams {
+        if !clips::scene_misses_selected_camera(
+            params.scene.as_ref(),
+            &params.sources,
+            &params.layout,
+        ) {
+            return params;
+        }
+        if !self.ring_may_reload_scene() {
+            self.config.logger.info(
+                "[clips] the committed scene leaves out the selected camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
+            );
+            return params;
+        }
+        self.config.logger.info(
+            "[clips] the committed scene leaves out the selected camera; reloading it before the ring starts",
+        );
+        match self.load_scene_from_capture_config().await {
+            Ok(()) => {}
+            Err(error) if is_scene_reload_superseded(&error) => return params,
+            Err(error) => {
+                self.config.logger.warn(format!(
+                    "[clips] the scene reload before the ring failed: {} ({})",
+                    error.message, error.code
+                ));
+                return params;
+            }
+        }
+        match self.lock().start_scene() {
+            Ok(Some(scene)) => params.scene = Some(scene),
+            Ok(None) => {}
+            Err(error) => self.config.logger.warn(format!(
+                "[clips] the working background isn't sendable: {error}"
+            )),
+        }
+        params
+    }
+
+    /// `shouldReloadSceneFromCaptureConfig` as the app's follower reads it
+    /// ([`preview_scene::preview_scene_request`]), plus a Record or Go Live
+    /// start on its way (`start_in_flight`): the capture config's scene may
+    /// be committed only while nothing else holds the scene.
+    fn ring_may_reload_scene(&self) -> bool {
+        // Read before the Studio's lock (the lock order).
+        let start_in_flight = self.start_in_flight();
+        let inner = self.lock();
+        !start_in_flight
+            && preview_scene::should_reload_scene_from_capture_config(preview_scene::ReloadInput {
+                connected: matches!(inner.connection, Connection::Connected { .. }),
+                scene_edit_mode: inner.scene_edit_mode,
+                recording_state: &inner.session.status().state,
+                start_pending: inner.session.start_pending(),
+                stop_pending: inner.session.stop_pending(),
+                performance_check_running: inner.performance.hold,
+            })
     }
 
     /// `reloadSceneFromCaptureConfig` where no preview element commits the
@@ -1042,6 +1117,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::client::RpcError;
     use crate::studio::test_support::Silent;
     use crate::studio::{Studio, StudioConfig};
 
@@ -1074,5 +1150,153 @@ mod tests {
         studio.set_clips_room_state(true, true);
         assert!(studio.lock().clips_facts(false, false).room_holds_camera);
         assert!(studio.clips_room_open());
+    }
+
+    /// A backend that answers nothing and counts the scene reloads asked.
+    #[derive(Default)]
+    struct CountsSceneLoads(std::sync::atomic::AtomicUsize);
+
+    impl CountsSceneLoads {
+        fn loads(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl StudioBackend for CountsSceneLoads {
+        async fn health(&self) -> Result<videorc_protocol::BackendHealth, RpcError> {
+            Silent.health().await
+        }
+        async fn devices(&self) -> Result<videorc_protocol::DeviceList, RpcError> {
+            Silent.devices().await
+        }
+        async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+            Silent.recording_status().await
+        }
+        async fn scene(&self) -> Result<videorc_protocol::Scene, RpcError> {
+            Silent.scene().await
+        }
+        async fn settings_get(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsGetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsSnapshot, RpcError> {
+            Silent.settings_get(params).await
+        }
+        async fn settings_set(
+            &self,
+            params: videorc_protocol::ui_settings::UiSettingsSetParams,
+        ) -> Result<videorc_protocol::ui_settings::UiSettingsChange, RpcError> {
+            Silent.settings_set(params).await
+        }
+        async fn session_start(
+            &self,
+            params: StartSessionParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_start(params).await
+        }
+        async fn session_stop(
+            &self,
+            params: videorc_protocol::SessionStopParams,
+        ) -> Result<RecordingStatus, RpcError> {
+            Silent.session_stop(params).await
+        }
+        async fn audio_processing_update(
+            &self,
+            params: videorc_protocol::AudioProcessingUpdateParams,
+        ) -> Result<videorc_protocol::AudioProcessingUpdateResult, RpcError> {
+            Silent.audio_processing_update(params).await
+        }
+        async fn remote_intent_ack(
+            &self,
+            params: crate::client::methods::RemoteIntentAckParams,
+        ) -> Result<(), RpcError> {
+            Silent.remote_intent_ack(params).await
+        }
+        async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+            Silent.remote_surface_publish(snapshot).await
+        }
+        async fn preview_screen_start(
+            &self,
+            params: videorc_protocol::PreviewScreenStartParams,
+        ) -> Result<videorc_protocol::PreviewScreenStatus, RpcError> {
+            Silent.preview_screen_start(params).await
+        }
+        async fn scene_request(
+            &self,
+            method: &'static str,
+            _params: Value,
+        ) -> Result<Value, RpcError> {
+            if method == SCENE_LOAD_METHOD {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(RpcError::not_connected(method))
+        }
+    }
+
+    /// W209 (#3038 follow-up): the ring's reload before its start follows the
+    /// idle reload's rule. While a Record or Go Live start is on its way the
+    /// ring keeps the committed scene, even one that left out its camera;
+    /// once nothing holds the scene, the same start reloads it.
+    #[tokio::test]
+    async fn the_ring_keeps_the_scene_while_a_start_is_in_flight() {
+        use videorc_protocol::{LayoutPreset, SceneSourceKind};
+
+        let backend = Arc::new(CountsSceneLoads::default());
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        let params = {
+            let mut inner = studio.lock();
+            inner.connection = crate::studio::Connection::Connected { pid: 1 };
+            let view = inner.settings_view();
+            build_start_params(
+                &view.capture,
+                &view.studio,
+                SessionStartIntent::RECORD,
+                None,
+            )
+            .expect("the default capture config starts")
+        };
+        let mut params = params;
+        params.sources.camera_id = Some("camera:1".to_string());
+        params.layout.layout_preset = LayoutPreset::ScreenCamera;
+        params.layout.arrangement_mode = videorc_protocol::ArrangementMode::Preset;
+        let stale: videorc_protocol::Scene = serde_json::from_value(serde_json::json!({
+            "id": "scene",
+            "name": "Scene",
+            "sources": [],
+            "outputs": [],
+        }))
+        .expect("scene");
+        assert!(
+            stale
+                .sources
+                .iter()
+                .all(|source| source.kind != SceneSourceKind::Camera)
+        );
+        params.scene = Some(stale);
+        assert!(clips::scene_misses_selected_camera(
+            params.scene.as_ref(),
+            &params.sources,
+            &params.layout
+        ));
+
+        *studio.in_flight.lock().unwrap() = Some(crate::studio::InFlightStart {
+            intent: SessionStartIntent::RECORD,
+            streaming: None,
+            rpc: crate::studio::StartRpc::SessionStart,
+            answer: tokio::sync::watch::channel(None).1,
+        });
+        let kept = studio.ring_scene_with_its_camera(params.clone()).await;
+        assert_eq!(backend.loads(), 0, "no reload while a start is in flight");
+        assert_eq!(
+            kept.scene, params.scene,
+            "the ring keeps the committed scene"
+        );
+
+        *studio.in_flight.lock().unwrap() = None;
+        studio.ring_scene_with_its_camera(params).await;
+        assert_eq!(
+            backend.loads(),
+            1,
+            "with nothing in flight the ring reloads"
+        );
     }
 }

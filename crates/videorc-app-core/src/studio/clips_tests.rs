@@ -679,3 +679,121 @@ fn a_silent_camera_backs_off_then_waits_for_its_frame() {
         camera("live", Some("camera:1"), 2, true)
     );
 }
+
+fn camera_check_layout(preset: LayoutPreset) -> LayoutSettings {
+    let loaded = crate::studio::capture_config::default_capture_config("2026-12-10T00:00:00Z");
+    let mut layout = crate::studio::capture_config::CaptureConfigView::from_loaded(&loaded)
+        .config
+        .layout;
+    layout.layout_preset = preset;
+    layout.arrangement_mode = ArrangementMode::Preset;
+    layout
+}
+
+fn camera_check_scene(layers: &[(&str, Option<&str>)]) -> Scene {
+    let transform = json!({"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0});
+    let sources: Vec<Value> = layers
+        .iter()
+        .enumerate()
+        .map(|(index, (kind, device))| {
+            json!({
+                "id": format!("source-{index}"),
+                "name": kind,
+                "kind": kind,
+                "deviceId": device,
+                "transform": transform,
+                "defaultTransform": transform,
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "id": "scene",
+        "name": "Scene",
+        "sources": sources,
+        "outputs": [],
+    }))
+    .expect("scene")
+}
+
+fn camera_check_sources(camera: Option<&str>) -> SourceSelection {
+    serde_json::from_value(json!({
+        "screenId": "screen:dxgi:1:0",
+        "windowId": null,
+        "cameraId": camera,
+        "microphoneId": null,
+    }))
+    .expect("sources")
+}
+
+#[test]
+fn a_ring_start_sees_a_committed_scene_that_left_out_its_camera() {
+    let camera = "camera:windows-dshow:48502048442043616d657261";
+    let screen_camera = camera_check_layout(LayoutPreset::ScreenCamera);
+    // The laptop's launch: the idle commit landed before the working camera.
+    let stale = camera_check_scene(&[("screen", Some("screen:dxgi:1:0"))]);
+    assert!(scene_misses_selected_camera(
+        Some(&stale),
+        &camera_check_sources(Some(camera)),
+        &screen_camera
+    ));
+    // Another camera's layer is just as stale.
+    let other = camera_check_scene(&[
+        ("screen", Some("screen:dxgi:1:0")),
+        ("camera", Some("camera:windows-dshow:old")),
+    ]);
+    assert!(scene_misses_selected_camera(
+        Some(&other),
+        &camera_check_sources(Some(camera)),
+        &screen_camera
+    ));
+    // A camera turned off since the commit.
+    let with_camera = camera_check_scene(&[
+        ("screen", Some("screen:dxgi:1:0")),
+        ("camera", Some(camera)),
+    ]);
+    assert!(scene_misses_selected_camera(
+        Some(&with_camera),
+        &camera_check_sources(None),
+        &screen_camera
+    ));
+}
+
+#[test]
+fn a_ring_start_keeps_a_committed_scene_that_matches_its_camera() {
+    let camera = "camera:windows-dshow:48502048442043616d657261";
+    let with_camera = camera_check_scene(&[
+        ("screen", Some("screen:dxgi:1:0")),
+        ("camera", Some(camera)),
+    ]);
+    assert!(!scene_misses_selected_camera(
+        Some(&with_camera),
+        &camera_check_sources(Some(camera)),
+        &camera_check_layout(LayoutPreset::ScreenCamera)
+    ));
+    // Screen only never shows the camera: no layer is right.
+    let screen_only = camera_check_scene(&[("screen", Some("screen:dxgi:1:0"))]);
+    assert!(!scene_misses_selected_camera(
+        Some(&screen_only),
+        &camera_check_sources(Some(camera)),
+        &camera_check_layout(LayoutPreset::ScreenOnly)
+    ));
+    // No camera chosen and none in the scene; camera only with no camera
+    // carries a layer with no device.
+    assert!(!scene_misses_selected_camera(
+        Some(&screen_only),
+        &camera_check_sources(None),
+        &camera_check_layout(LayoutPreset::ScreenCamera)
+    ));
+    let empty_camera = camera_check_scene(&[("camera", None)]);
+    assert!(!scene_misses_selected_camera(
+        Some(&empty_camera),
+        &camera_check_sources(None),
+        &camera_check_layout(LayoutPreset::CameraOnly)
+    ));
+    // No committed scene: the backend builds one from the sources.
+    assert!(!scene_misses_selected_camera(
+        None,
+        &camera_check_sources(Some(camera)),
+        &camera_check_layout(LayoutPreset::ScreenCamera)
+    ));
+}

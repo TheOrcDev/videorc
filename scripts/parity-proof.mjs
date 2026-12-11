@@ -59,6 +59,7 @@ import {
   buildSwayFocusCommand,
   buildVerdicts,
   collectNodes,
+  createRestoreTracker,
   fieldsProblem,
   flatTree,
   focusedStop,
@@ -729,6 +730,8 @@ try {
       })
 
   let currentId = ''
+  // The restores armed by the current scenario's steps (`createRestoreTracker`).
+  const restores = createRestoreTracker()
   const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
       // `unless: '<label>'` skips the step when a node with that name is already in the tree (a row that opens itself
@@ -814,6 +817,7 @@ try {
                 : ui.click(step.click, { timeoutMs }),
             { scroll: scrollViewport(windowName), sleep }
           )
+          restores.landed(step)
         } catch (error) {
           if (!step.opt) throw error
         }
@@ -1043,6 +1047,7 @@ try {
               }
               currentWindow = null
               await runSteps(scenario.close ?? [{ key: 'Escape' }])
+              restores.closed()
               await ui.press('Escape').catch(() => {})
               await sleep(400)
             }
@@ -1053,6 +1058,18 @@ try {
             // Always runs, even when a step threw: put back anything the scenario switched off
             // (for example the Notes window's capture protection).
             currentWindow = null
+            // A look that threw after a step with a `restore` landed skipped its `close`: from the
+            // scenario's tab, as a look starts, undo what is still armed (P607's banner order).
+            const restore = restores.take()
+            if (restore.length > 0) {
+              await ui.press('Escape').catch(() => {})
+              await command('open-tab', scenario.open ?? { tab: 'studio' })
+              await sleep(1500)
+              await closeDock()
+              await command('ui-scroll', { dy: -100000 }).catch(() => {})
+              await sleep(300)
+              await runSteps(restore)
+            }
             if (scenario.finally?.length) await runSteps(scenario.finally)
           }
         )

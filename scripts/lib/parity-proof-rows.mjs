@@ -158,13 +158,21 @@ export const ALL_SCENARIOS = [
     close: [{ cmd: ['preview-toggle-open'] }]
   },
   // P607: the banner at the front, so "Send to back" is the enabled one and "Bring to front" is disabled.
-  // Restore it in `close` so every look starts from the back and a missed click is never hidden by `opt`.
+  // Restore it in `close` so every look starts from the back and a missed click is never hidden by `opt`. A look
+  // that throws after "Bring to front" landed skips `close`, so the step's `restore` sends the banner back in the
+  // scenario's cleanup (only then, `createRestoreTracker`): later states such as `sc-src-banner` start from the back.
   {
     id: 'sc-banner-front',
     open: sceneTab,
     steps: [
       { click: { name: 'Select banner-lower-third' } },
-      { click: { name: 'Bring to front' } }
+      {
+        click: { name: 'Bring to front' },
+        restore: [
+          { click: { name: 'Select banner-lower-third' }, opt: true },
+          { click: { name: 'Send to back' }, opt: true }
+        ]
+      }
     ],
     close: [{ click: { name: 'Send to back' }, opt: true }]
   },

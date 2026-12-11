@@ -6945,6 +6945,9 @@ async fn run_synthetic_compositor_loop(
     params: CompositorRenderLoopParams,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    // #2786: on Windows the frame clock below wakes on the 15.6 ms system
+    // tick unless this run holds a finer period (`timer_resolution`).
+    let _frame_clock = crate::timer_resolution::FrameClockResolution::acquire();
     let CompositorRenderLoopParams {
         run_id,
         health_event_sequence,

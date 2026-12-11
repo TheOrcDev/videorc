@@ -25,6 +25,28 @@ export async function runWithCleanup(body, cleanup) {
   return outcome
 }
 
+// A click step that changes the app for its state can name how to put it back (`restore`), for a look that throws
+// after the click landed: its `close` never runs, so the change would stay for every later state (P607: "Bring to
+// front" left the banner in front for `sc-src-banner`). The tracker arms a step's restore once its click landed and
+// drops it once the scenario's `close` ran; the scenario's cleanup runs only what is still armed (`take`), so a restore
+// never runs after `close` already did it, and a step that landed twice is restored once.
+export function createRestoreTracker() {
+  const armed = new Map()
+  return {
+    landed(step) {
+      if (step?.restore?.length) armed.set(step, step.restore)
+    },
+    closed() {
+      armed.clear()
+    },
+    take() {
+      const steps = [...armed.values()].flat()
+      armed.clear()
+      return steps
+    }
+  }
+}
+
 // One `cmd` step. `optional` (a restore step in a scenario's `finally`) skips a failure: finding
 // nothing to restore, such as a window already closed, is not a failure. Any other step still throws.
 // `detach` sends the command and goes on without its answer (a press whose work is held on purpose,

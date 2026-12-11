@@ -290,6 +290,7 @@ mod test_alloc;
 #[cfg(test)]
 mod test_temp_dir;
 mod thumbnails;
+mod timer_resolution;
 mod transcript;
 mod twitch;
 mod twitch_chat;
