@@ -3,7 +3,9 @@
 use gpui::{AnyElement, Context, Role, SharedString, Window, div, prelude::*, px};
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::plan;
-use videorc_app_core::livestream::ready::{self, ReadyInput, ReadyRow, ReadyView, RowState};
+use videorc_app_core::livestream::ready::{
+    self, LiveInput, ReadyInput, ReadyRow, ReadyView, RowState,
+};
 use videorc_app_core::livestream::targets;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::health_page;
@@ -36,6 +38,17 @@ impl DestinationsPanel {
             .get("recordEnabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        // `liveOutputActive` (`isSessionActive && streamEnabled`): on air,
+        // the check row becomes the stream's, quiet while healthy (P772).
+        let telemetry = self.studio.telemetry_now();
+        let no_stats = serde_json::Value::Null;
+        let live = (snapshot.session.is_session_active() && stream_enabled).then(|| LiveInput {
+            stats: telemetry.diagnostics.as_ref().unwrap_or(&no_stats),
+            stream_health: telemetry.stream_health.as_ref(),
+            stream_targets: &telemetry.stream_targets,
+            drops: telemetry.recent_drops(std::time::Instant::now()),
+            now: chrono::Utc::now(),
+        });
         ready::ready_view(&ReadyInput {
             targets: &targets,
             platforms: &platforms,
@@ -48,7 +61,7 @@ impl DestinationsPanel {
             profile_blocking: None,
             captions: ready::captions_input(capture, health_page::current_platform()),
             recording_matches_stream: false,
-            live: None,
+            live,
             cloud: None,
         })
     }
