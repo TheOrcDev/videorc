@@ -252,11 +252,13 @@ fn facts_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
 }
 
 /// The status hint under the body: `text-xs text-foreground`.
-fn hint_line(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
+/// A row's hint line. Its own a11y id: the Screen and Camera rows can show the
+/// same hint in one section, and two `text:{words}` nodes there would clash.
+fn hint_line(t: &Theme, id: SharedString, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .type_scale(text::META)
         .text_color(hsla(t.foreground))
-        .child(static_text(words))
+        .child(static_text_with_id(id, words))
 }
 
 /// The Synthetic and Low-light rows in a body: an `text-xs font-medium`
@@ -1446,7 +1448,11 @@ impl SourcesPanel {
             ));
         }
         if let Some(hint) = video.status.as_ref().and_then(|s| s.hint.as_ref()) {
-            body = body.child(hint_line(t, hint.clone()));
+            body = body.child(hint_line(
+                t,
+                SharedString::from(format!("{picker_id}-hint")),
+                hint.clone(),
+            ));
         }
         div()
             .flex()
