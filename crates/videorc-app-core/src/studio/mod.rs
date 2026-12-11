@@ -259,7 +259,7 @@ const NOTICE_CHANNEL_CAPACITY: usize = 64;
 /// The events the Studio reads: the include list for its client socket
 /// (`backend.ready` always arrives, before any filter). The other areas add
 /// theirs as they land (S1.6b to S1.6e).
-pub const STUDIO_EVENTS: [&str; 54] = [
+pub const STUDIO_EVENTS: [&str; 55] = [
     crate::client::names::RECORDING_STATUS,
     crate::client::names::SCENE_CHANGED,
     crate::client::names::DEVICES_CHANGED,
@@ -339,6 +339,8 @@ pub const STUDIO_EVENTS: [&str; 54] = [
     // Plan 209 S6: agents enabled/disabled state and activity (`rename_recording`).
     crate::client::names::AGENTS_STATUS,
     crate::client::names::AGENTS_ACTIVITY,
+    // The SRT Camera's signal, for the Go Live ask (`srt_input`).
+    srt_input::CHANGED_EVENT,
 ];
 
 /// `agents.stop`, the Session line's Stop.
