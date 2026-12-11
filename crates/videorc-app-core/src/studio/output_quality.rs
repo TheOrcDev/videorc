@@ -279,6 +279,17 @@ pub fn separate_source_supported(platform: &str) -> bool {
     matches!(platform, "darwin" | "win32")
 }
 
+/// Plan 200 D4: the performance check counts the separate files' encoders
+/// when the next take would write them, on every platform that writes them
+/// (macOS and Windows, #1631).
+pub fn performance_check_separate_files(
+    platform: &str,
+    record_enabled: bool,
+    separate_enabled: bool,
+) -> bool {
+    separate_source_supported(platform) && record_enabled && separate_enabled
+}
+
 /// `separateSourceRecordingsIneligibilityCopy('unsupported-platform')`.
 pub const SEPARATE_SOURCE_UNSUPPORTED: &str =
     "Works on Mac and Windows only for now. On this computer every recording is the Combined file.";
@@ -319,6 +330,25 @@ pub fn separate_source_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_check_counts_separate_files_on_mac_and_windows() {
+        for platform in ["darwin", "win32"] {
+            assert!(
+                performance_check_separate_files(platform, true, true),
+                "{platform}"
+            );
+            assert!(
+                !performance_check_separate_files(platform, false, true),
+                "{platform}"
+            );
+            assert!(
+                !performance_check_separate_files(platform, true, false),
+                "{platform}"
+            );
+        }
+        assert!(!performance_check_separate_files("linux", true, true));
+    }
 
     #[test]
     fn separate_source_recordings_show_off_and_locked_on_linux() {
