@@ -1,5 +1,5 @@
-// Windows parity proof for the lines that play a sound out loud: the Studio's pad keys 1–9 (P343) and the Sounds
-// page's row preview (P1310), plus the row's "How {name} plays" select (P1311) the hold case needs.
+// Windows parity proof for the lines that play a sound out loud: the Studio's pad keys 1–9 (P343), the Sounds page's
+// row preview (P1310), the row's "How {name} plays" select (P1311) the hold case needs, and the join chime (P396).
 //
 //   VIDEORC_CAPTION_CONTRACT_TEST=1 pnpm proof:parity --build target/debug --area sound-speakers \
 //     --scenarios scripts/lib/parity-proof-sound-speakers.mjs --rows scripts/lib/parity-proof-sound-speakers.mjs
@@ -16,6 +16,7 @@ const SOUNDS = { tab: 'sounds' }
 const LOWER = { scroll: { dy: 900 }, wait: 300 }
 const RESET_SEED = { cmd: ['studio-soundboard-parity-seed', { reset: true }], wait: 400 }
 const once = (step) => ({ ...step, firstLook: true })
+const RING = ['backend-debug-rpc', { method: 'test.joinChime.ring', params: {}, timeoutMs: 10000 }]
 const setMode = (sound, option) => [
   { click: { name: `How ${sound} plays` }, wait: 400 },
   { click: { name: option }, wait: 600 }
@@ -67,6 +68,20 @@ export const SCENARIOS = [
       once({ check: { disabled: ['Stop all'], timeoutMs: 1000 } }),
       once({ cmd: ['open-tab', SOUNDS], wait: 1500 }),
       ...setMode('Applause', 'Play once').map(once)
+    ],
+    close: []
+  },
+  // P396: "Ada wants to join" rings the host's computer once per burst. The backend rings it from its own poll of the
+  // room's guests, which a proof can't reach, so the debug-only `test.joinChime.ring` rings it the same way
+  // (`join_chime::ring`) and answers whether it played: a ring, a second inside the 2 s burst that stays quiet, and
+  // a third after it. Two chimes play. No row: the chime has no node, and the scenario's checks are the proof.
+  {
+    id: 'speaker-join-chime',
+    open: STUDIO,
+    steps: [
+      once({ check: { cmd: RING, fields: { played: true }, timeoutMs: 0 } }),
+      once({ check: { cmd: RING, fields: { played: false }, timeoutMs: 0 }, wait: 2300 }),
+      once({ check: { cmd: RING, fields: { played: true }, timeoutMs: 0 }, wait: 1000 })
     ],
     close: []
   }

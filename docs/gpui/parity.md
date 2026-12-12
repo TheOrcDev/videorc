@@ -1373,13 +1373,15 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   play out loud). Each press is a `firstLook` step, so a sound plays once a run, not once a look. Key 9 plays "Ding"
   (the pad reads "Stop Ding") and a second 9 stops it; the Sounds row's "Play Ding" previews it and its Stop ends it.
   While held: "Applause" (5 s) set to While held on its row, key 2 held ("Stop all" enabled) and let go, and "Stop all"
-  is disabled again within a second.
+  is disabled again within a second. The join chime (P396): the debug-only `test.joinChime.ring` rings it as the
+  backend's poll of the room's guests does (`join_chime::ring`), and it played, stayed quiet inside the 2 s burst,
+  and played again after it. The chime has no node, so the scenario's checks are its proof.
 - **Added**: `ui-key {release: true}` sends the key up. A `ui-key` press is a key down only (GPUI's
   `dispatch_keystroke`), so a While held pad was never let go under the driver. The proof checks take `enabled` and
   `disabled` lists.
 - **Changed**: the Studio soundboard sends its `sounds.*` requests one at a time in press order (Electron's single
   socket does). They went out from separate tasks, so a key up's `sounds.stop` could overtake its `sounds.press`.
-- **Ticked**: P343, P1310, P1311.
+- **Ticked**: P343, P1310, P1311, P396.
 
 ## Counts
 
@@ -1918,7 +1920,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P395 | Room controller (no UI) | Runs room, hands value to cloud context | `renderer/components/studio/talk-show-room-host.tsx:31` | [x] | [ ] | [x] |
-| P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [ ] | [x] |
+| P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [x] | [x] |
 | P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [ ] | [x] |
 | P398 | Scripted room hook | Smoke-test scripted room *(dev builds only)* | `renderer/components/studio/talk-show-room-host.tsx:55` | dev | dev | dev |
 | P399 | Videorc Camera retire | Room program camera ends with room *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/talk-show-room-host.tsx:89` | [x] | n/a | [x] |
