@@ -1411,6 +1411,14 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   proxy answers a fake job) and the row's menu then offers "Cancel cleanup · 40%". The list is the proxy's fake
   recording, so no file is read or cleaned. Changed: the account's web pages (Premium, Manage subscription) go through
   the debug URL capture like every other link; they opened a real browser under the proof. Ticked.
+- **Sidekick → Voice (P1212-P1217)**: `scripts/lib/parity-proof-sidekick-voice.mjs`, PASS 14/14 with the backend proxy
+  (signed in, Premium, Sidekick Live from launch answers). Sidekick Live off is the proxy's answer to the settings read
+  the page makes on `cohost.settings.changed`; the paused lines a pushed `cohost.state`; the Remove messages rows the
+  destinations seed's accounts (YouTube without its moderation scope, Kick with it). Go to Overview opens Overview; the
+  wake-word switch and "5-second countdown" are pressed and their writes answered by the proxy, then put back.
+  Reconnect is never pressed (YouTube's does nothing yet in GPUI: its consent has no home). Changed: the page's own
+  sentences are text nodes (the paused lines, each command's phrases, the Commands and Remove messages descriptions,
+  the no-account line, and every Sidekick `field_text_xs` description); they were drawn but not in the tree. Ticked.
 
 ## Counts
 
@@ -3133,12 +3141,12 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1212 | Off alert "Turn on Sidekick Live to use voice commands." + "Go to Overview" | Points to the Overview switch | `renderer/components/buddy-voice-commands.tsx:120` | [x] | [ ] | [x] |
-| P1213 | Paused lines | Say why commands are paused | `renderer/components/buddy-voice-commands.tsx:131` | [x] | [ ] | [x] |
-| P1214 | Section "Commands": "What you can say" list | Lists the voice commands | `renderer/components/buddy-voice-commands.tsx:145` | [x] | [ ] | [x] |
-| P1215 | "Commands need “Sidekick” first" switch | Requires the wake word | `renderer/components/buddy-voice-commands.tsx:171` | [x] | [ ] | [x] |
-| P1216 | "Before Sidekick removes a comment" (Confirm first / 5-second countdown) | Sets the removal confirmation | `renderer/components/buddy-voice-commands.tsx:183` | [x] | [ ] | [x] |
-| P1217 | Section "Remove messages": per-platform rows + fix button (tooltip) | Reconnects accounts so Sidekick can remove messages | `renderer/components/buddy-voice-commands.tsx:203` | [x] | [ ] | [x] |
+| P1212 | Off alert "Turn on Sidekick Live to use voice commands." + "Go to Overview" | Points to the Overview switch | `renderer/components/buddy-voice-commands.tsx:120` | [x] | [x] | [x] |
+| P1213 | Paused lines | Say why commands are paused | `renderer/components/buddy-voice-commands.tsx:131` | [x] | [x] | [x] |
+| P1214 | Section "Commands": "What you can say" list | Lists the voice commands | `renderer/components/buddy-voice-commands.tsx:145` | [x] | [x] | [x] |
+| P1215 | "Commands need “Sidekick” first" switch | Requires the wake word | `renderer/components/buddy-voice-commands.tsx:171` | [x] | [x] | [x] |
+| P1216 | "Before Sidekick removes a comment" (Confirm first / 5-second countdown) | Sets the removal confirmation | `renderer/components/buddy-voice-commands.tsx:183` | [x] | [x] | [x] |
+| P1217 | Section "Remove messages": per-platform rows + fix button (tooltip) | Reconnects accounts so Sidekick can remove messages | `renderer/components/buddy-voice-commands.tsx:203` | [x] | [x] | [x] |
 
 ### Sidekick → Reports (buddy-report-card.tsx)
 
