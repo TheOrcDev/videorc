@@ -884,6 +884,14 @@ try {
               : ui.type(step.type.selector, step.type.text),
           { scroll: scrollViewport(windowName), sleep }
         )
+      } else if (step.run) {
+        // `run: async ({ command, sleep }) => …`: a step whose command needs an answer read at run time (a fixture
+        // tone into the session that is recording, by its id). It throws to fail the state, unless `optional`.
+        try {
+          await step.run({ command, sleep })
+        } catch (error) {
+          if (!step.optional) throw error
+        }
       } else if (step.cmd) await runCommandStep(step, command)
       else if (step.mitm || step.mitmClear || step.event) {
         if (!mitm) throw new Error('A backend override or event step needs --mitm.')

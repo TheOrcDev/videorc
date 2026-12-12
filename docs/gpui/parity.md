@@ -1383,6 +1383,27 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   socket does). They went out from separate tasks, so a key up's `sounds.stop` could overtake its `sounds.press`.
 - **Ticked**: P343, P1310, P1311, P396.
 
+## Windows Sources audio and the Sounds page (2026-12-12, #2786)
+
+- **Proof**: silent, run overnight with no sound played. `scripts/lib/parity-proof-sources-audio.mjs` PASS 30/33, and
+  its three misses PASS 3/3 in a second run; `scripts/lib/parity-proof-sounds-page.mjs` PASS 15/17, and its two misses
+  PASS 2/2 after the fix below; `scripts/lib/parity-proof-sounds-load.mjs` PASS 1/1 (held) and 3/3 (failed, then
+  Retry). The microphone is the debug build's synthetic one, and its level (P434) is the backend's fixture tone
+  written into a recording's bus, never to a speaker. No row's Play is pressed: Hear sounds yourself is switched with
+  nothing playing, and Ding is removed and restored, its key set to None and back, its volume dragged, its rename
+  opened and cancelled. The missing microphone (P430 "Not found", P436's idle line) is a DirectShow id no device has,
+  written to the settings, in a run with the real-device opt-in. The loading and failed reads (P1318) are the backend
+  proxy's answers from launch, since a read again keeps the board on screen. P1308's "Choosing sounds…" (the file
+  picker open) was not driven; its "Import sounds…" was.
+- **Changed**: the Sources strips' More buttons are named "More microphone settings" and "More System audio
+  settings", open or shut, as Electron's `moreLabel` (they read "More" and "Less"). A Sounds row's key, play mode,
+  volume and rename read the board again once `sounds.update` lands: the row kept its old key ("9" after None) until
+  another change reloaded the board, and a rename read the board before it landed.
+- **Added**: proof steps take `run: async ({ command, sleep }) => …` for a command that needs an answer read at run
+  time. The debug-only `studio-soundboard-parity-seed {pageOffline}` shows the Sounds page offline over a connected
+  backend, and reads the board again when it turns back off, as a reconnect does.
+- **Ticked**: P426, P427, P429-P438, P441-P444, P446-P451, P1307-P1309, P1312-P1318.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1975,31 +1996,31 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P426 | "Audio" section description | After gain; or room-mic processing text | `renderer/components/sources/sources-audio-mixer.tsx:235` | [x] | [ ] | [x] |
-| P427 | "Room microphone" alert | Processing detail for room mic | `renderer/components/sources/sources-audio-mixer.tsx:242` | [x] | [ ] | [x] |
-| P429 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/sources/sources-audio-mixer.tsx:148` | [x] | [ ] | [x] |
-| P430 | "Microphone" status chip | Muted/silent/takeover/switching state | `renderer/components/sources/sources-audio-mixer.tsx:312` | [x] | [ ] | [x] |
-| P431 | "Mute microphone" toggle | Mutes mic; shortcut tooltip | `renderer/components/sources/sources-audio-mixer.tsx:445` | [x] | [ ] | [x] |
-| P432 | Microphone picker ("Off") | Switches microphone live | `renderer/components/sources/sources-audio-mixer.tsx:289` | [x] | [ ] | [x] |
-| P433 | "No microphone selected." | Empty mic fact | `renderer/components/sources/sources-audio-mixer.tsx:515` | [x] | [ ] | [x] |
-| P434 | "Microphone level" meter | Live mic level | `renderer/components/sources/sources-audio-mixer.tsx:518` | [x] | [ ] | [x] |
-| P435 | Mic "Gain" fader | −24…+24 dB, reset 0 | `renderer/components/audio/gain-faders.tsx:42` | [x] | [ ] | [x] |
-| P436 | Level unavailable lines | Why mic level missing | `renderer/components/sources/sources-audio-mixer.tsx:521` | [x] | [ ] | [x] |
-| P437 | "Noise reduction" switch | RNNoise on/off; needs a mic | `renderer/components/sources/sources-audio-mixer.tsx:533` | [x] | [ ] | [x] |
-| P438 | More: "Microphone sync" slider (reset, input) | Offset voice ± ms vs video | `renderer/components/sources/sources-audio-mixer.tsx:469` | [x] | [ ] | [x] |
+| P426 | "Audio" section description | After gain; or room-mic processing text | `renderer/components/sources/sources-audio-mixer.tsx:235` | [x] | [x] | [x] |
+| P427 | "Room microphone" alert | Processing detail for room mic | `renderer/components/sources/sources-audio-mixer.tsx:242` | [x] | [x] | [x] |
+| P429 | ⌘/Ctrl+↑/↓ | Moves focus between channel strips | `renderer/components/sources/sources-audio-mixer.tsx:148` | [x] | [x] | [x] |
+| P430 | "Microphone" status chip | Muted/silent/takeover/switching state | `renderer/components/sources/sources-audio-mixer.tsx:312` | [x] | [x] | [x] |
+| P431 | "Mute microphone" toggle | Mutes mic; shortcut tooltip | `renderer/components/sources/sources-audio-mixer.tsx:445` | [x] | [x] | [x] |
+| P432 | Microphone picker ("Off") | Switches microphone live | `renderer/components/sources/sources-audio-mixer.tsx:289` | [x] | [x] | [x] |
+| P433 | "No microphone selected." | Empty mic fact | `renderer/components/sources/sources-audio-mixer.tsx:515` | [x] | [x] | [x] |
+| P434 | "Microphone level" meter | Live mic level | `renderer/components/sources/sources-audio-mixer.tsx:518` | [x] | [x] | [x] |
+| P435 | Mic "Gain" fader | −24…+24 dB, reset 0 | `renderer/components/audio/gain-faders.tsx:42` | [x] | [x] | [x] |
+| P436 | Level unavailable lines | Why mic level missing | `renderer/components/sources/sources-audio-mixer.tsx:521` | [x] | [x] | [x] |
+| P437 | "Noise reduction" switch | RNNoise on/off; needs a mic | `renderer/components/sources/sources-audio-mixer.tsx:533` | [x] | [x] | [x] |
+| P438 | More: "Microphone sync" slider (reset, input) | Offset voice ± ms vs video | `renderer/components/sources/sources-audio-mixer.tsx:469` | [x] | [x] | [x] |
 | P439 | More: "Keep microphone ready" switch | Warm mic while Studio visible *(macOS only (CoreAudio ids, :269))* | `renderer/components/sources/sources-audio-mixer.tsx:493` | [x] | n/a | n/a |
 | P440 | More: "Calibrate" (Stimulus, "Import JSON…", "Apply") | A/V sync measurement import *(dev builds only (:256))* | `renderer/components/sources/sources-audio-mixer.tsx:624` | dev | dev | dev |
-| P441 | "System audio" row | "Everything your Mac/PC plays, except Videorc." *(macOS; hidden Linux/older Windows (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable there, so the row is hidden)* | `renderer/components/sources/sources-audio-mixer.tsx:813` | [x] | [ ] | n/a |
-| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [ ] | n/a |
-| P443 | System audio meter / idle line | Level while bus runs *(as above)* *(Linux: n/a, hidden with the System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:816` | [x] | [ ] | n/a |
-| P444 | System audio "Gain" fader | Gain with reset *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [ ] | n/a |
+| P441 | "System audio" row | "Everything your Mac/PC plays, except Videorc." *(macOS; hidden Linux/older Windows (apps/desktop/src/renderer/src/lib/system-audio.ts:34))* *(Linux: n/a, the backend lists system audio as unavailable there, so the row is hidden)* | `renderer/components/sources/sources-audio-mixer.tsx:813` | [x] | [x] | n/a |
+| P442 | "System audio" switch | Toggles capture; shortcut tooltip *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:763` | [x] | [x] | n/a |
+| P443 | System audio meter / idle line | Level while bus runs *(as above)* *(Linux: n/a, hidden with the System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:816` | [x] | [x] | n/a |
+| P444 | System audio "Gain" fader | Gain with reset *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/audio/gain-faders.tsx:82` | [x] | [x] | n/a |
 | P445 | Issue alert + "Open Permissions" | Unavailable: opens Settings → Permissions *(macOS only)* | `renderer/components/sources/sources-audio-mixer.tsx:748` | [x] | n/a | n/a |
-| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [ ] | n/a |
-| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [ ] | n/a |
-| P448 | More: tips list | Tab capture, headphones; volume note *(volume bullet macOS only (:801))* *(Linux: n/a, inside the hidden System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:795` | [x] | [ ] | n/a |
-| P449 | "Sounds" row meter / "Level shows while recording or live." | Soundboard mix level | `renderer/components/sources/sources-audio-mixer.tsx:919` | [x] | [ ] | [x] |
-| P450 | "Level" fader ("Sounds level") | Trims all sounds; saves on release | `renderer/components/sources/sources-audio-mixer.tsx:928` | [x] | [ ] | [x] |
-| P451 | "Hear sounds yourself" switch | Local monitor of sounds | `renderer/components/sources/sources-audio-mixer.tsx:959` | [x] | [ ] | [x] |
+| P446 | Issue alert + "Resume" | Echo pause resume *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:752` | [x] | [x] | n/a |
+| P447 | More: "Pause if your stream echoes back" | Echo guard switch *(as above)* *(Linux: n/a, the backend lists system audio as unavailable on Linux (videorc-backend devices.rs, UnsupportedPlatform), so the row is hidden in both apps)* | `renderer/components/sources/sources-audio-mixer.tsx:783` | [x] | [x] | n/a |
+| P448 | More: tips list | Tab capture, headphones; volume note *(volume bullet macOS only (:801))* *(Linux: n/a, inside the hidden System audio row)* | `renderer/components/sources/sources-audio-mixer.tsx:795` | [x] | [x] | n/a |
+| P449 | "Sounds" row meter / "Level shows while recording or live." | Soundboard mix level | `renderer/components/sources/sources-audio-mixer.tsx:919` | [x] | [x] | [x] |
+| P450 | "Level" fader ("Sounds level") | Trims all sounds; saves on release | `renderer/components/sources/sources-audio-mixer.tsx:928` | [x] | [x] | [x] |
+| P451 | "Hear sounds yourself" switch | Local monitor of sounds | `renderer/components/sources/sources-audio-mixer.tsx:959` | [x] | [x] | [x] |
 
 
 ## Scene ⌘3, Captions ⌘4 and Output ⌘5
@@ -3224,18 +3245,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1307 | Page key ⇧⌘S + header "Sounds" | Opens the Sounds page | `renderer/components/tabs/sounds-tab.tsx:15` | [x] | [ ] | [x] |
-| P1308 | "Import sounds…" / "Choosing sounds…" | Imports audio files | `renderer/components/sounds-section.tsx:90` | [x] | [ ] | [x] |
-| P1309 | Offline alert | Backend offline | `renderer/components/sounds-section.tsx:115` | [x] | [ ] | [x] |
+| P1307 | Page key ⇧⌘S + header "Sounds" | Opens the Sounds page | `renderer/components/tabs/sounds-tab.tsx:15` | [x] | [x] | [x] |
+| P1308 | "Import sounds…" / "Choosing sounds…" | Imports audio files | `renderer/components/sounds-section.tsx:90` | [x] | [x] | [x] |
+| P1309 | Offline alert | Backend offline | `renderer/components/sounds-section.tsx:115` | [x] | [x] | [x] |
 | P1310 | Row "Play/Stop {name}" | Previews the sound | `renderer/components/sounds-section.tsx:242` | [x] | [x] | [x] |
 | P1311 | "How {name} plays" select (Play once / Play/stop / Loop / While held) | Sets the pad's play mode | `renderer/components/sounds-section.tsx:262` | [x] | [x] | [x] |
-| P1312 | "{name} volume" fader | Sets this sound's volume | `renderer/components/sounds-section.tsx:277` | [x] | [ ] | [x] |
-| P1313 | "{name} key" select (None, 1–9) | Assigns a pad hotkey | `renderer/components/sounds-section.tsx:314` | [x] | [ ] | [x] |
-| P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [ ] | [x] |
-| P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [ ] | [x] |
-| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [ ] | [x] |
-| P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [ ] | [x] |
-| P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [ ] | [x] |
+| P1312 | "{name} volume" fader | Sets this sound's volume | `renderer/components/sounds-section.tsx:277` | [x] | [x] | [x] |
+| P1313 | "{name} key" select (None, 1–9) | Assigns a pad hotkey | `renderer/components/sounds-section.tsx:314` | [x] | [x] | [x] |
+| P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [x] | [x] |
+| P1315 | Dialog "Rename sound" ("Name", "Cancel" / "Save") | Renames a sound | `renderer/components/sounds-section.tsx:352` | [x] | [x] | [x] |
+| P1316 | Empty "No sounds yet" + import | Shown with no sounds | `renderer/components/sounds-section.tsx:142` | [x] | [x] | [x] |
+| P1317 | "Restore starter sounds" | Re-adds the bundled sounds | `renderer/components/sounds-section.tsx:149` | [x] | [x] | [x] |
+| P1318 | Loading / "Couldn't load sounds" + "Retry" | Load states | `renderer/components/sounds-load-state.tsx:72` | [x] | [x] | [x] |
 
 ### Library page (⌘0): Local (tabs/library-tab.tsx, session-poster.tsx)
 

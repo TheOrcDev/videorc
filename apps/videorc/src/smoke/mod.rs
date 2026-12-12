@@ -129,6 +129,10 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only (`studio-soundboard-parity-seed` `pageOffline`): the
+    /// Sounds page reads as offline (P1309).
+    #[cfg(debug_assertions)]
+    fn sounds_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String>;
     /// `main-window-state`: live main-window visibility, page, and aux windows.
     fn main_window_state(&self, cx: &mut App) -> Result<Value, String>;
     /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
@@ -382,6 +386,21 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| {
+                        // `pageOffline` is the Sounds page's, alone in its call.
+                        if let Some(offline) = params.get("pageOffline") {
+                            let offline = offline.as_bool().ok_or(
+                                "studio-soundboard-parity-seed: pageOffline is true or false.",
+                            )?;
+                            if params.len() > 1 {
+                                return Err(
+                                    "studio-soundboard-parity-seed: pageOffline goes alone."
+                                        .to_string(),
+                                );
+                            }
+                            shell(cx)?.sounds_page_offline(offline, cx)?;
+                            cx.refresh_windows();
+                            return Ok(serde_json::json!({ "pageOffline": offline }));
+                        }
                         let soundboard = crate::screens::studio::soundboard::shared(cx)
                             .ok_or("studio-soundboard-parity-seed: soundboard is not mounted.")?;
                         let result = soundboard

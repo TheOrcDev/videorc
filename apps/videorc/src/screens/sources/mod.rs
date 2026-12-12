@@ -385,8 +385,11 @@ fn mute_button(
         .on_change(move |_, event, window, cx| on_click(event, window, cx))
 }
 
+/// A strip's More toggle. Its name stays the same open or shut, as
+/// Electron's `aria-label={moreLabel}` (P438, P447); the tooltip says which.
 fn more_button(
     id: impl Into<gpui::ElementId>,
+    label: &'static str,
     open: bool,
     t: &videorc_kit::tokens::Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -394,7 +397,7 @@ fn more_button(
     Button::new(id)
         .size(ButtonSize::IconXs)
         .variant(ButtonVariant::Ghost)
-        .accessibility_label(if open { "Less" } else { "More" })
+        .accessibility_label(label)
         .tooltip(if open {
             "Less settings"
         } else {
@@ -1490,9 +1493,15 @@ impl SourcesPanel {
             entity.update(cx, |panel, _| panel.mute_toggle());
         }));
         let entity = cx.entity();
-        row = row.child(more_button("more-mic", more, t, move |_, _, cx| {
-            entity.update(cx, |panel, cx| panel.toggle_more("mic", cx));
-        }));
+        row = row.child(more_button(
+            "more-mic",
+            audio_copy::MORE_MICROPHONE,
+            more,
+            t,
+            move |_, _, cx| {
+                entity.update(cx, |panel, cx| panel.toggle_more("mic", cx));
+            },
+        ));
 
         let mut body = item_body().child(self.render_picker(
             "mic-picker",
@@ -1694,9 +1703,15 @@ impl SourcesPanel {
                 }),
         );
         let entity = cx.entity();
-        row = row.child(more_button("more-system", more, t, move |_, _, cx| {
-            entity.update(cx, |panel, cx| panel.toggle_more("system", cx));
-        }));
+        row = row.child(more_button(
+            "more-system",
+            audio_copy::MORE_SYSTEM_AUDIO,
+            more,
+            t,
+            move |_, _, cx| {
+                entity.update(cx, |panel, cx| panel.toggle_more("system", cx));
+            },
+        ));
 
         let mut body = item_body().child(facts_line(t, system.facts.clone()));
         if system.row.show_level {
