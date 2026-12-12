@@ -104,6 +104,13 @@ const PRESENT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// surface is created at a default size and resized when they do.
 const FIRST_BOUNDS_WAIT: Duration = Duration::from_secs(2);
 const SURFACE_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// #3016 follow-up: a recreated surface holds presentation until the Studio's
+/// scene commits, but not forever. A commit that keeps failing (not a session
+/// holding the scene, which presents at once) stops holding after this: six
+/// [`SURFACE_RETRY_DELAY`] retries, a few reload cycles
+/// ([`SCENE_RELOAD_DELAY`]). The backend's frames then show while the commit
+/// keeps retrying, so a recreated native preview never stays blank.
+const STARTUP_SCENE_HOLD_LIMIT: Duration = Duration::from_millis(1500);
 /// The ring is allocated when the first CPU frame is published.
 const FIRST_CPU_RING_POLL: Duration = Duration::from_millis(50);
 const COMMIT_WINDOW: usize = 240;
@@ -2125,6 +2132,11 @@ struct SurfaceStartup {
     scene_due: Option<tokio::time::Instant>,
     session_owns_scene: bool,
     ring: Option<(RingRequest, tokio::time::Instant)>,
+    /// When the scene's hold on presentation ends even without a commit
+    /// ([`STARTUP_SCENE_HOLD_LIMIT`] after the surface was created).
+    hold_until: Option<tokio::time::Instant>,
+    /// The hold ran out: frames present while the scene keeps retrying.
+    hold_lapsed: bool,
 }
 
 enum StartupScene {
@@ -2139,8 +2151,28 @@ impl SurfaceStartup {
         Self {
             scene_due: scene_pending.then_some(now),
             ring: has_cpu.then_some((RingRequest::Open, now)),
+            hold_until: scene_pending.then_some(now + STARTUP_SCENE_HOLD_LIMIT),
             ..Self::default()
         }
+    }
+
+    /// The hold's deadline while it still keeps frames back.
+    fn hold_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.can_present() {
+            None
+        } else {
+            self.hold_until
+        }
+    }
+
+    /// Ends the hold once its deadline has passed at `now`. True the one time
+    /// it ends, so the caller logs it once.
+    fn lapse_hold(&mut self, now: tokio::time::Instant) -> bool {
+        let due = self.hold_deadline().is_some_and(|deadline| now >= deadline);
+        if due {
+            self.hold_lapsed = true;
+        }
+        due
     }
 
     fn scene_result(&mut self, result: StartupScene, retry_delay: Duration) {
@@ -2164,8 +2196,9 @@ impl SurfaceStartup {
 
     fn can_present(&self) -> bool {
         // A session holding the scene can supply its live program while
-        // the Studio's scene waits to be committed.
-        self.scene_due.is_none() || self.session_owns_scene
+        // the Studio's scene waits to be committed. A hold that ran out
+        // presents the backend's frames while the commit retries.
+        self.scene_due.is_none() || self.session_owns_scene || self.hold_lapsed
     }
 
     fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
@@ -2386,6 +2419,7 @@ async fn session_body(
         }
         let scene_due = policy.due;
         let scene_startup_due = startup.scene_due;
+        let hold_deadline = startup.hold_deadline();
         let ring_startup = startup.ring_request();
         let can_present = surface_up && startup.can_present();
         let bounds_due = surface_up
@@ -2426,6 +2460,17 @@ async fn session_body(
                     pending = frames.borrow().clone();
                 }
                 startup.scene_result(outcome, retry_delay);
+            }
+            _ = tokio::time::sleep_until(hold_deadline.unwrap_or_else(tokio::time::Instant::now)), if surface_up && hold_deadline.is_some() => {
+                if startup.lapse_hold(tokio::time::Instant::now()) {
+                    config.logger.log(Level::Warn, &format!(
+                        "[preview] the scene has not committed to the new surface after {} ms; presenting the backend's frames while the commit keeps retrying",
+                        STARTUP_SCENE_HOLD_LIMIT.as_millis()
+                    ));
+                    if config.frame_source == FrameSource::NativeLease {
+                        pending = frames.borrow().clone();
+                    }
+                }
             }
             _ = tokio::time::sleep_until(ring_startup.map(|(_, due)| due).unwrap_or_else(tokio::time::Instant::now)), if surface_up && ring_startup.is_some() && cpu.is_some() => {
                 let (request, _) = ring_startup.expect("checked");
@@ -3482,6 +3527,62 @@ mod tests {
         startup.scene_result(StartupScene::Ready, Duration::ZERO);
         assert!(startup.can_present());
         assert!(startup.scene_due.is_none());
+    }
+
+    /// #3016 follow-up: a recreated surface whose scene commit keeps failing
+    /// (not superseded) still presents once the hold's deadline passes, on
+    /// every platform, and says so once.
+    #[test]
+    fn a_scene_commit_that_keeps_failing_still_presents_after_the_hold_deadline() {
+        assert!(STARTUP_SCENE_HOLD_LIMIT >= Duration::from_secs(1));
+        assert!(STARTUP_SCENE_HOLD_LIMIT <= Duration::from_secs(2));
+
+        let created_at = tokio::time::Instant::now();
+        let mut startup = SurfaceStartup::start(true, true);
+        let deadline = startup.hold_deadline().expect("a pending scene holds");
+        assert!(deadline >= created_at + STARTUP_SCENE_HOLD_LIMIT);
+
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(!startup.can_present());
+        assert!(startup.ring_request().is_none());
+        assert!(
+            !startup.lapse_hold(deadline - Duration::from_millis(1)),
+            "the hold keeps frames back until its deadline"
+        );
+        assert!(!startup.can_present());
+
+        assert!(
+            startup.lapse_hold(deadline),
+            "the hold ends at its deadline"
+        );
+        assert!(startup.can_present());
+        assert!(
+            matches!(startup.ring_request(), Some((RingRequest::Open, _))),
+            "the ring opens once the hold ends"
+        );
+        assert!(startup.hold_deadline().is_none());
+        assert!(
+            !startup.lapse_hold(deadline + Duration::from_secs(5)),
+            "the hold ends (and is logged) once"
+        );
+
+        // The commit keeps retrying, and keeps failing: frames still present.
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.can_present());
+        assert!(startup.scene_due.is_some(), "the scene is still retried");
+
+        // A scene that commits later ends the retries.
+        startup.scene_result(StartupScene::Ready, Duration::ZERO);
+        assert!(startup.can_present());
+        assert!(startup.scene_due.is_none());
+    }
+
+    #[test]
+    fn a_surface_created_without_a_pending_scene_never_holds() {
+        let startup = SurfaceStartup::start(false, true);
+        assert!(startup.can_present());
+        assert!(startup.hold_deadline().is_none());
+        assert!(SurfaceStartup::default().hold_deadline().is_none());
     }
 
     #[test]

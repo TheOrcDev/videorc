@@ -14067,9 +14067,25 @@ fn composite_straight_alpha_at(
 
 const CPU_PARALLEL_BLIT_PIXELS: usize = 65_536;
 
-/// Bounded, named CPU compositor workers. By default use three quarters of
-/// available cores (up to 12), leaving room for capture, encoding and UI work.
-/// `VIDEORC_CPU_COMPOSITOR_THREADS` can override the count within `1..=16`.
+/// The CPU compositor's default worker count for `cores` available cores.
+///
+/// - Linux (#3016): three quarters of the cores, up to 12, leaving room for
+///   capture, encoding and UI work.
+/// - macOS and Windows: at most 4, as before #3016, so high-core laptops do
+///   not saturate every core into thermal PROCHOT throttling during 60 fps
+///   CPU preview (Windows is on the CPU-frame preview).
+fn default_compositor_cpu_threads(cores: usize, linux: bool) -> usize {
+    if linux {
+        ((cores * 3) / 4).clamp(1, 12)
+    } else {
+        cores.clamp(1, 4)
+    }
+}
+
+/// Bounded, named CPU compositor workers (explicitly named so Linux
+/// `/proc/<pid>/task/*/comm` never blames `videorc-mutation-worker`), sized by
+/// [`default_compositor_cpu_threads`]. `VIDEORC_CPU_COMPOSITOR_THREADS` can
+/// override the count within `1..=16` on every platform.
 fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
@@ -14079,7 +14095,7 @@ fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
             .map_or_else(
                 || {
                     let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-                    ((cores * 3) / 4).clamp(1, 12)
+                    default_compositor_cpu_threads(cores, cfg!(target_os = "linux"))
                 },
                 |threads| threads.clamp(1, 16),
             );
@@ -16086,6 +16102,33 @@ mod tests {
 
     fn fp(camera: Option<u64>, screen: Option<u64>) -> SourceFrameFingerprint {
         SourceFrameFingerprint { camera, screen }
+    }
+
+    /// #3016 follow-up: the 3/4-of-cores pool is Linux's; macOS and Windows
+    /// keep the thermal cap of 4.
+    #[test]
+    fn the_cpu_compositor_pool_is_three_quarters_on_linux_and_four_elsewhere() {
+        for (cores, linux, other) in [
+            (0, 1, 1),
+            (1, 1, 1),
+            (2, 1, 2),
+            (4, 3, 4),
+            (8, 6, 4),
+            (12, 9, 4),
+            (16, 12, 4),
+            (32, 12, 4),
+        ] {
+            assert_eq!(
+                default_compositor_cpu_threads(cores, true),
+                linux,
+                "{cores} cores, Linux"
+            );
+            assert_eq!(
+                default_compositor_cpu_threads(cores, false),
+                other,
+                "{cores} cores, macOS/Windows"
+            );
+        }
     }
 
     fn y_at(bytes: &[u8], width: u32, x: u32, y: u32) -> u8 {
