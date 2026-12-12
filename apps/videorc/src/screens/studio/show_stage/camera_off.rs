@@ -2,7 +2,7 @@
 //! name's first letter; "Camera off" for screen readers. Geometry from
 //! `guests::tile`.
 
-use gpui::{AnyElement, IntoElement, div, prelude::*, px};
+use gpui::{AnyElement, IntoElement, Role, div, prelude::*, px};
 use videorc_app_core::guests::tile::{camera_off_look, name_initial};
 use videorc_kit::theme::{TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, text};
@@ -44,6 +44,10 @@ pub fn camera_off_avatar(
                         .child(letter),
                 ),
         )
+        // Electron's `sr-only` words: a label node, so a screen reader hears
+        // them (an aria label on a node with no role never reached the tree).
+        // The letter stays out of it, as Electron's `aria-hidden` fallback.
+        .role(Role::Label)
         .aria_label(label.to_string())
         .into_any_element()
 }

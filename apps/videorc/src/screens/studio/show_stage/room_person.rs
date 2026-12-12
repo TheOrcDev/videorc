@@ -99,6 +99,10 @@ pub fn person_thumb(
                     .flex()
                     .items_center()
                     .justify_center()
+                    // Words a screen reader hears (Electron's `sr-only`): a
+                    // label node, as an aria label alone never reached the
+                    // tree.
+                    .role(gpui::Role::Label)
                     .aria_label(if camera_off {
                         "Camera off"
                     } else {

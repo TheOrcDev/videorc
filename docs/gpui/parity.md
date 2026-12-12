@@ -1437,6 +1437,11 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   back. Changed: the line under the takeovers is a text node (it was drawn but not in the tree). Still missing: the
   buttons don't say they are pressed (Electron's `aria-pressed`); the kit's `Button` has no pressed state, a
   videorc-ui change. Ticked.
+- **Camera-off avatar (P400)**: `scripts/lib/parity-proof-show-stage-camera-off.mjs`, PASS 1/1 with the debug
+  `gallery-seed-show-stage kind=host-camera-off` room. The host's tile shows the circle with "Y" and says "Camera off".
+  Changed: the avatar's "Camera off" and the room person thumbnails' "Camera off" / "No picture yet" are label nodes;
+  each was an aria label on a node with no role, which never reached the tree (Electron's are `sr-only` text). The
+  Show stage (53/54, P388 disabled as before) and Guests page proofs pass again after the change. Ticked.
 
 ## Counts
 
@@ -1979,7 +1984,7 @@ until the runtime, visual and accessibility checks above can run.
 | P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [ ] | [x] |
 | P398 | Scripted room hook | Smoke-test scripted room *(dev builds only)* | `renderer/components/studio/talk-show-room-host.tsx:55` | dev | dev | dev |
 | P399 | Videorc Camera retire | Room program camera ends with room *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/talk-show-room-host.tsx:89` | [x] | n/a | [x] |
-| P400 | Camera-off avatar | Circle with initial; "Camera off" for screen readers | `renderer/components/studio/camera-off-avatar.tsx:12` | [x] | [ ] | [x] |
+| P400 | Camera-off avatar | Circle with initial; "Camera off" for screen readers | `renderer/components/studio/camera-off-avatar.tsx:12` | [x] | [x] | [x] |
 
 ### Sources page header (sources-tab.tsx)
 
