@@ -282,9 +282,11 @@ impl OutputModel {
                 videorc_app_core::format::device_noun(hotkeys::node_platform()),
                 snapshot.clips.on,
             ),
-            separate_files: cfg!(target_os = "macos")
-                && record_enabled
-                && capture.separate_source_recordings.enabled,
+            separate_files: quality::performance_check_separate_files(
+                hotkeys::node_platform(),
+                record_enabled,
+                capture.separate_source_recordings.enabled,
+            ),
         }
     }
 }

@@ -272,15 +272,27 @@ pub mod encoder {
 // ── Separate source recordings (plan 157) ─────────────────────────────────
 
 /// `separateSourceRecordingsSupported` (`lib/capture.ts`): release test 146,
-/// plan 0001. Only macOS writes the Screen and Camera files, so elsewhere
-/// the row shows with its switch off and locked, and says why.
+/// plan 0001. macOS (VideoToolbox) and Windows (Media Foundation, #1631)
+/// write the Screen and Camera files, so on Linux the row shows with its
+/// switch off and locked, and says why.
 pub fn separate_source_supported(platform: &str) -> bool {
-    platform == "darwin"
+    matches!(platform, "darwin" | "win32")
+}
+
+/// Plan 200 D4: the performance check counts the separate files' encoders
+/// when the next take would write them, on every platform that writes them
+/// (macOS and Windows, #1631).
+pub fn performance_check_separate_files(
+    platform: &str,
+    record_enabled: bool,
+    separate_enabled: bool,
+) -> bool {
+    separate_source_supported(platform) && record_enabled && separate_enabled
 }
 
 /// `separateSourceRecordingsIneligibilityCopy('unsupported-platform')`.
 pub const SEPARATE_SOURCE_UNSUPPORTED: &str =
-    "Works on Mac only for now. On this computer every recording is the Combined file.";
+    "Works on Mac and Windows only for now. On this computer every recording is the Combined file.";
 
 /// The Output page's "Separate source recordings" switch: what it shows,
 /// whether it is locked, and the warning line under the description.
@@ -320,27 +332,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn separate_source_recordings_show_off_and_locked_off_the_mac() {
-        for platform in ["win32", "linux"] {
-            assert_eq!(
-                separate_source_switch(platform, true, false),
-                SeparateSourceSwitch {
-                    checked: false,
-                    disabled: true,
-                    note: Some(SEPARATE_SOURCE_UNSUPPORTED),
-                },
+    fn performance_check_counts_separate_files_on_mac_and_windows() {
+        for platform in ["darwin", "win32"] {
+            assert!(
+                performance_check_separate_files(platform, true, true),
+                "{platform}"
+            );
+            assert!(
+                !performance_check_separate_files(platform, false, true),
+                "{platform}"
+            );
+            assert!(
+                !performance_check_separate_files(platform, true, false),
                 "{platform}"
             );
         }
+        assert!(!performance_check_separate_files("linux", true, true));
+    }
+
+    #[test]
+    fn separate_source_recordings_show_off_and_locked_on_linux() {
         assert_eq!(
-            separate_source_switch("darwin", true, false),
+            separate_source_switch("linux", true, false),
             SeparateSourceSwitch {
-                checked: true,
-                disabled: false,
-                note: None,
+                checked: false,
+                disabled: true,
+                note: Some(SEPARATE_SOURCE_UNSUPPORTED),
             }
         );
-        assert!(separate_source_switch("darwin", false, true).disabled);
+        // macOS and Windows (#1631) follow the setting and the Save lock.
+        for platform in ["darwin", "win32"] {
+            assert_eq!(
+                separate_source_switch(platform, true, false),
+                SeparateSourceSwitch {
+                    checked: true,
+                    disabled: false,
+                    note: None,
+                },
+                "{platform}"
+            );
+            assert!(separate_source_switch(platform, false, true).disabled);
+        }
     }
 
     fn video(width: u32, height: u32, fps: u32) -> VideoSettings {
