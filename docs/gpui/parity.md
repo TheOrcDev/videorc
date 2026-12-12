@@ -1443,6 +1443,12 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   Changed: the avatar's "Camera off" and the room person thumbnails' "Camera off" / "No picture yet" are label nodes;
   each was an aria label on a node with no role, which never reached the tree (Electron's are `sr-only` text). The
   Show stage (53/54, P388 disabled as before) and Guests page proofs pass again after the change. Ticked.
+- **Blur strength (P581)**: `scripts/lib/parity-proof-camera-inspector.mjs` gained `cam-blur`, PASS 49/49 for the
+  whole proof (mouse only; its arrow-key nudges are the Scene page's sliders). Windows' Blur tiles are off ("Background
+  effects come to Windows in a later update"), so the blur is one stored for the fixture camera by the Studio's own
+  settings write (`studio-put-setting cameraBackgrounds`), as a profile from a Mac would carry it. The inspector shows
+  Blur strength at 50 with its number and the "Slight" / "Strong" marks, and Slight blur lit (the nearer tile, as
+  Electron's `blurChoice`); Off is stored again after, and the slider goes. No app change. Ticked.
 - **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
   `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
   free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
@@ -2248,7 +2254,7 @@ until the runtime, visual and accessibility checks above can run.
 | P578 | "Choose image…" tile | Opens the Choose an image dialog | `renderer/components/camera-background/camera-background-tiles.tsx:107-130` | [x] | [x] | [x] |
 | P579 | "Green screen" / "Blue screen" tiles | Chroma key | `renderer/lib/camera-background-view.ts:224-225` | [x] | [x] | [x] |
 | P580 | Disabled reasons | "Choose a camera first.", "Background effects come to Windows/Linux in a later update.", "…come to rooms…" *(per platform)* | `renderer/lib/camera-background-view.ts:94-111` | [x] | [x] | [x] |
-| P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [ ] | [x] |
+| P581 | "Blur strength" slider 10–100% (marks "Slight" / "Strong") | Blur amount *(macOS only in effect)* | `renderer/components/camera-background/camera-background-section.tsx:93-107` | [x] | [x] | [x] |
 | P582 | "Similarity" / "Smoothness" / "Spill removal" sliders | Chroma-key tuning | `renderer/components/camera-background/camera-background-section.tsx:108-142` | [x] | [x] | [x] |
 | P583 | "Hide edges" Left / Top / Right / Bottom % (max 25) | Makes the camera edges see-through for the key | `renderer/components/scene/camera-key-edges-fields.tsx:47-85` | [x] | [x] | [x] |
 | P584 | "Show all edges" | Clears the edge masks | `renderer/components/scene/camera-key-edges-fields.tsx:86-97` | [x] | [x] | [x] |

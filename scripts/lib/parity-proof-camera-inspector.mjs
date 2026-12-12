@@ -1,4 +1,4 @@
-// Windows parity proof of the Scene page's Camera inspector (P556, P559-P565, P567-P570, P572, P582, P583, #2786):
+// Windows parity proof of the Scene page's Camera inspector (P556, P559-P565, P567-P570, P572, P581-P583, #2786):
 // placement, lens, camera look and the green screen key, with the debug fixture camera in Screen + camera and the
 // camera selected on the stage.
 //
@@ -29,6 +29,17 @@ const CLEAR = [
   { cmd: ['select-layout-preset', { preset: 'screen-only', settleMs: 200 }], optional: true },
   { cmd: ['select-camera-device', { off: true, settleMs: 200 }], optional: true }
 ]
+// The fixture camera's stored background (`cameraBackgrounds`, the D4 store): Windows' Blur tiles are off ("come to
+// Windows in a later update"), so a blur is one another computer stored, put by the Studio's own settings write.
+const FIXTURE_CAMERA_ID = 'camera:avfoundation-native:766964656f72632d666978747572652d63616d657261'
+const BACKGROUND = (background) => ({
+  cmd: [
+    'studio-put-setting',
+    { key: 'cameraBackgrounds', value: { [FIXTURE_CAMERA_ID]: background } }
+  ],
+  wait: 900
+})
+const BACKGROUND_OFF = { ...BACKGROUND({ mode: 'off' }), optional: true }
 // A choice made, then the profile's own again.
 const CHOICE = (id, pick, own, extra = []) => ({
   id,
@@ -96,6 +107,19 @@ export const SCENARIOS = [
   // P582, P583: Green screen (the one background choice Windows has) shows the key's three sliders and Hide edges;
   // Off again after.
   CHOICE('cam-green', 'Green screen', 'Off', [HAS({ role: 'slider', label: 'Similarity' })]),
+  // P581: a stored blur shows Blur strength with its number and marks; Off again after.
+  {
+    id: 'cam-blur',
+    open: SCENE,
+    steps: [
+      BACKGROUND({ mode: 'blur', blurPct: 50, edges: 'balanced' }),
+      ...SEED,
+      HAS({ role: 'slider', label: 'Blur strength' }, 'Slight', 'Strong'),
+      VALUE('Blur strength', '50')
+    ],
+    close: [BACKGROUND_OFF, LACKS({ role: 'slider', label: 'Blur strength' })],
+    finally: [BACKGROUND_OFF, ...CLEAR]
+  },
   // P561, P563: a circle has no aspect.
   CHOICE('cam-circle', 'Circle', 'Rectangle', [LACKS(RADIO('Square'))]),
   // P563: a cropping aspect says what it crops.
@@ -175,6 +199,16 @@ const slider = (row, name, state) => [
 ]
 
 export const ROWS = [
+  control('P581', '"Blur strength" slider', ['cam-blur'], exact('Blur strength'), 'slider'),
+  control(
+    'P581',
+    '"Blur strength" number',
+    ['cam-blur'],
+    exact('Blur strength value'),
+    'text-input'
+  ),
+  text('P581', 'Mark "Slight"', ['cam-blur'], exact('Slight')),
+  text('P581', 'Mark "Strong"', ['cam-blur'], exact('Strong')),
   control('P582', '"Similarity"', ['cam-green'], exact('Similarity'), 'slider'),
   control('P582', '"Smoothness"', ['cam-green'], exact('Smoothness'), 'slider'),
   control('P582', '"Spill removal"', ['cam-green'], exact('Spill removal'), 'slider'),
