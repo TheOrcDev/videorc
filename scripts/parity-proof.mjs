@@ -735,8 +735,13 @@ try {
   let currentId = ''
   // The restores armed by the current scenario's steps (`createRestoreTracker`).
   const restores = createRestoreTracker()
+  // The look the current pass runs in (`firstLook` steps run in the first only).
+  let currentLook = looks[0]
   const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
+      // `firstLook: true` runs the step in the first look only: a step that plays a sound out loud (a pad, a preview)
+      // is heard once a run, not once a look. Its check belongs beside it, also `firstLook`.
+      if (step.firstLook && currentLook !== looks[0]) continue
       // `unless: '<label>'` skips the step when a node with that name is already in the tree (a row that opens itself
       // on one platform and has to be opened on another; clicking an open row would close it).
       if (step.unless) {
@@ -854,11 +859,13 @@ try {
           ...(windowName ? { window: windowName } : {})
         })
       else if (step.key) {
-        if (windowName)
+        // `release: true` lets the key go (a key up): a press alone never does, and a While held pad stops on it.
+        if (windowName || step.release)
           await command('ui-key', {
             key: step.key,
             modifiers: platformModifiers(step.mods ?? []),
-            window: windowName
+            ...(step.release ? { release: true } : {}),
+            ...(windowName ? { window: windowName } : {})
           })
         else await ui.press(step.key, step.mods ? { modifiers: platformModifiers(step.mods) } : {})
       } else if (step.type) {
@@ -991,6 +998,7 @@ try {
         runWithCleanup(
           async () => {
             for (const look of looks) {
+              currentLook = look
               await command('ui-appearance', lookParams(look))
               await command('open-tab', scenario.open ?? { tab: 'studio' })
               await sleep(1500)

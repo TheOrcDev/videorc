@@ -1332,6 +1332,24 @@ test('fieldsProblem matches nested fields, patterns and number bounds', () => {
   assert.match(fieldsProblem({}, { width: { min: 0 } }), /^width is undefined/)
 })
 
+test('treeProblem checks a control is enabled or disabled, and names a missing one', () => {
+  const tree = {
+    role: 'window',
+    label: 'Studio – Videorc',
+    children: [
+      { role: 'button', label: 'Stop all', id: 'soundboard-stop-all', enabled: false },
+      { role: 'button', label: 'Play Ding', enabled: true }
+    ]
+  }
+  assert.equal(treeProblem(tree, { disabled: ['Stop all'], enabled: ['Play Ding'] }), null)
+  assert.equal(treeProblem(tree, { enabled: ['Stop all'] }), '"Stop all" is disabled')
+  assert.equal(
+    treeProblem(tree, { disabled: [{ id: 'soundboard-stop-all' }, 'Play Ding'] }),
+    '"Play Ding" is enabled'
+  )
+  assert.equal(treeProblem(tree, { disabled: ['Stop'] }), '"Stop" is not in the tree')
+})
+
 test('treeProblem names the label that is missing, still there, or the wrong focus', () => {
   const tree = {
     role: 'window',

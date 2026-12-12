@@ -1367,6 +1367,20 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
     the Studio was open never showed "Muted for takeover" or its hint. It now follows `screens.active.changed`.
 - **Ticked**: P200–P214, P217, P218, P219 (P215 and P216 are n/a on Windows).
 
+## Windows sound keys and previews (2026-12-11, #2786)
+
+- **Proof**: `scripts/lib/parity-proof-sound-speakers.mjs`, PASS 3/3, with the owner's go for each sound (these states
+  play out loud). Each press is a `firstLook` step, so a sound plays once a run, not once a look. Key 9 plays "Ding"
+  (the pad reads "Stop Ding") and a second 9 stops it; the Sounds row's "Play Ding" previews it and its Stop ends it.
+  While held: "Applause" (5 s) set to While held on its row, key 2 held ("Stop all" enabled) and let go, and "Stop all"
+  is disabled again within a second.
+- **Added**: `ui-key {release: true}` sends the key up. A `ui-key` press is a key down only (GPUI's
+  `dispatch_keystroke`), so a While held pad was never let go under the driver. The proof checks take `enabled` and
+  `disabled` lists.
+- **Changed**: the Studio soundboard sends its `sounds.*` requests one at a time in press order (Electron's single
+  socket does). They went out from separate tasks, so a key up's `sounds.stop` could overtake its `sounds.press`.
+- **Ticked**: P343, P1310, P1311.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -1836,7 +1850,7 @@ until the runtime, visual and accessibility checks above can run.
 | P340 | "Soundboard" header description | Who hears sounds (session/monitor) | `renderer/lib/sounds.ts:127` | [x] | [x] | [x] |
 | P341 | "Stop all" | Stops every playing sound | `renderer/components/stop-all-sounds-button.tsx:48` | [x] | [x] | [x] |
 | P342 | Sound pads (6 columns) | "Play X"/"Stop X"; ring and progress | `renderer/components/sound-pad-board.tsx:112` | [x] | [x] | [x] |
-| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [x] | [ ] | [x] |
+| P343 | Keys 1–9 | Press pad; hold-mode stops on key up/blur | `renderer/components/studio/soundboard-section.tsx:94` | [x] | [x] | [x] |
 | P344 | Disconnected line | Sounds play once connected | `renderer/components/studio/soundboard-section.tsx:61` | [x] | [x] | [x] |
 | P345 | Loading state | "Loading sounds…" / offline | `renderer/components/studio/soundboard-section.tsx:69` | [x] | [x] | [x] |
 | P346 | Empty "No sounds yet." + "Add in Sounds" | Opens Sounds page | `renderer/components/studio/soundboard-section.tsx:75` | [x] | [x] | [x] |
@@ -3211,8 +3225,8 @@ until the runtime, visual and accessibility checks above can run.
 | P1307 | Page key ⇧⌘S + header "Sounds" | Opens the Sounds page | `renderer/components/tabs/sounds-tab.tsx:15` | [x] | [ ] | [x] |
 | P1308 | "Import sounds…" / "Choosing sounds…" | Imports audio files | `renderer/components/sounds-section.tsx:90` | [x] | [ ] | [x] |
 | P1309 | Offline alert | Backend offline | `renderer/components/sounds-section.tsx:115` | [x] | [ ] | [x] |
-| P1310 | Row "Play/Stop {name}" | Previews the sound | `renderer/components/sounds-section.tsx:242` | [x] | [ ] | [x] |
-| P1311 | "How {name} plays" select (Play once / Play/stop / Loop / While held) | Sets the pad's play mode | `renderer/components/sounds-section.tsx:262` | [x] | [ ] | [x] |
+| P1310 | Row "Play/Stop {name}" | Previews the sound | `renderer/components/sounds-section.tsx:242` | [x] | [x] | [x] |
+| P1311 | "How {name} plays" select (Play once / Play/stop / Loop / While held) | Sets the pad's play mode | `renderer/components/sounds-section.tsx:262` | [x] | [x] | [x] |
 | P1312 | "{name} volume" fader | Sets this sound's volume | `renderer/components/sounds-section.tsx:277` | [x] | [ ] | [x] |
 | P1313 | "{name} key" select (None, 1–9) | Assigns a pad hotkey | `renderer/components/sounds-section.tsx:314` | [x] | [ ] | [x] |
 | P1314 | "Actions for {name}": "Rename…", "Move up", "Move down", "Remove" | Row actions | `renderer/components/sounds-section.tsx:213` | [x] | [ ] | [x] |

@@ -1099,6 +1099,9 @@ pub enum UiDriverRequest {
         selector: Option<super::ui_tree::UiSelector>,
         key: UiKeyName,
         modifiers: Vec<UiModifier>,
+        /// `release: true`: the key let go (a key up) instead of pressed. A
+        /// press alone never lets go, so a While held pad needs both.
+        release: bool,
         timeout_ms: u64,
     },
     /// The modifier keys now held, none pressed with them (`ui-modifiers`):
@@ -1450,7 +1453,7 @@ pub fn validate_ui_driver_request(
             })
         }
         "ui-key" => {
-            allow(&["timeoutMs", "key", "modifiers"], true)?;
+            allow(&["timeoutMs", "key", "modifiers", "release"], true)?;
             let key = params
                 .get("key")
                 .and_then(Value::as_str)
@@ -1475,6 +1478,7 @@ pub fn validate_ui_driver_request(
                 selector: UiSelector::parse(params)?,
                 key,
                 modifiers,
+                release: flag("release")?,
                 timeout_ms: timeout()?,
             })
         }
@@ -2252,9 +2256,19 @@ mod tests {
                 selector: None,
                 key: UiKeyName::Char('a'),
                 modifiers: vec![UiModifier::Shift, UiModifier::Meta],
+                release: false,
                 timeout_ms: DEFAULT_UI_WAIT_MS,
             }
         );
+        assert!(matches!(
+            ok("ui-key", json!({"key": "2", "release": true})),
+            UiDriverRequest::Key {
+                key: UiKeyName::Char('2'),
+                release: true,
+                ..
+            }
+        ));
+        assert!(refused("ui-key", json!({"key": "2", "release": "yes"})).contains("release"));
         for (text, key) in [
             ("Escape", UiKeyName::Escape),
             ("Return", UiKeyName::Enter),

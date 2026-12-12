@@ -30,10 +30,11 @@
 //!   a frame for its input handler) or keeps the focus, which must be on a
 //!   text field, and types each character as a keystroke; `clear` selects
 //!   all and deletes first.
-//! - `ui-key {…selector?, key, modifiers?}`: one key with modifiers held,
-//!   into the focused element or the one named (no selector → whatever has
-//!   the focus). `meta` is ⌘ on macOS and the Windows or Super key elsewhere,
-//!   as GPUI's `platform` modifier is.
+//! - `ui-key {…selector?, key, modifiers?, release?}`: one key with modifiers
+//!   held, into the focused element or the one named (no selector → whatever
+//!   has the focus). `meta` is ⌘ on macOS and the Windows or Super key
+//!   elsewhere, as GPUI's `platform` modifier is. A press is a key down only;
+//!   `release: true` sends that key's key up (a While held pad stops on it).
 //! - `ui-modifiers {held}`: the modifier keys now held with no key pressed
 //!   (`["control"]` holds Ctrl, `[]` lets go), as a window hears Ctrl alone.
 //! - `ui-scroll {…selector?, dx?, dy?, repeat?}`: a wheel scroll at the
@@ -62,9 +63,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Capslock, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource,
-    TouchPhase, Window, point, px, size,
+    App, Capslock, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchPhase, Window, point, px, size,
 };
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
@@ -267,15 +268,9 @@ fn dispatch_without_tree(
             selector: None,
             key,
             modifiers,
+            release,
             ..
-        } => {
-            let ks = keystroke(*key, modifiers);
-            let handled = window.dispatch_keystroke(ks, cx);
-            Some(json!({
-                "pressed": key_label(*key, modifiers),
-                "handled": handled,
-            }))
-        }
+        } => Some(send_key(*key, modifiers, *release, window, cx)),
         _ => None,
     }
 }
@@ -502,6 +497,7 @@ fn look(
             selector,
             key,
             modifiers,
+            release,
             ..
         } => {
             if let Some(selector) = selector {
@@ -516,12 +512,9 @@ fn look(
                     )));
                 }
             }
-            let keystroke = keystroke(*key, modifiers);
-            let handled = window.dispatch_keystroke(keystroke, cx);
-            Ok(Attempt::Done(json!({
-                "pressed": key_label(*key, modifiers),
-                "handled": handled,
-            })))
+            Ok(Attempt::Done(send_key(
+                *key, modifiers, *release, window, cx,
+            )))
         }
         UiDriverRequest::Scroll {
             selector,
@@ -967,6 +960,29 @@ fn named(key: UiKeyName, modifiers: Modifiers) -> Keystroke {
         key: name,
         key_char: typed.filter(|_| !chorded).map(str::to_string),
     }
+}
+
+/// `ui-key`: a press (GPUI's `dispatch_keystroke`, a key down only) or, with
+/// `release`, that key's key up.
+fn send_key(
+    key: UiKeyName,
+    modifiers: &[UiModifier],
+    release: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Value {
+    let label = key_label(key, modifiers);
+    if release {
+        window.dispatch_event(
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke: keystroke(key, modifiers),
+            }),
+            cx,
+        );
+        return json!({ "released": label });
+    }
+    let handled = window.dispatch_keystroke(keystroke(key, modifiers), cx);
+    json!({ "pressed": label, "handled": handled })
 }
 
 /// `ui-key`'s keystroke.

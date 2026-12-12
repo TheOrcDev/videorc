@@ -67,6 +67,11 @@ enum BoardState {
 pub struct SoundboardSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    /// The pads' `sounds.*` requests, sent one at a time in press order. A
+    /// While held key's down and up come in one instant: sent from two tasks,
+    /// the `sounds.stop` could reach the backend before its `sounds.press`,
+    /// stop nothing, and leave the whole sound to play.
+    requests: tokio::sync::mpsc::UnboundedSender<(&'static str, serde_json::Value)>,
     talk_show: Entity<Mirror<TalkShowRoomView>>,
     connected: bool,
     disconnected: Option<&'static str>,
@@ -146,9 +151,18 @@ impl SoundboardSection {
         let room_sliders = room::RoomSliders::new(cx);
         room::subscribe(&room_sliders, cx);
 
+        let (requests, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        let backend = studio.clone();
+        runtime.spawn(async move {
+            while let Some((method, params)) = queue.recv().await {
+                let _ = backend.backend().sounds_request(method, params).await;
+            }
+        });
+
         let mut section = Self {
             studio,
             runtime,
+            requests,
             talk_show,
             connected: false,
             disconnected: None,
@@ -368,14 +382,11 @@ impl SoundboardSection {
         if self.disconnected.is_some() {
             return;
         }
-        let studio = self.studio.clone();
         let params = match id {
             Some(id) => json!({ "id": id }),
             None => json!({}),
         };
-        self.runtime.spawn(async move {
-            let _ = studio.backend().sounds_request(method, params).await;
-        });
+        let _ = self.requests.send((method, params));
         cx.notify();
     }
 
