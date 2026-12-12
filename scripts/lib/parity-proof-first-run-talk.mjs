@@ -27,7 +27,13 @@ const gain = (db) => ({
   wait: 600
 })
 
-if (!NAME) throw new Error('Set VIDEORC_PROOF_TALK_MIC to the microphone the owner talks into.')
+// Refused before the proof launch, not at import: the area files' row test imports every one without it.
+export const LAUNCH = {
+  before: async () => {
+    if (!NAME) throw new Error('Set VIDEORC_PROOF_TALK_MIC to the microphone the owner talks into.')
+    return () => {}
+  }
+}
 
 export const SCENARIOS = [
   {
