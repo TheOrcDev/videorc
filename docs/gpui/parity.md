@@ -1449,6 +1449,10 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   settings write (`studio-put-setting cameraBackgrounds`), as a profile from a Mac would carry it. The inspector shows
   Blur strength at 50 with its number and the "Slight" / "Strong" marks, and Slight blur lit (the nearer tile, as
   Electron's `blurChoice`); Off is stored again after, and the slider goes. No app change. Ticked.
+- **Stream Manager window size (P941)**: new `scripts/lib/parity-proof-stream-manager-frame.mjs`, PASS 2/2, the driver
+  only. A first open is 1120 × 720, and asked for 200 × 200 the window stays 320 × 360, in its narrow layout (each read
+  back within a pixel; the display is scaled). Proof runs neither restore nor save the frame, so the once-only move of
+  an old 420 × 640 frame is `stream_manager::frame::migrate`'s unit tests. No app change. Ticked.
 - **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
   `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
   free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
@@ -2802,7 +2806,7 @@ until the runtime, visual and accessibility checks above can run.
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P940 | Window header "Stream Manager" | Title-only row | `renderer/components/stream-manager/stream-manager.tsx:1317` | [x] | [x] | [x] |
-| P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [ ] | [x] |
+| P941 | Default size 1120×720; legacy 420×640 frame migrated once; min width 320 | Window sizing | `main/stream-manager-frame.ts:7-8; main/index.ts:4728` | [x] | [x] | [x] |
 | P942 | Layout tiers: Wide ≥1040, Medium 640–1039, Narrow <640, labels hide <800 | Container-query layout | `renderer/lib/stream-manager-layout.ts:1-37` | [x] | [x] | [x] |
 | P943 | History bar + "Back to live" | Session history view; return to live | `renderer/components/stream-manager/stream-manager.tsx:1319,1328` | [x] | [x] | [x] |
 | P944 | Sidekick toasts (question, promise reminder, dead air) | Private live nudges | `renderer/components/stream-manager/stream-manager.tsx:675-695` | [x] | [x] | [x] |
