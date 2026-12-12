@@ -2004,7 +2004,7 @@ pub fn apply_preview_surface_resize(
 }
 
 /// Cumulative CPU-rendered frames of one compositor run, split by meaning:
-/// `cpu` is the platform's expected path (no GPU compositor exists off macOS)
+/// `cpu` is an expected CPU path (platforms or scenes without a GPU compositor)
 /// and never a fault; `fallback` means a GPU compositor was expected and not
 /// reached. Windows used to count every frame as `fallback`, so a healthy
 /// session read as degraded.
@@ -2020,7 +2020,7 @@ impl CompositorCpuFrameCounts {
         match backend {
             CompositorBackend::Cpu => self.cpu = self.cpu.saturating_add(1),
             CompositorBackend::CpuFallback => self.fallback = self.fallback.saturating_add(1),
-            CompositorBackend::Metal | CompositorBackend::D3d11 => {}
+            CompositorBackend::Metal | CompositorBackend::D3d11 | CompositorBackend::Gles => {}
         }
     }
 }
@@ -3977,6 +3977,7 @@ mod tests {
         counts.record(CompositorBackend::CpuFallback);
         counts.record(CompositorBackend::Metal);
         counts.record(CompositorBackend::D3d11);
+        counts.record(CompositorBackend::Gles);
         assert_eq!(
             counts,
             CompositorCpuFrameCounts {

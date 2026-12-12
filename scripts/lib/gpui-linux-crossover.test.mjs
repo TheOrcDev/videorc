@@ -12,6 +12,7 @@ import {
   ppmMeanLuma,
   remoteSnapshot,
   remoteSnapshotProblems,
+  seededRecording,
   throwawayHomeProblem,
   unixSocketPaths,
   windowMatchesEntry
@@ -277,5 +278,43 @@ test('the rehearsal runs only inside a headless lab, never on a desktop session'
   assert.match(
     labDisplayProblem({ LAB_DIR: lab, XDG_RUNTIME_DIR: `${lab}/runtime` }, inLab),
     /no display/
+  )
+})
+
+test('the seeded recording is listed once, as the same row, completed, with its file', () => {
+  const title = 'crossover-electron-recording'
+  const row = {
+    id: 'r1',
+    title,
+    mode: 'imported',
+    status: 'completed',
+    mp4Path: '/h/Videos/Videorc/Recordings/crossover-electron-recording.mp4'
+  }
+  const page = (...items) => ({ items: [{ id: 'other', title: 'Other' }, ...items] })
+  const onDisk = (file) => file === row.mp4Path
+  assert.deepEqual(seededRecording(page(row), title, { fileExists: onDisk }), {
+    row,
+    problem: null
+  })
+  assert.equal(seededRecording(page(row), title, { id: 'r1', fileExists: onDisk }).problem, null)
+  assert.equal(
+    seededRecording(page(), title).problem,
+    'the Library does not list crossover-electron-recording'
+  )
+  assert.equal(
+    seededRecording(page(row, { ...row, id: 'r2' }), title).problem,
+    'the Library lists crossover-electron-recording 2 times'
+  )
+  assert.equal(
+    seededRecording(page({ ...row, id: 'r9' }), title, { id: 'r1' }).problem,
+    'crossover-electron-recording is a new row (r9, was r1)'
+  )
+  assert.equal(
+    seededRecording(page({ ...row, status: 'failed' }), title).problem,
+    'crossover-electron-recording is failed'
+  )
+  assert.equal(
+    seededRecording(page(row), title, { fileExists: () => false }).problem,
+    `crossover-electron-recording has no file on disk (${row.mp4Path})`
   )
 })

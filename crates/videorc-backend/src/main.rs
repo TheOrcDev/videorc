@@ -41,7 +41,7 @@ mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
 mod camera_system_effect;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;
 mod canvas_pace;
 mod captions;
@@ -169,6 +169,8 @@ mod incident_tone;
 mod kick;
 mod kick_chat;
 mod linux_desktop_check;
+#[cfg(target_os = "linux")]
+mod linux_gl_compositor;
 mod linux_pipewire_shim;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_pipewire_stream;

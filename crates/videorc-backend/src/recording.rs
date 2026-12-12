@@ -6332,13 +6332,16 @@ async fn start_session_with_timeline(
     #[cfg(target_os = "windows")]
     {
         initial_diagnostics.windows_d3d11_media = windows_d3d11_initial_diagnostics.clone();
-        if windows_d3d11_media.is_some() {
-            initial_diagnostics.compositor_backend = Some(CompositorBackend::D3d11);
-            initial_diagnostics.compositor_fallback_reason = None;
-        } else if windows_d3d11_initial_diagnostics.requested {
-            initial_diagnostics.compositor_backend = Some(CompositorBackend::CpuFallback);
-            initial_diagnostics.compositor_fallback_reason =
-                windows_d3d11_initial_diagnostics.fallback_reason.clone();
+        if let Some(backend) = windows_initial_compositor_backend(
+            windows_d3d11_media.is_some(),
+            windows_d3d11_initial_diagnostics.requested,
+        ) {
+            initial_diagnostics.compositor_backend = Some(backend);
+            initial_diagnostics.compositor_fallback_reason = if windows_d3d11_media.is_some() {
+                None
+            } else {
+                windows_d3d11_initial_diagnostics.fallback_reason.clone()
+            };
         }
     }
     #[cfg(target_os = "windows")]
@@ -18788,10 +18791,31 @@ fn h264_bt709_color_tag_args() -> [String; 8] {
     ]
 }
 
+/// The compositor a Windows session reports before its first frame. The
+/// D3D11 media path that takes the session is D3D11; one that declined it
+/// (its named fallback stays in `compositorFallbackReason`) leaves the frames
+/// to the CPU compositor, which off macOS is the expected path and reports
+/// `Cpu` from its first tick. Reporting `CpuFallback` here read as "Degraded"
+/// under the preview for that first second, then went away.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_initial_compositor_backend(
+    d3d11_media_live: bool,
+    d3d11_media_requested: bool,
+) -> Option<CompositorBackend> {
+    if d3d11_media_live {
+        Some(CompositorBackend::D3d11)
+    } else if d3d11_media_requested {
+        Some(CompositorBackend::Cpu)
+    } else {
+        None
+    }
+}
+
 fn compositor_backend_label(backend: Option<CompositorBackend>) -> &'static str {
     match backend {
         Some(CompositorBackend::Metal) => "metal",
         Some(CompositorBackend::D3d11) => "d3d11",
+        Some(CompositorBackend::Gles) => "gles",
         Some(CompositorBackend::Cpu) => "cpu",
         Some(CompositorBackend::CpuFallback) => "cpu-fallback",
         None => "unknown",
@@ -34574,6 +34598,20 @@ mod tests {
             "software-x264"
         );
         assert_eq!(encode_backend_label(None), "unknown");
+    }
+
+    #[test]
+    fn a_declined_windows_d3d11_media_path_starts_on_the_cpu_compositor_not_a_fallback() {
+        assert_eq!(
+            windows_initial_compositor_backend(true, true),
+            Some(CompositorBackend::D3d11)
+        );
+        // Not "cpu-fallback": the Studio reads that as a degraded preview.
+        assert_eq!(
+            windows_initial_compositor_backend(false, true),
+            Some(CompositorBackend::Cpu)
+        );
+        assert_eq!(windows_initial_compositor_backend(false, false), None);
     }
 
     #[test]

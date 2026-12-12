@@ -4,7 +4,7 @@
 //! `screen-share-recovery.test.ts`, `source-permissions.test.ts`).
 
 use serde_json::{Value, json};
-use videorc_protocol::{Device, DeviceKind, DeviceStatus};
+use videorc_protocol::{Device, DeviceKind, DeviceStatus, SRT_CAMERA_ID};
 
 use super::*;
 
@@ -617,4 +617,183 @@ fn the_description_names_linux_apart() {
         sources_page_description("linux"),
         "What gets recorded and streamed. On Linux, change them while nothing is recording or live."
     );
+}
+
+// ── Plan 255: the SRT Camera's row (`video-sources.test.ts`,
+// `srt-camera-fields.test.ts`, `source-permission-alerts.tsx`) ──────────
+
+fn srt_state() -> videorc_protocol::SrtInputState {
+    serde_json::from_value(json!({
+        "supported": true, "enabled": true, "port": 9000,
+        "connection": "wifi", "latencyMs": 120, "passphrase": "secret",
+        "cameraId": SRT_CAMERA_ID, "cameraName": "SRT Camera (port 9000)",
+        "status": {"listening": true, "signal": "waiting", "senderConnected": false,
+                   "senderSession": 0, "framesDecoded": 0,
+                   "detail": "Waiting for SRT stream on port 9000"}
+    }))
+    .unwrap()
+}
+
+/// The page with the SRT Camera picked, on and live, and the camera grant
+/// missing; `edit` changes the snapshot first.
+fn srt_page(edit: impl FnOnce(&mut StudioSnapshot)) -> SourcesPageView {
+    srt_page_with(Some(json!({"state": "live"})), edit)
+}
+
+fn srt_page_with(
+    preview_camera: Option<Value>,
+    edit: impl FnOnce(&mut StudioSnapshot),
+) -> SourcesPageView {
+    let mut snapshot = crate::studio::test_support::ready_snapshot();
+    snapshot.sources.devices.devices = vec![
+        device(SRT_CAMERA_ID, DeviceKind::Camera, DeviceStatus::Available),
+        device("camera:1", DeviceKind::Camera, DeviceStatus::Available),
+    ];
+    snapshot.settings.capture_doc["sources"] =
+        json!({"cameraId": SRT_CAMERA_ID, "cameraName": "SRT Camera (port 9000)"});
+    snapshot.srt_input.state = Some(srt_state());
+    edit(&mut snapshot);
+    let mut telemetry = HealthTelemetry::default();
+    telemetry.preview_camera = preview_camera;
+    sources_page_view(&SourcesPageInput {
+        snapshot: &snapshot,
+        telemetry: &telemetry,
+        permissions: PermissionInputs {
+            platform: "darwin",
+            target_name: "Videorc",
+            camera: Some(grant(
+                GrantState::NotGranted,
+                Some(GrantAction::OpenSettings),
+            )),
+            media_known: true,
+            ..PermissionInputs::default()
+        },
+        development: false,
+        refreshing: false,
+    })
+}
+
+fn pick_camera(snapshot: &mut StudioSnapshot, id: &str) {
+    snapshot.settings.capture_doc["sources"] = json!({"cameraId": id});
+}
+
+#[test]
+fn the_srt_camera_row_shows_its_fields_while_picked_supported_and_on() {
+    assert_eq!(
+        srt_page(|_| {}).camera.srt,
+        Some(SrtCameraFieldsView {
+            port: 9000,
+            passphrase: Some("secret".to_string()),
+            connection: "wifi",
+            locked: false,
+        })
+    );
+    // `value={selectedCameraId}`: a wanted SRT Camera shows them too.
+    let wanted = srt_page(|snapshot| {
+        snapshot.settings.capture_doc["sources"] = json!({"wantedCameraId": SRT_CAMERA_ID});
+    });
+    assert!(wanted.camera.srt.is_some());
+    let hidden: [fn(&mut StudioSnapshot); 4] = [
+        |snapshot| pick_camera(snapshot, "camera:1"),
+        |snapshot| snapshot.srt_input.state.as_mut().unwrap().enabled = false,
+        |snapshot| snapshot.srt_input.state.as_mut().unwrap().supported = false,
+        |snapshot| snapshot.srt_input.state = None,
+    ];
+    for edit in hidden {
+        assert_eq!(srt_page(edit).camera.srt, None);
+    }
+}
+
+#[test]
+fn the_srt_fields_lock_while_away_or_a_change_runs() {
+    let pending = srt_page(|snapshot| snapshot.srt_input.pending = true);
+    assert!(pending.camera.srt.unwrap().locked);
+    let away = srt_page(|snapshot| {
+        snapshot.connection = super::super::Connection::Disconnected {
+            reason: "gone".to_string(),
+        }
+    });
+    assert!(away.camera.srt.unwrap().locked);
+    // The secret store gave none at launch: nothing to copy.
+    let missing = srt_page(|snapshot| {
+        snapshot
+            .srt_input
+            .state
+            .as_mut()
+            .unwrap()
+            .passphrase
+            .clear()
+    });
+    assert_eq!(missing.camera.srt.unwrap().passphrase, None);
+}
+
+#[test]
+fn the_srt_camera_facts_line_is_its_status_detail() {
+    assert_eq!(
+        srt_page(|_| {}).camera.facts.as_deref(),
+        Some("Waiting for SRT stream on port 9000")
+    );
+    assert_eq!(
+        srt_page(|snapshot| snapshot.srt_input.state = None)
+            .camera
+            .facts,
+        None
+    );
+}
+
+#[test]
+fn the_srt_camera_chip_follows_the_signal() {
+    let chip = |page: SourcesPageView| {
+        let status = page.camera.status.unwrap();
+        (status.label, status.tone)
+    };
+    assert_eq!(
+        chip(srt_page(|_| {})),
+        ("No signal".to_string(), ChipTone::Neutral)
+    );
+    let holding = srt_page(|snapshot| {
+        snapshot.srt_input.state.as_mut().unwrap().status.signal =
+            videorc_protocol::SrtCameraSignal::Holding;
+    });
+    assert_eq!(chip(holding), ("No frames".to_string(), ChipTone::Warn));
+    let receiving = srt_page(|snapshot| {
+        snapshot.srt_input.state.as_mut().unwrap().status.signal =
+            videorc_protocol::SrtCameraSignal::Receiving;
+    });
+    assert_eq!(chip(receiving), ("Receiving".to_string(), ChipTone::Good));
+    let no_picture = srt_page(|snapshot| {
+        snapshot.srt_input.state.as_mut().unwrap().status.signal =
+            videorc_protocol::SrtCameraSignal::UnsupportedCodec;
+    });
+    assert_eq!(chip(no_picture), ("No picture".to_string(), ChipTone::Warn));
+    let starting = SourceStatus::new("Starting", ChipTone::Neutral);
+    assert_eq!(
+        srt_camera_status(None, Some(starting.clone())),
+        Some(starting.clone()),
+        "any status but Receiving stands"
+    );
+}
+
+#[test]
+fn the_srt_camera_needs_no_camera_grant() {
+    let label = |page: SourcesPageView| page.camera.status.map(|status| status.label);
+    assert_ne!(
+        label(srt_page_with(None, |_| {})).as_deref(),
+        Some("Needs permission")
+    );
+    assert_eq!(
+        label(srt_page_with(None, |snapshot| pick_camera(
+            snapshot, "camera:1"
+        )))
+        .as_deref(),
+        Some("Needs permission")
+    );
+}
+
+#[test]
+fn the_srt_camera_raises_no_camera_alert() {
+    assert!(srt_page(|_| {}).alerts.is_empty());
+    let other = srt_page(|snapshot| pick_camera(snapshot, "camera:1"));
+    assert_eq!(other.alerts.len(), 1);
+    assert_eq!(other.alerts[0].pane, SystemPermissionPane::Camera);
 }

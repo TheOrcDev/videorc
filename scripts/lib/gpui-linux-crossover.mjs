@@ -246,6 +246,28 @@ export function librarySavingScene(storedText, savedScene, fallback) {
   return { kept: false, text: JSON.stringify({ ...library, scenes: [...scenes, savedScene] }) }
 }
 
+/**
+ * The Library row of the recording the rehearsal put in the Electron build's
+ * Library (`sessions.list`), or why it is not there as it must be: listed once
+ * (no duplicate), with `id` when one is given (the same row, not a new one),
+ * completed, and with its file on disk.
+ * @returns {{ row: object | null, problem: string | null }}
+ */
+export function seededRecording(page, title, { id = null, fileExists = () => true } = {}) {
+  const rows = (page?.items ?? []).filter((item) => item?.title === title)
+  if (rows.length === 0) return { row: null, problem: `the Library does not list ${title}` }
+  if (rows.length > 1) {
+    return { row: rows[0], problem: `the Library lists ${title} ${rows.length} times` }
+  }
+  const [row] = rows
+  const file = row.mp4Path ?? row.outputPath ?? null
+  let problem = null
+  if (id && row.id !== id) problem = `${title} is a new row (${row.id}, was ${id})`
+  else if (row.status !== 'completed') problem = `${title} is ${row.status}`
+  else if (!file || !fileExists(file)) problem = `${title} has no file on disk (${file ?? 'none'})`
+  return { row, problem }
+}
+
 /** Refuses the caller's own home: the rehearsal only ever runs in a throwaway one. */
 export function throwawayHomeProblem(home, realHome) {
   if (!home || !posix.isAbsolute(home)) return '--home must be an absolute path'

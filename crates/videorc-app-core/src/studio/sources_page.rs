@@ -30,7 +30,7 @@
 //! through the same core state, so the two never disagree.
 
 use serde_json::Value;
-use videorc_protocol::{Device, DeviceStatus};
+use videorc_protocol::{Device, DeviceStatus, SRT_CAMERA_ID, SrtCameraSignal, SrtInputState};
 
 use super::StudioSnapshot;
 use super::camera_frame_rate::{
@@ -45,6 +45,7 @@ use super::source_selection::{
     picker_view, source_stand_in, stand_in_line,
 };
 use super::sources_section::SourceRowView;
+use super::srt_input::{self, SrtInputView};
 use crate::desktop::permissions::SystemPermissionPane;
 use crate::scenes::v2::layout_shows_screen;
 
@@ -794,6 +795,19 @@ pub struct LowLightSwitchView {
     pub disabled: bool,
 }
 
+/// `SrtCameraFields` (plan 255): the SRT Camera's port, passphrase and
+/// Connection on its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtCameraFieldsView {
+    pub port: u16,
+    /// `None`: the secret store gave none at launch, nothing to copy.
+    pub passphrase: Option<String>,
+    /// The Connection's Select value ([`srt_input::connection_id`]).
+    pub connection: &'static str,
+    /// Videorc is away, or a change runs.
+    pub locked: bool,
+}
+
 /// One video row: the picker row, with the page's chip, facts and the
 /// camera's shortfall.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -810,6 +824,44 @@ pub struct VideoSourceView {
     pub scene: Option<ScreenSceneView>,
     /// The Camera item: Low-light compensation, where it can be set.
     pub low_light: Option<LowLightSwitchView>,
+    /// The Camera item: the SRT Camera's own settings, while it is picked
+    /// and the input is on.
+    pub srt: Option<SrtCameraFieldsView>,
+}
+
+/// `srtCameraSourceStatus`: the SRT Camera's pacer keeps its pipeline
+/// busy, so while the pipeline reads Receiving its chip follows the SRT
+/// signal (live QA, 2026-11-15). Its hint stays.
+fn srt_camera_status(
+    state: Option<&SrtInputState>,
+    pipeline: Option<SourceStatus>,
+) -> Option<SourceStatus> {
+    let pipeline = pipeline?;
+    if pipeline.label != copy::RECEIVING {
+        return Some(pipeline);
+    }
+    let (label, tone) = match state.map(|state| state.status.signal) {
+        None | Some(SrtCameraSignal::Receiving) => return Some(pipeline),
+        Some(SrtCameraSignal::Holding) => ("No frames", ChipTone::Warn),
+        Some(SrtCameraSignal::Waiting) => ("No signal", ChipTone::Neutral),
+        Some(SrtCameraSignal::UnsupportedCodec) => ("No picture", ChipTone::Warn),
+    };
+    Some(SourceStatus {
+        label: label.to_string(),
+        tone,
+        ..pipeline
+    })
+}
+
+/// `SrtCameraFields`: shown only where the input is supported and on.
+fn srt_camera_fields(srt: &SrtInputView, connected: bool) -> Option<SrtCameraFieldsView> {
+    let state = srt.enabled()?;
+    Some(SrtCameraFieldsView {
+        port: state.port,
+        passphrase: Some(state.passphrase.clone()).filter(|text| !text.is_empty()),
+        connection: srt_input::connection_id(state.connection),
+        locked: !connected || srt.pending,
+    })
 }
 
 /// The development switch (`import.meta.env.DEV`).
@@ -963,11 +1015,16 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         shortfall: None,
         scene: screen_scene(snapshot),
         low_light: None,
+        srt: None,
     };
 
     // The camera.
     let camera_id = source_text(&sources, "cameraId");
     let selected_camera = camera_id.or_else(|| source_text(&sources, "wantedCameraId"));
+    // Plan 255: the SRT Camera is a network stream; it needs no camera
+    // grant, and its facts line is its status (D17).
+    let srt_selected = selected_camera == Some(SRT_CAMERA_ID);
+    let srt_state = snapshot.srt_input.state.as_ref();
     let camera_switching = pending == Some(SourceKind::Camera);
     // Issue #1066: only the answer for the camera in use counts.
     let low_light = snapshot.camera_low_light.for_camera(camera_id);
@@ -975,7 +1032,7 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         kind: Some(VideoKind::Camera),
         selected: selected_camera.is_some(),
         switching: camera_switching,
-        device: if camera_permission_required {
+        device: if camera_permission_required && !srt_selected {
             Some(SelectedDevice::Listed(DeviceStatus::PermissionRequired))
         } else {
             selected_device_status(devices, selected_camera)
@@ -993,6 +1050,8 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         disabled: camera_reason.is_some() || layout_switch_pending,
         facts: if shortfall.is_some() {
             None
+        } else if srt_selected {
+            srt_state.map(|state| state.status.detail.clone())
         } else {
             camera_id.and_then(|_| camera_facts(input.telemetry.preview_camera.as_ref()))
         },
@@ -1020,7 +1079,11 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
             stand_in: None,
             disabled_reason: camera_reason,
         },
-        status: camera_status,
+        status: if srt_selected {
+            srt_camera_status(srt_state, camera_status)
+        } else {
+            camera_status
+        },
         shortfall,
         scene: None,
         low_light: low_light.map(|state| LowLightSwitchView {
@@ -1029,6 +1092,9 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
             checked: state.compensation,
             disabled: !connected || snapshot.camera_low_light.pending,
         }),
+        srt: srt_selected
+            .then(|| srt_camera_fields(&snapshot.srt_input, connected))
+            .flatten(),
     };
 
     SourcesPageView {
@@ -1036,7 +1102,7 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         refreshing: input.refreshing,
         alerts: source_permission_alerts(
             &input.permissions,
-            camera_id.is_some(),
+            camera_id.is_some_and(|id| id != SRT_CAMERA_ID),
             source_text(&sources, "microphoneId").is_some(),
         ),
         device_problem: !unknown_device_warnings(&snapshot.sources.devices.warnings).is_empty(),

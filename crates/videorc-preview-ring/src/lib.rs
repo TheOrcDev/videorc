@@ -584,6 +584,7 @@ pub struct RingReader {
     layout: Layout<platform::Mapping>,
     info: RingInfo,
     wake: platform::Wake,
+    owned_pins: AtomicU64,
 }
 
 impl RingReader {
@@ -592,7 +593,12 @@ impl RingReader {
         let (mapping, wake) = platform::open(handle)?;
         let layout = Layout { region: mapping };
         let info = layout.read_fixed()?;
-        Ok(Self { layout, info, wake })
+        Ok(Self {
+            layout,
+            info,
+            wake,
+            owned_pins: AtomicU64::new(0),
+        })
     }
 
     pub fn info(&self) -> &RingInfo {
@@ -631,6 +637,7 @@ impl RingReader {
         if slot < self.info.slot_count
             && let Some(bit) = 1_u64.checked_shl(slot)
         {
+            self.owned_pins.fetch_or(bit, Ordering::Relaxed);
             self.layout
                 .u64_at(AT_PINNED_SLOTS)
                 .fetch_or(bit, Ordering::SeqCst);
@@ -642,17 +649,22 @@ impl RingReader {
         if slot < self.info.slot_count
             && let Some(bit) = 1_u64.checked_shl(slot)
         {
+            self.owned_pins.fetch_and(!bit, Ordering::Relaxed);
             self.layout
                 .u64_at(AT_PINNED_SLOTS)
                 .fetch_and(!bit, Ordering::Release);
         }
     }
 
-    /// Clears every display pin on this ring.
+    /// Clears only the display pins owned by this reader, preserving pins
+    /// held independently by a display presenter (such as `RingSlotPins`).
     pub fn clear_pins(&self) {
-        self.layout
-            .u64_at(AT_PINNED_SLOTS)
-            .store(0, Ordering::Release);
+        let mask = self.owned_pins.swap(0, Ordering::AcqRel);
+        if mask != 0 {
+            self.layout
+                .u64_at(AT_PINNED_SLOTS)
+                .fetch_and(!mask, Ordering::Release);
+        }
     }
 
     /// Sleeps until a frame newer than `after` is published, the ring is
@@ -1154,6 +1166,60 @@ mod tests {
             w_after.publish(12, now_micros());
 
             reader.clear_pins();
+            assert_eq!(writer.pinned_slots(), 0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn dropping_reader_preserves_presenter_slot_pins() {
+            let mut writer = RingWriter::create(12, 32, 8, 4).unwrap();
+            let reader = RingReader::open(writer.handle()).unwrap();
+            let pins = RingSlotPins::map(reader.fd(), 4).unwrap();
+
+            // Publish frame 1 and pin it through the presenter's RingSlotPins.
+            let mut w1 = writer.begin().unwrap();
+            w1.pixels_mut().fill(0xaa);
+            w1.publish(1, now_micros());
+            let presenter_slot = {
+                let leased = reader.lease_latest().unwrap();
+                let slot = leased.slot();
+                pins.pin(slot);
+                slot
+            };
+
+            // Publish frame 2 and pin it through RingReader itself.
+            let mut w2 = writer.begin().unwrap();
+            w2.pixels_mut().fill(0xbb);
+            w2.publish(2, now_micros());
+            let reader_slot = {
+                let leased = reader.lease_latest().unwrap();
+                let slot = leased.slot();
+                assert_ne!(slot, presenter_slot);
+                reader.pin_slot(slot);
+                slot
+            };
+
+            // Dropping RingReader (e.g., on Rest) clears only the reader's pin
+            // and leaves the presenter's display pin intact.
+            drop(reader);
+            assert_eq!(writer.pinned_slots(), 1_u64 << presenter_slot);
+
+            let mut reused_reader_slot = false;
+            for seq in 3..=12 {
+                let mut w = writer.begin().expect("writer still has free slots");
+                assert_ne!(
+                    w.slot, presenter_slot,
+                    "writer must never overwrite a presenter-pinned slot after reader drop"
+                );
+                if w.slot == reader_slot {
+                    reused_reader_slot = true;
+                }
+                w.pixels_mut().fill((seq & 0xff) as u8);
+                w.publish(seq, now_micros());
+            }
+            assert!(reused_reader_slot);
+
+            drop(pins);
             assert_eq!(writer.pinned_slots(), 0);
         }
     }

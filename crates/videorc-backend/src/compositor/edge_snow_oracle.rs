@@ -531,6 +531,7 @@ pub(super) fn cpu_render(
                 width: sw,
                 height: sh,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),

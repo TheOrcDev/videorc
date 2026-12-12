@@ -3,9 +3,8 @@
 //! The backend's CPU-composed program reaches the app as whole BGRA frames
 //! in a shared-memory ring (`videorc-preview-ring`, opened with
 //! `preview.cpu.open` on the feed's lease socket so it closes with the
-//! socket). This thread maps the ring, sleeps on its wake until a frame is
-//! published, leases the latest frame and hands it to the sinks that are on
-//! ([`CpuSinks`]):
+//! socket). This thread maps the ring, waits for a frame or a control order,
+//! and leases the latest frame for the active sinks ([`CpuSinks`]):
 //!
 //! - the texture sink (S4.1d): the frame is uploaded into one of three wgpu
 //!   textures (`Queue::write_texture` copies the pixels into staging at the
@@ -37,8 +36,7 @@
 //! the same generation a stale answer (ogre, 2026-11-25: a reopened Preview
 //! asked for the ring it already had every 100 ms and never showed again).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,7 +47,9 @@ use videorc_protocol::{PreviewCpuRing, PreviewSurfaceBacking};
 
 use crate::feed::{Telemetry, TextureFrame, TextureSink};
 
-/// How long the thread waits for a frame before looking at its orders.
+/// The fallback wait for a presenter that has already missed its deadline;
+/// on macOS and Windows, also the longest sleep on the ring's wake before the
+/// thread looks at its orders again (see [`FrameWait`]).
 const FRAME_WAIT: Duration = Duration::from_millis(250);
 /// How long the UI may take to bind a frame (the macOS route's deadline).
 const BIND_DEADLINE: Duration = Duration::from_millis(250);
@@ -63,8 +63,35 @@ const TEXTURE_POOL: usize = 3;
 /// A ring handed over twice (the status had not moved on yet): a short wait
 /// before asking again.
 const REOPEN_SPACING: Duration = Duration::from_millis(100);
-/// With no sink on, the thread looks at its orders this often.
-const NO_SINK_WAIT: Duration = Duration::from_millis(50);
+/// Ring publication is cross-process. While a sink is active on Linux,
+/// sample the header on this cadence and let local control orders interrupt
+/// the wait.
+const FRAME_POLL: Duration = Duration::from_millis(4);
+
+/// How the reader waits for the next frame while a sink is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameWait {
+    /// Linux (#3016): sample the ring's header every so often on the orders'
+    /// condvar, so a kick or a new order interrupts the wait at once.
+    PollHeader(Duration),
+    /// macOS and Windows (as before #3016): sleep on the ring's own wake
+    /// (`RingReader::wait_newer`: the Windows event, the macOS wake word) for
+    /// up to this long, then look at the orders. No fixed-rate wakeups while
+    /// the program is idle, and a published frame is picked up at once.
+    RingWake(Duration),
+}
+
+/// The frame wait for a target: the header poll is Linux's only.
+const fn frame_wait_for(linux: bool) -> FrameWait {
+    if linux {
+        FrameWait::PollHeader(FRAME_POLL)
+    } else {
+        FrameWait::RingWake(FRAME_WAIT)
+    }
+}
+
+/// This build's frame wait.
+const FRAME_WAIT_MODE: FrameWait = frame_wait_for(cfg!(target_os = "linux"));
 
 /// What became of a frame handed to the Linux presenter.
 #[cfg(target_os = "linux")]
@@ -114,9 +141,8 @@ pub struct PresentReport {
     /// the server; Windows: the copy in the mailbox with a redraw asked
     /// for). `None`: nothing was shown, the reason in `error`.
     pub committed_at: Option<Instant>,
-    /// The ring's slot is no longer read: every presenter copies it into a
-    /// buffer of its own before it answers. The lease goes once the report
-    /// arrives, never before.
+    /// The reader lease can go back. A zero-copy presenter holds its own
+    /// display pin for any pixels still in use.
     pub released: bool,
     /// Shown on screen (a hidden or unplaced slot acknowledges the frame and
     /// draws nothing).
@@ -160,18 +186,112 @@ impl CpuSinks {
     }
 }
 
+#[derive(Default)]
 struct Control {
-    stop: AtomicBool,
-    kick: AtomicBool,
-    ring: Mutex<RingOrder>,
+    orders: Mutex<Orders>,
     changed: Condvar,
-    sinks: Mutex<SinkOrder>,
 }
 
 #[derive(Default)]
+struct Orders {
+    stop: bool,
+    kick: bool,
+    ring: RingOrder,
+    sinks: SinkOrder,
+}
+
+impl Control {
+    fn orders(&self) -> MutexGuard<'_, Orders> {
+        self.orders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn update(&self, update: impl FnOnce(&mut Orders)) {
+        update(&mut self.orders());
+        self.changed.notify_one();
+    }
+
+    fn wait_for_frame(
+        &self,
+        reader: &RingReader,
+        last_id: u64,
+        ring_order: u64,
+        sinks_order: u64,
+        has_sink: bool,
+        frame_wait: FrameWait,
+    ) -> Wait {
+        self.wait_for_frame_with_hook(
+            reader,
+            last_id,
+            ring_order,
+            sinks_order,
+            has_sink,
+            frame_wait,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_frame_with_hook(
+        &self,
+        reader: &RingReader,
+        last_id: u64,
+        ring_order: u64,
+        sinks_order: u64,
+        has_sink: bool,
+        frame_wait: FrameWait,
+        mut before_wait: impl FnMut(),
+    ) -> Wait {
+        let mut orders = self.orders();
+        loop {
+            if orders.stop || orders.ring.order != ring_order || orders.sinks.order != sinks_order {
+                return Wait::Timeout;
+            }
+            if reader.retired() {
+                return Wait::Retired;
+            }
+            let latest = reader.latest_frame_id();
+            if has_sink && (latest > last_id || (orders.kick && latest != 0)) {
+                orders.kick = false;
+                return Wait::NewFrame(latest);
+            }
+            // Invoked while holding `orders` right before the wait so tests
+            // can prove a subsequent `kick()` (or publish) lands only after
+            // this thread is about to wait.
+            before_wait();
+            orders = match (has_sink, frame_wait) {
+                (false, _) => self
+                    .changed
+                    .wait(orders)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                (true, FrameWait::PollHeader(poll)) => {
+                    self.changed
+                        .wait_timeout(orders, poll)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+                (true, FrameWait::RingWake(timeout)) => {
+                    // The orders are free while this sleeps on the ring's
+                    // wake; a kick or a new order is read when it returns.
+                    drop(orders);
+                    if reader.wait_newer(last_id, timeout) == Wait::Retired {
+                        return Wait::Retired;
+                    }
+                    self.orders()
+                }
+            };
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 struct RingOrder {
-    /// The ring to map next (`None`: nothing to show).
+    /// The ring to map next (`None`: stop reading).
     handle: Option<PreviewCpuRing>,
+    retain_picture: bool,
+    /// A hard clear must survive a newer handover arriving before it is read.
+    detach_picture: bool,
     /// Bumped on every `set_ring`, so the thread tells a new order from the
     /// one it already mapped.
     order: u64,
@@ -199,11 +319,11 @@ impl CpuFrameSource {
         runtime: tokio::runtime::Handle,
     ) -> std::io::Result<Self> {
         let control = Arc::new(Control {
-            stop: AtomicBool::new(false),
-            kick: AtomicBool::new(false),
-            ring: Mutex::new(RingOrder::default()),
+            orders: Mutex::new(Orders {
+                sinks: SinkOrder { sinks, order: 1 },
+                ..Orders::default()
+            }),
             changed: Condvar::new(),
-            sinks: Mutex::new(SinkOrder { sinks, order: 1 }),
         });
         let thread_control = control.clone();
         let thread = std::thread::Builder::new()
@@ -234,37 +354,40 @@ impl CpuFrameSource {
     /// The ring to map (the backend's `preview.cpu.open` or `.status`
     /// answer); `None` takes the frames away.
     pub fn set_ring(&self, ring: Option<PreviewCpuRing>) {
-        let mut order = self
-            .control
-            .ring
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        order.handle = ring;
-        order.order += 1;
-        self.control.changed.notify_all();
+        self.order_ring(ring, false);
+    }
+
+    /// Stop reading while the Wayland picture stays up for the uncover probe.
+    pub fn rest_ring(&self) {
+        self.order_ring(None, true);
+    }
+
+    fn order_ring(&self, ring: Option<PreviewCpuRing>, retain_picture: bool) {
+        self.control.update(|orders| {
+            orders.ring.detach_picture |= ring.is_none() && !retain_picture;
+            orders.ring.handle = ring;
+            orders.ring.retain_picture = retain_picture;
+            orders.ring.order += 1;
+        });
     }
 
     /// The sinks that are on now (a route switch, a presenter attached or
-    /// detached); the thread takes them at its next frame.
+    /// detached); a new sink gets the latest frame even if production is idle.
     pub fn set_sinks(&self, sinks: CpuSinks) {
-        let mut order = self
-            .control
-            .sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        order.sinks = sinks;
-        order.order += 1;
-        self.control.changed.notify_all();
+        self.control.update(|orders| {
+            orders.sinks.sinks = sinks;
+            orders.sinks.order += 1;
+            orders.kick = true;
+        });
     }
 
     /// `present-kick`: the latest frame again, even if already shown.
     pub fn kick(&self) {
-        self.control.kick.store(true, Ordering::Release);
+        self.control.update(|orders| orders.kick = true);
     }
 
     pub fn stop(mut self) {
-        self.control.stop.store(true, Ordering::Release);
-        self.control.changed.notify_all();
+        self.control.update(|orders| orders.stop = true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -273,8 +396,7 @@ impl CpuFrameSource {
 
 impl Drop for CpuFrameSource {
     fn drop(&mut self) {
-        self.control.stop.store(true, Ordering::Release);
-        self.control.changed.notify_all();
+        self.control.update(|orders| orders.stop = true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -300,20 +422,16 @@ struct Reader {
 
 impl Reader {
     fn stopped(&self) -> bool {
-        self.control.stop.load(Ordering::Acquire)
+        self.control.orders().stop
     }
 
-    /// Takes a newer sink order, telling a new presenter the ring. Returns
-    /// true when the sinks changed.
-    fn refresh_sinks(&mut self) -> bool {
+    /// Takes a newer sink order, telling a new presenter the ring.
+    fn refresh_sinks(&mut self) {
         let (order, sinks) = {
-            let current = self
-                .control
-                .sinks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let orders = self.control.orders();
+            let current = &orders.sinks;
             if current.order == self.sinks_order {
-                return false;
+                return;
             }
             (current.order, current.sinks.clone())
         };
@@ -323,7 +441,6 @@ impl Reader {
         if let Ok(mut t) = self.telemetry.lock() {
             t.cpu_backing = Some(self.sinks.backing());
         }
-        true
     }
 
     /// The presenter maps its buffers over the ring the reader has: a
@@ -348,30 +465,44 @@ impl Reader {
                         None
                     }
                 });
+            let control = Arc::downgrade(&self.control);
+            presenter.wake_on_release(Arc::new(move || {
+                if let Some(control) = control.upgrade() {
+                    control.update(|orders| orders.kick = true);
+                }
+            }));
             presenter.set_ring(mapping);
         }
     }
 
     /// Waits for a ring order newer than `seen`; `None` on stop.
-    fn next_order(&self, seen: u64) -> Option<(u64, Option<PreviewCpuRing>)> {
-        let mut order = self
+    fn next_order(&self, seen: u64) -> Option<RingOrder> {
+        let mut orders = self
             .control
-            .ring
-            .lock()
+            .changed
+            .wait_while(self.control.orders(), |orders| {
+                !orders.stop && orders.ring.order == seen
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if self.stopped() {
-                return None;
-            }
-            if order.order != seen {
-                return Some((order.order, order.handle.clone()));
-            }
-            let (guard, _) = self
-                .control
-                .changed
-                .wait_timeout(order, FRAME_WAIT)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            order = guard;
+        (!orders.stop).then(|| {
+            let order = orders.ring.clone();
+            orders.ring.detach_picture = false;
+            order
+        })
+    }
+
+    /// Let the backend publish a ring before asking again. A new ring order
+    /// supersedes the retry immediately.
+    fn retry_reopen(&self, seen: u64) {
+        let (orders, _) = self
+            .control
+            .changed
+            .wait_timeout_while(self.control.orders(), REOPEN_SPACING, |orders| {
+                !orders.stop && orders.ring.order == seen
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !orders.stop && orders.ring.order == seen {
+            let _ = self.requests.send(CpuRequest::Reopen);
         }
     }
 
@@ -381,24 +512,28 @@ impl Reader {
         // backend not having moved on yet.
         let mut retired: Option<u64> = None;
         self.refresh_sinks();
-        while let Some((order, ring)) = self.next_order(seen) {
+        while let Some(RingOrder {
+            handle,
+            retain_picture,
+            detach_picture,
+            order,
+        }) = self.next_order(seen)
+        {
             seen = order;
-            let Some(ring) = ring else {
+            if detach_picture || handle.is_none() {
+                self.set_current_ring(None, retain_picture && !detach_picture);
+            }
+            let Some(ring) = handle else {
                 // No ring yet (the backend waits for its first frame with
                 // pixels): ask again shortly.
                 self.note_ring(false, 0);
-                self.set_current_ring(None);
-                std::thread::sleep(REOPEN_SPACING);
-                if !self.stopped() {
-                    let _ = self.requests.send(CpuRequest::Reopen);
-                }
+                self.retry_reopen(seen);
                 continue;
             };
             if stale_handover(retired, ring.generation) {
                 // The status had not moved past the retired ring: ask again
                 // after a moment.
-                std::thread::sleep(REOPEN_SPACING);
-                let _ = self.requests.send(CpuRequest::Reopen);
+                self.retry_reopen(seen);
                 continue;
             }
             let handle = RingHandle {
@@ -422,8 +557,8 @@ impl Reader {
                         t.last_error = Some(format!("CPU preview ring: {error}"));
                     }
                     self.note_ring(false, 0);
-                    std::thread::sleep(REOPEN_SPACING);
-                    let _ = self.requests.send(CpuRequest::Reopen);
+                    self.set_current_ring(None, false);
+                    self.retry_reopen(seen);
                     continue;
                 }
             };
@@ -440,10 +575,12 @@ impl Reader {
                 ),
             );
             self.note_ring(true, ring.generation);
-            self.set_current_ring(Some(&reader));
+            self.set_current_ring(Some(&reader), false);
             let exit = self.present_from(&reader, seen);
             self.note_ring(false, ring.generation);
-            self.set_current_ring(None);
+            if exit == PresentExit::Retired {
+                self.set_current_ring(None, false);
+            }
             if exit == PresentExit::Stopped || self.stopped() {
                 break;
             }
@@ -453,13 +590,13 @@ impl Reader {
                 let _ = self.requests.send(CpuRequest::Reopen);
             }
         }
-        self.set_current_ring(None);
+        self.set_current_ring(None, false);
     }
 
     /// The ring the presenter builds its buffers over follows the one the
     /// reader has (a duplicate of the descriptor; nothing on Windows).
     #[cfg(target_os = "linux")]
-    fn set_current_ring(&mut self, reader: Option<&RingReader>) {
+    fn set_current_ring(&mut self, reader: Option<&RingReader>, retain_picture: bool) {
         self.current_ring = reader.and_then(|reader| match reader.fd().try_clone_to_owned() {
             Ok(fd) => Some((fd, *reader.info())),
             Err(error) => {
@@ -470,11 +607,17 @@ impl Reader {
                 None
             }
         });
-        self.tell_presenter_ring();
+        if retain_picture {
+            if let Some(crate::CpuPresenterClient::Child(presenter)) = &self.sinks.presenter {
+                presenter.rest_ring();
+            }
+        } else {
+            self.tell_presenter_ring();
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn set_current_ring(&mut self, _reader: Option<&RingReader>) {}
+    fn set_current_ring(&mut self, _reader: Option<&RingReader>, _retain_picture: bool) {}
 
     fn note_ring(&self, open: bool, generation: u64) {
         if let Ok(mut t) = self.telemetry.lock() {
@@ -499,32 +642,20 @@ impl Reader {
             if self.stopped() {
                 return PresentExit::Stopped;
             }
-            {
-                let current = self
-                    .control
-                    .ring
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if current.order != order {
-                    return PresentExit::NewOrder;
-                }
+            if self.control.orders().ring.order != order {
+                return PresentExit::NewOrder;
             }
             self.refresh_sinks();
-            if self.sinks.is_empty() {
-                // Nothing to show into: the frames stay in the ring.
-                std::thread::sleep(NO_SINK_WAIT);
-                continue;
-            }
-            let kick = self.control.kick.swap(false, Ordering::AcqRel);
-            match reader.wait_newer(last_id, FRAME_WAIT) {
+            match self.control.wait_for_frame(
+                reader,
+                last_id,
+                order,
+                self.sinks_order,
+                !self.sinks.is_empty(),
+                FRAME_WAIT_MODE,
+            ) {
                 Wait::Retired => return PresentExit::Retired,
-                Wait::Timeout => {
-                    if kick && last_id > 0 {
-                        last_id -= 1;
-                    } else {
-                        continue;
-                    }
-                }
+                Wait::Timeout => continue,
                 Wait::NewFrame(_) => {}
             }
             let Some(leased) = reader.lease_latest() else {
@@ -920,6 +1051,139 @@ mod tests {
         assert!(kept.pixels.iter().all(|&byte| byte == 0x22));
         assert_ne!(kept.frame_id, shown);
         source.stop();
+    }
+
+    #[test]
+    fn kick_interrupts_the_frame_wait_and_replays_an_idle_ring() {
+        use videorc_preview_ring::RingWriter;
+
+        let mut writer = RingWriter::create(77, 2, 2, 4).expect("ring");
+        let frame_id = writer.begin().unwrap().publish(1, 0);
+        let handle = writer.handle().clone();
+        let control = Arc::new(Control::default());
+        let reader_control = control.clone();
+        let (waiting, ready) = std::sync::mpsc::channel();
+        let (answer, replayed) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let reader = RingReader::open(&handle).unwrap();
+            let mut waiting = Some(waiting);
+            // A 5 s poll interval ensures this fails if kick only sets the
+            // flag without waking `changed.notify_one()`. Signaling from the
+            // hook while holding `orders` guarantees `kick()` runs only after
+            // `wait_timeout` atomically releases the lock and sleeps.
+            let result = reader_control.wait_for_frame_with_hook(
+                &reader,
+                frame_id,
+                0,
+                0,
+                true,
+                FrameWait::PollHeader(Duration::from_secs(5)),
+                || {
+                    if let Some(tx) = waiting.take() {
+                        let _ = tx.send(());
+                    }
+                },
+            );
+            answer.send(result).unwrap();
+        });
+        let source = CpuFrameSource {
+            control,
+            thread: Some(thread),
+        };
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        source.kick();
+        assert_eq!(
+            replayed.recv_timeout(Duration::from_millis(500)).unwrap(),
+            Wait::NewFrame(frame_id)
+        );
+    }
+
+    /// #3016 follow-up: only Linux polls the ring's header every 4 ms;
+    /// macOS and Windows sleep on the ring's wake as before.
+    #[test]
+    fn only_linux_polls_the_ring_header() {
+        assert_eq!(
+            frame_wait_for(true),
+            FrameWait::PollHeader(Duration::from_millis(4))
+        );
+        assert_eq!(frame_wait_for(false), FrameWait::RingWake(FRAME_WAIT));
+        assert_eq!(
+            FRAME_WAIT_MODE,
+            if cfg!(target_os = "linux") {
+                FrameWait::PollHeader(FRAME_POLL)
+            } else {
+                FrameWait::RingWake(FRAME_WAIT)
+            }
+        );
+    }
+
+    /// Runs one `RingWake` frame wait on its own thread, after a first frame
+    /// was published and seen; `on_wait` runs once the thread is about to
+    /// sleep. Returns what the wait ended with, the first frame's id, and how
+    /// long the wait took after `on_wait` started.
+    fn ring_wake_wait(
+        generation: u64,
+        ring_timeout: Duration,
+        on_wait: impl FnOnce(&mut videorc_preview_ring::RingWriter, &CpuFrameSource),
+    ) -> (Wait, u64, Duration) {
+        use videorc_preview_ring::RingWriter;
+
+        // Each test its own generation: the macOS ring is named by pid and
+        // generation, so tests running side by side must not share one.
+        let mut writer = RingWriter::create(generation, 2, 2, 4).expect("ring");
+        let first = writer.begin().unwrap().publish(1, 0);
+        let handle = writer.handle().clone();
+        let control = Arc::new(Control::default());
+        let reader_control = control.clone();
+        let (waiting, ready) = std::sync::mpsc::channel();
+        let (answer, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let reader = RingReader::open(&handle).unwrap();
+            let mut waiting = Some(waiting);
+            let wait = reader_control.wait_for_frame_with_hook(
+                &reader,
+                first,
+                0,
+                0,
+                true,
+                FrameWait::RingWake(ring_timeout),
+                || {
+                    if let Some(tx) = waiting.take() {
+                        let _ = tx.send(());
+                    }
+                },
+            );
+            answer.send(wait).unwrap();
+        });
+        let source = CpuFrameSource {
+            control,
+            thread: Some(thread),
+        };
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        on_wait(&mut writer, &source);
+        let wait = result.recv_timeout(Duration::from_secs(10)).unwrap();
+        (wait, first, started.elapsed())
+    }
+
+    #[test]
+    fn the_ring_wake_picks_up_a_published_frame_at_once() {
+        // A 5 s ring sleep: only the ring's own wake can end it in time.
+        let (wait, first, took) = ring_wake_wait(78, Duration::from_secs(5), |writer, _| {
+            writer.begin().unwrap().publish(2, 0);
+        });
+        assert!(matches!(wait, Wait::NewFrame(id) if id > first), "{wait:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    #[test]
+    fn the_ring_wake_replays_on_a_kick_within_one_ring_sleep() {
+        // No frame is published: the kick is read when the ring sleep ends.
+        let (wait, first, took) = ring_wake_wait(79, Duration::from_millis(50), |_, source| {
+            source.kick();
+        });
+        assert_eq!(wait, Wait::NewFrame(first));
+        assert!(took < Duration::from_secs(1), "took {took:?}");
     }
 
     #[test]

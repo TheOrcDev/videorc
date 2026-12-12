@@ -13,14 +13,17 @@ const READY_PREFIX = 'READY '
  * Every variable that moves a backend's profile somewhere else. A proof sets all of
  * them (isolated) or none (account): an inherited one must never point a run at
  * another profile or another secrets store. VIDEORC_SECRETS_PATH wins over the
- * database's folder (`secrets.rs`, `secrets_path`), so it is pinned too.
+ * database's folder (`secrets.rs`, `secrets_path`), so it is pinned too, and so
+ * is VIDEORC_RECORDINGS_DIR: a Library recording a proof seeds must never land in
+ * the account's own ~/Movies/Videorc/Recordings.
  */
 export const PROFILE_OVERRIDE_KEYS = [
   'VIDEORC_APP_DATA_DIR',
   'VIDEORC_DATABASE_PATH',
   'VIDEORC_USER_DATA_DIR',
   'VIDEORC_SECRETS_PATH',
-  'VIDEORC_SECRET_STORE'
+  'VIDEORC_SECRET_STORE',
+  'VIDEORC_RECORDINGS_DIR'
 ]
 
 // Nothing a proof does is a real install's usage or a stream's email.
@@ -38,6 +41,7 @@ export function profileEnv(profileDir, extra = {}) {
     VIDEORC_USER_DATA_DIR: `${profileDir}/user-data`,
     VIDEORC_SECRETS_PATH: `${profileDir}/app-data/videorc-secrets.json`,
     VIDEORC_SECRET_STORE: 'json-file',
+    VIDEORC_RECORDINGS_DIR: `${profileDir}/app-data/recordings`,
     ...QUIET,
     ...extra
   }

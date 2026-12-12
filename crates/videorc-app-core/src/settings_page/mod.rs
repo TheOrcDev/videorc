@@ -306,6 +306,8 @@ pub struct GeneralInput<'a> {
     pub stream_manager_enabled: bool,
     pub chat: &'a Loaded<ChatEmotes>,
     pub usage: &'a Loaded<UsageStats>,
+    /// `srtInput.get`, `None` until it answered (plan 255).
+    pub srt_input: Option<&'a videorc_protocol::SrtInputState>,
     /// `firstRunReplayLocked`: a recording or livestream starts, runs or
     /// stops (the Clips ring alone is no session).
     pub session_active: bool,
@@ -348,6 +350,8 @@ pub struct GeneralView {
     pub usage_loaded: bool,
     pub usage_enabled: bool,
     pub usage_env_disabled: bool,
+    /// The SRT input switch's state; `None` hides it (D9: macOS only).
+    pub srt_input: Option<bool>,
     pub elsewhere: Vec<ElsewhereRow>,
 }
 
@@ -403,6 +407,10 @@ pub fn general_view(input: &GeneralInput<'_>) -> GeneralView {
         usage_loaded: input.usage.value.is_some(),
         usage_enabled: input.usage.value.is_some_and(|usage| usage.enabled),
         usage_env_disabled: input.usage.value.is_some_and(|usage| usage.env_disabled),
+        srt_input: input
+            .srt_input
+            .filter(|state| state.supported)
+            .map(|state| state.enabled),
         elsewhere: vec![
             ElsewhereRow {
                 id: "account",
@@ -537,9 +545,40 @@ mod tests {
             stream_manager_enabled: true,
             chat,
             usage,
+            srt_input: None,
             session_active: false,
             first_run_ported: false,
             account_name: None,
+        }
+    }
+
+    fn srt_input(supported: bool, enabled: bool) -> videorc_protocol::SrtInputState {
+        serde_json::from_value(json!({
+            "supported": supported, "enabled": enabled, "port": 9000,
+            "connection": "wifi", "latencyMs": 120, "passphrase": "secret",
+            "cameraId": "srt:camera", "cameraName": "SRT Camera (port 9000)",
+            "status": {"listening": false, "signal": "waiting", "senderConnected": false,
+                       "senderSession": 0, "framesDecoded": 0, "detail": "Waiting"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_srt_input_switch_shows_only_where_the_backend_supports_it() {
+        let chat = Loaded::default();
+        let usage = Loaded::default();
+        assert_eq!(general_view(&input(&chat, &usage)).srt_input, None);
+
+        let unsupported = srt_input(false, false);
+        let mut off_macos = input(&chat, &usage);
+        off_macos.srt_input = Some(&unsupported);
+        assert_eq!(general_view(&off_macos).srt_input, None);
+
+        for enabled in [false, true] {
+            let state = srt_input(true, enabled);
+            let mut on_macos = input(&chat, &usage);
+            on_macos.srt_input = Some(&state);
+            assert_eq!(general_view(&on_macos).srt_input, Some(enabled));
         }
     }
 
