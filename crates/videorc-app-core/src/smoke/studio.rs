@@ -224,6 +224,9 @@ pub fn state_json(snapshot: &StudioSnapshot) -> Value {
         // case waits on after each lane).
         "microphoneMuted": snapshot.settings.capture.audio.microphone_muted,
         "lastError": snapshot.last_error,
+        // The standing-by microphone's last answer (`audio.mic.arm`): the idle
+        // meter's feed, so a smoke whose meter never moves can say why.
+        "warmMicrophone": snapshot.warm_microphone,
         // The Clips ring as the Output page reads it, so a smoke whose ring
         // never settles can say why (a block or a wait).
         "clips": {
@@ -2317,7 +2320,11 @@ impl SmokeCommandHandler for StudioSmoke {
                         "session": state_json(&self.studio.snapshot()),
                         "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
                 }
-                "studio-state" => Ok(state_json(&self.studio.snapshot())),
+                "studio-state" => {
+                    let mut state = state_json(&self.studio.snapshot());
+                    state["warmFollow"] = self.studio.warm_microphone_follow_json();
+                    Ok(state)
+                }
                 "studio-record" => self.record(params).await,
                 "studio-stop" => self.stop(params).await,
                 "studio-capture-configure" => self.capture_configure(params).await,

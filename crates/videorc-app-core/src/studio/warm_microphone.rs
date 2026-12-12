@@ -74,6 +74,10 @@ pub fn meter_only(keep_microphone_warm: bool) -> bool {
 pub enum MeterPage {
     Studio,
     Sources,
+    /// First-run setup, for as long as it is open, whatever its step
+    /// (`first-run-setup.tsx` wraps it in `StudioMicVisualProvider enabled`):
+    /// its Sound check's meter and "Set level for me" read this feed.
+    Setup,
 }
 
 /// What the effect reads, besides the pages.
@@ -119,6 +123,7 @@ pub struct WarmDue {
 pub struct WarmMicCore {
     studio_shown: bool,
     sources_shown: bool,
+    setup_shown: bool,
     /// The main window is not on screen (minimized, hidden or fully covered):
     /// `documentVisible` false. Starts on screen.
     window_hidden: bool,
@@ -135,6 +140,7 @@ impl WarmMicCore {
         let slot = match page {
             MeterPage::Studio => &mut self.studio_shown,
             MeterPage::Sources => &mut self.sources_shown,
+            MeterPage::Setup => &mut self.setup_shown,
         };
         let changed = *slot != shown;
         *slot = shown;
@@ -153,7 +159,7 @@ impl WarmMicCore {
     /// open, a backend-metered, unmuted microphone is selected, and no room is
     /// open.
     pub fn wanted(&self, inputs: &WarmInputs) -> bool {
-        (self.studio_shown || self.sources_shown)
+        (self.studio_shown || self.sources_shown || self.setup_shown)
             && !self.window_hidden
             && inputs.access_open
             && inputs.connected
@@ -264,6 +270,25 @@ impl WarmMicCore {
 }
 
 impl<B: StudioBackend> Studio<B> {
+    /// What the standing-by microphone follows, for a smoke whose meter never
+    /// moves (`studio-state`'s `warmFollow`): the pages, the window and the
+    /// last decision (`None` before the first look).
+    pub fn warm_microphone_follow_json(&self) -> serde_json::Value {
+        let inner = self.lock();
+        let core = &inner.warm_mic;
+        serde_json::json!({
+            "studioShown": core.studio_shown,
+            "sourcesShown": core.sources_shown,
+            "setupShown": core.setup_shown,
+            "windowHidden": core.window_hidden,
+            "followed": core.followed.as_ref().map(|(connected, bus_owns, action)| serde_json::json!({
+                "connected": connected,
+                "busOwns": bus_owns,
+                "action": format!("{action:?}"),
+            })),
+        })
+    }
+
     /// A meter page shows or hides (`StudioMicVisualProvider`'s `enabled`).
     /// The grant is the one the Studio holds, read again each time the main
     /// window comes to the front, wherever the page is.
@@ -382,6 +407,28 @@ mod tests {
         assert!(access_open(MediaAccessStatus::NotApplicable));
         assert!(!access_open(MediaAccessStatus::NotDetermined));
         assert!(meter_only(false) && !meter_only(true));
+    }
+
+    #[test]
+    fn first_run_setup_feeds_its_sound_check_whatever_page_is_behind_it() {
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        core.follow(&inputs(), now);
+        core.take_due(now);
+        // Setup opens over a page with no meter (Settings' Run setup again).
+        assert!(core.set_page(MeterPage::Setup, true));
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        // Setup closes: disarm.
+        assert!(core.set_page(MeterPage::Setup, false));
+        assert!(core.follow(&inputs(), now));
+        assert_eq!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Disarm)
+        );
     }
 
     #[test]

@@ -106,6 +106,7 @@ const { values } = parseArgs({
     tabwalk: { type: 'boolean', default: false },
     keywalk: { type: 'boolean', default: false },
     camera: { type: 'boolean', default: false },
+    'real-devices': { type: 'boolean', default: false },
     mitm: { type: 'boolean', default: false },
     'max-tabs': { type: 'string', default: '120' },
     'keep-private': { type: 'boolean', default: false },
@@ -336,6 +337,9 @@ const launchRaw = (behindMitm = null) =>
       VIDEORC_SMOKE_OUTPUT_DIR: shotsDir,
       VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
       VIDEORC_PREMIUM_FEATURES: 'basic',
+      // `--real-devices`: the run opts in to a real camera or microphone (a scenario that needs the owner at one). The
+      // launcher takes the opt-in only from the launch itself, never from the shell.
+      ...(values['real-devices'] ? { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' } : {}),
       ...(values.camera
         ? { VIDEORC_FIXTURE_CAMERA: join(repo, 'scripts', 'fixtures', 'camera-background') }
         : {})

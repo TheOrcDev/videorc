@@ -664,6 +664,10 @@ impl FirstRunScreen {
         self.opened_at = Some(Instant::now());
         self.samples.clear();
         self.studio.set_clips_first_run_setup_open(true);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            true,
+        );
         self.prepare_poster(cx);
         // A setup already open keeps its moving picture.
         if !was_open {
@@ -688,6 +692,10 @@ impl FirstRunScreen {
         self.opened_at = Some(Instant::now());
         self.samples.clear();
         self.studio.set_clips_first_run_setup_open(true);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            true,
+        );
         if self.startup.is_none() {
             let store = BufStore::from_studio(&self.studio);
             self.startup = Some(fr::FirstRunStartup::new(&store));
@@ -985,6 +993,10 @@ impl FirstRunScreen {
         // The shader stops with setup.
         self.reset_backdrop();
         self.studio.set_clips_first_run_setup_open(false);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            false,
+        );
         self.persist_complete(leave.completion);
         if let Some(page) = leave.open_page {
             cx.emit(OpenPage(page));

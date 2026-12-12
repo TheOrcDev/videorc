@@ -800,6 +800,13 @@ impl Shell {
             workspace_painted_before_setup: false,
         };
         shell.sync_docked_preview(cx);
+        // The page it opens on hears that it shows, as a switch to it says
+        // (`navigate` only tells a page that changed): the Studio's meter
+        // stood dead after launch until another page was visited.
+        let page = shell.page;
+        shell.studio.update(cx, |studio, cx| {
+            studio.set_active(page == PageId::Studio, cx)
+        });
         shell.arm_clock(cx);
         shell.load_account_face(cx);
         shell
