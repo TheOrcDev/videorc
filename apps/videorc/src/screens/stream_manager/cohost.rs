@@ -44,6 +44,20 @@ use videorc_protocol::cohost::CohostUtteranceState;
 
 use super::sidekick::SidekickPane;
 
+/// Every untyped event the Sidekick pane reads: its own loop's three, and
+/// [`SidekickPane::cohost_event`]'s. The loop hands the UI thread only
+/// these, so a name missing here is an event the pane never sees (the
+/// avatar's bubble, its outputs and the message on stream stopped updating
+/// when the loop kept only the first three).
+pub(super) const PANE_EVENTS: &[&str] = &[
+    "cohost.state",
+    "cohost.settings.changed",
+    "account.changed",
+    "cohost.buddy.state",
+    "overlays.layout",
+    HIGHLIGHT_EVENT,
+];
+
 actions!(
     sidekick_list,
     [
@@ -291,6 +305,8 @@ impl SidekickPane {
     }
 
     /// The backend's events the Co-host pane reads, beside the pane's own.
+    /// Each name it matches is in [`PANE_EVENTS`], or the pane's loop never
+    /// hands it over.
     pub(super) fn cohost_event(&mut self, event: &str, payload: &Value, cx: &mut Context<Self>) {
         match event {
             "cohost.buddy.state" => {

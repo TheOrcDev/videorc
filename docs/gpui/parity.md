@@ -296,8 +296,12 @@ Still unticked on Windows (all ticked on macOS and Linux):
 - **Scene canvas** (P516, P518, P534): the dark look passes. In the light look the scene still shows "Test pattern"
   after the state sets the fixture screen (`display:smoke-stage`), so there is no "Select Screen capture" to click.
   Keeping the screen between looks didn't change that; the cause isn't found yet.
-- **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
-  read.
+- **P1275** (ticked 2026-12-12): the bubble never reached the pane. Since #2883 the Sidekick pane's event loop handed
+  the UI thread only `cohost.state`, `cohost.settings.changed` and `account.changed`, so `cohost.buddy.state` (the
+  avatar's bubble and state), `overlays.layout` (on stream or in the recording) and `comments.highlight.status` (the
+  message on stream) were dropped before the pane read them. The loop now takes every event the pane reads
+  (`PANE_EVENTS`). `scripts/lib/parity-proof-cohost-bubble.mjs` (PASS 2/2) is `cohost-avatar-alive` with the bubble
+  pushed by the backend proxy last.
 - **P1510**: the text context menu has no spelling items on Windows.
 - **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
   P1359's marker cluster menu in a state of its own that never presses Play.
@@ -3313,7 +3317,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1272 | Promises "Done" / "Dismiss" | Clears open promises | `renderer/components/cohost-pane.tsx:1056` | [x] | [x] | [x] |
 | P1273 | "Say hi" list "Greeted" | Marks first-timers as greeted | `renderer/components/cohost-pane.tsx:1128` | [x] | [x] | [x] |
 | P1274 | "Welcome back" list actions | Returning viewers | `renderer/components/cohost-pane.tsx:1193` | [x] | [x] | [x] |
-| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [x] | [ ] | [x] |
+| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [x] | [x] | [x] |
 | P1276 | Off-outputs alert + actions (show on stream / use Suggest) | Explains that the avatar is not visible | `renderer/components/cohost-pane.tsx:761` | [x] | [x] | [x] |
 | P1277 | "Say something on stream" input (Enter talk, ⌘/Ctrl+Enter laugh) | Avatar speaks typed text in its bubble | `renderer/components/cohost-pane.tsx:809` | [x] | [x] | [x] |
 | P1278 | "React on stream" chips (disabled reasons) | Triggers avatar reactions | `renderer/components/cohost-pane.tsx:831` | [x] | [x] | [x] |
