@@ -32,7 +32,7 @@ use super::reveal_label;
 use super::work::clips_could_not_start;
 use crate::notices::Store;
 use crate::notices::toasts::{
-    MicrophoneNotice, MicrophonePhase, Notice, NoticeKind, RuntimeActivity,
+    MicrophoneNotice, MicrophonePhase, Notice, NoticeAction, NoticeKind, RuntimeActivity,
     recording_startup_health_toast,
 };
 use crate::notices::types::{Action, ActionKind, Input};
@@ -254,6 +254,27 @@ pub enum SessionPress {
     OpenSources,
 }
 
+impl SessionPress {
+    /// The app's action for this press: Play is the take in the system's
+    /// player (the Library when it has no id or won't open), Open in Library
+    /// the take's row, the reveal its file in the file manager.
+    pub fn notice_action(self) -> NoticeAction {
+        match self {
+            Self::Play { session_id } => NoticeAction::PlayRecording {
+                session_id: Some(session_id),
+            },
+            Self::OpenLibrary { session_id } => NoticeAction::OpenLibrary { session_id },
+            Self::Reveal { session_id } => NoticeAction::RevealSession { session_id },
+            Self::OpenSources => NoticeAction::OpenPage(crate::nav::PageId::Sources),
+        }
+    }
+}
+
+/// [`session_press`] as the app's action, for the bell's buttons.
+pub fn session_action(key: &str, action_id: &str) -> Option<NoticeAction> {
+    session_press(key, action_id).map(SessionPress::notice_action)
+}
+
 /// The press for an entry's button; `None` when it is not this source's.
 pub fn session_press(key: &str, action_id: &str) -> Option<SessionPress> {
     if let Some(take) = key.strip_prefix("recording-saved:") {
@@ -458,6 +479,63 @@ mod tests {
             input.detail.as_deref(),
             Some("Your stream uses it now. Check the output before you continue.")
         );
+    }
+
+    /// Q290: a fresh "Recording saved" entry's buttons each name an action
+    /// the app runs (the bell greyed them when none did), as Electron's
+    /// `openFinishedRecording` and `openLibrary(sessionId)`.
+    #[test]
+    fn a_fresh_recording_saved_entry_has_an_action_for_each_button() {
+        let mut store = Store::new(0, 0);
+        session_finished(
+            &mut store,
+            RuntimeActivity::Recording,
+            Some("take-1"),
+            None,
+            1_000,
+        );
+        let entry = store
+            .snapshot()
+            .iter()
+            .find(|entry| entry.key == recording_saved_key(Some("take-1")))
+            .expect("Recording saved");
+        let actions: Vec<_> = entry
+            .actions
+            .iter()
+            .map(|button| session_action(&entry.key, &button.id))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                Some(NoticeAction::PlayRecording {
+                    session_id: Some("take-1".into())
+                }),
+                Some(NoticeAction::OpenLibrary {
+                    session_id: Some("take-1".into())
+                }),
+            ]
+        );
+        // Without an id, Play is the Library, as Electron's.
+        let unnamed = recording_saved(None);
+        for button in &unnamed.actions {
+            assert_eq!(
+                session_action(&unnamed.key, &button.id),
+                Some(NoticeAction::OpenLibrary { session_id: None })
+            );
+        }
+        // The cleaned copy's Play and reveal, and Open Sources.
+        let cleaned = noise_cleanup_completed("j1", "take-9");
+        assert_eq!(
+            session_action(&cleaned.key, &cleaned.actions[1].id),
+            Some(NoticeAction::RevealSession {
+                session_id: "take-9".into()
+            })
+        );
+        assert_eq!(
+            session_action("source-fallback:camera", "open-sources"),
+            Some(NoticeAction::OpenPage(crate::nav::PageId::Sources))
+        );
+        assert_eq!(session_action("clips", "play"), None);
     }
 
     /// The words are Electron's.

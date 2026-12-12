@@ -517,6 +517,29 @@ impl Shell {
                     });
                     window.activate_window();
                 }
+                // "Recording saved"'s Play (Electron's
+                // `openFinishedRecording`): the take in the system's player,
+                // or the Library when it has no id or won't open.
+                NoticeNavigate::Action(NoticeAction::PlayRecording {
+                    session_id: Some(session_id),
+                }) => {
+                    let session_id = session_id.clone();
+                    this.library.update(cx, |library, cx| {
+                        library.play_from_notice(session_id, window, cx)
+                    });
+                }
+                NoticeNavigate::Action(NoticeAction::PlayRecording { session_id: None }) => {
+                    this.open_page(PageId::Library, window, cx);
+                    this.library
+                        .update(cx, |library, cx| library.focus_session(None, window, cx));
+                    window.activate_window();
+                }
+                // "MP4 ready"'s Show in Finder (`revealSession`).
+                NoticeNavigate::Action(NoticeAction::RevealSession { session_id }) => {
+                    let session_id = session_id.clone();
+                    this.library
+                        .update(cx, |library, cx| library.reveal_from_notice(session_id, cx));
+                }
                 NoticeNavigate::Action(NoticeAction::OpenHealth) => {
                     this.open_page(PageId::Diagnostics, window, cx);
                     window.activate_window();

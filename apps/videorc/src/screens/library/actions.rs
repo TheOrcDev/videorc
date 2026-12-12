@@ -217,6 +217,43 @@ impl LibraryScreen {
             cx,
         );
     }
+    /// The bell's Play on "Recording saved" (Electron's
+    /// `openFinishedRecording`): the take in the system's player, by its id
+    /// (the new take may not be a row yet). When it won't open, the take in
+    /// the Library, as Electron's `openLibrary(sessionId)`.
+    pub fn play_from_notice(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.clone();
+        let target = id.clone();
+        let task = self.runtime.spawn(async move { files.path(&target).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Couldn't open the recording.".into()));
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(path) => crate::app::menus::open_path_or_capture(&path, cx),
+                Err(_) => {
+                    cx.emit(Navigate(videorc_app_core::nav::PageId::Library));
+                    this.focus_session(Some(&id), window, cx);
+                    window.activate_window();
+                }
+            });
+        })
+        .detach();
+    }
+    /// The bell's Show in Finder on "MP4 ready" (`revealSession`): the
+    /// take's file in the file manager, by its id.
+    pub fn reveal_from_notice(&mut self, id: String, cx: &mut Context<Self>) {
+        let files = self.files.clone();
+        self.task(
+            async move { files.path(&id).await },
+            |_, result, cx| {
+                if let Ok(path) = result {
+                    cx.reveal_path(&path);
+                }
+            },
+            cx,
+        );
+    }
     pub(super) fn ask_delete(
         &mut self,
         ids: Vec<String>,
