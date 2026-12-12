@@ -1453,6 +1453,13 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   only. A first open is 1120 × 720, and asked for 200 × 200 the window stays 320 × 360, in its narrow layout (each read
   back within a pixel; the display is scaled). Proof runs neither restore nor save the frame, so the once-only move of
   an old 420 × 640 frame is `stream_manager::frame::migrate`'s unit tests. No app change. Ticked.
+- **Cloud recording watch (P397)**: new `scripts/lib/parity-proof-library-cloud-watch.mjs`, PASS 3/3, with the
+  backend proxy and the debug cloud list (`studio-library-cloud-parity-seed`, so the re-read sends nothing). A cloud
+  recording's start and stop, pushed as `cloud.state`, put "Latest take · Saving in the cloud… · Processing" first on
+  Library → Cloud. Changed: GPUI watched the stop and polled for the take, but never drew that row (the view's
+  `Rows { processing }` was dropped); it is Electron's `ProcessingRow` now, a list row with a spinner and an outline
+  "Processing" badge. The Library Cloud proof's cloud states pass again after the change (the player states were not
+  run: they press Play). Ticked.
 - **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
   `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
   free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
@@ -2007,7 +2014,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P395 | Room controller (no UI) | Runs room, hands value to cloud context | `renderer/components/studio/talk-show-room-host.tsx:31` | [x] | [ ] | [x] |
 | P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [x] | [x] |
-| P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [ ] | [x] |
+| P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [x] | [x] |
 | P398 | Scripted room hook | Smoke-test scripted room *(dev builds only)* | `renderer/components/studio/talk-show-room-host.tsx:55` | dev | dev | dev |
 | P399 | Videorc Camera retire | Room program camera ends with room *(Windows: hidden until proven, plan 260 "What parity means")* | `renderer/components/studio/talk-show-room-host.tsx:89` | [x] | n/a | [x] |
 | P400 | Camera-off avatar | Circle with initial; "Camera off" for screen readers | `renderer/components/studio/camera-off-avatar.tsx:12` | [x] | [x] | [x] |
