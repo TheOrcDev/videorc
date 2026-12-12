@@ -1403,6 +1403,9 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   time. The debug-only `studio-soundboard-parity-seed {pageOffline}` shows the Sounds page offline over a connected
   backend, and reads the board again when it turns back off, as a reconnect does.
 - **Ticked**: P426, P427, P429-P438, P441-P444, P446-P451, P1307-P1309, P1312-P1318.
+- **Avatar Try (P1129)**: `scripts/lib/parity-proof-avatar-try.mjs`, PASS 1/1. "Try the follow reaction" only animates
+  the page's preview (silent). The preview names no pose in the tree, so the state's `before` and `after` shots are the
+  proof: Flint at rest, then a quarter second after Try turned with an arm up (Wave, the follow default). Ticked.
 
 ## Counts
 
@@ -3012,7 +3015,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1127 | Section "Reactions" grouped as Viewers / Regulars / Your stream | Maps stream events to avatar reactions | `renderer/components/buddy-reactions-section.tsx:66` | [x] | [x] | [x] |
 | P1128 | Per-trigger reaction select (Follow, Sub, Gifted subs, Raid…) | Picks the reaction for each event | `renderer/components/buddy-reactions-section.tsx:114` | [x] | [x] | [x] |
-| P1129 | "Try the … reaction" button | Plays the reaction in the preview | `renderer/components/buddy-reactions-section.tsx:131` | [x] | [ ] | [x] |
+| P1129 | "Try the … reaction" button | Plays the reaction in the preview | `renderer/components/buddy-reactions-section.tsx:131` | [x] | [x] | [x] |
 | P1130 | Section "Motion": slider + tick buttons "Off" / "Calm" / "Lively" | Sets how much the avatar moves | `renderer/components/buddy-motion-section.tsx:57` | [x] | [x] | [x] |
 | P1131 | "Sleep after" select | Idle time before the avatar sleeps | `renderer/components/buddy-motion-section.tsx:109` | [x] | [x] | [x] |
 | P1132 | "Breathing" switch | Slow breathing between events | `renderer/components/buddy-motion-section.tsx:146` | [x] | [x] | [x] |
