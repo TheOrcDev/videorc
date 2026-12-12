@@ -8347,6 +8347,7 @@ dependencies = [
  "uuid",
  "videorc-protocol",
  "videorc-updater",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

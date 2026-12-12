@@ -71,6 +71,10 @@ pub struct LibraryScreen {
     /// Noise cleanup's Premium gate from the account's entitlements
     /// (`noiseCleanupGate`): its reason while locked, `None` when allowed.
     noise_locked: Option<String>,
+    /// The chosen recordings folder and the recordings count its facts were
+    /// last read for: the footer's free space, read again when either
+    /// changes (`library-tab.tsx`'s `checkDirectory` effect).
+    free_space_read: Option<(std::path::PathBuf, usize)>,
 }
 impl gpui::EventEmitter<Navigate> for LibraryScreen {}
 /// A row's ⋯ → Sidekick report: Sidekick → Reports on that stream.
@@ -342,6 +346,7 @@ impl LibraryScreen {
             markers_dialog: DialogHandle::new(false),
             markers: None,
             noise_locked,
+            free_space_read: None,
         };
         #[cfg(debug_assertions)]
         if initial_smoke_cloud.is_some() {
@@ -357,7 +362,13 @@ impl LibraryScreen {
             session: &Session(&snapshot),
             clean_cut: &videorc_app_core::buddy::clean_cut_view::Rules,
             ui: &self.ui,
-            free_bytes: None,
+            // Only a chosen folder's: the default folder shows none, as in
+            // Electron (no directory handle, no facts).
+            free_bytes: snapshot
+                .recordings_folder
+                .facts
+                .and_then(|facts| facts.free_bytes)
+                .map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
             now: chrono::Utc::now(),
             clean_cuts: &data.clean_cuts,
             noise_jobs: &data.noise_jobs,

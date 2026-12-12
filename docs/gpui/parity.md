@@ -1196,7 +1196,8 @@ is pressed again.
 
 ## Windows: a chosen recordings folder, "Copied" and Sidekick's confirm cards (2026-12-11, #2786)
 
-P678, P679, P993, P995 and P1209 are ticked on Windows; P676 is unticked on Windows.
+P678, P679, P993, P995 and P1209 are ticked on Windows; P676 is unticked on Windows (ticked later, 2026-12-12:
+Windows now reads the free space).
 
 P678 and P679: new `scripts/lib/parity-proof-output-folder.mjs` (PASS 4/4). An empty folder in the temp directory is
 planted as the stored recordings folder by a pushed `ui.settings.changed` at the start of each look. Output shows its
@@ -1442,6 +1443,14 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   Changed: the avatar's "Camera off" and the room person thumbnails' "Camera off" / "No picture yet" are label nodes;
   each was an aria label on a node with no role, which never reached the tree (Electron's are `sr-only` text). The
   Show stage (53/54, P388 disabled as before) and Guests page proofs pass again after the change. Ticked.
+- **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
+  `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
+  free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
+  free" (new state `library-free-space`; the folder is put and taken away by pushed `ui.settings.changed`). Changed:
+  `recordings_folder::os::free_bytes` reads `GetDiskFreeSpaceExW` on Windows (it returned nothing there), with
+  `windows-sys` as a Windows-only dependency of `videorc-app-core`; and the Library's footer shows a chosen folder's
+  free space, read again when the folder or the number of recordings changes, as Electron's `checkDirectory` effect.
+  The footer never showed free space before, on any platform: GPUI passed none. P676 ticked.
 - **Screen / window picker (P413)**: `scripts/lib/parity-proof-screen-picker.mjs`, PASS 3/3, mouse and the tree's
   set-value only; it opens the picker, searches and shuts it with Escape, picking nothing. The list has a search field
   and "None"; "Display 2" typed leaves only Display 2. Changed: the picker is searchable, and the backend's "Screens" /
@@ -2384,7 +2393,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [ ] | [x] |
+| P676 | "Recordings folder" path, detail and error | Shows the folder, checks it as it changes | `renderer/components/tabs/recording-tab.tsx:542-553` | [x] | [x] | [x] |
 | P677 | "Choose…" | Picks the folder | `renderer/components/tabs/recording-tab.tsx:555-558` | [x] | [x] | [x] |
 | P678 | "Show in Finder" / "Show in Explorer" / file-manager label | Reveals the folder *(label per platform)* | `renderer/components/tabs/recording-tab.tsx:559-568; renderer/lib/platform.ts:114-124` | [x] | [x] | [x] |
 | P679 | "Use default" | Resets to the default folder | `renderer/components/tabs/recording-tab.tsx:569-582` | [x] | [x] | [x] |

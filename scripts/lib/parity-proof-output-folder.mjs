@@ -1,14 +1,14 @@
-// Windows parity proof for Output → Where recordings go with a chosen folder (docs/gpui/parity.md P678, P679): the
-// folder's name, "Show in Explorer" and "Use default", and Use default putting the default back.
+// Windows parity proof for Output → Where recordings go with a chosen folder (docs/gpui/parity.md P676, P678, P679):
+// the folder's name and free space, "Show in Explorer" and "Use default", and Use default putting the default back.
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area output-folder \
 //     --scenarios scripts/lib/parity-proof-output-folder.mjs \
 //     --rows scripts/lib/parity-proof-output-folder.mjs
 //
 // The chosen folder is an empty folder in the temp directory, planted as the stored `videorc.recordingsFolder` by a
-// pushed `ui.settings.changed`. Its free space is not shown on Windows yet (`recordings_folder::os::free_bytes` is
-// Phase 4's), so it is not a row. Show in Explorer is never pressed (it would open an Explorer window the proof can't
-// close). Use default is pressed once, in the last state; nothing records.
+// pushed `ui.settings.changed`; its free space is the temp drive's, so only its shape is checked ("… GB free"). Show in
+// Explorer is never pressed (it would open an Explorer window the proof can't close). Use default is pressed once, in
+// the last state; nothing records.
 
 import { mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -80,6 +80,7 @@ const text = (row, title, states, label, role = null) => ({
 })
 
 export const ROWS = [
+  text('P676', "The chosen folder's free space", CHOSEN, '^[0-9.]+ (B|KB|MB|GB|TB) free$'),
   text('P678', 'The chosen folder', CHOSEN, '^videorc-proof-recordings$'),
   control('P678', '"Show in Explorer"', CHOSEN, '^Show in Explorer$', 'button'),
   control('P679', '"Use default"', CHOSEN, '^Use default$', 'button'),

@@ -12,6 +12,13 @@
 // when a capture ends, so a pushed `recording.status` (recording, then idle; nothing records) makes it read the fake
 // list. Every question is cancelled, never answered; no menu item but Rename… and Delete is pressed. Load all and Load
 // more are never pressed (the fake list always has more). No sound plays.
+//
+// `library-free-space` plants a chosen recordings folder (an empty folder in the temp directory, by a pushed
+// `ui.settings.changed`, as `parity-proof-output-folder.mjs`) for the footer's free space, and takes it away again.
+
+import { mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const LIBRARY = { tab: 'library' }
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0)
@@ -99,6 +106,26 @@ const FAKE_LIST = [
   { mitm: { 'sessions.list': LIST, 'sessions.storage': STORAGE }, wait: 100 },
   ...REREAD
 ]
+
+const FOLDER = join(tmpdir(), 'videorc-proof-recordings')
+mkdirSync(FOLDER, { recursive: true })
+// The stored folder put and taken away as another window's write; the revision is the clock's, so each push is past
+// the store's last.
+const FOLDER_KEY = 'videorc.recordingsFolder'
+const CHOOSE_FOLDER = (chosen) => ({
+  run: async ({ mitm, sleep }) => {
+    await mitm.push('ui.settings.changed', {
+      revision: Date.now(),
+      put: chosen
+        ? {
+            [FOLDER_KEY]: JSON.stringify({ path: FOLDER, displayName: 'videorc-proof-recordings' })
+          }
+        : {},
+      delete: chosen ? [] : [FOLDER_KEY]
+    })
+    await sleep(800)
+  }
+})
 
 const SEARCH = (value) => ({
   cmd: ['ui-set-value', { role: 'text-input', label: 'Search recordings', value }],
@@ -201,6 +228,14 @@ export const SCENARIOS = [
     finally: CANCEL
   },
   {
+    // P1337: with a chosen recordings folder, the footer adds its free space.
+    id: 'library-free-space',
+    open: LIBRARY,
+    steps: [CHOOSE_FOLDER(true), ...FAKE_LIST],
+    close: [CHOOSE_FOLDER(false)],
+    finally: [CHOOSE_FOLDER(false)]
+  },
+  {
     // P1329: no recordings at all. Last: it leaves the empty list behind.
     id: 'library-empty',
     open: LIBRARY,
@@ -299,7 +334,13 @@ export const ROWS = [
   control('P1336', '"Play recording"', ROWS_STATE, '^Play recording$', 'button', {
     id: 'play-proof-rec-1'
   }),
-  text('P1337', 'Footer storage line', ROWS_STATE, '^7 recordings · '),
+  text('P1337', 'Footer storage line', ROWS_STATE, '^7 recordings · 350 MB$'),
+  text(
+    'P1337',
+    "Footer storage line with a chosen folder's free space",
+    ['library-free-space'],
+    '^7 recordings · 350 MB · [0-9.]+ (KB|MB|GB|TB) free$'
+  ),
   control('P1337', '"Load more"', ROWS_STATE, '^Load more$', 'button'),
   control('P1338', '"Session actions"', ROWS_STATE, '^Session actions$', 'button', {
     id: 'actions-proof-rec-1/trigger'
