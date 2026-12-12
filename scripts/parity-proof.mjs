@@ -885,10 +885,10 @@ try {
           { scroll: scrollViewport(windowName), sleep }
         )
       } else if (step.run) {
-        // `run: async ({ command, sleep }) => …`: a step whose command needs an answer read at run time (a fixture
+        // `run: async ({ command, sleep, mitm }) => …`: a step whose command needs an answer read at run time (a fixture
         // tone into the session that is recording, by its id). It throws to fail the state, unless `optional`.
         try {
-          await step.run({ command, sleep })
+          await step.run({ command, sleep, mitm })
         } catch (error) {
           if (!step.optional) throw error
         }

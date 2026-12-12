@@ -332,10 +332,8 @@ makes the Library read them, and Rename and Delete are cancelled.
   so "Cloud" is reached when Tab reaches "Local".
 - **P1334**: the list holds focus and names its active row (`aria-activedescendant`), so the row is judged by its name,
   not a focus action of its own. The menu items (P1339–P1350) are judged by the arrow walk from "Session actions".
-- **Still unticked**: P1341 (the Library's Clean cut controller isn't installed: `PendingCleanCut` never offers "Make a
-  clean cut…"), P1344 (noise cleanup is always "Reduce noise · Premium", disabled: the Library passes a fixed
-  Premium lock instead of the plan's entitlement) and P1332 (the poster is decorative, `alt=""` in Electron too, so it
-  has no node; screenshots only).
+- **Still unticked**: P1341 and P1344 until 2026-12-12 (see "Windows Sources audio and the Sounds page"), and P1332 (the
+  poster is decorative, `alt=""` in Electron too, so it has no node; screenshots only).
 
 ## Windows Show stage (2026-12-09, #2786)
 
@@ -1406,6 +1404,13 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
 - **Avatar Try (P1129)**: `scripts/lib/parity-proof-avatar-try.mjs`, PASS 1/1. "Try the follow reaction" only animates
   the page's preview (silent). The preview names no pose in the tree, so the state's `before` and `after` shots are the
   proof: Flint at rest, then a quarter second after Try turned with an arm up (Wave, the follow default). Ticked.
+- **Library menu (P1341, P1344)**: `scripts/lib/parity-proof-library-menu-work.mjs`, PASS 2/2 with the backend proxy.
+  "Make a clean cut…" opens Sidekick → Clean cut with that recording picked (nothing in the card is pressed). Noise
+  cleanup on a Basic account ("Reduce noise · Premium") opens the Premium page, caught by the debug URL capture; with
+  a pushed Premium `entitlements.updated` the menu says "Reduce noise", and its press sends `noiseCleanup.start` (the
+  proxy answers a fake job) and the row's menu then offers "Cancel cleanup · 40%". The list is the proxy's fake
+  recording, so no file is read or cleaned. Changed: the account's web pages (Premium, Manage subscription) go through
+  the debug URL capture like every other link; they opened a real browser under the proof. Ticked.
 
 ## Counts
 
@@ -3287,10 +3292,10 @@ until the runtime, visual and accessibility checks above can run.
 | P1338 | "Session actions" menu (also right-click context menu) | Row actions | `renderer/components/tabs/library-tab.tsx:1215` | [x] | [x] | [x] |
 | P1339 | Menu "Play" | Plays the recording | `renderer/components/tabs/library-tab.tsx:1466` | [x] | [x] | [x] |
 | P1340 | Menu "Sidekick report" | Opens Sidekick → Reports | `renderer/components/tabs/library-tab.tsx:1477` | [x] | [x] | [x] |
-| P1341 | Menu "Make a clean cut…" / "Review clean cut" | Opens Clean cut | `renderer/components/tabs/library-tab.tsx:1491` | [x] | [ ] | [x] |
+| P1341 | Menu "Make a clean cut…" / "Review clean cut" | Opens Clean cut | `renderer/components/tabs/library-tab.tsx:1491` | [x] | [x] | [x] |
 | P1342 | Menu "Markers" | Opens the markers dialog | `renderer/components/tabs/library-tab.tsx:1514` | [x] | [x] | [x] |
 | P1343 | Menu "Show in Finder"/"Show in Explorer" (or "Show original · MP4 is saving") | Reveals the file *(Label varies by OS (lib/platform.ts:114))* | `renderer/components/tabs/library-tab.tsx:1520` | [x] | [x] | [x] |
-| P1344 | Menu noise cleanup | Cleans the audio | `renderer/components/tabs/library-tab.tsx:1530` | [x] | [ ] | [x] |
+| P1344 | Menu noise cleanup | Cleans the audio | `renderer/components/tabs/library-tab.tsx:1530` | [x] | [x] | [x] |
 | P1345 | Menu "Export MP4" / "Retry MP4 export" | Finalizes the MP4 | `renderer/components/tabs/library-tab.tsx:1540` | [x] | [x] | [x] |
 | P1346 | Menu "Open in Stream Manager" | Opens the session's chat window | `renderer/components/tabs/library-tab.tsx:1556` | [x] | [x] | [x] |
 | P1347 | Menu "Rename…" (Enter) + dialog "Rename recording" ("Cancel" / "Rename") | Renames a session | `renderer/components/tabs/library-tab.tsx:1564` | [x] | [x] | [x] |
