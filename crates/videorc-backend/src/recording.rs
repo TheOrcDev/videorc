@@ -7463,6 +7463,7 @@ async fn start_session_with_timeline(
             let mut pending_stream_health = ParsedStreamHealthDelta::default();
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
+            let mut encoder_pace = MediaPaceSinceFirstOutput::default();
             let mut direct_pulse_microphone_loss_seen = false;
             let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
@@ -7592,6 +7593,9 @@ async fn start_session_with_timeline(
                     pending_stream_health.merge(delta);
                 }
                 let progress_report_ended = is_ffmpeg_progress_report_boundary(trimmed);
+                if progress_report_ended {
+                    encoder_pace.observe(Instant::now(), progress_beacon.media_micros());
+                }
                 let publish_stream_health = progress_report_ended
                     && (trimmed == "progress=end"
                         || last_stream_health_published_at.elapsed()
@@ -7609,6 +7613,7 @@ async fn start_session_with_timeline(
                             progress_beacon.encoded_video_bytes(),
                             progress_beacon.media_micros(),
                         ),
+                        encoder_pace.reading(),
                     )
                     .await
                 {
@@ -7701,6 +7706,7 @@ async fn start_session_with_timeline(
                     progress_beacon.encoded_video_bytes(),
                     progress_beacon.media_micros(),
                 ),
+                encoder_pace.reading(),
             )
             .await;
             if stderr_reached_eof
@@ -32396,6 +32402,82 @@ impl ParsedStreamHealthDelta {
     }
 }
 
+/// How far the encoder has kept up, from FFmpeg's media clock (issue #3039).
+///
+/// FFmpeg's own `speed=` is media time over wall time since the process
+/// started, and the process starts before the first encoded frame reaches it
+/// (the bridge FIFO, the Media Foundation output-type renegotiation). Every
+/// start therefore read 0.90 to 0.95x for several seconds, below the 0.98x
+/// that marks a recording at risk, with no frame dropped. Measuring from the
+/// first media was not enough either: on a 15 W laptop the Quick Sync encoder
+/// still pauses about 0.2 s within the first second or two of media, which
+/// alone reads 0.93x at 3 s. So the pace is measured from a baseline taken
+/// once media has flowed for [`ENCODER_PACE_SETTLE`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EncoderPace {
+    /// No report has carried media yet. Paths without `out_time_us` keep
+    /// FFmpeg's `speed=`.
+    NoMediaClock,
+    /// Media is flowing, but not for long enough to judge the pace.
+    Warming,
+    /// Media seconds per wall second since the baseline.
+    Measured(f64),
+}
+
+/// How long media must flow before the pace baseline is taken: a one-time
+/// start-up pause before it is not counted against the encoder.
+const ENCODER_PACE_SETTLE: Duration = Duration::from_secs(3);
+
+/// The shortest span from the baseline that is judged. The media clock moves
+/// in whole frames, so a short span is noisy: at 30 fps, one frame each end
+/// over 3 s is about 2 %.
+const ENCODER_PACE_MIN_SPAN: Duration = Duration::from_secs(3);
+
+/// Media time against wall time from a baseline taken once media has
+/// settled, for one FFmpeg process.
+#[derive(Debug, Default)]
+struct MediaPaceSinceFirstOutput {
+    first_media_at: Option<Instant>,
+    baseline: Option<(Instant, u64)>,
+    latest: Option<(Instant, u64)>,
+}
+
+impl MediaPaceSinceFirstOutput {
+    /// Called at each progress report boundary with the media clock then.
+    fn observe(&mut self, at: Instant, media_micros: u64) {
+        if media_micros == 0 {
+            return;
+        }
+        let first_media_at = *self.first_media_at.get_or_insert(at);
+        if self.latest.is_some_and(|(_, latest)| media_micros < latest) {
+            return;
+        }
+        self.latest = Some((at, media_micros));
+        if self.baseline.is_none()
+            && at.saturating_duration_since(first_media_at) >= ENCODER_PACE_SETTLE
+        {
+            self.baseline = Some((at, media_micros));
+        }
+    }
+
+    fn reading(&self) -> EncoderPace {
+        if self.first_media_at.is_none() {
+            return EncoderPace::NoMediaClock;
+        }
+        let (Some((baseline_at, baseline_micros)), Some((latest_at, latest_micros))) =
+            (self.baseline, self.latest)
+        else {
+            return EncoderPace::Warming;
+        };
+        let span = latest_at.saturating_duration_since(baseline_at);
+        if span < ENCODER_PACE_MIN_SPAN {
+            return EncoderPace::Warming;
+        }
+        let media_seconds = latest_micros.saturating_sub(baseline_micros) as f64 / 1_000_000.0;
+        EncoderPace::Measured(media_seconds / span.as_secs_f64())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StreamHealthAccumulator {
     session_id: String,
@@ -32427,6 +32509,7 @@ impl StreamHealthAccumulator {
         session_id: &str,
         process_generation: u64,
         delta: ParsedStreamHealthDelta,
+        pace: EncoderPace,
     ) -> (StreamHealth, bool) {
         if self.session_id != session_id || self.process_generation != process_generation {
             *self = Self::new(session_id, process_generation);
@@ -32434,7 +32517,12 @@ impl StreamHealthAccumulator {
 
         let previous_dropped_frames = self.dropped_frames.unwrap_or_default();
         self.fps = delta.fps.or(self.fps);
-        self.speed = delta.speed.or(self.speed);
+        self.speed = match pace {
+            EncoderPace::NoMediaClock => delta.speed.or(self.speed),
+            // FFmpeg's average still counts its start-up wait here.
+            EncoderPace::Warming => None,
+            EncoderPace::Measured(speed) => Some(speed),
+        };
         self.bitrate_kbps = delta.bitrate_kbps.or(self.bitrate_kbps);
         self.dropped_frames = monotonic_counter(self.dropped_frames, delta.dropped_frames);
         self.total_bytes = monotonic_counter(self.total_bytes, delta.total_bytes);
@@ -32497,6 +32585,7 @@ async fn publish_pending_ffmpeg_stream_health(
     accumulator: &mut StreamHealthAccumulator,
     pending: &mut ParsedStreamHealthDelta,
     encoded_video: Option<EncodedVideoSample>,
+    pace: EncoderPace,
 ) -> bool {
     if *pending == ParsedStreamHealthDelta::default() {
         return false;
@@ -32514,8 +32603,12 @@ async fn publish_pending_ffmpeg_stream_health(
     {
         return false;
     }
-    let (mut stream_health, dropped_frames_increased) =
-        accumulator.apply(session_id, process_generation, std::mem::take(pending));
+    let (mut stream_health, dropped_frames_increased) = accumulator.apply(
+        session_id,
+        process_generation,
+        std::mem::take(pending),
+        pace,
+    );
     let progress_output = if progress_describes_recording {
         crate::diagnostics::FfmpegProgressOutput::Recording
     } else {
@@ -50713,6 +50806,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 &mut accumulator,
                 &mut pending,
                 None,
+                EncoderPace::NoMediaClock,
             )
             .await
         );
@@ -50760,6 +50854,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                     &mut accumulator,
                     &mut pending,
                     None,
+                    EncoderPace::NoMediaClock,
                 )
                 .await
             );
@@ -50802,6 +50897,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 &mut accumulator,
                 &mut pending,
                 None,
+                EncoderPace::NoMediaClock,
             )
             .await
         );
@@ -57342,6 +57438,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 "fps=60.0 bitrate=12.0Mbits/s total_size=4096 dup_frames=4 drop_frames=3 speed=1.01x",
             )
             .unwrap(),
+            EncoderPace::NoMediaClock,
         );
         let (second, second_drop_increase) = accumulator.apply(
             "session",
@@ -57350,6 +57447,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 "bitrate=11900kbits/s total_size=2048 dup_frames=2 drop_frames=1",
             )
             .unwrap(),
+            EncoderPace::NoMediaClock,
         );
 
         assert_eq!(second.fps, first.fps);
@@ -57369,12 +57467,14 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             "session-a",
             1,
             parse_ffmpeg_stream_health("fps=60 total_size=9000 dup_frames=8").unwrap(),
+            EncoderPace::NoMediaClock,
         );
 
         let (restarted, _) = accumulator.apply(
             "session-a",
             2,
             parse_ffmpeg_stream_health("total_size=10 dup_frames=1").unwrap(),
+            EncoderPace::NoMediaClock,
         );
         assert_eq!(restarted.fps, None);
         assert_eq!(restarted.total_bytes, Some(10));
@@ -57384,11 +57484,135 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             "session-b",
             2,
             parse_ffmpeg_stream_health("bitrate=5000kbits/s").unwrap(),
+            EncoderPace::NoMediaClock,
         );
         assert_eq!(new_session.session_id, "session-b");
         assert_eq!(new_session.total_bytes, None);
         assert_eq!(new_session.duplicated_frames, None);
     }
+
+    /// A real-time encoder fed every 0.5 s from `from` for `seconds`, with
+    /// media starting at `media_micros`.
+    fn observe_real_time(
+        pace: &mut MediaPaceSinceFirstOutput,
+        from: Instant,
+        media_micros: u64,
+        seconds: u64,
+    ) {
+        for half in 0..=seconds * 2 {
+            pace.observe(
+                from + Duration::from_millis(half * 500),
+                media_micros + half * 500_000,
+            );
+        }
+    }
+
+    #[test]
+    fn encoder_pace_does_not_count_the_wait_before_the_first_media() {
+        // Issue #3039: FFmpeg spawned 300 ms before the first encoded frame
+        // read 0.93x at 4 s with nothing dropped.
+        let spawned = Instant::now();
+        let mut pace = MediaPaceSinceFirstOutput::default();
+        pace.observe(spawned + Duration::from_millis(250), 0);
+        assert_eq!(pace.reading(), EncoderPace::NoMediaClock);
+        let first_media = spawned + Duration::from_millis(300);
+        observe_real_time(&mut pace, first_media, 100_000, 5);
+        assert_eq!(pace.reading(), EncoderPace::Warming);
+        observe_real_time(
+            &mut pace,
+            first_media + Duration::from_secs(5),
+            5_100_000,
+            3,
+        );
+        let EncoderPace::Measured(speed) = pace.reading() else {
+            panic!("eight seconds of media must be judged");
+        };
+        assert!((speed - 1.0).abs() < 1e-9, "{speed}");
+    }
+
+    #[test]
+    fn encoder_pace_does_not_count_a_pause_in_the_first_seconds_of_media() {
+        // The 15 W laptop's Quick Sync encoder: media starts, stands still
+        // for 0.2 s within the first second, then runs in real time. From the
+        // first media that read 0.93x at 3 s; it is not a slow encoder.
+        let first_media = Instant::now();
+        let mut pace = MediaPaceSinceFirstOutput::default();
+        pace.observe(first_media, 100_000);
+        pace.observe(first_media + Duration::from_millis(500), 600_000);
+        pace.observe(first_media + Duration::from_millis(1_000), 900_000);
+        observe_real_time(
+            &mut pace,
+            first_media + Duration::from_millis(1_500),
+            1_400_000,
+            8,
+        );
+        let EncoderPace::Measured(speed) = pace.reading() else {
+            panic!("nine seconds of media must be judged");
+        };
+        assert!((speed - 1.0).abs() < 1e-9, "{speed}");
+    }
+
+    #[test]
+    fn encoder_pace_still_reads_a_slow_encoder_as_slow() {
+        let first_media = Instant::now();
+        let mut pace = MediaPaceSinceFirstOutput::default();
+        for half in 0..=20_u64 {
+            // 0.8 media seconds per wall second.
+            pace.observe(
+                first_media + Duration::from_millis(half * 500),
+                1_000_000 + half * 400_000,
+            );
+        }
+        let EncoderPace::Measured(speed) = pace.reading() else {
+            panic!("ten seconds of media must be judged");
+        };
+        assert!((speed - 0.8).abs() < 1e-9, "{speed}");
+
+        // A media clock that stops is judged as stopped, never as the last
+        // pace: 5.6 media seconds over the 17 s since the baseline at 3 s.
+        pace.observe(first_media + Duration::from_secs(20), 9_000_000);
+        let EncoderPace::Measured(stalled) = pace.reading() else {
+            panic!("a stall must still be judged");
+        };
+        assert!((stalled - 5.6 / 17.0).abs() < 1e-9, "{stalled}");
+    }
+
+    #[test]
+    fn stream_health_speed_follows_the_media_pace_once_media_flows() {
+        let mut accumulator = StreamHealthAccumulator::new("session", 0);
+        let (before_media, _) = accumulator.apply(
+            "session",
+            0,
+            parse_ffmpeg_stream_health("speed=0.93x").unwrap(),
+            EncoderPace::NoMediaClock,
+        );
+        assert_eq!(before_media.speed, Some(0.93));
+        let (warming, _) = accumulator.apply(
+            "session",
+            0,
+            parse_ffmpeg_stream_health("speed=0.93x").unwrap(),
+            EncoderPace::Warming,
+        );
+        assert_eq!(
+            warming.speed, None,
+            "FFmpeg's start-up average must not be judged"
+        );
+        let (measured, _) = accumulator.apply(
+            "session",
+            0,
+            parse_ffmpeg_stream_health("speed=0.95x").unwrap(),
+            EncoderPace::Measured(1.0),
+        );
+        assert_eq!(measured.speed, Some(1.0));
+        let (slow, _) = accumulator.apply(
+            "session",
+            0,
+            parse_ffmpeg_stream_health("speed=0.97x").unwrap(),
+            EncoderPace::Measured(0.85),
+        );
+        assert_eq!(slow.speed, Some(0.85));
+    }
+
     #[test]
     fn quality_budgets_scale_with_media_duration() {
         use std::time::Duration;
