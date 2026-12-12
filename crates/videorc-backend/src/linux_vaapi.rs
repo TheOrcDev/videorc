@@ -16,7 +16,10 @@
 //! The probe itself runs the session's real encode arguments at 1080p30 through
 //! the bridge's own filter chain so a probe pass predicts a session pass.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -188,6 +191,65 @@ struct ProbeSentinel {
     device: Option<String>,
     ffmpeg_path: String,
     started_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_id: Option<u64>,
+}
+
+static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_PROBES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+
+fn active_probes() -> std::sync::MutexGuard<'static, HashSet<u64>> {
+    ACTIVE_PROBES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_ticks(stat_path: &Path) -> Option<u64> {
+    // comm (field 2) may contain spaces, ')' or non-UTF-8 bytes.
+    let stat = std::fs::read(stat_path).ok()?;
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    // The iterator now starts at field 4. starttime is field 22.
+    fields.nth(18)?.parse().ok()
+}
+
+impl ProbeSentinel {
+    fn is_active(&self) -> bool {
+        if self.pid == Some(std::process::id()) {
+            #[cfg(target_os = "linux")]
+            if self.process_start_ticks != process_start_ticks(Path::new("/proc/self/stat")) {
+                return false;
+            }
+            return self
+                .probe_id
+                .is_some_and(|id| active_probes().contains(&id));
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(pid), Some(ticks)) = (self.pid, self.process_start_ticks) {
+            return process_start_ticks(Path::new(&format!("/proc/{pid}/stat"))) == Some(ticks);
+        }
+        false
+    }
+
+    fn quarantine_entry(&self, timeout: Option<Duration>) -> QuarantineEntry {
+        QuarantineEntry {
+            node: self.node.clone(),
+            driver: self.driver.clone(),
+            device: self.device.clone(),
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            probe_started_at_unix_secs: self.started_at_unix_secs,
+            quarantined_at_unix_secs: unix_now(),
+            timed_out_after_secs: timeout.map(|after| after.as_secs()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -379,19 +441,30 @@ impl ProbeQuarantine {
         self.directory.join(QUARANTINED_FILE)
     }
 
-    /// A sentinel left over from a previous process means that process died
-    /// mid-probe without running destructors: the host hung or was rebooted,
-    /// or the backend was killed or aborted. Move the node into the
-    /// quarantine list and report it. (A probe future dropped in-process
-    /// clears its own sentinel, see [`ArmedProbe`].)
-    pub(crate) fn adopt_stale_sentinel(&self) -> std::io::Result<Option<QuarantineEntry>> {
+    // Serialize the read/compare/unlink with every writer, including other
+    // Linux processes. The directory inode stays put across atomic renames.
+    #[cfg(target_os = "linux")]
+    fn lock_directory(&self) -> std::io::Result<std::fs::File> {
+        let directory = std::fs::File::open(&self.directory)?;
+        directory.lock()?;
+        Ok(directory)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn lock_directory(&self) -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock()
+            .map_err(|_| std::io::Error::other("probe directory lock poisoned"))
+    }
+
+    fn read_sentinel(&self) -> std::io::Result<Option<ProbeSentinel>> {
         let sentinel_path = self.sentinel_path();
         let raw = match std::fs::read(&sentinel_path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let sentinel: ProbeSentinel = serde_json::from_slice(&raw).map_err(|error| {
+        serde_json::from_slice(&raw).map(Some).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -399,18 +472,44 @@ impl ProbeQuarantine {
                     sentinel_path.display()
                 ),
             )
-        })?;
-        let entry = QuarantineEntry {
-            node: sentinel.node,
-            driver: sentinel.driver,
-            device: sentinel.device,
-            ffmpeg_path: sentinel.ffmpeg_path,
-            probe_started_at_unix_secs: sentinel.started_at_unix_secs,
-            quarantined_at_unix_secs: unix_now(),
-            timed_out_after_secs: None,
+        })
+    }
+
+    fn read_abandoned_probe(&self) -> std::io::Result<Option<QuarantineEntry>> {
+        Ok(self
+            .read_sentinel()?
+            .filter(|pending| !pending.is_active())
+            .map(|pending| pending.quarantine_entry(None)))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn abandoned_pending_probe(&self) -> Option<QuarantineEntry> {
+        #[cfg(target_os = "linux")]
+        let _guard = {
+            let directory = std::fs::File::open(&self.directory).ok()?;
+            directory.lock_shared().ok()?;
+            directory
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _guard = self.lock_directory().ok()?;
+        self.read_abandoned_probe().ok().flatten()
+    }
+
+    /// A sentinel left over from a previous process means that process died
+    /// mid-probe without running destructors: the host hung or was rebooted,
+    /// or the backend was killed or aborted. Move the node into the
+    /// quarantine list and report it. (A probe future dropped in-process
+    /// clears its own sentinel, see [`ArmedProbe`].)
+    pub(crate) fn adopt_stale_sentinel(&self) -> std::io::Result<Option<QuarantineEntry>> {
+        let _guard = match self.lock_directory() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let Some(entry) = self.read_abandoned_probe()? else {
+            return Ok(None);
         };
         self.add_quarantined(entry.clone())?;
-        std::fs::remove_file(&sentinel_path)?;
+        std::fs::remove_file(self.sentinel_path())?;
         Ok(Some(entry))
     }
 
@@ -447,7 +546,25 @@ impl ProbeQuarantine {
         ffmpeg_path: &str,
     ) -> std::io::Result<ArmedProbe<'_>> {
         std::fs::create_dir_all(&self.directory)?;
+        let _guard = self.lock_directory()?;
+        if let Some(pending) = self.read_sentinel()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "probe sentinel is already armed for {} (active={})",
+                    pending.node,
+                    pending.is_active()
+                ),
+            ));
+        }
+        let probe_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
         let sentinel = ProbeSentinel {
+            pid: Some(std::process::id()),
+            #[cfg(target_os = "linux")]
+            process_start_ticks: process_start_ticks(Path::new("/proc/self/stat")),
+            #[cfg(not(target_os = "linux"))]
+            process_start_ticks: None,
+            probe_id: Some(probe_id),
             node: candidate.node_name(),
             driver: candidate.driver.clone(),
             device: candidate.device.clone(),
@@ -456,6 +573,7 @@ impl ProbeQuarantine {
         };
         let json = serde_json::to_vec_pretty(&sentinel)?;
         write_atomic(&self.sentinel_path(), &json)?;
+        active_probes().insert(probe_id);
         Ok(ArmedProbe {
             quarantine: self,
             sentinel,
@@ -463,11 +581,15 @@ impl ProbeQuarantine {
         })
     }
 
-    fn remove_sentinel(&self) -> std::io::Result<()> {
-        match std::fs::remove_file(self.sentinel_path()) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
+    fn remove_sentinel(&self, owner: &ProbeSentinel) -> std::io::Result<()> {
+        if self.read_sentinel()?.is_some_and(|pending| {
+            pending.pid == owner.pid
+                && pending.process_start_ticks == owner.process_start_ticks
+                && pending.probe_id == owner.probe_id
+        }) {
+            std::fs::remove_file(self.sentinel_path())?;
         }
+        Ok(())
     }
 }
 
@@ -501,8 +623,7 @@ impl ArmedProbe<'_> {
     /// The probe returned (pass or reject): the sentinel no longer means a
     /// hang.
     pub(crate) fn finish(mut self) -> std::io::Result<()> {
-        self.disarmed = true;
-        self.quarantine.remove_sentinel()
+        self.disarm(None)
     }
 
     /// The probe was still running `after` its start: quarantine the node
@@ -513,30 +634,30 @@ impl ArmedProbe<'_> {
         mut self,
         after: Duration,
     ) -> std::io::Result<QuarantineEntry> {
-        let entry = QuarantineEntry {
-            node: self.sentinel.node.clone(),
-            driver: self.sentinel.driver.clone(),
-            device: self.sentinel.device.clone(),
-            ffmpeg_path: self.sentinel.ffmpeg_path.clone(),
-            probe_started_at_unix_secs: self.sentinel.started_at_unix_secs,
-            quarantined_at_unix_secs: unix_now(),
-            timed_out_after_secs: Some(after.as_secs()),
-        };
-        self.quarantine.add_quarantined(entry.clone())?;
-        self.disarmed = true;
-        self.quarantine.remove_sentinel()?;
+        let entry = self.sentinel.quarantine_entry(Some(after));
+        self.disarm(Some(entry.clone()))?;
         Ok(entry)
+    }
+
+    fn disarm(&mut self, entry: Option<QuarantineEntry>) -> std::io::Result<()> {
+        let _guard = self.quarantine.lock_directory()?;
+        if let Some(entry) = entry {
+            self.quarantine.add_quarantined(entry)?;
+        }
+        self.disarmed = true;
+        self.quarantine.remove_sentinel(&self.sentinel)
     }
 }
 
 impl Drop for ArmedProbe<'_> {
     fn drop(&mut self) {
-        if self.disarmed {
-            return;
+        if !self.disarmed {
+            // Best effort: the next start adopts a sentinel we could not clear.
+            let _ = self.disarm(None);
         }
-        // Best effort: a sentinel that cannot be removed here is reported by
-        // the next start as a quarantine, the conservative reading.
-        let _ = self.quarantine.remove_sentinel();
+        if let Some(id) = self.sentinel.probe_id {
+            active_probes().remove(&id);
+        }
     }
 }
 
@@ -797,13 +918,10 @@ mod tests {
         );
         assert!(quarantine.quarantined().is_empty());
 
-        // The probe was armed and the host "hung": no destructor ran, so the
-        // armed probe is forgotten rather than dropped.
-        std::mem::forget(
-            quarantine
-                .begin_probe(&amd, "/opt/ffmpeg")
-                .expect("arm the sentinel"),
-        );
+        // A legacy sentinel has no owner fields.
+        std::fs::write(quarantine.sentinel_path(),
+            r#"{"node":"renderD129","driver":"amdgpu","ffmpegPath":"/opt/ffmpeg","startedAtUnixSecs":1}"#
+        ).unwrap();
         let adopted = quarantine
             .adopt_stale_sentinel()
             .expect("adopt the sentinel")
@@ -848,6 +966,117 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn pending_machine_probe_is_read_only_and_only_abandoned_probes_count() {
+        let directory = fixture_directory("machine-pending");
+        let machine = ProbeQuarantine::new(directory.clone());
+        let node = candidate("renderD129", Some("amdgpu"));
+        let probe = machine.begin_probe(&node, "gles").unwrap();
+        let path = machine.sentinel_path();
+        let bytes = std::fs::read(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut previous_process = probe.sentinel.clone();
+            previous_process.process_start_ticks = Some(
+                previous_process
+                    .process_start_ticks
+                    .unwrap()
+                    .wrapping_add(1),
+            );
+            assert!(!previous_process.is_active());
+        }
+        assert_eq!(machine.abandoned_pending_probe(), None);
+        assert_eq!(machine.adopt_stale_sentinel().unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        probe.finish().unwrap();
+
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = machine.abandoned_pending_probe().unwrap();
+        assert!(entry.matches(&node));
+        assert_eq!(entry.ffmpeg_path, "gles");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn begin_probe_refuses_to_overwrite_an_unresolved_sentinel() {
+        let directory = fixture_directory("overlapping");
+        let quarantine = ProbeQuarantine::new(directory.clone());
+        let node = candidate("renderD128", Some("i915"));
+
+        // An active probe blocks any second probe from overwriting its sentinel.
+        let first = quarantine.begin_probe(&node, "gles").unwrap();
+        let Err(err) = quarantine.begin_probe(&node, "gles") else {
+            panic!("active probe must block a second begin_probe");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            quarantine.read_sentinel().unwrap().as_ref(),
+            Some(&first.sentinel)
+        );
+        assert_eq!(quarantine.adopt_stale_sentinel().unwrap(), None);
+
+        // Defense in depth: a mismatched owner never removes the live sentinel.
+        let mut wrong_owner = first.sentinel.clone();
+        wrong_owner.probe_id = wrong_owner.probe_id.map(|id| id.wrapping_add(1));
+        quarantine.remove_sentinel(&wrong_owner).unwrap();
+        assert_eq!(
+            quarantine.read_sentinel().unwrap().as_ref(),
+            Some(&first.sentinel)
+        );
+
+        // Finishing or dropping releases the sentinel so a later probe succeeds.
+        first.finish().unwrap();
+        assert!(!quarantine.sentinel_path().exists());
+
+        let second = quarantine.begin_probe(&node, "gles").unwrap();
+        let stale_bytes = std::fs::read(quarantine.sentinel_path()).unwrap();
+        drop(second);
+        assert!(!quarantine.sentinel_path().exists());
+
+        // An unadopted abandoned sentinel also blocks arming until adopted.
+        std::fs::write(quarantine.sentinel_path(), stale_bytes).unwrap();
+        let Err(err) = quarantine.begin_probe(&node, "gles") else {
+            panic!("unadopted sentinel must block begin_probe");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(quarantine.adopt_stale_sentinel().unwrap().is_some());
+        let third = quarantine.begin_probe(&node, "gles").unwrap();
+        drop(third);
+        assert!(!quarantine.sentinel_path().exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_foreign_probe_requires_a_live_process_with_matching_start_ticks() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let ticks = process_start_ticks(Path::new(&format!("/proc/{pid}/stat")));
+        let mut sentinel = ProbeSentinel {
+            node: "renderD128".into(),
+            driver: None,
+            device: None,
+            ffmpeg_path: "gles".into(),
+            started_at_unix_secs: 0,
+            pid: Some(pid),
+            process_start_ticks: ticks,
+            probe_id: Some(1),
+        };
+        let matching = sentinel.is_active();
+        sentinel.process_start_ticks = ticks.map(|value| value.wrapping_add(1));
+        let reused_pid = sentinel.is_active();
+        // wait closes the pipe, which lets cat exit and be reaped.
+        child.wait().unwrap();
+        sentinel.process_start_ticks = ticks;
+        assert!(matching);
+        assert!(!reused_pid);
+        assert!(!sentinel.is_active());
     }
 
     #[test]
@@ -1060,11 +1289,11 @@ mod tests {
         let directory = fixture_directory("pci");
         let quarantine = ProbeQuarantine::new(directory.clone());
         let first_amd = gpu("renderD129", "amdgpu", "0000:01:00.0");
-        std::mem::forget(
-            quarantine
-                .begin_probe(&first_amd, "/opt/ffmpeg")
-                .expect("arm the sentinel"),
-        );
+        let probe = quarantine.begin_probe(&first_amd, "/opt/ffmpeg").unwrap();
+        let sentinel = std::fs::read(quarantine.sentinel_path()).unwrap();
+        probe.finish().unwrap();
+        // Restore the on-disk record with its original, now inactive probe ID.
+        std::fs::write(quarantine.sentinel_path(), sentinel).unwrap();
         let entry = quarantine
             .adopt_stale_sentinel()
             .expect("adopt")

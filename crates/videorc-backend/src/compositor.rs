@@ -29,6 +29,11 @@ use crate::color::{
     rgb_to_uv_video_range_bt709 as rgb_to_uv, rgb_to_y_video_range_bt709 as rgb_to_y,
     rgb_to_yuv_video_range_bt709 as rgb_to_yuv,
 };
+#[cfg(target_os = "linux")]
+use crate::linux_gl_compositor::{
+    GpuCameraLook, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason, GpuLayer,
+    GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+};
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
 #[path = "compositor_leg_cost.rs"]
@@ -1475,8 +1480,11 @@ struct CompositorMetrics {
     frame_pipeline: CompositorFramePipelineStatus,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), derive(Clone))]
 struct CompositorLiveSources {
+    #[cfg(target_os = "linux")]
+    linux_gl: LinuxGlCompositorSlot,
     camera: Option<PreviewCameraFrameSource>,
     screen: Option<PreviewScreenFrameSource>,
     last_camera_frame: Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>,
@@ -10754,6 +10762,12 @@ fn publish_compositor_frame(
             waiting_since: simulcast_waiting_since,
         },
     };
+    #[cfg(target_os = "linux")]
+    live_sources.linux_gl.observe_sources(
+        [screen_key, camera_key],
+        primary_screen_frame,
+        primary_camera_frame,
+    );
     let fingerprint = evidence_fingerprint(
         primary_camera_frame.map(|frame| (frame.sequence, frame.captured_at)),
         evidence_screen,
@@ -11088,8 +11102,8 @@ fn publish_compositor_frame(
                         let mut store = frame_store
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        // No zero fill (plan 191): the scene render's first
-                        // step, `fill_yuv420p`, writes every byte of the frame.
+                        // No zero fill (plan 191): the scene render initializes
+                        // every plane before overlays read from it.
                         store.checkout_overwrite_buffer(raw_yuv420p_len(width, height))
                     };
                     // Plan 190 S5: the live frame (Linux) in place of the
@@ -11110,7 +11124,49 @@ fn publish_compositor_frame(
                             .or(inputs.background_image_source),
                         ..inputs
                     };
-                    render_compositor_yuv420p_frame_with_chrome(inputs, &editor_chrome, &mut bytes);
+                    #[cfg(target_os = "linux")]
+                    match try_linux_gl_compose(
+                        &mut live_sources.linux_gl,
+                        inputs,
+                        &editor_chrome,
+                        &mut bytes,
+                    ) {
+                        LinuxGlComposeOutcome::Composed(output) => {
+                            compositor_backend = CompositorBackend::Gles;
+                            compositor_fallback_reason = None;
+                            bytes = output.i420;
+                            let gpu_timings = GpuCompositorTimings {
+                                source_texture_ms: output.upload_us as f64 / 1000.0,
+                                command_wait_ms: output.readback_us as f64 / 1000.0,
+                                gpu_ms: output.render_us as f64 / 1000.0,
+                                total_ms: (output.upload_us + output.render_us + output.readback_us)
+                                    as f64
+                                    / 1000.0,
+                                immutable_texture_uploads: output.cache_misses as u64,
+                                immutable_texture_reuses: output.cache_hits as u64,
+                                gpu_readbacks: 1,
+                                yuv_frames_converted: 1,
+                                ..Default::default()
+                            };
+                            timings.gpu_source_texture_ms = gpu_timings.source_texture_ms;
+                            timings.gpu_command_wait_ms = gpu_timings.command_wait_ms;
+                            timings.gpu_total_ms = gpu_timings.total_ms;
+                            timings.merge_gpu(gpu_timings);
+                            primary_gpu_timings = Some(gpu_timings);
+                        }
+                        LinuxGlComposeOutcome::Fallback(reason) => {
+                            compositor_backend = CompositorBackend::CpuFallback;
+                            compositor_fallback_reason = Some(reason.to_string());
+                        }
+                        LinuxGlComposeOutcome::UseCpu => {}
+                    }
+                    if primary_gpu_timings.is_none() {
+                        render_compositor_yuv420p_frame_with_chrome(
+                            inputs,
+                            &editor_chrome,
+                            &mut bytes,
+                        );
+                    }
                 } else {
                     release_cpu_live_background(&mut *live.renderer);
                     bytes = Vec::new();
@@ -11171,6 +11227,160 @@ fn publish_compositor_frame(
                     || frame.metadata.has_d3d11_texture()
                     || metadata_only_preview)
         });
+    // The separate-source legs render before the stream leg (#1631): the
+    // Combined recording takes its frame from the completed batch, which is
+    // published only after these legs, so every leg drawn ahead of the
+    // publish delays Combined toward its CFR deadline and shows up as
+    // repeated frames. The stream leg reads its own store and is not in the
+    // batch.
+    if let (Some(iso_output), Some(iso_stores)) = (source_iso_output, source_iso_frame_stores) {
+        let batch_store = iso_stores.batches.clone();
+        let membership = batch_store.membership();
+        let batch_frames = [
+            frame_store.clone(),
+            iso_stores.screen.clone(),
+            iso_stores.camera.clone(),
+        ];
+        // Plan 200 D2: the Camera leg at the camera's own size fills it
+        // exactly (no bars from rounding to even). A camera whose format
+        // changed mid-take keeps the arm-time size and fits, as before.
+        let iso_camera_snapshot = iso_camera_snapshot.map(|mut leg| {
+            if let Some((frame, _)) = camera_frame.as_ref()
+                && source_iso_camera_fills(
+                    (frame.width, frame.height),
+                    (iso_output.camera_width, iso_output.camera_height),
+                )
+            {
+                leg.layout.camera_fit = crate::protocol::CameraFit::Fill;
+            }
+            leg
+        });
+        // Screen leg: the Screen/Window source alone (image stand-ins apply,
+        // they are screen-like). Camera leg: the camera alone. A committed
+        // source removal is handled by the role supervisor; never publish
+        // black filler as if its selected source were still present.
+        let legs: [SourceIsoLeg<'_>; 2] = [
+            SourceIsoLeg {
+                snapshot: iso_screen_snapshot.as_ref(),
+                store: iso_stores.screen,
+                gpu: iso_screen_gpu,
+                image_source: active_image_source.as_ref(),
+                size: (iso_output.width, iso_output.height),
+            },
+            SourceIsoLeg {
+                snapshot: iso_camera_snapshot.as_ref(),
+                store: iso_stores.camera,
+                gpu: iso_camera_gpu,
+                image_source: None,
+                size: (iso_output.camera_width, iso_output.camera_height),
+            },
+        ];
+        for (
+            leg_index,
+            SourceIsoLeg {
+                snapshot: leg_snapshot,
+                store,
+                gpu,
+                image_source,
+                size: (leg_width, leg_height),
+            },
+        ) in legs.into_iter().enumerate()
+        {
+            // A leg whose file ended (shed under encoder pressure, its source
+            // removed, or Stop) no longer renders: after a shed the GPU work
+            // goes back to the Combined recording (plan 200 D1).
+            if leg_snapshot.is_none() || !membership.active[leg_index + 1] {
+                continue;
+            }
+            let leg_camera_frame = camera_frame
+                .as_ref()
+                .filter(|_| scene_accepts_source(leg_snapshot, camera_key))
+                .map(|(frame, _)| frame);
+            // The ISO legs derive from the program's scene, so they share
+            // its hold.
+            let leg_screen_frame = leg_screen_frame(
+                screen_frame.as_ref(),
+                screen_frame_current,
+                leg_screen_holds.primary.frame.as_ref(),
+                leg_snapshot,
+                screen_key,
+            );
+            // A contended capture authority cannot prove current source pixels.
+            // Keep the last published ISO frame instead of encoding a black
+            // frame; the supervisor owns committed removal/terminal failure.
+            if (scene_needs_live_camera_frame(leg_snapshot, image_source)
+                && leg_camera_frame.is_none())
+                || (scene_needs_live_screen_frame(leg_snapshot, image_source)
+                    && leg_screen_frame.is_none())
+            {
+                continue;
+            }
+            // Each ISO frame is stamped with ITS source's capture time (the
+            // bridge seeds the shared recording epoch from it); a leg with no
+            // live frame this tick is a continuity frame dated at publish.
+            let leg_captured_at = compositor_frame_content_captured_at(
+                leg_camera_frame,
+                leg_screen_frame,
+                published_at,
+            );
+            let inputs = CompositorRenderInputs {
+                sequence,
+                width: leg_width.max(1),
+                height: leg_height.max(1),
+                snapshot: leg_snapshot,
+                active_image_source: image_source,
+                background_image_source: None,
+                camera_frame: leg_camera_frame,
+                screen_frame: leg_screen_frame,
+                caption_overlay: None,
+                highlight_overlay: None,
+                chat_overlay: None,
+                // A source take is the source alone: no Buddy and no banners
+                // either (plan 157), whatever the Combined legs carry.
+                buddy_overlay: None,
+                buddy_leg: None,
+                banners: &[],
+                live_background: None,
+                shared_live_frame: None,
+                shared_live_output: None,
+            };
+            #[cfg(test)]
+            let trace_role = leg_index + 1;
+            let iso_leg_started_at = Instant::now();
+            let iso_timings = publish_auxiliary_compositor_frame(
+                sequence,
+                leg_captured_at,
+                published_at,
+                store,
+                inputs,
+                gpu,
+                iso_output.frame_consumer,
+                &[],
+                #[cfg(test)]
+                trace_role,
+            );
+            timings.record_auxiliary_leg(
+                if leg_index == 0 {
+                    CompositorLeg::IsoScreen
+                } else {
+                    CompositorLeg::IsoCamera
+                },
+                iso_leg_started_at,
+                iso_timings,
+            );
+        }
+        let frames = std::array::from_fn(|role| {
+            membership.active[role]
+                .then(|| {
+                    batch_frames[role]
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .latest()
+                })
+                .flatten()
+        });
+        batch_store.publish(membership, sequence, frames);
+    }
     let auxiliary_required = stream_output.is_some();
     let mut auxiliary_proof = None;
     if let (Some(stream_output), Some(stream_frame_store)) = (stream_output, stream_frame_store) {
@@ -11333,154 +11543,6 @@ fn publish_compositor_frame(
                         || frame.metadata.has_d3d11_texture())
             });
         auxiliary_proof = Some((aux_snapshot, published));
-    }
-    if let (Some(iso_output), Some(iso_stores)) = (source_iso_output, source_iso_frame_stores) {
-        let batch_store = iso_stores.batches.clone();
-        let membership = batch_store.membership();
-        let batch_frames = [
-            frame_store.clone(),
-            iso_stores.screen.clone(),
-            iso_stores.camera.clone(),
-        ];
-        // Plan 200 D2: the Camera leg at the camera's own size fills it
-        // exactly (no bars from rounding to even). A camera whose format
-        // changed mid-take keeps the arm-time size and fits, as before.
-        let iso_camera_snapshot = iso_camera_snapshot.map(|mut leg| {
-            if let Some((frame, _)) = camera_frame.as_ref()
-                && source_iso_camera_fills(
-                    (frame.width, frame.height),
-                    (iso_output.camera_width, iso_output.camera_height),
-                )
-            {
-                leg.layout.camera_fit = crate::protocol::CameraFit::Fill;
-            }
-            leg
-        });
-        // Screen leg: the Screen/Window source alone (image stand-ins apply,
-        // they are screen-like). Camera leg: the camera alone. A committed
-        // source removal is handled by the role supervisor; never publish
-        // black filler as if its selected source were still present.
-        let legs: [SourceIsoLeg<'_>; 2] = [
-            SourceIsoLeg {
-                snapshot: iso_screen_snapshot.as_ref(),
-                store: iso_stores.screen,
-                gpu: iso_screen_gpu,
-                image_source: active_image_source.as_ref(),
-                size: (iso_output.width, iso_output.height),
-            },
-            SourceIsoLeg {
-                snapshot: iso_camera_snapshot.as_ref(),
-                store: iso_stores.camera,
-                gpu: iso_camera_gpu,
-                image_source: None,
-                size: (iso_output.camera_width, iso_output.camera_height),
-            },
-        ];
-        for (
-            leg_index,
-            SourceIsoLeg {
-                snapshot: leg_snapshot,
-                store,
-                gpu,
-                image_source,
-                size: (leg_width, leg_height),
-            },
-        ) in legs.into_iter().enumerate()
-        {
-            // A leg whose file ended (shed under encoder pressure, its source
-            // removed, or Stop) no longer renders: after a shed the GPU work
-            // goes back to the Combined recording (plan 200 D1).
-            if leg_snapshot.is_none() || !membership.active[leg_index + 1] {
-                continue;
-            }
-            let leg_camera_frame = camera_frame
-                .as_ref()
-                .filter(|_| scene_accepts_source(leg_snapshot, camera_key))
-                .map(|(frame, _)| frame);
-            // The ISO legs derive from the program's scene, so they share
-            // its hold.
-            let leg_screen_frame = leg_screen_frame(
-                screen_frame.as_ref(),
-                screen_frame_current,
-                leg_screen_holds.primary.frame.as_ref(),
-                leg_snapshot,
-                screen_key,
-            );
-            // A contended capture authority cannot prove current source pixels.
-            // Keep the last published ISO frame instead of encoding a black
-            // frame; the supervisor owns committed removal/terminal failure.
-            if (scene_needs_live_camera_frame(leg_snapshot, image_source)
-                && leg_camera_frame.is_none())
-                || (scene_needs_live_screen_frame(leg_snapshot, image_source)
-                    && leg_screen_frame.is_none())
-            {
-                continue;
-            }
-            // Each ISO frame is stamped with ITS source's capture time (the
-            // bridge seeds the shared recording epoch from it); a leg with no
-            // live frame this tick is a continuity frame dated at publish.
-            let leg_captured_at = compositor_frame_content_captured_at(
-                leg_camera_frame,
-                leg_screen_frame,
-                published_at,
-            );
-            let inputs = CompositorRenderInputs {
-                sequence,
-                width: leg_width.max(1),
-                height: leg_height.max(1),
-                snapshot: leg_snapshot,
-                active_image_source: image_source,
-                background_image_source: None,
-                camera_frame: leg_camera_frame,
-                screen_frame: leg_screen_frame,
-                caption_overlay: None,
-                highlight_overlay: None,
-                chat_overlay: None,
-                // A source take is the source alone: no Buddy and no banners
-                // either (plan 157), whatever the Combined legs carry.
-                buddy_overlay: None,
-                buddy_leg: None,
-                banners: &[],
-                live_background: None,
-                shared_live_frame: None,
-                shared_live_output: None,
-            };
-            #[cfg(test)]
-            let trace_role = leg_index + 1;
-            let iso_leg_started_at = Instant::now();
-            let iso_timings = publish_auxiliary_compositor_frame(
-                sequence,
-                leg_captured_at,
-                published_at,
-                store,
-                inputs,
-                gpu,
-                iso_output.frame_consumer,
-                &[],
-                #[cfg(test)]
-                trace_role,
-            );
-            timings.record_auxiliary_leg(
-                if leg_index == 0 {
-                    CompositorLeg::IsoScreen
-                } else {
-                    CompositorLeg::IsoCamera
-                },
-                iso_leg_started_at,
-                iso_timings,
-            );
-        }
-        let frames = std::array::from_fn(|role| {
-            membership.active[role]
-                .then(|| {
-                    batch_frames[role]
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .latest()
-                })
-                .flatten()
-        });
-        batch_store.publish(membership, sequence, frames);
     }
     // Plan 205 S6: the Preview's own picture, the program leg ("twin"),
     // decided last, after every encoded leg. Since PH-01 it composes only
@@ -11882,8 +11944,8 @@ fn publish_auxiliary_compositor_frame(
                 let mut store = frame_store
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // No zero fill (plan 191): the scene render's first step,
-                // `fill_yuv420p`, writes every byte of the frame.
+                // No zero fill (plan 191): the scene render initializes
+                // every plane before overlays read from it.
                 store.checkout_overwrite_buffer(raw_yuv420p_len(width, height))
             };
             render_compositor_yuv420p_frame(inputs, &mut bytes);
@@ -12126,6 +12188,310 @@ fn banner_draft_of(draft: Option<&EditorDraft>) -> Option<(&str, OverlayRect)> {
         draft.source_id.as_str(),
         OverlayRect::new(transform.x, transform.y, transform.width, transform.height),
     ))
+}
+
+/// Owned by the render loop. Observe device and visibility edges even on ticks
+/// that only publish metadata or draw a scene the GL worker cannot handle.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct LinuxGlCompositorSlot {
+    worker: Option<Result<LinuxGlCompositor, GpuFallbackReason>>,
+    devices: [Option<SourceKey>; 2],
+    present: [bool; 2],
+    privacy_generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxGlCompositorSlot {
+    fn observe_sources(
+        &mut self,
+        devices: [Option<&SourceKey>; 2],
+        screen: Option<&FrameHandle<PreviewScreenPixelFormat>>,
+        camera: Option<&FrameHandle<PreviewCameraPixelFormat>>,
+    ) {
+        let present = [
+            screen.is_some(),
+            camera.is_some_and(|frame| !source_frame_is_too_stale(frame.captured_at)),
+        ];
+        let changed = self.devices.each_ref().map(Option::as_ref) != devices;
+        let disappeared = self
+            .present
+            .into_iter()
+            .zip(present)
+            .any(|(was, now)| was && !now);
+        self.present = present;
+        if changed {
+            self.devices = devices.map(Option::<&_>::cloned);
+        }
+        if changed || disappeared {
+            self.privacy_generation = self.privacy_generation.wrapping_add(1);
+            if let Some(Ok(worker)) = &mut self.worker
+                && let Err(reason) = worker.invalidate_sources()
+            {
+                self.disable(reason);
+            }
+        }
+    }
+
+    fn disable(&mut self, reason: GpuFallbackReason) {
+        tracing::warn!(
+            ?reason,
+            "Linux GLES compositor stopped; using the CPU compositor"
+        );
+        self.worker = Some(Err(reason));
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<P> AsRef<[u8]> for FrameHandle<P> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_frame_texture<P: Send + Sync + 'static>(
+    key: u64,
+    frame: &FrameHandle<P>,
+    reject_stale: bool,
+) -> Option<GpuTextureSource> {
+    if reject_stale && source_frame_is_too_stale(frame.captured_at) {
+        return None;
+    }
+    Some(GpuTextureSource {
+        source_key: key,
+        frame_id: frame.storage_identity(),
+        width: frame.width,
+        height: frame.height,
+        is_bgra: true,
+        pixels: Arc::new(frame.clone()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_image_texture(key: u64, image: &CompositorImageSource) -> Option<GpuTextureSource> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let pixels = image.bgra.as_ref().or(image.rgba.as_ref())?;
+    let mut identity = DefaultHasher::new();
+    (image.content_revision, Arc::as_ptr(pixels)).hash(&mut identity);
+    Some(GpuTextureSource {
+        source_key: key,
+        frame_id: identity.finish(),
+        width: image.width?,
+        height: image.height?,
+        is_bgra: image.bgra.is_some(),
+        pixels: pixels.clone(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_layer(
+    source: GpuTextureSource,
+    rect: impl Into<SignedPixelRect>,
+    options: SourceRenderOptions,
+) -> Option<GpuLayer> {
+    let len = u64::from(source.width)
+        .checked_mul(u64::from(source.height))?
+        .checked_mul(4)?;
+    if source.pixels.as_ref().as_ref().len() as u64 != len || options.chroma_key.is_some() {
+        return None;
+    }
+    let fit = source_fit(
+        source.width,
+        source.height,
+        rect,
+        options.contain,
+        options.crop,
+        options.pan,
+    )?;
+    // The CPU blit can write boundary chroma from the first layer pixel.
+    // GLES samples the composed canvas at the even origin of the 2x2 block.
+    if (fit.x & 1 != 0 || fit.y & 1 != 0)
+        && fit.uses_untransformed_blit(source.width, source.height, options)
+    {
+        return None;
+    }
+    Some(GpuLayer {
+        source,
+        dest_rect: [
+            fit.x.try_into().ok()?,
+            fit.y.try_into().ok()?,
+            fit.width.try_into().ok()?,
+            fit.height.try_into().ok()?,
+        ],
+        src_pixel_rect: [
+            fit.source_x as f32,
+            fit.source_y as f32,
+            fit.source_width as f32,
+            fit.source_height as f32,
+        ],
+        mirror_x: options.mirror_x,
+        bilinear: options.linear && cpu_fit_is_scaled(&fit),
+        mask: match options.mask {
+            SceneMask::None => GpuLayerMask::None,
+            SceneMask::Circle => GpuLayerMask::Circle,
+            SceneMask::Rounded { radius_pct } => GpuLayerMask::RoundedRect {
+                radius_px: fit.width.min(fit.height) as f32 * radius_pct as f32 / 100.0,
+            },
+        },
+        camera_look: (!options.camera_look.is_neutral()).then_some(GpuCameraLook {
+            brightness: options.camera_look.brightness as f32,
+            contrast: options.camera_look.contrast as f32,
+            saturation: options.camera_look.saturation as f32,
+        }),
+        opaque: true,
+        premultiplied_alpha: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_scene_layers(
+    inputs: CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+) -> Option<Vec<GpuLayer>> {
+    let snapshot = inputs.snapshot?;
+    let scene = snapshot.scene.as_ref()?;
+    if inputs.width == 0
+        || inputs.height == 0
+        || !editor_chrome.is_empty()
+        || inputs.live_background.is_some()
+        || inputs.caption_overlay.is_some()
+        || inputs.highlight_overlay.is_some()
+        || inputs.chat_overlay.is_some()
+        || inputs.buddy_overlay.is_some()
+        || inputs.buddy_leg.is_some()
+        || !inputs.banners.is_empty()
+    {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(scene.sources.len() + 1);
+    let margin = if let Some(background) = &scene.background {
+        if background.live.is_some() {
+            return None;
+        }
+        layers.push(linux_layer(
+            linux_image_texture(1, inputs.background_image_source?)?,
+            scene_content_rect_pixels(0.0, inputs.width, inputs.height),
+            image_blit_options(
+                background_zoom_crop(Some(background)),
+                matches!(background.fit, BackgroundFit::Fit),
+            ),
+        )?);
+        background_stage_margin(Some(background))
+    } else {
+        0.0
+    };
+    if let Some(image) = inputs.active_image_source {
+        layers.push(linux_layer(
+            linux_image_texture(2, image)?,
+            scene_content_rect_pixels(margin, inputs.width, inputs.height),
+            scene_blit_options(
+                &SceneSourceKind::Screen,
+                &snapshot.layout,
+                SceneCrop::none(),
+            ),
+        )?);
+    } else {
+        let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+        // Inputs carry one screen/window capture and one camera. Two distinct
+        // devices of the same role cannot both be backed by that one frame.
+        let mut screen_device = None;
+        let mut camera_device = None;
+        for source in scene.sources.iter().filter(|source| {
+            source.visible
+                && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
+        }) {
+            let (previous, texture) = match source.kind {
+                SceneSourceKind::Screen | SceneSourceKind::Window => (
+                    &mut screen_device,
+                    linux_frame_texture(3, inputs.screen_frame?, false)?,
+                ),
+                SceneSourceKind::Camera => (
+                    &mut camera_device,
+                    linux_frame_texture(4, inputs.camera_frame?, true)?,
+                ),
+                SceneSourceKind::TestPattern => return None,
+            };
+            let device = (&source.kind, source.device_id.as_deref()?);
+            if *previous.get_or_insert(device) != device {
+                return None;
+            }
+            let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+            let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
+            layers.push(linux_layer(
+                texture,
+                rect,
+                scene_blit_options(
+                    &source.kind,
+                    &snapshot.layout,
+                    scene_crop_from_transform(&transform),
+                ),
+            )?);
+        }
+    }
+    Some(layers)
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxGlComposeOutcome {
+    Composed(GpuCompositeOutput),
+    UseCpu,
+    Fallback(&'static str),
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_gl_compose(
+    slot: &mut LinuxGlCompositorSlot,
+    inputs: CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+    bytes: &mut Vec<u8>,
+) -> LinuxGlComposeOutcome {
+    let Some(layers) = linux_scene_layers(inputs, editor_chrome) else {
+        return LinuxGlComposeOutcome::UseCpu;
+    };
+    let worker = match slot.worker.get_or_insert_with(|| {
+        let worker = LinuxGlCompositor::open();
+        match &worker {
+            Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
+            Err(reason) => {
+                tracing::info!(?reason, "Linux compositor using multicore CPU fallback")
+            }
+        }
+        worker
+    }) {
+        Ok(worker) => worker,
+        Err(reason) => {
+            return reason.fallback_message().map_or(
+                LinuxGlComposeOutcome::UseCpu,
+                LinuxGlComposeOutcome::Fallback,
+            );
+        }
+    };
+    let Some(request) = GpuCompositeRequest::scene(
+        (inputs.width, inputs.height),
+        layers,
+        slot.privacy_generation,
+        worker.max_texture_size(),
+        bytes,
+    ) else {
+        return LinuxGlComposeOutcome::UseCpu;
+    };
+    match worker.composite(request) {
+        Ok(output) => LinuxGlComposeOutcome::Composed(output),
+        Err((reason, recycled)) => {
+            if let Some(buffer) = recycled {
+                *bytes = buffer;
+            }
+            if reason == GpuFallbackReason::ContextLost {
+                slot.disable(reason);
+            }
+            bytes.resize(raw_yuv420p_len(inputs.width, inputs.height), 0);
+            reason.fallback_message().map_or(
+                LinuxGlComposeOutcome::UseCpu,
+                LinuxGlComposeOutcome::Fallback,
+            )
+        }
+    }
 }
 
 /// Full frame render: the scene, then the banners, then the caption overlay
@@ -12451,9 +12817,8 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         shared_live_frame: _,
         shared_live_output: _,
     } = inputs;
-    fill_yuv420p(bytes, width, height, 16, 128, 128);
-
     let Some(snapshot) = snapshot else {
+        fill_yuv420p(bytes, width, height, 16, 128, 128);
         return;
     };
     let empty_scene = crate::scene::default_scene();
@@ -12465,6 +12830,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         height,
         bytes,
     );
+    let mut needs_base = !background_active;
     // Stage inset only while the background actually rendered; sized by the
     // background's visibility setting (0 = full canvas).
     let stage_margin = if background_active {
@@ -12488,26 +12854,21 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             width,
             height,
             scene_content_rect_pixels(stage_margin, width, height),
-            SourceRenderOptions {
-                crop: SceneCrop::none(),
-                pan: (0.0, 0.0),
-                // Screen-image stand-ins are screen-like: contain, never crop.
-                contain: matches!(
-                    compositor_scene_source_fit(&SceneSourceKind::Screen, &snapshot.layout),
-                    CompositorSceneSourceFit::Contain
-                ),
-                mirror_x: false,
-                mask: SceneMask::None,
-                chroma_key: None,
-                camera_look: crate::protocol::CameraLook::default(),
-                linear: false,
-            },
+            needs_base,
+            scene_blit_options(
+                &SceneSourceKind::Screen,
+                &snapshot.layout,
+                SceneCrop::none(),
+            ),
         )
     {
         return;
     }
 
     if active_image_source.is_some() {
+        if needs_base {
+            fill_yuv420p(bytes, width, height, 16, 128, 128);
+        }
         render_unavailable_source_rect(
             bytes,
             width,
@@ -12527,50 +12888,17 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             continue;
         };
         let rendered = match source.kind {
-            SceneSourceKind::TestPattern => {
-                render_synthetic_source_rect(
-                    sequence,
-                    width,
-                    height,
-                    rect,
-                    bytes,
-                    snapshot.synthetic_hard_content,
-                );
-                true
-            }
+            SceneSourceKind::TestPattern => render_synthetic_source_rect(
+                sequence,
+                width,
+                height,
+                rect,
+                bytes,
+                snapshot.synthetic_hard_content,
+                needs_base,
+            ),
             SceneSourceKind::Screen | SceneSourceKind::Window => {
-                // Same contain-not-crop rule as the GPU path: nothing on the
-                // user's screen may be cropped away by the layout box.
-                let screen_contain = matches!(
-                    compositor_scene_source_fit(&source.kind, &snapshot.layout),
-                    CompositorSceneSourceFit::Contain
-                );
-                if let Some((pixels, (image_width, image_height), format)) =
-                    active_image_source.and_then(cached_image_cpu_pixels)
-                {
-                    blit_rgba_to_yuv420p(
-                        &RgbaSource {
-                            bytes: pixels,
-                            width: image_width,
-                            height: image_height,
-                            format,
-                        },
-                        bytes,
-                        width,
-                        height,
-                        rect,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: (0.0, 0.0),
-                            contain: screen_contain,
-                            mirror_x: false,
-                            mask: SceneMask::None,
-                            chroma_key: None,
-                            camera_look: crate::protocol::CameraLook::default(),
-                            linear: false,
-                        },
-                    )
-                } else if let Some(frame) = screen_frame {
+                screen_frame.is_some_and(|frame| {
                     blit_rgba_to_yuv420p(
                         &RgbaSource {
                             bytes: &frame.bytes,
@@ -12582,20 +12910,14 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                         width,
                         height,
                         rect,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: (0.0, 0.0),
-                            contain: screen_contain,
-                            mirror_x: false,
-                            mask: SceneMask::None,
-                            chroma_key: None,
-                            camera_look: crate::protocol::CameraLook::default(),
-                            linear: false,
-                        },
+                        needs_base,
+                        scene_blit_options(
+                            &source.kind,
+                            &snapshot.layout,
+                            scene_crop_from_transform(&transform),
+                        ),
                     )
-                } else {
-                    false
-                }
+                })
             }
             SceneSourceKind::Camera => camera_frame
                 .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
@@ -12611,37 +12933,37 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                         width,
                         height,
                         rect,
-                        SourceRenderOptions {
-                            crop: scene_crop_from_transform(&transform),
-                            pan: source_cover_pan(&SceneSourceKind::Camera, &snapshot.layout),
-                            contain: matches!(
-                                scene_source_fit(&SceneSourceKind::Camera, &snapshot.layout),
-                                SceneFit::Contain
-                            ),
-                            mirror_x: snapshot.layout.camera_mirror,
-                            mask: camera_mask(&snapshot.layout),
-                            chroma_key: camera_chroma_key(&snapshot.layout),
-                            camera_look: snapshot.layout.camera_look,
-                            // Plan 200 D3: a scaled camera reads bilinear (CPU agrees
-                            // with the Metal linear sampler in kind).
-                            linear: true,
-                        },
+                        needs_base,
+                        scene_blit_options(
+                            &source.kind,
+                            &snapshot.layout,
+                            scene_crop_from_transform(&transform),
+                        ),
                     )
                 }),
         };
         if !rendered {
-            render_unavailable_source_rect(
-                bytes,
-                width,
-                height,
-                rect,
-                if matches!(source.kind, SceneSourceKind::Camera) {
-                    camera_mask(&snapshot.layout)
-                } else {
-                    SceneMask::None
-                },
-            );
+            if needs_base {
+                // A missing first layer has only black to contribute.
+                fill_yuv420p(bytes, width, height, 16, 128, 128);
+            } else if source.kind != SceneSourceKind::TestPattern {
+                render_unavailable_source_rect(
+                    bytes,
+                    width,
+                    height,
+                    rect,
+                    if matches!(source.kind, SceneSourceKind::Camera) {
+                        camera_mask(&snapshot.layout)
+                    } else {
+                        SceneMask::None
+                    },
+                );
+            }
         }
+        needs_base = false;
+    }
+    if needs_base {
+        fill_yuv420p(bytes, width, height, 16, 128, 128);
     }
 }
 
@@ -13034,6 +13356,46 @@ struct SourceRenderOptions {
     linear: bool,
 }
 
+fn image_blit_options(crop: SceneCrop, contain: bool) -> SourceRenderOptions {
+    SourceRenderOptions {
+        crop,
+        pan: (0.0, 0.0),
+        contain,
+        mirror_x: false,
+        mask: SceneMask::None,
+        chroma_key: None,
+        camera_look: crate::protocol::CameraLook::default(),
+        linear: false,
+    }
+}
+
+fn scene_blit_options(
+    kind: &SceneSourceKind,
+    layout: &LayoutSettings,
+    crop: SceneCrop,
+) -> SourceRenderOptions {
+    if matches!(kind, SceneSourceKind::Camera) {
+        SourceRenderOptions {
+            crop,
+            pan: source_cover_pan(kind, layout),
+            contain: matches!(scene_source_fit(kind, layout), SceneFit::Contain),
+            mirror_x: layout.camera_mirror,
+            mask: camera_mask(layout),
+            chroma_key: camera_chroma_key(layout),
+            camera_look: layout.camera_look,
+            linear: true,
+        }
+    } else {
+        image_blit_options(
+            crop,
+            matches!(
+                compositor_scene_source_fit(kind, layout),
+                CompositorSceneSourceFit::Contain
+            ),
+        )
+    }
+}
+
 fn camera_look_rgb(r: u8, g: u8, b: u8, look: crate::protocol::CameraLook) -> (u8, u8, u8) {
     if look.is_neutral() {
         return (r, g, b);
@@ -13204,6 +13566,8 @@ fn render_scene_background_with_cache(
     {
         return true;
     }
+    // The cache always stores a complete base, including black letterbox
+    // bars and any pixels rejected by the alpha threshold.
     let drawn = blit_rgba_to_yuv420p(
         &RgbaSource {
             bytes: pixels,
@@ -13220,16 +13584,8 @@ fn render_scene_background_with_cache(
             width,
             height,
         },
-        SourceRenderOptions {
-            crop,
-            pan: (0.0, 0.0),
-            contain,
-            mirror_x: false,
-            mask: SceneMask::None,
-            chroma_key: None,
-            camera_look: crate::protocol::CameraLook::default(),
-            linear: false,
-        },
+        true,
+        image_blit_options(crop, contain),
     );
     if drawn && let Some(key) = cache_key {
         cache.store(key, bytes);
@@ -13386,9 +13742,8 @@ fn scene_content_rect_pixels(stage_margin: f64, width: u32, height: u32) -> Pixe
 }
 
 /// Writes every byte of a `raw_yuv420p_len(width, height)` frame (odd sizes
-/// included: the same `max(1)` and `div_ceil` plane sizes). The CPU
-/// compositor's frame checkouts skip their zero fill because of this
-/// (plan 191).
+/// included: the same `max(1)` and `div_ceil` plane sizes). This provides
+/// the black base when the first CPU draw cannot initialize the canvas.
 fn fill_yuv420p(bytes: &mut [u8], width: u32, height: u32, y_value: u8, u_value: u8, v_value: u8) {
     let width = width.max(1) as usize;
     let height = height.max(1) as usize;
@@ -13406,7 +13761,8 @@ fn render_synthetic_source_rect(
     rect: SignedPixelRect,
     bytes: &mut [u8],
     hard_content: bool,
-) {
+    needs_base: bool,
+) -> bool {
     let pattern = synthetic_test_pattern_bgra(sequence, canvas_width, canvas_height, hard_content);
     let source = RgbaSource {
         bytes: &pattern.bytes,
@@ -13414,12 +13770,13 @@ fn render_synthetic_source_rect(
         height: pattern.height as u32,
         format: SourcePixelFormat::Bgra,
     };
-    let _ = blit_rgba_to_yuv420p(
+    blit_rgba_to_yuv420p(
         &source,
         bytes,
         canvas_width,
         canvas_height,
         rect,
+        needs_base,
         SourceRenderOptions {
             crop: SceneCrop::none(),
             pan: (0.0, 0.0),
@@ -13430,7 +13787,7 @@ fn render_synthetic_source_rect(
             camera_look: crate::protocol::CameraLook::default(),
             linear: false,
         },
-    );
+    )
 }
 
 const OVERLAY_COLLISION_GAP: f64 = 0.02;
@@ -13622,9 +13979,6 @@ fn composite_straight_alpha_at(
     let y_len = canvas_width * canvas_height;
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
-    let u_start = y_len;
-    let v_start = y_len + uv_width * uv_height;
-
     let overlay_pixel = |x: usize, y: usize| -> (u8, u8, u8, u8) {
         let index = (y * overlay_width + x) * 4;
         let alpha = scaled_alpha(bitmap.bytes[index + 3], scale);
@@ -13643,57 +13997,114 @@ fn composite_straight_alpha_at(
             ),
         }
     };
-    let blend = alpha_blend_channel;
 
-    for row in 0..draw_height {
-        let dest_y = dest_top + row;
-        for column in 0..draw_width {
-            let dest_x = dest_left + column;
+    let draw_luma_row = |row: usize, outputs: &mut [u8]| {
+        for (column, output) in outputs[dest_left..dest_left + draw_width]
+            .iter_mut()
+            .enumerate()
+        {
             let (r, g, b, a) = overlay_pixel(source_left + column, row);
-            if a == 0 {
-                continue;
+            if a != 0 {
+                *output = alpha_blend_channel(rgb_to_y(r, g, b), *output, u16::from(a));
             }
-            // Luma only: no chroma computed just to be dropped (plan 191).
-            let y_value = rgb_to_y(r, g, b);
-            let index = dest_y * canvas_width + dest_x;
-            dest[index] = blend(y_value, dest[index], u16::from(a));
         }
-    }
+    };
 
-    // Chroma at half resolution: blend using the top-left pixel of each 2x2
-    // block (same sampling the binary blit uses).
+    // Chroma uses the top-left pixel of each 2x2 block, clamped to the
+    // overlay at an odd left or top edge.
     let uv_top = dest_top / 2;
-    let uv_bottom = (dest_top + draw_height).div_ceil(2).min(uv_height);
+    let uv_bottom = (dest_top + draw_height).div_ceil(2);
     let uv_left = dest_left / 2;
-    let uv_right = (dest_left + draw_width).div_ceil(2).min(uv_width);
-    for uv_y in uv_top..uv_bottom {
-        for uv_x in uv_left..uv_right {
-            let sample_x = (uv_x * 2).max(dest_left).min(dest_left + draw_width - 1);
-            let sample_y = (uv_y * 2).max(dest_top).min(dest_top + draw_height - 1);
+    let uv_right = (dest_left + draw_width).div_ceil(2);
+    let draw_chroma_row = |row: usize, u_row: &mut [u8], v_row: &mut [u8]| {
+        let sample_y = ((uv_top + row) * 2).max(dest_top);
+        for (column, (u_out, v_out)) in u_row[uv_left..uv_right]
+            .iter_mut()
+            .zip(&mut v_row[uv_left..uv_right])
+            .enumerate()
+        {
+            let sample_x = ((uv_left + column) * 2).max(dest_left);
             let (r, g, b, a) =
                 overlay_pixel(source_left + (sample_x - dest_left), sample_y - dest_top);
-            if a == 0 {
-                continue;
+            if a != 0 {
+                let (u, v) = rgb_to_uv(r, g, b);
+                *u_out = alpha_blend_channel(u, *u_out, u16::from(a));
+                *v_out = alpha_blend_channel(v, *v_out, u16::from(a));
             }
-            let (u_value, v_value) = rgb_to_uv(r, g, b);
-            let uv_index = uv_y * uv_width + uv_x;
-            dest[u_start + uv_index] = blend(u_value, dest[u_start + uv_index], u16::from(a));
-            dest[v_start + uv_index] = blend(v_value, dest[v_start + uv_index], u16::from(a));
+        }
+    };
+
+    let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
+    let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
+    let y_rows = &mut y_plane[dest_top * canvas_width..(dest_top + draw_height) * canvas_width];
+    let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
+    let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
+    if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
+        compositor_cpu_pool().install(|| {
+            rayon::join(
+                || {
+                    y_rows
+                        .par_chunks_mut(canvas_width)
+                        .enumerate()
+                        .for_each(|(row, y)| draw_luma_row(row, y));
+                },
+                || {
+                    u_rows
+                        .par_chunks_mut(uv_width)
+                        .zip(v_rows.par_chunks_mut(uv_width))
+                        .enumerate()
+                        .for_each(|(row, (u, v))| draw_chroma_row(row, u, v));
+                },
+            );
+        });
+    } else {
+        for (row, y) in y_rows.chunks_mut(canvas_width).enumerate() {
+            draw_luma_row(row, y);
+        }
+        for (row, (u, v)) in u_rows
+            .chunks_mut(uv_width)
+            .zip(v_rows.chunks_mut(uv_width))
+            .enumerate()
+        {
+            draw_chroma_row(row, u, v);
         }
     }
 }
 
-/// Bounded CPU compositor thread pool (at most 4 workers, explicitly named so
-/// Linux `/proc/<pid>/task/*/comm` never blames `videorc-mutation-worker` and
-/// high-core laptops do not saturate all cores into thermal PROCHOT throttling
-/// during 60 fps CPU preview).
+const CPU_PARALLEL_BLIT_PIXELS: usize = 65_536;
+
+/// The CPU compositor's default worker count for `cores` available cores.
+///
+/// - Linux (#3016): three quarters of the cores, up to 12, leaving room for
+///   capture, encoding and UI work.
+/// - macOS and Windows: at most 4, as before #3016, so high-core laptops do
+///   not saturate every core into thermal PROCHOT throttling during 60 fps
+///   CPU preview (Windows is on the CPU-frame preview).
+fn default_compositor_cpu_threads(cores: usize, linux: bool) -> usize {
+    if linux {
+        ((cores * 3) / 4).clamp(1, 12)
+    } else {
+        cores.clamp(1, 4)
+    }
+}
+
+/// Bounded, named CPU compositor workers (explicitly named so Linux
+/// `/proc/<pid>/task/*/comm` never blames `videorc-mutation-worker`), sized by
+/// [`default_compositor_cpu_threads`]. `VIDEORC_CPU_COMPOSITOR_THREADS` can
+/// override the count within `1..=16` on every platform.
 fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map(|cores| cores.get())
-            .unwrap_or(1)
-            .clamp(1, 4);
+        let threads = std::env::var("VIDEORC_CPU_COMPOSITOR_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map_or_else(
+                || {
+                    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+                    default_compositor_cpu_threads(cores, cfg!(target_os = "linux"))
+                },
+                |threads| threads.clamp(1, 16),
+            );
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("videorc-cpu-comp-{index}"))
@@ -13706,13 +14117,15 @@ fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
 /// hang off the canvas) and paints only the part of it on the canvas: the
 /// source is fitted to the whole box, and the canvas edge cuts what hangs
 /// off, never squashes it. Returns false when the source cannot be drawn;
-/// a box with nothing on the canvas draws nothing and is still `true`.
+/// a box with nothing on the canvas is still `true`. On success,
+/// `needs_base` initializes every canvas sample, including uncovered pixels.
 fn blit_rgba_to_yuv420p(
     source: &RgbaSource<'_>,
     dest: &mut [u8],
     canvas_width: u32,
     canvas_height: u32,
     rect: impl Into<SignedPixelRect>,
+    needs_base: bool,
     options: SourceRenderOptions,
 ) -> bool {
     if source.width == 0 || source.height == 0 || source.bytes.len() < source_pixel_len(source) {
@@ -13734,8 +14147,25 @@ fn blit_rgba_to_yuv420p(
         .rect()
         .intersect_canvas(canvas_width.max(1), canvas_height.max(1))
     else {
+        if needs_base {
+            fill_yuv420p(dest, canvas_width, canvas_height, 16, 128, 128);
+        }
         return true;
     };
+    // A full-canvas unmasked, unkeyed draw visits every luma and chroma
+    // sample. Initialize it in the blit, writing black for rejected alpha
+    // samples. Partial or masked draws need a black base before they draw.
+    let write_black = needs_base
+        && cut.visible.x == 0
+        && cut.visible.y == 0
+        && cut.visible.width == canvas_width.max(1)
+        && cut.visible.height == canvas_height.max(1)
+        && options.mask == SceneMask::None
+        && options.chroma_key.is_none()
+        && dest.len() == raw_yuv420p_len(canvas_width, canvas_height);
+    if needs_base && !write_black {
+        fill_yuv420p(dest, canvas_width, canvas_height, 16, 128, 128);
+    }
     let canvas_width = canvas_width.max(1) as usize;
     let canvas_height = canvas_height.max(1) as usize;
     let y_len = canvas_width * canvas_height;
@@ -13745,17 +14175,7 @@ fn blit_rgba_to_yuv420p(
     let draw_top = cut.visible.y as usize;
     let draw_right = draw_left + cut.visible.width as usize;
     let draw_bottom = draw_top + cut.visible.height as usize;
-    if options.mask == SceneMask::None
-        && options.chroma_key.is_none()
-        && options.camera_look.is_neutral()
-        && !options.mirror_x
-        && fit.source_x == 0.0
-        && fit.source_y == 0.0
-        && fit.source_width == f64::from(source.width)
-        && fit.source_height == f64::from(source.height)
-        && fit.width == source.width
-        && fit.height == source.height
-    {
+    if fit.uses_untransformed_blit(source.width, source.height, options) {
         compositor_cpu_pool().install(|| {
             blit_untransformed_rgba_to_yuv420p(
                 source,
@@ -13764,6 +14184,7 @@ fn blit_rgba_to_yuv420p(
                 canvas_height,
                 (draw_left, draw_top, draw_right, draw_bottom),
                 (cut.cut_left as usize, cut.cut_top as usize),
+                write_black,
             );
         });
         return true;
@@ -13794,6 +14215,7 @@ fn blit_rgba_to_yuv420p(
                 &fit,
                 options,
                 (draw_left, draw_top, draw_right, draw_bottom),
+                write_black,
             );
         });
         return true;
@@ -13821,82 +14243,111 @@ fn blit_rgba_to_yuv420p(
         .collect::<Vec<_>>();
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    // When upscaling a small unmasked source (such as the 64x64 synthetic test
-    // pattern stretched to 1080p) with a neutral camera look, many consecutive
-    // destination rows read the exact same source row: compute each unique
-    // source row once on this thread and copy consecutive duplicates without
-    // waking the Rayon pool.
-    let draw_height = draw_bottom.saturating_sub(draw_top);
-    if !masked
-        && options.camera_look.is_neutral()
-        && draw_height > 0
-        && (source.height as usize) * 2 <= draw_height
-    {
-        let mut prev_y: Option<(u32, usize)> = None;
-        for dest_y in draw_top..draw_bottom {
-            let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
-                continue;
-            };
-            if let Some((last_source_y, last_dest_y)) = prev_y
-                && last_source_y == source_y
-            {
-                let src_start = last_dest_y * canvas_width + draw_left;
-                let dst_start = dest_y * canvas_width + draw_left;
-                y_plane.copy_within(src_start..src_start + (draw_right - draw_left), dst_start);
-                continue;
-            }
-            let row = &mut y_plane[dest_y * canvas_width..(dest_y + 1) * canvas_width];
-            let mut all_opaque = true;
-            for (column, output) in row[draw_left..draw_right].iter_mut().enumerate() {
-                let Some(source_x) = luma_columns[column] else {
-                    all_opaque = false;
+    // A nearest-neighbour upscale repeats source rows. Reuse complete rows
+    // within each band so workers can write their slices independently.
+    let draw_width = draw_right - draw_left;
+    let draw_height = draw_bottom - draw_top;
+    if !masked && options.camera_look.is_neutral() && (source.height as usize) * 2 <= draw_height {
+        let draw_luma_band = |band_top: usize, band: &mut [u8]| {
+            let mut previous_source_y = None;
+            for row_index in 0..band.len() / canvas_width {
+                let Some(source_y) = map_source_row((band_top + row_index) as u32, source, &fit)
+                else {
+                    previous_source_y = None;
                     continue;
                 };
-                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                if a < 16 {
-                    all_opaque = false;
+                let start = row_index * canvas_width + draw_left;
+                if previous_source_y == Some(source_y) {
+                    let previous = start - canvas_width;
+                    band.copy_within(previous..previous + draw_width, start);
                     continue;
                 }
-                *output = rgb_to_y(r, g, b);
+                let mut complete = true;
+                for (output, source_x) in band[start..start + draw_width]
+                    .iter_mut()
+                    .zip(&luma_columns)
+                {
+                    let Some(source_x) = *source_x else {
+                        complete = false;
+                        continue;
+                    };
+                    let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                    if a >= 16 {
+                        *output = rgb_to_y(r, g, b);
+                    } else if write_black {
+                        *output = 16;
+                    } else {
+                        complete = false;
+                    }
+                }
+                previous_source_y = complete.then_some(source_y);
             }
-            // Only reuse a cached row when every pixel in the span was written
-            // (so transparent pixels never copy stale background from another y).
-            prev_y = all_opaque.then_some((source_y, dest_y));
-        }
-        let mut prev_uv: Option<(u32, usize)> = None;
-        for uv_y in uv_top..uv_bottom {
-            let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
-            let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
-                continue;
-            };
-            if let Some((last_source_y, last_uv_y)) = prev_uv
-                && last_source_y == source_y
-            {
-                let span = uv_right.saturating_sub(uv_left);
-                let src_start = last_uv_y * uv_width + uv_left;
-                let dst_start = uv_y * uv_width + uv_left;
-                u_plane.copy_within(src_start..src_start + span, dst_start);
-                v_plane.copy_within(src_start..src_start + span, dst_start);
-                continue;
-            }
-            let u_row = &mut u_plane[uv_y * uv_width..(uv_y + 1) * uv_width];
-            let v_row = &mut v_plane[uv_y * uv_width..(uv_y + 1) * uv_width];
-            let mut all_opaque = true;
-            for (column, uv_x) in (uv_left..uv_right).enumerate() {
-                let Some(source_x) = chroma_columns[column] else {
-                    all_opaque = false;
+        };
+        let draw_chroma_band = |band_top: usize, u_band: &mut [u8], v_band: &mut [u8]| {
+            let uv_span = uv_right - uv_left;
+            let mut previous_source_y = None;
+            for row_index in 0..u_band.len() / uv_width {
+                let dest_y = ((band_top + row_index) * 2).min(draw_bottom - 1);
+                let Some(source_y) = map_source_row(dest_y as u32, source, &fit) else {
+                    previous_source_y = None;
                     continue;
                 };
-                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                if a < 16 {
-                    all_opaque = false;
+                let start = row_index * uv_width + uv_left;
+                if previous_source_y == Some(source_y) {
+                    let previous = start - uv_width;
+                    u_band.copy_within(previous..previous + uv_span, start);
+                    v_band.copy_within(previous..previous + uv_span, start);
                     continue;
                 }
-                let (u_value, v_value) = rgb_to_uv(r, g, b);
-                u_row[uv_x] = u_value;
-                v_row[uv_x] = v_value;
+                let mut complete = true;
+                for (column, source_x) in chroma_columns.iter().enumerate() {
+                    let Some(source_x) = *source_x else {
+                        complete = false;
+                        continue;
+                    };
+                    let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                    let index = start + column;
+                    if a >= 16 {
+                        (u_band[index], v_band[index]) = rgb_to_uv(r, g, b);
+                    } else if write_black {
+                        (u_band[index], v_band[index]) = (128, 128);
+                    } else {
+                        complete = false;
+                    }
+                }
+                previous_source_y = complete.then_some(source_y);
             }
-            prev_uv = all_opaque.then_some((source_y, uv_y));
+        };
+        let y_rows = &mut y_plane[draw_top * canvas_width..draw_bottom * canvas_width];
+        let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
+        let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
+        if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
+            const LUMA_BAND_ROWS: usize = 16;
+            const CHROMA_BAND_ROWS: usize = LUMA_BAND_ROWS / 2;
+            compositor_cpu_pool().install(|| {
+                rayon::join(
+                    || {
+                        y_rows
+                            .par_chunks_mut(LUMA_BAND_ROWS * canvas_width)
+                            .enumerate()
+                            .for_each(|(band, rows)| {
+                                draw_luma_band(draw_top + band * LUMA_BAND_ROWS, rows);
+                            });
+                    },
+                    || {
+                        u_rows
+                            .par_chunks_mut(CHROMA_BAND_ROWS * uv_width)
+                            .zip(v_rows.par_chunks_mut(CHROMA_BAND_ROWS * uv_width))
+                            .enumerate()
+                            .for_each(|(band, (u, v))| {
+                                draw_chroma_band(uv_top + band * CHROMA_BAND_ROWS, u, v);
+                            });
+                    },
+                );
+            });
+        } else {
+            draw_luma_band(draw_top, y_rows);
+            draw_chroma_band(uv_top, u_rows, v_rows);
         }
         return true;
     }
@@ -13925,12 +14376,12 @@ fn blit_rgba_to_yuv420p(
                                 continue;
                             };
                             let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                            if a < 16 {
-                                continue;
+                            if a >= 16 {
+                                let (r, g, b) = graded(r, g, b);
+                                *output = rgb_to_y(r, g, b);
+                            } else if write_black {
+                                *output = 16;
                             }
-                            let (r, g, b) = graded(r, g, b);
-                            // This pass writes luma only (plan 191).
-                            *output = rgb_to_y(r, g, b);
                         }
                     });
             },
@@ -13954,13 +14405,12 @@ fn blit_rgba_to_yuv420p(
                                 continue;
                             };
                             let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                            if a < 16 {
-                                continue;
+                            if a >= 16 {
+                                let (r, g, b) = graded(r, g, b);
+                                (u_row[uv_x], v_row[uv_x]) = rgb_to_uv(r, g, b);
+                            } else if write_black {
+                                (u_row[uv_x], v_row[uv_x]) = (128, 128);
                             }
-                            let (r, g, b) = graded(r, g, b);
-                            let (u_value, v_value) = rgb_to_uv(r, g, b);
-                            u_row[uv_x] = u_value;
-                            v_row[uv_x] = v_value;
                         }
                     });
             },
@@ -14139,14 +14589,13 @@ fn blit_linear_rgba_to_yuv420p(
     fit: &SourceFit,
     options: SourceRenderOptions,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
+    write_black: bool,
 ) {
     let y_len = canvas_width * canvas_height;
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
     let graded = |r: u8, g: u8, b: u8| camera_look_rgb(r, g, b, options.camera_look);
-    let uv_left = draw_left / 2;
     let uv_top = draw_top / 2;
-    let uv_right = draw_right.div_ceil(2).min(uv_width);
     let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
     let masked = options.mask != SceneMask::None;
     let mask_tester = source_mask_tester(options.mask, fit);
@@ -14172,79 +14621,56 @@ fn blit_linear_rgba_to_yuv420p(
             false,
         )
     };
-    let luma_columns = (draw_left..draw_right.max(draw_left))
-        .map(column_tap)
-        .collect::<Vec<_>>();
-    let chroma_columns = (uv_left..uv_right.max(uv_left))
-        .map(|uv_x| column_tap((uv_x * 2).min(draw_right.saturating_sub(1))))
-        .collect::<Vec<_>>();
+    let luma_columns = (draw_left..draw_right).map(column_tap).collect::<Vec<_>>();
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    rayon::join(
-        || {
-            y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
-                .par_chunks_mut(canvas_width)
-                .enumerate()
-                .for_each(|(relative_y, row)| {
-                    let dest_y = draw_top + relative_y;
-                    let Some(source_row) = row_tap(dest_y) else {
-                        return;
+    // Legacy chroma samples the even canvas coordinate. If the fitted box
+    // starts on an odd coordinate, that first block's sample is outside it
+    // and must keep its original chroma.
+    y_plane[uv_top * 2 * canvas_width..draw_bottom * canvas_width]
+        .par_chunks_mut(2 * canvas_width)
+        .zip(u_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+        .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+        .enumerate()
+        .for_each(|(row_pair, ((luma_rows, u_row), v_row))| {
+            let pair_top = (uv_top + row_pair) * 2;
+            for (row_offset, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
+                let dest_y = pair_top + row_offset;
+                if dest_y < draw_top {
+                    continue;
+                }
+                let Some(source_row) = row_tap(dest_y) else {
+                    continue;
+                };
+                for (column, (output, source_column)) in y_row[draw_left..draw_right]
+                    .iter_mut()
+                    .zip(&luma_columns)
+                    .enumerate()
+                {
+                    let dest_x = draw_left + column;
+                    if masked && !mask_tester.allows(dest_x, dest_y) {
+                        continue;
+                    }
+                    let Some(source_column) = *source_column else {
+                        continue;
                     };
-                    for (column, (dest_x, output)) in row
-                        .iter_mut()
-                        .enumerate()
-                        .take(draw_right)
-                        .skip(draw_left)
-                        .enumerate()
-                    {
-                        if masked && !mask_tester.allows(dest_x, dest_y) {
-                            continue;
-                        }
-                        let Some(source_column) = luma_columns[column] else {
-                            continue;
-                        };
-                        let (r, g, b, a) =
-                            read_source_rgba_linear(source, source_column, source_row);
-                        if a < 16 {
-                            continue;
-                        }
+                    let (r, g, b, a) = read_source_rgba_linear(source, source_column, source_row);
+                    let writes_chroma = row_offset == 0 && dest_x.is_multiple_of(2);
+                    if a >= 16 {
                         let (r, g, b) = graded(r, g, b);
                         *output = rgb_to_y(r, g, b);
-                    }
-                });
-        },
-        || {
-            u_plane[uv_top * uv_width..uv_bottom * uv_width]
-                .par_chunks_mut(uv_width)
-                .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
-                .enumerate()
-                .for_each(|(relative_y, (u_row, v_row))| {
-                    let uv_y = uv_top + relative_y;
-                    let dest_y = (uv_y * 2).min(draw_bottom.saturating_sub(1));
-                    let Some(source_row) = row_tap(dest_y) else {
-                        return;
-                    };
-                    for (column, uv_x) in (uv_left..uv_right).enumerate() {
-                        let dest_x = (uv_x * 2).min(draw_right.saturating_sub(1));
-                        if masked && !mask_tester.allows(dest_x, dest_y) {
-                            continue;
+                        if writes_chroma {
+                            (u_row[dest_x / 2], v_row[dest_x / 2]) = rgb_to_uv(r, g, b);
                         }
-                        let Some(source_column) = chroma_columns[column] else {
-                            continue;
-                        };
-                        let (r, g, b, a) =
-                            read_source_rgba_linear(source, source_column, source_row);
-                        if a < 16 {
-                            continue;
+                    } else if write_black {
+                        *output = 16;
+                        if writes_chroma {
+                            (u_row[dest_x / 2], v_row[dest_x / 2]) = (128, 128);
                         }
-                        let (r, g, b) = graded(r, g, b);
-                        let (u_value, v_value) = rgb_to_uv(r, g, b);
-                        u_row[uv_x] = u_value;
-                        v_row[uv_x] = v_value;
                     }
-                });
-        },
-    );
+                }
+            }
+        });
 }
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
@@ -14631,6 +15057,34 @@ fn blit_untransformed_rgba_to_yuv420p(
     dest: &mut [u8],
     canvas_width: usize,
     canvas_height: usize,
+    draw: (usize, usize, usize, usize),
+    cut: (usize, usize),
+    write_black: bool,
+) {
+    // The channel order and the black write are fixed per blit, so each row
+    // runs a loop specialised for them (#1631: the per-pixel generic read was
+    // the CPU compositor's largest cost, once per leg and per separate source
+    // file).
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_untransformed_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_untransformed_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_untransformed_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_untransformed_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas_width, canvas_height, draw, cut);
+}
+
+/// `blit_untransformed_rgba_to_yuv420p` for one channel order: `R` and `B`
+/// are the byte offsets of red and blue in a source pixel. Writes exactly what
+/// the per-pixel form did: each luma texel from its own source pixel, each
+/// chroma texel from the pixel at its even column and row, and, where that
+/// pixel's alpha is under 16, black when `BLACK` (#3016: a full-canvas draw
+/// initialises the frame itself) and nothing otherwise.
+fn blit_untransformed_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas_width: usize,
+    canvas_height: usize,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
     (cut_left, cut_top): (usize, usize),
 ) {
@@ -14641,6 +15095,11 @@ fn blit_untransformed_rgba_to_yuv420p(
     let uv_top = draw_top / 2;
     let uv_right = draw_right.div_ceil(2).min(uv_width);
     let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
+    let source_stride = source.width as usize * 4;
+    let source_row = |source_y: usize| {
+        let start = source_y * source_stride;
+        &source.bytes[start..start + source_stride]
+    };
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
     rayon::join(
@@ -14649,18 +15108,9 @@ fn blit_untransformed_rgba_to_yuv420p(
                 .par_chunks_mut(canvas_width)
                 .enumerate()
                 .for_each(|(relative_y, row)| {
-                    let dest_y = draw_top + relative_y;
-                    let source_y = (dest_y - draw_top + cut_top) as u32;
-                    for (dest_x, output) in
-                        row.iter_mut().enumerate().take(draw_right).skip(draw_left)
-                    {
-                        let source_x = (dest_x - draw_left + cut_left) as u32;
-                        let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                        if a >= 16 {
-                            // Luma only (plan 191).
-                            *output = rgb_to_y(r, g, b);
-                        }
-                    }
+                    let pixels = &source_row(relative_y + cut_top)[cut_left * 4..];
+                    // Luma only (plan 191).
+                    luma_row::<R, B, BLACK>(&mut row[draw_left..draw_right], pixels);
                 });
         },
         || {
@@ -14670,19 +15120,137 @@ fn blit_untransformed_rgba_to_yuv420p(
                 .enumerate()
                 .for_each(|(relative_y, (u_row, v_row))| {
                     let uv_y = uv_top + relative_y;
-                    let source_y = ((uv_y * 2).saturating_sub(draw_top) + cut_top) as u32;
-                    for uv_x in uv_left..uv_right {
-                        let source_x = ((uv_x * 2).saturating_sub(draw_left) + cut_left) as u32;
-                        let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
-                        if a >= 16 {
-                            let (u_value, v_value) = rgb_to_uv(r, g, b);
-                            u_row[uv_x] = u_value;
-                            v_row[uv_x] = v_value;
-                        }
+                    let row = source_row((uv_y * 2).saturating_sub(draw_top) + cut_top);
+                    let mut uv_x = uv_left;
+                    // An odd left edge: its first chroma texel reads the
+                    // first drawn pixel.
+                    if uv_x < uv_right && uv_x * 2 < draw_left {
+                        chroma_texel::<R, B, BLACK>(
+                            &mut u_row[uv_x],
+                            &mut v_row[uv_x],
+                            &row[cut_left * 4..cut_left * 4 + 4],
+                        );
+                        uv_x += 1;
+                    }
+                    if uv_x >= uv_right {
+                        return;
+                    }
+                    // From here every texel reads every second pixel.
+                    let pixels = &row[(uv_x * 2 - draw_left + cut_left) * 4..];
+                    let paired = (pixels.len() / 8).min(uv_right - uv_x);
+                    chroma_row::<R, B, BLACK>(
+                        &mut u_row[uv_x..uv_x + paired],
+                        &mut v_row[uv_x..uv_x + paired],
+                        &pixels[..paired * 8],
+                    );
+                    uv_x += paired;
+                    // The last texel of an odd right edge has no pair.
+                    if uv_x < uv_right {
+                        chroma_texel::<R, B, BLACK>(
+                            &mut u_row[uv_x],
+                            &mut v_row[uv_x],
+                            &pixels[paired * 8..paired * 8 + 4],
+                        );
                     }
                 });
         },
     );
+}
+
+/// One row of 1:1 luma: each output texel from its own source pixel; where
+/// that pixel's alpha is under 16, black when `BLACK`, else kept. On x86-64 the loop runs with AVX2
+/// when the CPU has it: the baseline target has no packed 32-bit multiply,
+/// so the portable build barely vectorises it (#1631). Same integer math,
+/// same bytes, either way.
+fn luma_row<const R: usize, const B: usize, const BLACK: bool>(output: &mut [u8], pixels: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { luma_row_avx2::<R, B, BLACK>(output, pixels) };
+    }
+    luma_row_portable::<R, B, BLACK>(output, pixels);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn luma_row_avx2<const R: usize, const B: usize, const BLACK: bool>(
+    output: &mut [u8],
+    pixels: &[u8],
+) {
+    luma_row_portable::<R, B, BLACK>(output, pixels);
+}
+
+#[inline(always)]
+fn luma_row_portable<const R: usize, const B: usize, const BLACK: bool>(
+    output: &mut [u8],
+    pixels: &[u8],
+) {
+    for (output, pixel) in output.iter_mut().zip(pixels.chunks_exact(4)) {
+        let luma = rgb_to_y(pixel[R], pixel[1], pixel[B]);
+        let rejected = if BLACK { 16 } else { *output };
+        *output = if pixel[3] >= 16 { luma } else { rejected };
+    }
+}
+
+/// One row of 1:1 chroma: texel `i` from the pixel at `pixels[i * 8..]`
+/// (every second source pixel), as `luma_row`.
+fn chroma_row<const R: usize, const B: usize, const BLACK: bool>(
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+    pixels: &[u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { chroma_row_avx2::<R, B, BLACK>(u_row, v_row, pixels) };
+    }
+    chroma_row_portable::<R, B, BLACK>(u_row, v_row, pixels);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn chroma_row_avx2<const R: usize, const B: usize, const BLACK: bool>(
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+    pixels: &[u8],
+) {
+    chroma_row_portable::<R, B, BLACK>(u_row, v_row, pixels);
+}
+
+#[inline(always)]
+fn chroma_row_portable<const R: usize, const B: usize, const BLACK: bool>(
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+    pixels: &[u8],
+) {
+    for ((u_value, v_value), pair) in u_row
+        .iter_mut()
+        .zip(v_row.iter_mut())
+        .zip(pixels.chunks_exact(8))
+    {
+        let (u, v) = rgb_to_uv(pair[R], pair[1], pair[B]);
+        let accepted = pair[3] >= 16;
+        let (rejected_u, rejected_v) = if BLACK {
+            (128, 128)
+        } else {
+            (*u_value, *v_value)
+        };
+        *u_value = if accepted { u } else { rejected_u };
+        *v_value = if accepted { v } else { rejected_v };
+    }
+}
+
+#[inline(always)]
+fn chroma_texel<const R: usize, const B: usize, const BLACK: bool>(
+    u_value: &mut u8,
+    v_value: &mut u8,
+    pixel: &[u8],
+) {
+    if pixel[3] >= 16 {
+        (*u_value, *v_value) = rgb_to_uv(pixel[R], pixel[1], pixel[B]);
+    } else if BLACK {
+        (*u_value, *v_value) = (128, 128);
+    }
 }
 
 /// Where a source lands: its fitted box in canvas pixels (signed, uncut: the
@@ -14701,6 +15269,24 @@ struct SourceFit {
 }
 
 impl SourceFit {
+    fn uses_untransformed_blit(
+        &self,
+        source_width: u32,
+        source_height: u32,
+        options: SourceRenderOptions,
+    ) -> bool {
+        options.mask == SceneMask::None
+            && options.chroma_key.is_none()
+            && options.camera_look.is_neutral()
+            && !options.mirror_x
+            && self.source_x == 0.0
+            && self.source_y == 0.0
+            && self.source_width == f64::from(source_width)
+            && self.source_height == f64::from(source_height)
+            && self.width == source_width
+            && self.height == source_height
+    }
+
     /// The fitted box, uncut.
     fn rect(&self) -> SignedPixelRect {
         SignedPixelRect {
@@ -15664,6 +16250,33 @@ mod tests {
         SourceFrameFingerprint { camera, screen }
     }
 
+    /// #3016 follow-up: the 3/4-of-cores pool is Linux's; macOS and Windows
+    /// keep the thermal cap of 4.
+    #[test]
+    fn the_cpu_compositor_pool_is_three_quarters_on_linux_and_four_elsewhere() {
+        for (cores, linux, other) in [
+            (0, 1, 1),
+            (1, 1, 1),
+            (2, 1, 2),
+            (4, 3, 4),
+            (8, 6, 4),
+            (12, 9, 4),
+            (16, 12, 4),
+            (32, 12, 4),
+        ] {
+            assert_eq!(
+                default_compositor_cpu_threads(cores, true),
+                linux,
+                "{cores} cores, Linux"
+            );
+            assert_eq!(
+                default_compositor_cpu_threads(cores, false),
+                other,
+                "{cores} cores, macOS/Windows"
+            );
+        }
+    }
+
     fn y_at(bytes: &[u8], width: u32, x: u32, y: u32) -> u8 {
         bytes[y as usize * width as usize + x as usize]
     }
@@ -16592,6 +17205,7 @@ mod tests {
                 width: 4,
                 height: 2,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop {
                     left: 0.5,
@@ -16643,6 +17257,7 @@ mod tests {
                 width: out,
                 height: out,
             },
+            false,
             SourceRenderOptions {
                 crop,
                 pan: (0.0, 0.0),
@@ -16809,6 +17424,7 @@ mod tests {
                 width: 2,
                 height: 2,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),
@@ -16828,6 +17444,203 @@ mod tests {
         assert_eq!(bytes, [red.0, green.0, blue.0, white.0, red.1, red.2]);
     }
 
+    /// The per-pixel form `blit_untransformed_rgba_to_yuv420p` had before
+    /// #1631, kept as the oracle for the row loops that replaced it.
+    fn blit_untransformed_per_pixel_reference(
+        source: &RgbaSource<'_>,
+        dest: &mut [u8],
+        canvas_width: usize,
+        canvas_height: usize,
+        (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
+        (cut_left, cut_top): (usize, usize),
+        write_black: bool,
+    ) {
+        let y_len = canvas_width * canvas_height;
+        let uv_width = canvas_width.div_ceil(2);
+        let uv_height = canvas_height.div_ceil(2);
+        for dest_y in draw_top..draw_bottom {
+            let source_y = (dest_y - draw_top + cut_top) as u32;
+            for dest_x in draw_left..draw_right {
+                let source_x = (dest_x - draw_left + cut_left) as u32;
+                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                if a >= 16 {
+                    dest[dest_y * canvas_width + dest_x] = rgb_to_y(r, g, b);
+                } else if write_black {
+                    dest[dest_y * canvas_width + dest_x] = 16;
+                }
+            }
+        }
+        let uv_right = draw_right.div_ceil(2).min(uv_width);
+        let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
+        for uv_y in draw_top / 2..uv_bottom {
+            let source_y = ((uv_y * 2).saturating_sub(draw_top) + cut_top) as u32;
+            for uv_x in draw_left / 2..uv_right {
+                let source_x = ((uv_x * 2).saturating_sub(draw_left) + cut_left) as u32;
+                let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+                let texel = if a >= 16 {
+                    Some(rgb_to_uv(r, g, b))
+                } else if write_black {
+                    Some((128, 128))
+                } else {
+                    None
+                };
+                if let Some((u_value, v_value)) = texel {
+                    dest[y_len + uv_y * uv_width + uv_x] = u_value;
+                    dest[y_len + uv_width * uv_height + uv_y * uv_width + uv_x] = v_value;
+                }
+            }
+        }
+    }
+
+    fn noisy_rgba(width: u32, height: u32, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..width as usize * height as usize * 4)
+            .map(|_| xorshift64(&mut state) as u8)
+            .collect()
+    }
+
+    /// Canvas size, source size, draw box (left, top, right, bottom), and
+    /// the source cut (left, top).
+    type UntransformedCase = (
+        (u32, u32),
+        (u32, u32),
+        (usize, usize, usize, usize),
+        (usize, usize),
+    );
+
+    #[test]
+    fn untransformed_row_loops_match_the_per_pixel_form() {
+        // Odd and even canvases, draws at odd and even offsets, a source cut
+        // on its left and top (a box hanging off the canvas), partial alpha
+        // (the noise covers 0..255), and both channel orders.
+        let cases: [UntransformedCase; 7] = [
+            ((8, 6), (8, 6), (0, 0, 8, 6), (0, 0)),
+            ((9, 7), (9, 7), (0, 0, 9, 7), (0, 0)),
+            ((20, 12), (7, 5), (3, 1, 10, 6), (0, 0)),
+            ((20, 12), (7, 5), (4, 2, 11, 7), (0, 0)),
+            ((21, 13), (12, 9), (0, 0, 9, 6), (3, 3)),
+            ((21, 13), (12, 9), (5, 3, 16, 11), (1, 1)),
+            ((64, 36), (64, 36), (0, 0, 64, 36), (0, 0)),
+        ];
+        for (index, ((canvas_w, canvas_h), (source_w, source_h), draw, cut)) in
+            cases.into_iter().enumerate()
+        {
+            for (format, write_black) in [
+                (SourcePixelFormat::Bgra, false),
+                (SourcePixelFormat::Rgba, false),
+                (SourcePixelFormat::Bgra, true),
+                (SourcePixelFormat::Rgba, true),
+            ] {
+                let pixels = noisy_rgba(source_w, source_h, 0x9e37_79b9 + index as u64);
+                let source = RgbaSource {
+                    bytes: &pixels,
+                    width: source_w,
+                    height: source_h,
+                    format,
+                };
+                let canvas = noisy_rgba(canvas_w, canvas_h, 7 + index as u64);
+                let mut expected = canvas[..raw_yuv420p_len(canvas_w, canvas_h)].to_vec();
+                let mut actual = expected.clone();
+                let (w, h) = (canvas_w as usize, canvas_h as usize);
+                blit_untransformed_per_pixel_reference(
+                    &source,
+                    &mut expected,
+                    w,
+                    h,
+                    draw,
+                    cut,
+                    write_black,
+                );
+                blit_untransformed_rgba_to_yuv420p(
+                    &source,
+                    &mut actual,
+                    w,
+                    h,
+                    draw,
+                    cut,
+                    write_black,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "case {index} {format:?} write_black {write_black}"
+                );
+            }
+        }
+    }
+
+    /// `cargo test -p videorc-backend --lib untransformed_1080p_cost -- --ignored --nocapture`
+    /// at the dev profile's opt-level 2 (#1631).
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn untransformed_1080p_cost() {
+        let (width, height) = (1920_u32, 1080_u32);
+        let pixels = noisy_rgba(width, height, 42);
+        let source = RgbaSource {
+            bytes: &pixels,
+            width,
+            height,
+            format: SourcePixelFormat::Bgra,
+        };
+        let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+        let draw = (0, 0, width as usize, height as usize);
+        fn time(label: &str, bytes: &mut [u8], run: &mut dyn FnMut(&mut [u8])) {
+            for _ in 0..10 {
+                run(bytes);
+            }
+            let started = Instant::now();
+            let rounds = 200;
+            for _ in 0..rounds {
+                run(bytes);
+            }
+            let wall = started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+            eprintln!("{label}: {wall:.3} ms/frame wall");
+        }
+        let canvas = (width as usize, height as usize);
+        time("row loops (rayon)", &mut bytes, &mut |dest| {
+            blit_untransformed_rgba_to_yuv420p(
+                &source,
+                dest,
+                canvas.0,
+                canvas.1,
+                draw,
+                (0, 0),
+                false,
+            )
+        });
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            time("row loops (one thread)", &mut bytes, &mut |dest| {
+                blit_untransformed_rgba_to_yuv420p(
+                    &source,
+                    dest,
+                    canvas.0,
+                    canvas.1,
+                    draw,
+                    (0, 0),
+                    false,
+                )
+            })
+        });
+        time(
+            "per-pixel reference (one thread)",
+            &mut bytes,
+            &mut |dest| {
+                blit_untransformed_per_pixel_reference(
+                    &source,
+                    dest,
+                    canvas.0,
+                    canvas.1,
+                    draw,
+                    (0, 0),
+                    false,
+                )
+            },
+        );
+    }
+
     /// Even and odd canvases, the degenerate 0x0 (sized as 1x1), and 1080p.
     const DIRTY_CHECKOUT_SIZES: [(u32, u32); 11] = [
         (0, 0),
@@ -16845,9 +17658,8 @@ mod tests {
 
     #[test]
     fn fill_yuv420p_overwrites_every_byte_of_a_dirty_frame_buffer() {
-        // Plan 191: CPU frame checkouts skip the zero fill because the scene
-        // render opens with fill_yuv420p. Any byte it missed would keep 0xAA
-        // here and 0x00 in the zeroed buffer.
+        // The black base must initialize a recycled frame as completely as
+        // a fresh one, including the final chroma row on odd canvases.
         for (width, height) in DIRTY_CHECKOUT_SIZES {
             let len = raw_yuv420p_len(width, height);
             let mut zeroed = vec![0x00_u8; len];
@@ -16903,6 +17715,7 @@ mod tests {
                     64,
                     36,
                     rect,
+                    false,
                     SourceRenderOptions {
                         crop: SceneCrop::none(),
                         pan: (0.0, 0.0),
@@ -16920,6 +17733,206 @@ mod tests {
     }
 
     #[test]
+    fn fused_bilinear_blit_matches_scalar_luma_and_chroma_passes() {
+        let source_bytes: Vec<u8> = (0..11_u8 * 9)
+            .flat_map(|i| {
+                [
+                    i.wrapping_mul(29),
+                    i.wrapping_mul(53),
+                    i.wrapping_mul(73),
+                    if i < 22 { 0 } else { 255 },
+                ]
+            })
+            .collect();
+        let source = RgbaSource {
+            bytes: &source_bytes,
+            width: 11,
+            height: 9,
+            format: SourcePixelFormat::Bgra,
+        };
+        let (width, height) = (31_u32, 25_u32);
+        let (w, h) = (width as usize, height as usize);
+        let (uw, uh) = (w.div_ceil(2), h.div_ceil(2));
+        for (x, y, rw, rh) in [
+            (2, 4, 22, 18),
+            (3, 5, 23, 17),
+            (-3, -5, 39, 34),
+            (3, 5, 31, 29),
+            (3, 5, 1, 17),
+            (3, 5, 23, 1),
+        ] {
+            let rect = SignedPixelRect {
+                x,
+                y,
+                width: rw,
+                height: rh,
+            };
+            for mask in [
+                SceneMask::None,
+                SceneMask::Circle,
+                SceneMask::Rounded { radius_pct: 24 },
+            ] {
+                for mirror_x in [false, true] {
+                    let options = SourceRenderOptions {
+                        crop: SceneCrop::none(),
+                        pan: (0.0, 0.0),
+                        contain: false,
+                        mirror_x,
+                        mask,
+                        chroma_key: None,
+                        camera_look: crate::protocol::CameraLook {
+                            brightness: 0.08,
+                            contrast: 1.24,
+                            saturation: 0.71,
+                        },
+                        linear: true,
+                    };
+                    let fit = source_fit(
+                        source.width,
+                        source.height,
+                        rect,
+                        false,
+                        options.crop,
+                        options.pan,
+                    )
+                    .unwrap();
+                    assert!(cpu_fit_is_scaled(&fit));
+                    let sample = |dx: usize, dy: usize| {
+                        if !source_mask_allows(mask, dx, dy, &fit) {
+                            return None;
+                        }
+                        let column = linear_source_tap(
+                            dx as u32,
+                            fit.x,
+                            fit.width,
+                            fit.source_x,
+                            fit.source_width,
+                            source.width,
+                            mirror_x,
+                        )?;
+                        let row = linear_source_tap(
+                            dy as u32,
+                            fit.y,
+                            fit.height,
+                            fit.source_y,
+                            fit.source_height,
+                            source.height,
+                            false,
+                        )?;
+                        let (r, g, b, a) = read_source_rgba_linear(&source, column, row);
+                        if a < 16 {
+                            return None;
+                        }
+                        let (r, g, b) = camera_look_rgb(r, g, b, options.camera_look);
+                        Some(rgb_to_yuv(r, g, b))
+                    };
+                    for needs_base in [false, true] {
+                        let mut expected = vec![0xAA; raw_yuv420p_len(width, height)];
+                        let mut actual = expected.clone();
+                        if needs_base {
+                            fill_yuv420p(&mut expected, width, height, 16, 128, 128);
+                        }
+                        for dy in 0..h {
+                            for dx in 0..w {
+                                if let Some((luma, _, _)) = sample(dx, dy) {
+                                    expected[dy * w + dx] = luma;
+                                }
+                            }
+                        }
+                        for dy in 0..uh {
+                            for dx in 0..uw {
+                                if let Some((_, u, v)) = sample(2 * dx, 2 * dy) {
+                                    let index = w * h + dy * uw + dx;
+                                    expected[index] = u;
+                                    expected[index + uw * uh] = v;
+                                }
+                            }
+                        }
+                        assert!(blit_rgba_to_yuv420p(
+                            &source,
+                            &mut actual,
+                            width,
+                            height,
+                            rect,
+                            needs_base,
+                            options,
+                        ));
+                        assert_eq!(
+                            actual, expected,
+                            "{rect:?} {mask:?} mirror_x={mirror_x} needs_base={needs_base}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_overlay_blit_matches_scalar_source_over() {
+        let (width, height) = (309_u32, 263_u32);
+        let (w, h) = (width as usize, height as usize);
+        let (uw, uh) = (w.div_ceil(2), h.div_ceil(2));
+        let (bitmap_width, bitmap_height) = (310_usize, 267_usize);
+        let (source_left, dest_left, dest_top, requested_width) = (3, 5, 3, 309);
+        let (draw_width, draw_height) = (w - dest_left, h - dest_top);
+        assert!(draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS);
+        let pixels: Vec<u8> = (0..bitmap_width * bitmap_height)
+            .flat_map(|index| {
+                let i = index as u8;
+                [
+                    i,
+                    i.wrapping_mul(23),
+                    i.wrapping_mul(37),
+                    i.wrapping_mul(77),
+                ]
+            })
+            .collect();
+        let opacity = 0.67;
+        let texel = |x: usize, y: usize| {
+            let index = (y * bitmap_width + source_left + x) * 4;
+            let (y, u, v) = rgb_to_yuv(pixels[index + 2], pixels[index + 1], pixels[index]);
+            let alpha = scaled_alpha(pixels[index + 3], opacity_scale(opacity));
+            ([y, u, v], u16::from(alpha))
+        };
+        let mut actual: Vec<u8> = (0..raw_yuv420p_len(width, height))
+            .map(|index| (index as u8).wrapping_mul(7))
+            .collect();
+        let mut expected = actual.clone();
+        for y in dest_top..dest_top + draw_height {
+            for x in dest_left..dest_left + draw_width {
+                let ([luma, _, _], a) = texel(x - dest_left, y - dest_top);
+                let dst = &mut expected[y * w + x];
+                *dst = alpha_blend_channel(luma, *dst, a);
+            }
+        }
+        for y in dest_top / 2..(dest_top + draw_height).div_ceil(2) {
+            for x in dest_left / 2..(dest_left + draw_width).div_ceil(2) {
+                let ([_, u, v], a) = texel(
+                    (2 * x).saturating_sub(dest_left),
+                    (2 * y).saturating_sub(dest_top),
+                );
+                let index = w * h + y * uw + x;
+                expected[index] = alpha_blend_channel(u, expected[index], a);
+                expected[index + uw * uh] = alpha_blend_channel(v, expected[index + uw * uh], a);
+            }
+        }
+        composite_straight_alpha_at(
+            StraightAlphaBitmap {
+                bytes: &pixels,
+                order: OverlayPixelOrder::Bgra,
+                width: bitmap_width,
+                height: bitmap_height,
+            },
+            width,
+            height,
+            &mut actual,
+            (source_left, dest_left, dest_top, requested_width),
+            opacity,
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn upscale_row_repeat_fast_path_matches_general_blit_with_and_without_transparency() {
         let width = 64_u32;
         let height = 64_u32;
@@ -16934,11 +17947,10 @@ mod tests {
                 bgra[offset + 3] = if y == 10 && x % 3 == 0 { 0 } else { 255 };
             }
         }
-        let canvas_w = 320_u32;
-        let canvas_h = 180_u32;
+        let canvas_w = 321_u32;
+        let canvas_h = 241_u32;
+        assert!((canvas_w * canvas_h) as usize >= CPU_PARALLEL_BLIT_PIXELS);
         let len = raw_yuv420p_len(canvas_w, canvas_h);
-        let mut fast = vec![0x42_u8; len];
-        let mut general = vec![0x42_u8; len];
         let rect = SignedPixelRect {
             x: 0,
             y: 0,
@@ -16951,52 +17963,51 @@ mod tests {
             height,
             format: SourcePixelFormat::Bgra,
         };
-        // Fast path: neutral look, unmasked, 2x+ vertical upscale.
-        blit_rgba_to_yuv420p(
-            &source,
-            &mut fast,
-            canvas_w,
-            canvas_h,
-            rect,
-            SourceRenderOptions {
-                crop: SceneCrop::none(),
-                pan: (0.0, 0.0),
-                contain: false,
-                mirror_x: false,
-                mask: SceneMask::None,
-                chroma_key: None,
-                camera_look: crate::protocol::CameraLook::default(),
-                linear: false,
-            },
-        );
-        // General reference: slightly perturbed brightness=0/contrast=0/saturation=0
-        // wouldn't bypass `is_neutral()`, so compare pixel-by-pixel against
-        // `map_source_pixel` + `rgb_to_y` / `rgb_to_uv`.
         let fit = source_fit(width, height, rect, false, SceneCrop::none(), (0.0, 0.0)).unwrap();
         let y_len = (canvas_w * canvas_h) as usize;
         let uv_w = (canvas_w as usize).div_ceil(2);
         let uv_h = (canvas_h as usize).div_ceil(2);
-        for dy in 0..canvas_h {
-            let Some(sy) = map_source_row(dy, &source, &fit) else {
-                continue;
-            };
-            for dx in 0..canvas_w {
-                if let Some(sx) = map_source_column(dx, &source, &fit, false) {
+        for needs_base in [false, true] {
+            // Distinct rows catch a repeated row copying pixels through alpha
+            // holes. With no base, those holes must be filled with black.
+            let mut fast: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+            let mut general = fast.clone();
+            if needs_base {
+                fill_yuv420p(&mut general, canvas_w, canvas_h, 16, 128, 128);
+            }
+            assert!(blit_rgba_to_yuv420p(
+                &source,
+                &mut fast,
+                canvas_w,
+                canvas_h,
+                rect,
+                needs_base,
+                SourceRenderOptions {
+                    crop: SceneCrop::none(),
+                    pan: (0.0, 0.0),
+                    contain: false,
+                    mirror_x: false,
+                    mask: SceneMask::None,
+                    chroma_key: None,
+                    camera_look: crate::protocol::CameraLook::default(),
+                    linear: false,
+                },
+            ));
+            // Scalar reference samples every row independently.
+            for dy in 0..canvas_h {
+                let sy = map_source_row(dy, &source, &fit).unwrap();
+                for dx in 0..canvas_w {
+                    let sx = map_source_column(dx, &source, &fit, false).unwrap();
                     let (r, g, b, a) = read_source_rgba(&source, sx, sy);
                     if a >= 16 {
                         general[(dy * canvas_w + dx) as usize] = rgb_to_y(r, g, b);
                     }
                 }
             }
-        }
-        for uvy in 0..uv_h {
-            let dy = ((uvy * 2) as u32).min(canvas_h - 1);
-            let Some(sy) = map_source_row(dy, &source, &fit) else {
-                continue;
-            };
-            for uvx in 0..uv_w {
-                let dx = ((uvx * 2) as u32).min(canvas_w - 1);
-                if let Some(sx) = map_source_column(dx, &source, &fit, false) {
+            for uvy in 0..uv_h {
+                let sy = map_source_row((2 * uvy) as u32, &source, &fit).unwrap();
+                for uvx in 0..uv_w {
+                    let sx = map_source_column((2 * uvx) as u32, &source, &fit, false).unwrap();
                     let (r, g, b, a) = read_source_rgba(&source, sx, sy);
                     if a >= 16 {
                         let (u, v) = rgb_to_uv(r, g, b);
@@ -17005,8 +18016,8 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(fast, general, "needs_base={needs_base}");
         }
-        assert_eq!(fast, general);
     }
 
     #[test]
@@ -17204,6 +18215,7 @@ mod tests {
                         width: 2,
                         height: 2
                     },
+                    false,
                     SourceRenderOptions {
                         crop: SceneCrop::none(),
                         pan: (0.0, 0.0),
@@ -17282,6 +18294,7 @@ mod tests {
                 width: 2,
                 height: 2,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),
@@ -17349,6 +18362,7 @@ mod tests {
                     width: canvas,
                     height: canvas,
                 },
+                false,
                 SourceRenderOptions {
                     crop: SceneCrop::none(),
                     pan: (0.0, 0.0),
@@ -17448,6 +18462,7 @@ mod tests {
                 width: 2,
                 height: 2,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),
@@ -17575,6 +18590,7 @@ mod tests {
                 width: 2,
                 height: 2,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),
@@ -17721,6 +18737,7 @@ mod tests {
                     width,
                     height,
                 },
+                false,
                 SourceRenderOptions {
                     crop: SceneCrop::none(),
                     pan: (0.0, 0.0),
@@ -17862,6 +18879,7 @@ mod tests {
                 width,
                 height,
             },
+            false,
             SourceRenderOptions {
                 crop: SceneCrop::none(),
                 pan: (0.0, 0.0),
@@ -18249,6 +19267,514 @@ mod tests {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    mod linux_gl_tests {
+        use super::*;
+
+        fn screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
+            let pixels = (0..32u8)
+                .flat_map(|y| (0..64u8).flat_map(move |x| [220 - x, 30 + y, x, 255]))
+                .collect();
+            FrameStore::new(0).publish(
+                1,
+                64,
+                32,
+                PreviewScreenPixelFormat::Bgra8,
+                captured_at,
+                pixels,
+            )
+        }
+
+        fn camera_frame(captured_at: Instant) -> FrameHandle<PreviewCameraPixelFormat> {
+            let pixels = (0..32u8)
+                .flat_map(|y| (0..64u8).flat_map(move |x| [2 * x, 4 * y, 200 - x, 255]))
+                .collect();
+            FrameStore::new(0).publish(
+                1,
+                64,
+                32,
+                PreviewCameraPixelFormat::Bgra8,
+                captured_at,
+                pixels,
+            )
+        }
+
+        fn image() -> CompositorImageSource {
+            CompositorImageSource {
+                image_path: "background.png".into(),
+                file_revision: None,
+                width: Some(16),
+                height: Some(8),
+                rgba: Some(Arc::new(
+                    (0..8u8)
+                        .flat_map(|y| (0..16u8).flat_map(move |x| [x * 8, y * 20, 55, 255]))
+                        .collect(),
+                )),
+                bgra: None,
+                content_revision: 1,
+                state: "ready".into(),
+                message: None,
+            }
+        }
+
+        fn hardware_output(
+            slot: &mut LinuxGlCompositorSlot,
+            inputs: CompositorRenderInputs<'_>,
+            bytes: &mut Vec<u8>,
+        ) -> Option<GpuCompositeOutput> {
+            match try_linux_gl_compose(slot, inputs, &[], bytes) {
+                LinuxGlComposeOutcome::Composed(output) => Some(output),
+                LinuxGlComposeOutcome::UseCpu => {
+                    match slot.worker {
+                        Some(Err(
+                            reason @ (GpuFallbackReason::NoHardware
+                            | GpuFallbackReason::SoftwareRenderer
+                            | GpuFallbackReason::Quarantined
+                            | GpuFallbackReason::Disabled),
+                        )) => eprintln!("SKIP Linux scene parity: {reason:?}"),
+                        _ => panic!("eligible GLES scene failed: {:?}", slot.worker),
+                    }
+                    None
+                }
+                LinuxGlComposeOutcome::Fallback(reason) => {
+                    panic!(
+                        "eligible GLES scene fell back: {reason} ({:?})",
+                        slot.worker
+                    )
+                }
+            }
+        }
+
+        #[test]
+        fn gles_context_loss_reports_cpu_fallback_only_for_eligible_scenes() {
+            let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            let screen = screen_frame(Instant::now());
+            let eligible = screen_crop_inputs(&scene, &screen, 16, 8);
+            let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
+
+            let mut lost = LinuxGlCompositorSlot::default();
+            lost.disable(GpuFallbackReason::ContextLost);
+            assert!(matches!(
+                try_linux_gl_compose(&mut lost, eligible, &[], &mut bytes),
+                LinuxGlComposeOutcome::Fallback(reason) if reason.contains("GLES")
+            ));
+
+            // Ineligible scenes (e.g. editor chrome) stay on the expected CPU path.
+            let chrome = [ChromeQuad {
+                rect: crate::editor_chrome::ChromeRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                tone: crate::editor_chrome::ChromeTone::Light,
+            }];
+            assert!(matches!(
+                try_linux_gl_compose(&mut lost, eligible, &chrome, &mut bytes),
+                LinuxGlComposeOutcome::UseCpu
+            ));
+
+            // Intentionally disabled or unavailable hardware stays on expected CPU.
+            for expected_cpu in [
+                GpuFallbackReason::Disabled,
+                GpuFallbackReason::NoHardware,
+                GpuFallbackReason::SoftwareRenderer,
+                GpuFallbackReason::Quarantined,
+            ] {
+                let mut slot = LinuxGlCompositorSlot::default();
+                slot.disable(expected_cpu);
+                assert!(matches!(
+                    try_linux_gl_compose(&mut slot, eligible, &[], &mut bytes),
+                    LinuxGlComposeOutcome::UseCpu
+                ));
+            }
+        }
+
+        #[test]
+        fn fill_screen_starts_at_exact_pixel_63() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            scene.layout.layout_preset = LayoutPreset::SideBySide; // Fill the screen's box.
+            let mut pixels = [0, 0, 0, 255].repeat(1920 * 2);
+            for row in pixels.chunks_exact_mut(1920 * 4) {
+                row[63 * 4 + 2] = 255;
+            }
+            let screen = FrameStore::new(0).publish(
+                1,
+                1920,
+                2,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                pixels,
+            );
+            let inputs = screen_crop_inputs(&scene, &screen, 1794, 2);
+            let layers = linux_scene_layers(inputs, &[]).unwrap();
+            assert_eq!(layers[0].src_pixel_rect, [63.0, 0.0, 1794.0, 2.0]);
+            let mut bytes = vec![0; raw_yuv420p_len(1794, 2)];
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            let first = bytes[0];
+            assert_eq!(first, rgb_to_y(255, 0, 0));
+            let Some(_probe) = crate::linux_gl_compositor::hardware_test_guard() else {
+                return;
+            };
+            let mut gpu_bytes = vec![0; bytes.len()];
+            if let Some(output) = hardware_output(
+                &mut LinuxGlCompositorSlot::default(),
+                inputs,
+                &mut gpu_bytes,
+            ) {
+                assert_eq!(output.i420[0], first);
+                assert_eq!(output.i420[1], bytes[1]);
+            }
+        }
+
+        #[test]
+        fn odd_origin_fit_background_keeps_red_boundary_chroma() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None);
+            let composition = scene.scene.as_mut().unwrap();
+            composition.sources.clear();
+            composition.background = Some(EffectiveSceneBackground {
+                fit: BackgroundFit::Fit,
+                ..graded_test_background(0.0)
+            });
+            let background = CompositorImageSource {
+                width: Some(1918),
+                height: Some(1080),
+                rgba: Some(Arc::new([255, 0, 0, 255].repeat(1918 * 1080))),
+                ..image()
+            };
+            let screen = screen_frame(Instant::now());
+            let inputs = CompositorRenderInputs {
+                background_image_source: Some(&background),
+                ..screen_crop_inputs(&scene, &screen, 1920, 1080)
+            };
+            assert!(linux_scene_layers(inputs, &[]).is_none());
+            let mut bytes = vec![0; raw_yuv420p_len(1920, 1080)];
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            let (y, u, v) = rgb_to_yuv(255, 0, 0);
+            assert_eq!(&bytes[..2], &[16, y]);
+            let y_len = 1920 * 1080;
+            assert_eq!((bytes[y_len], bytes[y_len + y_len / 4]), (u, v));
+        }
+
+        #[test]
+        fn oversized_background_preserves_the_cpu_output_allocation() {
+            let mut scene = test_scene_snapshot(LayoutPreset::ScreenOnly, None, None);
+            let composition = scene.scene.as_mut().unwrap();
+            composition.sources.clear();
+            composition.background = Some(graded_test_background(0.0));
+            let background = image(); // 16x8, twice the simulated texture limit.
+            let screen = screen_frame(Instant::now());
+            let inputs = CompositorRenderInputs {
+                background_image_source: Some(&background),
+                ..screen_crop_inputs(&scene, &screen, 8, 4)
+            };
+            let layers = linux_scene_layers(inputs, &[]).unwrap();
+            let mut bytes = vec![0xee; raw_yuv420p_len(8, 4)];
+            let allocation = bytes.as_ptr();
+            assert!(GpuCompositeRequest::scene((8, 4), layers, 0, 8, &mut bytes).is_none());
+            render_compositor_yuv420p_frame(inputs, &mut bytes);
+            assert_eq!(bytes.as_ptr(), allocation);
+            assert_ne!(bytes[0], 0xee);
+        }
+
+        #[test]
+        fn unsupported_ticks_leave_the_pixel_buffer_and_worker_untouched() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            let sources = &mut scene.scene.as_mut().unwrap().sources;
+            let mut unbound = sources[0].clone();
+            unbound.device_id = None;
+            sources.push(unbound);
+            // PipeWire may hold this frame indefinitely while the desktop is still.
+            let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
+            let screen = screen_frame(stale_at);
+            let camera = camera_frame(sustained_camera_fixture_time());
+            let base = CompositorRenderInputs {
+                camera_frame: Some(&camera),
+                ..screen_crop_inputs(&scene, &screen, 128, 72)
+            };
+            let layers = linux_scene_layers(base, &[]).unwrap();
+            assert_eq!(layers.len(), 2);
+            for layer in layers {
+                let pointer = match layer.source.source_key {
+                    3 => screen.bytes.as_ptr(),
+                    4 => camera.bytes.as_ptr(),
+                    _ => panic!("unexpected capture layer"),
+                };
+                assert_eq!(pointer, layer.source.pixels.as_ref().as_ref().as_ptr());
+            }
+
+            let mut slot = LinuxGlCompositorSlot::default();
+            let mut bytes = vec![0xee; 37];
+            let mut rejected = |inputs, chrome: &[ChromeQuad]| {
+                assert!(matches!(
+                    try_linux_gl_compose(&mut slot, inputs, chrome, &mut bytes),
+                    LinuxGlComposeOutcome::UseCpu
+                ));
+                assert!(slot.worker.is_none());
+                assert_eq!(bytes, [0xee; 37]);
+            };
+            let mut keyed = scene.clone();
+            keyed.layout.camera_chroma_key_enabled = true;
+            let mut pattern = scene.clone();
+            pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
+            let overlay = test_caption_overlay(
+                4,
+                2,
+                [200; 4],
+                crate::captions::CaptionOverlayPosition::Bottom,
+            );
+            let missing = CompositorImageSource {
+                rgba: None,
+                ..image()
+            };
+            let mut background = scene.clone();
+            background.scene.as_mut().unwrap().background = Some(graded_test_background(0.0));
+            let stale_camera = camera_frame(stale_at);
+            for inputs in [
+                CompositorRenderInputs {
+                    snapshot: None,
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&keyed),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&pattern),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    snapshot: Some(&background),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    active_image_source: Some(&missing),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    caption_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    highlight_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    chat_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    buddy_overlay: Some(&overlay),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    screen_frame: None,
+                    ..base
+                },
+                CompositorRenderInputs {
+                    camera_frame: Some(&stale_camera),
+                    ..base
+                },
+                CompositorRenderInputs {
+                    camera_frame: None,
+                    ..base
+                },
+            ] {
+                rejected(inputs, &[]);
+            }
+            rejected(
+                base,
+                &[ChromeQuad {
+                    rect: crate::editor_chrome::ChromeRect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    },
+                    tone: crate::editor_chrome::ChromeTone::Dark,
+                }],
+            );
+        }
+
+        #[test]
+        fn privacy_generation_tracks_camera_and_screen_even_without_pixel_demand() {
+            let mut slot = LinuxGlCompositorSlot::default();
+            let screen = SourceKey::screen("screen-1");
+            let camera = SourceKey::camera("camera-1");
+            let devices = [Some(&screen), Some(&camera)];
+            let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
+            let still_screen = screen_frame(stale_at);
+            let fresh_camera = camera_frame(sustained_camera_fixture_time());
+            let stale_camera = camera_frame(stale_at);
+            slot.observe_sources(devices, Some(&still_screen), Some(&fresh_camera));
+            let generation = slot.privacy_generation;
+            slot.observe_sources(devices, Some(&still_screen), Some(&stale_camera));
+            assert_eq!(slot.present, [true, false]);
+            assert_eq!(slot.privacy_generation, generation + 1);
+            slot.observe_sources(devices, Some(&still_screen), None);
+            assert_eq!(slot.privacy_generation, generation + 1);
+            slot.observe_sources(devices, None, None);
+            assert_eq!(slot.privacy_generation, generation + 2);
+            slot.observe_sources(
+                [Some(&SourceKey::screen("screen-2")), Some(&camera)],
+                None,
+                None,
+            );
+            assert_eq!(slot.privacy_generation, generation + 3);
+            assert!(slot.worker.is_none());
+        }
+
+        #[test]
+        fn screen_camera_and_background_match_cpu_i420() {
+            let mut scene = test_scene_snapshot(
+                LayoutPreset::ScreenCamera,
+                Some("screen-1"),
+                Some("camera-1"),
+            );
+            scene.layout.camera_shape = CameraShape::Rounded;
+            scene.layout.camera_corner_radius_pct = 25;
+            scene.layout.camera_mirror = true;
+            scene.layout.camera_offset_x = 60;
+            scene.layout.camera_look.brightness = 0.08;
+            scene.layout.camera_look.saturation = 0.65;
+            scene.layout.camera_look.contrast = 1.15;
+            let composition = scene.scene.as_mut().unwrap();
+            composition.background = Some(graded_test_background(0.0));
+            let camera_source = composition
+                .sources
+                .iter_mut()
+                .find(|s| s.kind == SceneSourceKind::Camera)
+                .unwrap();
+            camera_source.transform = SceneTransform {
+                x: 0.5,
+                y: 0.375,
+                width: 0.375,
+                height: 0.5,
+                crop_left: 0.125,
+                ..full_frame_transform()
+            };
+            let mut slot = LinuxGlCompositorSlot::default();
+            let screen = screen_frame(Instant::now());
+            let camera = camera_frame(sustained_camera_fixture_time());
+            let picture = image();
+            let hardware_guard = crate::linux_gl_compositor::hardware_test_guard();
+            for fit in [BackgroundFit::Fit, BackgroundFit::Fill] {
+                let bg = scene.scene.as_mut().unwrap().background.as_mut().unwrap();
+                bg.fit = fit;
+                // Dyadic 2x zoom (inset = 0.25, span = 0.5) avoids exact-integer
+                // f32-vs-f64 nearest-neighbor tie-breaks (e.g. 0.9999999999999998 vs 1.0).
+                bg.scale = 200.0;
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&camera),
+                    background_image_source: Some(&picture),
+                    ..screen_crop_inputs(&scene, &screen, 128, 80)
+                };
+                let layers = linux_scene_layers(inputs, &[]).unwrap();
+                assert_eq!(layers.len(), 3);
+                assert_eq!(
+                    layers[0].source.pixels.as_ref().as_ref().as_ptr(),
+                    picture.rgba.as_ref().unwrap().as_ptr()
+                );
+                assert!(matches!(layers[2].mask, GpuLayerMask::RoundedRect { .. }));
+                assert!(layers[2].mirror_x && layers[2].camera_look.is_some());
+                let mut reference = vec![0xee; raw_yuv420p_len(inputs.width, inputs.height)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut reference);
+                if hardware_guard.is_none() {
+                    continue;
+                }
+                let mut bytes = vec![0; reference.len()];
+                let allocation = bytes.as_ptr();
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                assert_eq!(output.i420.as_ptr(), allocation);
+                assert_eq!(output.i420.len(), reference.len());
+                for (index, (gpu, cpu)) in output.i420.iter().zip(reference).enumerate() {
+                    assert!(
+                        gpu.abs_diff(cpu) <= 2,
+                        "I420 byte {index}: GPU {gpu}, CPU {cpu}"
+                    );
+                }
+            }
+            drop(slot);
+            drop(hardware_guard);
+        }
+    }
+
+    #[test]
+    fn cpu_screen_base_initializes_dirty_planes_including_bars_and_alpha_holes() {
+        let (width, height) = (32, 24);
+        let snapshot = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+        let (y, u, v) = rgb_to_yuv(255, 0, 0);
+        for (source_width, source_height, alpha_hole, valid) in [
+            (width, height, false, true),
+            (width, height, true, true),
+            (width, height / 2, false, true),
+            (width / 2, height, false, true),
+            (width, height, false, false),
+        ] {
+            let mut screen = if valid {
+                [0, 0, 255, 255].repeat((source_width * source_height) as usize)
+            } else {
+                Vec::new()
+            };
+            if alpha_hole {
+                screen[3] = 0;
+            }
+            let frame =
+                crate::frame_store::FrameHandle::pin_for_test(crate::frame_store::StoredFrame {
+                    storage: crate::frame_store::FrameStorage::untracked(),
+                    sequence: 1,
+                    width: source_width,
+                    height: source_height,
+                    pixel_format: PreviewScreenPixelFormat::Bgra8,
+                    metadata: (),
+                    bytes: screen,
+                    source_iosurface: None,
+                    source_pixel_buffer: None,
+                    source_d3d11_texture: None,
+                    recycle_pool: None,
+                    captured_at: Instant::now(),
+                });
+            let mut bytes = vec![0xAA; raw_yuv420p_len(width, height)];
+            render_compositor_yuv420p_scene(
+                screen_crop_inputs(&snapshot, &frame, width, height),
+                &mut bytes,
+            );
+
+            let mut expected = vec![0xAA; bytes.len()];
+            fill_yuv420p(&mut expected, width, height, 16, 128, 128);
+            if valid {
+                let left = (width - source_width) / 2;
+                let top = (height - source_height) / 2;
+                let y_len = (width * height) as usize;
+                let uv_len = y_len / 4;
+                for (offset, subsampling, value) in
+                    [(0, 1, y), (y_len, 2, u), (y_len + uv_len, 2, v)]
+                {
+                    let stride = width / subsampling;
+                    for row in top / subsampling..(top + source_height) / subsampling {
+                        let start = offset + (row * stride + left / subsampling) as usize;
+                        expected[start..start + (source_width / subsampling) as usize].fill(value);
+                    }
+                }
+                if alpha_hole {
+                    expected[0] = 16;
+                    expected[y_len] = 128;
+                    expected[y_len + uv_len] = 128;
+                }
+            }
+            assert_eq!(
+                bytes, expected,
+                "source={source_width}x{source_height} alpha_hole={alpha_hole} valid={valid}"
+            );
+        }
+    }
+
     /// Every fixture sample's Y, U and V on a YUV420p frame, within the
     /// rounding two linear colour conversions leave.
     fn assert_screen_crop_samples(path: &str, yuv: &[u8], width: u32, height: u32) {
@@ -18493,7 +20019,7 @@ mod tests {
         ] {
             let mut bytes = vec![0; raw_yuv420p_len(4, 4)];
             assert!(blit_rgba_to_yuv420p(
-                &source, &mut bytes, 4, 4, one_to_one, options
+                &source, &mut bytes, 4, 4, one_to_one, false, options
             ));
             // Visible: source columns 2..4 at canvas 0..2, rows 1..4 at 0..3.
             assert_eq!(bytes[0], expected_y(2, 1), "{path}: canvas (0, 0)");
@@ -18517,6 +20043,7 @@ mod tests {
             4,
             4,
             scaled,
+            false,
             options(true, SceneMask::None)
         ));
         // Canvas (1, 1) is box (5, 3) -> source centre (2.25, 1.25): mostly
@@ -18541,6 +20068,7 @@ mod tests {
                 width: 4,
                 height: 4,
             },
+            false,
             options(false, SceneMask::None)
         ));
         assert!(bytes.iter().all(|&byte| byte == 7));
@@ -19271,6 +20799,8 @@ mod tests {
             );
             let frame = store.lock().unwrap().latest().expect("metadata frame");
             assert_eq!(frame.sequence, sequence);
+            #[cfg(target_os = "linux")]
+            assert!(live_sources.linux_gl.worker.is_none());
             assert!(frame.bytes.is_empty(), "native preview never CPU-composes");
             assert!(result.primary_published);
             assert_eq!(
@@ -25569,7 +27099,7 @@ mod tests {
                 recycle_pool: None,
                 captured_at: Instant::now(),
             });
-        let mut bytes = vec![0; raw_yuv420p_len(100, 100)];
+        let mut bytes = vec![0xAA; raw_yuv420p_len(100, 100)];
 
         render_compositor_yuv420p_frame(
             CompositorRenderInputs {
@@ -25594,6 +27124,10 @@ mod tests {
             &mut bytes,
         );
 
+        assert!(
+            !bytes.contains(&0xAA),
+            "the background initializes all three planes"
+        );
         let (red_y, _, _) = rgb_to_yuv(255, 0, 0);
         let (blue_y, _, _) = rgb_to_yuv(0, 0, 255);
         assert_eq!(y_at(&bytes, 100, 0, 0), red_y);
@@ -31453,7 +32987,6 @@ mod background_yuv_cache_tests {
         (width, height): (u32, u32),
     ) -> Vec<u8> {
         let mut bytes = vec![0xaa; raw_yuv420p_len(width, height)];
-        fill_yuv420p(&mut bytes, width, height, 16, 128, 128);
         assert!(render_scene_background_with_cache(
             cache,
             Some(background),

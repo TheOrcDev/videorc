@@ -51,7 +51,12 @@ test('profileEnv pins every profile override, the secrets file included, inside 
   for (const key of PROFILE_OVERRIDE_KEYS) assert.ok(key in vars, key)
   assert.equal(vars.VIDEORC_SECRETS_PATH, '/p/app-data/videorc-secrets.json')
   assert.equal(vars.VIDEORC_SECRET_STORE, 'json-file')
-  for (const key of ['VIDEORC_APP_DATA_DIR', 'VIDEORC_DATABASE_PATH', 'VIDEORC_USER_DATA_DIR']) {
+  for (const key of [
+    'VIDEORC_APP_DATA_DIR',
+    'VIDEORC_DATABASE_PATH',
+    'VIDEORC_USER_DATA_DIR',
+    'VIDEORC_RECORDINGS_DIR'
+  ]) {
     assert.ok(vars[key].startsWith('/p/'), key)
   }
 })

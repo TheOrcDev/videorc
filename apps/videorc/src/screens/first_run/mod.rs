@@ -755,9 +755,12 @@ impl FirstRunScreen {
             )
         });
         let capture = &snapshot.settings.capture;
-        let separate_files = cfg!(target_os = "macos")
-            && capture.record_enabled
-            && capture.separate_source_recordings.enabled;
+        let separate_files =
+            videorc_app_core::studio::output_quality::performance_check_separate_files(
+                crate::app::hotkeys::node_platform(),
+                capture.record_enabled,
+                capture.separate_source_recordings.enabled,
+            );
         let params = perf::ceiling(&capture.video, display, separate_files);
         let studio = self.studio.clone();
         self.logger

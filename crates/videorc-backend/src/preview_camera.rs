@@ -976,6 +976,26 @@ fn stable_effective_camera_fps(selected_fps: f64, requested_fps: u32) -> u32 {
     }
 }
 
+/// Separate health baseline for the active camera session: prefer the actual
+/// negotiated rate, fall back to the mode's listed maximum (capped at the
+/// request) when negotiation is unknown, and finally the requested rate.
+fn effective_camera_health_fps(
+    selected_fps: f64,
+    selected_format_max_fps: f64,
+    requested_fps: u32,
+) -> u32 {
+    if selected_fps.is_finite() && selected_fps > 0.0 {
+        stable_effective_camera_fps(selected_fps, requested_fps)
+    } else if selected_format_max_fps.is_finite() && selected_format_max_fps >= 1.0 {
+        stable_effective_camera_fps(
+            selected_format_max_fps.min(f64::from(requested_fps)),
+            requested_fps,
+        )
+    } else {
+        requested_fps.clamp(1, 120)
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn negotiated_camera_fps(
     active_duration_fps: Option<f64>,
@@ -1080,6 +1100,20 @@ pub async fn start_preview_camera(
     params: PreviewCameraStartParams,
 ) -> PreviewCameraStatus {
     start_preview_camera_with_owner(state, params, None, None, public_camera_start_wait())
+        .await
+        .status
+}
+
+/// A backend start whose caller needs the camera's outcome before it goes on
+/// (Separate source recordings arming the Camera file, #1631). It waits within
+/// the command budget on every platform, where the public command on Windows
+/// replies at admission (`public_camera_start_wait`), so a DirectShow camera
+/// still opening would read as `Starting` and refuse the take.
+pub(crate) async fn start_preview_camera_and_wait(
+    state: AppState,
+    params: PreviewCameraStartParams,
+) -> PreviewCameraStatus {
+    start_preview_camera_with_owner(state, params, None, None, PreviewCameraStartWait::Bounded)
         .await
         .status
 }
@@ -1910,7 +1944,8 @@ async fn start_registered_preview_camera(
             selected_fps,
             message,
         } => {
-            let effective_fps = stable_effective_camera_fps(selected_fps, target_fps);
+            let effective_fps =
+                effective_camera_health_fps(selected_fps, selected_format_max_fps, target_fps);
             let status = PreviewCameraStatus {
                 state: PreviewCameraState::Live,
                 camera_id: Some(camera_id.clone()),
@@ -1926,7 +1961,7 @@ async fn start_registered_preview_camera(
                 selected_format_height: Some(selected_format_height),
                 selected_format_min_fps: Some(selected_format_min_fps),
                 selected_format_max_fps: Some(selected_format_max_fps),
-                source_fps: Some(selected_fps),
+                source_fps: (selected_fps > 0.0).then_some(selected_fps),
                 frame_age_ms: None,
                 frames_captured: 0,
                 dropped_frames: 0,
@@ -1989,7 +2024,6 @@ async fn start_registered_preview_camera(
                 state.clone(),
                 run_id.clone(),
                 Arc::clone(&shared),
-                effective_fps,
             ));
             {
                 let mut slot = state.preview_camera.lock().await;
@@ -4489,11 +4523,37 @@ async fn reuse_current_camera_source(
     Some(status)
 }
 
+fn apply_polled_camera_metrics(status: &mut PreviewCameraStatus, snapshot: &CameraSharedSnapshot) {
+    status.frames_captured = snapshot.frames_captured;
+    status.dropped_frames = snapshot.dropped_frames;
+    // Keep the initial rate (including `None` when negotiation is unknown)
+    // until the first measurement window produces a sample.
+    if let Some(measured_fps) = snapshot.source_fps {
+        status.source_fps = Some(measured_fps);
+    }
+    status.system_effect = snapshot.system_effect;
+    status.camera_background = snapshot.camera_background.clone();
+    if let Some(frame) = snapshot.latest_frame.as_ref() {
+        if status.state != PreviewCameraState::Disconnected {
+            status.state = PreviewCameraState::Live;
+        }
+        status.width = Some(frame.width);
+        status.height = Some(frame.height);
+        status.actual_width = Some(frame.width);
+        status.actual_height = Some(frame.height);
+        status.sequence = Some(frame.sequence);
+        let _frame_bytes = frame.bytes.len();
+        status.frame_age_ms = Some(frame.captured_at.elapsed().as_millis() as u64);
+        match frame.pixel_format {
+            PreviewCameraPixelFormat::Bgra8 => {}
+        }
+    }
+}
+
 async fn poll_camera_metrics(
     state: AppState,
     run_id: String,
     shared: Arc<StdMutex<PreviewCameraShared>>,
-    target_fps: u32,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -4534,26 +4594,7 @@ async fn poll_camera_metrics(
             if slot.run_id.as_deref() != Some(run_id.as_str()) {
                 break;
             }
-            slot.status.frames_captured = snapshot.frames_captured;
-            slot.status.dropped_frames = snapshot.dropped_frames;
-            slot.status.source_fps = snapshot.source_fps.or(Some(f64::from(target_fps)));
-            slot.status.system_effect = snapshot.system_effect;
-            slot.status.camera_background = snapshot.camera_background;
-            if let Some(frame) = snapshot.latest_frame {
-                if slot.status.state != PreviewCameraState::Disconnected {
-                    slot.status.state = PreviewCameraState::Live;
-                }
-                slot.status.width = Some(frame.width);
-                slot.status.height = Some(frame.height);
-                slot.status.actual_width = Some(frame.width);
-                slot.status.actual_height = Some(frame.height);
-                slot.status.sequence = Some(frame.sequence);
-                let _frame_bytes = frame.bytes.len();
-                slot.status.frame_age_ms = Some(frame.captured_at.elapsed().as_millis() as u64);
-                match frame.pixel_format {
-                    PreviewCameraPixelFormat::Bgra8 => {}
-                }
-            }
+            apply_polled_camera_metrics(&mut slot.status, &snapshot);
             refresh_camera_no_video(&mut slot);
             slot.status.updated_at = Utc::now().to_rfc3339();
             slot.status.clone()
@@ -5761,6 +5802,16 @@ fn publish_bgra_frame(
     height: u32,
     bytes: Vec<u8>,
 ) -> Vec<u8> {
+    publish_bgra_frame_at(shared, width, height, bytes, Instant::now())
+}
+
+fn publish_bgra_frame_at(
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    captured_at: Instant,
+) -> Vec<u8> {
     let callback_started_at = Instant::now();
     let frame_len = bytes.len();
     let mut guard = shared
@@ -5786,7 +5837,7 @@ fn publish_bgra_frame(
             height,
             pixels: effect_stage::EffectPixels::Bytes(bytes),
         };
-        let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, now);
+        let pending = effect_stage::on_armed_capture(&mut guard, frame, sequence, captured_at);
         let next_buffer = guard.frame_store.checkout_overwrite_buffer(frame_len);
         drop(guard);
         if let Some(pending) = pending {
@@ -5800,7 +5851,7 @@ fn publish_bgra_frame(
         height,
         PreviewCameraPixelFormat::Bgra8,
         (),
-        now,
+        captured_at,
         bytes,
     );
     let next_buffer = guard.frame_store.checkout_overwrite_buffer(frame_len);
@@ -6199,8 +6250,8 @@ mod srt {
     }
 }
 
-/// Linux (L3): an owned FFmpeg V4L2 child writes BGRA frames to the camera
-/// frame store, the Windows DirectShow shape. Plan 257 S2: the child asks
+/// Linux V4L2 capture uses mmap for MJPEG and YUYV, with an owned FFmpeg
+/// child as the fallback. Plan 257 S2: the preview asks
 /// for one of the camera's own modes (`-input_format`, size, rate) and pipes
 /// it at its native size, fitted into the output canvas and never enlarged;
 /// the compositor scales it like any other camera frame. The capture box
@@ -6208,14 +6259,15 @@ mod srt {
 /// switch never restarts the device.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io::Read;
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::linux_v4l2_camera::{
         V4l2CaptureRequest, V4l2Mode, V4l2StartFailure, cached_v4l2_modes, choose_v4l2_mode,
-        classify_v4l2_failure, forget_v4l2_modes, fourcc_label, largest_v4l2_size,
+        classify_v4l2_failure, forget_v4l2_modes, fourcc_label, largest_v4l2_size, native,
         v4l2_preview_ffmpeg_args,
     };
     use crate::process_job::spawn_owned_std;
@@ -6280,14 +6332,13 @@ mod linux {
         let target = camera_capture_target_dimensions(&config.layout, &config.video);
         let fps = config.video.fps.clamp(1, 120);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        {
-            let stop_flag = Arc::clone(&stop_flag);
-            thread::spawn(move || {
-                let _ = stop_rx.recv();
-                stop_flag.store(true, Ordering::Release);
-            });
-        }
+        let Some(stop_flag) = StopFlag::claim(&config.unique_id, stop_rx) else {
+            let _ = startup_tx.send(NativeCameraStartup::Failed(format!(
+                "A previous camera capture still owns {}.",
+                config.unique_id
+            )));
+            return;
+        };
 
         let probe_started_at = Instant::now();
         let modes = match cached_v4l2_modes(&config.unique_id) {
@@ -6324,57 +6375,46 @@ mod linux {
         // a mode that opens but never delivers is killed at its deadline so
         // the next rung still runs.
         let start_deadline = Instant::now() + LINUX_CAMERA_START_BUDGET;
-        let mut last_stderr = String::new();
-        for request in linux_camera_attempts(target, fps, modes.as_deref()) {
-            if stop_flag.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(first_frame_timeout) = linux_camera_attempt_first_frame_timeout(
-                start_deadline.saturating_duration_since(Instant::now()),
-            ) else {
-                last_stderr = format!(
-                    "{last_stderr}\nstart budget of {} s spent before {request:?}",
-                    LINUX_CAMERA_START_BUDGET.as_secs()
-                );
-                break;
-            };
-            let output = linux_camera_attempt_output(&request, target, modes.as_deref());
-            let Some(frame_len) = (output.0 as usize)
-                .checked_mul(output.1 as usize)
-                .and_then(|pixels| pixels.checked_mul(4))
-            else {
-                let _ = startup_tx.send(NativeCameraStartup::Failed(
-                    "Linux camera preview dimensions are too large.".to_string(),
-                ));
-                return;
-            };
-            match run_attempt(
-                &config,
-                &shared,
-                &startup_tx,
-                &stop_flag,
-                (target, output, fps, frame_len),
-                &request,
-                first_frame_timeout,
-            ) {
-                Attempt::ProducedFrames | Attempt::Stopped => return,
-                Attempt::FailedBeforeFirstFrame(stderr) => {
-                    tracing::warn!(
-                        camera = %config.unique_id,
-                        "Linux camera preview attempt {request:?} produced no frame: {}",
-                        stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("")
-                    );
-                    let fatal = matches!(
-                        classify_v4l2_failure(&config.unique_id, &stderr),
-                        V4l2StartFailure::PermissionNeeded(_) | V4l2StartFailure::DeviceMissing(_)
-                    );
-                    last_stderr = stderr;
-                    if fatal {
-                        break;
-                    }
-                }
-            }
-        }
+        let attempts = linux_camera_attempts(target, fps, modes.as_deref());
+        let outcome = run_linux_camera_ladder(
+            &config.unique_id,
+            &attempts,
+            target,
+            modes.as_deref(),
+            start_deadline,
+            Instant::now,
+            || stop_flag.is_stopped(),
+            |request, output, first_frame_timeout, later_rungs| {
+                let Some(frame_len) = (output.0 as usize)
+                    .checked_mul(output.1 as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                else {
+                    let _ = startup_tx.send(NativeCameraStartup::Failed(
+                        "Linux camera preview dimensions are too large.".to_string(),
+                    ));
+                    return Attempt::Stopped;
+                };
+                run_attempt(
+                    &config,
+                    &shared,
+                    &startup_tx,
+                    &stop_flag,
+                    request,
+                    AttemptSettings {
+                        target,
+                        output,
+                        fps,
+                        frame_len,
+                        first_frame_timeout,
+                        start_deadline,
+                        later_rungs,
+                    },
+                )
+            },
+        );
+        let Err(last_stderr) = outcome else {
+            return;
+        };
         // The modes may be what failed (another driver, a replugged
         // device): probe again next time.
         forget_v4l2_modes(Some(&config.unique_id));
@@ -6391,16 +6431,367 @@ mod linux {
         );
     }
 
+    fn record_budget_exhausted(last_stderr: String, request: &V4l2CaptureRequest) -> String {
+        let note = format!(
+            "start budget of {} s spent before {request:?}",
+            LINUX_CAMERA_START_BUDGET.as_secs()
+        );
+        if last_stderr.trim().is_empty() {
+            note
+        } else {
+            // Preserve the more specific earlier failure as the final non-empty
+            // line so `classify_v4l2_failure` surfaces it instead of the budget note.
+            format!("{note}\n{last_stderr}")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linux_camera_ladder<F>(
+        device: &str,
+        attempts: &[V4l2CaptureRequest],
+        target: (u32, u32),
+        modes: Option<&[V4l2Mode]>,
+        start_deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut is_stopped: impl FnMut() -> bool,
+        mut run_rung: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&V4l2CaptureRequest, (u32, u32), Duration, usize) -> Attempt,
+    {
+        let mut last_stderr = String::new();
+        for (index, request) in attempts.iter().enumerate() {
+            if is_stopped() {
+                return Ok(());
+            }
+            let later_rungs = attempts.len().saturating_sub(index + 1);
+            let remaining = start_deadline.saturating_duration_since(now());
+            if remaining < LINUX_CAMERA_MIN_ATTEMPT {
+                last_stderr = record_budget_exhausted(last_stderr, request);
+                break;
+            }
+            let Some(first_frame_timeout) =
+                linux_camera_rung_first_frame_timeout(remaining, later_rungs)
+            else {
+                // Keep the remaining budget for later rungs (notably DeviceDefault).
+                tracing::warn!(
+                    camera = %device,
+                    remaining_ms = remaining.as_millis() as u64,
+                    "Skipping {request:?} to preserve startup budget for later fallback rungs"
+                );
+                continue;
+            };
+            let output = linux_camera_attempt_output(request, target, modes);
+            match run_rung(request, output, first_frame_timeout, later_rungs) {
+                Attempt::ProducedFrames | Attempt::Stopped => return Ok(()),
+                Attempt::FailedBeforeFirstFrame(stderr) => {
+                    tracing::warn!(
+                        camera = %device,
+                        "Linux camera preview attempt {request:?} produced no frame: {}",
+                        stderr
+                            .lines()
+                            .rev()
+                            .find(|line| !line.trim().is_empty())
+                            .unwrap_or("")
+                    );
+                    let fatal = matches!(
+                        classify_v4l2_failure(device, &stderr),
+                        V4l2StartFailure::PermissionNeeded(_) | V4l2StartFailure::DeviceMissing(_)
+                    );
+                    last_stderr = stderr;
+                    if fatal {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_stderr)
+    }
+
+    // Either capture loop polls Stop at least every 50 ms. Share the receiver
+    // with the decoder so it can also observe Stop just before publication.
+    // An unplug or failed start leaves no thread blocked waiting for Stop.
+    struct StopFlag {
+        stopped: AtomicBool,
+        rx: StdMutex<std_mpsc::Receiver<()>>,
+    }
+
+    impl StopFlag {
+        // A timed-out worker may still be inside STREAMON or STREAMOFF when
+        // a new preview starts. Its Arc keeps this device reserved until exit.
+        fn claim(path: &str, rx: std_mpsc::Receiver<()>) -> Option<Arc<Self>> {
+            use std::collections::HashMap;
+            use std::path::PathBuf;
+            use std::sync::{LazyLock, Weak};
+            static OWNERS: LazyLock<StdMutex<HashMap<PathBuf, Weak<StopFlag>>>> =
+                LazyLock::new(StdMutex::default);
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+            let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+            owners.retain(|_, worker| worker.strong_count() > 0);
+            let std::collections::hash_map::Entry::Vacant(entry) = owners.entry(path) else {
+                return None;
+            };
+            let owner = Arc::new(Self {
+                stopped: AtomicBool::new(false),
+                rx: StdMutex::new(rx),
+            });
+            entry.insert(Arc::downgrade(&owner));
+            Some(owner)
+        }
+
+        fn is_stopped(&self) -> bool {
+            if self.stopped.load(Ordering::Acquire) {
+                return true;
+            }
+            let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(rx.try_recv(), Err(std_mpsc::TryRecvError::Empty)) {
+                self.stopped.store(true, Ordering::Release);
+            }
+            self.stopped.load(Ordering::Acquire)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct AttemptSettings {
+        target: (u32, u32),
+        output: (u32, u32),
+        fps: u32,
+        frame_len: usize,
+        first_frame_timeout: Duration,
+        start_deadline: Instant,
+        later_rungs: usize,
+    }
+
+    fn ffmpeg_first_frame_deadline(
+        now: Instant,
+        timeout: Duration,
+        native_elapsed: Option<Duration>,
+        start_deadline: Instant,
+        later_rungs: usize,
+    ) -> Option<Instant> {
+        let reserve = LINUX_CAMERA_LATER_RUNG_RESERVE.saturating_mul(later_rungs as u32);
+        let available = start_deadline
+            .saturating_duration_since(now)
+            .saturating_sub(reserve);
+        let cap = match native_elapsed {
+            Some(elapsed) => timeout.saturating_sub(elapsed).max(timeout / 2),
+            None => timeout,
+        };
+        let window = cap.min(available);
+        (window >= LINUX_CAMERA_MIN_ATTEMPT).then(|| now + window)
+    }
+
+    // Ok ends the rung. An error permits fallback only after the worker
+    // has released Capture, including any blocking STREAMOFF and close.
+    fn try_native_capture(
+        device: String,
+        mode: V4l2Mode,
+        settings: AttemptSettings,
+        shared: Arc<StdMutex<PreviewCameraShared>>,
+        startup_tx: &std_mpsc::Sender<NativeCameraStartup>,
+        stop_flag: &Arc<StopFlag>,
+    ) -> io::Result<Attempt> {
+        let native_deadline =
+            (Instant::now() + settings.first_frame_timeout / 2).min(settings.start_deadline);
+        let race = Arc::new(FirstFrameRace::default());
+        let worker_race = Arc::clone(&race);
+        let worker_stop = Arc::clone(stop_flag);
+        let startup_tx = startup_tx.clone();
+        let (released_tx, released_rx) = std_mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("v4l2-capture".into())
+            .spawn(move || {
+                let cancelled = || worker_stop.is_stopped() || worker_race.timed_out();
+                let run = || {
+                    if cancelled() || Instant::now() >= native_deadline {
+                        return Ok(());
+                    }
+                    let capture = native::Capture::open(&device, mode, settings.fps)?;
+                    if cancelled() || Instant::now() >= native_deadline {
+                        return Ok(());
+                    }
+                    let rate = CaptureRate::Native(capture.negotiated_fps());
+                    let buffer = {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.capture_pixel_format = Some(mode.fourcc);
+                        guard
+                            .frame_store
+                            .checkout_overwrite_buffer(settings.frame_len)
+                    };
+                    let (width, height) = settings.output;
+                    let mut startup_sent = false;
+                    let shared = &shared;
+                    let device = &device;
+                    let worker_race = &worker_race;
+                    let cancelled = &cancelled;
+                    capture.run(
+                        settings.output,
+                        buffer,
+                        cancelled,
+                        move |bytes, captured_at| {
+                            if cancelled()
+                                || (!startup_sent
+                                    && (Instant::now() >= native_deadline
+                                        || !worker_race.claim_live()))
+                            {
+                                return bytes;
+                            }
+                            let next =
+                                publish_bgra_frame_at(shared, width, height, bytes, captured_at);
+                            if !startup_sent {
+                                let _ = startup_tx.send(linux_camera_live_startup(
+                                    device,
+                                    settings.target,
+                                    settings.output,
+                                    settings.fps,
+                                    &V4l2CaptureRequest::Mode(mode),
+                                    rate,
+                                ));
+                                startup_sent = true;
+                            }
+                            next
+                        },
+                    )
+                };
+                let _ = released_tx.send(run());
+            })?;
+
+        wait_for_native_release(
+            worker,
+            released_rx,
+            stop_flag,
+            &race,
+            native_deadline,
+            settings.start_deadline,
+        )
+    }
+
+    fn wait_for_native_release(
+        worker: thread::JoinHandle<()>,
+        released_rx: std_mpsc::Receiver<io::Result<()>>,
+        stop_flag: &StopFlag,
+        race: &FirstFrameRace,
+        native_deadline: Instant,
+        start_deadline: Instant,
+    ) -> io::Result<Attempt> {
+        let release = loop {
+            let now = Instant::now();
+            if stop_flag.is_stopped() || now >= native_deadline {
+                race.claim_timed_out();
+            }
+            if race.is_live() {
+                // The worker polls Stop. A live session owns its device through teardown.
+                break released_rx.recv().ok();
+            }
+            let deadline = if race.timed_out() {
+                start_deadline
+            } else {
+                native_deadline
+            };
+            let remaining = deadline.saturating_duration_since(now);
+            match released_rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(result) => break Some(result),
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break None,
+                Err(std_mpsc::RecvTimeoutError::Timeout) if remaining.is_zero() => {
+                    // A driver call outlived the budget. The worker's StopFlag
+                    // keeps the device reserved across subsequent preview starts.
+                    return Ok(if stop_flag.is_stopped() {
+                        Attempt::Stopped
+                    } else {
+                        Attempt::FailedBeforeFirstFrame(
+                            "Native capture did not release the camera within the start budget"
+                                .into(),
+                        )
+                    });
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        let _ = worker.join();
+        if stop_flag.is_stopped() {
+            return Ok(Attempt::Stopped);
+        }
+        if race.is_live() {
+            if let Some(Err(error)) = release {
+                tracing::warn!(%error, "Native camera stream ended");
+            }
+            return Ok(Attempt::ProducedFrames);
+        }
+        let Some(result) = release else {
+            return Ok(Attempt::FailedBeforeFirstFrame(
+                "Native camera worker exited unexpectedly".into(),
+            ));
+        };
+        result?;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "native first-frame deadline expired",
+        ))
+    }
+
     fn run_attempt(
         config: &NativeCameraPreviewConfig,
         shared: &Arc<StdMutex<PreviewCameraShared>>,
         startup_tx: &std_mpsc::Sender<NativeCameraStartup>,
-        stop_flag: &Arc<AtomicBool>,
-        (target, (width, height), fps, frame_len): ((u32, u32), (u32, u32), u32, usize),
+        stop_flag: &Arc<StopFlag>,
         request: &V4l2CaptureRequest,
-        first_frame_timeout: Duration,
+        settings: AttemptSettings,
     ) -> Attempt {
-        let first_frame_deadline = Instant::now() + first_frame_timeout;
+        let AttemptSettings {
+            target,
+            output: (width, height),
+            fps,
+            frame_len,
+            first_frame_timeout,
+            start_deadline,
+            later_rungs,
+        } = settings;
+        let mut native_elapsed = None;
+        if let V4l2CaptureRequest::Mode(mode) = request
+            && native::supports(mode.fourcc)
+            && !std::env::var("VIDEORC_LINUX_CAMERA_FFMPEG")
+                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        {
+            let native_started = Instant::now();
+            let error = match try_native_capture(
+                config.unique_id.clone(),
+                *mode,
+                settings,
+                Arc::clone(shared),
+                startup_tx,
+                stop_flag,
+            ) {
+                Ok(outcome) => return outcome,
+                Err(error) => error,
+            };
+            native_elapsed = Some(native_started.elapsed());
+            match error.raw_os_error() {
+                Some(libc::EPERM | libc::EACCES) => {
+                    return Attempt::FailedBeforeFirstFrame(format!("Permission denied: {error}"));
+                }
+                Some(libc::ENOENT | libc::ENODEV | libc::ENXIO) => {
+                    return Attempt::FailedBeforeFirstFrame(format!("No such device: {error}"));
+                }
+                _ => {
+                    tracing::warn!(camera = %config.unique_id, ?mode, %error, "Retrying V4L2 mode with FFmpeg")
+                }
+            }
+        }
+        if stop_flag.is_stopped() {
+            return Attempt::Stopped;
+        }
+        let ffmpeg_start = Instant::now();
+        let Some(first_frame_deadline) = ffmpeg_first_frame_deadline(
+            ffmpeg_start,
+            first_frame_timeout,
+            native_elapsed,
+            start_deadline,
+            later_rungs,
+        ) else {
+            return Attempt::FailedBeforeFirstFrame(
+                "Insufficient camera start budget for FFmpeg fallback".into(),
+            );
+        };
         let mut command = Command::new(&config.ffmpeg_path);
         command
             .args(v4l2_preview_ffmpeg_args(
@@ -6426,7 +6817,7 @@ mod linux {
             let _ = child.wait();
             return Attempt::FailedBeforeFirstFrame("FFmpeg stdout was not piped".to_string());
         };
-        let stderr = collect_stderr(child.stderr.take());
+        let stderr = child.stderr.take().map(StderrDrain::start);
         let child = Arc::new(StdMutex::new(child));
         let done = Arc::new(AtomicBool::new(false));
         let race = Arc::new(FirstFrameRace::default());
@@ -6472,6 +6863,7 @@ mod linux {
                     (width, height),
                     fps,
                     request,
+                    CaptureRate::Ffmpeg,
                 ));
                 startup_sent = true;
             }
@@ -6488,23 +6880,23 @@ mod linux {
         let _ = killer.join();
         if startup_sent {
             Attempt::ProducedFrames
-        } else if stop_flag.load(Ordering::Acquire) {
+        } else if stop_flag.is_stopped() {
             Attempt::Stopped
         } else if race.timed_out() {
             Attempt::FailedBeforeFirstFrame(format!(
                 "no frame within {} ms",
-                first_frame_timeout.as_millis()
+                (first_frame_deadline - ffmpeg_start).as_millis()
             ))
         } else {
-            Attempt::FailedBeforeFirstFrame(
-                String::from_utf8_lossy(
-                    &stderr
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                )
-                .into_owned(),
-            )
+            let stderr = stderr.map(StderrDrain::finish).unwrap_or_default();
+            Attempt::FailedBeforeFirstFrame(String::from_utf8_lossy(&stderr).into_owned())
         }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum CaptureRate {
+        Native(Option<f64>),
+        Ffmpeg,
     }
 
     /// What the first frame reports: the mode the camera streams (Health's
@@ -6516,31 +6908,40 @@ mod linux {
         (width, height): (u32, u32),
         fps: u32,
         request: &V4l2CaptureRequest,
+        capture_rate: CaptureRate,
     ) -> NativeCameraStartup {
         let (selected_format, selected_fps, message) = match request {
             V4l2CaptureRequest::Mode(mode) => {
-                let rate = if mode.max_fps >= 1.0 {
-                    mode.max_fps.min(f64::from(fps))
-                } else {
-                    f64::from(fps)
+                let rate = match capture_rate {
+                    CaptureRate::Native(interval) => interval.unwrap_or(0.0),
+                    CaptureRate::Ffmpeg if mode.max_fps >= 1.0 => mode.max_fps.min(f64::from(fps)),
+                    CaptureRate::Ffmpeg => f64::from(fps),
                 };
-                let label = format!(
-                    "{} {}x{}@{rate:.0}",
+                let mut label = format!(
+                    "{} {}x{}",
                     fourcc_label(mode.fourcc),
                     mode.width,
                     mode.height
                 );
-                let short = mode.max_fps + 0.5 < f64::from(fps)
+                if rate > 0.0 {
+                    let rate = format!("{rate:.3}");
+                    label.push('@');
+                    label.push_str(rate.trim_end_matches('0').trim_end_matches('.'));
+                } else {
+                    label.push_str(" (frame rate unknown)");
+                }
+                let reported_rate = if rate > 0.0 { rate } else { mode.max_fps };
+                let short = (reported_rate > 0.0 && reported_rate + 0.5 < f64::from(fps))
                     || mode.width < target_width
                     || mode.height < target_height;
                 let message = if short {
                     format!(
-                        "Requested {target_width}x{target_height}@{fps} was not available; selected native {}x{} at {:.0}-{:.0} fps. Linux V4L2 camera preview is using {label} from {device}, piped at {width}x{height}.",
-                        mode.width, mode.height, mode.min_fps, mode.max_fps
+                        "Requested {target_width}x{target_height}@{fps} was not available; selected native {}x{}. Linux V4L2 camera preview is using {label} from {device}, delivered at {width}x{height}.",
+                        mode.width, mode.height
                     )
                 } else {
                     format!(
-                        "Linux V4L2 camera preview is using the camera's native {label} from {device}, piped at {width}x{height}."
+                        "Linux V4L2 camera preview is using the camera's native {label} from {device}, delivered at {width}x{height}."
                     )
                 };
                 (
@@ -6583,27 +6984,61 @@ mod linux {
         }
     }
 
-    fn collect_stderr(stderr: Option<std::process::ChildStderr>) -> Arc<StdMutex<Vec<u8>>> {
-        let bytes = Arc::new(StdMutex::new(Vec::new()));
-        if let Some(mut stderr) = stderr {
-            let target = Arc::clone(&bytes);
+    struct StderrDrain {
+        tail: Arc<StdMutex<Vec<u8>>>,
+        done: std_mpsc::Receiver<()>,
+    }
+
+    impl StderrDrain {
+        const GRACE: Duration = Duration::from_millis(200);
+
+        fn start(mut stderr: impl Read + AsRawFd + Send + 'static) -> Self {
+            let tail = Arc::new(StdMutex::new(Vec::new()));
+            let reader_tail = Arc::downgrade(&tail);
+            let (done_tx, done) = std_mpsc::channel();
             thread::spawn(move || {
                 let mut chunk = [0_u8; 4096];
-                while let Ok(read) = stderr.read(&mut chunk) {
-                    if read == 0 {
+                let mut fd = libc::pollfd {
+                    fd: stderr.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // A descendant may keep the pipe open. Poll so the reader also
+                // releases its fd once finish returns the collected tail.
+                while reader_tail.strong_count() > 0 {
+                    let ready = unsafe { libc::poll(&mut fd, 1, Self::GRACE.as_millis() as i32) };
+                    if ready == 0 {
+                        continue;
+                    }
+                    if ready < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
                         break;
                     }
-                    let mut target = target
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    // Keep the tail: FFmpeg's last lines carry the reason.
-                    target.extend_from_slice(&chunk[..read]);
-                    let excess = target.len().saturating_sub(16 * 1024);
-                    target.drain(..excess);
+                    let count = match stderr.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => count,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let Some(tail) = reader_tail.upgrade() else {
+                        break;
+                    };
+                    let mut bytes = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    bytes.extend_from_slice(&chunk[..count]);
+                    let excess = bytes.len().saturating_sub(16 * 1024);
+                    bytes.drain(..excess);
                 }
+                let _ = done_tx.send(());
             });
+            Self { tail, done }
         }
-        bytes
+
+        fn finish(self) -> Vec<u8> {
+            let _ = self.done.recv_timeout(Self::GRACE);
+            std::mem::take(&mut *self.tail.lock().unwrap_or_else(|e| e.into_inner()))
+        }
     }
 
     /// Kills the attempt's FFmpeg on Stop, or when it has produced no frame by
@@ -6612,7 +7047,7 @@ mod linux {
     fn spawn_stop_flag_killer(
         child: Arc<StdMutex<Child>>,
         done: Arc<AtomicBool>,
-        stop_flag: Arc<AtomicBool>,
+        stop_flag: Arc<StopFlag>,
         (first_frame_deadline, race): (Instant, Arc<FirstFrameRace>),
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
@@ -6620,7 +7055,7 @@ mod linux {
                 // Past the deadline the killer acts only if it wins the race;
                 // a reader that already claimed Live keeps its child.
                 let stalled = Instant::now() >= first_frame_deadline && race.claim_timed_out();
-                if stop_flag.load(Ordering::Acquire) || stalled {
+                if stop_flag.is_stopped() || stalled {
                     let _ = child
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6639,6 +7074,9 @@ mod linux {
     /// inside it (the FaceTime HD's first frame lands in ~1.8 s).
     const LINUX_CAMERA_ATTEMPT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
     const LINUX_CAMERA_MIN_ATTEMPT: Duration = Duration::from_secs(1);
+    /// Minimum time reserved per later fallback rung (notably DeviceDefault,
+    /// which can need ~1.8 s on cameras such as FaceTime HD).
+    const LINUX_CAMERA_LATER_RUNG_RESERVE: Duration = Duration::from_millis(2500);
 
     /// A rung's first-frame deadline from what is left of the start budget;
     /// `None` when too little is left to try it.
@@ -6647,6 +7085,14 @@ mod linux {
     ) -> Option<Duration> {
         let timeout = remaining.min(LINUX_CAMERA_ATTEMPT_FIRST_FRAME_TIMEOUT);
         (timeout >= LINUX_CAMERA_MIN_ATTEMPT).then_some(timeout)
+    }
+
+    fn linux_camera_rung_first_frame_timeout(
+        remaining: Duration,
+        later_rungs: usize,
+    ) -> Option<Duration> {
+        let reserve = LINUX_CAMERA_LATER_RUNG_RESERVE.saturating_mul(later_rungs as u32);
+        linux_camera_attempt_first_frame_timeout(remaining.saturating_sub(reserve))
     }
 
     const FIRST_FRAME_IDLE: u8 = 0;
@@ -6681,6 +7127,10 @@ mod linux {
                     Ordering::Acquire,
                 )
                 .is_ok()
+        }
+
+        fn is_live(&self) -> bool {
+            self.0.load(Ordering::Acquire) == FIRST_FRAME_LIVE
         }
 
         pub(super) fn timed_out(&self) -> bool {
@@ -6770,6 +7220,395 @@ mod linux {
         }
 
         #[test]
+        fn ffmpeg_gets_a_fresh_window_after_native_release() {
+            let start = Instant::now();
+            let budget = start + Duration::from_secs(11);
+            let timeout = Duration::from_secs(4);
+            // With 2 later rungs (5 s reserved):
+            // - quick native failure (50 ms) leaves almost the full 4 s rung cap
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    start + Duration::from_millis(50),
+                    timeout,
+                    Some(Duration::from_millis(50)),
+                    budget,
+                    2,
+                ),
+                Some(start + Duration::from_secs(4))
+            );
+            // - native 2 s timeout + prompt release caps same-mode FFmpeg at 2 s
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    start + Duration::from_secs(2),
+                    timeout,
+                    Some(Duration::from_secs(2)),
+                    budget,
+                    2,
+                ),
+                Some(start + Duration::from_secs(4))
+            );
+            // - native 2 s timeout + 3 s slow STREAMOFF leaves 1 s for same-mode FFmpeg
+            //   while keeping 5 s for Size + DeviceDefault
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    start + Duration::from_secs(5),
+                    timeout,
+                    Some(Duration::from_secs(5)),
+                    budget,
+                    2,
+                ),
+                Some(start + Duration::from_secs(6))
+            );
+            // - native 2 s timeout + 4 s slow STREAMOFF skips same-mode FFmpeg so
+            //   Size and DeviceDefault keep their 5 s reserve
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    start + Duration::from_secs(6),
+                    timeout,
+                    Some(Duration::from_secs(6)),
+                    budget,
+                    2,
+                ),
+                None
+            );
+            // With 0 later rungs (DeviceDefault), the whole remaining budget is usable.
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    budget - LINUX_CAMERA_MIN_ATTEMPT,
+                    timeout,
+                    None,
+                    budget,
+                    0,
+                ),
+                Some(budget)
+            );
+            assert_eq!(
+                ffmpeg_first_frame_deadline(
+                    budget - Duration::from_millis(999),
+                    timeout,
+                    None,
+                    budget,
+                    0,
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn ladder_reserves_time_for_working_device_default_and_preserves_release_error() {
+            use std::cell::Cell;
+
+            let modes = [mode(b"YUYV", 1280, 720, 30.0)];
+            let attempts = linux_camera_attempts((1280, 720), 30, Some(&modes));
+            assert_eq!(attempts.len(), 3);
+
+            // Case 1: Mode (native 2 s + same-mode FFmpeg 2 s) and Size (4 s) both
+            // fail; DeviceDefault still receives 3 s and succeeds after 1.8 s.
+            for (native_total, expected_default_min) in [
+                (Duration::from_secs(2), Duration::from_secs(3)),
+                (Duration::from_secs(5), Duration::from_millis(2500)),
+            ] {
+                let start = Instant::now();
+                let clock = Cell::new(start);
+                let budget = start + LINUX_CAMERA_START_BUDGET;
+                let mut seen = Vec::new();
+                let outcome = run_linux_camera_ladder(
+                    "/dev/video0",
+                    &attempts,
+                    (1280, 720),
+                    Some(&modes),
+                    budget,
+                    || clock.get(),
+                    || false,
+                    |request, _, first_frame_timeout, later_rungs| {
+                        seen.push(*request);
+                        match request {
+                            V4l2CaptureRequest::Mode(_) => {
+                                let after_native = clock.get() + native_total;
+                                clock.set(after_native);
+                                if let Some(ff_deadline) = ffmpeg_first_frame_deadline(
+                                    after_native,
+                                    first_frame_timeout,
+                                    Some(native_total),
+                                    budget,
+                                    later_rungs,
+                                ) {
+                                    clock.set(ff_deadline);
+                                }
+                                Attempt::FailedBeforeFirstFrame("mode timed out".into())
+                            }
+                            V4l2CaptureRequest::Size { .. } => {
+                                clock.set(clock.get() + first_frame_timeout);
+                                Attempt::FailedBeforeFirstFrame("size timed out".into())
+                            }
+                            V4l2CaptureRequest::DeviceDefault => {
+                                assert!(
+                                    first_frame_timeout >= expected_default_min,
+                                    "DeviceDefault only received {first_frame_timeout:?}"
+                                );
+                                clock.set(clock.get() + Duration::from_millis(1800));
+                                assert!(clock.get() <= budget);
+                                Attempt::ProducedFrames
+                            }
+                        }
+                    },
+                );
+                assert!(outcome.is_ok(), "DeviceDefault should succeed: {outcome:?}");
+                assert_eq!(seen, attempts);
+            }
+
+            // Case 2: Native capture still owns the device at start_deadline: the
+            // release failure must remain the final non-empty line in stderr.
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let budget = start + LINUX_CAMERA_START_BUDGET;
+            let err = run_linux_camera_ladder(
+                "/dev/video0",
+                &attempts,
+                (1280, 720),
+                Some(&modes),
+                budget,
+                || clock.get(),
+                || false,
+                |_, _, _, _| {
+                    clock.set(budget);
+                    Attempt::FailedBeforeFirstFrame(
+                        "Native capture did not release the camera within the start budget".into(),
+                    )
+                },
+            )
+            .unwrap_err();
+            let V4l2StartFailure::Failed(message) = classify_v4l2_failure("/dev/video0", &err)
+            else {
+                panic!("expected generic failure");
+            };
+            assert!(
+                message
+                    .contains("Native capture did not release the camera within the start budget"),
+                "unexpected message: {message}"
+            );
+
+            // Case 3: No prior cause when budget is already spent keeps the budget note.
+            let empty_err = run_linux_camera_ladder(
+                "/dev/video0",
+                &attempts,
+                (1280, 720),
+                Some(&modes),
+                start,
+                || start,
+                || false,
+                |_, _, _, _| unreachable!(),
+            )
+            .unwrap_err();
+            let V4l2StartFailure::Failed(budget_msg) =
+                classify_v4l2_failure("/dev/video0", &empty_err)
+            else {
+                panic!("expected generic failure");
+            };
+            assert!(
+                budget_msg.contains("start budget of 11 s spent before"),
+                "unexpected message: {budget_msg}"
+            );
+        }
+
+        #[test]
+        fn stderr_drain_keeps_the_tail_with_or_without_eof() {
+            use std::io::Write;
+            use std::os::unix::net::UnixStream;
+            for inherited in [false, true] {
+                let (reader, mut writer) = UnixStream::pair().unwrap();
+                let drain = StderrDrain::start(reader);
+                writer.write_all(b"last diagnostic").unwrap();
+                if !inherited {
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+                let (tx, rx) = std_mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(drain.finish());
+                });
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap().as_slice(),
+                    b"last diagnostic"
+                );
+                drop(writer);
+            }
+        }
+
+        #[test]
+        fn a_cancelled_worker_reserves_its_device_until_release() {
+            let path = "/fixture/v4l2-cancelled-worker";
+            let (stop, rx) = std_mpsc::channel();
+            let session = StopFlag::claim(path, rx).unwrap();
+            let worker = Arc::clone(&session);
+            stop.send(()).unwrap();
+            drop(session);
+            assert!(worker.is_stopped());
+            assert!(StopFlag::claim(path, std_mpsc::channel().1).is_none());
+            drop(worker);
+            assert!(StopFlag::claim(path, std_mpsc::channel().1).is_some());
+        }
+
+        #[test]
+        fn stopping_joins_the_native_owner_before_restart() {
+            for (path, live) in [
+                ("/fixture/v4l2-stopping-live", true),
+                ("/fixture/v4l2-stopping-startup", false),
+            ] {
+                let (stop, rx) = std_mpsc::channel();
+                let session = StopFlag::claim(path, rx).unwrap();
+                let race = FirstFrameRace::default();
+                if live {
+                    assert!(race.claim_live());
+                }
+                let owner = Arc::clone(&session);
+                let (released, release_rx) = std_mpsc::sync_channel(0);
+                let (exiting, exit_rx) = std_mpsc::channel();
+                let (allow_exit, exit_gate) = std_mpsc::channel();
+                let worker = thread::spawn(move || {
+                    released.send(Ok(())).unwrap();
+                    exiting.send(()).unwrap();
+                    exit_gate.recv().unwrap();
+                    drop(owner);
+                });
+                stop.send(()).unwrap();
+                let (stopped, stopped_rx) = std_mpsc::channel();
+                let waiter = thread::spawn(move || {
+                    let now = Instant::now();
+                    let budget = if live {
+                        now
+                    } else {
+                        now + Duration::from_secs(5)
+                    };
+                    let result =
+                        wait_for_native_release(worker, release_rx, &session, &race, now, budget);
+                    drop(session);
+                    stopped
+                        .send(matches!(result, Ok(Attempt::Stopped)))
+                        .unwrap();
+                });
+                exit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(
+                    stopped_rx.recv_timeout(Duration::from_millis(25)),
+                    Err(std_mpsc::RecvTimeoutError::Timeout)
+                );
+                allow_exit.send(()).unwrap();
+                assert!(stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+                assert!(StopFlag::claim(path, std_mpsc::channel().1).is_some());
+                waiter.join().unwrap();
+            }
+        }
+
+        #[test]
+        fn native_startup_reports_the_driver_interval_or_unknown() {
+            let request = V4l2CaptureRequest::Mode(mode(b"YUYV", 1280, 720, 30.0));
+            for (negotiated, expected, label) in [
+                (Some(15.0), 15.0, "YUYV 1280x720@15"),
+                (Some(29.97), 29.97, "YUYV 1280x720@29.97"),
+                (None, 0.0, "YUYV 1280x720 (frame rate unknown)"),
+            ] {
+                let NativeCameraStartup::Live {
+                    selected_fps,
+                    message,
+                    ..
+                } = linux_camera_live_startup(
+                    "/dev/video0",
+                    (1280, 720),
+                    (1280, 720),
+                    30,
+                    &request,
+                    CaptureRate::Native(negotiated),
+                )
+                else {
+                    panic!("live")
+                };
+                assert_eq!(selected_fps, expected);
+                assert!(message.unwrap().contains(label));
+            }
+            let NativeCameraStartup::Live {
+                message,
+                selected_fps,
+                selected_format_max_fps,
+                ..
+            } = linux_camera_live_startup(
+                "/dev/video0",
+                (1280, 720),
+                (1280, 720),
+                30,
+                &V4l2CaptureRequest::Mode(mode(b"YUYV", 1280, 720, 15.0)),
+                CaptureRate::Native(None),
+            )
+            else {
+                panic!("live")
+            };
+            assert_eq!(selected_fps, 0.0);
+            assert_eq!(selected_format_max_fps, 15.0);
+            assert_eq!(
+                effective_camera_health_fps(selected_fps, selected_format_max_fps, 30),
+                15
+            );
+            assert_eq!(effective_camera_health_fps(0.0, 60.0, 30), 30);
+            assert_eq!(effective_camera_health_fps(24.0, 60.0, 30), 24);
+            assert!(
+                message
+                    .unwrap()
+                    .starts_with("Requested 1280x720@30 was not available")
+            );
+
+            // Metrics polling before the first sample window completes must keep
+            // `source_fps: None` instead of overwriting it with the configured rate.
+            let mut status = PreviewCameraStatus {
+                state: PreviewCameraState::Live,
+                camera_id: Some("cam".into()),
+                device_unique_id: Some("/dev/video0".into()),
+                target_fps: 30,
+                width: Some(1280),
+                height: Some(720),
+                requested_width: Some(1280),
+                requested_height: Some(720),
+                actual_width: None,
+                actual_height: None,
+                selected_format_width: Some(1280),
+                selected_format_height: Some(720),
+                selected_format_min_fps: Some(15.0),
+                selected_format_max_fps: Some(15.0),
+                source_fps: None,
+                frame_age_ms: None,
+                frames_captured: 0,
+                dropped_frames: 0,
+                sequence: None,
+                updated_at: String::new(),
+                message: None,
+                no_video: None,
+                system_effect: None,
+                camera_background: None,
+            };
+            let mut snapshot = CameraSharedSnapshot {
+                system_effect: None,
+                camera_background: None,
+                frames_captured: 3,
+                dropped_frames: 0,
+                source_fps: None,
+                capture: PreviewCameraCaptureStats {
+                    callback_count: 3,
+                    did_drop_callback_count: 0,
+                    frame_store_publications: 3,
+                    callback_age_ms: None,
+                    latest_sequence: None,
+                    pixel_format: None,
+                    drop_reasons: Default::default(),
+                },
+                latest_frame: None,
+                frame_store_stats: FrameStoreStats::default(),
+                capture_timings: PreviewCameraCaptureTimingStats::default(),
+            };
+            apply_polled_camera_metrics(&mut status, &snapshot);
+            assert_eq!(status.source_fps, None);
+            snapshot.source_fps = Some(15.0);
+            apply_polled_camera_metrics(&mut status, &snapshot);
+            assert_eq!(status.source_fps, Some(15.0));
+        }
+
+        #[test]
         fn the_first_frame_race_settles_once() {
             let race = FirstFrameRace::default();
             assert!(race.claim_live());
@@ -6809,6 +7648,7 @@ mod linux {
                 (1280, 720),
                 30,
                 &V4l2CaptureRequest::Mode(mode(b"NV12", 1280, 720, 30.0)),
+                CaptureRate::Ffmpeg,
             )
             else {
                 panic!("live");
@@ -6839,6 +7679,7 @@ mod linux {
                 (1280, 720),
                 30,
                 &V4l2CaptureRequest::Mode(mode(b"NV12", 1280, 720, 30.0)),
+                CaptureRate::Ffmpeg,
             ) else {
                 panic!("live");
             };

@@ -467,6 +467,13 @@ impl<B: StudioBackend> Studio<B> {
     /// `openGoLiveConfirmation`: "Checking…" from the first click; the
     /// dialog opens on the preflight's answer. One at a time.
     pub async fn open_go_live(&self) {
+        self.open_go_live_with(Vec::new(), false).await;
+    }
+
+    /// [`Self::open_go_live`] as the attempt `excluded` and
+    /// `without_captions` belong to: empty on a first open, kept when a
+    /// refused start asks again (plan 255 D15).
+    pub(super) async fn open_go_live_with(&self, excluded: Vec<String>, without_captions: bool) {
         let state = self.go_live_now();
         if state.open || state.pending || self.session_owns_transport() {
             return;
@@ -475,23 +482,28 @@ impl<B: StudioBackend> Studio<B> {
             self.refuse_go_live(reason);
             return;
         }
-        // "Go live without captions" belongs to one attempt.
-        self.set_captions_suppressed_for_session(false);
+        // "Go live without captions" belongs to one attempt; a dialog
+        // reopened for the same attempt keeps it, for the output check too.
+        self.set_captions_suppressed_for_session(without_captions);
         // Session-only checks are asked again for each Go Live.
         self.output_memory().results.clear();
         self.edit_go_live(|state| {
             *state = GoLiveState {
                 pending: true,
+                excluded: excluded.clone(),
                 ..GoLiveState::default()
             };
         });
-        match self.go_live_preflight(&[]).await {
-            Ok(preflight) => self.edit_go_live(|state| {
-                state.pending = false;
-                state.preflight = Some(preflight);
-                state.open = true;
-            }),
+        match self.go_live_preflight(&excluded).await {
+            Ok(preflight) => {
+                self.edit_go_live(|state| {
+                    state.pending = false;
+                    state.preflight = Some(preflight);
+                    state.open = true;
+                });
+            }
             Err(message) => {
+                self.set_captions_suppressed_for_session(false);
                 self.edit_go_live(|state| state.pending = false);
                 self.go_live_failed(message);
             }
@@ -614,8 +626,9 @@ impl<B: StudioBackend> Studio<B> {
         });
     }
 
-    /// `runGoLiveConfirmation`: Go live.
-    pub async fn confirm_go_live(&self) {
+    /// `runGoLiveConfirmation`: Go live. `go_live_anyway`: the streamer
+    /// chose "Go live anyway" for the SRT Camera's no-signal facts.
+    pub async fn confirm_go_live(&self, go_live_anyway: bool) {
         let state = self.go_live_now();
         if !state.open || state.pending || state.partial.is_some() {
             return;
@@ -632,7 +645,7 @@ impl<B: StudioBackend> Studio<B> {
             state.phase = None;
         });
         match outcome {
-            Ok(Some(streaming)) => self.start_prepared(streaming).await,
+            Ok(Some(streaming)) => self.start_prepared(streaming, go_live_anyway).await,
             Ok(None) => {}
             Err(message) => self.go_live_failed(message),
         }
@@ -711,7 +724,7 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `continueGoLiveWithReadyDestinations`: "Go live on {ready}".
-    pub async fn continue_go_live_partial(&self) {
+    pub async fn continue_go_live_partial(&self, go_live_anyway: bool) {
         let state = self.go_live_now();
         let Some(partial) = state.partial.clone() else {
             return;
@@ -719,11 +732,13 @@ impl<B: StudioBackend> Studio<B> {
         if state.pending {
             return;
         }
-        self.start_prepared(partial.streaming).await;
+        self.start_prepared(partial.streaming, go_live_anyway).await;
     }
 
     /// The start with what was prepared; then YouTube and X go live.
-    async fn start_prepared(&self, streaming: Value) {
+    /// Without "Go live anyway", the start checks the SRT Camera last; its
+    /// refusal asks again (plan 255 D15).
+    async fn start_prepared(&self, streaming: Value, go_live_anyway: bool) {
         self.edit_go_live(|state| {
             state.pending = true;
             state.phase = Some(Phase::Starting);
@@ -755,6 +770,7 @@ impl<B: StudioBackend> Studio<B> {
         // the owner it installed and moves the run on, and no activation
         // starts after it.
         let run = self.platform.run();
+        let srt_refusal = (!go_live_anyway).then_some(super::srt_input::copy::NO_SIGNAL);
         // The start installs the session's owner from its answer, before a
         // waiting stop runs (`sessionStartInFlightRef`).
         let outcome = self
@@ -767,6 +783,7 @@ impl<B: StudioBackend> Studio<B> {
                     output_video: output
                         .as_ref()
                         .and_then(|output| self.session_output_video(output)),
+                    srt_refusal,
                 },
             )
             .await;
@@ -777,9 +794,14 @@ impl<B: StudioBackend> Studio<B> {
             .session_id
             .clone()
             .filter(|id| !id.is_empty());
-        let (super::StartOutcome::Started, Some(session_id)) = (outcome, session_id) else {
+        let (super::StartOutcome::Started, Some(session_id)) = (&outcome, session_id) else {
             // A refused start leaves no broadcast behind.
-            self.settle_prepared_platforms(streaming).await;
+            self.settle_prepared_platforms(streaming.clone()).await;
+            if super::srt_input::refused_by(&outcome, srt_refusal) {
+                let saved = self.snapshot().settings.capture_doc;
+                let left_out = super::srt_input::targets_left_out(&saved["streaming"], &streaming);
+                self.ask_again_after_srt_refusal(left_out).await;
+            }
             return;
         };
         self.activate_platforms(streaming, Some(session_id), run)
@@ -791,7 +813,7 @@ impl<B: StudioBackend> Studio<B> {
     /// activation.
     #[doc(hidden)]
     pub async fn start_prepared_for_tests(&self, streaming: Value) {
-        self.start_prepared(streaming).await;
+        self.start_prepared(streaming, false).await;
     }
 
     /// `resumeCloudShow` (plan 184 C5b): the Resume notice for a solo show

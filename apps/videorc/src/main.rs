@@ -1681,6 +1681,7 @@ mod backend_event_filter_tests {
             "cloud.state",
             "session.log",
             "cohost.act.result",
+            "srtInput.changed",
         ] {
             assert!(
                 events.contains(&wanted),

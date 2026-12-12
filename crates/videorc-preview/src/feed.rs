@@ -64,7 +64,7 @@ use videorc_app_core::client::methods::{
     CompositorStatusGet, PreviewSurfaceCreate, PreviewSurfaceDestroy, PreviewSurfaceUpdateBounds,
     SceneLoadFromCaptureConfig,
 };
-use videorc_app_core::client::{BackendSocket, RpcError};
+use videorc_app_core::client::{BackendSocket, RpcError, codes};
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::scene_switch::{
     is_scene_reload_superseded, scene_reload_retry_delay,
@@ -103,6 +103,16 @@ const PRESENT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// The first bounds must arrive from the UI within this; otherwise the
 /// surface is created at a default size and resized when they do.
 const FIRST_BOUNDS_WAIT: Duration = Duration::from_secs(2);
+const SURFACE_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// #3016 follow-up: a recreated surface holds presentation until the Studio's
+/// scene commits, but not forever. A commit that keeps failing (not a session
+/// holding the scene, which presents at once) stops holding after this: six
+/// [`SURFACE_RETRY_DELAY`] retries, a few reload cycles
+/// ([`SCENE_RELOAD_DELAY`]). The backend's frames then show while the commit
+/// keeps retrying, so a recreated native preview never stays blank.
+const STARTUP_SCENE_HOLD_LIMIT: Duration = Duration::from_millis(1500);
+/// The ring is allocated when the first CPU frame is published.
+const FIRST_CPU_RING_POLL: Duration = Duration::from_millis(50);
 const COMMIT_WINDOW: usize = 240;
 /// S3.1b: the source-to-present latencies `preview.surface.present`
 /// reports, over the last this many frames.
@@ -350,8 +360,9 @@ pub enum FeedCommand {
     /// recording and streaming have their own legs and never depend on it.
     /// Unlike a park, the element's phase stays (the watchdog treats it as
     /// a hidden page): a Preview that shows again says nothing while its
-    /// first frame comes back. The element sends it after a hold, so a
-    /// quick page flip never stops the feed.
+    /// first frame comes back. Wayland keeps the last picture attached so a
+    /// pending frame callback can wake the feed on uncover. The element
+    /// sends it after a hold, so a quick page flip never stops the feed.
     Rest(bool),
     /// S3.1b: take the backend's native host commands
     /// (`preview.surface.take_native_host_commands`): the element places
@@ -2039,28 +2050,25 @@ struct CpuRoute {
 
 /// S4.1d, S4.2c: the sinks changed (a route switch, a presenter attached
 /// or detached): the reader takes them, or starts now that there is one.
-async fn sync_cpu_sinks(
+fn sync_cpu_sinks(
     cpu: &mut Option<CpuRoute>,
     carried: &Carried,
     config: &FeedConfig,
     telemetry: &Arc<Mutex<Telemetry>>,
-    lease: &Lease,
-    surface_up: bool,
-) {
+) -> bool {
     if config.frame_source != FrameSource::CpuRing {
-        return;
+        return false;
     }
     let sinks = carried.cpu_sinks();
     match cpu.as_ref() {
         Some(route) => route.source.set_sinks(sinks),
         None if !sinks.is_empty() => {
             *cpu = start_cpu_route(sinks, config, telemetry);
-            if surface_up && let Some(route) = cpu.as_ref() {
-                open_cpu_ring(lease, route, config, telemetry, "preview.cpu.open").await;
-            }
+            return cpu.is_some();
         }
         None => {}
     }
+    false
 }
 
 /// S4.1d: starts the CPU frame reader for `sinks`; a failure is logged and
@@ -2094,50 +2102,176 @@ fn start_cpu_route(
 
 /// S4.1d: `preview.cpu.open` on the lease socket (the ring closes with it);
 /// the ring, when the backend has one, goes to the reader thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RingOpen {
+    Ready,
+    Waiting,
+    Failed,
+    Disconnected(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RingRequest {
+    Open,
+    Status,
+}
+
+impl RingRequest {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Open => "preview.cpu.open",
+            Self::Status => "preview.cpu.status",
+        }
+    }
+}
+
+/// Work still owed to a created surface. Scene commit and ring acquisition
+/// are retried independently of frame arrival.
+#[derive(Default)]
+struct SurfaceStartup {
+    scene_due: Option<tokio::time::Instant>,
+    session_owns_scene: bool,
+    ring: Option<(RingRequest, tokio::time::Instant)>,
+    /// When the scene's hold on presentation ends even without a commit
+    /// ([`STARTUP_SCENE_HOLD_LIMIT`] after the surface was created).
+    hold_until: Option<tokio::time::Instant>,
+    /// The hold ran out: frames present while the scene keeps retrying.
+    hold_lapsed: bool,
+}
+
+enum StartupScene {
+    Ready,
+    SessionOwned,
+    Failed,
+}
+
+impl SurfaceStartup {
+    fn start(scene_pending: bool, has_cpu: bool) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            scene_due: scene_pending.then_some(now),
+            ring: has_cpu.then_some((RingRequest::Open, now)),
+            hold_until: scene_pending.then_some(now + STARTUP_SCENE_HOLD_LIMIT),
+            ..Self::default()
+        }
+    }
+
+    /// The hold's deadline while it still keeps frames back.
+    fn hold_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.can_present() {
+            None
+        } else {
+            self.hold_until
+        }
+    }
+
+    /// Ends the hold once its deadline has passed at `now`. True the one time
+    /// it ends, so the caller logs it once.
+    fn lapse_hold(&mut self, now: tokio::time::Instant) -> bool {
+        let due = self.hold_deadline().is_some_and(|deadline| now >= deadline);
+        if due {
+            self.hold_lapsed = true;
+        }
+        due
+    }
+
+    fn scene_result(&mut self, result: StartupScene, retry_delay: Duration) {
+        self.session_owns_scene = matches!(result, StartupScene::SessionOwned);
+        self.scene_due = (!matches!(result, StartupScene::Ready))
+            .then(|| tokio::time::Instant::now() + retry_delay);
+    }
+
+    fn complete_scene_if_current(
+        &mut self,
+        committed: &SceneConfigParams,
+        current: Option<&SceneConfigParams>,
+    ) -> bool {
+        if self.scene_due.is_some() && current == Some(committed) {
+            self.scene_result(StartupScene::Ready, Duration::ZERO);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn can_present(&self) -> bool {
+        // A session holding the scene can supply its live program while
+        // the Studio's scene waits to be committed. A hold that ran out
+        // presents the backend's frames while the commit retries.
+        self.scene_due.is_none() || self.session_owns_scene || self.hold_lapsed
+    }
+
+    fn ring_request(&self) -> Option<(RingRequest, tokio::time::Instant)> {
+        self.can_present().then_some(self.ring).flatten()
+    }
+
+    fn request_ring(&mut self, request: RingRequest) {
+        self.ring = Some((request, tokio::time::Instant::now()));
+    }
+
+    fn ring_result(&mut self, result: RingOpen) {
+        let now = tokio::time::Instant::now();
+        self.ring = match result {
+            RingOpen::Ready | RingOpen::Disconnected(_) => None,
+            RingOpen::Waiting => Some((RingRequest::Status, now + FIRST_CPU_RING_POLL)),
+            RingOpen::Failed => self
+                .ring
+                .map(|(request, _)| (request, now + SURFACE_RETRY_DELAY)),
+        };
+    }
+}
+
+fn classify_ring_rpc_failure(error: &RpcError, closed_reason: Option<String>) -> Option<String> {
+    closed_reason.or_else(|| (error.code == codes::NOT_CONNECTED).then(|| error.to_string()))
+}
+
 async fn open_cpu_ring(
     lease: &Lease,
     cpu: &CpuRoute,
     config: &FeedConfig,
     telemetry: &Arc<Mutex<Telemetry>>,
     method: &str,
-) {
-    match lease.socket.request(method, json!({})).await {
+) -> RingOpen {
+    let error = match lease.socket.request(method, json!({})).await {
         Ok(payload) => match serde_json::from_value::<PreviewCpuRingStatus>(payload) {
             Ok(status) => {
-                if let Some(ring) = &status.ring {
-                    config.logger.log(
-                        Level::Info,
-                        &format!(
-                            "[preview] CPU preview ring generation {}: {}x{}, {} frames written so far",
-                            ring.generation, ring.width, ring.height, status.frames_written
-                        ),
-                    );
-                } else {
-                    config.logger.log(
-                        Level::Info,
-                        &format!(
-                            "[preview] CPU preview ring: {}",
-                            status.message.as_deref().unwrap_or("no ring yet")
-                        ),
-                    );
-                }
-                cpu.source.set_ring(status.ring);
+                let Some(ring) = status.ring else {
+                    return RingOpen::Waiting;
+                };
+                config.logger.log(
+                    Level::Info,
+                    &format!(
+                        "[preview] CPU preview ring generation {}: {}x{}, {} frames written so far",
+                        ring.generation, ring.width, ring.height, status.frames_written
+                    ),
+                );
+                cpu.source.set_ring(Some(ring));
+                return RingOpen::Ready;
             }
-            Err(error) => config.logger.log(
-                Level::Warn,
-                &format!("[preview] {method} answered an unreadable status: {error}"),
-            ),
+            Err(error) => format!("unreadable ring status: {error}"),
         },
         Err(error) => {
-            config
-                .logger
-                .log(Level::Error, &format!("[preview] {method}: {error}"));
-            if let Ok(mut t) = telemetry.lock() {
-                t.last_error = Some(format!("{method}: {error}"));
+            if let Some(reason) = classify_ring_rpc_failure(&error, lease.socket.closed_reason()) {
+                config.logger.log(
+                    Level::Warn,
+                    &format!("[preview] {method}: lease socket closed ({reason}); reconnecting"),
+                );
+                if let Ok(mut t) = telemetry.lock() {
+                    t.last_error = Some(format!("{method}: {reason}"));
+                }
+                return RingOpen::Disconnected(reason);
             }
-            cpu.source.set_ring(None);
+            error.to_string()
         }
+    };
+    config.logger.log(
+        Level::Warn,
+        &format!("[preview] {method}: {error}; retrying"),
+    );
+    if let Ok(mut t) = telemetry.lock() {
+        t.last_error = Some(format!("{method}: {error}"));
     }
+    RingOpen::Failed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2218,12 +2352,11 @@ async fn session_body(
     }
     let mut sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
     let mut surface_up = !carried.held();
+    let mut startup = SurfaceStartup::default();
     if surface_up {
         create_surface(control, config, &sent_bounds, telemetry).await?;
         drain_if_pending(lease, config, telemetry).await;
-        if let Some(cpu) = cpu.as_ref() {
-            open_cpu_ring(lease, cpu, config, telemetry, "preview.cpu.open").await;
-        }
+        startup = SurfaceStartup::start(false, cpu.is_some());
     } else {
         config.logger.log(
             Level::Info,
@@ -2238,6 +2371,7 @@ async fn session_body(
     let mut bounds_in_flight: Option<JoinHandle<Result<PreviewSurfaceStatus, RpcError>>> = None;
     let mut bounds_sent_at = Instant::now();
     let mut last_presented: Option<u64> = None;
+    let mut awaiting_resume_frame = None;
     let mut report_tick = tokio::time::interval(PRESENT_REPORT_INTERVAL);
     report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut log_tick = tokio::time::interval(Duration::from_secs(10));
@@ -2249,6 +2383,23 @@ async fn session_body(
     let mut pending: Option<FrameReady> = None;
 
     loop {
+        if !surface_up && !carried.held() {
+            sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
+            create_surface(control, config, &sent_bounds, telemetry).await?;
+            surface_up = true;
+            bounds_sent_at = Instant::now();
+            last_presented = None;
+            awaiting_resume_frame = telemetry.lock().ok().map(|t| t.presented);
+            // The recreated surface needs the Studio's current scene even
+            // when its parameters match the previous surface's commit.
+            startup = SurfaceStartup::start(true, cpu.is_some());
+            drain_if_pending(lease, config, telemetry).await;
+            config.logger.log(
+                Level::Info,
+                "[preview] surface created; waiting for the first frame to commit",
+            );
+        }
+
         // The latest bounds go out once the previous update answered.
         if surface_up
             && bounds_in_flight.is_none()
@@ -2267,8 +2418,69 @@ async fn session_body(
             }));
         }
         let scene_due = policy.due;
+        let scene_startup_due = startup.scene_due;
+        let hold_deadline = startup.hold_deadline();
+        let ring_startup = startup.ring_request();
+        let can_present = surface_up && startup.can_present();
+        let bounds_due = surface_up
+            && bounds_in_flight.is_none()
+            && carried
+                .bounds
+                .as_ref()
+                .is_some_and(|bounds| *bounds != sent_bounds);
         tokio::select! {
-            _ = std::future::ready(()), if pending.is_some() && surface_up => {
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(bounds_sent_at + BOUNDS_UPDATE_SPACING)), if bounds_due => {}
+            _ = tokio::time::sleep_until(scene_startup_due.unwrap_or_else(tokio::time::Instant::now)), if surface_up && scene_startup_due.is_some() => {
+                let request = scene_rx.borrow().clone();
+                let mut retry_delay = SURFACE_RETRY_DELAY;
+                let outcome = match request {
+                    Some(params) => match commit_scene(control, &params, config, telemetry, "the surface was created again").await {
+                        Ok(_) => {
+                            policy.committed(params);
+                            policy.due = None;
+                            StartupScene::Ready
+                        }
+                        Err(error) if scene_reload_was_superseded(&error) => {
+                            retry_superseded_commit(&mut policy, config);
+                            if let Some(due) = policy.due.take() {
+                                retry_delay = due.saturating_duration_since(tokio::time::Instant::now());
+                            }
+                            StartupScene::SessionOwned
+                        }
+                        Err(error) => {
+                            config.logger.log(Level::Warn, &format!("[preview] the scene was not committed to the new surface: {error:#}; retrying"));
+                            StartupScene::Failed
+                        }
+                    },
+                    None => StartupScene::Ready,
+                };
+                if matches!(outcome, StartupScene::Ready | StartupScene::SessionOwned)
+                    && config.frame_source == FrameSource::NativeLease
+                {
+                    pending = frames.borrow().clone();
+                }
+                startup.scene_result(outcome, retry_delay);
+            }
+            _ = tokio::time::sleep_until(hold_deadline.unwrap_or_else(tokio::time::Instant::now)), if surface_up && hold_deadline.is_some() => {
+                if startup.lapse_hold(tokio::time::Instant::now()) {
+                    config.logger.log(Level::Warn, &format!(
+                        "[preview] the scene has not committed to the new surface after {} ms; presenting the backend's frames while the commit keeps retrying",
+                        STARTUP_SCENE_HOLD_LIMIT.as_millis()
+                    ));
+                    if config.frame_source == FrameSource::NativeLease {
+                        pending = frames.borrow().clone();
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(ring_startup.map(|(_, due)| due).unwrap_or_else(tokio::time::Instant::now)), if surface_up && ring_startup.is_some() && cpu.is_some() => {
+                let (request, _) = ring_startup.expect("checked");
+                let cpu = cpu.as_ref().expect("checked");
+                match open_cpu_ring(lease, cpu, config, telemetry, request.method()).await {
+                    RingOpen::Disconnected(reason) => return Ok(Exit::Disconnected(reason)),
+                    result => startup.ring_result(result),
+                }
+            }
+            _ = std::future::ready(()), if pending.is_some() && can_present => {
                 let ready = pending.take().expect("checked");
                 pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
                 kick = false;
@@ -2278,7 +2490,7 @@ async fn session_body(
                     return Ok(Exit::Disconnected("the frame feeder ended".to_string()));
                 }
                 let Some(ready) = frames.borrow_and_update().clone() else { continue };
-                if surface_up {
+                if can_present {
                     pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
                     kick = false;
                 }
@@ -2289,9 +2501,12 @@ async fn session_body(
                 } else {
                     let request = scene_rx.borrow_and_update().clone();
                     policy.changed(request.as_ref());
+                    if startup.scene_due.is_some() {
+                        startup.scene_due = policy.due;
+                    }
                 }
             }
-            _ = tokio::time::sleep_until(scene_due.unwrap_or_else(tokio::time::Instant::now)), if scene_due.is_some() => {
+            _ = tokio::time::sleep_until(scene_due.unwrap_or_else(tokio::time::Instant::now)), if scene_due.is_some() && scene_startup_due.is_none() => {
                 let request = scene_rx.borrow().clone();
                 let adopted = config.scene.adopted_now();
                 let adopting = adopted.as_ref().is_some_and(|(commit, params)| {
@@ -2311,8 +2526,8 @@ async fn session_body(
             request = async { cpu.as_mut().expect("checked").inbox.recv().await }, if cpu.is_some() => {
                 match request {
                     Some(CpuRequest::Reopen) => {
-                        if surface_up && let Some(cpu) = cpu.as_ref() {
-                            open_cpu_ring(lease, cpu, config, telemetry, "preview.cpu.status").await;
+                        if surface_up && startup.ring.is_none() {
+                            startup.request_ring(RingRequest::Status);
                         }
                     }
                     None => {
@@ -2325,6 +2540,7 @@ async fn session_body(
                             t.metal_target_present = false;
                         }
                         *cpu = None;
+                        startup.ring = None;
                     }
                 }
             }
@@ -2336,23 +2552,37 @@ async fn session_body(
                     }
                     kick = true;
                     let ready = frames.borrow().clone();
-                    if let Some(ready) = ready && surface_up {
+                    if let Some(ready) = ready && can_present {
                         pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, true).await?;
                         kick = false;
                     }
                 }
                 Some(FeedCommand::TextureSink(sink)) => {
                     carried.idle_command(FeedCommand::TextureSink(sink), telemetry);
-                    sync_cpu_sinks(cpu, carried, config, telemetry, lease, surface_up).await;
+                    if sync_cpu_sinks(cpu, carried, config, telemetry) && surface_up {
+                        startup.request_ring(RingRequest::Open);
+                    }
                 }
                 Some(FeedCommand::CpuPresenter(presenter)) => {
                     carried.idle_command(FeedCommand::CpuPresenter(presenter), telemetry);
-                    sync_cpu_sinks(cpu, carried, config, telemetry, lease, surface_up).await;
+                    if sync_cpu_sinks(cpu, carried, config, telemetry) && surface_up {
+                        startup.request_ring(RingRequest::Open);
+                    }
                 }
                 Some(FeedCommand::ResyncScene) => {
                     let request = scene_rx.borrow().clone();
                     let outcome = match request {
-                        Some(params) => commit_scene(control, &params, config, telemetry, "resync-scene").await.map(|_| policy.committed(params)),
+                        Some(params) => commit_scene(control, &params, config, telemetry, "resync-scene").await.map(|_| {
+                            let current = scene_rx.borrow().clone();
+                            let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
+                            policy.committed(params);
+                            if startup_resolved {
+                                policy.due = None;
+                                if config.frame_source == FrameSource::NativeLease {
+                                    pending = frames.borrow().clone();
+                                }
+                            }
+                        }),
                         None => adopt_compositor_scene(control, config, telemetry).await.map(|_| ()),
                     };
                     if let Err(error) = outcome {
@@ -2364,7 +2594,15 @@ async fn session_body(
                     let answer = match request {
                         Some(params) => match commit_scene(control, &params, config, telemetry, "asked to commit again").await {
                             Ok(revision) => {
+                                let current = scene_rx.borrow().clone();
+                                let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
                                 policy.committed(params);
+                                if startup_resolved {
+                                    policy.due = None;
+                                    if config.frame_source == FrameSource::NativeLease {
+                                        pending = frames.borrow().clone();
+                                    }
+                                }
                                 Ok(revision)
                             }
                             Err(error) => Err(format!("{error:#}")),
@@ -2373,76 +2611,35 @@ async fn session_body(
                     };
                     let _ = reply.send(answer);
                 }
-                Some(FeedCommand::RecreateSurface) => {
-                    let _ = lease.release().await;
-                    match control.call::<PreviewSurfaceDestroy>(&()).await {
-                        Ok(status) => set_surface(telemetry, &status),
-                        Err(error) => config.logger.log(Level::Warn, &format!("[preview] reset: destroy: {error}")),
-                    }
-                    sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
-                    if !carried.held() {
-                        create_surface(control, config, &sent_bounds, telemetry).await?;
-                        surface_up = true;
-                        {
-                            // Plan 260 S2.3a (found by S0.1): the backend refuses every lease on a
-                            // surface created again until a scene is committed to it, and the
-                            // watchdog's resync-scene step only got there 4.6 to 5.2 s later.
-                            // Commit the scene at once.
-                            let request = scene_rx.borrow().clone();
-                            if let Some(params) = request {
-                                match commit_scene(control, &params, config, telemetry, "the surface was created again").await {
-                                    Ok(_) => policy.committed(params),
-                                    Err(error) => config.logger.log(Level::Warn, &format!("[preview] the scene was not committed to the new surface: {error:#}")),
-                                }
-                            }
+                Some(command @ (FeedCommand::RecreateSurface | FeedCommand::Suspend(_) | FeedCommand::Park(_) | FeedCommand::Rest(_))) => {
+                    let reset = matches!(&command, FeedCommand::RecreateSurface);
+                    if let Some(cpu) = cpu.as_ref() {
+                        match &command {
+                            FeedCommand::RecreateSurface | FeedCommand::Suspend(true) | FeedCommand::Park(true) => cpu.source.set_ring(None),
+                            FeedCommand::Rest(true) if surface_up => cpu.source.rest_ring(),
+                            _ => {}
                         }
                     }
-                    drain_if_pending(lease, config, telemetry).await;
-                    last_presented = None;
-                }
-                Some(command @ (FeedCommand::Suspend(_) | FeedCommand::Park(_) | FeedCommand::Rest(_))) => {
-                    // The smokes' suspend, a closed Preview's park and a rest
-                    // (no Preview on screen) hold the surface down for their
-                    // own reasons: down while any holds, back when none does.
-                    let why = carried.held_why();
-                    carried.idle_command(command, telemetry);
-                    let held = carried.held();
-                    if held && surface_up {
+                    if !reset {
+                        carried.idle_command(command, telemetry);
+                    }
+                    if surface_up && (reset || carried.held()) {
                         pending = None;
+                        startup = SurfaceStartup::default();
+                        awaiting_resume_frame = None;
+                        if let Some(bounds) = bounds_in_flight.take() {
+                            bounds.abort();
+                        }
                         let _ = lease.release().await;
                         match control.call::<PreviewSurfaceDestroy>(&()).await {
                             Ok(status) => set_surface(telemetry, &status),
-                            Err(error) => config.logger.log(Level::Warn, &format!("[preview] suspend: destroy: {error}")),
+                            Err(error) => config.logger.log(Level::Warn, &format!("[preview] destroy: {error}")),
                         }
                         surface_up = false;
-                        config.logger.log(Level::Info, &format!("[preview] {}: the surface is down until {}", carried.held_why(), carried.held_until()));
-                    } else if !held && !surface_up {
-                        sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
-                        create_surface(control, config, &sent_bounds, telemetry).await?;
-                        surface_up = true;
-                        last_presented = None;
-                        {
-                            // Plan 260 S2.3a (found by S0.1): the backend refuses every lease on a
-                            // surface created again until a scene is committed to it, and the
-                            // watchdog's resync-scene step only got there 4.6 to 5.2 s later.
-                            // Commit the scene at once.
-                            let request = scene_rx.borrow().clone();
-                            if let Some(params) = request {
-                                match commit_scene(control, &params, config, telemetry, "the surface was created again").await {
-                                    Ok(_) => policy.committed(params),
-                                    Err(error) => config.logger.log(Level::Warn, &format!("[preview] the scene was not committed to the new surface: {error:#}")),
-                                }
-                            }
+                        if carried.held() {
+                            config.logger.log(Level::Info, &format!("[preview] {}: the surface is down until {}", carried.held_why(), carried.held_until()));
                         }
-                        // S4.2c: the CPU ring opens with the surface, as at the
-                        // session's start (the reader's own reopen only asks
-                        // while it is polling an old ring).
-                        if let Some(cpu) = cpu.as_ref() {
-                            open_cpu_ring(lease, cpu, config, telemetry, "preview.cpu.open").await;
-                        }
-                        config.logger.log(Level::Info, &format!("[preview] {why} no more: the surface is back"));
                     }
-                    drain_if_pending(lease, config, telemetry).await;
                 }
                 Some(FeedCommand::ReadCompositorStatus(reply)) => {
                     let answer = control.call::<CompositorStatusGet>(&()).await.map_err(|error| error.to_string());
@@ -2478,7 +2675,16 @@ async fn session_body(
                 }
             }
             _ = report_tick.tick(), if surface_up => {
-                let params = telemetry.lock().map(|t| t.present_params()).unwrap_or_else(|_| Telemetry::default().present_params());
+                let (params, presented) = telemetry.lock()
+                    .map(|t| (t.present_params(), t.presented))
+                    .unwrap_or_else(|_| (Telemetry::default().present_params(), 0));
+                if startup.can_present()
+                    && startup.ring.is_none()
+                    && awaiting_resume_frame.is_some_and(|before| presented > before)
+                {
+                    awaiting_resume_frame = None;
+                    config.logger.log(Level::Info, "[preview] first frame committed after surface recreation");
+                }
                 let control = control.clone();
                 let telemetry = telemetry.clone();
                 tokio::spawn(async move {
@@ -2523,6 +2729,9 @@ async fn session_body(
                 }
             }
             reason = control.wait_closed() => {
+                return Ok(Exit::Disconnected(reason));
+            }
+            reason = lease.socket.wait_closed() => {
                 return Ok(Exit::Disconnected(reason));
             }
         }
@@ -3239,6 +3448,180 @@ mod tests {
         .unwrap();
         params.layout.layout_preset = preset;
         params
+    }
+
+    #[test]
+    fn resume_retries_until_scene_and_ring_are_ready() {
+        let mut startup = SurfaceStartup::start(true, true);
+        let failed_at = tokio::time::Instant::now();
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.unwrap() >= failed_at + SURFACE_RETRY_DELAY);
+        assert!(startup.ring_request().is_none());
+
+        startup.scene_result(StartupScene::Ready, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.is_none());
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
+
+        startup.ring_result(RingOpen::Failed);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
+
+        startup.ring_result(RingOpen::Waiting);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
+        startup.ring_result(RingOpen::Failed);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
+
+        startup.ring_result(RingOpen::Ready);
+        assert!(startup.ring_request().is_none());
+    }
+
+    #[test]
+    fn a_superseded_startup_scene_retries_while_the_cpu_ring_shows_the_session() {
+        let mut startup = SurfaceStartup::start(true, true);
+        assert!(!startup.can_present());
+        assert!(startup.ring_request().is_none());
+
+        let refused_at = tokio::time::Instant::now();
+        let retry_delay = Duration::from_secs(1);
+        startup.scene_result(StartupScene::SessionOwned, retry_delay);
+        assert!(
+            startup.can_present(),
+            "native presentation must stay live while a session owns the scene"
+        );
+        let scene_due = startup
+            .scene_due
+            .expect("the refused scene will be retried");
+        assert!(scene_due >= refused_at + retry_delay);
+        let (RingRequest::Open, open_due) = startup.ring_request().unwrap() else {
+            panic!("the recording's ring should open");
+        };
+        assert!(open_due <= refused_at);
+
+        startup.ring_result(RingOpen::Waiting);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Status, _))
+        ));
+        assert_eq!(startup.scene_due, Some(scene_due));
+
+        startup.ring_result(RingOpen::Ready);
+        assert!(startup.ring_request().is_none());
+        assert_eq!(startup.scene_due, Some(scene_due));
+
+        // A real commit failure closes the presentation gate again.
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(!startup.can_present());
+        assert!(startup.scene_due.is_some());
+
+        startup.scene_result(StartupScene::Ready, Duration::ZERO);
+        assert!(startup.can_present());
+        assert!(startup.scene_due.is_none());
+    }
+
+    /// #3016 follow-up: a recreated surface whose scene commit keeps failing
+    /// (not superseded) still presents once the hold's deadline passes, on
+    /// every platform, and says so once.
+    #[test]
+    fn a_scene_commit_that_keeps_failing_still_presents_after_the_hold_deadline() {
+        assert!(STARTUP_SCENE_HOLD_LIMIT >= Duration::from_secs(1));
+        assert!(STARTUP_SCENE_HOLD_LIMIT <= Duration::from_secs(2));
+
+        let created_at = tokio::time::Instant::now();
+        let mut startup = SurfaceStartup::start(true, true);
+        let deadline = startup.hold_deadline().expect("a pending scene holds");
+        assert!(deadline >= created_at + STARTUP_SCENE_HOLD_LIMIT);
+
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(!startup.can_present());
+        assert!(startup.ring_request().is_none());
+        assert!(
+            !startup.lapse_hold(deadline - Duration::from_millis(1)),
+            "the hold keeps frames back until its deadline"
+        );
+        assert!(!startup.can_present());
+
+        assert!(
+            startup.lapse_hold(deadline),
+            "the hold ends at its deadline"
+        );
+        assert!(startup.can_present());
+        assert!(
+            matches!(startup.ring_request(), Some((RingRequest::Open, _))),
+            "the ring opens once the hold ends"
+        );
+        assert!(startup.hold_deadline().is_none());
+        assert!(
+            !startup.lapse_hold(deadline + Duration::from_secs(5)),
+            "the hold ends (and is logged) once"
+        );
+
+        // The commit keeps retrying, and keeps failing: frames still present.
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.can_present());
+        assert!(startup.scene_due.is_some(), "the scene is still retried");
+
+        // A scene that commits later ends the retries.
+        startup.scene_result(StartupScene::Ready, Duration::ZERO);
+        assert!(startup.can_present());
+        assert!(startup.scene_due.is_none());
+    }
+
+    #[test]
+    fn a_surface_created_without_a_pending_scene_never_holds() {
+        let startup = SurfaceStartup::start(false, true);
+        assert!(startup.can_present());
+        assert!(startup.hold_deadline().is_none());
+        assert!(SurfaceStartup::default().hold_deadline().is_none());
+    }
+
+    #[test]
+    fn explicit_scene_retry_resolves_startup_only_for_current_request() {
+        use videorc_protocol::LayoutPreset::{ScreenCamera, ScreenOnly};
+
+        let first = scene(ScreenOnly);
+        let newer = scene(ScreenCamera);
+
+        let mut startup = SurfaceStartup::start(true, true);
+        startup.scene_result(StartupScene::Failed, SURFACE_RETRY_DELAY);
+        assert!(startup.scene_due.is_some());
+
+        // If the Studio changed the scene while CommitScene was in flight,
+        // startup stays pending for the newer scene.
+        assert!(!startup.complete_scene_if_current(&first, Some(&newer)));
+        assert!(startup.scene_due.is_some());
+        assert!(startup.ring_request().is_none());
+
+        // When the explicit retry commits the still-current scene, startup
+        // completes immediately and unblocks both native present and ring open.
+        assert!(startup.complete_scene_if_current(&newer, Some(&newer)));
+        assert!(startup.scene_due.is_none());
+        assert!(!startup.session_owns_scene);
+        assert!(matches!(
+            startup.ring_request(),
+            Some((RingRequest::Open, _))
+        ));
+
+        // Closed lease sockets disconnect instead of scheduling a timed retry;
+        // live-socket RPC errors keep retrying.
+        let closed_err = RpcError::not_connected("preview.cpu.open");
+        assert!(
+            classify_ring_rpc_failure(&closed_err, Some("lease socket closed".into())).as_deref()
+                == Some("lease socket closed")
+        );
+        assert!(classify_ring_rpc_failure(&closed_err, None).is_some());
+        let live_err = RpcError::new("preview.cpu.open", "internal", "temporary");
+        assert_eq!(classify_ring_rpc_failure(&live_err, None), None);
     }
 
     /// #1639, as the renderer's reload effect: a session stops and the

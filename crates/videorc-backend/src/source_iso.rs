@@ -35,12 +35,15 @@ pub const REFUSAL_RECORD_DISABLED: &str = "separate-source-recordings-record-dis
 pub const REFUSAL_MISSING_CAMERA: &str = "separate-source-recordings-missing-camera";
 pub const REFUSAL_MISSING_SCREEN: &str = "separate-source-recordings-missing-screen";
 pub const REFUSAL_DROP_COMBINED: &str = "separate-source-recordings-drop-combined-unsupported";
-/// Release test 146, plan 0001: the ISO writers are VideoToolbox-only, so
-/// the take is refused up front, before any Library row exists.
+/// Release test 146, plan 0001: a platform without an encoded, timestamped
+/// bridge for the ISO writers refuses the take up front, before any Library
+/// row exists.
 pub const REFUSAL_UNSUPPORTED_PLATFORM: &str = "separate-source-recordings-unsupported-platform";
-/// Where Separate source recordings can run: the ISO legs need the
-/// timestamped VideoToolbox MPEG-TS bridge, which only macOS has.
-pub const SEPARATE_SOURCE_RECORDINGS_SUPPORTED: bool = cfg!(target_os = "macos");
+/// Where Separate source recordings can run: the ISO legs need a timestamped
+/// encoded MPEG-TS bridge, VideoToolbox on macOS and Media Foundation on
+/// Windows (#1631). Linux's raw YUV bridge cannot be stream-copied.
+pub const SEPARATE_SOURCE_RECORDINGS_SUPPORTED: bool =
+    cfg!(any(target_os = "macos", target_os = "windows"));
 /// Health code when a session asked for ISO legs but the capture path cannot
 /// carry them (legacy FFmpeg capture, raw YUV bridge, Windows D3D11 pump).
 pub const HEALTH_UNAVAILABLE: &str = "separate-source-recordings-unavailable";
@@ -221,7 +224,7 @@ fn validate_separate_source_recordings_on(
     }
     if !platform_supported {
         bail!(
-            "{REFUSAL_UNSUPPORTED_PLATFORM}: Separate source recordings work on Mac only for now. Turn them off in Output to record."
+            "{REFUSAL_UNSUPPORTED_PLATFORM}: Separate source recordings work on Mac and Windows only for now. Turn them off in Output to record."
         );
     }
     if !params.output.record_enabled {
@@ -353,7 +356,7 @@ pub async fn arm_camera_format(
         .and_then(|source| source.source_key())
         .is_some_and(|key| key.id == selected);
     let live = running
-        || crate::preview_camera::start_preview_camera(
+        || crate::preview_camera::start_preview_camera_and_wait(
             state.clone(),
             crate::protocol::PreviewCameraStartParams {
                 sources: params.sources.clone(),
@@ -521,7 +524,9 @@ pub(crate) fn iso_muxer_ffmpeg_args(
         fps,
         crate::recording::ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
     )
-    .context("Separate source recordings need an encoded VideoToolbox bridge")?;
+    .context(
+        "Separate source recordings need an encoded VideoToolbox or Media Foundation bridge",
+    )?;
     args.extend([
         "-map".to_string(),
         format!("{video_input_index}:v:0"),
@@ -722,6 +727,10 @@ pub struct SourceIsoStartParams<'a> {
     pub frame_stores: CompositorSourceIsoFrameStores,
     pub video_epoch: Arc<std::sync::OnceLock<Instant>>,
     pub bitrate_kbps: u32,
+    /// The Media Foundation input topology Combined's hardware probe settled
+    /// on (plan 065 B2: some Intel Quick Sync encoders pass only with
+    /// SystemMemory). Every ISO leg opens its own MFT and takes the same one.
+    pub(crate) input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology,
     pub track_shift_ms: i32,
     pub keep_original_media: bool,
     pub start_barrier: Option<Arc<crate::encoder_bridge::RecordingStartBarrier>>,
@@ -788,6 +797,7 @@ pub fn start_source_iso_writers(
         frame_stores,
         video_epoch,
         bitrate_kbps,
+        input_topology,
         track_shift_ms,
         keep_original_media,
         start_barrier,
@@ -1012,7 +1022,7 @@ pub fn start_source_iso_writers(
                 None,
                 video_output,
                 Some(role_video.bitrate_kbps),
-                Default::default(),
+                input_topology,
                 false,
                 diagnostics_context,
                 video_epoch.clone(),
@@ -1075,6 +1085,20 @@ impl SourceIsoRuntime {
     /// (async) follows in `abort`.
     fn abort_sync(&mut self) {
         for writer in self.writers.iter_mut() {
+            // A writer that failed before the shared start barrier returns
+            // without a reply anyone reads; name it so a stalled start says
+            // which file broke it (#1631).
+            if let Some(failure) = writer
+                .bridge
+                .as_ref()
+                .and_then(EncoderBridgeRecordingSession::terminal_failure)
+            {
+                tracing::warn!(
+                    role = writer.role.as_str(),
+                    failure = %failure,
+                    "separate source writer failed before the take committed"
+                );
+            }
             if let Some(child) = writer.child.as_mut() {
                 let _ = child.start_kill();
             }
@@ -2173,6 +2197,7 @@ mod tests {
                     },
                     video_epoch: Arc::new(Default::default()),
                     bitrate_kbps: 8000,
+                    input_topology: Default::default(),
                     track_shift_ms: 0,
                     keep_original_media: true,
                     start_barrier: None,
@@ -2514,7 +2539,7 @@ mod tests {
         assert!(validate_separate_source_recordings_on(&off, false).is_ok());
         assert_eq!(
             SEPARATE_SOURCE_RECORDINGS_SUPPORTED,
-            cfg!(target_os = "macos")
+            cfg!(any(target_os = "macos", target_os = "windows"))
         );
     }
 
@@ -2823,7 +2848,7 @@ mod tests {
         )
         .expect_err("raw YUV cannot be stream-copied");
         assert!(
-            format!("{error:#}").contains("encoded VideoToolbox"),
+            format!("{error:#}").contains("encoded VideoToolbox or Media Foundation"),
             "{error:#}"
         );
     }
