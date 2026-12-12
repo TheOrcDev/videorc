@@ -448,6 +448,29 @@ impl SidekickPane {
                 .unwrap_or_default();
                 self.seed_reconnect_platforms = vec!["twitch".to_string()];
             }
+            // A command waiting for a yes (P995): "highlight", "remember" or
+            // "act", in place of the chooser.
+            if let Some(kind) = cfg
+                .get("confirmCommand")
+                .and_then(serde_json::Value::as_str)
+            {
+                self.state.command = serde_json::from_value::<CohostCommand>(json!({
+                    "id": "seed-cmd-2",
+                    "heard": "show the comment from coders",
+                    "kind": kind,
+                    "status": "confirm",
+                    "message": "Show coders_x's comment?",
+                    "target": {
+                        "messageId": "seed-msg-1",
+                        "platform": "twitch",
+                        "authorName": "coders_x",
+                        "excerpt": "How do you structure GPUI panes?"
+                    },
+                    "at": now_iso,
+                    "expiresAt": expires
+                }))
+                .ok();
+            }
             if cfg.get("triage").and_then(serde_json::Value::as_bool) == Some(true) {
                 self.state.questions = vec![CohostQuestion {
                     id: "seed-q-1".to_string(),

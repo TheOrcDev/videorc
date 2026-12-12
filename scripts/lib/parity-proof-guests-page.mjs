@@ -1,4 +1,4 @@
-// Windows parity proof for the Guests page (docs/gpui/parity.md P896-P901, P906-P916, P918-P927, P930, P931, P939):
+// Windows parity proof for the Guests page (docs/gpui/parity.md P896-P901, P905-P916, P918-P931, P939):
 // the Room section (its row, counts, Open and Close the room with its question, what the room sends, the room's
 // message, the locks), the Invite link (field, Copy, New link with its question, the door switch, the consent line, the
 // limits) and Who's here (full, empty, the groups, a join request, each person's connection, badges, mic and screen
@@ -13,7 +13,8 @@
 // `cloud.state` events the backend proxy pushes (`--mitm`), each the gallery's room with one thing changed. A running
 // session is a pushed `recording.status`. Every question and menu is opened and cancelled: nobody is let in, declined,
 // muted, renamed, removed or banned, no link is made or copied, the door is not touched and View Premium is never
-// pressed. Nothing plays.
+// pressed. Ban Ada and Let Grace unmute are pressed once each for their toasts, against a proxy answer to
+// `cloud.guest.act` (the synthetic room again), so the backend never acts. Nothing plays.
 
 import { push, room } from './parity-proof-show-stage.mjs'
 
@@ -61,6 +62,28 @@ const LOCKED = (() => {
   return r
 })()
 
+// A paid plan whose cloud isn't on yet: the rollout's lock, with no View Premium.
+const CLOUD_NOT_YET = (() => {
+  const r = room()
+  r.entitled = false
+  r.plan = 'premium'
+  r.allowance = { enabled: true, talkShows: true }
+  r.room.phase = 'closed'
+  return r
+})()
+// Entitled, but the allowance has no talk shows yet and the room is closed: the Guests page leaves the sidebar, and the
+// page itself (opened directly) shows the rollout's lock.
+const NO_TALK_SHOWS = (() => {
+  const r = room()
+  r.entitled = true
+  r.plan = 'premium'
+  r.allowance = { enabled: true, talkShows: false }
+  r.room.phase = 'closed'
+  return r
+})()
+const NO_VIEW_PREMIUM = { check: { lacks: [{ role: 'button', label: 'View Premium' }] } }
+const SIDEBAR_GUESTS = { role: 'button', label: 'Guests' }
+
 const NOW = '2026-12-11T10:00:00.000Z'
 const RECORDING = {
   event: 'recording.status',
@@ -69,7 +92,13 @@ const RECORDING = {
 }
 const IDLE = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
 const MORE_ADA = { click: { name: 'More for Ada', role: 'button' }, wait: 700 }
+// Ban and Unmute pressed for real, answered by the proxy with the same synthetic room (`cloud.guest.act`), so nobody is
+// banned or unmuted: the page shows its toast.
+const GUEST_ACT_FAKE = { mitm: { 'cloud.guest.act': { ok: true, payload: room() } } }
+const MITM_CLEAR = { mitmClear: true }
 
+const OFFLINE = (offline) => ({ cmd: ['guests-page-offline', { offline }], wait: 600 })
+const OFFLINE_LINE = 'Videorc is reconnecting. These controls come back in a moment.'
 const state = (id, steps, close = [], fin = []) => ({
   id,
   open: GUESTS,
@@ -111,6 +140,32 @@ export const SCENARIOS = [
     CANCEL,
     CANCEL
   ),
+  // P928: Ban Ada confirmed, then the new-link toast.
+  state(
+    'gp-ban-done',
+    [
+      seed('open'),
+      GUEST_ACT_FAKE,
+      MORE_ADA,
+      { click: { name: 'Ban…', role: 'menu-item' }, wait: 800 },
+      { click: { name: 'Ban Ada', role: 'button' }, wait: 1000 },
+      HAS('New link. Share it again with your guests.')
+    ],
+    [],
+    [MITM_CLEAR]
+  ),
+  // P929: Let Grace unmute, then its toast.
+  state(
+    'gp-unmute-done',
+    [
+      seed('open'),
+      GUEST_ACT_FAKE,
+      { click: { name: 'Let Grace unmute', role: 'button' }, wait: 1000 },
+      HAS('Grace can talk again once they unmute.')
+    ],
+    [],
+    [MITM_CLEAR]
+  ),
   // P931: Close the room asks first.
   state(
     'gp-close-question',
@@ -126,8 +181,31 @@ export const SCENARIOS = [
   state('gp-closed', [seed('closed')]),
   // P896: no plan (Talk shows with guests come with Videorc Premium.), with View Premium; the room closed.
   state('gp-locked', [seed('closed'), ...push(LOCKED)]),
+  // P938: a paid plan whose cloud isn't on yet; no upsell.
+  state('gp-locked-cloud', [seed('closed'), ...push(CLOUD_NOT_YET), NO_VIEW_PREMIUM]),
+  // P938: no talk shows in the allowance yet; no upsell.
+  state('gp-locked-rollout', [seed('closed'), ...push(NO_TALK_SHOWS), NO_VIEW_PREMIUM]),
+  // P937: the Guests row shows with talk shows in the allowance, and leaves the sidebar without them (room closed).
+  state('gp-visible', [seed('closed'), ...push(LOCKED), { check: { has: [SIDEBAR_GUESTS] } }]),
+  {
+    id: 'gp-hidden',
+    open: { tab: 'studio' },
+    steps: [seed('closed'), ...push(NO_TALK_SHOWS), { check: { lacks: [SIDEBAR_GUESTS] } }],
+    finally: [UNSEED]
+  },
   // P939: recording holds a closed room.
-  state('gp-session', [seed('closed'), RECORDING], [], [IDLE])
+  state('gp-session', [seed('closed'), RECORDING], [], [IDLE]),
+  // P896: the engine reconnecting (the debug `guests-page-offline`, over a connected one) locks the room's controls.
+  state(
+    'gp-offline',
+    [
+      seed('closed'),
+      OFFLINE(true),
+      { check: { disabled: [{ role: 'button', label: 'Open the room' }] } }
+    ],
+    [OFFLINE(false), { check: { lacks: [OFFLINE_LINE] } }],
+    [OFFLINE(false)]
+  )
 ]
 
 const control = (row, title, states, label, role) => ({
@@ -167,6 +245,32 @@ export const ROWS = [
     '^Talk shows with guests come with Videorc Premium\\.$'
   ),
   control('P896', 'Its "View Premium"', ['gp-locked'], '^View Premium$', 'button'),
+  text(
+    'P938',
+    'The cloud-not-yet lock',
+    ['gp-locked-cloud'],
+    "^Videorc Cloud isn't on for your account yet\\.$"
+  ),
+  text(
+    'P938',
+    'The talk-shows-not-yet lock',
+    ['gp-locked-rollout'],
+    "^Talk shows aren't on for your account yet\\.$"
+  ),
+  control('P937', '"Guests" in the sidebar (talk shows on)', ['gp-visible'], '^Guests$', 'button'),
+  control(
+    'P937',
+    'The sidebar without "Guests" (no talk shows)',
+    ['gp-hidden'],
+    '^Studio$',
+    'button'
+  ),
+  text(
+    'P896',
+    'The offline lock',
+    ['gp-offline'],
+    '^Videorc is reconnecting\\. These controls come back in a moment\\.$'
+  ),
   text(
     'P896',
     'The session lock',
@@ -213,6 +317,24 @@ export const ROWS = [
   control('P926', 'Its "Name"', ['gp-rename'], '^Name$', 'text-input'),
   text('P927', 'Dialog "Remove Ada?"', ['gp-remove'], '^Remove Ada\\?$'),
   text('P928', 'Dialog "Ban Ada?"', ['gp-ban'], '^Ban Ada\\?$'),
+  text(
+    'P928',
+    'Toast "New link. Share it again…"',
+    ['gp-ban-done'],
+    '^New link\\. Share it again with your guests\\.$'
+  ),
+  text('P929', 'Unmute toast', ['gp-unmute-done'], '^Grace can talk again once they unmute\\.$'),
+  // P905: before the room opens, Copy and New link are off and say why to a screen reader.
+  {
+    ...text('P905', 'Copy: "Open the room first."', ['gp-closed'], '^Copy$', 'button'),
+    description: '^Open the room first\\.$',
+    disabled: true
+  },
+  {
+    ...text('P905', 'New link: "Open the room first."', ['gp-closed'], '^New link$', 'button'),
+    description: '^Open the room first\\.$',
+    disabled: true
+  },
   control('P930', '"Close the room"', OPEN, '^Close the room$', 'button'),
   text('P931', 'Dialog "Close the room?"', ['gp-close-question'], '^Close the room\\?$'),
   text(

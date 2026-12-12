@@ -260,6 +260,24 @@ impl ShellSmoke for ShellWindows {
             .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())?
     }
 
+    #[cfg(debug_assertions)]
+    fn sounds_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String> {
+        self.main
+            .update(cx, |shell, _, cx| {
+                shell.smoke_sounds_page_offline(offline, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())
+    }
+
+    #[cfg(debug_assertions)]
+    fn guests_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String> {
+        self.main
+            .update(cx, |shell, _, cx| {
+                shell.smoke_guests_page_offline(offline, cx)
+            })
+            .map_err(|_| super::MAIN_WINDOW_NOT_READY.to_string())
+    }
+
     fn main_window_state(&self, cx: &mut App) -> Result<Value, String> {
         self.main
             .update(cx, |shell, window, cx| {

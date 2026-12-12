@@ -1,6 +1,7 @@
-// Windows parity proof for Output → Local recording (docs/gpui/parity.md P651, P652, P654-P659): the session lock,
-// "Save a local recording", the preset select and its line, the performance check line and its button, the plan's lock
-// and the 4K warning, the Resolution buttons, and the Width, Height, FPS and Bitrate inputs with a refused value.
+// Windows parity proof for Output → Local recording (docs/gpui/parity.md P651, P652, P654-P659, P1432): the session
+// lock, "Save a local recording", the preset select and its line, the performance check line and its button, the
+// plan's lock and the 4K warning, the Resolution buttons, the Width, Height, FPS and Bitrate inputs with a refused
+// value, and the Fallback video encoder select (opened, nothing chosen).
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area output-local \
 //     --scenarios scripts/lib/parity-proof-output-local.mjs --rows scripts/lib/parity-proof-output-local.mjs
@@ -42,12 +43,13 @@ const RECORDING = {
 }
 const IDLE = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
 // A landscape width under its height: the input refuses it and says the rule.
+// Typed as a person types it: the field selected, 720 typed, Enter.
+const WIDTH = { name: 'Width', role: 'text-input' }
 const REFUSED_WIDTH = [
-  { cmd: ['ui-focus', { label: 'Width', role: 'text-input' }], wait: 300 },
-  { cmd: ['ui-set-value', { label: 'Width', role: 'text-input', value: '720' }], wait: 400 },
-  { key: 'Enter', wait: 600 },
-  // Leaving the field commits too (Blur), should the Enter not reach the input.
-  { key: 'Tab', wait: 900 }
+  { type: { selector: WIDTH, text: '0' }, wait: 200 },
+  { key: 'a', mods: ['cmd'], wait: 200 },
+  { type: { selector: WIDTH, text: '720' }, wait: 300 },
+  { key: 'Enter', wait: 900 }
 ]
 
 const state = (id, steps, close = [], fin = []) => ({
@@ -71,6 +73,24 @@ export const SCENARIOS = [
   state(
     'out-refused',
     [RESTORE, ...REFUSED_WIDTH],
+    [RESTORE],
+    [{ key: 'Escape', wait: 300 }, RESTORE]
+  ),
+  // P1432: the fallback encoder's select, opened and closed (nothing chosen).
+  state(
+    'out-encoder-open',
+    [
+      RESTORE,
+      { click: { name: 'Fallback video encoder', role: 'combo-box' }, wait: 700 },
+      { check: { has: ['Intel Quick Sync'], timeoutMs: 4000 } }
+    ],
+    [{ key: 'Escape', wait: 300 }],
+    [{ key: 'Escape', wait: 300 }]
+  ),
+  // P659: the refusal stays once the field is left (Electron keeps it until the next edit); the field shows the setting.
+  state(
+    'out-refused-left',
+    [RESTORE, ...REFUSED_WIDTH, { key: 'Tab', wait: 900 }],
     [RESTORE],
     [{ key: 'Escape', wait: 300 }, RESTORE]
   )
@@ -137,7 +157,19 @@ export const ROWS = [
   text(
     'P659',
     'A refused width says the rule',
-    ['out-refused'],
+    ['out-refused', 'out-refused-left'],
     '^A landscape scene needs a width at least as large as the height\\.$'
-  )
+  ),
+  text('P1432', 'Label "Fallback video encoder"', DEFAULT, '^Fallback video encoder$', 'label'),
+  text('P1432', 'The "Beta" badge', DEFAULT, '^Beta$', 'label'),
+  text(
+    'P1432',
+    'Its description',
+    DEFAULT,
+    "^Used only when this PC's hardware encoder can't start\\."
+  ),
+  control('P1432', 'The select', DEFAULT, '^Fallback video encoder$', 'combo-box'),
+  text('P1432', '"Automatic"', ['out-encoder-open'], '^Automatic$'),
+  text('P1432', '"Intel Quick Sync"', ['out-encoder-open'], '^Intel Quick Sync$'),
+  text('P1432', '"Software only"', ['out-encoder-open'], '^Software only$')
 ]

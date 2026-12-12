@@ -311,6 +311,9 @@ pub struct FirstRunScreen {
     sign_ins: SetupSignIns,
     /// Authorize X Live…'s request is out: a second click waits for it.
     x_live_pending: bool,
+    /// The smokes' `open-tab {dialog: "first-run", offline: true}`: draw
+    /// setup as if the engine were reconnecting, over a connected backend.
+    smoke_offline: bool,
     /// P1485: YouTube's consent, asked before its sign-in.
     youtube_consent: DialogHandle,
     youtube_consent_accepted: bool,
@@ -417,6 +420,7 @@ impl FirstRunScreen {
             focused_step: None,
             sign_ins: SetupSignIns::default(),
             x_live_pending: false,
+            smoke_offline: false,
             youtube_consent: DialogHandle::new(false),
             youtube_consent_accepted: false,
         };
@@ -664,11 +668,23 @@ impl FirstRunScreen {
         self.opened_at = Some(Instant::now());
         self.samples.clear();
         self.studio.set_clips_first_run_setup_open(true);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            true,
+        );
         self.prepare_poster(cx);
         // A setup already open keeps its moving picture.
         if !was_open {
             self.reset_backdrop();
         }
+        cx.notify();
+    }
+
+    /// The smokes' `open-tab {offline}`: setup drawn offline (the
+    /// reconnecting alert, its controls off) while the backend stays
+    /// connected.
+    pub(crate) fn smoke_set_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.smoke_offline = offline;
         cx.notify();
     }
 
@@ -688,6 +704,10 @@ impl FirstRunScreen {
         self.opened_at = Some(Instant::now());
         self.samples.clear();
         self.studio.set_clips_first_run_setup_open(true);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            true,
+        );
         if self.startup.is_none() {
             let store = BufStore::from_studio(&self.studio);
             self.startup = Some(fr::FirstRunStartup::new(&store));
@@ -988,6 +1008,10 @@ impl FirstRunScreen {
         // The shader stops with setup.
         self.reset_backdrop();
         self.studio.set_clips_first_run_setup_open(false);
+        self.studio.set_microphone_meter_shown(
+            videorc_app_core::studio::warm_microphone::MeterPage::Setup,
+            false,
+        );
         self.persist_complete(leave.completion);
         if let Some(page) = leave.open_page {
             cx.emit(OpenPage(page));
@@ -1591,7 +1615,7 @@ impl Render for FirstRunScreen {
         let noun = device_noun(platform);
         let snapshot = self.studio.snapshot();
         let locked = fr::replay_locked(&snapshot.session.status);
-        let offline = !self.studio.is_connected();
+        let offline = !self.studio.is_connected() || self.smoke_offline;
         let grants_ready = self.grants_ready();
 
         // The top line: where setup is, and the way out of it.

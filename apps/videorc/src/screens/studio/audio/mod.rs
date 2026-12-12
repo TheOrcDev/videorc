@@ -10,8 +10,8 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
     SharedString, Window, actions, div, prelude::*, px,
 };
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
-use videorc_app_core::StudioSnapshot;
 use videorc_app_core::settings_page::SettingsTab;
 use videorc_app_core::studio::StudioBackend;
 use videorc_app_core::studio::audio_levels::MicLevels;
@@ -26,6 +26,8 @@ use videorc_app_core::studio::audio_section::{
 use videorc_app_core::studio::cloud::CloudState;
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::source_selection::{PICKER_NONE_VALUE, PickerView, SourceKind};
+use videorc_app_core::studio::takeover_mute::ACTIVE_CHANGED_EVENT;
+use videorc_app_core::{BackendEvent, StudioSnapshot};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -88,6 +90,8 @@ pub struct AudioSection {
     mic_focus: FocusHandle,
     /// Focus target for the System audio channel strip (P218).
     sys_focus: FocusHandle,
+    /// The microphone picker's trigger, where "Open Audio" lands (P219).
+    mic_picker_focus: FocusHandle,
 }
 
 impl EventEmitter<OpenPage> for AudioSection {}
@@ -177,6 +181,7 @@ impl AudioSection {
             settling: false,
             mic_focus: cx.focus_handle(),
             sys_focus: cx.focus_handle(),
+            mic_picker_focus: cx.focus_handle(),
         };
 
         cx.spawn(async move |this, cx| {
@@ -227,8 +232,51 @@ impl AudioSection {
         })
         .detach();
 
+        // P206: a takeover that goes on air or ends while the Studio is open,
+        // as it is heard (Electron's `activeScreen`); the read above covers
+        // only a launch and a reconnect.
+        let mut events = studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let active = match events.recv().await {
+                    Ok(event) => match takeover_news(&event) {
+                        TakeoverNews::Active(active) => Some(active),
+                        TakeoverNews::Reread => None,
+                        TakeoverNews::Ignore => continue,
+                    },
+                    // Some news was missed: read the takeover again.
+                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Closed) => break,
+                };
+                let alive = this.update(cx, |section, cx| match active {
+                    Some(active) => section.set_takeover_active(active, cx),
+                    None => section.refresh_takeover(cx),
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         section.refresh_takeover(cx);
         section
+    }
+
+    /// Where "Open Audio" lands: the microphone picker, never the mute in
+    /// the strip's header (`data-section-focus-control`, P219).
+    pub fn open_audio_focus(&self) -> FocusHandle {
+        self.mic_picker_focus.clone()
+    }
+
+    fn set_takeover_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.takeover_active == active {
+            return;
+        }
+        self.takeover_active = active;
+        let snapshot = self.studio.watch().borrow().clone();
+        let levels = self.studio.mic_levels().borrow().clone();
+        self.apply_snapshot(&snapshot, &levels, cx);
     }
 
     fn inputs(&self) -> AudioInputs {
@@ -326,13 +374,7 @@ impl AudioSection {
                 return;
             };
             this.update(cx, |section, cx| {
-                let active = matches!(answer, Ok(Some(_)));
-                if section.takeover_active != active {
-                    section.takeover_active = active;
-                    let snapshot = section.studio.watch().borrow().clone();
-                    let levels = section.studio.mic_levels().borrow().clone();
-                    section.apply_snapshot(&snapshot, &levels, cx);
-                }
+                section.set_takeover_active(matches!(answer, Ok(Some(_))), cx);
             })
             .ok();
         })
@@ -619,6 +661,7 @@ impl AudioSection {
         let entity = cx.entity();
         let mut body = source_body("studio-microphone").child(
             fill_select("studio-mic-picker", &mic.picker, disabled)
+                .track_focus(&self.mic_picker_focus)
                 // P204: the picker's own name is the field's (`DevicePicker label="Microphone"`); its words are the
                 // selected device, which is not a name.
                 .accessibility_label("Microphone")
@@ -834,6 +877,65 @@ impl Render for AudioSection {
             channels.child(list).into_any_element()
         };
         PanelSection::new(STUDIO_AUDIO_FOCUS).child(body)
+    }
+}
+
+/// What a backend event means for the takeover the Audio strip follows (P206).
+#[derive(Debug, PartialEq, Eq)]
+enum TakeoverNews {
+    /// `screens.active.changed`: a takeover went on air (`true`) or ended.
+    Active(bool),
+    /// Events were missed (the backend's or this client's queue lagged): the
+    /// change may be among them, so read the takeover again.
+    Reread,
+    Ignore,
+}
+
+fn takeover_news(event: &BackendEvent) -> TakeoverNews {
+    match event {
+        BackendEvent::Untyped { event, payload } if event == ACTIVE_CHANGED_EVENT => {
+            TakeoverNews::Active(!payload.is_null())
+        }
+        BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. } => TakeoverNews::Reread,
+        _ => TakeoverNews::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod takeover_news_tests {
+    use super::*;
+    use videorc_app_core::client::EventsLagged;
+
+    #[test]
+    fn lag_events_read_the_takeover_again() {
+        let lagged = BackendEvent::EventsLagged(EventsLagged {
+            skipped: 3,
+            occurred_at: "2026-12-12T00:00:00Z".into(),
+        });
+        assert_eq!(takeover_news(&lagged), TakeoverNews::Reread);
+        assert_eq!(
+            takeover_news(&BackendEvent::ClientLagged { skipped: 2 }),
+            TakeoverNews::Reread
+        );
+    }
+
+    #[test]
+    fn the_active_change_sets_the_takeover_and_other_news_is_ignored() {
+        let on = BackendEvent::Untyped {
+            event: ACTIVE_CHANGED_EVENT.into(),
+            payload: serde_json::json!({ "id": "brb" }),
+        };
+        assert_eq!(takeover_news(&on), TakeoverNews::Active(true));
+        let off = BackendEvent::Untyped {
+            event: ACTIVE_CHANGED_EVENT.into(),
+            payload: serde_json::Value::Null,
+        };
+        assert_eq!(takeover_news(&off), TakeoverNews::Active(false));
+        let other = BackendEvent::Untyped {
+            event: "screens.list.changed".into(),
+            payload: serde_json::Value::Null,
+        };
+        assert_eq!(takeover_news(&other), TakeoverNews::Ignore);
     }
 }
 

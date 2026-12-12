@@ -533,18 +533,22 @@ export function fieldsProblem(actual, expected, path = '') {
  * Why a tree does not show what a `check` step asks, or null: `has` names that must be in it, `lacks` names that must
  * not (a name, or `{ role, label }`), `focused` the focused stop (`role label`, as a Tab walk names it).
  */
-export function treeProblem(tree, { has = [], lacks = [], focused } = {}) {
+export function treeProblem(
+  tree,
+  { has = [], lacks = [], enabled = [], disabled = [], focused } = {}
+) {
   const nodes = collectNodes(tree)
   // A name, `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog), or
   // `{ id }` for a node the app names by id (a control whose words change with the state).
-  const shows = (want) =>
-    nodes.some((node) =>
+  const matches = (want) =>
+    nodes.filter((node) =>
       typeof want === 'string'
         ? node.label === want
         : want.id !== undefined
           ? node.id === want.id
           : node.label === want.label && node.role === want.role
     )
+  const shows = (want) => matches(want).length > 0
   const named = (want) =>
     typeof want === 'string'
       ? want
@@ -555,6 +559,21 @@ export function treeProblem(tree, { has = [], lacks = [], focused } = {}) {
   if (missing !== undefined) return `"${named(missing)}" is not in the tree`
   const present = lacks.find((want) => shows(want))
   if (present !== undefined) return `"${named(present)}" is still in the tree`
+  // `enabled` / `disabled`: the node is in the tree and takes (or refuses) a press, such as the soundboard's "Stop all",
+  // enabled exactly while a sound plays.
+  for (const [wants, on] of [
+    [enabled, true],
+    [disabled, false]
+  ]) {
+    const wrong = wants.find((want) => {
+      const found = matches(want)
+      return found.length === 0 || found.some((node) => node.enabled !== on)
+    })
+    if (wrong !== undefined)
+      return matches(wrong).length === 0
+        ? `"${named(wrong)}" is not in the tree`
+        : `"${named(wrong)}" is ${on ? 'disabled' : 'enabled'}`
+  }
   if (focused !== undefined && focusedStop(tree) !== focused)
     return `the focus is on ${focusedStop(tree)}, wanted ${focused}`
   return null

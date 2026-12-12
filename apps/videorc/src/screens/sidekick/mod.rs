@@ -222,7 +222,7 @@ pub(crate) fn field_text_xs(
             div()
                 .type_scale(text::META)
                 .text_color(hsla(t.muted_foreground))
-                .child(description),
+                .child(videorc_kit::label::static_text(description)),
         )
 }
 

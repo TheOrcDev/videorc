@@ -594,6 +594,7 @@ impl<B: StudioBackend> Studio<B> {
         overlay_layout: Option<Value>,
         banners: Option<&Value>,
         performance: Option<videorc_protocol::PerformanceCheckState>,
+        partial: Option<crate::livestream::lifecycle::PartialSetup>,
     ) {
         // A fake measurement for the output advice (P833), as the check's
         // `completed` event would leave it.
@@ -610,6 +611,7 @@ impl<B: StudioBackend> Studio<B> {
                 banners: banners
                     .map(crate::livestream::start_notices::shown_banner_switches)
                     .unwrap_or_default(),
+                partial,
                 ..GoLiveState::default()
             };
         });

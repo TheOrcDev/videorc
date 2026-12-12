@@ -106,6 +106,7 @@ const { values } = parseArgs({
     tabwalk: { type: 'boolean', default: false },
     keywalk: { type: 'boolean', default: false },
     camera: { type: 'boolean', default: false },
+    'real-devices': { type: 'boolean', default: false },
     mitm: { type: 'boolean', default: false },
     'max-tabs': { type: 'string', default: '120' },
     'keep-private': { type: 'boolean', default: false },
@@ -145,9 +146,9 @@ const privateStates = new Set([
 ])
 const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
-// `LAUNCH.before`: an async function run once before the proof launch (not the seeding one), answering a function that
-// undoes it; the undo runs on every exit path. A state the app only reads at start that only another process can make
-// (a global key another app holds).
+// `LAUNCH.before({ profileDir })`: an async function run once before the proof launch (not the seeding one), answering a
+// function that undoes it; the undo runs on every exit path. A state the app only reads at start that only another
+// process can make (a global key another app holds), or a file in the run's profile the app reads at start.
 const launchBefore = scenarioModule.LAUNCH?.before ?? null
 let undoBefore = null
 if (launchOverrides && !values.mitm) {
@@ -282,6 +283,9 @@ const place = (name) => {
 }
 const exe = process.platform === 'win32' ? '.exe' : ''
 const bins = { app: place(`Videorc${exe}`), backend: place(`videorc-backend${exe}`) }
+// Connect an agent's bridge beside the app, when the build has one: under `--mitm` the app's backend is Node, so the
+// app looks for the bridge beside itself (`agent_bridge::bundled_dir`).
+if (existsSync(join(buildDir, `videorc-mcp${exe}`))) place(`videorc-mcp${exe}`)
 const stateDir = mkdtempSync(join(tmpdir(), 'parity-proof-'))
 const shotsDir = join(stateDir, 'shots')
 mkdirSync(shotsDir, { recursive: true })
@@ -333,6 +337,9 @@ const launchRaw = (behindMitm = null) =>
       VIDEORC_SMOKE_OUTPUT_DIR: shotsDir,
       VIDEORC_USER_DATA_DIR: join(stateDir, 'profile'),
       VIDEORC_PREMIUM_FEATURES: 'basic',
+      // `--real-devices`: the run opts in to a real camera or microphone (a scenario that needs the owner at one). The
+      // launcher takes the opt-in only from the launch itself, never from the shell.
+      ...(values['real-devices'] ? { VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '1' } : {}),
       ...(values.camera
         ? { VIDEORC_FIXTURE_CAMERA: join(repo, 'scripts', 'fixtures', 'camera-background') }
         : {})
@@ -539,7 +546,7 @@ try {
   } finally {
     await seeding.stop()
   }
-  if (launchBefore) undoBefore = await launchBefore()
+  if (launchBefore) undoBefore = await launchBefore({ profileDir: join(stateDir, 'profile') })
   const app = await launch(values.mitm ? await mitmLaunch() : null)
   const smoke = app.connections['preview-motion-ready']
   const command = async (name, params = {}, timeoutMs = 30_000) => {
@@ -732,8 +739,13 @@ try {
   let currentId = ''
   // The restores armed by the current scenario's steps (`createRestoreTracker`).
   const restores = createRestoreTracker()
+  // The look the current pass runs in (`firstLook` steps run in the first only).
+  let currentLook = looks[0]
   const runSteps = async (steps, { window: windowName } = {}) => {
     for (const step of steps ?? []) {
+      // `firstLook: true` runs the step in the first look only: a step that plays a sound out loud (a pad, a preview)
+      // is heard once a run, not once a look. Its check belongs beside it, also `firstLook`.
+      if (step.firstLook && currentLook !== looks[0]) continue
       // `unless: '<label>'` skips the step when a node with that name is already in the tree (a row that opens itself
       // on one platform and has to be opened on another; clicking an open row would close it).
       if (step.unless) {
@@ -851,11 +863,13 @@ try {
           ...(windowName ? { window: windowName } : {})
         })
       else if (step.key) {
-        if (windowName)
+        // `release: true` lets the key go (a key up): a press alone never does, and a While held pad stops on it.
+        if (windowName || step.release)
           await command('ui-key', {
             key: step.key,
             modifiers: platformModifiers(step.mods ?? []),
-            window: windowName
+            ...(step.release ? { release: true } : {}),
+            ...(windowName ? { window: windowName } : {})
           })
         else await ui.press(step.key, step.mods ? { modifiers: platformModifiers(step.mods) } : {})
       } else if (step.type) {
@@ -870,6 +884,14 @@ try {
               : ui.type(step.type.selector, step.type.text),
           { scroll: scrollViewport(windowName), sleep }
         )
+      } else if (step.run) {
+        // `run: async ({ command, sleep, mitm, profileDir }) => …`: a step whose command needs an answer read at run time (a fixture
+        // tone into the session that is recording, by its id). It throws to fail the state, unless `optional`.
+        try {
+          await step.run({ command, sleep, mitm, profileDir: join(stateDir, 'profile') })
+        } catch (error) {
+          if (!step.optional) throw error
+        }
       } else if (step.cmd) await runCommandStep(step, command)
       else if (step.mitm || step.mitmClear || step.event) {
         if (!mitm) throw new Error('A backend override or event step needs --mitm.')
@@ -988,6 +1010,7 @@ try {
         runWithCleanup(
           async () => {
             for (const look of looks) {
+              currentLook = look
               await command('ui-appearance', lookParams(look))
               await command('open-tab', scenario.open ?? { tab: 'studio' })
               await sleep(1500)
@@ -1000,7 +1023,9 @@ try {
                 await sleep(1200)
                 await runSteps(scenario.windowSteps, { window: currentWindow })
               }
-              await sleep(900)
+              // `settleMs` (900 by default): how long the state settles before its shot and tree. A state whose words
+              // last a moment (a 1.5 s "Copied") sets it low, so the tree is read while they show.
+              await sleep(scenario.settleMs ?? 900)
               await shoot(
                 recordPath(scenario.id, `${scenario.id}-${look}.png`),
                 `${scenario.id}-${look}`

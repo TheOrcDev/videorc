@@ -738,6 +738,20 @@ impl Shell {
                         .update(cx, |studio, cx| studio.open_add_scene(window, cx));
                 }
                 Command::SceneBackground => this.open_scene_background(window, cx),
+                // Plan 215 D4: the Studio's own Edit scene.
+                Command::EditScene => this.open_page(PageId::Layouts, window, cx),
+                Command::DestinationsView(view) => {
+                    let view = *view;
+                    this.open_page(PageId::Live, window, cx);
+                    this.destinations
+                        .update(cx, |destinations, cx| destinations.open_view(view, cx));
+                }
+                Command::ConnectAgent => {
+                    this.open_page(PageId::Settings, window, cx);
+                    this.settings.update(cx, |settings, cx| {
+                        settings.connect_agent_from_palette(window, cx)
+                    });
+                }
                 // ⌘K's Avatar and Sidekick tabs: the page, on that tab.
                 Command::AvatarTab(index) => {
                     let index = *index;
@@ -800,6 +814,13 @@ impl Shell {
             workspace_painted_before_setup: false,
         };
         shell.sync_docked_preview(cx);
+        // The page it opens on hears that it shows, as a switch to it says
+        // (`navigate` only tells a page that changed): the Studio's meter
+        // stood dead after launch until another page was visited.
+        let page = shell.page;
+        shell.studio.update(cx, |studio, cx| {
+            studio.set_active(page == PageId::Studio, cx)
+        });
         shell.arm_clock(cx);
         shell.load_account_face(cx);
         shell
@@ -1076,9 +1097,14 @@ impl Shell {
             None => {}
             Some(SmokeDialog::GoLive) => self.go_live.read(cx).open(),
             Some(SmokeDialog::Palette) => self.toggle_search(window, cx),
-            Some(SmokeDialog::FirstRun { step, goal }) => self
-                .first_run
-                .update(cx, |first_run, cx| first_run.open_first_run(step, goal, cx)),
+            Some(SmokeDialog::FirstRun {
+                step,
+                goal,
+                offline,
+            }) => self.first_run.update(cx, |first_run, cx| {
+                first_run.open_first_run(step, goal, cx);
+                first_run.smoke_set_offline(offline, cx);
+            }),
         }
         self.sync_docked_preview(cx);
         cx.notify();
@@ -1558,7 +1584,23 @@ impl Shell {
                         },
                         "downloaded" => UpdateStatus::Downloaded { version },
                         "error" => UpdateStatus::Error { message },
-                        "unsupported" => UpdateStatus::Unsupported { reason: None },
+                        // `reason`: why (the Windows feed's account page, or
+                        // Linux's version check), else a build that doesn't
+                        // update itself.
+                        "unsupported" => UpdateStatus::Unsupported {
+                            reason: match map.get("reason").and_then(Value::as_str) {
+                                None => None,
+                                Some("windows-feed-unpublished") => Some(
+                                    videorc_app_core::updater::UnsupportedReason::WindowsFeedUnpublished,
+                                ),
+                                Some("linux-version-unknown") => Some(
+                                    videorc_app_core::updater::UnsupportedReason::LinuxVersionUnknown,
+                                ),
+                                Some(other) => {
+                                    return Err(format!("unknown updaterStatus.reason {other:?}"));
+                                }
+                            },
+                        },
                         other => return Err(format!("unknown updaterStatus.kind {other:?}")),
                     })
                 }
@@ -1672,6 +1714,22 @@ impl Shell {
         self.scene.update(cx, |scene, cx| {
             scene.smoke_stage_parity_seed(params, window, cx)
         })
+    }
+
+    /// Debug-only (`studio-soundboard-parity-seed` `pageOffline`): the
+    /// Sounds page reads as offline (P1309).
+    #[cfg(debug_assertions)]
+    pub fn smoke_sounds_page_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.sounds
+            .update(cx, |sounds, cx| sounds.smoke_set_offline(offline, cx));
+    }
+
+    /// Debug-only (`guests-page-offline`): the Guests page as if the engine
+    /// were reconnecting (P896).
+    #[cfg(debug_assertions)]
+    pub fn smoke_guests_page_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.guests
+            .update(cx, |guests, cx| guests.smoke_set_offline(offline, cx));
     }
 
     /// Debug-only parity seed (`studio-room-picker-parity-seed`) for Studio

@@ -1,0 +1,67 @@
+// Windows parity proof for the Sources Screen / window picker (docs/gpui/parity.md P413): searchable, with "None"
+// when a scene may have no screen.
+//
+//   node scripts/parity-proof.mjs --build target/debug --area screen-picker \
+//     --scenarios scripts/lib/parity-proof-screen-picker.mjs \
+//     --rows scripts/lib/parity-proof-screen-picker.mjs --out <records dir>
+//
+// The picker is opened, searched and closed with Escape: nothing is picked. This Windows build lists screens only
+// ("Display 1", "Display 2"), no windows, so there is no Screens / Windows split to show (it needs both, as Electron's
+// `groupByKind`) and no window title is recorded. Silent.
+
+const SOURCES = { tab: 'sources' }
+const OPEN = { click: { name: 'Screen / window', role: 'combo-box' }, wait: 1200 }
+const CLOSE = [{ key: 'Escape', wait: 400 }]
+const SEARCH = (value) => ({ cmd: ['ui-set-value', { role: 'text-input', value }], wait: 600 })
+
+export const SCENARIOS = [
+  {
+    // P413: open, with its search field and None.
+    id: 'picker-open',
+    open: SOURCES,
+    steps: [OPEN, { check: { has: ['None', 'Display 1', 'Display 2'] } }],
+    close: CLOSE,
+    finally: CLOSE
+  },
+  {
+    // P413: the search narrows the list.
+    id: 'picker-search',
+    open: SOURCES,
+    steps: [
+      OPEN,
+      SEARCH('Display 2'),
+      { check: { has: ['Display 2'], lacks: ['Display 1', 'None'] } }
+    ],
+    close: CLOSE,
+    finally: CLOSE
+  }
+]
+
+export const PRIVATE_STATES = Object.freeze([])
+
+export const ROWS = [
+  {
+    row: 'P413',
+    title: '"Screen / window" picker',
+    kind: 'control',
+    states: ['picker-open'],
+    label: '^Screen / window$',
+    role: 'combo-box'
+  },
+  {
+    row: 'P413',
+    title: 'Picker option "None"',
+    kind: 'text',
+    states: ['picker-open'],
+    label: '^None$',
+    role: 'list-box-option'
+  },
+  {
+    row: 'P413',
+    title: 'Search narrows to "Display 2"',
+    kind: 'text',
+    states: ['picker-search'],
+    label: '^Display 2$',
+    role: 'list-box-option'
+  }
+]

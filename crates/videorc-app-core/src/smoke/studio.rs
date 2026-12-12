@@ -224,6 +224,9 @@ pub fn state_json(snapshot: &StudioSnapshot) -> Value {
         // case waits on after each lane).
         "microphoneMuted": snapshot.settings.capture.audio.microphone_muted,
         "lastError": snapshot.last_error,
+        // The standing-by microphone's last answer (`audio.mic.arm`): the idle
+        // meter's feed, so a smoke whose meter never moves can say why.
+        "warmMicrophone": snapshot.warm_microphone,
         // The Clips ring as the Output page reads it, so a smoke whose ring
         // never settles can say why (a block or a wait).
         "clips": {
@@ -2293,6 +2296,10 @@ impl SmokeCommandHandler for StudioSmoke {
                                     ),
                                     None => None,
                                 },
+                                params
+                                    .get("partial")
+                                    .filter(|v| !v.is_null())
+                                    .map(seeded_partial_setup),
                             );
                         }
                         "state" => {}
@@ -2313,7 +2320,11 @@ impl SmokeCommandHandler for StudioSmoke {
                         "session": state_json(&self.studio.snapshot()),
                         "captureConfig": scheduled_selection_json(&self.studio.snapshot().settings.capture_doc) }))
                 }
-                "studio-state" => Ok(state_json(&self.studio.snapshot())),
+                "studio-state" => {
+                    let mut state = state_json(&self.studio.snapshot());
+                    state["warmFollow"] = self.studio.warm_microphone_follow_json();
+                    Ok(state)
+                }
                 "studio-record" => self.record(params).await,
                 "studio-stop" => self.stop(params).await,
                 "studio-capture-configure" => self.capture_configure(params).await,
@@ -2416,6 +2427,50 @@ fn scheduled_state_json(state: &crate::studio::scheduled::ScheduledState) -> Val
     json!({ "events": state.events, "capabilities": state.capabilities,
         "busy": state.pending, "loading": !state.loaded, "refreshing": state.refreshing,
         "error": state.error })
+}
+
+/// `studio-go-live {action: "seed", partial}`: a partial setup as a refused
+/// prepare would leave it (`failures` of `{targetId, platform, label,
+/// message, manualFallback}`, and `readyLabels`), debug builds only.
+#[cfg(debug_assertions)]
+fn seeded_partial_setup(value: &Value) -> crate::livestream::lifecycle::PartialSetup {
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    crate::livestream::lifecycle::PartialSetup {
+        streaming: value.get("streaming").cloned().unwrap_or(Value::Null),
+        failures: value
+            .get("failures")
+            .and_then(Value::as_array)
+            .map(|failures| {
+                failures
+                    .iter()
+                    .map(|failure| crate::livestream::lifecycle::SetupFailure {
+                        target_id: text(failure, "targetId"),
+                        platform: text(failure, "platform"),
+                        label: text(failure, "label"),
+                        message: text(failure, "message"),
+                        manual_fallback: failure.get("manualFallback") == Some(&Value::Bool(true)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ready_labels: value
+            .get("readyLabels")
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]

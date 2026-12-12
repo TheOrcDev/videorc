@@ -40,6 +40,8 @@ export const SCENARIOS = [
   state('ab-error', status({ kind: 'error', message: 'Could not reach the update server.' })),
   // P1431: a build that doesn't update itself: the row's external link.
   state('ab-unsupported', status({ kind: 'unsupported' })),
+  // P1557: a Windows build with no update published for it: the account page link.
+  state('ab-feed-unpublished', status({ kind: 'unsupported', reason: 'windows-feed-unpublished' })),
   // P1429: What's new… opens the changelog dialog.
   state('ab-whats-new', [
     ...status({ kind: 'idle' }),
@@ -90,5 +92,12 @@ export const ROWS = [
   control('P1431', '"Checking…"', ['ab-checking'], '^Checking…$', 'button', { disabled: true }),
   text('P1431', 'The download', ['ab-downloading'], '^Update download$'),
   control('P1431', '"Restart & install"', ['ab-downloaded'], '^Restart & install', 'button'),
-  control('P1431', 'The external link', ['ab-unsupported'], '^Open downloads page$', 'button')
+  control('P1431', 'The external link', ['ab-unsupported'], '^Open downloads page$', 'button'),
+  text(
+    'P1557',
+    'No Windows update published',
+    ['ab-feed-unpublished'],
+    '^No Windows update is published yet\\.'
+  ),
+  control('P1557', '"Open account page"', ['ab-feed-unpublished'], '^Open account page$', 'button')
 ]

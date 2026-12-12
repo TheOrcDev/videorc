@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
 use videorc_app_core::desktop::capture_protection::{self, HideMethod};
+use videorc_app_core::livestream::copy as livestream_copy;
 use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
 use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
+use videorc_app_core::settings_page::agents::copy as agents_copy;
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::studio::audio_section::bound_accelerator;
 use videorc_app_core::studio::camera_background_view::{self, ChoiceId};
@@ -22,6 +24,7 @@ use videorc_app_core::studio::inspector::AgentsState;
 use videorc_app_core::studio::scene_on_stream::{
     SCREEN_PRIVACY_GET_METHOD, screen_hide_accelerator, screen_privacy_action_label,
 };
+use videorc_app_core::studio::scenes_section;
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::studio::virtual_camera::OutputCameraView;
 use videorc_app_core::studio::{
@@ -71,6 +74,15 @@ pub enum Command {
     AddScene,
     /// Background settings (P575): Scene opens on the camera's Background.
     SceneBackground,
+    /// Edit scene (plan 215 D4, P096): the Scene page, which turns its editor
+    /// on as it lands, as the Studio's own Edit scene.
+    EditScene,
+    /// Upcoming events and Discord announcements (P097): Destinations on
+    /// that tab (`openLivestreamView`).
+    DestinationsView(DestinationsView),
+    /// Connect an agent… (plan 209 S7, P107): Settings → Remote with the
+    /// connect dialog open.
+    ConnectAgent,
     Theme(ThemeChoice),
     Chat,
     /// Play one soundboard pad (P103).
@@ -98,6 +110,13 @@ pub enum Command {
     },
     /// Plan 186 S7 (P102): every banner hidden (`hideBanner()`).
     HideAllBanners,
+}
+
+/// A Destinations tab ⌘K opens (`openLivestreamView`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestinationsView {
+    Upcoming,
+    Discord,
 }
 
 /// `STOP_AGENTS_COMMAND` (`lib/agents-view.ts:43`).
@@ -322,6 +341,10 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::Clip(_) => IconName::Scissors,
         Command::Scene(_) | Command::AddScene => IconName::SquaresFour,
         Command::SceneBackground => IconName::SlidersHorizontal,
+        // `EditIcon`, `LivestreamIcon` and `TerminalIcon`.
+        Command::EditScene => IconName::PencilSimple,
+        Command::DestinationsView(_) => IconName::Broadcast,
+        Command::ConnectAgent => IconName::Terminal,
         Command::Theme(ThemeChoice::Light) => IconName::SunFill,
         Command::Theme(ThemeChoice::Dark) => IconName::MoonFill,
         Command::Theme(ThemeChoice::System) => IconName::Desktop,
@@ -873,6 +896,20 @@ impl CommandPalette {
                 .keywords(page_keywords(page))
                 .shortcut(page.accelerator(guests)),
             );
+            // `command-palette.tsx:459-470`: Edit scene under Scene.
+            if page == PageId::Layouts {
+                rows.push(
+                    Row::new(
+                        "edit-scene",
+                        "Pages",
+                        scenes_section::copy::EDIT_SCENE,
+                        Command::EditScene,
+                        true,
+                    )
+                    .keywords(&["edit", "move camera", "resize", "freeform", "position"])
+                    .context("Scene"),
+                );
+            }
             // `command-palette.tsx:471-487`: Background settings under Scene.
             if page == PageId::Layouts {
                 let mut words: Vec<&str> = camera_background_view::KEYWORDS.to_vec();
@@ -891,6 +928,39 @@ impl CommandPalette {
                 );
             }
         }
+        // `command-palette.tsx:490-510`: Destinations' Upcoming and Discord
+        // tabs.
+        rows.push(
+            Row::new(
+                "destinations-upcoming",
+                "Pages",
+                "Upcoming events",
+                Command::DestinationsView(DestinationsView::Upcoming),
+                true,
+            )
+            .value("Open Upcoming events")
+            .keywords(&["schedule", "livestream", "events", "calendar"])
+            .context("Destinations"),
+        );
+        rows.push(
+            Row::new(
+                "destinations-discord",
+                "Pages",
+                livestream_copy::DISCORD,
+                Command::DestinationsView(DestinationsView::Discord),
+                true,
+            )
+            .value(format!("Open {}", livestream_copy::DISCORD))
+            .keywords(&[
+                "discord",
+                "webhook",
+                "announce",
+                "server",
+                "go live post",
+                "ping",
+            ])
+            .context("Destinations"),
+        );
         rows.push(
             Row::new(
                 "notifications",
@@ -1119,6 +1189,20 @@ impl CommandPalette {
                 }),
             );
         }
+        // Plan 209 S7: Settings → Remote at Agents, with the dialog open.
+        rows.push(
+            Row::new(
+                "connect-agent",
+                "Settings",
+                agents_copy::CONNECT_COMMAND,
+                Command::ConnectAgent,
+                true,
+            )
+            .keywords(&[
+                "agent", "ai", "mcp", "claude", "cursor", "codex", "vs code", "connect",
+            ])
+            .context("Settings → Remote"),
+        );
         // `firstRunReplayLocked`: setup waits for a recording or livestream,
         // never the Clips ring.
         if !s.session.is_session_active() {
@@ -1233,6 +1317,9 @@ impl CommandPalette {
             | Command::CaptionsReader
             | Command::AddScene
             | Command::SceneBackground
+            | Command::EditScene
+            | Command::DestinationsView(_)
+            | Command::ConnectAgent
             | Command::AvatarTab(_)
             | Command::SidekickTab(_)
             | Command::Notifications => cx.emit(command),

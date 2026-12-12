@@ -129,6 +129,14 @@ pub trait ShellSmoke: 'static {
         params: &serde_json::Map<String, Value>,
         cx: &mut App,
     ) -> Result<Value, String>;
+    /// Debug-only (`studio-soundboard-parity-seed` `pageOffline`): the
+    /// Sounds page reads as offline (P1309).
+    #[cfg(debug_assertions)]
+    fn sounds_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String>;
+    /// Debug-only (`guests-page-offline {offline}`): the Guests page reads as
+    /// offline (P896).
+    #[cfg(debug_assertions)]
+    fn guests_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String>;
     /// `main-window-state`: live main-window visibility, page, and aux windows.
     fn main_window_state(&self, cx: &mut App) -> Result<Value, String>;
     /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
@@ -201,6 +209,8 @@ pub enum SmokeDialog {
     FirstRun {
         step: videorc_app_core::first_run::Step,
         goal: Option<videorc_app_core::first_run::Goal>,
+        /// Drawn as if the engine were reconnecting (`offline: true`).
+        offline: bool,
     },
 }
 
@@ -235,7 +245,17 @@ impl OpenTab {
                             format!("open-tab: no first-run goal is called {id:?}.")
                         })?),
                     };
-                Some(SmokeDialog::FirstRun { step, goal })
+                let offline = match params.get("offline") {
+                    None => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or("open-tab: first-run's offline must be a bool.")?,
+                };
+                Some(SmokeDialog::FirstRun {
+                    step,
+                    goal,
+                    offline,
+                })
             }
             Some(other) => return Err(format!("open-tab: no dialog is called {other:?}.")),
         };
@@ -285,6 +305,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-soundboard-parity-seed")
+            || (cfg!(debug_assertions) && command == "guests-page-offline")
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
@@ -378,10 +399,40 @@ impl SmokeCommandHandler for ShellCommands {
                     .await?;
             }
             #[cfg(debug_assertions)]
+            if command == "guests-page-offline" {
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let offline = params
+                            .get("offline")
+                            .and_then(Value::as_bool)
+                            .ok_or("guests-page-offline: offline is true or false.")?;
+                        shell(cx)?.guests_page_offline(offline, cx)?;
+                        cx.refresh_windows();
+                        Ok(serde_json::json!({ "offline": offline }))
+                    })
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
             if command == "studio-soundboard-parity-seed" {
                 return self
                     .ui
                     .run(move |cx| {
+                        // `pageOffline` is the Sounds page's, alone in its call.
+                        if let Some(offline) = params.get("pageOffline") {
+                            let offline = offline.as_bool().ok_or(
+                                "studio-soundboard-parity-seed: pageOffline is true or false.",
+                            )?;
+                            if params.len() > 1 {
+                                return Err(
+                                    "studio-soundboard-parity-seed: pageOffline goes alone."
+                                        .to_string(),
+                                );
+                            }
+                            shell(cx)?.sounds_page_offline(offline, cx)?;
+                            cx.refresh_windows();
+                            return Ok(serde_json::json!({ "pageOffline": offline }));
+                        }
                         let soundboard = crate::screens::studio::soundboard::shared(cx)
                             .ok_or("studio-soundboard-parity-seed: soundboard is not mounted.")?;
                         let result = soundboard
@@ -1329,6 +1380,21 @@ mod tests {
             Ok(Some(SmokeDialog::FirstRun {
                 step: Step::Look,
                 goal: Some(Goal::Stream),
+                offline: false,
+            }))
+        );
+        assert_eq!(
+            OpenTab::from_params(&params(json!({
+                "dialog": "first-run",
+                "step": "destinations",
+                "goal": "stream",
+                "offline": true
+            })))
+            .map(|open| open.dialog),
+            Ok(Some(SmokeDialog::FirstRun {
+                step: Step::Destinations,
+                goal: Some(Goal::Stream),
+                offline: true,
             }))
         );
     }
@@ -1339,6 +1405,7 @@ mod tests {
             json!({ "dialog": "settings" }),
             json!({ "dialog": "first-run", "step": "welcome" }),
             json!({ "dialog": "first-run", "goal": "podcast" }),
+            json!({ "dialog": "first-run", "offline": "yes" }),
         ] {
             assert!(OpenTab::from_params(&params(bad)).is_err());
         }

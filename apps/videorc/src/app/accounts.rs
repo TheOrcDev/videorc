@@ -202,13 +202,15 @@ pub fn sign_out(cx: &mut App, live: bool) {
     });
 }
 
-/// Opens a web page from the account menu (Account, View Premium).
+/// Opens a web page from the account menu (Account, View Premium) or a
+/// Premium lock (the Library's Reduce noise). Through the debug URL capture,
+/// as every other link: a smoke that presses one opens no browser.
 pub fn open_web(cx: &mut App, page: impl FnOnce(&WebLinks) -> String) {
     let Some(shared) = cx.try_global::<Shared>() else {
         return;
     };
     let url = page(&shared.web);
-    cx.open_url(&url);
+    crate::app::menus::open_url_or_capture(&url, cx);
 }
 
 /// `connectPlatformAccount(platform, options, flow)`: the backend starts the

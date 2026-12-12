@@ -5,6 +5,8 @@
 const libraryTab = { tab: 'library' }
 const outputTab = { tab: 'recording' }
 const OPEN_CLOUD_TAB = { click: { name: 'Cloud', role: 'tab' }, wait: 350 }
+// The cloud row's menu trigger, reached by Tab in the populated list (P1369's items are walked with arrows).
+const TRIGGER = { state: 'library-cloud-populated', label: 'Cloud recording actions' }
 const OPEN_LOCAL_TAB = { click: { name: 'Local', role: 'tab' }, wait: 300 }
 const SCROLL_TOP = { scroll: { dy: -3000 }, wait: 200 }
 
@@ -303,6 +305,46 @@ const CLOUD_CLIPS_SEED = {
   ]
 }
 
+// Clips on for the room (generation gen-1), with one job of each kind: running (Cancel clip), interrupted (Retry clip,
+// Discard staging files), complete (Dismiss job) and cancelled (Discard staging files).
+const CLOUD_CLIPS_ON_SEED = {
+  showId: 'show-smoke-1',
+  status: {
+    available: true,
+    enabled: true,
+    generation: 'gen-1',
+    state: 'buffering',
+    reason: 'Cloud Clips is buffering the program.'
+  },
+  jobs: [
+    {
+      id: 'clip-job-1',
+      showId: 'show-smoke-1',
+      markerId: 'cm-1',
+      state: 'downloading',
+      reason: 'Downloading clip segments.'
+    },
+    {
+      id: 'clip-job-2',
+      showId: 'show-smoke-1',
+      markerId: 'cm-2',
+      state: 'interrupted',
+      reason: 'Network interrupted while saving.'
+    },
+    {
+      id: 'clip-job-3',
+      showId: 'show-smoke-1',
+      markerId: 'cm-3',
+      state: 'complete',
+      reason: 'Saved to Library.'
+    }
+  ]
+}
+const CLOUD_CLIPS_ON = [
+  { cmd: ['studio-library-cloud-parity-seed', { cloudClips: CLOUD_CLIPS_ON_SEED }], wait: 350 },
+  { scroll: { dy: 650 }, wait: 250 }
+]
+
 export const SCENARIOS = [
   // Library player and markers (P1352-P1361)
   {
@@ -326,6 +368,20 @@ export const SCENARIOS = [
       { cmd: ['ui-focus', { role: 'group', label: 'Recording player' }], wait: 200 },
       { key: 'Home', wait: 200 },
       { key: 'ArrowRight', wait: 250 },
+      { click: { name: '2 markers near 1:00', role: 'button' }, wait: 350 }
+    ],
+    close: [{ key: 'Escape', wait: 200 }, ...CLOSE_DIALOG],
+    finally: CLEAR_SEED
+  },
+  // P1359: the marker cluster's menu, walked with arrows. Play and Mute are never pressed (the player is a synthetic
+  // seed with no media).
+  {
+    id: 'library-player-cluster-menu',
+    open: libraryTab,
+    menuWalk: 4,
+    steps: [
+      { cmd: ['studio-library-cloud-parity-seed', { player: READY_PLAYER_SEED }], wait: 300 },
+      ...OPEN_MARKERS_DIALOG,
       { click: { name: '2 markers near 1:00', role: 'button' }, wait: 350 }
     ],
     close: [{ key: 'Escape', wait: 200 }, ...CLOSE_DIALOG],
@@ -481,6 +537,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-downloaded',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -513,6 +570,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-in-cloud',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -537,6 +595,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-failed',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -569,6 +628,7 @@ export const SCENARIOS = [
   },
   {
     id: 'library-cloud-menu-downloading',
+    menuWalk: 8,
     open: libraryTab,
     steps: [
       OPEN_CLOUD_TAB,
@@ -619,6 +679,30 @@ export const SCENARIOS = [
     open: outputTab,
     steps: [
       { cmd: ['studio-library-cloud-parity-seed', { cloudClips: CLOUD_CLIPS_SEED }], wait: 350 },
+      { scroll: { dy: 650 }, wait: 250 }
+    ],
+    finally: CLEAR_SEED
+  },
+  // P667, P668: Clips on, with each job's buttons.
+  { id: 'output-cloud-clips-on', open: outputTab, steps: CLOUD_CLIPS_ON, finally: CLEAR_SEED },
+  // P668: a clip action that failed (the seed's error, the words a refused action leaves): the error alert.
+  {
+    id: 'output-cloud-clips-failed',
+    open: outputTab,
+    steps: [
+      {
+        cmd: [
+          'studio-library-cloud-parity-seed',
+          {
+            cloudClips: {
+              ...CLOUD_CLIPS_ON_SEED,
+              error:
+                'The clip action could not finish. Check the current buffer and job status before retrying.'
+            }
+          }
+        ],
+        wait: 350
+      },
       { scroll: { dy: 650 }, wait: 250 }
     ],
     finally: CLEAR_SEED
@@ -748,9 +832,10 @@ export const ROWS = [
     row: 'P1359',
     title: 'Cluster dropdown menu items',
     kind: 'menu-item',
-    states: ['library-player-controls-and-keys'],
+    states: ['library-player-cluster-menu'],
     label: '^1:00 · Demo part 1$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: { state: 'library-player-markers-ready', label: '2 markers near 1:00' }
   },
   {
     row: 'P1360',
@@ -949,7 +1034,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Open in Library$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -957,7 +1043,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Show in (Finder|Explorer|folder)$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -965,7 +1052,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Open on videorc\\.com$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -973,7 +1061,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloaded'],
     label: '^Show markers$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -981,7 +1070,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-in-cloud'],
     label: '^Download to Library$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -989,7 +1079,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-failed'],
     label: '^Try the download again$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1369',
@@ -997,7 +1088,8 @@ export const ROWS = [
     kind: 'menu-item',
     states: ['library-cloud-menu-downloading'],
     label: '^Cancel download$',
-    role: 'menu-item'
+    role: 'menu-item',
+    trigger: TRIGGER
   },
   {
     row: 'P1370',
@@ -1142,5 +1234,77 @@ export const ROWS = [
     states: ['output-cloud-clips-active'],
     label: '^Retry clip$',
     role: 'button'
+  },
+  // The same section while a room is open (P666-P668).
+  {
+    row: 'P666',
+    title: '"Horizontal"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Horizontal$',
+    role: 'button'
+  },
+  {
+    row: 'P666',
+    title: '"Vertical"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Vertical$',
+    role: 'button'
+  },
+  {
+    row: 'P667',
+    title: '"Enable cloud Clips"',
+    kind: 'control',
+    states: ['output-cloud-clips-ready'],
+    label: '^Enable cloud Clips$',
+    role: 'button'
+  },
+  {
+    row: 'P667',
+    title: '"Disable Clips"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Disable Clips$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Cancel clip"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Cancel clip$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Retry clip"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Retry clip$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Dismiss job"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Dismiss job$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: '"Discard staging files"',
+    kind: 'control',
+    states: ['output-cloud-clips-on'],
+    label: '^Discard staging files$',
+    role: 'button'
+  },
+  {
+    row: 'P668',
+    title: 'The error alert',
+    kind: 'text',
+    states: ['output-cloud-clips-failed'],
+    label: '^The clip action could not finish'
   }
 ]

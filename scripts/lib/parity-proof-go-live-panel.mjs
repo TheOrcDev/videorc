@@ -1,7 +1,7 @@
-// Windows parity proof for the Destinations page's Go Live panel (docs/gpui/parity.md P766-P771, P773-P776): the 4K
+// Windows parity proof for the Destinations page's Go Live panel (docs/gpui/parity.md P766-P776): the 4K
 // recording warning, "Output quality", the "Ready to go live" checklist with its Destinations row and a not-ready
 // destination's line, the "Stream settings" row in each of its words with Retry, and the Quality, Captions,
-// Recording, Upload needed, Disk and FFmpeg rows.
+// Recording, Upload needed, Disk and FFmpeg rows; on air (a pushed status, so nothing streams), the Stream row.
 //
 //   pnpm proof:parity --mitm --keywalk --build target/debug --area go-live-panel \
 //     --scenarios scripts/lib/parity-proof-go-live-panel.mjs \
@@ -85,9 +85,47 @@ const state = (id, steps, close = [], fin = [RESTORE, UNSEED]) => ({
   finally: fin
 })
 
+// P772: on air (a pushed `recording.status`, so nothing streams), the Stream settings row becomes the Stream row: quiet
+// while healthy (stats with no bottleneck and full rates), the problem in a few words with its sentence when not (a
+// pushed `diagnostics.stats`; with no rates yet it reads "Checking…").
+const ON_AIR = {
+  event: 'recording.status',
+  payload: {
+    state: 'streaming',
+    sessionId: 'proof-live',
+    startedAt: '2026-12-11T06:00:00.000Z',
+    durationMs: 0
+  },
+  wait: 1200
+}
+const stats = (extra = {}) => ({
+  event: 'diagnostics.stats',
+  payload: { sessionId: 'proof-live', ...extra },
+  wait: 1200
+})
+const OFF_AIR = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
+
 export const SCENARIOS = [
   // P767-P770, P773, P775, P776: one destination ready of two, the output not checked yet.
   state('gl-ready', [UNSEED]),
+  // P772: on air, healthy.
+  state(
+    'gl-live-healthy',
+    [
+      UNSEED,
+      ON_AIR,
+      stats({ bottleneck: 'none', targetFps: 30, captureFps: 30, renderFps: 30, encoderSpeed: 1 })
+    ],
+    [OFF_AIR],
+    [OFF_AIR, RESTORE, UNSEED]
+  ),
+  // P772: on air, the capture device lost.
+  state(
+    'gl-live-problem',
+    [UNSEED, ON_AIR, stats({ deviceDisconnected: true })],
+    [OFF_AIR],
+    [OFF_AIR, RESTORE, UNSEED]
+  ),
   // P770: the output checked.
   state('gl-checked', [seed({ outputCheck: 'ready' })]),
   // P770, P771: the check failed, with its reason and Retry.
@@ -188,5 +226,19 @@ export const ROWS = [
   text('P775', '"Recording" row', ['gl-4k-captions'], '^Recording, ', 'group'),
   text('P775', '"Upload needed" row', READY, '^Upload needed, About ', 'group'),
   text('P775', '"Disk" row', READY, '^Disk, About ', 'group'),
-  control('P776', '"FFmpeg · Missing" goes to Health', READY, '^FFmpeg', 'button')
+  control('P776', '"FFmpeg · Missing" goes to Health', READY, '^FFmpeg', 'button'),
+  text('P772', '"Stream" on air, healthy', ['gl-live-healthy'], '^Stream, Healthy$', 'group'),
+  text(
+    'P772',
+    '"Stream" on air, a problem',
+    ['gl-live-problem'],
+    '^Stream, Capture device lost$',
+    'group'
+  ),
+  text(
+    'P772',
+    'Its sentence',
+    ['gl-live-problem'],
+    '^A disconnected capture device is interrupting the stream\\.$'
+  )
 ]

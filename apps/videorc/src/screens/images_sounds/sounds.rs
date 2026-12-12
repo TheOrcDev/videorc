@@ -56,6 +56,9 @@ pub struct SoundsPanel {
     runtime: tokio::runtime::Handle,
     backend: watch::Receiver<BackendState>,
     connected: bool,
+    /// Debug-only parity seed (`studio-soundboard-parity-seed`
+    /// `pageOffline`, P1309): the page reads as offline while connected.
+    smoke_offline: bool,
     board: Option<SoundboardState>,
     board_state: BoardState,
     playing: std::collections::BTreeSet<String>,
@@ -101,6 +104,7 @@ impl SoundsPanel {
             runtime,
             backend,
             connected: false,
+            smoke_offline: false,
             board: None,
             board_state: BoardState::Loading,
             playing: std::collections::BTreeSet::new(),
@@ -353,19 +357,28 @@ impl SoundsPanel {
         });
     }
 
-    fn update_sound(&self, id: String, patch: serde_json::Value) {
+    /// `sounds.update`, then the board read again once it lands, so a row
+    /// shows what it now holds (a key set to None read "9" until another
+    /// change reloaded the board).
+    fn update_sound(&mut self, id: String, patch: serde_json::Value, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let mut params = patch;
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("id".into(), json!(id));
-            }
-            let _ = studio
-                .backend()
-                .sounds_request("sounds.update", params)
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = runtime
+                .spawn(async move {
+                    let mut params = patch;
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("id".into(), json!(id));
+                    }
+                    let _ = studio
+                        .backend()
+                        .sounds_request("sounds.update", params)
+                        .await;
+                })
                 .await;
-            let _ = studio.backend().sounds_list().await;
-        });
+            let _ = this.update(cx, |panel, cx| panel.refresh(cx));
+        })
+        .detach();
     }
 
     fn move_sound(&mut self, id: String, target: usize, cx: &mut Context<Self>) {
@@ -425,8 +438,7 @@ impl SoundsPanel {
         }
         self.rename.close(window, cx);
         self.rename_id = None;
-        self.update_sound(id, json!({ "name": name }));
-        self.refresh(cx);
+        self.update_sound(id, json!({ "name": name }), cx);
     }
 
     fn ensure_volume_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,7 +478,7 @@ impl SoundsPanel {
                     SliderEvent::Release(_) => None,
                 };
                 if matches!(event, SliderEvent::Release(_)) {
-                    this.update_sound(sound_id.clone(), json!({ "volumeDb": value }));
+                    this.update_sound(sound_id.clone(), json!({ "volumeDb": value }), cx);
                     if let Some(sound) = this.board.as_mut().and_then(|board| {
                         board.sounds.iter_mut().find(|sound| sound.id == sound_id)
                     }) {
@@ -589,11 +601,28 @@ impl SoundsPanel {
     }
 }
 
+impl SoundsPanel {
+    /// Debug-only parity seed (`studio-soundboard-parity-seed`
+    /// `pageOffline`): the offline alert and the disabled controls (P1309)
+    /// over a backend that stays connected. Back online, the page reads the
+    /// board again, as a reconnect does ([`Self::rebuild`]).
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        let was = self.smoke_offline;
+        self.smoke_offline = offline;
+        if was && !offline {
+            self.load_failures = 0;
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+}
+
 impl Render for SoundsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_volume_sliders(window, cx);
         let t = theme::current(window, cx).theme();
-        let offline = !self.connected;
+        let offline = !self.connected || self.smoke_offline;
         let sounds = self.sounds().to_vec();
         let loaded = self.board_state == BoardState::Ready;
         let import_reason =
@@ -676,8 +705,12 @@ impl Render for SoundsPanel {
                     let id = id.clone();
                     move |value, _, cx| {
                         if let Some(mode) = parse_mode(value.as_ref()) {
-                            entity.update(cx, |panel, _| {
-                                panel.update_sound(id.clone(), json!({ "mode": mode_wire(mode) }));
+                            entity.update(cx, |panel, cx| {
+                                panel.update_sound(
+                                    id.clone(),
+                                    json!({ "mode": mode_wire(mode) }),
+                                    cx,
+                                );
                             });
                         }
                     }
@@ -701,8 +734,8 @@ impl Render for SoundsPanel {
                         } else {
                             value.as_ref()
                         };
-                        entity.update(cx, |panel, _| {
-                            panel.update_sound(id.clone(), json!({ "hotkey": hotkey }));
+                        entity.update(cx, |panel, cx| {
+                            panel.update_sound(id.clone(), json!({ "hotkey": hotkey }), cx);
                         });
                     }
                 });

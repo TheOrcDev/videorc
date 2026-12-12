@@ -3,6 +3,7 @@ use gpui::{SharedString, div, px};
 use videorc_app_core::library::cloud as c;
 use videorc_kit::{
     alert::Alert,
+    badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
     empty::Empty,
     kebab_context_menu::KebabContextMenu,
@@ -11,6 +12,7 @@ use videorc_kit::{
     list_row::{GroupedList, GroupedRow, ListRow},
     page_tabs::PageTabs,
     scroll_area::ScrollArea,
+    spinner::Spinner,
     theme::{TypeScale, hsla},
     tokens::{Theme, text},
 };
@@ -555,6 +557,9 @@ impl LibraryScreen {
         if view.offline_alert {
             body = body.child(Alert::new("cloud-offline").title("Videorc is reconnecting…"));
         }
+        // A take that stopped a moment ago and isn't listed yet
+        // (`ProcessingRow`): the list's first row while the cloud saves it.
+        let processing = matches!(view.body, c::CloudBody::Rows { processing: true });
         body = match view.body {
             c::CloudBody::SignIn => body.child(
                 Alert::new("cloud-sign-in").title(c::SIGN_IN_REASON).action(
@@ -599,9 +604,31 @@ impl LibraryScreen {
             _ => body,
         };
 
-        if !view.rows.is_empty() {
+        if !view.rows.is_empty() || processing {
             let active_id = view.active.clone();
             let mut rows = GroupedList::new().accessibility_label(c::TITLE);
+            if processing {
+                let line = ListRow::new("cloud-row-processing-inner", c::PROCESSING_TITLE)
+                    .context(c::PROCESSING_DETAIL)
+                    .leading(Spinner::new("cloud-processing-spinner").hidden(true))
+                    .child(
+                        Badge::new(c::PROCESSING_TAG)
+                            .variant(BadgeVariant::Outline)
+                            .icon(Spinner::new("cloud-processing-tag").size(12.).hidden(true)),
+                    );
+                rows = rows.item(
+                    div()
+                        .id("cloud-row-processing")
+                        .role(gpui::Role::ListItem)
+                        .aria_label(SharedString::from(format!(
+                            "{} · {} · {}",
+                            c::PROCESSING_TITLE,
+                            c::PROCESSING_DETAIL,
+                            c::PROCESSING_TAG
+                        )))
+                        .child(line.grouped()),
+                );
+            }
             for (item, row) in view.rows {
                 let take_label = c::cloud_take_label(&item);
                 let detail = c::cloud_row_detail(&item, &row, now);

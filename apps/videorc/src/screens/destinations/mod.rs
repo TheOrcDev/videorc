@@ -628,6 +628,23 @@ impl DestinationsPanel {
         }
     }
 
+    /// ⌘K's Upcoming events and Discord announcements (P097,
+    /// `openLivestreamView`): the page on that tab.
+    pub fn open_view(
+        &mut self,
+        view: crate::screens::command_palette::DestinationsView,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::screens::command_palette::DestinationsView;
+        self.set_tab(
+            match view {
+                DestinationsView::Upcoming => DestinationsTab::Upcoming,
+                DestinationsView::Discord => DestinationsTab::Discord,
+            },
+            cx,
+        );
+    }
+
     pub fn open_chat_commands(&mut self, cx: &mut Context<Self>) {
         self.set_tab(DestinationsTab::Setup, cx);
         self.studio.request_chat_commands_reveal();

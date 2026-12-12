@@ -200,7 +200,31 @@ mod os {
         std::fs::metadata(path).is_ok_and(|meta| !meta.permissions().readonly())
     }
 
-    /// Windows' free space is Phase 4's (Node's `statfs` reads it there).
+    /// The bytes this user may still write on the folder's volume (quotas
+    /// count), as Node's `statfs` `bavail * bsize` on Windows.
+    #[cfg(windows)]
+    pub fn free_bytes(path: &Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut available: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the out
+        // pointer is a valid u64 and the other two may be null.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(available)
+    }
+
+    #[cfg(not(windows))]
     pub fn free_bytes(_path: &Path) -> Option<u64> {
         None
     }
@@ -438,7 +462,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let facts = directory_facts(dir.path());
         assert!(facts.exists && facts.writable);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(facts.free_bytes.is_some_and(|bytes| bytes > 0));
         let file = dir.path().join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();

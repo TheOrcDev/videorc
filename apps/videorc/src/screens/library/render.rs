@@ -176,6 +176,29 @@ impl LibraryScreen {
         self.posters
             .update(cx, |posters, cx| posters.want(POSTER_USER, keys, cx));
     }
+    /// The footer's free space: the chosen folder's facts, read again when
+    /// the folder or the number of recordings changes, as Electron's effect
+    /// on `outputDirectoryHandle` and `sessions.length`.
+    fn free_space(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.studio.snapshot().recordings_folder.folder else {
+            self.free_space_read = None;
+            return;
+        };
+        let key = (folder.path, self.core.data().sessions.len());
+        if self.free_space_read.as_ref() == Some(&key) {
+            return;
+        }
+        self.free_space_read = Some(key);
+        let studio = self.studio.clone();
+        let job = self.runtime.spawn(async move {
+            studio.read_recordings_folder_facts().await;
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = job.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
 }
 
 // The table's columns (`LIBRARY_COLUMNS` in `library-tab.tsx`): select 2rem,
@@ -416,6 +439,7 @@ impl Render for LibraryScreen {
             );
             return root.child(tabs).child(self.markers_dialog_view(cx));
         }
+        self.free_space(cx);
         let view = self.view();
         self.posters(&view.rows, cx);
         let wide = window.viewport_size().width >= px(WIDE_WINDOW);

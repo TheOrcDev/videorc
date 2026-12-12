@@ -156,6 +156,9 @@ pub struct GuestsPanel {
     /// `talkShowOutputPlan`: what a room would open with now, or why not.
     output_plan: talk_show_outputs::TalkShowOutputPlan,
     connected: bool,
+    /// Debug-only (`guests-page-offline`): drawn as if the engine were
+    /// reconnecting, over a connected one.
+    smoke_offline: bool,
     session_active: bool,
     opening: bool,
     closing: bool,
@@ -215,6 +218,7 @@ impl GuestsPanel {
             invite: None,
             output_plan,
             connected: false,
+            smoke_offline: false,
             session_active: false,
             opening: false,
             closing: false,
@@ -601,6 +605,16 @@ impl GuestsPanel {
     }
 }
 
+impl GuestsPanel {
+    /// Debug-only (`guests-page-offline`): the page as if the engine were
+    /// reconnecting (P896's offline alert), over a connected one.
+    #[cfg(debug_assertions)]
+    pub(crate) fn smoke_set_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.smoke_offline = offline;
+        cx.notify();
+    }
+}
+
 impl Render for GuestsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_iso_dialogs(window, cx);
@@ -610,7 +624,7 @@ impl Render for GuestsPanel {
         let phase = room.as_ref().map(|r| r.phase).unwrap_or(RoomPhase::Closed);
         let room_open = phase == RoomPhase::Open;
         let locked = matches!(access, GuestsAccess::Locked { .. });
-        let offline = !self.connected;
+        let offline = !self.connected || self.smoke_offline;
         let session_locked = self.session_active && phase == RoomPhase::Closed;
         // `!roomOpen && !!outputPlan.problem`: a room that can't open with
         // these settings doesn't offer to.
@@ -830,6 +844,7 @@ impl Render for GuestsPanel {
                             .disabled(disabled || no_link)
                             .when(!disabled && no_link, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
+                                    .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
                             .on_click({
                                 let entity = entity.clone();
@@ -844,6 +859,7 @@ impl Render for GuestsPanel {
                             .disabled(disabled || !room_open || self.rotating)
                             .when(!disabled && !room_open, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
+                                    .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
                             .on_click({
                                 let entity = entity.clone();

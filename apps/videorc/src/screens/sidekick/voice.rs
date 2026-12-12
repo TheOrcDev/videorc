@@ -11,6 +11,7 @@ use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::chat_platform::ChatPlatform;
 use videorc_kit::field::FieldGroup;
+use videorc_kit::label::static_text;
 use videorc_kit::list_row::{GroupedList, GroupedRow, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::platform_glyph::PlatformMark;
@@ -280,7 +281,7 @@ pub fn render_voice(
                 .type_scale(text::META)
                 .text_color(muted)
                 .child(StatusDot::new(("voice-paused", index)).tone(StatusTone::Warn))
-                .child(*line),
+                .child(static_text(*line)),
         );
     }
     let show_lead = view.unlock.is_some() || off || !paused.is_empty();
@@ -306,14 +307,14 @@ pub fn render_voice(
                         .px(px(12.))
                         .type_scale(text::META)
                         .text_color(muted)
-                        .child(phrases_label(phrases)),
+                        .child(static_text(phrases_label(phrases))),
                 ),
         );
     }
 
     let commands = PanelSection::new("sidekick-voice-commands")
         .title(COMMANDS)
-        .description(commands_description())
+        .description_text(commands_description())
         .last(true)
         .child(command_list)
         .child(
@@ -378,7 +379,7 @@ pub fn render_voice(
                 .py(px(8.))
                 .type_scale(text::META)
                 .text_color(muted)
-                .child(BUDDY_REMOVE_MESSAGES_NO_ACCOUNT),
+                .child(static_text(BUDDY_REMOVE_MESSAGES_NO_ACCOUNT)),
         );
     }
     for row in rows {
@@ -449,8 +450,8 @@ pub fn render_voice(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(format!("{limits} {BUDDY_REMOVAL_FALLBACK}"))
-                .child(BUDDY_VOICE_PREMIUM),
+                .child(static_text(format!("{limits} {BUDDY_REMOVAL_FALLBACK}")))
+                .child(static_text(BUDDY_VOICE_PREMIUM)),
         )
         .last(true)
         .child(platform_rows);

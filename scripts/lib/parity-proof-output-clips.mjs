@@ -8,7 +8,7 @@
 //
 // Read-only: the page as the proof profile has it (Clips off, no clip keys, the default folder). No switch, key or
 // folder is changed, and Choose… is never pressed. P678 and P679 (Show in Explorer and Use default) need a chosen
-// folder and stay for a later proof.
+// folder: `parity-proof-output-folder.mjs`.
 
 const OUTPUT = { tab: 'recording' }
 const BOTTOM = { scroll: { dy: 3000 }, wait: 500 }

@@ -3,8 +3,10 @@
 //
 // Fake data only: the live session is the debug `os-integration-parity-seed`
 // (`liveSessionStopTest`), the recording is a `recording.status` event, and nothing records or
-// goes live. No row is run: the rows that play sound ("Play sound: …", "Stop all sounds") are only
-// read, and the walk presses Tab and Shift+Tab, never Enter.
+// goes live. The rows that play sound ("Play sound: …", "Stop all sounds") are only read, and the walk presses Tab and
+// Shift+Tab, never Enter. Four rows are run by a click, each from the Library page (no key there plays a sound): Edit
+// scene, Upcoming events and Discord announcements land on their page or tab, and Connect an agent… opens its dialog,
+// which is closed unanswered.
 //
 //   node scripts/parity-proof.mjs --mitm --keywalk --build target/debug --area palette \
 //     --scenarios scripts/lib/parity-proof-palette.mjs --rows scripts/lib/parity-proof-palette.mjs
@@ -32,6 +34,24 @@ const RECORDING = {
   wait: 1000
 }
 const IDLE = { event: 'recording.status', payload: { state: 'idle' }, wait: 1000 }
+const LIBRARY = { tab: 'library' }
+// A row run by a click from the Library page, and what it did. The search (letters typed into the open palette; the
+// Library takes no plain letter) brings the row into the list's view first: a click lands only on a row in view.
+const PAGE = (page) => ({ cmd: ['main-window-state', {}], fields: { page } })
+const RUN = (id, row, words, did, close = []) => ({
+  id,
+  open: LIBRARY,
+  steps: [
+    ...OPEN,
+    // Only once the palette is open: letters only (no digit or Space), into its search.
+    { check: { has: [{ role: 'dialog', label: 'Search' }] } },
+    SEARCH(words),
+    { click: { id: row }, wait: 1500 },
+    ...[did].flat().map((check) => ({ check: { ...check, timeoutMs: 6000 } }))
+  ],
+  close,
+  finally: [ESC, ...close]
+})
 
 export const SCENARIOS = [
   {
@@ -70,7 +90,29 @@ export const SCENARIOS = [
     absent: ['Start recording'],
     close: [ESC],
     finally: [ESC, IDLE]
-  }
+  },
+  // P096: Edit scene opens the Scene page.
+  RUN('pal-run-edit-scene', 'edit-scene', 'edit', PAGE('Layouts')),
+  // P097: Upcoming events and Discord announcements open Destinations on their tab.
+  RUN('pal-run-upcoming', 'destinations-upcoming', 'upcoming', [
+    PAGE('Live'),
+    {
+      cmd: ['ui-find', { role: 'tab', label: 'Upcoming' }],
+      fields: { element: { selected: true } }
+    }
+  ]),
+  RUN('pal-run-discord', 'destinations-discord', 'discord', [
+    PAGE('Live'),
+    { cmd: ['ui-find', { role: 'tab', label: 'Discord' }], fields: { element: { selected: true } } }
+  ]),
+  // P107: Connect an agent… opens Settings → Remote with its dialog.
+  RUN(
+    'pal-run-connect-agent',
+    'connect-agent',
+    'agent',
+    { has: [{ role: 'dialog', label: 'Connect an agent' }] },
+    [ESC]
+  )
 ]
 
 const option = (row, title, states, label, id) => ({
@@ -129,6 +171,28 @@ export const ROWS = [
   ),
   heading('P095', 'Group "Pages" heading', ['pal-open'], 'Pages'),
   option('P095', 'Pages: "Health"', ['pal-open'], '^Health$', 'page-diagnostics'),
+  option('P096', 'Pages: "Edit scene"', ['pal-open'], '^Edit scene$', 'edit-scene'),
+  option(
+    'P097',
+    'Pages: "Upcoming events"',
+    ['pal-open'],
+    '^Upcoming events$',
+    'destinations-upcoming'
+  ),
+  option(
+    'P097',
+    'Pages: "Discord announcements"',
+    ['pal-open'],
+    '^Discord announcements$',
+    'destinations-discord'
+  ),
+  option(
+    'P107',
+    'Settings: "Connect an agent…"',
+    ['pal-open'],
+    '^Connect an agent…$',
+    'connect-agent'
+  ),
   option(
     'P096',
     'Pages: "Background settings"',

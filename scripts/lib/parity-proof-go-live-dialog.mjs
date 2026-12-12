@@ -2,7 +2,7 @@
 // dialog and its stream details, the destinations summary and rows (ready, needs attention, scheduled, chat, Sign in
 // to Videorc, Reconnect then Check again, Use stream key, Go live without, Left out and Add back, none on), captions,
 // the plan lock, the general and chat alerts, the simulcast, Live Producer, output and overlay advice, Cancel, the
-// primary and its blocked reason, Ctrl+Enter and the privacy step.
+// primary and its blocked reason, Ctrl+Enter, the privacy step, and a partial setup with its stream key fallback.
 //
 //   pnpm proof:parity --mitm --build <dir> --area go-live-dialog \
 //     --scenarios scripts/lib/parity-proof-go-live-dialog.mjs \
@@ -332,7 +332,32 @@ export const SCENARIOS = [
         ...CANCEL
       ]
     }
-  )
+  ),
+  // P835: YouTube couldn't be set up (its API paused, so the stream key is the way), Custom RTMP ready. Nothing in the
+  // alert is pressed.
+  state('gl-partial', [
+    configure([youtubeOauth, custom]),
+    TITLE,
+    seed({
+      preflight: {
+        valid: true,
+        destinations: [destination(youtubeOauth), destination(custom)],
+        issues: []
+      },
+      partial: {
+        failures: [
+          {
+            targetId: 'yt',
+            platform: 'youtube',
+            label: 'YouTube',
+            message: "Proof: YouTube's API is paused for today.",
+            manualFallback: true
+          }
+        ],
+        readyLabels: ['Custom RTMP']
+      }
+    })
+  ])
 ]
 
 const control = (row, title, states, label, role, extra = {}) => ({
@@ -492,5 +517,21 @@ export const ROWS = [
   ),
   text('P840', '"Go live unlisted?"', ['gl-privacy-step'], '^Go live unlisted\\?$', 'dialog'),
   control('P840', '"Go live unlisted"', ['gl-privacy-step'], '^Go live unlisted$', 'button'),
-  control('P840', '"Change privacy"', ['gl-privacy-step'], '^Change privacy$', 'button')
+  control('P840', '"Change privacy"', ['gl-privacy-step'], '^Change privacy$', 'button'),
+  text('P835', 'The alert', ['gl-partial'], "^Some destinations couldn't be set up$"),
+  text(
+    'P835',
+    'The failure',
+    ['gl-partial'],
+    "^YouTube: YouTube\\. Proof: YouTube's API is paused for today\\.$"
+  ),
+  control('P835', '"Use stream key"', ['gl-partial'], '^Use stream key$', 'button'),
+  control(
+    'P835',
+    'The YouTube Studio link',
+    ['gl-partial'],
+    '^YouTube Studio → Go live → Stream key$',
+    'button'
+  ),
+  text('P835', 'The ready list', ['gl-partial'], '^Ready: Custom RTMP$')
 ]
