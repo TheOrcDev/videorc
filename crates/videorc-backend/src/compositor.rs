@@ -4097,10 +4097,26 @@ async fn resize_preview_compositor(
     Some(status)
 }
 
+/// How many more stop timeouts a test stop waits through (about 8 s more).
+#[cfg(test)]
+const TEST_STOP_EXTRA_WAITS: usize = 4;
+
 #[cfg(test)]
 pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
     let _lifecycle = state.compositor_lifecycle.lock().await;
-    if !stop_current_compositor(state).await {
+    // A loaded CI runner can stall the whole test process for about two
+    // seconds (the Windows release gate's full pass did, so
+    // compositor_publishes_auxiliary_stream_output_store found its run still
+    // up). A stop that times out puts the signalled worker back, so a test
+    // stop waits for it again instead of leaving the run behind.
+    let mut stopped = stop_current_compositor(state).await;
+    for _ in 0..TEST_STOP_EXTRA_WAITS {
+        if stopped {
+            break;
+        }
+        stopped = stop_current_compositor(state).await;
+    }
+    if !stopped {
         return state.compositor.lock().await.status.clone();
     }
     let status = {
