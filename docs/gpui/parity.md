@@ -565,8 +565,9 @@ are never pressed.
 
 - **App change**: the preview's caption and info line, the switch's line (the off hint, or the status detail), and the
   host transcript's note and rows are text nodes.
-- **Left open**: P634 (the livestream blocker needs capture settings that block captions on a stream; no state for it
-  yet).
+- **P634** (ticked 2026-12-12): `scripts/lib/parity-proof-captions-blocker.mjs`, PASS 2/2. A 60 fps recording is the
+  debug `studio-capture-configure`, put back to 30 fps after, and `captions.start` answers Ready. The blocker's reason
+  (and the room's and Linux's alert lines) were bare strings; each is now a text node.
 - **Proof note**: the window's centre is over the pinned preview, which doesn't scroll the controls; a scroll in the
   controls' column wheels over one of its own nodes (`label`, not `name`, in a `scroll` step). The Spoken language select
   takes the wheel itself.
@@ -2380,7 +2381,7 @@ until the runtime, visual and accessibility checks above can run.
 | P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [x] | [x] |
 | P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [x] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
-| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | n/a |
+| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [x] | n/a |
 | P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [x] | [x] |
 | P636 | "Microphone" row → Sources | Shows the mic captions hear | `renderer/components/captions/captions-controls.tsx:301-306` | [x] | [x] | [x] |
 | P637 | "Placement" row → Scene | Shows the bar position, opens Scene | `renderer/components/captions/captions-controls.tsx:307-315` | [x] | [x] | [x] |

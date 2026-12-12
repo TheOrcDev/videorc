@@ -556,7 +556,10 @@ impl CaptionsPanel {
             fields.push(
                 Alert::new("captions-room")
                     .title(c::ROOM_TITLE)
-                    .description(c::ROOM_DESCRIPTION)
+                    .description(static_text_with_id(
+                        "captions-room-detail",
+                        c::ROOM_DESCRIPTION,
+                    ))
                     .into_any_element(),
             );
         }
@@ -565,7 +568,10 @@ impl CaptionsPanel {
                 Alert::new("captions-platform-unavailable")
                     .variant(AlertVariant::Warning)
                     .title(captions_preflight::LINUX_TITLE)
-                    .description(captions_preflight::LINUX_DETAIL)
+                    .description(static_text_with_id(
+                        "captions-platform-unavailable-detail",
+                        captions_preflight::LINUX_DETAIL,
+                    ))
                     .into_any_element(),
             );
         }
@@ -574,7 +580,10 @@ impl CaptionsPanel {
                 Alert::new("captions-livestream-blocker")
                     .variant(AlertVariant::Warning)
                     .title(c::BLOCKER_TITLE)
-                    .description(blocker)
+                    .description(static_text_with_id(
+                        "captions-livestream-blocker-detail",
+                        blocker,
+                    ))
                     .into_any_element(),
             );
         }
