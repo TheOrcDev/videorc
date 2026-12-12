@@ -205,6 +205,8 @@ pub enum SmokeDialog {
     FirstRun {
         step: videorc_app_core::first_run::Step,
         goal: Option<videorc_app_core::first_run::Goal>,
+        /// Drawn as if the engine were reconnecting (`offline: true`).
+        offline: bool,
     },
 }
 
@@ -239,7 +241,17 @@ impl OpenTab {
                             format!("open-tab: no first-run goal is called {id:?}.")
                         })?),
                     };
-                Some(SmokeDialog::FirstRun { step, goal })
+                let offline = match params.get("offline") {
+                    None => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or("open-tab: first-run's offline must be a bool.")?,
+                };
+                Some(SmokeDialog::FirstRun {
+                    step,
+                    goal,
+                    offline,
+                })
             }
             Some(other) => return Err(format!("open-tab: no dialog is called {other:?}.")),
         };
@@ -1348,6 +1360,21 @@ mod tests {
             Ok(Some(SmokeDialog::FirstRun {
                 step: Step::Look,
                 goal: Some(Goal::Stream),
+                offline: false,
+            }))
+        );
+        assert_eq!(
+            OpenTab::from_params(&params(json!({
+                "dialog": "first-run",
+                "step": "destinations",
+                "goal": "stream",
+                "offline": true
+            })))
+            .map(|open| open.dialog),
+            Ok(Some(SmokeDialog::FirstRun {
+                step: Step::Destinations,
+                goal: Some(Goal::Stream),
+                offline: true,
             }))
         );
     }
@@ -1358,6 +1385,7 @@ mod tests {
             json!({ "dialog": "settings" }),
             json!({ "dialog": "first-run", "step": "welcome" }),
             json!({ "dialog": "first-run", "goal": "podcast" }),
+            json!({ "dialog": "first-run", "offline": "yes" }),
         ] {
             assert!(OpenTab::from_params(&params(bad)).is_err());
         }

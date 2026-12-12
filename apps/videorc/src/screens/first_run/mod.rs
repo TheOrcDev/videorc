@@ -311,6 +311,9 @@ pub struct FirstRunScreen {
     sign_ins: SetupSignIns,
     /// Authorize X Live…'s request is out: a second click waits for it.
     x_live_pending: bool,
+    /// The smokes' `open-tab {dialog: "first-run", offline: true}`: draw
+    /// setup as if the engine were reconnecting, over a connected backend.
+    smoke_offline: bool,
     /// P1485: YouTube's consent, asked before its sign-in.
     youtube_consent: DialogHandle,
     youtube_consent_accepted: bool,
@@ -417,6 +420,7 @@ impl FirstRunScreen {
             focused_step: None,
             sign_ins: SetupSignIns::default(),
             x_live_pending: false,
+            smoke_offline: false,
             youtube_consent: DialogHandle::new(false),
             youtube_consent_accepted: false,
         };
@@ -673,6 +677,14 @@ impl FirstRunScreen {
         if !was_open {
             self.reset_backdrop();
         }
+        cx.notify();
+    }
+
+    /// The smokes' `open-tab {offline}`: setup drawn offline (the
+    /// reconnecting alert, its controls off) while the backend stays
+    /// connected.
+    pub(crate) fn smoke_set_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.smoke_offline = offline;
         cx.notify();
     }
 
@@ -1600,7 +1612,7 @@ impl Render for FirstRunScreen {
         let noun = device_noun(platform);
         let snapshot = self.studio.snapshot();
         let locked = fr::replay_locked(&snapshot.session.status);
-        let offline = !self.studio.is_connected();
+        let offline = !self.studio.is_connected() || self.smoke_offline;
         let grants_ready = self.grants_ready();
 
         // The top line: where setup is, and the way out of it.

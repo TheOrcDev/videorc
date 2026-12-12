@@ -364,7 +364,7 @@ destinations are fake accounts with every sign-in page captured. Setup is left w
   `SectionLabel`'s ("Background", "Layout", "Camera shape") are now text nodes too, on every screen that uses them.
 - **Still unticked**: P1454 (the auto-show decision is behaviour, not a picture), P1457 (the drag band shows nothing to
   shoot), P1462 (the placeholder lasts only while setup loads), P1479 ("Set level for me" needs a speech peak, so
-  someone talking), P1486 (the offline alert needs the engine disconnected; no debug seed does that).
+  someone talking). P1486 was ticked 2026-12-12 (see "Windows Sources audio and the Sounds page").
 
 ## Windows Sidekick → Community (2026-12-10, #2786)
 
@@ -1419,6 +1419,10 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   Reconnect is never pressed (YouTube's does nothing yet in GPUI: its consent has no home). Changed: the page's own
   sentences are text nodes (the paused lines, each command's phrases, the Commands and Remove messages descriptions,
   the no-account line, and every Sidekick `field_text_xs` description); they were drawn but not in the tree. Ticked.
+- **First-run offline (P1486)**: `scripts/lib/parity-proof-first-run-offline.mjs`, PASS 1/1. On Where you stream the
+  alert "Videorc is reconnecting. These controls come back in a moment." shows and X's Sign in is off; back online the
+  alert is gone and Sign in is on. Added: the debug `open-tab {dialog: "first-run", offline: true}` draws setup offline
+  over a connected backend (the engine is never stopped). Ticked.
 
 ## Counts
 
@@ -3505,7 +3509,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1483 | "Authorize X Live…" | Authorizes X native live | `renderer/components/first-run/destinations-step.tsx:142` | [x] | [x] | [x] |
 | P1484 | Pending "Waiting for your browser…" + "Copy link" + "Cancel" | Browser sign-in in progress | `renderer/components/first-run/destinations-step.tsx:168; renderer/components/streaming/destination-card.tsx:950` | [x] | [x] | [x] |
 | P1485 | YouTube consent "Connect YouTube to Videorc" | Policy links, checkbox, "Cancel" / "Continue to Google" | `renderer/components/first-run/destinations-step.tsx:173; renderer/components/streaming/destination-card.tsx:858` | [x] | [x] | [x] |
-| P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [ ] | [x] |
+| P1486 | Offline alert | Shown when the engine is disconnected | `renderer/components/first-run/destinations-step.tsx:239` | [x] | [x] | [x] |
 | P1487 | "Open Destinations" | Leaves setup to Destinations (stream keys, TikTok, Instagram) | `renderer/components/first-run/destinations-step.tsx:264` | [x] | [x] | [x] |
 | P1488 | Replay entry "Run setup again…" | In Settings → General and ⌘K | `renderer/components/settings/general-settings.tsx:244` | [x] | [x] | [x] |
 

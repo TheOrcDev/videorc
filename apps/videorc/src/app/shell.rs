@@ -1083,9 +1083,14 @@ impl Shell {
             None => {}
             Some(SmokeDialog::GoLive) => self.go_live.read(cx).open(),
             Some(SmokeDialog::Palette) => self.toggle_search(window, cx),
-            Some(SmokeDialog::FirstRun { step, goal }) => self
-                .first_run
-                .update(cx, |first_run, cx| first_run.open_first_run(step, goal, cx)),
+            Some(SmokeDialog::FirstRun {
+                step,
+                goal,
+                offline,
+            }) => self.first_run.update(cx, |first_run, cx| {
+                first_run.open_first_run(step, goal, cx);
+                first_run.smoke_set_offline(offline, cx);
+            }),
         }
         self.sync_docked_preview(cx);
         cx.notify();
