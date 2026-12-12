@@ -1442,6 +1442,13 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   Changed: the avatar's "Camera off" and the room person thumbnails' "Camera off" / "No picture yet" are label nodes;
   each was an aria label on a node with no role, which never reached the tree (Electron's are `sr-only` text). The
   Show stage (53/54, P388 disabled as before) and Guests page proofs pass again after the change. Ticked.
+- **Screen / window picker (P413)**: `scripts/lib/parity-proof-screen-picker.mjs`, PASS 3/3, mouse and the tree's
+  set-value only; it opens the picker, searches and shuts it with Escape, picking nothing. The list has a search field
+  and "None"; "Display 2" typed leaves only Display 2. Changed: the picker is searchable, and the backend's "Screens" /
+  "Windows" headings become the list's groups (they were dropped). This Windows build lists displays only, so the
+  groups (shown only with both kinds, as Electron's) were not seen. P422 stays open: the kit's search field has no
+  accessible name and its placeholder is always "Search…" (Electron's names screens and windows), a videorc-ui
+  change. Ticked.
 
 ## Counts
 
@@ -2012,7 +2019,7 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P411 | "Video" section description | "What people see." (+ fresh-frames note live) | `renderer/components/sources/video-sources.tsx:108` | [x] | [x] | [x] |
 | P412 | "Screen" row status chip | Live/needs permission/not shared etc. *(all; "Not shared" Linux (apps/desktop/src/renderer/src/lib/screen-share-recovery.ts:30))* | `renderer/components/sources/video-sources.tsx:117` | [x] | [x] | [x] |
-| P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [ ] | [x] |
+| P413 | "Screen / window" picker | Searchable, grouped; "None" when allowed *(all; locked when no grant (video-sources.tsx:272))* | `renderer/components/sources/video-sources.tsx:124` | [x] | [x] | [x] |
 | P414 | Screen facts line | Resolution/fps facts | `renderer/components/sources/video-sources.tsx:141` | [x] | [x] | [x] |
 | P415 | Scene line + "Open Scenes" | Which scene's screen; scrolls Studio Scenes | `renderer/components/sources/video-sources.tsx:144` | [x] | [x] | [x] |
 | P416 | "Synthetic diagnostic source" switch | Frame-number test screen *(dev builds only (:429))* | `renderer/components/sources/video-sources.tsx:162` | dev | dev | dev |

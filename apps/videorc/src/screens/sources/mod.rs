@@ -56,7 +56,7 @@ use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
-use videorc_kit::select::Select;
+use videorc_kit::select::{Select, SelectOption};
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::slider::{Slider, SliderEvent, SliderState};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
@@ -449,11 +449,15 @@ fn picker_accessibility_label(kind: SourceKind) -> &'static str {
     }
 }
 
+/// `DevicePicker`: its options under their group headings (`groupByKind`:
+/// Screens, then Windows), with a search field when `searchable` (the
+/// Screen / window picker, as Electron's is).
 fn fill_select(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     picker: &PickerView,
     disabled: bool,
+    searchable: bool,
 ) -> Select {
     let selected = picker
         .items
@@ -470,15 +474,23 @@ fn fill_select(
         .disabled(disabled)
         // The device picker's `w-full min-w-0`: it fills its column.
         .full_width(true)
+        .searchable(searchable)
         .value(selected.map(SharedString::from));
+    // A heading item starts a group; the options after it are under it.
+    let mut group: Option<&str> = None;
     for item in &picker.items {
         if !item.heading.is_empty() {
+            group = Some(item.heading.as_str());
             continue;
         }
         if item.disabled && !item.selected {
             continue;
         }
-        select = select.option(item.value.clone(), item.label.clone());
+        let mut option = SelectOption::new(item.value.clone(), item.label.clone());
+        if let Some(group) = group {
+            option = option.group(group.to_string());
+        }
+        select = select.option_item(option);
     }
     select
 }
@@ -1372,13 +1384,18 @@ impl SourcesPanel {
     ) -> AnyElement {
         let entity = cx.entity();
         let mut block = div().flex().flex_col().min_w(px(0.)).gap(px(6.)).child(
-            fill_select(id, picker_accessibility_label(kind), picker, disabled).on_change(
-                move |value, _, cx| {
-                    entity.update(cx, |panel, cx| {
-                        panel.select_device(kind, value.to_string(), cx);
-                    });
-                },
-            ),
+            fill_select(
+                id,
+                picker_accessibility_label(kind),
+                picker,
+                disabled,
+                kind == SourceKind::Capture,
+            )
+            .on_change(move |value, _, cx| {
+                entity.update(cx, |panel, cx| {
+                    panel.select_device(kind, value.to_string(), cx);
+                });
+            }),
         );
         for (role, words) in
             picker_lines(&picker.list_status, disabled_reason, switch_line.as_deref())
