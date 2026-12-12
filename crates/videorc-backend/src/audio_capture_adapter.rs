@@ -77,12 +77,18 @@ const MAX_CAPTURE_AGE: Duration = Duration::from_millis(100);
 /// pipes and reader threads add tens of ms under load. The session bus gives it
 /// `SYSTEM_AUDIO_PLAYOUT_DELAY` (150 ms) to arrive, so the worker must not drop
 /// what the bus would still place (retest 150: 37 s of a 12-minute take lost).
-const PULSE_MAX_CAPTURE_AGE: Duration = Duration::from_millis(250);
+///
+/// DirectShow (Windows) shares it: every Windows 11 session runs the bus at the
+/// same 150 ms, and the bus judges lateness itself. A laptop that stalls for a
+/// fifth of a second while it streams (Intel UHD 620, Quick Sync) handed one
+/// 20 ms packet over more than 100 ms after its end; the bus, itself running
+/// 190 ms behind, would have placed it, and the worker dropped it instead.
+const BUS_DEADLINE_MAX_CAPTURE_AGE: Duration = Duration::from_millis(250);
 
 fn max_capture_age(protocol: CaptureProtocol) -> Duration {
     match protocol {
-        CaptureProtocol::Pulse => PULSE_MAX_CAPTURE_AGE,
-        CaptureProtocol::AvFoundation | CaptureProtocol::DirectShow => MAX_CAPTURE_AGE,
+        CaptureProtocol::Pulse | CaptureProtocol::DirectShow => BUS_DEADLINE_MAX_CAPTURE_AGE,
+        CaptureProtocol::AvFoundation => MAX_CAPTURE_AGE,
     }
 }
 /// The largest PCM record the worker may describe: one second at 48 kHz.
@@ -211,9 +217,12 @@ const DSHOW_DROPOUT_FRAMES: i64 = DSHOW_STAMP_JITTER.as_millis() as i64 * 48;
 /// burst whose stamps run ahead of the smoothed count, so each matches the
 /// last pre-stall anchor, one packet plus the stall behind. Every anchor maps
 /// through the same graph clock, so that extrapolation is as exact as the
-/// anchor's own bracket; `MAX_CAPTURE_AGE`, not this window, decides what a
-/// stall loses (twice it, so the age check always judges first).
-const DSHOW_STALL_ALLOWANCE: Duration = Duration::from_millis(200);
+/// anchor's own bracket; `max_capture_age`, not this window, decides what a
+/// stall loses (twice it, so the age check always judges first). It follows
+/// the DirectShow age limit: at 200 ms against a 250 ms limit, a 210 to 250 ms
+/// stall stopped the worker here before the age check could keep its burst.
+const DSHOW_STALL_ALLOWANCE: Duration =
+    Duration::from_millis(2 * BUS_DEADLINE_MAX_CAPTURE_AGE.as_millis() as u64);
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -1771,8 +1780,74 @@ struct CaptureDiagnostics {
     pcm_frames: u64,
     pcm_gap_frames: u64,
     max_pcm_gap_frames: u64,
+    /// Frames the worker dropped, by cause: older than `max_capture_age`, or
+    /// refused by a full queue to the session bus. The bus counts both as one
+    /// producer loss, so only this line tells them apart.
+    stale_dropped_frames: u64,
+    queue_full_dropped_frames: u64,
+    last_drop_logged: Option<Instant>,
+    /// A packet reached the queue since the last drop line.
+    delivered_since_drop_logged: bool,
+}
+/// Why the worker dropped a packet it had assembled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureDrop {
+    Stale,
+    QueueFull,
+}
+impl CaptureDrop {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stale => "stale",
+            Self::QueueFull => "queue-full",
+        }
+    }
 }
 impl CaptureDiagnostics {
+    /// Counts a dropped packet and logs it, at most once a second; the
+    /// interval line carries the totals. Info, not a warning: a microphone
+    /// that stays open between sessions fills its queue while the next
+    /// session starts, before the bus reads it (laptop run 11: 0.3 to 0.9 s
+    /// at each start, none of it in a take). A take that loses audio says so
+    /// in the bus and microphone end-of-capture lines.
+    ///
+    /// A queue-full drop is logged again only once a packet has got through
+    /// since the last line. The idle meter holds a worker whose queue nothing
+    /// reads for as long as Studio is open with a microphone; that logged
+    /// once a second, all hour. Its drops are still counted, and the interval
+    /// line carries the totals.
+    fn dropped(&mut self, cause: CaptureDrop, frames: u64, age: Duration, now: Instant) {
+        match cause {
+            CaptureDrop::Stale => self.stale_dropped_frames += frames,
+            CaptureDrop::QueueFull => self.queue_full_dropped_frames += frames,
+        }
+        if self
+            .last_drop_logged
+            .is_some_and(|logged| now.saturating_duration_since(logged) < Duration::from_secs(1))
+        {
+            return;
+        }
+        if cause == CaptureDrop::QueueFull
+            && self.last_drop_logged.is_some()
+            && !self.delivered_since_drop_logged
+        {
+            return;
+        }
+        self.last_drop_logged = Some(now);
+        self.delivered_since_drop_logged = false;
+        tracing::info!(
+            cause = cause.label(),
+            frames,
+            age_ms = age.as_millis() as u64,
+            stale_dropped_frames = self.stale_dropped_frames,
+            queue_full_dropped_frames = self.queue_full_dropped_frames,
+            "Capture worker dropped a packet"
+        );
+    }
+    /// A packet reached the queue to the session bus.
+    fn delivered(&mut self) {
+        self.delivered_since_drop_logged = true;
+    }
     fn input(&mut self, line: &str, anchor: CaptureAnchor) -> Result<()> {
         let frames = u64::try_from(integer(line, "frames=")?)?;
         let rate = u64::try_from(integer(line, "rate=")?)?;
@@ -2037,6 +2112,8 @@ fn assemble_pcm_with(
                 pcm_frames = diagnostics.pcm_frames,
                 pcm_gap_frames = diagnostics.pcm_gap_frames,
                 max_pcm_gap_frames = diagnostics.max_pcm_gap_frames,
+                stale_dropped_frames = diagnostics.stale_dropped_frames,
+                queue_full_dropped_frames = diagnostics.queue_full_dropped_frames,
                 "Capture worker interval diagnostics"
             );
             last_diagnostic = time.now();
@@ -2044,8 +2121,10 @@ fn assemble_pcm_with(
         if captured_at > time.now() {
             thread::sleep(captured_at.saturating_duration_since(time.now()));
         }
-        if time.now().saturating_duration_since(captured_at) > max_capture_age(protocol) {
+        let age = time.now().saturating_duration_since(captured_at);
+        if age > max_capture_age(protocol) {
             stats.record_dropped_frames(packet.frames as u64);
+            diagnostics.dropped(CaptureDrop::Stale, packet.frames as u64, age, time.now());
             continue;
         }
         stats.record_captured_frames(packet.frames as u64);
@@ -2067,8 +2146,16 @@ fn assemble_pcm_with(
             channels: 2,
             samples,
         }) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => stats.record_dropped_frames(packet.frames as u64),
+            Ok(()) => diagnostics.delivered(),
+            Err(mpsc::TrySendError::Full(_)) => {
+                stats.record_dropped_frames(packet.frames as u64);
+                diagnostics.dropped(
+                    CaptureDrop::QueueFull,
+                    packet.frames as u64,
+                    time.now().saturating_duration_since(captured_at),
+                    time.now(),
+                );
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
         }
     }
@@ -2490,6 +2577,137 @@ mod tests {
         assert!(frames[0].captured_at.elapsed() < MAX_CAPTURE_AGE);
     }
 
+    /// Assembles one 20 ms DirectShow packet whose callback ran `delivered_ago`
+    /// before the worker reads it, on a frozen clock. Returns the frames sent
+    /// on and the frames dropped.
+    fn assemble_late_directshow_packet(delivered_ago: Duration) -> (Vec<AudioFrame>, u64) {
+        let pair = ClockPair::sample().unwrap();
+        let callback_wall_100ns = (pair.wall_ns - delivered_ago.as_nanos() as i128) / 100;
+        let (meta_tx, meta_rx) = mpsc::channel();
+        meta_tx
+            .send(format!(
+                "VIDEORC_DSHOW_CLOCK version=1 sample_100ns=0 graph_100ns=200000 wall_before_100ns={callback_wall_100ns} wall_after_100ns={callback_wall_100ns} bytes=3840 frames=960 rate=48000 channels=2 bits=16 format=1"
+            ))
+            .unwrap();
+        meta_tx.send(pcm(0, 0, 960)).unwrap();
+        drop(meta_tx);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        let bytes: Vec<u8> = (0..1920).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+        raw_tx.try_send(&bytes).unwrap();
+        drop(raw_tx);
+        let frozen = FrozenTime {
+            now: pair.monotonic,
+            wall_ns: pair.wall_ns,
+        };
+        let (out_tx, out_rx) = mpsc::sync_channel(4);
+        let stats = AudioCaptureStats::default();
+        let result = assemble_pcm_with(
+            &frozen,
+            CaptureProtocol::DirectShow,
+            pair,
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &stats,
+        );
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.to_string().contains("stopped producing")),
+            "the fixture ends at EOF, not at a rejection: {result:?}"
+        );
+        let frames: Vec<AudioFrame> = out_rx.try_iter().collect();
+        assert_eq!(
+            frames.len() as u64 * 960 + stats.dropped_frames(),
+            960,
+            "the packet is either sent on or counted as dropped"
+        );
+        (frames, stats.dropped_frames())
+    }
+
+    #[test]
+    fn a_directshow_packet_late_by_a_laptop_stall_still_reaches_the_bus() {
+        // Laptop run 10: a fifth-of-a-second stall while streaming handed a
+        // 20 ms packet over more than 100 ms after its end. The bus waits
+        // 150 ms (and was itself running behind), so the worker keeps it.
+        let (frames, dropped) = assemble_late_directshow_packet(Duration::from_millis(180));
+        assert_eq!(dropped, 0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].samples, vec![0.25; 1920]);
+
+        // Past the 250 ms budget it is stale, as on Linux.
+        let (frames, dropped) = assemble_late_directshow_packet(Duration::from_millis(300));
+        assert!(frames.is_empty());
+        assert_eq!(dropped, 960);
+        assert_eq!(
+            max_capture_age(CaptureProtocol::DirectShow),
+            max_capture_age(CaptureProtocol::Pulse)
+        );
+        assert_eq!(
+            max_capture_age(CaptureProtocol::AvFoundation),
+            MAX_CAPTURE_AGE
+        );
+    }
+
+    #[test]
+    fn a_dropped_packet_is_counted_by_its_cause_and_logged_once_a_second() {
+        let start = Instant::now();
+        let mut diagnostics = CaptureDiagnostics::default();
+        diagnostics.dropped(CaptureDrop::Stale, 960, Duration::from_millis(260), start);
+        assert_eq!(diagnostics.last_drop_logged, Some(start));
+        let later = start + Duration::from_millis(400);
+        diagnostics.dropped(
+            CaptureDrop::QueueFull,
+            480,
+            Duration::from_millis(30),
+            later,
+        );
+        // Inside the second: counted, not logged again.
+        assert_eq!(diagnostics.last_drop_logged, Some(start));
+        // The bus reads the queue again.
+        diagnostics.delivered();
+        let next = start + Duration::from_millis(1_100);
+        diagnostics.dropped(CaptureDrop::QueueFull, 480, Duration::from_millis(30), next);
+        assert_eq!(diagnostics.last_drop_logged, Some(next));
+        assert_eq!(diagnostics.stale_dropped_frames, 960);
+        assert_eq!(diagnostics.queue_full_dropped_frames, 960);
+    }
+
+    #[test]
+    fn an_idle_meter_worker_logs_a_full_queue_once() {
+        // The idle meter's worker: 16 packets fill the queue, then nothing
+        // reads it. A minute of 20 ms packets is counted, not logged each
+        // second.
+        let start = Instant::now();
+        let mut diagnostics = CaptureDiagnostics::default();
+        for _ in 0..16 {
+            diagnostics.delivered();
+        }
+        for packet in 0..3_000 {
+            diagnostics.dropped(
+                CaptureDrop::QueueFull,
+                960,
+                Duration::from_millis(2),
+                start + Duration::from_millis(packet * 20),
+            );
+        }
+        assert_eq!(diagnostics.last_drop_logged, Some(start));
+        assert_eq!(diagnostics.queue_full_dropped_frames, 3_000 * 960);
+
+        // A session reads it again: the next full queue is logged.
+        diagnostics.delivered();
+        let read = start + Duration::from_secs(61);
+        diagnostics.dropped(CaptureDrop::QueueFull, 960, Duration::from_millis(2), read);
+        assert_eq!(diagnostics.last_drop_logged, Some(read));
+
+        // A stale drop is always worth a line, read or not.
+        let stale = read + Duration::from_secs(2);
+        diagnostics.dropped(CaptureDrop::Stale, 960, Duration::from_millis(260), stale);
+        assert_eq!(diagnostics.last_drop_logged, Some(stale));
+    }
+
     #[test]
     fn a_burst_after_a_capture_stall_may_stamp_two_buffers_in_one_millisecond() {
         // Intel SST under a 250 ms stall of the worker: (stamp ms, graph read
@@ -2699,6 +2917,32 @@ mod tests {
         assert_eq!(steps.iter().filter(|step| **step != 960).count(), 1);
         // On the buffer after the first late one: that one confirms the loss.
         assert!(steps[20] >= 960 + DSHOW_DROPOUT_FRAMES, "{steps:?}");
+    }
+
+    #[test]
+    fn a_directshow_stall_under_the_capture_age_keeps_the_worker_running() {
+        // A 245 ms capture-thread stall: past the old 100 ms age limit, under
+        // the 250 ms one. The held buffers arrive a millisecond apart, so the
+        // burst's PCM matches the last pre-stall anchor up to the stall plus a
+        // packet behind. With a 200 ms stall allowance that is 230 ms, and the
+        // burst stopped the worker ("PCM lies outside its captured packet
+        // clock interval") before the age check could judge it.
+        let stall_ms = 245;
+        let burst: Vec<i64> = (0..40)
+            .map(|n| {
+                if n >= 10 {
+                    (stall_ms - 19 * (n - 10)).max(0)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let positions = delivery_stamped_intervals(&burst, DSHOW_STAMP_JITTER, true).unwrap();
+        assert!(
+            positions.windows(2).all(|pair| pair[1] - pair[0] == 960),
+            "a stall is not lost audio: {positions:?}"
+        );
+        assert!(DSHOW_STALL_ALLOWANCE > max_capture_age(CaptureProtocol::DirectShow));
     }
 
     #[test]
@@ -3177,8 +3421,8 @@ mod tests {
         );
         assert!(frames.is_empty());
 
-        // macOS and Windows keep their 100 ms match budget: the same 130 ms
-        // trail is refused.
+        // macOS keeps its 100 ms match budget: the same 130 ms trail is
+        // refused.
         let (result, frames) = run(
             CaptureProtocol::AvFoundation,
             vec![metadata(), pcm(0, 0, 480)],
@@ -3393,7 +3637,8 @@ mod tests {
         for frame in &fresh {
             assert_eq!(frame.samples, vec![0.0; packet_frames * 2]);
             assert!(
-                clock_now.saturating_duration_since(frame.captured_at) <= PULSE_MAX_CAPTURE_AGE
+                clock_now.saturating_duration_since(frame.captured_at)
+                    <= BUS_DEADLINE_MAX_CAPTURE_AGE
             );
         }
         drop(metadata_tx);
