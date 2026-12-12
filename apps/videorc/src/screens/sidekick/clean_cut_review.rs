@@ -1833,7 +1833,15 @@ fn ready_body(
                 .min_h(px(240.))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|screen, _: &MouseDownEvent, _, cx| {
+                    cx.listener(|screen, _: &MouseDownEvent, window, cx| {
+                        // A press on a word, or beside the words, gives the
+                        // keys back to the review, as the browser focuses
+                        // Electron's review on a press in it: after a
+                        // button (Mute, a chip), "click a word to jump
+                        // there" then Space plays from it.
+                        if let Some(review) = screen.review() {
+                            review.focus.focus(window, cx);
+                        }
                         screen.review_tap_transcript(cx)
                     }),
                 )

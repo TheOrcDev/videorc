@@ -398,7 +398,8 @@ consent dialog is answered Not now. No sound plays.
 - **P1250**: the keep/cut button is each condensed part's (Drop / Keep / Leave out / Bring back, Electron's
   `BlockRow`), proved in the condensed review.
 - **P1244** "Cut selection" is disabled until words are selected. A later run (2026-12-11) drags over four words, and
-  Backspace cuts them (see "Clean cut review: a selection and the keys" below). **P1247** is half proved there.
+  Backspace cuts them (see "Clean cut review: a selection and the keys" below). **P1247** is half proved there (the
+  rest, and the tick, 2026-12-12).
 
 ## Windows Go Live dialog (2026-12-10, #2786)
 
@@ -1279,7 +1280,22 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   draft, and Undo comes on. From the review's body, ↓ selects the first cut and Enter keeps it, and Undo comes on.
 - **Ticked**: P1244.
 - **Left open**: P1247. ↑ ↓ and Enter are proved, but Space plays sound and is never pressed, and ← → seek a player with
-  nothing to play (the fake recordings have no files), so nothing shows the seek.
+  nothing to play (the fake recordings have no files), so nothing shows the seek. (Ticked 2026-12-12, below.)
+- **Space and ← → on a real take (2026-12-12)**: two more states, `cc-review-play-key` and `cc-review-seek-keys`. The
+  newest of the seeding launch's own takes (its 12 s test pattern) stands in for "Building a Rust CLI": a `run` step
+  reads its id and file from the proof profile's database and swaps them in for the fake recording's, and the real
+  backend plays it. ← → are pressed paused: → → reach 0:10 and ← is back at 0:05 ("Playhead: 0:05 of 0:12"). For
+  Space the player is muted first and the state checks it reads Unmute (the backend's own muted status), with the
+  owner's go: Space shows Pause, Space again Play. Nothing was heard. The whole area passes, 53/53. P1247 ticked.
+  - **Changed**: a press on a transcript word (or beside the words) gives the keys back to the review, as the browser
+    focuses Electron's review on a press in it. In GPUI the review took the keys only as it opened, so after any button
+    (Mute, a chip, Undo) Space and the arrows did nothing until the review was opened again; "click a word to jump
+    there" and then Space now plays from that word.
+  - **Found**: since W187 (#3019) Sidekick follows the app's account store, which takes the account from the
+    `account.changed` event itself, and the proof pushed `{}` (and its fake `account.get` had no username, which the
+    app reads as signed out). So every clean-cut state ran signed out: the card said "Sign in to use Clean cut" and the
+    auto switch was disabled, and `cc-consent-dialog` and `cc-needs-consent` failed. The pushed event now carries the
+    state's account (a fake signed-in "proof", or signed out), and the card is unlocked again where it should be.
 
 ## Windows Library Cloud: the recording menu's arrow walk (2026-12-11, #2786)
 
@@ -3258,7 +3274,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1244 | "Cut selection" (Backspace/Delete) | Removes the selected words | `renderer/components/clean-cut/clean-cut-review.tsx:789` | [x] | [x] | [x] |
 | P1245 | "Undo" (⌘/Ctrl+Z) / "Redo" (⌘/Ctrl+Shift+Z) | Undoes or redoes draft edits | `renderer/components/clean-cut/clean-cut-review.tsx:809` | [x] | [x] | [x] |
 | P1246 | "Follow playback" switch | Transcript scrolls with playback | `renderer/components/clean-cut/clean-cut-review.tsx:841` | [x] | [x] | [x] |
-| P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [ ] | [x] |
+| P1247 | Keys: Space play, ←/→ seek ±5s, ↑/↓ step removals, Enter toggle | Review keyboard control | `renderer/components/clean-cut/clean-cut-review.tsx:664` | [x] | [x] | [x] |
 | P1248 | "Kinds of cuts" toggle chips | Turns categories of removals on or off | `renderer/components/clean-cut/clean-cut-review.tsx:1087` | [x] | [x] | [x] |
 | P1249 | Timeline pins (tooltip, click seeks) | Jumps to a removal | `renderer/components/clean-cut/clean-cut-review.tsx:1172` | [x] | [x] | [x] |
 | P1250 | Transcript words / removal blocks with keep/cut button | Toggles individual removals | `renderer/components/clean-cut/clean-cut-transcript.tsx:513` | [x] | [x] | [x] |
