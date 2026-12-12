@@ -10,7 +10,7 @@ use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::{StudioBackend, connection_blocked_reason};
 use videorc_app_core::{BackendClient, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
-use videorc_kit::label::static_text;
+use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::text;
 use videorc_kit::{Button, ButtonSize, ButtonVariant, PanelSection};
@@ -268,7 +268,8 @@ impl TakeoverSection {
                     .min_h(px(32.))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(view.hint),
+                    // Words a screen reader reads, as Electron's line is.
+                    .child(static_text_with_id("takeover-hint", view.hint)),
             )
             .into_any_element()
     }

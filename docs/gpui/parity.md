@@ -1431,6 +1431,12 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   More). Proved: More open at launch from the profile, pressing More writes the file shut and open again, the header's
   title opens and shuts it, Mute leaves it alone; the "Muted" chip and "Sync +40 ms" tag; "+6.0 dB. Reset to 0.0 dB"
   and, pressed, gone. Proof `LAUNCH.before` and `run` steps now get the run's `profileDir`. Ticked.
+- **Studio takeovers (P270, P271)**: `scripts/lib/parity-proof-studio-takeover.mjs`, PASS 4/4 with the profile's two
+  seeded image takeovers, mouse only. A click on "Takeover Be Right Back" covers the output (the line names it, and the
+  microphone strip says "Muted for takeover", the backend's own state); a second click returns, and the idle line is
+  back. Changed: the line under the takeovers is a text node (it was drawn but not in the tree). Still missing: the
+  buttons don't say they are pressed (Electron's `aria-pressed`); the kit's `Button` has no pressed state, a
+  videorc-ui change. Ticked.
 
 ## Counts
 
@@ -1789,8 +1795,8 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P268 | "Takeover" header + "Open Images" cog | Opens Images page | `renderer/components/studio/session-panel.tsx:680` | [x] | [x] | [x] |
 | P269 | Empty "No takeovers yet." + "Add in Images" | Opens Images | `renderer/components/studio/session-panel.tsx:684` | [x] | [x] | [x] |
-| P270 | Takeover buttons (by name) | Cover output / click again to return | `renderer/components/studio/session-panel.tsx:703` | [x] | [ ] | [x] |
-| P271 | Hint line | What a click does, or disconnected reason | `renderer/components/studio/session-panel.tsx:740` | [x] | [ ] | [x] |
+| P270 | Takeover buttons (by name) | Cover output / click again to return | `renderer/components/studio/session-panel.tsx:703` | [x] | [x] | [x] |
+| P271 | Hint line | What a click does, or disconnected reason | `renderer/components/studio/session-panel.tsx:740` | [x] | [x] | [x] |
 
 ### Studio dashboard bottom row (studio-dashboard-bottom-row.tsx)
 
