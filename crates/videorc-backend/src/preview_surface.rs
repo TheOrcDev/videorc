@@ -494,8 +494,19 @@ pub async fn apply_main_owned_preview_surface_bounds(
             .await
             .map_err(|_| PreviewSurfaceBusy::MESSAGE.to_string())?;
         let mut slot = state.preview_surface.lock().await;
-        apply_validated_main_owned_preview_surface_bounds(&mut slot, params)?;
+        let applied = apply_validated_main_owned_preview_surface_bounds(&mut slot, params)?;
         slot.lifecycle_revision = slot.lifecycle_revision.saturating_add(1);
+        drop(slot);
+        if matches!(
+            applied.state,
+            PreviewSurfaceState::Starting | PreviewSurfaceState::Live
+        ) && applied.width > 0
+            && applied.height > 0
+        {
+            state
+                .preview_cpu_ring
+                .set_target_size(applied.width, applied.height);
+        }
     }
 
     reconcile_live_preview_compositor(state).await;
@@ -654,7 +665,7 @@ async fn create_preview_surface_with_reconcile_hook(
         slot.lifecycle_revision = slot.lifecycle_revision.saturating_add(1);
         let reused = slot.status.state == PreviewSurfaceState::Live
             && (capture_active || slot.status.target_fps == target_fps);
-        if reused {
+        let next = if reused {
             let mut next = slot.status.clone();
             next.source = source;
             next.target_fps = target_fps;
@@ -674,8 +685,7 @@ async fn create_preview_surface_with_reconcile_hook(
                 // Never let later surface teardown target that stale run id.
                 slot.run_id = None;
             }
-            slot.status = next.clone();
-            true
+            next
         } else {
             let had_surface = slot.run_id.is_some()
                 || matches!(
@@ -740,9 +750,16 @@ async fn create_preview_surface_with_reconcile_hook(
                 host_update,
             );
             next.pending_host_command_count = pending_host_command_count(&slot);
-            slot.status = next.clone();
-            false
+            next
+        };
+        let (width, height) = (next.width, next.height);
+        slot.status = next;
+        drop(slot);
+        // Keep the target update ordered with the surface lifecycle changes.
+        if width > 0 && height > 0 {
+            state.preview_cpu_ring.set_target_size(width, height);
         }
+        reused
     };
 
     if reused {
@@ -788,7 +805,16 @@ async fn update_preview_surface_bounds_with_reconcile_hook(
             );
         }
         next.pending_host_command_count = pending_host_command_count(&slot);
-        slot.status = next.clone();
+        let (width, height) = (next.width, next.height);
+        let active = matches!(
+            next.state,
+            PreviewSurfaceState::Starting | PreviewSurfaceState::Live
+        );
+        slot.status = next;
+        drop(slot);
+        if active && width > 0 && height > 0 {
+            state.preview_cpu_ring.set_target_size(width, height);
+        }
     }
 
     register_preview_surface_resize(state).await;
@@ -858,7 +884,9 @@ async fn destroy_preview_surface_with_reconcile_hook(
         next.message = Some("Native preview surface stopped.".to_string());
         slot.main_owned_bounds = None;
         slot.main_owned_host_bounds = None;
-        slot.status = next.clone();
+        slot.status = next;
+        drop(slot);
+        state.preview_cpu_ring.clear_target_size();
         lifecycle_revision
     };
 
@@ -2360,6 +2388,91 @@ mod tests {
             screen_height: Some(1080.0),
             ..Default::default()
         }
+    }
+
+    // Linux memfd handles use distinct file descriptors, so this writer can
+    // run alongside the CPU ring tests without sharing a mapping name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cpu_ring_tracks_preview_surface_viewport() {
+        let state = test_state();
+        let create = |width, height| {
+            create_preview_surface(
+                state.clone(),
+                PreviewSurfaceCreateParams {
+                    bounds: bounds(width, height),
+                    target_fps: 60,
+                    source: PreviewSurfaceSource::Synthetic,
+                },
+            )
+        };
+        create(256.0, 144.0).await.unwrap();
+
+        // Keep a 4K program frame independent of the preview compositor.
+        let store: crate::compositor::CompositorFrameStore =
+            Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        store.lock().unwrap().publish(
+            1,
+            3840,
+            2160,
+            crate::compositor::CompositorPixelFormat::yuv420p_cpu_buffer(),
+            Instant::now(),
+            vec![128; 3840 * 2160 * 3 / 2],
+        );
+        let service = &state.preview_cpu_ring;
+        let (_, _owner) = service
+            .open(
+                1,
+                crate::virtual_camera::PixelDemand::new(),
+                Box::new(move || Some(store.clone())),
+                Box::new(|_| None),
+                None,
+            )
+            .unwrap();
+        let wait_for_size = async |size| {
+            within_gate_timeout(&format!("CPU preview ring at {size:?}"), async {
+                while service
+                    .status()
+                    .ring
+                    .is_none_or(|ring| (ring.width, ring.height) != size)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        };
+        wait_for_size((512, 288)).await;
+
+        create(224.0, 126.0).await.unwrap();
+        wait_for_size((448, 252)).await;
+
+        update_preview_surface_bounds(
+            &state,
+            PreviewSurfaceBoundsParams {
+                bounds: bounds(160.0, 90.0),
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_size((320, 180)).await;
+
+        apply_main_owned_preview_surface_bounds(
+            &state,
+            MainOwnedPreviewSurfaceBoundsParams {
+                bounds: MainOwnedPreviewSurfaceBounds {
+                    bounds: bounds(192.0, 108.0),
+                    order_above_window_handle: None,
+                    physical_placement: None,
+                },
+                generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_size((384, 216)).await;
+
+        destroy_preview_surface(&state).await.unwrap();
+        wait_for_size((1280, 720)).await;
     }
 
     #[cfg(not(target_os = "windows"))]

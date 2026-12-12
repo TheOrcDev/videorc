@@ -18799,6 +18799,7 @@ fn compositor_backend_label(backend: Option<CompositorBackend>) -> &'static str 
     match backend {
         Some(CompositorBackend::Metal) => "metal",
         Some(CompositorBackend::D3d11) => "d3d11",
+        Some(CompositorBackend::Gles) => "gles",
         Some(CompositorBackend::Cpu) => "cpu",
         Some(CompositorBackend::CpuFallback) => "cpu-fallback",
         None => "unknown",

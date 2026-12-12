@@ -77,9 +77,12 @@ async fn rest_controller(
     logger: Logger,
 ) {
     let mut resting = false;
+    let mut was_occluded = false;
     loop {
         let away = *host_away.borrow_and_update();
         let hidden = *occluded.borrow_and_update();
+        let uncovered = was_occluded && !hidden && !away;
+        was_occluded = hidden;
         let want = away || hidden;
         if want && !resting {
             tokio::select! {
@@ -106,11 +109,14 @@ async fn rest_controller(
             resting = false;
             logger.log(
                 Level::Info,
-                "[preview] a Preview shows again: the feed is back",
+                "[preview] a Preview is visible again; resuming the feed",
             );
             if feed.send(FeedCommand::Rest(false)).is_err() {
                 return;
             }
+        }
+        if uncovered && feed.send(FeedCommand::Kick).is_err() {
+            return;
         }
         tokio::select! {
             changed = host_away.changed() => if changed.is_err() { return },
@@ -942,6 +948,14 @@ impl PreviewElement {
         Ok(())
     }
 
+    /// Wayland positions take effect on the parent window's next commit.
+    #[cfg(target_os = "linux")]
+    pub fn watch_wayland_parent_redraw(&self, tx: tokio::sync::mpsc::Sender<()>) {
+        if let Some(presenter) = &self.native.presenter {
+            presenter.watch_parent_redraw(tx);
+        }
+    }
+
     /// Plan 220 S4.2c, Linux: builds the presenter's child in `window` (a
     /// subsurface under Wayland, a child window under X11) and places it on
     /// the rect given so far; a child in another window goes first. The
@@ -1209,8 +1223,8 @@ impl PreviewElement {
         {
             t.hidden_by_host = !visible;
         }
-        self.apply_layer_hidden();
         self.send_bounds();
+        self.apply_layer_hidden();
     }
 
     pub fn visible(&self) -> bool {
