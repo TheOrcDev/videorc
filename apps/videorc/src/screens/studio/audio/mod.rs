@@ -239,12 +239,11 @@ impl AudioSection {
         cx.spawn(async move |this, cx| {
             loop {
                 let active = match events.recv().await {
-                    Ok(BackendEvent::Untyped { event, payload })
-                        if event == ACTIVE_CHANGED_EVENT =>
-                    {
-                        Some(!payload.is_null())
-                    }
-                    Ok(_) => continue,
+                    Ok(event) => match takeover_news(&event) {
+                        TakeoverNews::Active(active) => Some(active),
+                        TakeoverNews::Reread => None,
+                        TakeoverNews::Ignore => continue,
+                    },
                     // Some news was missed: read the takeover again.
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
@@ -878,6 +877,65 @@ impl Render for AudioSection {
             channels.child(list).into_any_element()
         };
         PanelSection::new(STUDIO_AUDIO_FOCUS).child(body)
+    }
+}
+
+/// What a backend event means for the takeover the Audio strip follows (P206).
+#[derive(Debug, PartialEq, Eq)]
+enum TakeoverNews {
+    /// `screens.active.changed`: a takeover went on air (`true`) or ended.
+    Active(bool),
+    /// Events were missed (the backend's or this client's queue lagged): the
+    /// change may be among them, so read the takeover again.
+    Reread,
+    Ignore,
+}
+
+fn takeover_news(event: &BackendEvent) -> TakeoverNews {
+    match event {
+        BackendEvent::Untyped { event, payload } if event == ACTIVE_CHANGED_EVENT => {
+            TakeoverNews::Active(!payload.is_null())
+        }
+        BackendEvent::EventsLagged(_) | BackendEvent::ClientLagged { .. } => TakeoverNews::Reread,
+        _ => TakeoverNews::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod takeover_news_tests {
+    use super::*;
+    use videorc_app_core::client::EventsLagged;
+
+    #[test]
+    fn lag_events_read_the_takeover_again() {
+        let lagged = BackendEvent::EventsLagged(EventsLagged {
+            skipped: 3,
+            occurred_at: "2026-12-12T00:00:00Z".into(),
+        });
+        assert_eq!(takeover_news(&lagged), TakeoverNews::Reread);
+        assert_eq!(
+            takeover_news(&BackendEvent::ClientLagged { skipped: 2 }),
+            TakeoverNews::Reread
+        );
+    }
+
+    #[test]
+    fn the_active_change_sets_the_takeover_and_other_news_is_ignored() {
+        let on = BackendEvent::Untyped {
+            event: ACTIVE_CHANGED_EVENT.into(),
+            payload: serde_json::json!({ "id": "brb" }),
+        };
+        assert_eq!(takeover_news(&on), TakeoverNews::Active(true));
+        let off = BackendEvent::Untyped {
+            event: ACTIVE_CHANGED_EVENT.into(),
+            payload: serde_json::Value::Null,
+        };
+        assert_eq!(takeover_news(&off), TakeoverNews::Active(false));
+        let other = BackendEvent::Untyped {
+            event: "screens.list.changed".into(),
+            payload: serde_json::Value::Null,
+        };
+        assert_eq!(takeover_news(&other), TakeoverNews::Ignore);
     }
 }
 

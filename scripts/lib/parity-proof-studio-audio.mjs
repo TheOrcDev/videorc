@@ -19,7 +19,6 @@ const pickMic = {
   cmd: ['select-microphone-device', { microphoneId: TEST_MIC, settleMs: 1500 }],
   wait: 500
 }
-const micOff = { cmd: ['select-microphone-device', { off: true }], wait: 500 }
 const audio = (patch) => ({
   cmd: ['studio-capture-configure', { config: { audio: patch } }],
   wait: 800
