@@ -738,6 +738,20 @@ impl Shell {
                         .update(cx, |studio, cx| studio.open_add_scene(window, cx));
                 }
                 Command::SceneBackground => this.open_scene_background(window, cx),
+                // Plan 215 D4: the Studio's own Edit scene.
+                Command::EditScene => this.open_page(PageId::Layouts, window, cx),
+                Command::DestinationsView(view) => {
+                    let view = *view;
+                    this.open_page(PageId::Live, window, cx);
+                    this.destinations
+                        .update(cx, |destinations, cx| destinations.open_view(view, cx));
+                }
+                Command::ConnectAgent => {
+                    this.open_page(PageId::Settings, window, cx);
+                    this.settings.update(cx, |settings, cx| {
+                        settings.connect_agent_from_palette(window, cx)
+                    });
+                }
                 // ⌘K's Avatar and Sidekick tabs: the page, on that tab.
                 Command::AvatarTab(index) => {
                     let index = *index;

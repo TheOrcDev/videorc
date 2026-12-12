@@ -514,7 +514,8 @@ Shift+Tab, never Enter.
 - **App change**: the group headings, "No results found." and the footer's words are text nodes (the kit's
   `CommandGroup` and `CommandEmpty`, and the palette's footer).
 - **Left open, not built**: the GPUI palette has no "Edit scene" (P096; Background settings is there), no "Upcoming
-  events" or "Discord announcements" (P097) and no "Connect an agent…" (P107; Agents on shows only Stop agents).
+  events" or "Discord announcements" (P097) and no "Connect an agent…" (P107; Agents on shows only Stop agents). (Built and
+  ticked later, 2026-12-12: see "Palette: Edit scene, Upcoming, Discord and Connect an agent".)
 - **Left open**: P089 (the blur command, hidden while camera effects are off on Windows, as noted above).
 
 ## Windows Settings → Remote (2026-12-10, #2786)
@@ -1466,6 +1467,15 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   the Sounds page's `pageOffline`) draws the page as if the engine were reconnecting, over a connected one: "Videorc is
   reconnecting. These controls come back in a moment." with Open the room disabled, and gone again after. With the
   locked and session alerts already proved, P896 is ticked.
+- **Palette: Edit scene, Upcoming, Discord and Connect an agent (P096, P097, P107)**: `scripts/lib/parity-proof-palette.mjs`,
+  PASS 32/32 over eight states. Changed: the GPUI palette had none of these rows, on any platform; it now has "Edit
+  scene" under Scene (the Scene page, which turns its editor on as it lands, as the Studio's Edit scene), "Upcoming
+  events" and "Discord announcements" (Destinations on that tab) and "Connect an agent…" under Settings (Settings →
+  Remote with the connect dialog open, while the page's own button would be on), with Electron's words, keywords,
+  contexts and glyphs. Four new states run each row by a click from the Library page, after letters typed into the
+  open palette bring it into view (a click lands only on a row in view; the Library takes no plain letter): the page
+  is Scene, Destinations on Upcoming, on Discord, and the "Connect an agent" dialog is open (closed unanswered).
+  Ticked.
 - **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
   `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
   free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
@@ -1626,8 +1636,8 @@ until the runtime, visual and accessibility checks above can run.
 | P093 | Session: "Save a 30-second clip" / "Save a 1-minute clip" | Saves a clip; shown while live or replay is on | `renderer/components/command-palette.tsx:397` | [x] | [x] | [x] |
 | P094 | Session: "Stop agents" | Stops every agent action and turns Agents off | `renderer/components/command-palette.tsx:419` | [x] | [x] | [x] |
 | P095 | Group "Pages": every sidebar page + "Health" | Opens the page; shows its key *(Guests only with talk shows)* | `renderer/components/command-palette.tsx:441` | [x] | [x] | [x] |
-| P096 | Pages: "Edit scene", "Background settings" | Scene editor; Scene background panel | `renderer/components/command-palette.tsx:462` | [x] | [ ] | [x] |
-| P097 | Pages: "Upcoming events", "Discord announcements" | Opens those Destinations views | `renderer/components/command-palette.tsx:493` | [x] | [ ] | [x] |
+| P096 | Pages: "Edit scene", "Background settings" | Scene editor; Scene background panel | `renderer/components/command-palette.tsx:462` | [x] | [x] | [x] |
+| P097 | Pages: "Upcoming events", "Discord announcements" | Opens those Destinations views | `renderer/components/command-palette.tsx:493` | [x] | [x] | [x] |
 | P098 | Pages: "Open notifications" | Opens the bell's list | `renderer/components/command-palette.tsx:513` | [x] | [x] | [x] |
 | P099 | Group "Windows": "Open/Close Preview", "Notes", "Stream Manager", "Captions reader" | Toggles each window | `renderer/components/command-palette.tsx:527` | [x] | [x] | [x] |
 | P100 | Windows: "Hide Stream Manager from stream" / "Show Stream Manager on stream" | Toggles capture hiding for Stream Manager *(disabled on Linux ("This system cannot hide a window from screen capture.") (window-capture-protection.ts:64))* | `renderer/components/command-palette.tsx:578` | [x] | [x] | [x] |
@@ -1637,7 +1647,7 @@ until the runtime, visual and accessibility checks above can run.
 | P104 | Group "Avatar": "Profile", "Greetings" | Opens Avatar tabs | `renderer/components/command-palette.tsx:723` | [x] | [x] | [x] |
 | P105 | Group "Sidekick": "Overview", "Chat", "Community", "Voice", "Reports", "Clean cut" | Opens Sidekick tabs | `renderer/components/command-palette.tsx:742` | [x] | [x] | [x] |
 | P106 | Group "Settings": "General", "Permissions", "Shortcuts" (⌘/), "Remote", "About" | Opens Settings tabs | `renderer/components/command-palette.tsx:761` | [x] | [x] | [x] |
-| P107 | Settings: "Connect an agent…" | Settings → Remote with the connect dialog open | `renderer/components/command-palette.tsx:777` | [x] | [ ] | [x] |
+| P107 | Settings: "Connect an agent…" | Settings → Remote with the connect dialog open | `renderer/components/command-palette.tsx:777` | [x] | [x] | [x] |
 | P108 | Settings: "Run setup again…" | Replays first-run setup; hidden during a session | `renderer/components/command-palette.tsx:794` | [x] | [x] | [x] |
 | P109 | Group "Appearance": "Light", "Dark", "System" (checked) | Sets the theme | `renderer/components/command-palette.tsx:808` | [x] | [x] | [x] |
 | P110 | Appearance: "Chat in Studio" (checked) | Toggles the studioChat setting | `renderer/components/command-palette.tsx:839` | [x] | [x] | [x] |

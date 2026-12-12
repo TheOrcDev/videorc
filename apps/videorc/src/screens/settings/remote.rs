@@ -25,6 +25,19 @@ pub(super) struct Confirmation {
 }
 
 impl SettingsScreen {
+    /// ⌘K's Connect an agent… (plan 209 S7, P107): Remote, with the dialog
+    /// open while its button would be on; else the button says why.
+    pub(crate) fn connect_agent_from_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(videorc_app_core::settings_page::SettingsTab::Remote, cx);
+        if !self.disabled() && self.agents.is_some() {
+            self.open_connect_agent(window, cx);
+        }
+    }
+
     /// P1421: Connect an agent… opens the dialog (made on first use).
     fn open_connect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = self.agents.as_ref().is_some_and(|status| status.enabled);
