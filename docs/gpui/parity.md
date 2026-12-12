@@ -1042,7 +1042,8 @@ that window never moved the focus. Its name and its `focus` action pass.
 `scripts/lib/parity-proof-guests-page.mjs` gained `gp-locked` and a session-lock row: PASS 41/41 rows. `gp-locked` is
 the cloud status with no plan, which shows "Talk shows with guests come with Videorc Premium." and View Premium. The
 session lock is a pushed recording holding a closed room. P896 stays open: its third alert, the offline one ("Videorc is
-reconnecting…"), follows the real backend connection, and the proxy can't fake that.
+reconnecting…"), follows the real backend connection, and the proxy can't fake that. (Ticked later, 2026-12-12, with the
+debug `guests-page-offline`.)
 
 ## Windows Destinations: Open focuses the card (P691) (2026-12-11, #2786)
 
@@ -1460,6 +1461,11 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   `Rows { processing }` was dropped); it is Electron's `ProcessingRow` now, a list row with a spinner and an outline
   "Processing" badge. The Library Cloud proof's cloud states pass again after the change (the player states were not
   run: they press Play). Ticked.
+- **Guests offline lock (P896)**: `scripts/lib/parity-proof-guests-page.mjs` gained `gp-offline`, PASS 50/50 for the
+  whole proof. The new debug-only `guests-page-offline {offline}` (compiled out of release builds, never packaged, as
+  the Sounds page's `pageOffline`) draws the page as if the engine were reconnecting, over a connected one: "Videorc is
+  reconnecting. These controls come back in a moment." with Open the room disabled, and gone again after. With the
+  locked and session alerts already proved, P896 is ticked.
 - **Recordings folder free space (P676, P1337)**: `scripts/lib/parity-proof-output-folder.mjs`, PASS 5/5, and
   `scripts/lib/parity-proof-library-local.mjs`, PASS 50/50. A chosen folder on Output says "63.8 GB free" (the drive's
   free space, as PowerShell reads it), and the Library's footer, with a chosen folder, "7 recordings · 350 MB · 61 GB
@@ -2728,7 +2734,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P896 | Offline / LockAlert ("View Premium") / session lock | Why the room is unavailable | `renderer/components/guests/guests-tab.tsx:145` | [x] | [ ] | [x] |
+| P896 | Offline / LockAlert ("View Premium") / session lock | Why the room is unavailable | `renderer/components/guests/guests-tab.tsx:145` | [x] | [x] | [x] |
 | P897 | Room row (status dot, phase label, "Backstage time counts after 30 min") | Room phase | `renderer/components/guests/guests-tab.tsx:157` | [x] | [x] | [x] |
 | P898 | Count badges ("N want to join", "N on stage", "N backstage") | Room counts | `renderer/components/guests/guests-tab.tsx:171` | [x] | [x] | [x] |
 | P899 | "Open the room" / "Opening…" | Opens cloud room with title/platforms | `renderer/components/guests/guests-tab.tsx:188` | [x] | [x] | [x] |

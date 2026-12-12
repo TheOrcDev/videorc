@@ -1710,6 +1710,14 @@ impl Shell {
             .update(cx, |sounds, cx| sounds.smoke_set_offline(offline, cx));
     }
 
+    /// Debug-only (`guests-page-offline`): the Guests page as if the engine
+    /// were reconnecting (P896).
+    #[cfg(debug_assertions)]
+    pub fn smoke_guests_page_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        self.guests
+            .update(cx, |guests, cx| guests.smoke_set_offline(offline, cx));
+    }
+
     /// Debug-only parity seed (`studio-room-picker-parity-seed`) for Studio
     /// Room sounds/audio routing (`P347`-`P356`) and Picker/On-stream device
     /// states (`P306`, `P309`, `P324`, `P488`, `P491`-`P493`, `P495`).

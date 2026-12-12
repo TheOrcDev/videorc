@@ -133,6 +133,10 @@ pub trait ShellSmoke: 'static {
     /// Sounds page reads as offline (P1309).
     #[cfg(debug_assertions)]
     fn sounds_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String>;
+    /// Debug-only (`guests-page-offline {offline}`): the Guests page reads as
+    /// offline (P896).
+    #[cfg(debug_assertions)]
+    fn guests_page_offline(&self, offline: bool, cx: &mut App) -> Result<(), String>;
     /// `main-window-state`: live main-window visibility, page, and aux windows.
     fn main_window_state(&self, cx: &mut App) -> Result<Value, String>;
     /// Debug-only parity seed (`os-integration-parity-seed`) for macOS OS
@@ -301,6 +305,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "scene-stage-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-room-picker-parity-seed")
             || (cfg!(debug_assertions) && command == "studio-soundboard-parity-seed")
+            || (cfg!(debug_assertions) && command == "guests-page-offline")
             || (cfg!(debug_assertions) && command == "os-integration-parity-seed")
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
@@ -391,6 +396,21 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.room_picker_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "guests-page-offline" {
+                return self
+                    .ui
+                    .run(move |cx| {
+                        let offline = params
+                            .get("offline")
+                            .and_then(Value::as_bool)
+                            .ok_or("guests-page-offline: offline is true or false.")?;
+                        shell(cx)?.guests_page_offline(offline, cx)?;
+                        cx.refresh_windows();
+                        Ok(serde_json::json!({ "offline": offline }))
+                    })
                     .await?;
             }
             #[cfg(debug_assertions)]

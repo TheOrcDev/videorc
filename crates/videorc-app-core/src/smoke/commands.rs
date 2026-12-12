@@ -200,6 +200,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "global-shortcuts-recorder",
     "global-shortcuts-state",
     #[cfg(debug_assertions)]
+    "guests-page-offline",
+    #[cfg(debug_assertions)]
     "health-alerts-parity-seed",
     "inspect-native-preview-bootstrap",
     "inspect-native-preview-live-background",
@@ -1251,6 +1253,24 @@ mod tests {
     #[test]
     fn release_build_has_no_studio_room_picker_parity_seed_command() {
         let name = "studio-room-picker-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn guests_page_offline_is_debug_only_unpackaged_command() {
+        let name = "guests-page-offline";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_guests_page_offline_command() {
+        let name = "guests-page-offline";
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));

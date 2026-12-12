@@ -206,6 +206,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // never in PACKAGED_SMOKE_COMMAND_NAMES.
     #[cfg(debug_assertions)]
     "studio-soundboard-parity-seed",
+    // Debug-only: the Guests page drawn as if the engine were reconnecting
+    // (`P896`'s offline alert). Compiled out of release builds; never in
+    // PACKAGED_SMOKE_COMMAND_NAMES.
+    #[cfg(debug_assertions)]
+    "guests-page-offline",
     // Debug-only parity seed for macOS OS integration (menu URL capture, live exit guard, dynamic Guests
     // menu toggle, Dock reopen/close, global shortcut registration notices). Compiled out of release
     // builds; never in PACKAGED_SMOKE_COMMAND_NAMES.

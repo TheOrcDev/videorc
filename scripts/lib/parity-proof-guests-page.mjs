@@ -97,6 +97,8 @@ const MORE_ADA = { click: { name: 'More for Ada', role: 'button' }, wait: 700 }
 const GUEST_ACT_FAKE = { mitm: { 'cloud.guest.act': { ok: true, payload: room() } } }
 const MITM_CLEAR = { mitmClear: true }
 
+const OFFLINE = (offline) => ({ cmd: ['guests-page-offline', { offline }], wait: 600 })
+const OFFLINE_LINE = 'Videorc is reconnecting. These controls come back in a moment.'
 const state = (id, steps, close = [], fin = []) => ({
   id,
   open: GUESTS,
@@ -192,7 +194,18 @@ export const SCENARIOS = [
     finally: [UNSEED]
   },
   // P939: recording holds a closed room.
-  state('gp-session', [seed('closed'), RECORDING], [], [IDLE])
+  state('gp-session', [seed('closed'), RECORDING], [], [IDLE]),
+  // P896: the engine reconnecting (the debug `guests-page-offline`, over a connected one) locks the room's controls.
+  state(
+    'gp-offline',
+    [
+      seed('closed'),
+      OFFLINE(true),
+      { check: { disabled: [{ role: 'button', label: 'Open the room' }] } }
+    ],
+    [OFFLINE(false), { check: { lacks: [OFFLINE_LINE] } }],
+    [OFFLINE(false)]
+  )
 ]
 
 const control = (row, title, states, label, role) => ({
@@ -251,6 +264,12 @@ export const ROWS = [
     ['gp-hidden'],
     '^Studio$',
     'button'
+  ),
+  text(
+    'P896',
+    'The offline lock',
+    ['gp-offline'],
+    '^Videorc is reconnecting\\. These controls come back in a moment\\.$'
   ),
   text(
     'P896',
