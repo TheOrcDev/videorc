@@ -364,7 +364,7 @@ destinations are fake accounts with every sign-in page captured. Setup is left w
   `SectionLabel`'s ("Background", "Layout", "Camera shape") are now text nodes too, on every screen that uses them.
 - **Still unticked**: P1454 (the auto-show decision is behaviour, not a picture), P1457 (the drag band shows nothing to
   shoot), P1462 (the placeholder lasts only while setup loads), P1479 ("Set level for me" needs a speech peak, so
-  someone talking). P1486 was ticked 2026-12-12 (see "Windows Sources audio and the Sounds page").
+  someone talking; ticked 2026-12-12, see "Windows Sources audio and the Sounds page"). P1486 was ticked 2026-12-12 (see "Windows Sources audio and the Sounds page").
 
 ## Windows Sidekick → Community (2026-12-10, #2786)
 
@@ -1484,6 +1484,13 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   `windows-sys` as a Windows-only dependency of `videorc-app-core`; and the Library's footer shows a chosen folder's
   free space, read again when the folder or the number of recordings changes, as Electron's `checkDirectory` effect.
   The footer never showed free space before, on any platform: GPUI passed none. P676 ticked.
+- **"Set level for me" with the owner talking (P1479)**: `scripts/lib/parity-proof-first-run-talk.mjs` with
+  `--real-devices` on the C920's microphone, PASS 1/1. Setup's Sound check opened on the real microphone at +6 dB; the
+  meter moved with the owner's voice, "Set level for me" came on after 3 s of speech, its press cleared what it heard
+  ("Say something…" again) and set the Gain, and talking on brought "Sounds good.". Nothing recorded or played; the
+  proof's throwaway profile took the Gain and the microphone was closed at the end. Two tries the night before never
+  moved the meter (USB mic and C920); the meter fix in #3046 (the standing-by microphone feeds setup's meter) is what
+  this run proves. Ticked.
 - **Screen / window picker (P413)**: `scripts/lib/parity-proof-screen-picker.mjs`, PASS 3/3, mouse and the tree's
   set-value only; it opens the picker, searches and shuts it with Escape, picking nothing. The list has a search field
   and "None"; "Display 2" typed leaves only Display 2. Changed: the picker is searchable, and the backend's "Screens" /
@@ -3570,7 +3577,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1476 | Sound "Sound check": Microphone picker (None = "Off") | Switches the live microphone | `renderer/components/first-run/sound-step.tsx:172` | [x] | [x] | [x] |
 | P1477 | Sound: "Videorc can't hear your microphone yet." + "Back to permissions" | Blocked-mic alert | `renderer/components/first-run/sound-step.tsx:200` | [x] | [x] | [x] |
 | P1478 | Sound: level meter + "Microphone gain" fader + verdict | Live level and manual gain | `renderer/components/first-run/sound-step.tsx:206` | [x] | [x] | [x] |
-| P1479 | Sound: "Set level for me" | Sets gain automatically from speech peak | `renderer/components/first-run/sound-step.tsx:228` | [x] | [ ] | [x] |
+| P1479 | Sound: "Set level for me" | Sets gain automatically from speech peak | `renderer/components/first-run/sound-step.tsx:228` | [x] | [x] | [x] |
 | P1480 | Sound: "System audio" switch | Enables system audio capture *(row hidden where unsupported (lib/system-audio.ts:92))* | `renderer/components/first-run/sound-step.tsx:151` | [x] | [x] | [x] |
 | P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [x] | [x] |
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [x] | [x] |
