@@ -84,6 +84,7 @@ struct Counters {
 struct Shared {
     stop: AtomicBool,
     target_size: Arc<AtomicU64>,
+    viewport_scaling: bool,
     tick: SyncSender<()>,
     ticks: StdMutex<Receiver<()>>,
     ring: StdMutex<Option<PreviewCpuRing>>,
@@ -96,6 +97,7 @@ impl Default for Shared {
         Self {
             stop: AtomicBool::default(),
             target_size: Arc::default(),
+            viewport_scaling: false,
             tick,
             ticks: StdMutex::new(ticks),
             ring: StdMutex::default(),
@@ -209,7 +211,7 @@ impl PreviewCpuRingService {
             picker,
             Some(scene_of),
             readback,
-            cfg!(target_os = "linux"),
+            default_viewport_scaling(cfg!(target_os = "linux")),
         )
     }
 
@@ -231,7 +233,7 @@ impl PreviewCpuRingService {
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
-        apply_default_cap: bool,
+        viewport_scaling: bool,
     ) -> Result<(PreviewCpuRingStatus, PreviewCpuRingOwner), String> {
         {
             let mut current = self
@@ -258,6 +260,7 @@ impl PreviewCpuRingService {
         }
         let shared = Arc::new(Shared {
             target_size: self.target_size.clone(),
+            viewport_scaling,
             ..Shared::default()
         });
         let demand = pixel_demand.map(|demand| demand.hold());
@@ -276,7 +279,7 @@ impl PreviewCpuRingService {
         let thread = std::thread::Builder::new()
             .name("videorc-preview-ring".to_string())
             .spawn(move || {
-                Writer::new(thread_shared, picker, scene_of, readback, apply_default_cap).run();
+                Writer::new(thread_shared, picker, scene_of, readback, viewport_scaling).run();
             })
             .map_err(|error| {
                 *self
@@ -344,7 +347,9 @@ impl PreviewCpuRingService {
         }
     }
 
-    /// Fits CPU frames to the viewport in pixels. A zero side clears the target.
+    /// Fits CPU frames to the viewport in pixels on platforms that enable
+    /// viewport-bounded ring scaling (Linux live preview). A zero side clears
+    /// the target.
     pub fn set_target_size(&self, width: u32, height: u32) {
         let packed = if width == 0 || height == 0 {
             0
@@ -357,6 +362,7 @@ impl PreviewCpuRingService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
+            && output.shared.viewport_scaling
         {
             output.shared.wake();
         }
@@ -507,7 +513,7 @@ struct Writer {
     scene_of: Option<SceneOfFrame>,
     last_store: Option<CompositorFrameStore>,
     last_frame: Option<FramePublication>,
-    apply_default_cap: bool,
+    viewport_scaling: bool,
     viewport_target: u64,
     last_viewport_change: Option<Instant>,
     resize_settle_at: Option<Instant>,
@@ -603,15 +609,29 @@ const PREVIEW_RING_SLOTS: u32 = 4;
 #[cfg(not(target_os = "linux"))]
 const PREVIEW_RING_SLOTS: u32 = DEFAULT_SLOTS;
 
+/// Viewport-bounded CPU ring scaling and the 720p default cap are Linux-only;
+/// Windows and macOS keep full program / D3D11 read-back ring sizing without
+/// nearest-neighbor downscaling or named-mapping churn during window resize.
+const fn default_viewport_scaling(linux: bool) -> bool {
+    linux
+}
+
+/// Persistent worker count for I420->BGRA conversion: Linux uses up to 6
+/// threads; macOS and Windows keep the thermal cap of 4 from main.
+fn default_preview_ring_convert_threads(cores: usize, linux: bool) -> usize {
+    let cap = if linux { 6 } else { 4 };
+    cores.clamp(1, cap)
+}
+
 /// Persistent worker pool for multi-band I420->BGRA conversion so frames never
 /// spawn/join fresh OS threads (`std::thread::scope`) 60 times a second.
 fn preview_ring_convert_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
+        let cores = std::thread::available_parallelism()
             .map(|cores| cores.get())
-            .unwrap_or(1)
-            .clamp(1, 6);
+            .unwrap_or(1);
+        let threads = default_preview_ring_convert_threads(cores, cfg!(target_os = "linux"));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("videorc-ring-cvt-{index}"))
@@ -633,7 +653,7 @@ impl Writer {
         picker: StorePicker,
         scene_of: Option<SceneOfFrame>,
         readback: Option<Arc<CpuPreviewReadback>>,
-        apply_default_cap: bool,
+        viewport_scaling: bool,
     ) -> Self {
         Self {
             shared,
@@ -641,7 +661,7 @@ impl Writer {
             scene_of,
             last_store: None,
             last_frame: None,
-            apply_default_cap,
+            viewport_scaling,
             viewport_target: 0,
             last_viewport_change: None,
             resize_settle_at: None,
@@ -770,23 +790,25 @@ impl Writer {
     fn tick(&mut self, now: Instant) {
         self.retired
             .retain(|(retired_at, _)| retired_at.elapsed() < RETIRED_GRACE);
-        let viewport_target = self.shared.target_size.load(Ordering::Relaxed);
-        if viewport_target != self.viewport_target {
-            self.viewport_target = viewport_target;
-            // The initial ring doesn't count as a resize. Every later change
-            // during a burst extends the wait, even if it fits the old ring.
-            if self.ring.is_some() {
-                self.resize_settle_at = self
-                    .last_viewport_change
-                    .filter(|last| now.duration_since(*last) < RESIZE_COALESCE_INTERVAL)
-                    .map(|_| now + RESIZE_COALESCE_INTERVAL);
-                self.last_viewport_change = Some(now);
+        if self.viewport_scaling {
+            let viewport_target = self.shared.target_size.load(Ordering::Relaxed);
+            if viewport_target != self.viewport_target {
+                self.viewport_target = viewport_target;
+                // The initial ring doesn't count as a resize. Every later change
+                // during a burst extends the wait, even if it fits the old ring.
+                if self.ring.is_some() {
+                    self.resize_settle_at = self
+                        .last_viewport_change
+                        .filter(|last| now.duration_since(*last) < RESIZE_COALESCE_INTERVAL)
+                        .map(|_| now + RESIZE_COALESCE_INTERVAL);
+                    self.last_viewport_change = Some(now);
+                }
+            } else if self
+                .resize_settle_at
+                .is_some_and(|deadline| now >= deadline)
+            {
+                self.resize_settle_at = None;
             }
-        } else if self
-            .resize_settle_at
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.resize_settle_at = None;
         }
         if self.write_readback() {
             return;
@@ -847,7 +869,7 @@ impl Writer {
             source_width,
             source_height,
             viewport_target,
-            self.apply_default_cap,
+            self.viewport_scaling,
         );
         if !self.ensure_ring(requested, can_scale) {
             return;
@@ -1781,6 +1803,7 @@ mod tests {
         let service = PreviewCpuRingService::default();
         let shared = Arc::new(Shared {
             target_size: service.target_size.clone(),
+            viewport_scaling: true,
             ..Shared::default()
         });
         let picker_store = store.clone();
@@ -1789,7 +1812,7 @@ mod tests {
             Box::new(move || Some(picker_store.clone())),
             None,
             None,
-            false,
+            true,
         );
         let started = Instant::now();
         writer.tick(started);
@@ -1826,14 +1849,17 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store = Arc::new(StdMutex::new(FrameStore::new(2)));
         publish_i420(&store, 1, 16, 8);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            viewport_scaling: true,
+            ..Shared::default()
+        });
         let picker_store = store.clone();
         let mut writer = Writer::new(
             shared.clone(),
             Box::new(move || Some(picker_store.clone())),
             None,
             None,
-            false,
+            true,
         );
         let started = Instant::now();
         writer.tick(started);
@@ -1881,6 +1907,81 @@ mod tests {
         let resized = shared.ring.lock().unwrap().clone().unwrap();
         assert_ne!(resized.generation, active.generation);
         assert_eq!((resized.width, resized.height), (8, 4));
+    }
+
+    #[test]
+    fn non_linux_keeps_full_ring_sizing_and_four_thread_convert_cap() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(default_viewport_scaling(true));
+        assert!(!default_viewport_scaling(false));
+        for (cores, linux, other) in [(0, 1, 1), (1, 1, 1), (4, 4, 4), (6, 6, 4), (16, 6, 4)] {
+            assert_eq!(default_preview_ring_convert_threads(cores, true), linux);
+            assert_eq!(default_preview_ring_convert_threads(cores, false), other);
+        }
+
+        // With viewport scaling disabled (Windows/macOS and Library playback),
+        // viewport target updates do not clamp CPU frames to 720p and do not
+        // override Windows D3D11 read-back's box-filtered ring_dimensions().
+        let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+        publish_i420(&store, 1, 1920, 1080);
+        let readback = Arc::new(CpuPreviewReadback::default());
+        let service = PreviewCpuRingService::default();
+        service.set_target_size(640, 360);
+        let shared = Arc::new(Shared {
+            target_size: service.target_size.clone(),
+            viewport_scaling: false,
+            ..Shared::default()
+        });
+        let picker_store = store.clone();
+        let mut writer = Writer::new(
+            shared.clone(),
+            Box::new(move || Some(picker_store.clone())),
+            None,
+            Some(readback.clone()),
+            false,
+        );
+        let _demand = readback.hold(std::sync::Weak::<fn()>::new());
+        let started = Instant::now();
+
+        // CPU frame stays full 1920x1080 despite the 640x360 viewport target.
+        writer.tick(started);
+        let cpu_ring = shared.ring.lock().unwrap().clone().unwrap();
+        assert_eq!((cpu_ring.width, cpu_ring.height), (1920, 1080));
+
+        // Full 1920x1080 D3D11 readback uses ring_dimensions() (960x540 2x2 box),
+        // not the 640x360 viewport target or 1280x720 nearest-neighbor clamp.
+        let mut bgra = vec![0u8; 1920 * 1080 * 4];
+        // Checkerboard top-left 2x2 block: [0, 0, 0, 255] and [200, 200, 200, 255]
+        // -> 2x2 box average is 100, whereas nearest-neighbor would pick 0 or 200.
+        bgra[0..4].copy_from_slice(&[0, 0, 0, 255]);
+        bgra[4..8].copy_from_slice(&[200, 200, 200, 255]);
+        let stride = 1920 * 4;
+        bgra[stride..stride + 4].copy_from_slice(&[200, 200, 200, 255]);
+        bgra[stride + 4..stride + 8].copy_from_slice(&[0, 0, 0, 255]);
+        readback.publish(ReadbackFrame {
+            id: 0,
+            sequence: 2,
+            width: 1920,
+            height: 1080,
+            bgra,
+            at_ring_size: false,
+            scene_revision: Some(9),
+            source_live: true,
+            captured_at: Instant::now(),
+        });
+        writer.tick(started + Duration::from_millis(16));
+        let rb_ring = shared.ring.lock().unwrap().clone().unwrap();
+        assert_eq!((rb_ring.width, rb_ring.height), (960, 540));
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&rb_ring.handle_kind).unwrap(),
+            name: rb_ring.handle.clone(),
+            bytes: rb_ring.bytes,
+        })
+        .unwrap();
+        let lease = reader.lease_latest().unwrap();
+        assert_eq!(&lease.pixels()[..4], &[100, 100, 100, 255]);
     }
 
     #[test]
@@ -2014,12 +2115,13 @@ mod tests {
         service.set_target_size(12, 6);
         let mut scene_revision = Some(5000);
         let (_, _owner) = service
-            .open(
+            .open_with(
                 11,
-                PixelDemand::new(),
+                Some(PixelDemand::new()),
                 Box::new(move || Some(store.clone())),
-                Box::new(move |_| scene_revision.take()),
+                Some(Box::new(move |_| scene_revision.take())),
                 None,
+                true,
             )
             .unwrap();
         let wait_ring = |size| {
