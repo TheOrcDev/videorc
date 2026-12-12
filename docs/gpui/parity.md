@@ -1423,6 +1423,14 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   alert "Videorc is reconnecting. These controls come back in a moment." shows and X's Sign in is off; back online the
   alert is gone and Sign in is on. Added: the debug `open-tab {dialog: "first-run", offline: true}` draws setup offline
   over a connected backend (the engine is never stopped). Ticked.
+- **Sources strip parts (P423-P425)**: `scripts/lib/parity-proof-sources-more.mjs`, PASS 4/4 (silent synthetic
+  microphone). Changed: each strip's More is remembered launch to launch, as Electron's `readMoreOpen`
+  (`videorc.sources.more.microphone`, `.system-audio` in the profile's `ui-local.json`); it was held in memory, shut at
+  every launch. A click anywhere on a strip's header now opens or shuts its More, as Electron's trigger stretched over
+  the header; pointer only (no Tab stop, no node), and the header's controls keep their clicks (Mute doesn't touch
+  More). Proved: More open at launch from the profile, pressing More writes the file shut and open again, the header's
+  title opens and shuts it, Mute leaves it alone; the "Muted" chip and "Sync +40 ms" tag; "+6.0 dB. Reset to 0.0 dB"
+  and, pressed, gone. Proof `LAUNCH.before` and `run` steps now get the run's `profileDir`. Ticked.
 
 ## Counts
 
@@ -2008,9 +2016,9 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P423 | Header click / More chevron | Expands "More … settings"; remembered per device | `renderer/components/sources/source-item.tsx:136` | [x] | [ ] | [x] |
-| P424 | Status chip / tag | Source status; tag (e.g. "Sync +40 ms") | `renderer/components/sources/source-item.tsx:42` | [x] | [ ] | [x] |
-| P425 | Value readout reset | "Reset to 0 dB" when off default | `renderer/components/sources/source-item.tsx:213` | [x] | [ ] | [x] |
+| P423 | Header click / More chevron | Expands "More … settings"; remembered per device | `renderer/components/sources/source-item.tsx:136` | [x] | [x] | [x] |
+| P424 | Status chip / tag | Source status; tag (e.g. "Sync +40 ms") | `renderer/components/sources/source-item.tsx:42` | [x] | [x] | [x] |
+| P425 | Value readout reset | "Reset to 0 dB" when off default | `renderer/components/sources/source-item.tsx:213` | [x] | [x] | [x] |
 
 ### Audio mixer column (sources-audio-mixer.tsx, gain-faders.tsx)
 

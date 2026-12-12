@@ -146,9 +146,9 @@ const privateStates = new Set([
 ])
 const isPrivate = (id) => privateStates.has(id)
 const launchOverrides = scenarioModule.LAUNCH?.initOverrides ?? null
-// `LAUNCH.before`: an async function run once before the proof launch (not the seeding one), answering a function that
-// undoes it; the undo runs on every exit path. A state the app only reads at start that only another process can make
-// (a global key another app holds).
+// `LAUNCH.before({ profileDir })`: an async function run once before the proof launch (not the seeding one), answering a
+// function that undoes it; the undo runs on every exit path. A state the app only reads at start that only another
+// process can make (a global key another app holds), or a file in the run's profile the app reads at start.
 const launchBefore = scenarioModule.LAUNCH?.before ?? null
 let undoBefore = null
 if (launchOverrides && !values.mitm) {
@@ -546,7 +546,7 @@ try {
   } finally {
     await seeding.stop()
   }
-  if (launchBefore) undoBefore = await launchBefore()
+  if (launchBefore) undoBefore = await launchBefore({ profileDir: join(stateDir, 'profile') })
   const app = await launch(values.mitm ? await mitmLaunch() : null)
   const smoke = app.connections['preview-motion-ready']
   const command = async (name, params = {}, timeoutMs = 30_000) => {
@@ -885,10 +885,10 @@ try {
           { scroll: scrollViewport(windowName), sleep }
         )
       } else if (step.run) {
-        // `run: async ({ command, sleep, mitm }) => …`: a step whose command needs an answer read at run time (a fixture
+        // `run: async ({ command, sleep, mitm, profileDir }) => …`: a step whose command needs an answer read at run time (a fixture
         // tone into the session that is recording, by its id). It throws to fail the state, unless `optional`.
         try {
-          await step.run({ command, sleep, mitm })
+          await step.run({ command, sleep, mitm, profileDir: join(stateDir, 'profile') })
         } catch (error) {
           if (!step.optional) throw error
         }

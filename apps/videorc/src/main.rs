@@ -846,7 +846,13 @@ fn main() -> Result<()> {
             )
         });
         let sources = cx.new(|cx| {
-            SourcesPanel::new(studio.clone(), permissions.clone(), core_handle.clone(), cx)
+            SourcesPanel::new(
+                studio.clone(),
+                permissions.clone(),
+                core_handle.clone(),
+                paths.user_data_dir.clone(),
+                cx,
+            )
         });
         // Captions ⌘4 and the reader share one caption feed (plan 260, L2);
         // Output's quality lock reads its entitlements, so it comes first.

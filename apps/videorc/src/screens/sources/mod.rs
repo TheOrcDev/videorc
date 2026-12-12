@@ -4,6 +4,7 @@
 //! draws them with `videorc_kit` and calls the Studio and Permissions.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ use videorc_app_core::studio::sources_page::{
     sources_page_view,
 };
 use videorc_app_core::studio::sources_section::copy as section_copy;
+use videorc_app_core::studio::ui_local::UiLocal;
 use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -199,6 +201,38 @@ const ITEM_INDENT: f32 = 42.0;
 /// row (and its hover) is the whole 40 px header.
 fn item_header(row: ListRow) -> gpui::Div {
     div().child(row.auto_height(true).min_height(40.))
+}
+
+/// A header with a More (P423): Electron stretches the More trigger over
+/// the header (`after:absolute after:inset-0`), so a click anywhere on it
+/// but its controls opens or shuts More. Pointer only, as the `::after` is:
+/// no Tab stop and no node of its own; the More button stays the named
+/// control. Its controls sit in [`header_control`], which keeps their
+/// clicks to themselves.
+fn item_header_more(
+    row: ListRow,
+    id: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    div()
+        .relative()
+        .child(
+            div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .cursor_pointer()
+                .on_click(on_click),
+        )
+        .child(row.auto_height(true).min_height(40.))
+}
+
+/// A control in an [`item_header_more`] header: on top of the header's
+/// click, which never hears it (Electron's `relative` control slot).
+fn header_control(id: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    div().id(id).flex().items_center().occlude().child(control)
 }
 
 /// The header's source icon: 16 px, muted, subtle while the source is off.
@@ -512,8 +546,14 @@ struct SourcesUi {
     sync_live: bool,
 }
 
+/// The strips with a More, by their key here and Electron's `SourceItem`
+/// id, under which `readMoreOpen` remembers each open or shut.
+const MORE_IDS: [(&str, &str); 2] = [("mic", "microphone"), ("system", "system-audio")];
+
 pub struct SourcesPanel {
     studio: Arc<AppStudio>,
+    /// The profile's folder: each strip's More is remembered there.
+    local_dir: PathBuf,
     permissions: Arc<Permissions>,
     runtime: tokio::runtime::Handle,
     model: SourcesModel,
@@ -553,6 +593,7 @@ impl SourcesPanel {
         studio: Arc<AppStudio>,
         permissions: Arc<Permissions>,
         runtime: tokio::runtime::Handle,
+        local_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let snap = studio.watch().borrow().clone();
@@ -708,13 +749,24 @@ impl SourcesPanel {
             }
         })
         .detach();
+        // Each More opens as it was left, launch to launch (`readMoreOpen`).
+        let local = UiLocal::in_dir(&local_dir);
+        let ui = SourcesUi {
+            more: MORE_IDS
+                .into_iter()
+                .filter(|(_, id)| local.source_more_open(id))
+                .map(|(key, _)| key)
+                .collect(),
+            ..SourcesUi::default()
+        };
         let mut panel = Self {
             studio,
+            local_dir,
             permissions,
             runtime,
             model,
             shell: None,
-            ui: SourcesUi::default(),
+            ui,
             refreshing: false,
             board: None,
             board_loading: false,
@@ -1180,8 +1232,14 @@ impl SourcesPanel {
     }
 
     fn toggle_more(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        if !self.ui.more.insert(key) {
+        let open = self.ui.more.insert(key);
+        if !open {
             self.ui.more.remove(key);
+        }
+        // `writeMoreOpen`: a store that can't be written only means More
+        // opens shut next time.
+        if let Some((_, id)) = MORE_IDS.into_iter().find(|(more, _)| *more == key) {
+            let _ = UiLocal::in_dir(&self.local_dir).set_source_more_open(id, open);
         }
         cx.notify();
     }
@@ -1489,19 +1547,29 @@ impl SourcesPanel {
             row = row.child(status_chip("mic-chip", chip.label.clone(), chip.tone));
         }
         let entity = cx.entity();
-        row = row.child(mute_button(muted, move |_, _, cx| {
-            entity.update(cx, |panel, _| panel.mute_toggle());
-        }));
-        let entity = cx.entity();
-        row = row.child(more_button(
-            "more-mic",
-            audio_copy::MORE_MICROPHONE,
-            more,
-            t,
-            move |_, _, cx| {
-                entity.update(cx, |panel, cx| panel.toggle_more("mic", cx));
-            },
+        row = row.child(header_control(
+            "mic-mute-slot",
+            mute_button(muted, move |_, _, cx| {
+                entity.update(cx, |panel, _| panel.mute_toggle());
+            }),
         ));
+        let entity = cx.entity();
+        row = row.child(header_control(
+            "mic-more-slot",
+            more_button(
+                "more-mic",
+                audio_copy::MORE_MICROPHONE,
+                more,
+                t,
+                move |_, _, cx| {
+                    entity.update(cx, |panel, cx| panel.toggle_more("mic", cx));
+                },
+            ),
+        ));
+        let entity = cx.entity();
+        let header = item_header_more(row, "mic-header-more", move |_, _, cx| {
+            entity.update(cx, |panel, cx| panel.toggle_more("mic", cx));
+        });
 
         let mut body = item_body().child(self.render_picker(
             "mic-picker",
@@ -1655,7 +1723,7 @@ impl SourcesPanel {
                     .id(mic.focus)
                     .flex()
                     .flex_col()
-                    .child(item_header(row))
+                    .child(header)
                     .child(body)
                     .children(more_area),
             )
@@ -1687,7 +1755,8 @@ impl SourcesPanel {
             ));
         }
         let entity = cx.entity();
-        row = row.child(
+        row = row.child(header_control(
+            "system-switch-slot",
             Switch::new("system-audio-toggle")
                 .accessibility_label(audio_mixer::copy::SYSTEM_AUDIO)
                 .small(true)
@@ -1701,17 +1770,24 @@ impl SourcesPanel {
                         });
                     });
                 }),
-        );
-        let entity = cx.entity();
-        row = row.child(more_button(
-            "more-system",
-            audio_copy::MORE_SYSTEM_AUDIO,
-            more,
-            t,
-            move |_, _, cx| {
-                entity.update(cx, |panel, cx| panel.toggle_more("system", cx));
-            },
         ));
+        let entity = cx.entity();
+        row = row.child(header_control(
+            "system-more-slot",
+            more_button(
+                "more-system",
+                audio_copy::MORE_SYSTEM_AUDIO,
+                more,
+                t,
+                move |_, _, cx| {
+                    entity.update(cx, |panel, cx| panel.toggle_more("system", cx));
+                },
+            ),
+        ));
+        let entity = cx.entity();
+        let header = item_header_more(row, "system-header-more", move |_, _, cx| {
+            entity.update(cx, |panel, cx| panel.toggle_more("system", cx));
+        });
 
         let mut body = item_body().child(facts_line(t, system.facts.clone()));
         if system.row.show_level {
@@ -1834,7 +1910,7 @@ impl SourcesPanel {
                     .id(system.focus)
                     .flex()
                     .flex_col()
-                    .child(item_header(row))
+                    .child(header)
                     .child(body)
                     .children(more_area),
             )
