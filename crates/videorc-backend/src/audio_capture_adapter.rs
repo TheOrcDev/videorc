@@ -218,8 +218,11 @@ const DSHOW_DROPOUT_FRAMES: i64 = DSHOW_STAMP_JITTER.as_millis() as i64 * 48;
 /// last pre-stall anchor, one packet plus the stall behind. Every anchor maps
 /// through the same graph clock, so that extrapolation is as exact as the
 /// anchor's own bracket; `max_capture_age`, not this window, decides what a
-/// stall loses (twice it, so the age check always judges first).
-const DSHOW_STALL_ALLOWANCE: Duration = Duration::from_millis(200);
+/// stall loses (twice it, so the age check always judges first). It follows
+/// the DirectShow age limit: at 200 ms against a 250 ms limit, a 210 to 250 ms
+/// stall stopped the worker here before the age check could keep its burst.
+const DSHOW_STALL_ALLOWANCE: Duration =
+    Duration::from_millis(2 * BUS_DEADLINE_MAX_CAPTURE_AGE.as_millis() as u64);
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -1783,6 +1786,8 @@ struct CaptureDiagnostics {
     stale_dropped_frames: u64,
     queue_full_dropped_frames: u64,
     last_drop_logged: Option<Instant>,
+    /// A packet reached the queue since the last drop line.
+    delivered_since_drop_logged: bool,
 }
 /// Why the worker dropped a packet it had assembled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1805,6 +1810,12 @@ impl CaptureDiagnostics {
     /// session starts, before the bus reads it (laptop run 11: 0.3 to 0.9 s
     /// at each start, none of it in a take). A take that loses audio says so
     /// in the bus and microphone end-of-capture lines.
+    ///
+    /// A queue-full drop is logged again only once a packet has got through
+    /// since the last line. The idle meter holds a worker whose queue nothing
+    /// reads for as long as Studio is open with a microphone; that logged
+    /// once a second, all hour. Its drops are still counted, and the interval
+    /// line carries the totals.
     fn dropped(&mut self, cause: CaptureDrop, frames: u64, age: Duration, now: Instant) {
         match cause {
             CaptureDrop::Stale => self.stale_dropped_frames += frames,
@@ -1816,7 +1827,14 @@ impl CaptureDiagnostics {
         {
             return;
         }
+        if cause == CaptureDrop::QueueFull
+            && self.last_drop_logged.is_some()
+            && !self.delivered_since_drop_logged
+        {
+            return;
+        }
         self.last_drop_logged = Some(now);
+        self.delivered_since_drop_logged = false;
         tracing::info!(
             cause = cause.label(),
             frames,
@@ -1825,6 +1843,10 @@ impl CaptureDiagnostics {
             queue_full_dropped_frames = self.queue_full_dropped_frames,
             "Capture worker dropped a packet"
         );
+    }
+    /// A packet reached the queue to the session bus.
+    fn delivered(&mut self) {
+        self.delivered_since_drop_logged = true;
     }
     fn input(&mut self, line: &str, anchor: CaptureAnchor) -> Result<()> {
         let frames = u64::try_from(integer(line, "frames=")?)?;
@@ -2124,7 +2146,7 @@ fn assemble_pcm_with(
             channels: 2,
             samples,
         }) {
-            Ok(()) => {}
+            Ok(()) => diagnostics.delivered(),
             Err(mpsc::TrySendError::Full(_)) => {
                 stats.record_dropped_frames(packet.frames as u64);
                 diagnostics.dropped(
@@ -2644,11 +2666,46 @@ mod tests {
         );
         // Inside the second: counted, not logged again.
         assert_eq!(diagnostics.last_drop_logged, Some(start));
+        // The bus reads the queue again.
+        diagnostics.delivered();
         let next = start + Duration::from_millis(1_100);
         diagnostics.dropped(CaptureDrop::QueueFull, 480, Duration::from_millis(30), next);
         assert_eq!(diagnostics.last_drop_logged, Some(next));
         assert_eq!(diagnostics.stale_dropped_frames, 960);
         assert_eq!(diagnostics.queue_full_dropped_frames, 960);
+    }
+
+    #[test]
+    fn an_idle_meter_worker_logs_a_full_queue_once() {
+        // The idle meter's worker: 16 packets fill the queue, then nothing
+        // reads it. A minute of 20 ms packets is counted, not logged each
+        // second.
+        let start = Instant::now();
+        let mut diagnostics = CaptureDiagnostics::default();
+        for _ in 0..16 {
+            diagnostics.delivered();
+        }
+        for packet in 0..3_000 {
+            diagnostics.dropped(
+                CaptureDrop::QueueFull,
+                960,
+                Duration::from_millis(2),
+                start + Duration::from_millis(packet * 20),
+            );
+        }
+        assert_eq!(diagnostics.last_drop_logged, Some(start));
+        assert_eq!(diagnostics.queue_full_dropped_frames, 3_000 * 960);
+
+        // A session reads it again: the next full queue is logged.
+        diagnostics.delivered();
+        let read = start + Duration::from_secs(61);
+        diagnostics.dropped(CaptureDrop::QueueFull, 960, Duration::from_millis(2), read);
+        assert_eq!(diagnostics.last_drop_logged, Some(read));
+
+        // A stale drop is always worth a line, read or not.
+        let stale = read + Duration::from_secs(2);
+        diagnostics.dropped(CaptureDrop::Stale, 960, Duration::from_millis(260), stale);
+        assert_eq!(diagnostics.last_drop_logged, Some(stale));
     }
 
     #[test]
@@ -2860,6 +2917,32 @@ mod tests {
         assert_eq!(steps.iter().filter(|step| **step != 960).count(), 1);
         // On the buffer after the first late one: that one confirms the loss.
         assert!(steps[20] >= 960 + DSHOW_DROPOUT_FRAMES, "{steps:?}");
+    }
+
+    #[test]
+    fn a_directshow_stall_under_the_capture_age_keeps_the_worker_running() {
+        // A 245 ms capture-thread stall: past the old 100 ms age limit, under
+        // the 250 ms one. The held buffers arrive a millisecond apart, so the
+        // burst's PCM matches the last pre-stall anchor up to the stall plus a
+        // packet behind. With a 200 ms stall allowance that is 230 ms, and the
+        // burst stopped the worker ("PCM lies outside its captured packet
+        // clock interval") before the age check could judge it.
+        let stall_ms = 245;
+        let burst: Vec<i64> = (0..40)
+            .map(|n| {
+                if n >= 10 {
+                    (stall_ms - 19 * (n - 10)).max(0)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let positions = delivery_stamped_intervals(&burst, DSHOW_STAMP_JITTER, true).unwrap();
+        assert!(
+            positions.windows(2).all(|pair| pair[1] - pair[0] == 960),
+            "a stall is not lost audio: {positions:?}"
+        );
+        assert!(DSHOW_STALL_ALLOWANCE > max_capture_age(CaptureProtocol::DirectShow));
     }
 
     #[test]
