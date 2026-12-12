@@ -688,4 +688,95 @@ mod tests {
         let pressed: Vec<_> = rig.pressed().into_iter().filter_map(|(id, _)| id).collect();
         assert_eq!(pressed, ids.map(String::from).to_vec(), "marked, each pops");
     }
+
+    /// Q290: after a take, "Recording saved" (Play, Open in Library) and
+    /// "MP4 ready" (Show in Finder) arrive through the real Hub with every
+    /// button enabled, and each press asks the shell for the take's action
+    /// (Electron's `openFinishedRecording`, `openLibrary`, `revealSession`).
+    /// The bell greyed all three: none of them named an action it ran.
+    #[gpui::test]
+    fn a_takes_recording_saved_and_mp4_ready_buttons_are_enabled(cx: &mut gpui::TestAppContext) {
+        use super::super::Navigate;
+        use videorc_app_core::BackendEvent;
+        use videorc_app_core::notices::NoticeAction;
+        use videorc_app_core::protocol::{RecordingFinalizationEvent, RecordingFinalizationState};
+        use videorc_app_core::studio::session::{SessionActivity, SessionEffect};
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+        let asked: Rc<RefCell<Vec<NoticeAction>>> = Rc::default();
+        let sink = asked.clone();
+        let _navigate = cx.update(|cx| {
+            cx.subscribe(&rig.hub, move |_, navigate: &Navigate, _| {
+                if let Navigate::Action(action) = navigate {
+                    sink.borrow_mut().push(action.clone());
+                }
+            })
+        });
+
+        rig.hub.update(cx, |hub, cx| {
+            hub.session(SessionEffect::SessionFinished {
+                session_id: Some("take-1".into()),
+                activity: SessionActivity::Recording,
+            });
+            let finalized: RecordingFinalizationEvent = serde_json::from_value(serde_json::json!({
+                "sessionId": "take-1", "state": "finalized", "updatedAt": "2026-12-12T17:47:00.000Z"
+            }))
+            .unwrap();
+            assert_eq!(finalized.state, RecordingFinalizationState::Finalized);
+            hub.event(BackendEvent::RecordingFinalization(Box::new(finalized)), cx);
+            hub.flush(cx);
+        });
+
+        let buttons = rig.hub.read_with(cx, |hub, _| {
+            hub.store
+                .snapshot()
+                .iter()
+                .flat_map(|entry| {
+                    entry
+                        .actions
+                        .iter()
+                        .map(|action| (entry.key.clone(), action.id.clone(), action.label.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut labels: Vec<_> = buttons.iter().map(|(_, _, label)| label.as_str()).collect();
+        labels.sort_unstable();
+        let mut expected = vec![
+            "Play",
+            "Open in Library",
+            videorc_app_core::notices::sources::reveal_label(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            labels, expected,
+            "Recording saved and MP4 ready, with their buttons"
+        );
+        for (key, id, label) in &buttons {
+            assert!(
+                rig.hub.read_with(cx, |hub, _| hub.can_run(key, id)),
+                "{label} on {key} is enabled"
+            );
+        }
+        for (key, id, _) in &buttons {
+            rig.hub.update(cx, |hub, cx| hub.run(key, id, cx));
+        }
+        cx.run_until_parked();
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 3, "each press asks the shell once");
+        for action in [
+            NoticeAction::PlayRecording {
+                session_id: Some("take-1".into()),
+            },
+            NoticeAction::OpenLibrary {
+                session_id: Some("take-1".into()),
+            },
+            NoticeAction::RevealSession {
+                session_id: "take-1".into(),
+            },
+        ] {
+            assert!(asked.contains(&action), "{action:?} was asked");
+        }
+    }
 }

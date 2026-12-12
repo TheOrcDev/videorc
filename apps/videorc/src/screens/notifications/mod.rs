@@ -434,6 +434,13 @@ impl Hub {
         {
             return Some(action);
         }
+        // "Recording saved"'s Play and Open in Library, a cleaned copy's
+        // Play and reveal (`session_press`), and "MP4 ready"'s reveal.
+        if let Some(action) = sources::session::session_action(key, id)
+            .or_else(|| sources::work::reveal_action(key, id))
+        {
+            return Some(action);
+        }
         use videorc_app_core::nav::PageId;
         match id.strip_prefix("fix:").unwrap_or(id) {
             "open-health" => Some(NoticeAction::OpenHealth),
@@ -462,6 +469,8 @@ impl Hub {
                 | NoticeAction::SignIn
                 | NoticeAction::OpenSettings(_)
                 | NoticeAction::OpenLibrary { .. }
+                | NoticeAction::PlayRecording { .. }
+                | NoticeAction::RevealSession { .. }
                 | NoticeAction::Copy { .. }
                 | NoticeAction::OpenHealth
                 | NoticeAction::ResumeSystemAudio

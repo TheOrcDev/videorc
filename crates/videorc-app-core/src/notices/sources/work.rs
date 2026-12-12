@@ -209,6 +209,34 @@ pub fn clean_cut_action(
     }
 }
 
+/// "MP4 ready"'s Show in Finder as the app's action: the take's file in the
+/// file manager (`revealSession`), as [`run_action`] reveals it. `None` for
+/// any other entry or button; a clip's reveal needs the clip's file, which
+/// its key does not hold.
+pub fn reveal_action(key: &str, action_id: &str) -> Option<NoticeAction> {
+    #[derive(Default)]
+    struct Revealed(Option<String>);
+    impl Transport for Revealed {
+        fn reveal_session(&mut self, session_id: &str) {
+            self.0 = Some(session_id.to_string());
+        }
+        fn retry_mp4_export(&mut self, _: &str) {}
+        fn reveal_cloud_download(&mut self, _: &str) {}
+        fn use_returned_source(&mut self, _: &str) {}
+        fn resume_system_audio(&mut self) {}
+    }
+    struct NoPages;
+    impl HealthPage for NoPages {
+        fn open(&mut self, _: Door) {}
+    }
+    let mut revealed = Revealed::default();
+    run_action(key, action_id, None, &mut revealed, &mut NoPages);
+    revealed
+        .0
+        .filter(|session_id| !session_id.is_empty())
+        .map(|session_id| NoticeAction::RevealSession { session_id })
+}
+
 /// `cloudDownloadKey`.
 pub fn cloud_download_key(recording_id: &str) -> String {
     format!("cloud-download:{recording_id}")
@@ -356,6 +384,27 @@ mod tests {
             .iter()
             .filter(|effect| matches!(effect, Effect::Show { .. }))
             .count()
+    }
+
+    /// Q290: a fresh "MP4 ready" entry's Show in Finder names the take's
+    /// reveal (Electron's `revealSession(sessionId)`); the bell greyed it
+    /// when nothing did.
+    #[test]
+    fn a_fresh_mp4_ready_entry_reveals_its_take() {
+        let mut store = store();
+        store.publish(mp4_ready("take-1"), 1_000);
+        let ready = entry(&store, "mp4:take-1");
+        assert_eq!(ready.actions.len(), 1);
+        assert_eq!(
+            reveal_action(&ready.key, &ready.actions[0].id),
+            Some(NoticeAction::RevealSession {
+                session_id: "take-1".into()
+            })
+        );
+        assert_eq!(reveal_action("mp4:take-1", "retry"), None);
+        assert_eq!(reveal_action("mp4:", "reveal"), None);
+        assert_eq!(reveal_action("clip:save-1", "reveal"), None);
+        assert_eq!(reveal_action("cloud-download:r1", "reveal"), None);
     }
 
     #[test]
