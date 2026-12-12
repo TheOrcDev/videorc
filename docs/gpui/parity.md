@@ -1499,6 +1499,20 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   accessible name and its placeholder is always "Search…" (Electron's names screens and windows), a videorc-ui
   change. Ticked.
 
+## Windows Avatar → Greetings (2026-12-12, #2786)
+
+`scripts/lib/parity-proof-avatar-greetings.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 28/28 rows. 12 lines
+are ticked on Windows: P1150–P1161. The greetings are the proxy's `cohost.settings.get` answer with one line of the
+proof's own (a Raid line), so its editor shows what a line of yours has: Platform, Add variant and Remove greeting.
+`cohost.settings.set` is answered with the same settings and never stored, so the editor's blur save and the typed
+`{nope}` (P1161's note) are not kept. No switch, Add variant, Remove, Sidekick → Chat or Add a greeting choice is
+pressed; the Fields list and the Add a greeting choices are opened and closed with Escape. The section has no sound of
+its own and nothing plays. Opening a line doesn't focus its box, in Electron too, so the proof focuses the box before
+Escape closes it.
+
+- **Words in the tree**: the section's line ("What Flint says when someone chats…") and the "Write greetings with AI"
+  row's On/Off line were bare strings; each is now a text node.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -3138,18 +3152,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1150 | Section "Greetings" + "Greetings" switch | Turns greetings for new chatters and events on or off | `renderer/components/buddy-greetings-section.tsx:137` | [x] | [ ] | [x] |
-| P1151 | "Write greetings with AI" row + "Sidekick → Chat" link | Points to the AI switch on the Sidekick page | `renderer/components/buddy-greetings-section.tsx:165` | [x] | [ ] | [x] |
-| P1152 | "Welcomes" list rows + "{title} welcome on" switch | Welcome lines, each with an enable switch | `renderer/components/buddy-greetings-section.tsx:185` | [x] | [ ] | [x] |
-| P1153 | "Activity" list rows (per kind, Default rows) + "{title} greeting on" switch | Lines for follow, sub, raid and the rest | `renderer/components/buddy-greetings-section.tsx:201` | [x] | [ ] | [x] |
-| P1154 | "Add a greeting…" select | Adds a greeting kind | `renderer/components/buddy-greetings-section.tsx:262` | [x] | [ ] | [x] |
-| P1155 | Editor textarea (counter, Esc closes) | Edits the greeting text | `renderer/components/buddy-greetings-section.tsx:586` | [x] | [ ] | [x] |
-| P1156 | "Avatar state" segmented control | Sets the pose used while it speaks | `renderer/components/buddy-greetings-section.tsx:600` | [x] | [ ] | [x] |
-| P1157 | "Platform" select (Any + platforms) | Limits a line to one chat platform | `renderer/components/buddy-greetings-section.tsx:616` | [x] | [ ] | [x] |
-| P1158 | "Fields" popover | Inserts template fields such as the name | `renderer/components/buddy-greetings-section.tsx:630` | [x] | [ ] | [x] |
-| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [ ] | [x] |
-| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [ ] | [x] |
-| P1161 | Warning notes | Show length and platform-limit warnings | `renderer/components/buddy-greetings-section.tsx:684` | [x] | [ ] | [x] |
+| P1150 | Section "Greetings" + "Greetings" switch | Turns greetings for new chatters and events on or off | `renderer/components/buddy-greetings-section.tsx:137` | [x] | [x] | [x] |
+| P1151 | "Write greetings with AI" row + "Sidekick → Chat" link | Points to the AI switch on the Sidekick page | `renderer/components/buddy-greetings-section.tsx:165` | [x] | [x] | [x] |
+| P1152 | "Welcomes" list rows + "{title} welcome on" switch | Welcome lines, each with an enable switch | `renderer/components/buddy-greetings-section.tsx:185` | [x] | [x] | [x] |
+| P1153 | "Activity" list rows (per kind, Default rows) + "{title} greeting on" switch | Lines for follow, sub, raid and the rest | `renderer/components/buddy-greetings-section.tsx:201` | [x] | [x] | [x] |
+| P1154 | "Add a greeting…" select | Adds a greeting kind | `renderer/components/buddy-greetings-section.tsx:262` | [x] | [x] | [x] |
+| P1155 | Editor textarea (counter, Esc closes) | Edits the greeting text | `renderer/components/buddy-greetings-section.tsx:586` | [x] | [x] | [x] |
+| P1156 | "Avatar state" segmented control | Sets the pose used while it speaks | `renderer/components/buddy-greetings-section.tsx:600` | [x] | [x] | [x] |
+| P1157 | "Platform" select (Any + platforms) | Limits a line to one chat platform | `renderer/components/buddy-greetings-section.tsx:616` | [x] | [x] | [x] |
+| P1158 | "Fields" popover | Inserts template fields such as the name | `renderer/components/buddy-greetings-section.tsx:630` | [x] | [x] | [x] |
+| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [x] | [x] |
+| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [x] | [x] |
+| P1161 | Warning notes | Show length and platform-limit warnings | `renderer/components/buddy-greetings-section.tsx:684` | [x] | [x] | [x] |
 
 ### Sidekick page (⌘8, or ⌘9 with Guests): shell and Overview (tabs/buddy-tab.tsx)
 
