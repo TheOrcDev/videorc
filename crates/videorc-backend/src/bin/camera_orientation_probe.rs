@@ -3,21 +3,27 @@
 //! A macOS-only probe the owner runs by hand with the iPhone as a Continuity
 //! Camera, once held landscape and once mounted upright. It records the
 //! device's formats, the RotationCoordinator's capture angle, which
-//! connection rotation angles are supported, and two short capture sessions
-//! (connection angle 0, then 90 when supported) with the delivered
-//! `CVPixelBuffer` size and three PNG frames each. Everything lands in
+//! connection rotation angles are supported, and three short capture
+//! sessions: connection angle 0, angle 90 (when supported), and angle 90 with
+//! a production-style output width and height (open item A4: do those count
+//! before or after the rotation?). Each records the delivered `CVPixelBuffer`
+//! sizes and saves PNG frames. Everything lands in
 //! `~/Desktop/videorc-camera-probe-<time>/`.
 //!
 //! It opens a real camera, so it refuses to run unless
 //! `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1` is set (AGENTS.md real-device rule).
 //! Automated runs never set it. `--list` enumerates cameras only: it reads
-//! device metadata and never creates a capture input or session.
+//! device metadata and never creates a capture input or session. Ctrl+C
+//! stops the running session, writes a partial report and exits 130.
 //!
 //! The report types and every computation on them live in `report`, which
 //! builds and is tested without AVFoundation.
 
 #[cfg(any(target_os = "macos", test))]
 mod cli {
+    // Only the macOS probe and the tests use this; other platforms build a stub.
+    #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
     use std::path::PathBuf;
 
     pub const REAL_DEVICES_ENV: &str = "VIDEORC_SMOKE_ALLOW_REAL_DEVICES";
@@ -42,9 +48,10 @@ OPTIONS:
 
 It opens a real camera, so it refuses to run unless
 VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1 is set. --help works without it.
+Ctrl+C stops the camera, writes what it has so far and exits.
 
-It writes report.json and frame-angle0-1.png ... frame-angle90-3.png, then
-prints the folder path. Send that whole folder back.
+It writes report.json and frame-angle0-1.png ... frame-angle90-sized-1.png,
+then prints the folder path. Send that whole folder back.
 ";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,22 +129,82 @@ prints the folder path. Send that whole folder back.
 
 #[cfg(any(target_os = "macos", test))]
 mod report {
+    // Only the macOS probe and the tests use this; other platforms build a stub.
+    #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
     use serde::Serialize;
     use std::time::Duration;
 
-    pub const SCHEMA: &str = "videorc.camera-orientation-probe.v1";
+    pub const SCHEMA: &str = "videorc.camera-orientation-probe.v2";
     pub const CONNECTION_ANGLES: [f64; 4] = [0.0, 90.0, 180.0, 270.0];
     pub const COORDINATOR_INTERVAL: Duration = Duration::from_millis(250);
     pub const COORDINATOR_DURATION: Duration = Duration::from_secs(5);
-    /// Frames saved per session.
-    pub const FRAMES_PER_SESSION: usize = 3;
     /// The first frame is saved this long after the first delivered buffer,
     /// so auto exposure and Center Stage have settled a little.
     pub const FRAME_WARMUP: Duration = Duration::from_millis(1000);
     pub const FRAME_SPACING: Duration = Duration::from_millis(500);
-    pub const SESSION_MIN: Duration = Duration::from_secs(3);
+    /// A session keeps running this long after its last saved frame.
+    pub const SESSION_TAIL: Duration = Duration::from_millis(500);
     /// A Continuity Camera can take a few seconds to start delivering.
     pub const SESSION_MAX: Duration = Duration::from_secs(12);
+    /// The output size asked for in the A4 session when angle 0 delivered nothing.
+    pub const FALLBACK_OUTPUT_SIZE: (u32, u32) = (1920, 1080);
+
+    // ---------- the sessions ----------
+
+    /// One capture session: a connection angle, optionally a production-style
+    /// output width and height, and how many PNGs to keep.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct SessionPlan {
+        pub name: &'static str,
+        pub angle: f64,
+        pub output_size: Option<(u32, u32)>,
+        pub frames: usize,
+    }
+
+    pub const ANGLE0: SessionPlan = SessionPlan {
+        name: "angle0",
+        angle: 0.0,
+        output_size: None,
+        frames: 3,
+    };
+
+    pub const ANGLE90: SessionPlan = SessionPlan {
+        name: "angle90",
+        angle: 90.0,
+        output_size: None,
+        frames: 3,
+    };
+
+    /// A4: angle 90 with `kCVPixelBufferWidthKey`/`HeightKey` set the way
+    /// `preview_camera.rs` sets them, to the size angle 0 delivered.
+    pub fn angle90_sized(angle0_buffer: Option<(u32, u32)>) -> SessionPlan {
+        SessionPlan {
+            name: "angle90-sized",
+            angle: 90.0,
+            output_size: Some(angle0_buffer.unwrap_or(FALLBACK_OUTPUT_SIZE)),
+            frames: 1,
+        }
+    }
+
+    /// Why the angle-90 sessions can't run, or `None` when they can.
+    pub fn angle90_skip_reason(rotation: &ConnectionRotationInput) -> Option<String> {
+        match rotation {
+            ConnectionRotationInput::Checked(angles)
+                if angles
+                    .iter()
+                    .any(|&(angle, supported)| angle == 90.0 && supported) =>
+            {
+                None
+            }
+            ConnectionRotationInput::Checked(_) => {
+                Some("the video connection does not support a 90 degree rotation angle".to_string())
+            }
+            ConnectionRotationInput::Unavailable(reason) => {
+                Some(format!("connection rotation is unavailable: {reason}"))
+            }
+        }
+    }
 
     // ---------- inputs: raw facts the macOS side collects ----------
 
@@ -145,6 +212,7 @@ mod report {
     pub struct ReportInput {
         pub created_at: String,
         pub position: Option<String>,
+        pub interrupted: bool,
         pub macos: MacosInfo,
         pub device: DeviceInput,
         pub formats: Vec<FormatInput>,
@@ -197,7 +265,11 @@ mod report {
     pub struct SessionInput {
         pub name: String,
         pub requested_angle: f64,
+        pub output_size_set: Option<(u32, u32)>,
         pub outcome: SessionOutcome,
+        /// The connection's `videoRotationAngle` before the probe changed it.
+        pub default_connection_angle: Option<f64>,
+        /// The connection's `videoRotationAngle`, read back after setting it.
         pub connection_angle: Option<f64>,
         pub active_format: Option<(u32, u32)>,
         pub frames_delivered: u64,
@@ -217,16 +289,20 @@ mod report {
     #[derive(Debug, Clone, PartialEq)]
     pub enum SessionOutcome {
         Ran,
+        /// Ctrl+C stopped it; what it delivered so far is kept.
+        Interrupted,
         Skipped(String),
         Failed(String),
     }
 
     impl SessionInput {
-        pub fn not_run(name: &str, requested_angle: f64, outcome: SessionOutcome) -> Self {
+        pub fn not_run(plan: &SessionPlan, outcome: SessionOutcome) -> Self {
             Self {
-                name: name.to_string(),
-                requested_angle,
+                name: plan.name.to_string(),
+                requested_angle: plan.angle,
+                output_size_set: plan.output_size,
                 outcome,
+                default_connection_angle: None,
                 connection_angle: None,
                 active_format: None,
                 frames_delivered: 0,
@@ -275,6 +351,8 @@ mod report {
         pub probe_version: &'static str,
         pub created_at: String,
         pub phone_position: Option<String>,
+        /// True when Ctrl+C cut the run short; the rest is what it had.
+        pub interrupted: bool,
         pub macos: MacosInfo,
         pub device: DeviceReport,
         pub formats: Vec<FormatReport>,
@@ -381,14 +459,22 @@ mod report {
     pub struct SessionReport {
         pub name: String,
         pub requested_angle: f64,
-        /// `ran`, `skipped` or `failed`.
+        /// `kCVPixelBufferWidthKey`/`HeightKey` on the output; `None` means
+        /// unset, so buffers keep the camera's own size.
+        pub output_size_set: Option<OutputSize>,
+        /// `ran`, `interrupted`, `skipped` or `failed`.
         pub status: &'static str,
         pub reason: Option<String>,
+        /// The connection's `videoRotationAngle` before the probe changed it.
+        pub default_connection_angle: Option<f64>,
         /// The connection's `videoRotationAngle`, read back after setting it.
         pub connection_angle: Option<f64>,
         pub active_format: Option<SizeReport>,
         pub frames_delivered: u64,
         pub first_buffer: Option<BufferReport>,
+        /// With an output size set: `set` (the buffer is that size), `swapped`
+        /// (width and height traded), or `other`.
+        pub delivered_vs_set: Option<&'static str>,
         pub delivered_sizes: Vec<DeliveredSize>,
         pub saved_frames: Vec<String>,
         pub coordinator_angle_at_start: Option<f64>,
@@ -400,6 +486,13 @@ mod report {
         /// The probe's own user + system CPU time during the session.
         pub cpu_ms: u64,
         pub cpu_percent_of_one_core: f64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct OutputSize {
+        pub width: u32,
+        pub height: u32,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -427,6 +520,12 @@ mod report {
         /// `1920x1080 landscape (16:9)` per session, `None` when it delivered nothing.
         pub angle0_buffer: Option<String>,
         pub angle90_buffer: Option<String>,
+        pub angle90_sized_buffer: Option<String>,
+        /// A4: `true` when a set output width and height describe the rotated
+        /// buffer, `false` when they describe the unrotated one, `None` when
+        /// the A4 session can't tell.
+        pub output_size_applies_after_rotation: Option<bool>,
+        /// Every distinct coordinator angle: idle and while streaming.
         pub coordinator_angles: Vec<f64>,
         pub look_at: &'static str,
     }
@@ -458,10 +557,23 @@ mod report {
             .collect();
         let rotation_coordinator = coordinator_report(&input.coordinator);
         let sessions: Vec<SessionReport> = input.sessions.iter().map(session_report).collect();
+        let streaming_angles = input
+            .sessions
+            .iter()
+            .flat_map(|session| session.coordinator_angles_while_running.iter().copied());
+        let idle_angles: Vec<f64> = match &input.coordinator {
+            CoordinatorInput::Sampled(samples) => samples.iter().map(|(_, angle)| *angle).collect(),
+            CoordinatorInput::Unavailable(_) => Vec::new(),
+        };
         let summary = Summary {
-            angle0_buffer: session_buffer_label(&sessions, "angle0"),
-            angle90_buffer: session_buffer_label(&sessions, "angle90"),
-            coordinator_angles: rotation_coordinator.distinct_angles.clone(),
+            angle0_buffer: session_buffer_label(&sessions, ANGLE0.name),
+            angle90_buffer: session_buffer_label(&sessions, ANGLE90.name),
+            angle90_sized_buffer: session_buffer_label(&sessions, angle90_sized(None).name),
+            output_size_applies_after_rotation: sessions
+                .iter()
+                .find(|session| session.name == angle90_sized(None).name)
+                .and_then(output_size_applies_after_rotation),
+            coordinator_angles: distinct_angles(idle_angles.into_iter().chain(streaming_angles)),
             look_at: LOOK_AT,
         };
         ProbeReport {
@@ -469,6 +581,7 @@ mod report {
             probe_version: env!("CARGO_PKG_VERSION"),
             created_at: input.created_at,
             phone_position: input.position,
+            interrupted: input.interrupted,
             macos: input.macos,
             device: DeviceReport {
                 name: input.device.name,
@@ -544,29 +657,36 @@ mod report {
     fn session_report(input: &SessionInput) -> SessionReport {
         let (status, reason) = match &input.outcome {
             SessionOutcome::Ran => ("ran", None),
+            SessionOutcome::Interrupted => ("interrupted", Some("stopped with Ctrl+C".to_string())),
             SessionOutcome::Skipped(reason) => ("skipped", Some(reason.clone())),
             SessionOutcome::Failed(reason) => ("failed", Some(reason.clone())),
         };
         let wall_ms = input.wall.as_millis() as u64;
         let cpu_ms = input.cpu.as_millis() as u64;
+        let first = input.delivered.first();
         SessionReport {
             name: input.name.clone(),
             requested_angle: input.requested_angle,
+            output_size_set: input
+                .output_size_set
+                .map(|(width, height)| OutputSize { width, height }),
             status,
             reason,
+            default_connection_angle: input.default_connection_angle.map(round2),
             connection_angle: input.connection_angle.map(round2),
             active_format: input.active_format.map(size_report),
             frames_delivered: input.frames_delivered,
-            first_buffer: input
-                .delivered
-                .first()
-                .map(|(width, height, pixel_format)| BufferReport {
-                    width,
-                    height,
-                    shape: aspect_shape(width, height),
-                    orientation: orientation(width, height),
-                    pixel_format: fourcc(pixel_format),
-                }),
+            first_buffer: first.map(|(width, height, pixel_format)| BufferReport {
+                width,
+                height,
+                shape: aspect_shape(width, height),
+                orientation: orientation(width, height),
+                pixel_format: fourcc(pixel_format),
+            }),
+            delivered_vs_set: input
+                .output_size_set
+                .zip(first)
+                .map(|(set, (width, height, _))| delivered_vs_set(set, (width, height))),
             delivered_sizes: input
                 .delivered
                 .entries
@@ -588,6 +708,30 @@ mod report {
             wall_ms,
             cpu_ms,
             cpu_percent_of_one_core: cpu_percent(cpu_ms, wall_ms),
+        }
+    }
+
+    /// `set` when the buffer is the size asked for, `swapped` when width and
+    /// height are traded, `other` otherwise. A square ask reads `set`.
+    pub fn delivered_vs_set(set: (u32, u32), delivered: (u32, u32)) -> &'static str {
+        if delivered == set {
+            "set"
+        } else if delivered == (set.1, set.0) {
+            "swapped"
+        } else {
+            "other"
+        }
+    }
+
+    fn output_size_applies_after_rotation(session: &SessionReport) -> Option<bool> {
+        let set = session.output_size_set?;
+        if set.width == set.height || session.connection_angle? != 90.0 {
+            return None;
+        }
+        match session.delivered_vs_set? {
+            "set" => Some(true),
+            "swapped" => Some(false),
+            _ => None,
         }
     }
 
@@ -678,15 +822,24 @@ mod report {
         (value * 100.0).round() / 100.0
     }
 
-    /// Whether the next PNG is due: the first `FRAME_WARMUP` after the first
-    /// buffer, then every `FRAME_SPACING`, up to `FRAMES_PER_SESSION`.
-    pub fn frame_due(saved: usize, since_first_buffer: Duration) -> bool {
-        saved < FRAMES_PER_SESSION
-            && since_first_buffer >= FRAME_WARMUP + FRAME_SPACING * saved as u32
+    /// How many coordinator samples the idle read takes (both ends included).
+    pub fn coordinator_steps() -> u32 {
+        (COORDINATOR_DURATION.as_millis() / COORDINATOR_INTERVAL.as_millis()) as u32
     }
 
-    pub fn session_done(saved: usize, elapsed: Duration) -> bool {
-        (saved >= FRAMES_PER_SESSION && elapsed >= SESSION_MIN) || elapsed >= SESSION_MAX
+    /// Whether the next PNG is due: the first `FRAME_WARMUP` after the first
+    /// buffer, then every `FRAME_SPACING`, up to `wanted`.
+    pub fn frame_due(saved: usize, wanted: usize, since_first_buffer: Duration) -> bool {
+        saved < wanted && since_first_buffer >= FRAME_WARMUP + FRAME_SPACING * saved as u32
+    }
+
+    /// The shortest run that saves `wanted` frames, plus a short tail.
+    pub fn session_min(wanted: usize) -> Duration {
+        FRAME_WARMUP + FRAME_SPACING * wanted.saturating_sub(1) as u32 + SESSION_TAIL
+    }
+
+    pub fn session_done(saved: usize, wanted: usize, elapsed: Duration) -> bool {
+        (saved >= wanted && elapsed >= session_min(wanted)) || elapsed >= SESSION_MAX
     }
 
     pub fn frame_file_name(session: &str, number: usize) -> String {
@@ -792,6 +945,7 @@ mod macos {
     use super::cli::{self, Command, ProbeOptions};
     use super::report::{self, *};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -814,10 +968,37 @@ mod macos {
     use objc2_core_video::{
         CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
         CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
-        kCVPixelFormatType_32BGRA,
+        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
+        kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
     };
     use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
+
+    // ---------- Ctrl+C ----------
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_sigint(_signal: libc::c_int) {
+        // Async-signal-safe: one atomic store. The loops notice it and stop
+        // the session, detach the delegate and write a partial report.
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+
+    /// The first Ctrl+C asks for a clean stop; `SA_RESETHAND` puts the
+    /// default back, so a second one ends the process at once.
+    fn install_sigint() {
+        // SAFETY: a zeroed sigaction is valid; the handler only stores an atomic.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_sigint as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+    }
+
+    pub fn interrupted() -> bool {
+        INTERRUPTED.load(Ordering::SeqCst)
+    }
 
     pub fn run(command: Command) -> Result<(), String> {
         autoreleasepool(|_| match command {
@@ -891,6 +1072,7 @@ mod macos {
     // ---------- the probe ----------
 
     fn probe(options: ProbeOptions) -> Result<(), String> {
+        install_sigint();
         let devices = discover()?;
         let identities: Vec<CameraIdentity> = devices.iter().map(|d| identity(d)).collect();
         let index = pick_camera(&identities, options.camera.as_deref())?;
@@ -913,8 +1095,13 @@ mod macos {
 
         // Ask for Camera access first, so the coordinator is read with it.
         let permission = ensure_permission();
-        println!("Reading the rotation coordinator for 5 s. Keep the phone still...");
-        let (coordinator, coordinator_input) = sample_coordinator(device, &mut warnings);
+        let (coordinator, coordinator_input) = match &permission {
+            Ok(()) => {
+                println!("Reading the rotation coordinator for 5 s. Keep the phone still...");
+                sample_coordinator(device, &mut warnings)
+            }
+            Err(reason) => (None, CoordinatorInput::Unavailable(reason.clone())),
+        };
 
         let mut sessions = Vec::new();
         let mut connection_rotation = ConnectionRotationInput::Unavailable(
@@ -923,58 +1110,66 @@ mod macos {
         match permission {
             Err(reason) => {
                 warnings.push(reason.clone());
-                for (name, angle) in [("angle0", 0.0), ("angle90", 90.0)] {
+                for plan in [ANGLE0, ANGLE90, angle90_sized(None)] {
                     sessions.push(SessionInput::not_run(
-                        name,
-                        angle,
+                        &plan,
                         SessionOutcome::Skipped(reason.clone()),
                     ));
                 }
             }
             Ok(()) => {
-                println!("Session 1 of 2: connection angle 0...");
+                println!("Session 1 of 3: connection angle 0...");
                 let first = run_session(
                     device,
-                    "angle0",
-                    0.0,
+                    &ANGLE0,
                     options.format,
                     coordinator.as_deref(),
                     &out_dir,
                     Some(&mut connection_rotation),
                 );
+                let angle0_buffer = first.delivered.first().map(|(w, h, _)| (w, h));
                 sessions.push(first);
-                let supports_90 = matches!(
-                    &connection_rotation,
-                    ConnectionRotationInput::Checked(angles)
-                        if angles.iter().any(|&(angle, supported)| angle == 90.0 && supported)
-                );
-                if supports_90 {
-                    println!("Session 2 of 2: connection angle 90...");
+                let sized = angle90_sized(angle0_buffer);
+                let skip = angle90_skip_reason(&connection_rotation);
+                for (number, plan) in [(2, ANGLE90), (3, sized)] {
+                    let not_run = if interrupted() {
+                        Some("Ctrl+C before this session started".to_string())
+                    } else {
+                        skip.clone()
+                    };
+                    if let Some(reason) = not_run {
+                        sessions.push(SessionInput::not_run(
+                            &plan,
+                            SessionOutcome::Skipped(reason),
+                        ));
+                        continue;
+                    }
+                    match plan.output_size {
+                        Some((w, h)) => println!(
+                            "Session {number} of 3: connection angle 90, output size {w}x{h}..."
+                        ),
+                        None => println!("Session {number} of 3: connection angle 90..."),
+                    }
                     sessions.push(run_session(
                         device,
-                        "angle90",
-                        90.0,
+                        &plan,
                         options.format,
                         coordinator.as_deref(),
                         &out_dir,
                         None,
                     ));
-                } else {
-                    sessions.push(SessionInput::not_run(
-                        "angle90",
-                        90.0,
-                        SessionOutcome::Skipped(
-                            "the video connection does not support a 90 degree rotation angle"
-                                .to_string(),
-                        ),
-                    ));
                 }
             }
         }
 
+        let interrupted = interrupted();
+        if interrupted {
+            warnings.push("Ctrl+C cut the run short; this report is partial.".to_string());
+        }
         let report = build_report(ReportInput {
             created_at: chrono::Local::now().to_rfc3339(),
             position: options.position.clone(),
+            interrupted,
             macos: macos_info(),
             device: device_input,
             formats,
@@ -1009,7 +1204,11 @@ mod macos {
             );
         }
         println!();
-        println!("Done. Send this whole folder back:");
+        if interrupted {
+            println!("Interrupted. The camera is stopped, and a partial report is in:");
+        } else {
+            println!("Done. Send this whole folder back:");
+        }
         println!("{}", out_dir.display());
         Ok(())
     }
@@ -1123,11 +1322,13 @@ mod macos {
         };
         let started = Instant::now();
         let mut samples = Vec::new();
-        let steps = (COORDINATOR_DURATION.as_millis() / COORDINATOR_INTERVAL.as_millis()) as u32;
-        for step in 0..=steps {
+        for step in 0..=coordinator_steps() {
             let due = COORDINATOR_INTERVAL * step;
             if let Some(wait) = due.checked_sub(started.elapsed()) {
                 pump(wait);
+            }
+            if interrupted() {
+                break;
             }
             let angle = unsafe { coordinator.videoRotationAngleForHorizonLevelCapture() };
             samples.push((started.elapsed().as_millis() as u64, angle));
@@ -1166,6 +1367,9 @@ mod macos {
         };
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(120) {
+            if interrupted() {
+                return Err("Ctrl+C before Camera access was answered.".to_string());
+            }
             match rx.try_recv() {
                 Ok(true) => return Ok(()),
                 Ok(false) => return Err(blocked.to_string()),
@@ -1188,6 +1392,7 @@ mod macos {
 
     #[derive(Default)]
     struct CaptureState {
+        frames_to_save: usize,
         first_buffer_at: Option<Instant>,
         frames: u64,
         delivered: SizeTally,
@@ -1246,7 +1451,11 @@ mod macos {
         if pixel_format != kCVPixelFormatType_32BGRA
             || width == 0
             || height == 0
-            || !frame_due(state.saved.len(), now - first)
+            || !frame_due(
+                state.saved.len(),
+                state.frames_to_save,
+                now.saturating_duration_since(first),
+            )
         {
             return;
         }
@@ -1257,10 +1466,13 @@ mod macos {
         }
         let base = CVPixelBufferGetBaseAddress(&pixel_buffer).cast::<u8>();
         let bytes_per_row = CVPixelBufferGetBytesPerRow(&pixel_buffer);
-        if !base.is_null() && bytes_per_row >= width * 4 {
+        if let Some(len) = bytes_per_row.checked_mul(height)
+            && !base.is_null()
+            && bytes_per_row >= width * 4
+        {
             // SAFETY: the buffer is locked for reading and spans
             // `bytes_per_row * height` bytes from its base address.
-            let bytes = unsafe { std::slice::from_raw_parts(base, bytes_per_row * height) };
+            let bytes = unsafe { std::slice::from_raw_parts(base, len) };
             state.saved.push(SavedFrame {
                 width,
                 height,
@@ -1285,13 +1497,28 @@ mod macos {
         time(usage.ru_utime) + time(usage.ru_stime)
     }
 
-    fn set_bgra_output(output: &AVCaptureVideoDataOutput) {
-        // Only the pixel format: no width or height, so the buffers keep the
-        // size the camera (and the connection's rotation) produce.
-        let key: &NSString =
+    /// BGRA always. With `size`, also the width and height keys the way
+    /// `preview_camera.rs` sets them; without, buffers keep the size the
+    /// camera (and the connection's rotation) produce.
+    fn set_bgra_output(output: &AVCaptureVideoDataOutput, size: Option<(u32, u32)>) {
+        let format_key: &NSString =
             unsafe { &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString) };
-        let value = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-        let settings = NSDictionary::<NSString, NSNumber>::from_slices(&[key], &[&value]);
+        let width_key: &NSString =
+            unsafe { &*(kCVPixelBufferWidthKey as *const _ as *const NSString) };
+        let height_key: &NSString =
+            unsafe { &*(kCVPixelBufferHeightKey as *const _ as *const NSString) };
+        let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+        let settings = match size {
+            None => NSDictionary::<NSString, NSNumber>::from_slices(&[format_key], &[&format]),
+            Some((width, height)) => {
+                let width = NSNumber::new_u32(width);
+                let height = NSNumber::new_u32(height);
+                NSDictionary::<NSString, NSNumber>::from_slices(
+                    &[format_key, width_key, height_key],
+                    &[&format, &width, &height],
+                )
+            }
+        };
         let settings = unsafe { settings.cast_unchecked::<NSString, AnyObject>() };
         unsafe { output.setVideoSettings(Some(settings)) };
     }
@@ -1315,8 +1542,7 @@ mod macos {
 
     fn run_session(
         device: &AVCaptureDevice,
-        name: &str,
-        angle: f64,
+        plan: &SessionPlan,
         format: Option<(u32, u32)>,
         coordinator: Option<&AVCaptureDeviceRotationCoordinator>,
         out_dir: &Path,
@@ -1325,8 +1551,7 @@ mod macos {
         autoreleasepool(|_| {
             run_session_inner(
                 device,
-                name,
-                angle,
+                plan,
                 format,
                 coordinator,
                 out_dir,
@@ -1337,15 +1562,13 @@ mod macos {
 
     fn run_session_inner(
         device: &AVCaptureDevice,
-        name: &str,
-        angle: f64,
+        plan: &SessionPlan,
         format: Option<(u32, u32)>,
         coordinator: Option<&AVCaptureDeviceRotationCoordinator>,
         out_dir: &Path,
         connection_rotation: Option<&mut ConnectionRotationInput>,
     ) -> SessionInput {
-        let failed =
-            |reason: String| SessionInput::not_run(name, angle, SessionOutcome::Failed(reason));
+        let failed = |reason: String| SessionInput::not_run(plan, SessionOutcome::Failed(reason));
         if let Some(size) = format
             && let Err(reason) = select_format(device, size)
         {
@@ -1361,9 +1584,18 @@ mod macos {
         };
         let session = unsafe { AVCaptureSession::new() };
         let output = unsafe { AVCaptureVideoDataOutput::new() };
-        let state = Arc::new(Mutex::new(CaptureState::default()));
+        let state = Arc::new(Mutex::new(CaptureState {
+            frames_to_save: plan.frames,
+            ..CaptureState::default()
+        }));
         let delegate = ProbeDelegate::new(Arc::clone(&state));
         let queue = DispatchQueue::new("com.videorc.camera-orientation-probe", None);
+        // Stop deliveries and wait out any callback already on the queue, so
+        // the state is final and the delegate can go.
+        let detach = || {
+            unsafe { output.setSampleBufferDelegate_queue(None, None) };
+            queue.exec_sync(|| {});
+        };
 
         let configured = unsafe {
             objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
@@ -1371,7 +1603,7 @@ mod macos {
                 if session.canSetSessionPreset(AVCaptureSessionPresetInputPriority) {
                     session.setSessionPreset(AVCaptureSessionPresetInputPriority);
                 }
-                set_bgra_output(&output);
+                set_bgra_output(&output, plan.output_size);
                 output.setAlwaysDiscardsLateVideoFrames(true);
                 output.setSampleBufferDelegate_queue(
                     Some(ProtocolObject::from_ref(&*delegate)),
@@ -1393,13 +1625,20 @@ mod macos {
         };
         let connection = match configured {
             Err(exception) => {
+                detach();
                 return failed(format!("the session setup raised {exception:?}"));
             }
-            Ok(Err(reason)) => return failed(reason),
+            Ok(Err(reason)) => {
+                detach();
+                return failed(reason);
+            }
             Ok(Ok(connection)) => connection,
         };
 
         let rotation_known = objc2::available!(macos = 14.0);
+        let supported = |connection: &AVCaptureConnection, angle: f64| unsafe {
+            connection.isVideoRotationAngleSupported(angle)
+        };
         if let Some(slot) = connection_rotation {
             *slot = match (&connection, rotation_known) {
                 (_, false) => ConnectionRotationInput::Unavailable(
@@ -1411,25 +1650,36 @@ mod macos {
                 (Some(connection), true) => ConnectionRotationInput::Checked(
                     CONNECTION_ANGLES
                         .iter()
-                        .map(|&a| (a, unsafe { connection.isVideoRotationAngleSupported(a) }))
+                        .map(|&angle| (angle, supported(connection, angle)))
                         .collect(),
                 ),
             };
         }
+        let mut default_connection_angle = None;
         let mut connection_angle = None;
         if rotation_known && let Some(connection) = &connection {
-            if angle != 0.0 {
+            default_connection_angle = Some(unsafe { connection.videoRotationAngle() });
+            // Set every angle explicitly, 0 included, so a non-zero default
+            // never stands in for the angle asked for.
+            if supported(connection, plan.angle) {
                 let set = unsafe {
                     objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
-                        connection.setVideoRotationAngle(angle)
+                        connection.setVideoRotationAngle(plan.angle)
                     }))
                 };
                 if let Err(exception) = set {
-                    unsafe { output.setSampleBufferDelegate_queue(None, None) };
+                    detach();
                     return failed(format!(
-                        "setting videoRotationAngle {angle} raised {exception:?}"
+                        "setting videoRotationAngle {} raised {exception:?}",
+                        plan.angle
                     ));
                 }
+            } else if plan.angle != 0.0 {
+                detach();
+                return failed(format!(
+                    "the connection does not support videoRotationAngle {}",
+                    plan.angle
+                ));
             }
             connection_angle = Some(unsafe { connection.videoRotationAngle() });
         }
@@ -1443,39 +1693,45 @@ mod macos {
         let mut outcome = SessionOutcome::Ran;
         let mut coordinator_angles_while_running = Vec::new();
         let mut center_stage_active_while_running = None;
+        let mut active_format = None;
         if let Err(exception) = running {
             outcome = SessionOutcome::Failed(format!("startRunning raised {exception:?}"));
         } else {
-            let mut next_sample = started;
+            let mut next_sample: Option<Instant> = None;
             loop {
+                if interrupted() {
+                    outcome = SessionOutcome::Interrupted;
+                    break;
+                }
                 let (saved, flowing) = {
                     let state = state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     (state.saved.len(), state.frames > 0)
                 };
-                if session_done(saved, started.elapsed()) {
+                if session_done(saved, plan.frames, started.elapsed()) {
                     break;
                 }
+                let now = Instant::now();
                 if flowing
-                    && Instant::now() >= next_sample
+                    && next_sample.is_none_or(|due| now >= due)
                     && let Some(angle) = coordinator_angle(coordinator)
                 {
                     coordinator_angles_while_running.push(angle);
-                    next_sample += COORDINATOR_INTERVAL;
+                    next_sample = Some(now + COORDINATOR_INTERVAL);
                 }
                 pump(Duration::from_millis(50));
             }
             center_stage_active_while_running =
                 objc2::available!(macos = 12.3).then(|| unsafe { device.isCenterStageActive() });
+            let active = unsafe { device.activeFormat() };
+            active_format = Some(format_size(&active));
             unsafe { session.stopRunning() };
         }
-        unsafe { output.setSampleBufferDelegate_queue(None, None) };
+        detach();
         let wall = started.elapsed();
         let cpu = rusage_cpu().saturating_sub(cpu_before);
         let coordinator_angle_at_end = coordinator_angle(coordinator);
-        let active = unsafe { device.activeFormat() };
-        let active_format = Some(format_size(&active));
 
         let state = std::mem::take(
             &mut *state
@@ -1490,7 +1746,7 @@ mod macos {
         }
         let mut saved_frames = Vec::new();
         for (number, frame) in state.saved.into_iter().enumerate() {
-            let file = report::frame_file_name(name, number + 1);
+            let file = report::frame_file_name(plan.name, number + 1);
             let rgba = bgra_to_rgba(&frame.bgra, frame.width, frame.height, frame.bytes_per_row);
             let written = image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, rgba)
                 .ok_or_else(|| "frame buffer size mismatch".to_string())
@@ -1506,9 +1762,11 @@ mod macos {
         }
 
         SessionInput {
-            name: name.to_string(),
-            requested_angle: angle,
+            name: plan.name.to_string(),
+            requested_angle: plan.angle,
+            output_size_set: plan.output_size,
             outcome,
+            default_connection_angle,
             connection_angle,
             active_format,
             frames_delivered: state.frames,
@@ -1590,6 +1848,8 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(2);
     }
     match macos::run(command) {
+        // 130 = 128 + SIGINT, as a shell reports an interrupted command.
+        Ok(()) if macos::interrupted() => ExitCode::from(130),
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("camera_orientation_probe: {message}");
@@ -1649,6 +1909,23 @@ mod tests {
     }
 
     #[test]
+    fn help_names_every_option_and_the_safety_rules() {
+        for needle in [
+            "--list",
+            "--camera",
+            "--format",
+            "--position",
+            "--out-dir",
+            "--help",
+            "VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1",
+            "Ctrl+C",
+            "frame-angle90-sized-1.png",
+        ] {
+            assert!(HELP.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
     fn real_devices_need_exactly_one() {
         assert!(real_devices_allowed(Some("1")));
         for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
@@ -1680,18 +1957,66 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_and_connection_angles() {
+        assert_eq!(CONNECTION_ANGLES, [0.0, 90.0, 180.0, 270.0]);
+        assert_eq!(COORDINATOR_DURATION, Duration::from_secs(5));
+        // Samples at 0, 250, ... 5000 ms.
+        assert_eq!(coordinator_steps(), 20);
+    }
+
+    #[test]
     fn frame_schedule_and_session_end() {
-        assert!(!frame_due(0, Duration::from_millis(999)));
-        assert!(frame_due(0, Duration::from_millis(1000)));
-        assert!(!frame_due(1, Duration::from_millis(1499)));
-        assert!(frame_due(1, Duration::from_millis(1500)));
-        assert!(frame_due(2, Duration::from_millis(2000)));
-        assert!(!frame_due(3, Duration::from_secs(10)));
-        assert!(!session_done(3, Duration::from_millis(2999)));
-        assert!(session_done(3, Duration::from_secs(3)));
-        assert!(!session_done(1, Duration::from_secs(11)));
-        assert!(session_done(0, Duration::from_secs(12)));
+        assert!(!frame_due(0, 3, Duration::from_millis(999)));
+        assert!(frame_due(0, 3, Duration::from_millis(1000)));
+        assert!(!frame_due(1, 3, Duration::from_millis(1499)));
+        assert!(frame_due(1, 3, Duration::from_millis(1500)));
+        assert!(frame_due(2, 3, Duration::from_millis(2000)));
+        assert!(!frame_due(3, 3, Duration::from_secs(10)));
+        assert!(!frame_due(1, 1, Duration::from_secs(10)));
+        assert_eq!(session_min(3), Duration::from_millis(2500));
+        assert_eq!(session_min(1), Duration::from_millis(1500));
+        assert!(!session_done(3, 3, Duration::from_millis(2499)));
+        assert!(session_done(3, 3, Duration::from_millis(2500)));
+        assert!(session_done(1, 1, Duration::from_millis(1500)));
+        assert!(!session_done(1, 3, Duration::from_secs(11)));
+        assert!(session_done(0, 3, Duration::from_secs(12)));
         assert_eq!(frame_file_name("angle90", 2), "frame-angle90-2.png");
+    }
+
+    #[test]
+    fn session_plans_and_the_a4_check() {
+        assert_eq!(
+            (ANGLE0.name, ANGLE0.angle, ANGLE0.frames),
+            ("angle0", 0.0, 3)
+        );
+        assert_eq!(ANGLE90.output_size, None);
+        let sized = angle90_sized(Some((1920, 1440)));
+        assert_eq!(sized.name, "angle90-sized");
+        assert_eq!(sized.angle, 90.0);
+        assert_eq!(sized.output_size, Some((1920, 1440)));
+        assert_eq!(sized.frames, 1);
+        assert_eq!(angle90_sized(None).output_size, Some(FALLBACK_OUTPUT_SIZE));
+
+        assert_eq!(delivered_vs_set((1920, 1440), (1920, 1440)), "set");
+        assert_eq!(delivered_vs_set((1920, 1440), (1440, 1920)), "swapped");
+        assert_eq!(delivered_vs_set((1920, 1440), (1920, 1080)), "other");
+    }
+
+    #[test]
+    fn angle90_skip_reasons_carry_the_cause() {
+        let supported = ConnectionRotationInput::Checked(vec![(0.0, true), (90.0, true)]);
+        assert_eq!(angle90_skip_reason(&supported), None);
+        let refused = ConnectionRotationInput::Checked(vec![(0.0, true), (90.0, false)]);
+        assert_eq!(
+            angle90_skip_reason(&refused).as_deref(),
+            Some("the video connection does not support a 90 degree rotation angle")
+        );
+        let unavailable =
+            ConnectionRotationInput::Unavailable("videoRotationAngle needs macOS 14".to_string());
+        assert_eq!(
+            angle90_skip_reason(&unavailable).as_deref(),
+            Some("connection rotation is unavailable: videoRotationAngle needs macOS 14")
+        );
     }
 
     #[test]
@@ -1749,21 +2074,42 @@ mod tests {
         assert!(pick_camera(&[], None).is_err());
     }
 
+    #[test]
+    fn list_lines_name_the_camera_and_its_continuity() {
+        let phone = camera(
+            "iPhone Camera",
+            "phone",
+            "AVCaptureDeviceTypeContinuityCamera",
+            Some(true),
+        );
+        assert_eq!(
+            phone.list_line(),
+            "iPhone Camera\n    id: phone\n    type: AVCaptureDeviceTypeContinuityCamera · model: model · Continuity Camera: yes"
+        );
+        let old = camera("Cam", "c", "AVCaptureDeviceTypeExternalUnknown", None);
+        assert!(old.list_line().ends_with("Continuity Camera: unknown"));
+        let builtin = camera("Mac", "m", "x", Some(false));
+        assert!(builtin.list_line().ends_with("Continuity Camera: no"));
+    }
+
     /// Pins report.json's schema on canned values: a change to any key,
     /// shape or computed value fails here.
     #[test]
     fn report_json_schema_is_pinned() {
-        let mut delivered = SizeTally::default();
         let bgra = u32::from_be_bytes(*b"BGRA");
+        let mut delivered = SizeTally::default();
         for _ in 0..80 {
             delivered.record(1920, 1440, bgra);
         }
         delivered.record(1440, 1920, bgra);
         let mut rotated = SizeTally::default();
         rotated.record(1440, 1920, bgra);
+        let mut sized_delivered = SizeTally::default();
+        sized_delivered.record(1920, 1440, bgra);
         let input = ReportInput {
             created_at: "2026-12-13T18:45:01+01:00".to_string(),
             position: Some("upright".to_string()),
+            interrupted: false,
             macos: MacosInfo {
                 product_version: Some("26.1".to_string()),
                 build_version: Some("25B78".to_string()),
@@ -1806,9 +2152,7 @@ mod tests {
             ]),
             sessions: vec![
                 SessionInput {
-                    name: "angle0".to_string(),
-                    requested_angle: 0.0,
-                    outcome: SessionOutcome::Ran,
+                    default_connection_angle: Some(0.0),
                     connection_angle: Some(0.0),
                     active_format: Some((1920, 1440)),
                     frames_delivered: 81,
@@ -1824,18 +2168,30 @@ mod tests {
                     center_stage_active_while_running: Some(false),
                     wall: Duration::from_millis(3100),
                     cpu: Duration::from_millis(155),
+                    ..SessionInput::not_run(&ANGLE0, SessionOutcome::Ran)
                 },
                 SessionInput {
+                    default_connection_angle: Some(0.0),
                     connection_angle: Some(90.0),
                     frames_delivered: 1,
                     delivered: rotated,
-                    saved_frames: vec![],
                     wall: Duration::from_millis(12000),
                     cpu: Duration::from_millis(60),
+                    ..SessionInput::not_run(&ANGLE90, SessionOutcome::Failed("canned".to_string()))
+                },
+                SessionInput {
+                    default_connection_angle: Some(0.0),
+                    connection_angle: Some(90.0),
+                    active_format: Some((1920, 1440)),
+                    frames_delivered: 40,
+                    delivered: sized_delivered,
+                    saved_frames: vec!["frame-angle90-sized-1.png".to_string()],
+                    coordinator_angles_while_running: vec![180.0],
+                    wall: Duration::from_millis(1600),
+                    cpu: Duration::from_millis(32),
                     ..SessionInput::not_run(
-                        "angle90",
-                        90.0,
-                        SessionOutcome::Failed("canned".to_string()),
+                        &angle90_sized(Some((1920, 1440))),
+                        SessionOutcome::Interrupted,
                     )
                 },
             ],
@@ -1844,10 +2200,11 @@ mod tests {
 
         let json = serde_json::to_value(build_report(input)).unwrap();
         let expected = serde_json::json!({
-            "schema": "videorc.camera-orientation-probe.v1",
+            "schema": "videorc.camera-orientation-probe.v2",
             "probeVersion": env!("CARGO_PKG_VERSION"),
             "createdAt": "2026-12-13T18:45:01+01:00",
             "phonePosition": "upright",
+            "interrupted": false,
             "macos": {
                 "productVersion": "26.1",
                 "buildVersion": "25B78",
@@ -1906,12 +2263,15 @@ mod tests {
                 {
                     "name": "angle0",
                     "requestedAngle": 0.0,
+                    "outputSizeSet": null,
                     "status": "ran",
                     "reason": null,
+                    "defaultConnectionAngle": 0.0,
                     "connectionAngle": 0.0,
                     "activeFormat": {"width": 1920, "height": 1440, "shape": "4:3", "orientation": "landscape"},
                     "framesDelivered": 81,
                     "firstBuffer": {"width": 1920, "height": 1440, "shape": "4:3", "orientation": "landscape", "pixelFormat": "BGRA"},
+                    "deliveredVsSet": null,
                     "deliveredSizes": [
                         {"width": 1920, "height": 1440, "pixelFormat": "BGRA", "frames": 80},
                         {"width": 1440, "height": 1920, "pixelFormat": "BGRA", "frames": 1}
@@ -1928,12 +2288,15 @@ mod tests {
                 {
                     "name": "angle90",
                     "requestedAngle": 90.0,
+                    "outputSizeSet": null,
                     "status": "failed",
                     "reason": "canned",
+                    "defaultConnectionAngle": 0.0,
                     "connectionAngle": 90.0,
                     "activeFormat": null,
                     "framesDelivered": 1,
                     "firstBuffer": {"width": 1440, "height": 1920, "shape": "4:3", "orientation": "portrait", "pixelFormat": "BGRA"},
+                    "deliveredVsSet": null,
                     "deliveredSizes": [
                         {"width": 1440, "height": 1920, "pixelFormat": "BGRA", "frames": 1}
                     ],
@@ -1945,12 +2308,38 @@ mod tests {
                     "wallMs": 12000,
                     "cpuMs": 60,
                     "cpuPercentOfOneCore": 0.5
+                },
+                {
+                    "name": "angle90-sized",
+                    "requestedAngle": 90.0,
+                    "outputSizeSet": {"width": 1920, "height": 1440},
+                    "status": "interrupted",
+                    "reason": "stopped with Ctrl+C",
+                    "defaultConnectionAngle": 0.0,
+                    "connectionAngle": 90.0,
+                    "activeFormat": {"width": 1920, "height": 1440, "shape": "4:3", "orientation": "landscape"},
+                    "framesDelivered": 40,
+                    "firstBuffer": {"width": 1920, "height": 1440, "shape": "4:3", "orientation": "landscape", "pixelFormat": "BGRA"},
+                    "deliveredVsSet": "set",
+                    "deliveredSizes": [
+                        {"width": 1920, "height": 1440, "pixelFormat": "BGRA", "frames": 1}
+                    ],
+                    "savedFrames": ["frame-angle90-sized-1.png"],
+                    "coordinatorAngleAtStart": null,
+                    "coordinatorAnglesWhileRunning": [180.0],
+                    "coordinatorAngleAtEnd": null,
+                    "isCenterStageActiveWhileRunning": null,
+                    "wallMs": 1600,
+                    "cpuMs": 32,
+                    "cpuPercentOfOneCore": 2.0
                 }
             ],
             "summary": {
                 "angle0Buffer": "1920x1440 landscape (4:3)",
                 "angle90Buffer": "1440x1920 portrait (4:3)",
-                "coordinatorAngles": [90.0, 0.0],
+                "angle90SizedBuffer": "1920x1440 landscape (4:3)",
+                "outputSizeAppliesAfterRotation": true,
+                "coordinatorAngles": [90.0, 0.0, 270.0, 180.0],
                 "lookAt": LOOK_AT
             },
             "warnings": ["canned warning"]
@@ -1958,11 +2347,11 @@ mod tests {
         assert_eq!(json, expected);
     }
 
-    #[test]
-    fn unavailable_coordinator_and_rotation_say_so() {
-        let report = build_report(ReportInput {
+    fn bare_input(sessions: Vec<SessionInput>) -> ReportInput {
+        ReportInput {
             created_at: "t".to_string(),
             position: None,
+            interrupted: true,
             macos: MacosInfo {
                 product_version: Some("13.6".to_string()),
                 build_version: None,
@@ -1983,14 +2372,19 @@ mod tests {
             formats: vec![],
             coordinator: CoordinatorInput::Unavailable("needs macOS 14".to_string()),
             connection_rotation: ConnectionRotationInput::Unavailable("needs macOS 14".to_string()),
-            sessions: vec![SessionInput::not_run(
-                "angle90",
-                90.0,
-                SessionOutcome::Skipped("unsupported".to_string()),
-            )],
+            sessions,
             warnings: vec![],
-        });
+        }
+    }
+
+    #[test]
+    fn unavailable_coordinator_and_rotation_say_so() {
+        let report = build_report(bare_input(vec![SessionInput::not_run(
+            &ANGLE90,
+            SessionOutcome::Skipped("unsupported".to_string()),
+        )]));
         let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["interrupted"], true);
         assert_eq!(json["rotationCoordinator"]["status"], "unavailable");
         assert_eq!(json["rotationCoordinator"]["reason"], "needs macOS 14");
         assert_eq!(
@@ -2003,5 +2397,36 @@ mod tests {
         assert_eq!(json["sessions"][0]["cpuPercentOfOneCore"], 0.0);
         assert_eq!(json["summary"]["angle0Buffer"], serde_json::Value::Null);
         assert_eq!(json["summary"]["angle90Buffer"], serde_json::Value::Null);
+        assert_eq!(
+            json["summary"]["outputSizeAppliesAfterRotation"],
+            serde_json::Value::Null
+        );
+        assert_eq!(json["summary"]["coordinatorAngles"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a4_answer_reads_swapped_as_before_rotation() {
+        let mut swapped = SizeTally::default();
+        swapped.record(1440, 1920, u32::from_be_bytes(*b"BGRA"));
+        let sized = SessionInput {
+            connection_angle: Some(90.0),
+            frames_delivered: 1,
+            delivered: swapped,
+            ..SessionInput::not_run(&angle90_sized(Some((1920, 1440))), SessionOutcome::Ran)
+        };
+        let json = serde_json::to_value(build_report(bare_input(vec![sized.clone()]))).unwrap();
+        assert_eq!(json["sessions"][0]["deliveredVsSet"], "swapped");
+        assert_eq!(json["summary"]["outputSizeAppliesAfterRotation"], false);
+
+        // A connection that didn't take 90 degrees can't answer A4.
+        let unrotated = SessionInput {
+            connection_angle: Some(0.0),
+            ..sized
+        };
+        let json = serde_json::to_value(build_report(bare_input(vec![unrotated]))).unwrap();
+        assert_eq!(
+            json["summary"]["outputSizeAppliesAfterRotation"],
+            serde_json::Value::Null
+        );
     }
 }
