@@ -1491,6 +1491,12 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   proof's throwaway profile took the Gain and the microphone was closed at the end. Two tries the night before never
   moved the meter (USB mic and C920); the meter fix in #3046 (the standing-by microphone feeds setup's meter) is what
   this run proves. Ticked.
+  Later reruns failed whenever setup started the performance check, as a real first run always does: each of the
+  check's hidden takes closes the standing-by microphone and the app never armed it again, so the meter froze. The
+  afternoon pass had nothing to check (this PC was already measured). Fixed in
+  `fix/gpui-setup-mic-after-performance-check`: a running check counts as owning the microphone, so its end re-arms it.
+  A silent rerun with the check starting shows the meter's readings back about 7 s after setup opens, and the talk
+  proof passed 1/1 on the USB microphone (2026-12-13).
 - **Screen / window picker (P413)**: `scripts/lib/parity-proof-screen-picker.mjs`, PASS 3/3, mouse and the tree's
   set-value only; it opens the picker, searches and shuts it with Escape, picking nothing. The list has a search field
   and "None"; "Display 2" typed leaves only Display 2. Changed: the picker is searchable, and the backend's "Screens" /
