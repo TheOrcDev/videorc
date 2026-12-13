@@ -11,10 +11,13 @@
 //! ([`super::contrast_colors`]), and sends the contrast when either changed
 //! (`videorc_app_core::desktop::windows_contrast`), so a switch from one
 //! contrast theme to another is sent too. `app::contrast` applies it on the
-//! main thread, under any forced look, and reads the colours there again.
+//! main thread, under any forced look, with the colours the listener saw
+//! ([`observed_colors`]), never a later read of its own: a palette that
+//! changed and changed back before the listener saw it would otherwise stay
+//! in the app.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::desktop::windows_contrast::{
@@ -39,6 +42,34 @@ fn read() -> Reading {
 
 /// The listener window's class.
 const CLASS_NAME: &str = "VideorcContrastListener";
+
+/// The colours in the reading the listener last passed on, set before each
+/// send: the app's last update always comes after the last change here.
+static OBSERVED: Observed = Mutex::new(None);
+
+/// A reading's colours, once one was passed on.
+type Observed = Mutex<Option<Option<videorc_kit::theme::SystemColors>>>;
+
+/// The contrast theme's colours as the listener last saw them, or `None`
+/// before it has seen any (then read them now).
+pub fn observed_colors() -> Option<Option<videorc_kit::theme::SystemColors>> {
+    observed_in(&OBSERVED)
+}
+
+fn observed_in(slot: &Observed) -> Option<Option<videorc_kit::theme::SystemColors>> {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records a reading to pass on in `slot`, then hands back its contrast to
+/// send.
+fn record_in(slot: &Observed, (on, colors): Reading) -> bool {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(colors);
+    on
+}
+
+fn record(reading: Reading) -> bool {
+    record_in(&OBSERVED, reading)
+}
 
 thread_local! {
     /// The listener thread's sender and the last value it sent.
@@ -69,8 +100,8 @@ fn listen(sender: UnboundedSender<bool>, started: std::sync::mpsc::Sender<bool>)
         return;
     };
     let mut follower = ContrastFollower::default();
-    if let Some((on, _)) = follower.observe(read()) {
-        let _ = sender.send(on);
+    if let Some(reading) = follower.observe(read()) {
+        let _ = sender.send(record(reading));
     }
     LISTENER.with(|listener| *listener.borrow_mut() = Some((sender, follower)));
     let _ = started.send(true);
@@ -174,7 +205,7 @@ unsafe extern "system" fn window_procedure(
             let gone = sender.is_closed()
                 || follower
                     .observe(read())
-                    .is_some_and(|(on, _)| sender.send(on).is_err());
+                    .is_some_and(|reading| sender.send(record(reading)).is_err());
             if gone {
                 // SAFETY: called on this thread, which owns the loop.
                 unsafe { PostQuitMessage(0) };
@@ -188,6 +219,40 @@ unsafe extern "system" fn window_procedure(
 #[cfg(test)]
 mod tests {
     use videorc_app_core::desktop::windows_contrast;
+
+    /// What the app applies is the reading the listener sent last, not a
+    /// read of its own: a palette sent and then changed back is sent again.
+    #[test]
+    fn the_app_takes_the_colours_the_listener_sent() {
+        use videorc_app_core::desktop::windows_contrast::ContrastFollower;
+        use videorc_kit::theme::SystemColors;
+        let a = SystemColors {
+            window: 0x000000ff,
+            window_text: 0xffffffff,
+            highlight: 0xd6b4fdff,
+            highlight_text: 0x2b2b2bff,
+            hotlight: 0x75e9fcff,
+            gray_text: 0xa6a6a6ff,
+            button_face: 0x000000ff,
+            button_text: 0xffffffff,
+        };
+        let b = SystemColors {
+            window: 0xfffaefff,
+            ..a
+        };
+        // A slot of its own: another test here starts the real listener.
+        let slot = std::sync::Mutex::new(None);
+        assert_eq!(super::observed_in(&slot), None);
+        let mut follower = ContrastFollower::default();
+        let mut sent = Vec::new();
+        for reading in [(true, Some(a)), (true, Some(b)), (true, Some(a))] {
+            if let Some(reading) = follower.observe(reading) {
+                sent.push(super::record_in(&slot, reading));
+            }
+        }
+        assert_eq!(sent, [true, true, true]);
+        assert_eq!(super::observed_in(&slot), Some(Some(a)));
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE};
 
     /// app-core names the system colours by index; they are Windows' own.

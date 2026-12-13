@@ -208,8 +208,11 @@ pub fn forced_theme(c: &SystemColors) -> Theme {
         chrome_bead_drop: clear,
         chrome_bead_ink_stops: flat(c.button_face),
         chrome_bead_ink_drop: clear,
-        chrome_led_off_stops: flat(c.button_face),
-        chrome_led_off_flat: c.button_face,
+        // Record off: `ButtonFace` is `Window` in every contrast theme, so
+        // its `Window` ink would vanish. It is the inverted plate instead,
+        // `WindowText` with `Window` ink; lit, `Highlight` with the same.
+        chrome_led_off_stops: flat(c.window_text),
+        chrome_led_off_flat: c.window_text,
         chrome_led_stops: flat(c.highlight),
         chrome_led_flat: c.highlight,
         chrome_led_hi: c.highlight,
@@ -230,12 +233,13 @@ pub fn forced_theme(c: &SystemColors) -> Theme {
         chrome_chromatic_recess: c.button_face,
         chrome_chromatic_rim: c.button_text,
         chrome_chromatic_lift: clear,
-        chrome_row_live_top: c.highlight,
-        chrome_row_live_bottom: c.highlight,
-        chrome_row_live_hi: c.highlight,
-        chrome_row_member_top: c.highlight,
-        chrome_row_member_bottom: c.highlight,
-        chrome_row_member_hi: c.highlight,
+        // A chat row's text keeps `WindowText`, so its plate is the wash.
+        chrome_row_live_top: wash,
+        chrome_row_live_bottom: wash,
+        chrome_row_live_hi: wash,
+        chrome_row_member_top: wash,
+        chrome_row_member_bottom: wash,
+        chrome_row_member_hi: wash,
         chrome_row_rim: c.window_text,
         chrome_row_lift: clear,
         knob: c.button_text,
@@ -264,9 +268,11 @@ pub fn forced_theme(c: &SystemColors) -> Theme {
         channel_mute: c.highlight,
         channel_solo: c.highlight,
         channel_monitor: c.highlight,
-        channel_mute_foreground: c.highlight_text,
-        channel_solo_foreground: c.highlight_text,
-        channel_monitor_foreground: c.highlight_text,
+        // The toggle lays a faint `Highlight` over `Window`, not an opaque
+        // one: its ink stays `WindowText`.
+        channel_mute_foreground: c.window_text,
+        channel_solo_foreground: c.window_text,
+        channel_monitor_foreground: c.window_text,
         inset: c.window,
     }
 }
@@ -648,6 +654,49 @@ mod tests {
             }
             // ...and is told from the ground it sits on.
             assert_ne!(t.accent, t.background);
+        }
+    }
+
+    #[test]
+    fn record_chat_rows_and_channel_toggles_read_in_every_palette() {
+        let contrast = |a: Color, b: Color| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        // A fill laid at `alpha` over the window, as `ChannelToggle` does.
+        let over = |fill: Color, ground: Color, alpha: f32| -> Color {
+            let channel = |c: Color, shift: u32| ((c >> shift) & 0xff) as f32;
+            let mix = |shift: u32| {
+                (channel(fill, shift) * alpha + channel(ground, shift) * (1.0 - alpha)).round()
+                    as u32
+            };
+            (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xff
+        };
+        for colors in [NIGHT_SKY, DESERT] {
+            let t = forced_theme(&colors);
+            for (ground, ink, what) in [
+                (t.chrome_led_off_flat, t.live_foreground, "Record"),
+                (t.chrome_led_flat, t.live_foreground, "Record lit"),
+                (t.chrome_row_live_top, t.foreground, "a live chat row"),
+                (t.chrome_row_member_top, t.foreground, "a member chat row"),
+                (
+                    over(t.channel_mute, t.background, 0.15),
+                    t.channel_mute_foreground,
+                    "Mute on",
+                ),
+                (
+                    over(t.channel_solo, t.background, 0.2),
+                    t.channel_solo_foreground,
+                    "Solo on",
+                ),
+            ] {
+                assert!(
+                    contrast(ground, ink) >= 4.5,
+                    "{what}: {ink:08x} on {ground:08x}"
+                );
+            }
+            // Record off is told from the window it sits on.
+            assert!(contrast(t.chrome_led_off_flat, t.background) >= 3.0);
         }
     }
 

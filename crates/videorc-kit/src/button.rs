@@ -31,7 +31,9 @@ use crate::{
         ring_sprite, sample,
     },
     icon::{IconName, icon},
-    theme::{Appearance, faded_over, ground, hsla, is_dark, motion, resolve, with_alpha},
+    theme::{
+        Appearance, faded_over, ground, hsla, is_dark, is_forced, motion, resolve, with_alpha,
+    },
     tokens::{Color, Shadow, Stop, Theme, radius, size},
 };
 
@@ -625,7 +627,15 @@ fn chromatic(
             .shadow(vec![edge(with_alpha(t.chrome_edge, 0.5))])
             .text_color(hsla(faded_over(t.foreground, ground, 0.5)));
     }
-    let key = if is_dark(t) { "dark" } else { "light" };
+    // The masks are cached by name. A contrast theme's bands and glints are
+    // all clear, whichever theme it is, so they share one name of their own.
+    let key = if is_forced(t) {
+        "forced"
+    } else if is_dark(t) {
+        "dark"
+    } else {
+        "light"
+    };
     let period = |stops: &[Stop]| stops.last().map_or(1.0, |stop| stop.at.max(0.01));
     let bands = t.chrome_chromatic_bands;
     let glints = t.chrome_chromatic_glints;

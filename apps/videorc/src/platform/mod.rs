@@ -410,7 +410,9 @@ pub fn increase_contrast_now() -> Option<bool> {
 pub fn contrast_colors_now() -> Option<videorc_kit::theme::SystemColors> {
     #[cfg(target_os = "windows")]
     {
-        windows::contrast_colors()
+        // What the listener passed on last, so the app keeps the palette of
+        // the last change it was told of; a fresh read before it starts.
+        windows::contrast::observed_colors().unwrap_or_else(windows::contrast_colors)
     }
     #[cfg(not(target_os = "windows"))]
     {
