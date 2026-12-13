@@ -374,6 +374,12 @@ pub fn is_builtin_layout(id: &str) -> bool {
     HORIZONTAL_LAYOUT_PRESETS.contains(&id) || VERTICAL_LAYOUT_PRESETS.contains(&id)
 }
 
+/// `SCENE_LAYOUT_OPTIONAL_KEYS`: a scene's layout keys that a default layout
+/// leaves out while they are at their default, so the known-keys filter
+/// would drop them: the vertical camera-only scene's Framing, kept while Fit
+/// (portrait camera plan, Slice 2).
+pub const SCENE_LAYOUT_OPTIONAL_KEYS: [&str; 1] = ["verticalCameraFraming"];
+
 /// `normalizeSceneVisual`: the layout's known fields normalized (a field
 /// the renderer's normalizer passes through stays absent when the scene
 /// lacks it), the visual sources, and the background; anything malformed
@@ -417,12 +423,18 @@ pub fn normalize_scene_visual(raw: &Value) -> Result<Value, Invalid> {
         }
     }
     // `Object.fromEntries(Object.keys(defaultCaptureConfig.layout).map(...))`:
-    // the known keys only, each the scene's value or `undefined`.
+    // the known keys only, each the scene's value or `undefined`, plus the
+    // scene keys a default layout leaves out (`SCENE_LAYOUT_OPTIONAL_KEYS`).
     let defaults = default_layout();
     let mut allowed = Map::new();
-    for key in defaults.as_object().into_iter().flat_map(|map| map.keys()) {
+    let known = defaults
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys().map(String::as_str))
+        .chain(SCENE_LAYOUT_OPTIONAL_KEYS);
+    for key in known {
         if let Some(value) = get(layout, key) {
-            allowed.insert(key.clone(), value.clone());
+            allowed.insert(key.to_string(), value.clone());
         }
     }
     let mut layout = normalize_layout_settings(Some(&Value::Object(allowed.clone())));

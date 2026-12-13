@@ -480,6 +480,18 @@ pub fn vertical_screen_fits(layout: &LayoutSettings) -> bool {
         )
 }
 
+/// True when the vertical camera-only scene shows the whole camera picture
+/// (`VerticalCameraFraming::Fit`, portrait camera plan Slice 2). Every other
+/// preset ignores the field: the stacked bands always cover, and `camera_fit`
+/// never applies here.
+pub fn vertical_camera_fits(layout: &LayoutSettings) -> bool {
+    matches!(layout.layout_preset, LayoutPreset::VerticalCameraOnly)
+        && matches!(
+            layout.vertical_camera_framing,
+            crate::protocol::VerticalCameraFraming::Fit
+        )
+}
+
 /// True when a landscape scene fills its screen (plan 213 G3): the user's
 /// `HorizontalScreenFraming::Fill`. Vertical presets never consult the field.
 pub fn horizontal_screen_fills(layout: &LayoutSettings) -> bool {
@@ -497,10 +509,23 @@ pub fn horizontal_screen_fills(layout: &LayoutSettings) -> bool {
 /// cropped, unless the user chose Fill for them (plan 213 G3). Vertical BAND cameras cover unconditionally — a contain camera
 /// band letterboxes exactly like the reported bug; zoom/pan still frame the
 /// crop. The vertical screen+camera inset bubble keeps the user's Fit choice
-/// like its horizontal twin.
+/// like its horizontal twin. The full-canvas vertical camera covers unless
+/// its own `VerticalCameraFraming::Fit` asks for the whole picture.
 pub fn scene_source_fit(kind: &SceneSourceKind, layout: &LayoutSettings) -> SceneFit {
     match kind {
         SceneSourceKind::Camera => {
+            // The vertical camera-only scene's Fit shows the whole camera
+            // picture over the scene background (portrait camera plan,
+            // Slice 2). It reads its own field, never `camera_fit`, and like
+            // the landscape Fit it contains only while the camera is not
+            // zoomed in (a zoom frames a crop, which is a cover).
+            if vertical_camera_fits(layout) {
+                return if layout.camera_zoom <= 100 {
+                    SceneFit::Contain
+                } else {
+                    SceneFit::Cover
+                };
+            }
             // Band cameras and the full-canvas vertical camera always cover:
             // a contained camera letterboxes its region, which is exactly the
             // vertical fill law's bug. Only the vertical screen+camera inset
@@ -2343,6 +2368,70 @@ mod tests {
             );
             assert_eq!(camera_mask(&layout), expected_mask, "mask for {preset:?}");
         }
+
+        // The vertical camera-only scene's own Framing (portrait camera plan,
+        // Slice 2). Columns: preset, camera fit under VerticalCameraFraming::Fit
+        // (camera_fit left on Fill, so only the new field can contain).
+        use crate::protocol::VerticalCameraFraming;
+        let framing_cases = [
+            (LayoutPreset::VerticalCameraOnly, SceneFit::Contain),
+            // The bands keep covering: a contained band letterboxes.
+            (LayoutPreset::VerticalCameraTop, SceneFit::Cover),
+            (LayoutPreset::VerticalCameraBottom, SceneFit::Cover),
+            (LayoutPreset::VerticalSplit, SceneFit::Cover),
+            // The inset bubbles and the landscape scenes read camera_fit only.
+            (LayoutPreset::VerticalScreenCamera, SceneFit::Cover),
+            (LayoutPreset::ScreenCamera, SceneFit::Cover),
+            (LayoutPreset::CameraOnly, SceneFit::Cover),
+        ];
+        for (preset, expected_camera_fit) in framing_cases {
+            let mut layout = layout();
+            layout.layout_preset = preset.clone();
+            layout.camera_fit = CameraFit::Fill;
+            layout.vertical_camera_framing = VerticalCameraFraming::Fit;
+            assert_eq!(
+                scene_source_fit(&SceneSourceKind::Camera, &layout),
+                expected_camera_fit,
+                "camera fit for {preset:?} under vertical camera Fit"
+            );
+            assert_eq!(
+                vertical_camera_fits(&layout),
+                preset == LayoutPreset::VerticalCameraOnly,
+                "{preset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_camera_fit_contains_the_camera_only_in_the_vertical_camera_only_scene() {
+        use crate::protocol::VerticalCameraFraming;
+        let mut layout = layout();
+        layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        // The default is the short-form fill, and an old ignored
+        // `cameraFit: "fit"` does not change it.
+        assert_eq!(layout.vertical_camera_framing, VerticalCameraFraming::Fill);
+        layout.camera_fit = CameraFit::Fit;
+        assert_eq!(
+            scene_source_fit(&SceneSourceKind::Camera, &layout),
+            SceneFit::Cover
+        );
+        layout.vertical_camera_framing = VerticalCameraFraming::Fit;
+        assert_eq!(
+            scene_source_fit(&SceneSourceKind::Camera, &layout),
+            SceneFit::Contain
+        );
+        // A zoom frames a crop, so it covers again, like the landscape Fit.
+        layout.camera_zoom = 150;
+        assert_eq!(
+            scene_source_fit(&SceneSourceKind::Camera, &layout),
+            SceneFit::Cover
+        );
+        // The field never touches the screen's framing.
+        layout.camera_zoom = 100;
+        for kind in [SceneSourceKind::Screen, SceneSourceKind::Window] {
+            assert_eq!(scene_source_fit(&kind, &layout), SceneFit::Cover);
+        }
+        assert_eq!(camera_mask(&layout), SceneMask::None);
     }
 
     #[test]

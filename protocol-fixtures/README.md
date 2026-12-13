@@ -214,6 +214,20 @@ Rust: `cargo test -p videorc-backend retain_screen` and `vertical_leg_screen`;
 TypeScript:
 `pnpm --filter @videorc/desktop exec vitest run src/shared/backend-rpc-contract.test.ts`.
 
+## `vertical-camera-framing.json`
+
+The vertical camera-only scene's Framing (portrait camera plan, Slice 2):
+`LayoutSettings.verticalCameraFraming`, `fill` (the default, left out of the
+JSON) or `fit` (the whole camera picture over the scene background). `legacy`
+is a layout request saved before the key, with an old ignored `cameraFit:
+"fit"` that must stay meaningless here; `fit` is what the GPUI app sends;
+`rejected` are the values both serde and the strict contracts refuse.
+Electron sets no Framing but must accept and keep it.
+
+- Rust: `cargo test -p videorc-protocol vertical_camera_framing`
+- TypeScript:
+  `pnpm --filter @videorc/desktop exec vitest run src/shared/backend-rpc-contract.test.ts`
+
 ## `camera-background.json`
 
 A camera's background (plan 258 S1, D3/D4): one pick per camera, stored by the

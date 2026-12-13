@@ -1741,13 +1741,23 @@ pub fn layer_fit(kind: &SceneSourceKind, layout: &Value) -> PictureFit {
     let text = |key: &str| layout.get(key).and_then(Value::as_str).unwrap_or_default();
     let preset = text("layoutPreset");
     if *kind == SceneSourceKind::Camera {
-        if VERTICAL_FILLED_CAMERA_PRESETS.contains(&preset) {
-            return PictureFit::Cover;
-        }
         let zoom = layout
             .get("cameraZoom")
             .and_then(Value::as_f64)
             .unwrap_or(100.0);
+        // The vertical camera-only scene's own Framing (portrait camera
+        // plan, Slice 2; `scene_source_fit`'s twin): Fit contains the whole
+        // camera picture unless a zoom frames a crop.
+        if preset == "vertical-camera-only" && text("verticalCameraFraming") == "fit" {
+            return if zoom <= 100.0 {
+                PictureFit::Contain
+            } else {
+                PictureFit::Cover
+            };
+        }
+        if VERTICAL_FILLED_CAMERA_PRESETS.contains(&preset) {
+            return PictureFit::Cover;
+        }
         return if text("cameraFit") == "fit" && zoom <= 100.0 {
             PictureFit::Contain
         } else {

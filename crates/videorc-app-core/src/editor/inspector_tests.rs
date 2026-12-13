@@ -256,8 +256,10 @@ fn rounded_snaps_the_aspect_to_square_and_the_defaults_leave_the_layout_alone() 
     );
     let defaults = camera_settings_defaults();
     // Placement, frame and lens: never the layout, and never the key, which
-    // belongs to the camera's background now (#1673).
-    assert_eq!(defaults.len(), 13);
+    // belongs to the camera's background now (#1673). The vertical
+    // camera-only scene's Framing goes back to Fill (portrait camera plan).
+    assert_eq!(defaults.len(), 14);
+    assert_eq!(defaults["verticalCameraFraming"], json!("fill"));
     assert!(!defaults.contains_key("layoutPreset"));
     assert!(
         defaults
@@ -454,6 +456,7 @@ fn input<'a>(
         overlay_layout: None,
         captions: None,
         banners: &[],
+        camera_frame: None,
     }
 }
 
@@ -499,6 +502,163 @@ fn the_inspector_shows_the_selections_own_sections() {
     buddy.overlay_layout = Some(&overlay_layout);
     let buddy = inspector_view(&buddy);
     assert_eq!(buddy.overlay.unwrap().off_line, Some(copy::BUDDY_OFF_LINE));
+}
+
+/// The camera's Lens in a layout, selected on a one-camera scene.
+fn camera_lens(layout: &Value) -> CameraLensView {
+    camera_lens_with_frame(layout, None)
+}
+
+/// The camera's Lens with the compositor's camera frame (width, height).
+fn camera_lens_with_frame(layout: &Value, camera_frame: Option<(u32, u32)>) -> CameraLensView {
+    let sources = json!({"cameraId": "cam"});
+    let scene = vec![source("source:camera", "camera", 1.0)];
+    let mut input = input(
+        layout,
+        &sources,
+        &scene,
+        InspectorSelection::Source("source:camera".into()),
+    );
+    input.camera_frame = camera_frame;
+    inspector_view(&input).lens.expect("the camera's Lens")
+}
+
+// Portrait camera plan, Slice 3: the landscape-camera hint and its Button.
+#[test]
+fn the_landscape_camera_hint_shows_only_while_a_landscape_camera_is_cropped() {
+    let vertical = json!({"layoutPreset": "vertical-camera-only"});
+    let landscape = Some((1920, 1080));
+    // A landscape frame in the vertical camera-only scene on Fill.
+    assert!(camera_lens_with_frame(&vertical, landscape).landscape_hint);
+    assert!(camera_lens_with_frame(&vertical, Some((1080, 608))).landscape_hint);
+    // Hidden for a portrait or square frame, and before the compositor says.
+    assert!(!camera_lens_with_frame(&vertical, Some((1080, 1920))).landscape_hint);
+    assert!(!camera_lens_with_frame(&vertical, Some((1080, 1080))).landscape_hint);
+    assert!(!camera_lens_with_frame(&vertical, Some((1920, 0))).landscape_hint);
+    assert!(!camera_lens_with_frame(&vertical, None).landscape_hint);
+    // Hidden on Fit.
+    let fit = json!({"layoutPreset": "vertical-camera-only", "verticalCameraFraming": "fit"});
+    assert!(!camera_lens_with_frame(&fit, landscape).landscape_hint);
+    // Hidden in every other scene.
+    for preset in [
+        "camera-only",
+        "screen-camera",
+        "vertical-split",
+        "vertical-screen-camera",
+    ] {
+        let layout = json!({"layoutPreset": preset});
+        assert!(
+            !camera_lens_with_frame(&layout, landscape).landscape_hint,
+            "{preset}"
+        );
+    }
+    assert_eq!(
+        copy::LANDSCAPE_CAMERA_HINT,
+        "Your camera sends a landscape picture, so this 9:16 scene shows only its middle third."
+    );
+    assert_eq!(copy::SHOW_WHOLE_PICTURE, "Show whole picture");
+}
+
+#[test]
+fn the_hint_reads_the_camera_frame_the_compositor_reports() {
+    let status = |sources: Value| -> videorc_protocol::CompositorStatus {
+        serde_json::from_value(json!({
+            "state": "live", "targetFps": 30, "width": 1080, "height": 1920,
+            "sceneSources": [], "sources": sources,
+            "framesRendered": 1, "repeatedFrames": 0, "droppedFrames": 0,
+            "updatedAt": "2026-12-13T00:00:00.000Z",
+        }))
+        .unwrap()
+    };
+    let screen = json!({"kind": "screen", "state": "live", "width": 2560, "height": 1440});
+    let camera = json!({"kind": "camera", "state": "live", "width": 1080, "height": 608});
+    assert_eq!(
+        compositor_camera_frame(&status(json!([screen, camera]))),
+        Some((1080, 608))
+    );
+    assert_eq!(compositor_camera_frame(&status(json!([screen]))), None);
+    let starting = json!({"kind": "camera", "state": "starting"});
+    assert_eq!(compositor_camera_frame(&status(json!([starting]))), None);
+}
+
+#[test]
+fn show_whole_picture_sets_fit_and_the_hint_goes() {
+    // What the Button applies, on the layout it applies to: Fit, kept by the
+    // normalizer, read by the Lens and the stage, and the hint hides.
+    let mut layout = json!({"layoutPreset": "vertical-camera-only", "cameraFit": "fill"});
+    layout
+        .as_object_mut()
+        .unwrap()
+        .extend(show_whole_picture_patch());
+    let layout = crate::studio::capture_config::normalize_layout_settings(Some(&layout));
+    assert_eq!(layout["verticalCameraFraming"], json!("fit"));
+    let lens = camera_lens_with_frame(&layout, Some((1920, 1080)));
+    assert_eq!(lens.framing, Some(1));
+    assert!(!lens.landscape_hint);
+    assert_eq!(
+        crate::editor::stage::layer_fit(&SceneSourceKind::Camera, &layout),
+        crate::editor::stage::PictureFit::Contain
+    );
+}
+
+#[test]
+fn show_whole_picture_undoes_a_zoom_that_would_keep_the_picture_cut() {
+    // On Fill with a zoom and a pan, Fit alone would still cover (a zoom
+    // frames a crop): the Button puts the zoom and pan back too.
+    let mut layout = json!({
+        "layoutPreset": "vertical-camera-only",
+        "cameraZoom": 150,
+        "cameraOffsetX": 40,
+        "cameraOffsetY": -25,
+    });
+    layout
+        .as_object_mut()
+        .unwrap()
+        .extend(show_whole_picture_patch());
+    let layout = crate::studio::capture_config::normalize_layout_settings(Some(&layout));
+    assert_eq!(layout["verticalCameraFraming"], json!("fit"));
+    assert_eq!(layout["cameraZoom"].as_f64(), Some(100.0));
+    assert_eq!(layout["cameraOffsetX"].as_f64(), Some(0.0));
+    assert_eq!(layout["cameraOffsetY"].as_f64(), Some(0.0));
+    assert_eq!(
+        crate::editor::stage::layer_fit(&SceneSourceKind::Camera, &layout),
+        crate::editor::stage::PictureFit::Contain
+    );
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(layout).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fit
+    );
+    assert_eq!(typed.camera_zoom, 100);
+}
+
+// Portrait camera plan, Slice 2: the vertical camera-only scene's Framing.
+#[test]
+fn the_vertical_camera_only_lens_offers_fill_or_fit_framing() {
+    let fill = camera_lens(&json!({"layoutPreset": "vertical-camera-only"}));
+    assert_eq!(fill.framing, Some(0), "Fill is the default");
+    assert_eq!(fill.fit, None, "the landscape Fit row stays hidden");
+    assert_eq!(fill.description, Some(copy::LENS_VERTICAL_CAMERA_ONLY));
+    assert_eq!(copy::FRAMINGS[0], ("fill", "Fill"));
+    assert_eq!(copy::FRAMINGS[1], ("fit", "Fit"));
+    // An old ignored `cameraFit: "fit"` is not the Framing.
+    let legacy = camera_lens(&json!({"layoutPreset": "vertical-camera-only", "cameraFit": "fit"}));
+    assert_eq!(legacy.framing, Some(0));
+    let fit = camera_lens(
+        &json!({"layoutPreset": "vertical-camera-only", "verticalCameraFraming": "fit"}),
+    );
+    assert_eq!(fit.framing, Some(1));
+    // Every other scene has no Framing.
+    for preset in [
+        "camera-only",
+        "screen-camera",
+        "vertical-split",
+        "vertical-camera-top",
+        "vertical-screen-camera",
+    ] {
+        let lens = camera_lens(&json!({"layoutPreset": preset, "verticalCameraFraming": "fit"}));
+        assert_eq!(lens.framing, None, "{preset}");
+    }
 }
 
 /// S3.3x.2: with the Canvas on the vertical stream's overlays ("Overlays on"

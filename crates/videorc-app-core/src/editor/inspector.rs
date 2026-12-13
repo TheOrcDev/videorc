@@ -86,10 +86,20 @@ pub mod copy {
     pub const CAMERA_FREEFORM_PLACEMENT: &str =
         "Drag and resize the camera on the stage, or set exact numbers below.";
     pub const CAMERA_ONLY_PLACEMENT: &str = "Camera only fills the frame as a rectangle. Corner, size and shape don't apply; frame yourself under Lens.";
-    pub const VERTICAL_CAMERA_ONLY_PLACEMENT: &str = "The camera fills the whole 9:16 canvas and crops to fit. Corner, size and shape don't apply; frame yourself under Lens.";
+    pub const VERTICAL_CAMERA_ONLY_PLACEMENT: &str = "The camera takes the whole 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
     pub const VERTICAL_STACK_PLACEMENT: &str = "The stacked vertical scenes give the camera and the screen fixed bands of the 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
-    pub const LENS_VERTICAL_CAMERA_ONLY: &str =
-        "The camera always fills the 9:16 canvas and crops. Use zoom and pan to frame yourself.";
+    /// The vertical camera-only scene's Lens, over its Framing (portrait
+    /// camera plan, Slice 2).
+    pub const LENS_VERTICAL_CAMERA_ONLY: &str = "Fill covers the 9:16 canvas and crops what doesn't fit. Fit shows the whole camera picture, with the background above and below.";
+    /// The Framing row's label, which names its control.
+    pub const FRAMING: &str = "Framing";
+    /// The Framing row's options (value, words): Fill first, the default.
+    pub const FRAMINGS: [(&str, &str); 2] = [("fill", "Fill"), ("fit", "Fit")];
+    /// The info Alert over the Framing row while a landscape camera is
+    /// cropped on Fill (portrait camera plan, Slice 3), and its Button.
+    pub const LANDSCAPE_CAMERA_HINT: &str =
+        "Your camera sends a landscape picture, so this 9:16 scene shows only its middle third.";
+    pub const SHOW_WHOLE_PICTURE: &str = "Show whole picture";
     pub const LENS_VERTICAL_STACK: &str =
         "The camera band always fills and crops. Use zoom and pan to frame yourself.";
     /// `CameraLookControls`' reasons.
@@ -252,7 +262,9 @@ pub fn camera_shape_patch(shape: &str) -> Map<String, Value> {
 /// `CAMERA_SETTINGS_DEFAULTS`: placement, frame and lens. Never the layout
 /// preset or the sources, and never the camera's background (plan 258 S5,
 /// #1673): the green or blue screen moved into it, kept per camera, and a
-/// reset that turned a blur off would show the room.
+/// reset that turned a blur off would show the room. The vertical
+/// camera-only scene's Framing is Lens too (portrait camera plan, Slice 2):
+/// Fill, which the normalizer leaves out of the layout.
 pub fn camera_settings_defaults() -> Map<String, Value> {
     let Value::Object(map) = json!({
         "cameraTransformMode": "preset",
@@ -264,6 +276,7 @@ pub fn camera_settings_defaults() -> Map<String, Value> {
         "cameraAspect": "source",
         "cameraMargin": 32,
         "cameraFit": "fill",
+        "verticalCameraFraming": "fill",
         "cameraMirror": false,
         "cameraZoom": 100,
         "cameraOffsetX": 0,
@@ -272,6 +285,38 @@ pub fn camera_settings_defaults() -> Map<String, Value> {
         unreachable!("an object literal")
     };
     map
+}
+
+/// True while the vertical camera-only scene crops a landscape camera: its
+/// Framing is Fill and the compositor's camera frame (width, height) is wider
+/// than tall (portrait camera plan, Slice 3). An unknown frame shows nothing.
+pub fn landscape_camera_cropped(layout: &Value, camera_frame: Option<(u32, u32)>) -> bool {
+    let text = |key: &str| layout.get(key).and_then(Value::as_str).unwrap_or_default();
+    text("layoutPreset") == "vertical-camera-only"
+        && text("verticalCameraFraming") != "fit"
+        && camera_frame.is_some_and(|(width, height)| height > 0 && width > height)
+}
+
+/// The camera frame (width, height) a compositor status reports, for the
+/// landscape-camera hint: its camera source's size, None while it has none.
+pub fn compositor_camera_frame(status: &videorc_protocol::CompositorStatus) -> Option<(u32, u32)> {
+    status
+        .sources
+        .iter()
+        .find(|source| source.kind == videorc_protocol::CompositorSourceKind::Camera)
+        .and_then(|source| Some((source.width?, source.height?)))
+}
+
+/// What **Show whole picture** applies: the vertical camera-only scene's
+/// Framing set to Fit, and the zoom and pan back to their defaults, since
+/// a zoom over 100% frames a crop and would keep the picture cut.
+pub fn show_whole_picture_patch() -> Map<String, Value> {
+    let mut patch = Map::new();
+    patch.insert("verticalCameraFraming".into(), json!("fit"));
+    patch.insert("cameraZoom".into(), json!(100));
+    patch.insert("cameraOffsetX".into(), json!(0));
+    patch.insert("cameraOffsetY".into(), json!(0));
+    patch
 }
 
 /// `sourceIsFullCanvas`.
@@ -1503,6 +1548,15 @@ pub struct CameraLensView {
     pub description: Option<&'static str>,
     /// Fill crop (0) or Fit frame (1); `None` where the camera always fills.
     pub fit: Option<usize>,
+    /// The vertical camera-only scene's Framing (`verticalCameraFraming`):
+    /// Fill (0) or Fit (1), an index into `copy::FRAMINGS`; `None` in every
+    /// other scene.
+    pub framing: Option<usize>,
+    /// The landscape-camera hint (portrait camera plan, Slice 3): the
+    /// compositor's camera frame is landscape and the vertical camera-only
+    /// scene crops it on Fill. Its Button applies
+    /// `show_whole_picture_patch`.
+    pub landscape_hint: bool,
     pub mirror: bool,
     pub zoom: i32,
     pub pan_x: i32,
@@ -1642,6 +1696,9 @@ pub struct InspectorInput<'a> {
     /// `burnTarget`), which alone say where captions show.
     pub captions: Option<&'a Value>,
     pub banners: &'a [Banner],
+    /// The camera frame the compositor last reported (width, height), for
+    /// the landscape-camera hint; None until it reports one.
+    pub camera_frame: Option<(u32, u32)>,
 }
 
 /// `captionsOutputSwitches` (`lib/captions-output.ts`, #1593): where
@@ -2005,6 +2062,9 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
             },
             fit: (!(vertical_stack || vertical_camera_only))
                 .then(|| usize::from(text(layout, "cameraFit") == "fit")),
+            framing: vertical_camera_only
+                .then(|| usize::from(text(layout, "verticalCameraFraming") == "fit")),
+            landscape_hint: landscape_camera_cropped(layout, input.camera_frame),
             mirror: layout.get("cameraMirror").and_then(Value::as_bool) == Some(true),
             zoom: number(layout, "cameraZoom", 100.0) as i32,
             pan_x: number(layout, "cameraOffsetX", 0.0) as i32,

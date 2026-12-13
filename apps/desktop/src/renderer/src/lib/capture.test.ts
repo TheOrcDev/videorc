@@ -2581,6 +2581,30 @@ describe('freeform arrangement (plan phase 4)', () => {
     ).toBe('fit')
   })
 
+  it('keeps the vertical camera framing only while Fit (portrait camera plan)', () => {
+    // A layout saved before the key existed reads as Fill: no key at all, and
+    // an old ignored cameraFit: 'fit' stays as it was.
+    const legacy = normalizeLayoutSettings({
+      layoutPreset: 'vertical-camera-only',
+      cameraFit: 'fit'
+    })
+    expect(legacy).not.toHaveProperty('verticalCameraFraming')
+    expect(legacy.cameraFit).toBe('fit')
+    // A GPUI-saved scene keeps its Fit through Electron.
+    expect(
+      normalizeLayoutSettings({
+        layoutPreset: 'vertical-camera-only',
+        verticalCameraFraming: 'fit'
+      }).verticalCameraFraming
+    ).toBe('fit')
+    for (const junk of ['fill', 'stretch', null, 1])
+      expect(
+        normalizeLayoutSettings({ verticalCameraFraming: junk } as unknown as Partial<
+          CaptureConfig['layout']
+        >)
+      ).not.toHaveProperty('verticalCameraFraming')
+  })
+
   it('rejects junk arrangement modes back to preset', () => {
     expect(
       normalizeLayoutSettings({ arrangementMode: 'chaotic' } as unknown as Partial<

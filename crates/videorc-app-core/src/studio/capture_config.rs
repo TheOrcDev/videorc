@@ -624,8 +624,8 @@ fn normalize_source_transform_overrides(overrides: Option<&Value>) -> Value {
 /// `normalizeLayoutSettings`: the defaults, then everything stored (fields it
 /// does not know included), then each known field repaired. `cameraLook`
 /// comes back only when it is not neutral, `cameraBackground` only when it
-/// is not Off (plan 258), and `cameraChromaKeyEdges` only when a side hides
-/// something (plan 227 B).
+/// is not Off (plan 258), `cameraChromaKeyEdges` only when a side hides
+/// something (plan 227 B), and `verticalCameraFraming` only when Fit.
 pub fn normalize_layout_settings(layout: Option<&Value>) -> Value {
     let source = if truthy(layout) && is_object_like(layout) {
         layout.cloned().unwrap_or(Value::Null)
@@ -751,6 +751,13 @@ pub fn normalize_layout_settings(layout: Option<&Value>) -> Value {
         "cameraChromaKeyColor".into(),
         color.map_or_else(|| defaults["cameraChromaKeyColor"].clone(), |c| json!(c)),
     );
+    // The vertical camera-only scene's Framing (portrait camera plan,
+    // Slice 2): kept only while Fit, like the backend, which leaves Fill out.
+    if string(pick("verticalCameraFraming")) == Some("fit") {
+        out.insert("verticalCameraFraming".into(), json!("fit"));
+    } else {
+        out.remove("verticalCameraFraming");
+    }
     out.insert(
         "horizontalScreenFraming".into(),
         json!(if string(pick("horizontalScreenFraming")) == Some("fill") {

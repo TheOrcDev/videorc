@@ -1995,6 +1995,7 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     cameraLook: storedLook,
     cameraBackground: storedBackground,
     cameraChromaKeyEdges: storedKeyEdges,
+    verticalCameraFraming: storedCameraFraming,
     ...candidate
   } = layout && typeof layout === 'object' ? (layout as Partial<LayoutSettings>) : {}
   const cameraLook = normalizeCameraLook(storedLook)
@@ -2010,6 +2011,9 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     ...(cameraLook ? { cameraLook } : {}),
     ...(cameraBackground && cameraBackground.mode !== 'off' ? { cameraBackground } : {}),
     ...(cameraChromaKeyEdges ? { cameraChromaKeyEdges } : {}),
+    // Portrait camera plan, Slice 2: kept only while Fit, like the backend
+    // and the GPUI app, so a GPUI-saved scene keeps its framing here.
+    ...(storedCameraFraming === 'fit' ? { verticalCameraFraming: 'fit' as const } : {}),
     layoutPreset: isLayoutPreset(candidate.layoutPreset)
       ? candidate.layoutPreset
       : (typeof candidate.layoutPreset === 'string' &&
