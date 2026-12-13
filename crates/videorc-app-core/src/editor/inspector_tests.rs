@@ -601,6 +601,37 @@ fn show_whole_picture_sets_fit_and_the_hint_goes() {
     );
 }
 
+#[test]
+fn show_whole_picture_undoes_a_zoom_that_would_keep_the_picture_cut() {
+    // On Fill with a zoom and a pan, Fit alone would still cover (a zoom
+    // frames a crop): the Button puts the zoom and pan back too.
+    let mut layout = json!({
+        "layoutPreset": "vertical-camera-only",
+        "cameraZoom": 150,
+        "cameraOffsetX": 40,
+        "cameraOffsetY": -25,
+    });
+    layout
+        .as_object_mut()
+        .unwrap()
+        .extend(show_whole_picture_patch());
+    let layout = crate::studio::capture_config::normalize_layout_settings(Some(&layout));
+    assert_eq!(layout["verticalCameraFraming"], json!("fit"));
+    assert_eq!(layout["cameraZoom"].as_f64(), Some(100.0));
+    assert_eq!(layout["cameraOffsetX"].as_f64(), Some(0.0));
+    assert_eq!(layout["cameraOffsetY"].as_f64(), Some(0.0));
+    assert_eq!(
+        crate::editor::stage::layer_fit(&SceneSourceKind::Camera, &layout),
+        crate::editor::stage::PictureFit::Contain
+    );
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(layout).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fit
+    );
+    assert_eq!(typed.camera_zoom, 100);
+}
+
 // Portrait camera plan, Slice 2: the vertical camera-only scene's Framing.
 #[test]
 fn the_vertical_camera_only_lens_offers_fill_or_fit_framing() {

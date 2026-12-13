@@ -30460,8 +30460,12 @@ fn simulcast_leg_log_message(
         crate::protocol::VerticalScreenFraming::Fill => "fill",
         crate::protocol::VerticalScreenFraming::Fit => "fit",
     };
+    let camera_framing = match simulcast.layout.vertical_camera_framing {
+        crate::protocol::VerticalCameraFraming::Fill => "fill",
+        crate::protocol::VerticalCameraFraming::Fit => "fit",
+    };
     Some(format!(
-        "Vertical leg {}x{}@{}fps target {} kbps, scene {preset}, screen framing {framing}, {} destination(s): {}",
+        "Vertical leg {}x{}@{}fps target {} kbps, scene {preset}, screen framing {framing}, camera framing {camera_framing}, {} destination(s): {}",
         simulcast.video.width,
         simulcast.video.height,
         simulcast.video.fps,
@@ -45069,6 +45073,19 @@ mod tests {
             "Fit contains the camera, centred: {fit}"
         );
         assert!(!fit.contains("crop=w="), "no cover crop under Fit: {fit}");
+
+        // A zoom frames a crop, so Fit over 100% covers again, like
+        // `scene_source_fit` and the landscape Fit frame.
+        params.layout.camera_zoom = 150;
+        let zoomed = video_filter(None, &params, false);
+        assert!(
+            !zoomed.contains("pad="),
+            "no letterbox pad when zoomed: {zoomed}"
+        );
+        assert!(
+            zoomed.contains("crop=w=1080:h=1920"),
+            "a zoomed Fit covers the portrait canvas: {zoomed}"
+        );
     }
 
     #[test]
@@ -55823,6 +55840,16 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .vertical_screen_framing = crate::protocol::VerticalScreenFraming::Fit;
         let message = simulcast_leg_log_message(&params, &targets).unwrap();
         assert!(message.contains("screen framing fit"), "{message}");
+        assert!(message.contains("camera framing fill"), "{message}");
+
+        params
+            .simulcast
+            .as_mut()
+            .unwrap()
+            .layout
+            .vertical_camera_framing = crate::protocol::VerticalCameraFraming::Fit;
+        let message = simulcast_leg_log_message(&params, &targets).unwrap();
+        assert!(message.contains("camera framing fit"), "{message}");
 
         params.simulcast = None;
         assert!(simulcast_leg_log_message(&params, &targets).is_none());

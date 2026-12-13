@@ -46,6 +46,12 @@ export function previewProofLayerFit(
   layout: LayoutSettings
 ): 'contain' | 'cover' {
   if (source.kind === 'camera') {
+    // The vertical camera-only scene's own Framing (portrait camera plan,
+    // Slice 2; Rust `scene_source_fit`): Fit contains the whole camera
+    // picture unless a zoom frames a crop.
+    if (layout.layoutPreset === 'vertical-camera-only' && layout.verticalCameraFraming === 'fit') {
+      return layout.cameraZoom <= 100 ? 'contain' : 'cover'
+    }
     if (VERTICAL_FILLED_CAMERA_PRESETS.includes(layout.layoutPreset)) {
       return 'cover'
     }

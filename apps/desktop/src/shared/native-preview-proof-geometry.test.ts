@@ -74,6 +74,28 @@ describe('Windows proof-surface geometry', () => {
     )
   })
 
+  it("follows the vertical camera-only scene's own Framing like Rust (portrait camera plan)", () => {
+    const verticalCamera = (overrides: Partial<LayoutSettings>) =>
+      previewProofLayerFit(camera, layout({ layoutPreset: 'vertical-camera-only', ...overrides }))
+    // Fill (no key) covers, and the old ignored cameraFit: 'fit' stays ignored.
+    expect(verticalCamera({ cameraFit: 'fit' })).toBe('cover')
+    expect(verticalCamera({ cameraFit: 'fill', verticalCameraFraming: 'fill' })).toBe('cover')
+    // Fit contains the whole picture, unless a zoom frames a crop.
+    expect(verticalCamera({ cameraFit: 'fill', verticalCameraFraming: 'fit' })).toBe('contain')
+    expect(verticalCamera({ verticalCameraFraming: 'fit', cameraZoom: 101 })).toBe('cover')
+    // The bands keep covering, and the screen is untouched.
+    for (const layoutPreset of ['vertical-camera-top', 'vertical-split'] as const)
+      expect(
+        previewProofLayerFit(camera, layout({ layoutPreset, verticalCameraFraming: 'fit' }))
+      ).toBe('cover')
+    expect(
+      previewProofLayerFit(
+        screen,
+        layout({ layoutPreset: 'vertical-camera-only', verticalCameraFraming: 'fit' })
+      )
+    ).toBe('cover')
+  })
+
   it('covers side-by-side and every vertical screen region', () => {
     expect(previewProofLayerFit(screen, layout({ layoutPreset: 'screen-only' }))).toBe('contain')
     expect(previewProofLayerFit(screen, layout({ layoutPreset: 'side-by-side' }))).toBe('cover')

@@ -439,3 +439,55 @@ fn native_translation_copies_frames_and_skips_diagnostics() {
         vec![CloudSceneSkipReason::TestPattern, CloudSceneSkipReason::Hidden]
     );
 }
+
+// Portrait camera plan, Slice 2: the cloud scene draws the vertical camera-only
+// scene's Fit as a contained camera, and Fill (or a zoom) as a cover.
+#[test]
+fn native_translation_follows_the_vertical_camera_framing() {
+    let full = transform(0.0, 0.0, 1.0, 1.0);
+    let scene = Scene {
+        id: "scene:vertical".into(),
+        name: "Vertical camera".into(),
+        sources: vec![SceneSource {
+            id: "source:camera".into(),
+            name: "camera".into(),
+            kind: SceneSourceKind::Camera,
+            device_id: None,
+            transform: full.clone(),
+            default_transform: full,
+            visible: true,
+            locked: false,
+        }],
+        outputs: vec![],
+        background: None,
+    };
+    let fit_of = |layout: Value| {
+        let out = cloud_scene_from_native(&scene, &layout, None, SceneOrientation::V, None);
+        assert_eq!(out.scene.items.len(), 1);
+        assert_eq!(out.scene.items[0].role, SceneRole::HostCamera);
+        out.scene.items[0].fit
+    };
+    assert_eq!(
+        fit_of(serde_json::json!({
+            "layoutPreset": "vertical-camera-only",
+            "verticalCameraFraming": "fit"
+        })),
+        SceneFit::Contain
+    );
+    // Fill, the old ignored cameraFit "fit", and a zoom all cover.
+    assert_eq!(
+        fit_of(serde_json::json!({
+            "layoutPreset": "vertical-camera-only",
+            "cameraFit": "fit"
+        })),
+        SceneFit::Cover
+    );
+    assert_eq!(
+        fit_of(serde_json::json!({
+            "layoutPreset": "vertical-camera-only",
+            "verticalCameraFraming": "fit",
+            "cameraZoom": 150
+        })),
+        SceneFit::Cover
+    );
+}

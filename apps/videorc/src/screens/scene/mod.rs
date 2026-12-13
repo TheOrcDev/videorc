@@ -200,7 +200,9 @@ impl ScenePage {
         })
         .detach();
         // The compositor's camera frame size, for the Lens's landscape-camera
-        // hint (portrait camera plan, Slice 3). Redraws only when it changes.
+        // hint (portrait camera plan, Slice 3). Redraws only when it changes;
+        // `update_editor` forgets it while the backend is away, and a status
+        // that lands then is ignored.
         let mut events = studio.backend().subscribe();
         cx.spawn(async move |this, cx| {
             loop {
@@ -208,6 +210,11 @@ impl ScenePage {
                     Ok(videorc_app_core::BackendEvent::CompositorStatus(status)) => {
                         let frame = compositor_camera_frame(&status);
                         let alive = this.update(cx, |page, cx| {
+                            let connected = matches!(
+                                page.studio.snapshot().connection,
+                                Connection::Connected { .. }
+                            );
+                            let frame = frame.filter(|_| connected);
                             if page.editor_state.camera_frame != frame {
                                 page.editor_state.camera_frame = frame;
                                 page.refresh_editor(cx);
@@ -331,6 +338,12 @@ impl ScenePage {
             self.controls.lists_generation = Some(snapshot.connection_generation);
             self.controls.banners_revision = Some(snapshot.banners_revision);
             self.load_lists(cx);
+        }
+        // The compositor's camera frame belongs to the connection that sent
+        // it: forget it while the backend is away, so the landscape-camera
+        // hint never shows a size from a backend that is gone.
+        if !connected {
+            self.editor_state.camera_frame = None;
         }
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
         let editor = EditorModel::of(snapshot, &self.editor_state, room_open, platform());

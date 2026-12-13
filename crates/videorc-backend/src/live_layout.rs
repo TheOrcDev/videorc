@@ -1455,8 +1455,12 @@ async fn apply_simulcast_leg_scene(
         crate::protocol::VerticalScreenFraming::Fill => "fill",
         crate::protocol::VerticalScreenFraming::Fit => "fit",
     };
+    let camera_framing = match params.layout.vertical_camera_framing {
+        crate::protocol::VerticalCameraFraming::Fill => "fill",
+        crate::protocol::VerticalCameraFraming::Fit => "fit",
+    };
     tracing::info!(
-        "[simulcast-leg] vertical scene changed live: {:?}, screen framing {framing}",
+        "[simulcast-leg] vertical scene changed live: {:?}, screen framing {framing}, camera framing {camera_framing}",
         params.layout.layout_preset
     );
     Ok(layout_apply_status(intent_id, "hot", scene, status, None))

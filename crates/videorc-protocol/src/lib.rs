@@ -8285,4 +8285,38 @@ mod vertical_camera_framing_tests {
             );
         }
     }
+
+    /// An explicit `"fill"` reads as Fill and writes back without the key.
+    #[test]
+    fn vertical_camera_framing_explicit_fill_round_trips_without_the_key() {
+        let mut wire = fixture()["fit"]["layout"].clone();
+        wire["verticalCameraFraming"] = serde_json::json!("fill");
+        let layout: LayoutSettings = serde_json::from_value(wire).unwrap();
+        assert_eq!(layout.vertical_camera_framing, VerticalCameraFraming::Fill);
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert!(encoded.get("verticalCameraFraming").is_none());
+        // The same JSON as the legacy layout, which differs only in its
+        // ignored `cameraFit`.
+        let mut expected = fixture()["legacy"]["layout"].clone();
+        expected["cameraFit"] = serde_json::json!("fill");
+        assert_eq!(encoded, expected);
+    }
+
+    /// An old vertical scene holding the ignored `cameraFit: "fit"` round-trips
+    /// to the same JSON and the same bytes: the new field adds nothing to it.
+    #[test]
+    fn an_old_vertical_layout_with_camera_fit_round_trips_byte_identical() {
+        let wire = fixture()["legacy"]["layout"].clone();
+        let layout: LayoutSettings = serde_json::from_value(wire.clone()).unwrap();
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert_eq!(encoded, wire, "the same JSON as saved");
+        let bytes = serde_json::to_string(&layout).unwrap();
+        let again: LayoutSettings = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            bytes,
+            "the same bytes"
+        );
+        assert!(!bytes.contains("verticalCameraFraming"));
+    }
 }

@@ -308,10 +308,14 @@ pub fn compositor_camera_frame(status: &videorc_protocol::CompositorStatus) -> O
 }
 
 /// What **Show whole picture** applies: the vertical camera-only scene's
-/// Framing set to Fit.
+/// Framing set to Fit, and the zoom and pan back to their defaults, since
+/// a zoom over 100% frames a crop and would keep the picture cut.
 pub fn show_whole_picture_patch() -> Map<String, Value> {
     let mut patch = Map::new();
     patch.insert("verticalCameraFraming".into(), json!("fit"));
+    patch.insert("cameraZoom".into(), json!(100));
+    patch.insert("cameraOffsetX".into(), json!(0));
+    patch.insert("cameraOffsetY".into(), json!(0));
     patch
 }
 
