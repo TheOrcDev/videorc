@@ -206,6 +206,16 @@ mod report {
         }
     }
 
+    /// Why a session must not open the camera, or `None` when it may: a
+    /// Ctrl+C beats every other reason, so nothing starts after one.
+    pub fn session_skip_reason(interrupted: bool, blocked: Option<String>) -> Option<String> {
+        if interrupted {
+            Some("Ctrl+C before this session started".to_string())
+        } else {
+            blocked
+        }
+    }
+
     // ---------- inputs: raw facts the macOS side collects ----------
 
     #[derive(Debug, Clone, PartialEq)]
@@ -569,10 +579,14 @@ mod report {
             angle0_buffer: session_buffer_label(&sessions, ANGLE0.name),
             angle90_buffer: session_buffer_label(&sessions, ANGLE90.name),
             angle90_sized_buffer: session_buffer_label(&sessions, angle90_sized(None).name),
-            output_size_applies_after_rotation: sessions
-                .iter()
-                .find(|session| session.name == angle90_sized(None).name)
-                .and_then(output_size_applies_after_rotation),
+            output_size_applies_after_rotation: rotation_swapped(&sessions)
+                .then(|| {
+                    sessions
+                        .iter()
+                        .find(|session| session.name == angle90_sized(None).name)
+                        .and_then(output_size_applies_after_rotation)
+                })
+                .flatten(),
             coordinator_angles: distinct_angles(idle_angles.into_iter().chain(streaming_angles)),
             look_at: LOOK_AT,
         };
@@ -720,6 +734,24 @@ mod report {
             "swapped"
         } else {
             "other"
+        }
+    }
+
+    /// Whether angle 90 really turned the buffer: its unsized session
+    /// delivered angle 0's size with width and height traded. Without that,
+    /// the A4 session can't tell before-rotation from after.
+    fn rotation_swapped(sessions: &[SessionReport]) -> bool {
+        let first = |name: &str| {
+            sessions
+                .iter()
+                .find(|session| session.name == name)?
+                .first_buffer
+                .as_ref()
+                .map(|buffer| (buffer.width, buffer.height))
+        };
+        match (first(ANGLE0.name), first(ANGLE90.name)) {
+            (Some((width, height)), Some(turned)) => width != height && turned == (height, width),
+            _ => false,
         }
     }
 
@@ -1117,6 +1149,16 @@ mod macos {
                     ));
                 }
             }
+            // A Ctrl+C during the coordinator read opens no camera at all.
+            Ok(()) if interrupted() => {
+                let reason = session_skip_reason(true, None).unwrap_or_default();
+                for plan in [ANGLE0, ANGLE90, angle90_sized(None)] {
+                    sessions.push(SessionInput::not_run(
+                        &plan,
+                        SessionOutcome::Skipped(reason.clone()),
+                    ));
+                }
+            }
             Ok(()) => {
                 println!("Session 1 of 3: connection angle 0...");
                 let first = run_session(
@@ -1132,12 +1174,7 @@ mod macos {
                 let sized = angle90_sized(angle0_buffer);
                 let skip = angle90_skip_reason(&connection_rotation);
                 for (number, plan) in [(2, ANGLE90), (3, sized)] {
-                    let not_run = if interrupted() {
-                        Some("Ctrl+C before this session started".to_string())
-                    } else {
-                        skip.clone()
-                    };
-                    if let Some(reason) = not_run {
+                    if let Some(reason) = session_skip_reason(interrupted(), skip.clone()) {
                         sessions.push(SessionInput::not_run(
                             &plan,
                             SessionOutcome::Skipped(reason),
@@ -2404,29 +2441,69 @@ mod tests {
         assert_eq!(json["summary"]["coordinatorAngles"], serde_json::json!([]));
     }
 
+    fn ran_with(plan: &SessionPlan, angle: f64, size: (u32, u32)) -> SessionInput {
+        let mut delivered = SizeTally::default();
+        delivered.record(size.0, size.1, u32::from_be_bytes(*b"BGRA"));
+        SessionInput {
+            connection_angle: Some(angle),
+            frames_delivered: 1,
+            delivered,
+            ..SessionInput::not_run(plan, SessionOutcome::Ran)
+        }
+    }
+
+    fn a4(sessions: Vec<SessionInput>) -> serde_json::Value {
+        serde_json::to_value(build_report(bare_input(sessions))).unwrap()["summary"]
+            ["outputSizeAppliesAfterRotation"]
+            .clone()
+    }
+
     #[test]
     fn a4_answer_reads_swapped_as_before_rotation() {
-        let mut swapped = SizeTally::default();
-        swapped.record(1440, 1920, u32::from_be_bytes(*b"BGRA"));
-        let sized = SessionInput {
-            connection_angle: Some(90.0),
-            frames_delivered: 1,
-            delivered: swapped,
-            ..SessionInput::not_run(&angle90_sized(Some((1920, 1440))), SessionOutcome::Ran)
-        };
-        let json = serde_json::to_value(build_report(bare_input(vec![sized.clone()]))).unwrap();
+        let angle0 = ran_with(&ANGLE0, 0.0, (1920, 1440));
+        let turned = ran_with(&ANGLE90, 90.0, (1440, 1920));
+        let sized_plan = angle90_sized(Some((1920, 1440)));
+        let swapped = ran_with(&sized_plan, 90.0, (1440, 1920));
+        let json = serde_json::to_value(build_report(bare_input(vec![swapped.clone()]))).unwrap();
         assert_eq!(json["sessions"][0]["deliveredVsSet"], "swapped");
-        assert_eq!(json["summary"]["outputSizeAppliesAfterRotation"], false);
+        assert_eq!(
+            a4(vec![angle0.clone(), turned.clone(), swapped.clone()]),
+            false
+        );
+        let kept = ran_with(&sized_plan, 90.0, (1920, 1440));
+        assert_eq!(a4(vec![angle0.clone(), turned.clone(), kept.clone()]), true);
 
         // A connection that didn't take 90 degrees can't answer A4.
         let unrotated = SessionInput {
             connection_angle: Some(0.0),
-            ..sized
+            ..kept.clone()
         };
-        let json = serde_json::to_value(build_report(bare_input(vec![unrotated]))).unwrap();
         assert_eq!(
-            json["summary"]["outputSizeAppliesAfterRotation"],
+            a4(vec![angle0.clone(), turned, unrotated]),
             serde_json::Value::Null
         );
+        // Nor can one whose unsized angle-90 buffer never turned.
+        let not_turned = ran_with(&ANGLE90, 90.0, (1920, 1440));
+        assert_eq!(
+            a4(vec![angle0, not_turned, kept.clone()]),
+            serde_json::Value::Null
+        );
+        // Nor without the angle-0 and angle-90 buffers to compare.
+        assert_eq!(a4(vec![kept]), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn ctrl_c_skips_every_session_still_to_start() {
+        assert_eq!(session_skip_reason(false, None), None);
+        assert_eq!(
+            session_skip_reason(false, Some("unsupported".to_string())).as_deref(),
+            Some("unsupported")
+        );
+        for blocked in [None, Some("unsupported".to_string())] {
+            assert_eq!(
+                session_skip_reason(true, blocked).as_deref(),
+                Some("Ctrl+C before this session started")
+            );
+        }
     }
 }
