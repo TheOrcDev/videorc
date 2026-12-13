@@ -1531,7 +1531,7 @@ installed over the Electron Alpha).
   reached by name; the Go Live dialog and Notes were announced by title; ↑/↓ read each row in the Library list and the
   Ctrl+K palette's results. Ctrl+0 (the zero key) opens Library. One gap, filed as
   [#3063](https://github.com/TheOrcDev/videorc/issues/3063): Tab moves focus below the fold but the page doesn't scroll
-  to show it, so focus seems to stop at the window's edge. W08 stays open on it.
+  to show it, so focus seems to stop at the window's edge. W08 waited on it (ticked since, with #3065).
 - **W04** (ticked 2026-12-13, with [#3072](https://github.com/TheOrcDev/videorc/pull/3072) and
   [videorc-ui#144](https://github.com/TheOrcDev/videorc-ui/pull/144); merge them first): on 2026-12-12 a Windows
   contrast theme reached the app live (#3004), but its Increase Contrast look barely differed from dark or light
@@ -1552,10 +1552,18 @@ installed over the Electron Alpha).
   Manager's chat composer and Library search: the composition shows underlined, Space converts, Enter commits.
   Microsoft Pinyin (Simplified Chinese) works in the same three, in the installed 0.38.2: `nihao` and `zhongwen` show
   their candidates beside the text and commit 你好 and 中文, with no letters left behind (2026-12-13).
-- **W08** (open on [#3063](https://github.com/TheOrcDev/videorc/issues/3063) only): the page keys (Ctrl+1 to Ctrl+0,
+- **W08** (ticked 2026-12-13, with [#3065](https://github.com/TheOrcDev/videorc/pull/3065); merge it first): the page keys (Ctrl+1 to Ctrl+0,
   Ctrl+,), Ctrl+K, Ctrl+P, Ctrl+Shift+N and Ctrl+Shift+J do what the app shows; with another app in front, Ctrl+Alt+H
   frosts and shows the screen again and Ctrl+Alt+Shift+1 and 2 switch to the first and second saved scene, and the app
-  in front doesn't react. Tab order follows the screen, except that focus below the fold isn't scrolled into view.
+  in front doesn't react. Tab order follows the screen. On 2026-12-12 focus below the fold wasn't scrolled into view
+  ([#3063](https://github.com/TheOrcDev/videorc/issues/3063)). The Tab walk was rerun with injected keys in an 800 px
+  window: after each press the focused node's bounds were read from the tree.
+  - Main's debug build: on Destinations, 17 of 60 stops were below the window, the first at Tab 24 (YouTube's stream
+    details, y 902). On Settings' Shortcuts tab, 14 of 45 stops were below it.
+  - #3065's build: 0 of 60 and 0 of 45, with the same stops in the same order. Settings' General tab (45 stops) fits
+    the window in both.
+  - #3065's build, Destinations, 40 Tabs then 35 Shift+Tabs: Shift+Tab retraced the stops in reverse and the page
+    scrolled back up, 0 of 75 outside the window.
 - **W13** (ticked): first install (over the Electron Alpha,
   file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
   mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
@@ -3845,7 +3853,7 @@ a change there is made in both places in one PR.
 | W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [x] |
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [x] |
-| W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
+| W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [x] |
 | W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
 | W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [x] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
