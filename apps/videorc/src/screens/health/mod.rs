@@ -40,6 +40,40 @@ use videorc_kit::dialog::DialogHandle;
 /// the pace the backend's own `compositor.status` keeps at idle.
 const COMPOSITOR_POLL: Duration = Duration::from_secs(2);
 
+/// Which of several reads in flight may land: each read takes a ticket when
+/// it is asked, and an answer lands only if no newer read landed first, so
+/// the newest read wins whichever answer comes back first. `void` drops
+/// every read still in flight (the session changed).
+#[derive(Debug, Default)]
+struct ReadOrder {
+    asked: u64,
+    shown: u64,
+}
+
+impl ReadOrder {
+    /// A new read's ticket.
+    fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// Whether the read with `ticket` may show its answer (it is then the
+    /// one shown).
+    fn land(&mut self, ticket: u64) -> bool {
+        if ticket > self.shown {
+            self.shown = ticket;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Every read asked so far can no longer land.
+    fn void(&mut self) {
+        self.shown = self.asked;
+    }
+}
+
 pub struct HealthScreen {
     studio: Arc<Studio<BackendClient>>,
     runtime: tokio::runtime::Handle,
@@ -58,7 +92,8 @@ pub struct HealthScreen {
     camera_status: Option<VirtualCameraStatus>,
     camera_revision: u64,
     compositor: Option<CompositorFramePipelineStatus>,
-    compositor_revision: u64,
+    /// Which `compositor.status` read (`refresh`'s or the poll's) may land.
+    compositor_reads: ReadOrder,
     /// Asks the compositor for its frame pipeline while the page shows
     /// (`set_active` starts and drops it).
     compositor_poll: Option<Task<()>>,
@@ -175,7 +210,7 @@ impl HealthScreen {
                         };
                         this.camera_status = None;
                         this.compositor = None;
-                        this.compositor_revision = this.compositor_revision.wrapping_add(1);
+                        this.compositor_reads.void();
                         this.camera_revision = this.camera_revision.wrapping_add(1);
                     }
                     let mut reread = changed;
@@ -239,7 +274,7 @@ impl HealthScreen {
             camera_status: None,
             camera_revision: 0,
             compositor: None,
-            compositor_revision: 0,
+            compositor_reads: ReadOrder::default(),
             compositor_poll: None,
             error: None,
             show_all: false,
@@ -284,8 +319,8 @@ impl HealthScreen {
     /// The compositor's frame pipeline (Videorc Camera's pushed and repeated
     /// frames, its slowest fit), kept current while the page shows. The
     /// app's socket doesn't hear `compositor.status` (main.rs
-    /// `backend_events` leaves it out: about two a second, ~2.3 KB each, on
-    /// every page), so `refresh` reads it once on entry and this asks again
+    /// `backend_events` leaves it out: one every 2 s, ~2.3 KB each, to every
+    /// page), so `refresh` reads it once on entry and this asks again
     /// every [`COMPOSITOR_POLL`] while the backend is there. Redraws only
     /// when the counters change.
     fn start_compositor_poll(&mut self, cx: &mut Context<Self>) {
@@ -300,11 +335,11 @@ impl HealthScreen {
                 let Ok(asked) = this.update(cx, |this, _| {
                     this.studio
                         .is_connected()
-                        .then_some(this.compositor_revision)
+                        .then(|| this.compositor_reads.ask())
                 }) else {
                     break;
                 };
-                let Some(revision) = asked else {
+                let Some(ticket) = asked else {
                     continue;
                 };
                 let call = client.clone();
@@ -315,14 +350,13 @@ impl HealthScreen {
                     continue;
                 };
                 let alive = this.update(cx, |this, cx| {
-                    // A session change (or another read) landed meanwhile:
+                    // A newer read (or a session change) landed meanwhile:
                     // its answer stands.
-                    if this.compositor_revision != revision {
+                    if !this.compositor_reads.land(ticket) {
                         return;
                     }
                     let pipeline = Some(status.frame_pipeline);
                     if this.compositor != pipeline {
-                        this.compositor_revision = this.compositor_revision.wrapping_add(1);
                         this.compositor = pipeline;
                         if this.active {
                             this.rebuild(cx);
@@ -379,7 +413,7 @@ impl HealthScreen {
         self.recording_log.loading = true;
         self.rebuild(cx);
         let camera_revision = self.camera_revision;
-        let compositor_revision = self.compositor_revision;
+        let compositor_ticket = self.compositor_reads.ask();
         let snapshot = self.studio.snapshot();
         let generation = snapshot.connection_generation;
         let wanted = snapshot.session.status.session_id;
@@ -505,7 +539,7 @@ impl HealthScreen {
                         if this.camera_revision == camera_revision {
                             this.camera_status = camera;
                         }
-                        if this.compositor_revision == compositor_revision {
+                        if this.compositor_reads.land(compositor_ticket) {
                             this.compositor = compositor;
                         }
                         this.crash = crash;
@@ -653,4 +687,40 @@ fn trim_log(entries: &mut Vec<SessionLogEntry>) {
     entries.dedup_by(|a, b| a.id == b.id);
     let discard = entries.len().saturating_sub(h::RECORDING_LOG_LIMIT);
     entries.drain(..discard);
+}
+
+#[cfg(test)]
+mod read_order_tests {
+    use super::ReadOrder;
+
+    /// #3079 review: an entry or lag `refresh` read that lands while an
+    /// older poll is still in flight must not be overwritten by the poll's
+    /// older answer, and the other way round.
+    #[test]
+    fn the_newest_read_wins_whichever_answer_comes_back_first() {
+        let mut reads = ReadOrder::default();
+        let poll = reads.ask();
+        let refresh = reads.ask();
+        assert!(reads.land(refresh), "the newer read shows");
+        assert!(!reads.land(poll), "the older poll's answer is dropped");
+
+        let refresh = reads.ask();
+        let poll = reads.ask();
+        assert!(reads.land(poll), "the newer poll shows");
+        assert!(
+            !reads.land(refresh),
+            "the older refresh's answer is dropped"
+        );
+    }
+
+    /// A session change drops every read in flight; the next one lands.
+    #[test]
+    fn a_session_change_drops_the_reads_in_flight() {
+        let mut reads = ReadOrder::default();
+        let before = reads.ask();
+        reads.void();
+        assert!(!reads.land(before));
+        let after = reads.ask();
+        assert!(reads.land(after));
+    }
 }

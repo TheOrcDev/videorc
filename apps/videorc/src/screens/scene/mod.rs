@@ -437,8 +437,8 @@ impl ScenePage {
 
     /// The compositor's camera frame size, for the Lens's landscape-camera
     /// hint (portrait camera plan, Slice 3). The app's socket doesn't hear
-    /// `compositor.status` (main.rs `backend_events` leaves it out, so the
-    /// Health and Images screens don't wake on one every second), so while
+    /// `compositor.status` (main.rs `backend_events` leaves it out: one every
+    /// 2 s, ~2.3 KB each, to every page), so while
     /// the page shows it asks once a second, and only in the vertical
     /// camera-only scene with the backend there (`camera_frame_wanted`).
     /// Redraws only when the size changes; the size is forgotten while not
@@ -703,8 +703,8 @@ mod camera_frame_tests {
     /// The landscape-camera hint asks for `compositor.status` while the Scene
     /// page shows (`start_camera_frame_poll`), and so do Health (its frame
     /// pipeline) and Images (the live background's still line) while they
-    /// show. The event stays out of the app's socket on purpose: about two a
-    /// second, ~2.3 KB each, to every page (2026-12-13, #3070's hint never
+    /// show. The event stays out of the app's socket on purpose: one every
+    /// 2 s, ~2.3 KB each, to every page (2026-12-13, #3070's hint never
     /// showed because the page waited for this event; Health's counters
     /// froze and Images' still line never showed the same way).
     #[test]

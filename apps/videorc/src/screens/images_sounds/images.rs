@@ -364,7 +364,7 @@ impl ImagesPanel {
     /// How the compositor draws the live background on the scene (a still
     /// frame and why), for that background's Adjust style. The app's socket
     /// doesn't hear `compositor.status` (main.rs `backend_events` leaves it
-    /// out: about two a second, ~2.3 KB each, on every page), so while the
+    /// out: one every 2 s, ~2.3 KB each, to every page), so while the
     /// page shows it asks every [`LIVE_STATUS_POLL`], and only with a live
     /// background on the scene (`live_status_wanted`). Redraws only when the
     /// answer changes; it is forgotten while not asked for.
@@ -436,6 +436,12 @@ impl ImagesPanel {
         }
         // Scene commits and registry updates must repaint tiles even while idle.
         if background_changed || registry_changed {
+            cx.notify();
+        }
+        // The compositor's word belongs to the live background and the
+        // backend it came from: a scene that moved off it, or a backend that
+        // went away, forgets it at once rather than at the next poll.
+        if !self.live_status_wanted() && self.live_status.take().is_some() {
             cx.notify();
         }
     }
