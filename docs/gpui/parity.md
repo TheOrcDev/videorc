@@ -298,7 +298,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
   Keeping the screen between looks didn't change that; the cause isn't found yet.
 - **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
   read.
-- **P1510**: the text context menu has no spelling items on Windows.
+- **P1510**: the text context menu has no spelling items on Windows. Marked n/a for now (2026-12-13); the feature is
+  [#3076](https://github.com/TheOrcDev/videorc/issues/3076).
 - **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
   P1359's marker cluster menu in a state of its own that never presses Play.
 
@@ -1556,7 +1557,7 @@ Escape closes it.
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,431 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,430 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -3674,7 +3675,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [x] | n/a | n/a |
 | P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [x] | n/a | n/a |
 | P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [x] | [x] |
-| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All | `main/context-menu.ts:25` | [x] | [ ] | [x] |
+| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All *(Windows: n/a for now, the GPUI app has no spell checker on Windows, so the menu has only the edit items; spelling suggestions are [#3076](https://github.com/TheOrcDev/videorc/issues/3076))* | `main/context-menu.ts:25` | [x] | n/a | [x] |
 
 **Known gaps in the GPUI menu bar** (plan 260 S2.6a part 1, #1857, lane L4).
 To fix before Phase 3 ticks these lines on macOS:
