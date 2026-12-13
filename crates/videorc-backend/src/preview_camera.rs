@@ -5537,7 +5537,6 @@ fn rank_windows_camera_modes(
                 .iter()
                 .filter(|mode| mode.sustains(fps) == reaches)
                 .map(|mode| (mode.width, mode.height)),
-            false,
         )
     };
     let (reaching_give_way, others_give_way) = (gives_way(true), gives_way(false));

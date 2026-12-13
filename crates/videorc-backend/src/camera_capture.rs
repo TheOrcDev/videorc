@@ -163,19 +163,17 @@ pub fn camera_mode_is_oversized(canvas: (u32, u32), mode_width: u32, mode_height
 /// fall short (a 1280x720 canvas with only 640x360 below it) the smallest
 /// covering oversized mode still wins.
 ///
-/// `strict` (an armed step-down ceiling) makes oversized modes give way to
-/// any mode within the long side, so the step-down never re-picks the
-/// format it stepped down from.
+/// Linux keeps every mode within the long side first instead
+/// (`linux_v4l2_camera::choose_v4l2_mode`), so this is macOS and Windows only.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub fn camera_oversized_modes_give_way(
     canvas: (u32, u32),
     modes: impl IntoIterator<Item = (u32, u32)>,
-    strict: bool,
 ) -> bool {
     let cap = canvas.0.max(canvas.1);
-    modes.into_iter().any(|(width, height)| {
-        let long = width.max(height);
-        long > 0 && if strict { long <= cap } else { long == cap }
-    })
+    modes
+        .into_iter()
+        .any(|(width, height)| width > 0 && height > 0 && width.max(height) == cap)
 }
 
 /// Clear an armed ceiling (a future explicit quality setting or camera swap).
@@ -374,14 +372,16 @@ pub fn choose_camera_format(
     target_height: u32,
     target_fps: u32,
 ) -> Option<CameraFormatChoice> {
-    choose_camera_format_with(formats, target_width, target_height, target_fps, false)
+    choose_camera_format_with(formats, target_width, target_height, target_fps, None)
 }
 
 /// The macOS pick for a capture box, under an armed step-down ceiling when
 /// there is one: the box is clamped to the ceiling, oriented like the box
-/// (`apply_camera_step_down_ceiling`), and the pick is strict, so a mode
-/// above the ceiling's long side never comes back while one within it
-/// exists. Returns the pick and the box it was made for.
+/// (`apply_camera_step_down_ceiling`), and a mode above the ceiling's long
+/// side never comes back while one within it exists. The limit is the
+/// ceiling's long side, not the box's: a 1280x720 canvas under a 1920x1080
+/// ceiling can still take 1080p. Returns the pick and the box it was made
+/// for.
 #[cfg(any(target_os = "macos", test))]
 pub fn choose_camera_format_under_ceiling(
     formats: &[CameraFormatSummary],
@@ -393,8 +393,8 @@ pub fn choose_camera_format_under_ceiling(
         Some(ceiling) => apply_camera_step_down_ceiling(target, ceiling),
         None => target,
     };
-    let choice =
-        choose_camera_format_with(formats, target.0, target.1, target_fps, ceiling.is_some())?;
+    let ceiling_long = ceiling.map(|(width, height)| width.max(height));
+    let choice = choose_camera_format_with(formats, target.0, target.1, target_fps, ceiling_long)?;
     Some((choice, target))
 }
 
@@ -404,7 +404,7 @@ fn choose_camera_format_with(
     target_width: u32,
     target_height: u32,
     target_fps: u32,
-    strict: bool,
+    ceiling_long: Option<u32>,
 ) -> Option<CameraFormatChoice> {
     let target_fps = f64::from(target_fps);
     let supports_target = |format: &&CameraFormatSummary| {
@@ -431,6 +431,14 @@ fn choose_camera_format_with(
     } else {
         fps_capable
     };
+    // An armed step-down: nothing above the ceiling's long side while
+    // something within it is left.
+    if let Some(limit) = ceiling_long {
+        let within = |format: &&CameraFormatSummary| format.width.max(format.height) <= limit;
+        if candidates.iter().any(within) {
+            candidates.retain(within);
+        }
+    }
     // A mode within the canvas's long side that reaches it beats any bigger
     // mode (`camera_oversized_modes_give_way`).
     if camera_oversized_modes_give_way(
@@ -438,7 +446,6 @@ fn choose_camera_format_with(
         candidates
             .iter()
             .map(|format| (format.width, format.height)),
-        strict,
     ) {
         candidates.retain(|format| !camera_mode_is_oversized(canvas, format.width, format.height));
     }
@@ -1938,6 +1945,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!((choice.format.width, choice.format.height), (1920, 1080));
+    }
+
+    #[test]
+    fn the_step_down_limit_is_the_ceilings_long_side_not_the_canvas() {
+        // Neon on #3071 (r2): after a step-down from 4K, a 1280x720 canvas
+        // still takes 1080p (within the 1920x1080 ceiling), not 640x360.
+        let formats = formats_at_30(&[(640, 360), (1920, 1080), (3840, 2160)]);
+        let (choice, target) = super::choose_camera_format_under_ceiling(
+            &formats,
+            (1280, 720),
+            30,
+            Some(super::CAMERA_STEP_DOWN_CEILING),
+        )
+        .unwrap();
+        assert_eq!(target, (1280, 720));
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1080));
+        // With only 4K above the ceiling, the step-down still keeps it out.
+        let formats = formats_at_30(&[(640, 360), (3840, 2160)]);
+        let (choice, _) = super::choose_camera_format_under_ceiling(
+            &formats,
+            (1280, 720),
+            30,
+            Some(super::CAMERA_STEP_DOWN_CEILING),
+        )
+        .unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (640, 360));
     }
 
     #[test]
