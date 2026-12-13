@@ -73,12 +73,74 @@ pub fn arm_camera_step_down(camera_id: &str) -> bool {
     let Some((width, height)) = state.negotiated else {
         return false;
     };
-    let (ceiling_width, ceiling_height) = CAMERA_STEP_DOWN_CEILING;
+    // A portrait 1080x1920 mode is as light as a landscape 1080p one.
+    let (ceiling_width, ceiling_height) = orient_like(CAMERA_STEP_DOWN_CEILING, (width, height));
     if width <= ceiling_width && height <= ceiling_height {
         return false;
     }
     state.ceiling = Some(CAMERA_STEP_DOWN_CEILING);
     true
+}
+
+/// The capture box under an armed step-down ceiling. The ceiling is oriented
+/// like the box, so a portrait canvas clamps to 1080x1920, not to a
+/// 1080x1080 square.
+#[cfg(any(target_os = "macos", test))]
+pub fn apply_camera_step_down_ceiling(target: (u32, u32), ceiling: (u32, u32)) -> (u32, u32) {
+    let (ceiling_width, ceiling_height) = orient_like(ceiling, target);
+    (target.0.min(ceiling_width), target.1.min(ceiling_height))
+}
+
+/// `size`, turned to the orientation of `reference` (a square reference
+/// keeps `size` as it is).
+pub fn orient_like(size: (u32, u32), reference: (u32, u32)) -> (u32, u32) {
+    let turned = (reference.0 > reference.1 && size.0 < size.1)
+        || (reference.0 < reference.1 && size.0 > size.1);
+    if turned { (size.1, size.0) } else { size }
+}
+
+/// The size a camera mode is captured at on a `canvas`: the mode's own
+/// shape, its long side capped at the canvas's long side, never enlarged.
+///
+/// The capture box used to be the canvas rectangle itself, so a landscape
+/// camera on a 1080x1920 canvas was captured at 1080x608 and its 9:16 crop
+/// then scaled up about 3.2x. Keeping the camera's shape gives that crop
+/// the camera's full 1080 rows. The compositor fits or covers each frame by
+/// its own size, so the frame's shape never needs to match the canvas.
+pub fn camera_capture_box(canvas: (u32, u32), source_width: u32, source_height: u32) -> (u32, u32) {
+    let cap = canvas.0.max(canvas.1);
+    let source_long = source_width.max(source_height);
+    if source_width == 0 || source_height == 0 || cap == 0 || source_long <= cap {
+        return (source_width, source_height);
+    }
+    // Rounded to the nearest pixel, as `fit_camera_source_in_target_box` does.
+    let scale = |dimension: u32| {
+        ((u64::from(dimension) * u64::from(cap) + u64::from(source_long) / 2)
+            / u64::from(source_long))
+        .clamp(1, u64::from(cap)) as u32
+    };
+    if source_width >= source_height {
+        (cap, scale(source_height))
+    } else {
+        (scale(source_width), cap)
+    }
+}
+
+/// The area of the largest canvas-shaped picture a camera mode yields once
+/// it is captured (`camera_capture_box`), capped at the canvas's own area.
+/// One rule for every platform's format pick: on a 1080x1920 canvas a 4:3
+/// 1920x1440 mode is worth 810x1440 and 1920x1080 only 608x1080, and a 4K
+/// mode, captured at 1920x1080, is worth no more than 1920x1080.
+pub fn camera_mode_usable_pixels(canvas: (u32, u32), mode_width: u32, mode_height: u32) -> u64 {
+    let (canvas_width, canvas_height) = (u64::from(canvas.0.max(1)), u64::from(canvas.1.max(1)));
+    let (width, height) = camera_capture_box(canvas, mode_width, mode_height);
+    let (width, height) = (u64::from(width), u64::from(height));
+    let (usable_width, usable_height) = if width * canvas_height >= height * canvas_width {
+        (height * canvas_width / canvas_height, height)
+    } else {
+        (width, width * canvas_height / canvas_width)
+    };
+    (usable_width * usable_height).min(canvas_width * canvas_height)
 }
 
 /// Clear an armed ceiling (a future explicit quality setting or camera swap).
@@ -93,6 +155,7 @@ pub fn clear_camera_step_down(camera_id: &str) {
         state.ceiling = None;
     }
 }
+
 const WINDOWS_DSHOW_CAMERA_PREFIX: &str = "camera:windows-dshow:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,32 +351,46 @@ pub fn choose_camera_format(
         });
     }
 
-    let target_pixels = u64::from(target_width) * u64::from(target_height);
+    let canvas = (target_width, target_height);
+    let canvas_pixels = u64::from(target_width) * u64::from(target_height);
     let fps_capable = formats
         .iter()
         .filter(|format| format_supports_fps(format, target_fps))
         .collect::<Vec<_>>();
-    // Resolution first among the fps-capable formats: a format that covers the
-    // requested pixels keeps the image native, while a smaller one is upscaled
-    // for the rest of the session. The nearest covering format wins so a 4K ask
-    // does not grab an 8K sensor mode it does not need. When nothing covers the
-    // target, the canvas-shaped region a format can supply beats its raw area:
-    // for a 2560x1440 canvas a square 1552x1552 mode only yields 1552x873 of
-    // 16:9 picture, while the native 1920x1080 mode yields all of it.
-    let fallback_rank = |format: &&CameraFormatSummary| {
+    // The rule every platform shares, among the fps-capable formats: the most
+    // canvas-shaped picture once the mode is captured
+    // (`camera_mode_usable_pixels`). For a 2560x1440 canvas a square
+    // 1552x1552 mode only yields 1552x873 of 16:9 picture, while the native
+    // 1920x1080 mode yields all of it; on a 1080x1920 canvas a 4:3 1920x1440
+    // mode yields 810x1440 against 1920x1080's 608x1080. A mode bigger than
+    // the canvas's long side is captured at that long side, so it is worth
+    // no more than one that just reaches it.
+    //
+    // Ties: when the canvas is covered, the fewest pixels, so a 4K ask does
+    // not grab an 8K sensor mode and a 1080p canvas keeps 1920x1440 over 4K.
+    // When it is not, the larger capture (more of the camera's field at the
+    // same canvas picture: a Continuity Camera's 1920x1440 over 1920x1080 on
+    // 1440p), then the fewest pixels.
+    let rank = |format: &&CameraFormatSummary| {
+        let usable = camera_mode_usable_pixels(canvas, format.width, format.height);
+        let capture_pixels = if usable >= canvas_pixels {
+            0
+        } else {
+            let (width, height) = camera_capture_box(canvas, format.width, format.height);
+            u64::from(width) * u64::from(height)
+        };
         (
-            camera_format_target_aspect_extent(format, target_width, target_height),
-            camera_format_pixels(format),
+            usable,
+            capture_pixels,
+            std::cmp::Reverse(camera_format_pixels(format)),
             format.max_fps.round().max(0.0) as u64,
         )
     };
     let selected = fps_capable
         .iter()
         .copied()
-        .filter(|format| camera_format_pixels(format) >= target_pixels)
-        .min_by_key(|format| camera_format_pixels(format).saturating_sub(target_pixels))
-        .or_else(|| fps_capable.iter().copied().max_by_key(fallback_rank))
-        .or_else(|| formats.iter().max_by_key(fallback_rank))?;
+        .max_by_key(rank)
+        .or_else(|| formats.iter().max_by_key(rank))?;
 
     Some(CameraFormatChoice {
         format: selected.clone(),
@@ -448,19 +525,6 @@ pub fn resolve_camera_frame_rate(
 #[cfg(any(target_os = "macos", test))]
 fn camera_format_pixels(format: &CameraFormatSummary) -> u64 {
     u64::from(format.width) * u64::from(format.height)
-}
-
-/// Orders formats by the largest target-aspect region each one can supply.
-/// That region is `min(w·th, h·tw) / th` wide, so the numerator alone ranks
-/// formats exactly, in whole numbers, for one target.
-#[cfg(any(target_os = "macos", test))]
-fn camera_format_target_aspect_extent(
-    format: &CameraFormatSummary,
-    target_width: u32,
-    target_height: u32,
-) -> u64 {
-    (u64::from(format.width) * u64::from(target_height))
-        .min(u64::from(format.height) * u64::from(target_width))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -1595,6 +1659,108 @@ mod tests {
         assert!(!super::arm_camera_step_down(id), "second arm is a no-op");
         super::clear_camera_step_down(id);
         assert_eq!(super::camera_format_ceiling(id), None);
+    }
+
+    fn formats_at_30(sizes: &[(u32, u32)]) -> Vec<CameraFormatSummary> {
+        sizes
+            .iter()
+            .map(|&(width, height)| CameraFormatSummary {
+                width,
+                height,
+                min_fps: 1.0,
+                max_fps: 30.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_capture_box_keeps_the_cameras_shape_up_to_the_canvas_long_side() {
+        // Portrait camera plan, L1: a landscape camera on a vertical canvas
+        // keeps its full size (this was 1080x608).
+        assert_eq!(
+            super::camera_capture_box((1080, 1920), 1920, 1080),
+            (1920, 1080)
+        );
+        assert_eq!(
+            super::camera_capture_box((1080, 1920), 1920, 1440),
+            (1920, 1440)
+        );
+        // A portrait camera on a landscape canvas, likewise (was 608x1080).
+        assert_eq!(
+            super::camera_capture_box((1920, 1080), 1080, 1920),
+            (1080, 1920)
+        );
+        // Bigger than the canvas's long side: scaled down, shape kept.
+        assert_eq!(
+            super::camera_capture_box((1080, 1920), 3840, 2160),
+            (1920, 1080)
+        );
+        assert_eq!(
+            super::camera_capture_box((1280, 720), 1920, 1440),
+            (1280, 960)
+        );
+        // Never enlarged.
+        assert_eq!(
+            super::camera_capture_box((1920, 1080), 640, 480),
+            (640, 480)
+        );
+        assert_eq!(super::camera_capture_box((0, 0), 640, 480), (640, 480));
+    }
+
+    #[test]
+    fn a_vertical_canvas_takes_the_4_3_mode_over_16_9() {
+        // Portrait camera plan, L2: 1920x1440 gives 810x1440 of 9:16 picture,
+        // 1920x1080 only 608x1080.
+        let formats = formats_at_30(&[(1920, 1080), (1920, 1440)]);
+        let choice = choose_camera_format(&formats, 1080, 1920, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1440));
+        // A true portrait mode beats both.
+        let formats = formats_at_30(&[(1920, 1080), (1920, 1440), (1080, 1920)]);
+        let choice = choose_camera_format(&formats, 1080, 1920, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1080, 1920));
+    }
+
+    #[test]
+    fn a_1080p_class_canvas_does_not_take_4k_over_1920x1440() {
+        let formats = formats_at_30(&[(3840, 2160), (1920, 1440)]);
+        for (width, height) in [(1080, 1920), (1920, 1080)] {
+            let choice = choose_camera_format(&formats, width, height, 30).unwrap();
+            assert_eq!(
+                (choice.format.width, choice.format.height),
+                (1920, 1440),
+                "{width}x{height} canvas"
+            );
+        }
+        // On a portrait canvas 4K is captured at 1920x1080, so plain 1080p
+        // is as good and lighter.
+        let formats = formats_at_30(&[(3840, 2160), (1920, 1080)]);
+        let choice = choose_camera_format(&formats, 1080, 1920, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1080));
+    }
+
+    #[test]
+    fn the_step_down_ceiling_is_oriented_like_the_capture_box() {
+        let ceiling = super::CAMERA_STEP_DOWN_CEILING;
+        assert_eq!(
+            super::apply_camera_step_down_ceiling((2160, 3840), ceiling),
+            (1080, 1920)
+        );
+        assert_eq!(
+            super::apply_camera_step_down_ceiling((1080, 1920), ceiling),
+            (1080, 1920)
+        );
+        assert_eq!(
+            super::apply_camera_step_down_ceiling((3840, 2160), ceiling),
+            (1920, 1080)
+        );
+        // A portrait 1080x1920 mode is not above the ceiling.
+        let id = "camera:avfoundation-native:test-portrait-step-down";
+        super::clear_camera_step_down(id);
+        super::record_negotiated_camera_format(id, 1080, 1920);
+        assert!(!super::arm_camera_step_down(id));
+        super::record_negotiated_camera_format(id, 2160, 3840);
+        assert!(super::arm_camera_step_down(id));
+        super::clear_camera_step_down(id);
     }
 
     #[test]
