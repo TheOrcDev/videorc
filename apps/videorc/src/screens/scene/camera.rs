@@ -107,6 +107,11 @@ fn pick_fit(page: &ScenePage, value: &str) {
     page.patch_layout("cameraFit", json!(value));
 }
 
+/// The vertical camera-only scene's Framing (portrait camera plan, Slice 2).
+fn pick_framing(page: &ScenePage, value: &str) {
+    page.patch_layout("verticalCameraFraming", json!(value));
+}
+
 impl ScenePage {
     /// A labelled `SegmentedControl` (`Field` + `FieldLabel`).
     fn camera_row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
@@ -304,6 +309,19 @@ impl ScenePage {
                         options: &copy::FITS,
                         checked: Some(fit),
                         pick: pick_fit,
+                        fit: true,
+                    },
+                    cx,
+                ));
+            }
+            if let Some(framing) = lens.framing {
+                section = section.child(self.camera_row(
+                    Row {
+                        id: "scene-camera-framing",
+                        label: inspector_copy::FRAMING,
+                        options: &inspector_copy::FRAMINGS,
+                        checked: Some(framing),
+                        pick: pick_framing,
                         fit: true,
                     },
                     cx,

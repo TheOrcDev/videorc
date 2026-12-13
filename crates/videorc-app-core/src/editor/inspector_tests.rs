@@ -256,8 +256,10 @@ fn rounded_snaps_the_aspect_to_square_and_the_defaults_leave_the_layout_alone() 
     );
     let defaults = camera_settings_defaults();
     // Placement, frame and lens: never the layout, and never the key, which
-    // belongs to the camera's background now (#1673).
-    assert_eq!(defaults.len(), 13);
+    // belongs to the camera's background now (#1673). The vertical
+    // camera-only scene's Framing goes back to Fill (portrait camera plan).
+    assert_eq!(defaults.len(), 14);
+    assert_eq!(defaults["verticalCameraFraming"], json!("fill"));
     assert!(!defaults.contains_key("layoutPreset"));
     assert!(
         defaults
@@ -499,6 +501,49 @@ fn the_inspector_shows_the_selections_own_sections() {
     buddy.overlay_layout = Some(&overlay_layout);
     let buddy = inspector_view(&buddy);
     assert_eq!(buddy.overlay.unwrap().off_line, Some(copy::BUDDY_OFF_LINE));
+}
+
+/// The camera's Lens in a layout, selected on a one-camera scene.
+fn camera_lens(layout: &Value) -> CameraLensView {
+    let sources = json!({"cameraId": "cam"});
+    let scene = vec![source("source:camera", "camera", 1.0)];
+    inspector_view(&input(
+        layout,
+        &sources,
+        &scene,
+        InspectorSelection::Source("source:camera".into()),
+    ))
+    .lens
+    .expect("the camera's Lens")
+}
+
+// Portrait camera plan, Slice 2: the vertical camera-only scene's Framing.
+#[test]
+fn the_vertical_camera_only_lens_offers_fill_or_fit_framing() {
+    let fill = camera_lens(&json!({"layoutPreset": "vertical-camera-only"}));
+    assert_eq!(fill.framing, Some(0), "Fill is the default");
+    assert_eq!(fill.fit, None, "the landscape Fit row stays hidden");
+    assert_eq!(fill.description, Some(copy::LENS_VERTICAL_CAMERA_ONLY));
+    assert_eq!(copy::FRAMINGS[0], ("fill", "Fill"));
+    assert_eq!(copy::FRAMINGS[1], ("fit", "Fit"));
+    // An old ignored `cameraFit: "fit"` is not the Framing.
+    let legacy = camera_lens(&json!({"layoutPreset": "vertical-camera-only", "cameraFit": "fit"}));
+    assert_eq!(legacy.framing, Some(0));
+    let fit = camera_lens(
+        &json!({"layoutPreset": "vertical-camera-only", "verticalCameraFraming": "fit"}),
+    );
+    assert_eq!(fit.framing, Some(1));
+    // Every other scene has no Framing.
+    for preset in [
+        "camera-only",
+        "screen-camera",
+        "vertical-split",
+        "vertical-camera-top",
+        "vertical-screen-camera",
+    ] {
+        let lens = camera_lens(&json!({"layoutPreset": preset, "verticalCameraFraming": "fit"}));
+        assert_eq!(lens.framing, None, "{preset}");
+    }
 }
 
 /// S3.3x.2: with the Canvas on the vertical stream's overlays ("Overlays on"

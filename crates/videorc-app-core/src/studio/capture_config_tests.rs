@@ -418,6 +418,37 @@ fn reads_the_landscape_screen_framing_fit_unless_fill_was_chosen() {
     );
 }
 
+// Portrait camera plan, Slice 2: the vertical camera-only scene's Framing.
+#[test]
+fn keeps_the_vertical_camera_framing_only_while_fit() {
+    // A layout saved before the key existed reads as Fill: no key at all.
+    let legacy = layout(json!({"layoutPreset": "vertical-camera-only", "cameraFit": "fit"}));
+    assert!(legacy.get("verticalCameraFraming").is_none());
+    assert_eq!(
+        legacy["cameraFit"],
+        json!("fit"),
+        "the old key is untouched"
+    );
+    let fit =
+        layout(json!({"layoutPreset": "vertical-camera-only", "verticalCameraFraming": "fit"}));
+    assert_eq!(fit["verticalCameraFraming"], json!("fit"));
+    for junk in [json!("fill"), json!("stretch"), json!(null), json!(1)] {
+        let read = layout(json!({"verticalCameraFraming": junk}));
+        assert!(read.get("verticalCameraFraming").is_none(), "{junk}");
+    }
+    // It reads into the backend's layout: Fit, and Fill when left out.
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(fit).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fit
+    );
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fill
+    );
+}
+
 #[test]
 fn rejects_junk_arrangement_modes_back_to_preset() {
     assert_eq!(

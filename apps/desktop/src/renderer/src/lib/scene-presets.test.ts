@@ -75,6 +75,25 @@ describe('scene presets', () => {
     expect(hidden.sources.cameraOff).toBe(false)
   })
 
+  it('keeps a GPUI-saved vertical camera Fit through a saved scene (portrait camera plan)', () => {
+    const vertical = {
+      ...defaultCaptureConfig.layout,
+      layoutPreset: 'vertical-camera-only' as const
+    }
+    expect(normalizeSceneVisual({ ...visual(), layout: vertical }).layout).not.toHaveProperty(
+      'verticalCameraFraming'
+    )
+    const fit = normalizeSceneVisual({
+      ...visual(),
+      layout: { ...vertical, verticalCameraFraming: 'fit' }
+    })
+    expect(fit.layout.verticalCameraFraming).toBe('fit')
+    const library = hydrateSceneLibrary(
+      JSON.parse(JSON.stringify({ version: 1, scenes: [{ ...saved(), visual: fit }] }))
+    )
+    expect(library.library.scenes[0].visual.layout.verticalCameraFraming).toBe('fit')
+  })
+
   it('defaults legacy visibility to visible without falsely modifying old scenes', () => {
     const legacy = visual()
     const { sourceVisibility: _visibility, ...layout } = legacy.layout

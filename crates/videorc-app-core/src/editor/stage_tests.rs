@@ -1196,6 +1196,37 @@ fn the_layer_fit_and_the_mask_follow_the_layout() {
         ),
         PictureFit::Contain
     );
+    // The vertical camera-only scene's Framing (portrait camera plan,
+    // Slice 2): only its own key contains the camera, never `cameraFit`,
+    // and never in a band.
+    let vertical_camera = |extra: Value| {
+        let mut layout = json!({"layoutPreset": "vertical-camera-only"});
+        layout
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        layer_fit(&camera, &layout)
+    };
+    assert_eq!(vertical_camera(json!({})), PictureFit::Cover);
+    assert_eq!(
+        vertical_camera(json!({"cameraFit": "fit"})),
+        PictureFit::Cover
+    );
+    assert_eq!(
+        vertical_camera(json!({"verticalCameraFraming": "fit"})),
+        PictureFit::Contain
+    );
+    assert_eq!(
+        vertical_camera(json!({"verticalCameraFraming": "fit", "cameraZoom": 150})),
+        PictureFit::Cover
+    );
+    assert_eq!(
+        layer_fit(
+            &camera,
+            &json!({"layoutPreset": "vertical-split", "verticalCameraFraming": "fit"})
+        ),
+        PictureFit::Cover
+    );
     assert_eq!(
         effective_camera_mask_shape(
             &json!({"layoutPreset": "screen-camera", "cameraShape": "circle"})

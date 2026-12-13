@@ -86,10 +86,15 @@ pub mod copy {
     pub const CAMERA_FREEFORM_PLACEMENT: &str =
         "Drag and resize the camera on the stage, or set exact numbers below.";
     pub const CAMERA_ONLY_PLACEMENT: &str = "Camera only fills the frame as a rectangle. Corner, size and shape don't apply; frame yourself under Lens.";
-    pub const VERTICAL_CAMERA_ONLY_PLACEMENT: &str = "The camera fills the whole 9:16 canvas and crops to fit. Corner, size and shape don't apply; frame yourself under Lens.";
+    pub const VERTICAL_CAMERA_ONLY_PLACEMENT: &str = "The camera takes the whole 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
     pub const VERTICAL_STACK_PLACEMENT: &str = "The stacked vertical scenes give the camera and the screen fixed bands of the 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
-    pub const LENS_VERTICAL_CAMERA_ONLY: &str =
-        "The camera always fills the 9:16 canvas and crops. Use zoom and pan to frame yourself.";
+    /// The vertical camera-only scene's Lens, over its Framing (portrait
+    /// camera plan, Slice 2).
+    pub const LENS_VERTICAL_CAMERA_ONLY: &str = "Fill covers the 9:16 canvas and crops what doesn't fit. Fit shows the whole camera picture, with the background above and below.";
+    /// The Framing row's label, which names its control.
+    pub const FRAMING: &str = "Framing";
+    /// The Framing row's options (value, words): Fill first, the default.
+    pub const FRAMINGS: [(&str, &str); 2] = [("fill", "Fill"), ("fit", "Fit")];
     pub const LENS_VERTICAL_STACK: &str =
         "The camera band always fills and crops. Use zoom and pan to frame yourself.";
     /// `CameraLookControls`' reasons.
@@ -252,7 +257,9 @@ pub fn camera_shape_patch(shape: &str) -> Map<String, Value> {
 /// `CAMERA_SETTINGS_DEFAULTS`: placement, frame and lens. Never the layout
 /// preset or the sources, and never the camera's background (plan 258 S5,
 /// #1673): the green or blue screen moved into it, kept per camera, and a
-/// reset that turned a blur off would show the room.
+/// reset that turned a blur off would show the room. The vertical
+/// camera-only scene's Framing is Lens too (portrait camera plan, Slice 2):
+/// Fill, which the normalizer leaves out of the layout.
 pub fn camera_settings_defaults() -> Map<String, Value> {
     let Value::Object(map) = json!({
         "cameraTransformMode": "preset",
@@ -264,6 +271,7 @@ pub fn camera_settings_defaults() -> Map<String, Value> {
         "cameraAspect": "source",
         "cameraMargin": 32,
         "cameraFit": "fill",
+        "verticalCameraFraming": "fill",
         "cameraMirror": false,
         "cameraZoom": 100,
         "cameraOffsetX": 0,
@@ -1503,6 +1511,10 @@ pub struct CameraLensView {
     pub description: Option<&'static str>,
     /// Fill crop (0) or Fit frame (1); `None` where the camera always fills.
     pub fit: Option<usize>,
+    /// The vertical camera-only scene's Framing (`verticalCameraFraming`):
+    /// Fill (0) or Fit (1), an index into `copy::FRAMINGS`; `None` in every
+    /// other scene.
+    pub framing: Option<usize>,
     pub mirror: bool,
     pub zoom: i32,
     pub pan_x: i32,
@@ -2005,6 +2017,8 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
             },
             fit: (!(vertical_stack || vertical_camera_only))
                 .then(|| usize::from(text(layout, "cameraFit") == "fit")),
+            framing: vertical_camera_only
+                .then(|| usize::from(text(layout, "verticalCameraFraming") == "fit")),
             mirror: layout.get("cameraMirror").and_then(Value::as_bool) == Some(true),
             zoom: number(layout, "cameraZoom", 100.0) as i32,
             pan_x: number(layout, "cameraOffsetX", 0.0) as i32,

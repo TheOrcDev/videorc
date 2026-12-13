@@ -296,6 +296,15 @@ export function resolveSavedBackground(
   // this filename inside app-owned roots. Persisted arbitrary paths never survive.
   return { ...style, managedAssetPath: `videorc-asset://background/${encodeURIComponent(name)}` }
 }
+/**
+ * A scene's layout keys that the default layout leaves out while they are at
+ * their default, so the known-keys filter below would drop them: the vertical
+ * camera-only scene's Framing, kept while Fit (portrait camera plan, Slice 2).
+ * Electron sets none of them; it keeps them so a GPUI-saved scene survives.
+ */
+const SCENE_LAYOUT_OPTIONAL_KEYS = [
+  'verticalCameraFraming'
+] as const satisfies readonly (keyof LayoutSettings)[]
 export function normalizeSceneVisual(raw: unknown): SceneVisual {
   if (!raw || typeof raw !== 'object') throw new Error('Invalid visual snapshot')
   const data = raw as SceneVisual
@@ -333,7 +342,7 @@ export function normalizeSceneVisual(raw: unknown): SceneVisual {
       throw new Error('Invalid source label')
   }
   const allowedLayout = Object.fromEntries(
-    Object.keys(defaultCaptureConfig.layout).map((key) => [
+    [...Object.keys(defaultCaptureConfig.layout), ...SCENE_LAYOUT_OPTIONAL_KEYS].map((key) => [
       key,
       data.layout[key as keyof LayoutSettings]
     ])
