@@ -1,5 +1,6 @@
 //! Health projects app-core's verdict, checks and metric groups. Reads are
-//! bounded and refresh on entry/session changes; telemetry stays core-owned.
+//! bounded and refresh on entry/session changes (the compositor's frame
+//! pipeline also every few seconds while shown); telemetry stays core-owned.
 mod actions;
 mod render;
 
@@ -8,13 +9,13 @@ use crate::app::{
     permissions::Permissions,
 };
 use crate::screens::linux_setup;
-use gpui::Context;
+use gpui::{Context, Task};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use videorc_app_core::client::methods::{
     CompositorStatusGet, SessionHealthEventsList, SessionLogsList, SessionsList,
@@ -35,6 +36,10 @@ use videorc_app_core::{
 };
 use videorc_kit::dialog::DialogHandle;
 
+/// How often Health asks for the compositor's frame pipeline while it shows:
+/// the pace the backend's own `compositor.status` keeps at idle.
+const COMPOSITOR_POLL: Duration = Duration::from_secs(2);
+
 pub struct HealthScreen {
     studio: Arc<Studio<BackendClient>>,
     runtime: tokio::runtime::Handle,
@@ -54,6 +59,9 @@ pub struct HealthScreen {
     camera_revision: u64,
     compositor: Option<CompositorFramePipelineStatus>,
     compositor_revision: u64,
+    /// Asks the compositor for its frame pipeline while the page shows
+    /// (`set_active` starts and drops it).
+    compositor_poll: Option<Task<()>>,
     error: Option<String>,
     show_all: bool,
     details: bool,
@@ -113,7 +121,7 @@ impl HealthScreen {
                 // Health receives diagnostics.stats through the Studio telemetry
                 // watch. Only events read directly below also wake this loop.
                 if let Some(event) = &event
-                    && !matches!(event, BackendEvent::CompositorStatus(_) | BackendEvent::HealthEvent(_))
+                    && !matches!(event, BackendEvent::HealthEvent(_))
                     && !crate::app::backend_events::wants(event, &[VIRTUAL_CAMERA_CHANGED, "session.log"])
                 {
                     continue;
@@ -172,10 +180,6 @@ impl HealthScreen {
                     }
                     let mut reread = changed;
                     match event {
-                        Some(BackendEvent::CompositorStatus(status)) => {
-                            this.compositor_revision = this.compositor_revision.wrapping_add(1);
-                            this.compositor = Some(status.frame_pipeline);
-                        }
                         Some(BackendEvent::Untyped { event, payload }) if event == VIRTUAL_CAMERA_CHANGED => {
                             this.camera_revision = this.camera_revision.wrapping_add(1);
                             this.camera_status = serde_json::from_value(payload).ok();
@@ -236,6 +240,7 @@ impl HealthScreen {
             camera_revision: 0,
             compositor: None,
             compositor_revision: 0,
+            compositor_poll: None,
             error: None,
             show_all: false,
             details: false,
@@ -269,7 +274,66 @@ impl HealthScreen {
             self.permissions.recheck();
             self.refresh(cx);
             self.rebuild(cx);
+            self.start_compositor_poll(cx);
+        } else {
+            // Dropping the task stops the questions.
+            self.compositor_poll = None;
         }
+    }
+
+    /// The compositor's frame pipeline (Videorc Camera's pushed and repeated
+    /// frames, its slowest fit), kept current while the page shows. The
+    /// app's socket doesn't hear `compositor.status` (main.rs
+    /// `backend_events` leaves it out: about two a second, ~2.3 KB each, on
+    /// every page), so `refresh` reads it once on entry and this asks again
+    /// every [`COMPOSITOR_POLL`] while the backend is there. Redraws only
+    /// when the counters change.
+    fn start_compositor_poll(&mut self, cx: &mut Context<Self>) {
+        if self.compositor_poll.is_some() {
+            return;
+        }
+        let client = self.studio.backend().clone();
+        let runtime = self.runtime.clone();
+        self.compositor_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(COMPOSITOR_POLL).await;
+                let Ok(asked) = this.update(cx, |this, _| {
+                    this.studio
+                        .is_connected()
+                        .then_some(this.compositor_revision)
+                }) else {
+                    break;
+                };
+                let Some(revision) = asked else {
+                    continue;
+                };
+                let call = client.clone();
+                let Ok(Ok(status)) = runtime
+                    .spawn(async move { call.call::<CompositorStatusGet>(&()).await })
+                    .await
+                else {
+                    continue;
+                };
+                let alive = this.update(cx, |this, cx| {
+                    // A session change (or another read) landed meanwhile:
+                    // its answer stands.
+                    if this.compositor_revision != revision {
+                        return;
+                    }
+                    let pipeline = Some(status.frame_pipeline);
+                    if this.compositor != pipeline {
+                        this.compositor_revision = this.compositor_revision.wrapping_add(1);
+                        this.compositor = pipeline;
+                        if this.active {
+                            this.rebuild(cx);
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
     }
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let next = page_view(

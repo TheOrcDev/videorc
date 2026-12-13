@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
-    KeyDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, WeakEntity, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px,
+    KeyDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, Task, WeakEntity, Window, div,
+    img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use serde::Deserialize;
@@ -18,8 +18,9 @@ use videorc_app_core::assets::{
     BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase,
     LiveBackgroundSettingsPatch, background_import_target, create_imported_asset,
     default_background_style, live_background_still_for, remove_slot_needs_confirm, slot_asset,
-    slot_name,
+    slot_name, wants_live_background_status,
 };
+use videorc_app_core::client::methods::CompositorStatusGet;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::protocol::{Banner, StreamScreen};
 use videorc_app_core::resources::{
@@ -66,6 +67,10 @@ pub type AppStudio = Studio<BackendClient>;
 
 /// Maximum banner name length (`BANNER_NAME_MAX_CHARS` in Electron & backend).
 const BANNER_NAME_MAX_CHARS: usize = 40;
+
+/// How often the Images page asks how the live background draws while it
+/// shows one: the pace the backend's own `compositor.status` keeps at idle.
+const LIVE_STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropEdge {
@@ -189,6 +194,9 @@ pub struct ImagesPanel {
     live_style_open: Option<&'static str>,
     /// The compositor's word on the live background it draws (`liveBackgroundStatus`).
     live_status: Option<videorc_app_core::protocol::LiveBackgroundStatus>,
+    /// Asks the compositor for `live_status` while the page shows
+    /// (`set_active` starts and drops it).
+    live_status_poll: Option<Task<()>>,
     shell: Option<WeakEntity<Shell>>,
     #[cfg(debug_assertions)]
     smoke_scene_banners_seed: Option<videorc_app_core::studio::SmokeSceneBannersParitySeed>,
@@ -204,31 +212,6 @@ impl ImagesPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The compositor says how it draws the live background on the scene
-        // (a still frame and why), for that background's Adjust style.
-        let mut events = studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
-            loop {
-                match events.recv().await {
-                    Ok(videorc_app_core::BackendEvent::CompositorStatus(status)) => {
-                        let live = status.live_background.clone();
-                        let alive = this.update(cx, |panel, cx| {
-                            if panel.live_status != live {
-                                panel.live_status = live;
-                                cx.notify();
-                            }
-                        });
-                        if alive.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => break,
-                }
-            }
-        })
-        .detach();
         let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
@@ -298,6 +281,7 @@ impl ImagesPanel {
             live_style: HashMap::new(),
             live_style_open: None,
             live_status: None,
+            live_status_poll: None,
             shell: None,
             #[cfg(debug_assertions)]
             smoke_scene_banners_seed: initial_smoke_seed.clone(),
@@ -353,6 +337,78 @@ impl ImagesPanel {
 
     pub fn bind_shell(&mut self, shell: WeakEntity<Shell>) {
         self.shell = Some(shell);
+    }
+
+    /// The page opens or closes. Opening reads the banners and takeovers
+    /// again (another page may have changed them) and starts asking how the
+    /// live background draws; closing stops asking and forgets the answer.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            self.refresh(cx);
+            self.start_live_status_poll(cx);
+        } else {
+            // Dropping the task stops the questions.
+            self.live_status_poll = None;
+            if self.live_status.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Whether the page asks the compositor how it draws the live background
+    /// now: the backend is there and the scene's background is a live one.
+    fn live_status_wanted(&self) -> bool {
+        self.studio.is_connected() && wants_live_background_status(self.background_active.as_ref())
+    }
+
+    /// How the compositor draws the live background on the scene (a still
+    /// frame and why), for that background's Adjust style. The app's socket
+    /// doesn't hear `compositor.status` (main.rs `backend_events` leaves it
+    /// out: about two a second, ~2.3 KB each, on every page), so while the
+    /// page shows it asks every [`LIVE_STATUS_POLL`], and only with a live
+    /// background on the scene (`live_status_wanted`). Redraws only when the
+    /// answer changes; it is forgotten while not asked for.
+    fn start_live_status_poll(&mut self, cx: &mut Context<Self>) {
+        if self.live_status_poll.is_some() {
+            return;
+        }
+        let client = self.studio.backend().clone();
+        let runtime = self.runtime.clone();
+        self.live_status_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(wanted) = this.update(cx, |panel, cx| {
+                    let wanted = panel.live_status_wanted();
+                    if !wanted && panel.live_status.take().is_some() {
+                        cx.notify();
+                    }
+                    wanted
+                }) else {
+                    break;
+                };
+                if wanted {
+                    let call = client.clone();
+                    let live = match runtime
+                        .spawn(async move { call.call::<CompositorStatusGet>(&()).await })
+                        .await
+                    {
+                        Ok(Ok(status)) => status.live_background,
+                        _ => None,
+                    };
+                    let alive = this.update(cx, |panel, cx| {
+                        // The scene or the backend may have changed meanwhile.
+                        let live = live.filter(|_| panel.live_status_wanted());
+                        if panel.live_status != live {
+                            panel.live_status = live;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(LIVE_STATUS_POLL).await;
+            }
+        }));
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
