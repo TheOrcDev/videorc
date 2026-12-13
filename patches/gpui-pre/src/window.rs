@@ -1314,6 +1314,15 @@ pub struct Window {
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// The handle Tab or Shift+Tab just focused: the next frame scrolls the
+    /// scroll containers around it just enough to show it, as a browser's
+    /// `scrollIntoView({block: 'nearest'})` does on a focus move.
+    pub(crate) focus_reveal: Option<FocusId>,
+    /// The scroll containers around the element being laid out (innermost
+    /// last): their visible bounds and scroll offsets.
+    pub(crate) scroll_viewports: Vec<(Bounds<Pixels>, Rc<RefCell<Point<Pixels>>>)>,
+    /// A reveal moved a scroll offset this frame: draw once more.
+    focus_revealed: bool,
     /// Incremented every time focus moves. Used to invalidate a
     /// pending keyboard activation state when focus changes.
     pub(crate) focus_generation: u64,
@@ -2504,6 +2513,9 @@ impl Window {
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            focus_reveal: None,
+            scroll_viewports: Vec::new(),
+            focus_revealed: false,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -2809,6 +2821,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
+            self.focus_reveal = Some(handle.id);
             self.focus(&handle, cx)
         }
     }
@@ -2820,8 +2833,31 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
+            self.focus_reveal = Some(handle.id);
             self.focus(&handle, cx)
         }
+    }
+
+    /// Scrolls the scroll containers around `bounds` (window coordinates,
+    /// this frame's offsets applied) just enough to show it: the nearest
+    /// edge, innermost container first, as `scrollIntoView({block:
+    /// 'nearest', inline: 'nearest'})`. An element larger than a container
+    /// on an axis leaves that axis alone. The next frame clamps each offset
+    /// to its container's range and draws the element where it now is.
+    pub(crate) fn reveal_in_scroll_viewports(&mut self, bounds: Bounds<Pixels>) {
+        let mut target = bounds;
+        let mut moved = false;
+        for (viewport, offset) in self.scroll_viewports.iter().rev() {
+            let delta = reveal_delta(*viewport, target);
+            if delta != Point::default() {
+                let mut offset = offset.borrow_mut();
+                offset.x = (offset.x + delta.x).min(px(0.));
+                offset.y = (offset.y + delta.y).min(px(0.));
+                target.origin += delta;
+                moved = true;
+            }
+        }
+        self.focus_revealed |= moved;
     }
 
     /// Accessor for the text system.
@@ -3980,6 +4016,13 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
+            self.refresh();
+        }
+        // A reveal is asked for one frame: a focused element that wasn't laid
+        // out this frame (or sits in no scroll container) isn't revealed later.
+        self.focus_reveal = None;
+        self.scroll_viewports.clear();
+        if mem::take(&mut self.focus_revealed) {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -8501,6 +8544,28 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
+}
+
+/// How far a scroll container's content moves (added to its offset) to
+/// show `target` in `viewport`, both in window coordinates: none when it
+/// shows already, else to the nearest edge. The leading edge wins when the
+/// two disagree, and an axis the target is larger than is left alone.
+pub(crate) fn reveal_delta(viewport: Bounds<Pixels>, target: Bounds<Pixels>) -> Point<Pixels> {
+    fn axis(view_start: Pixels, view_end: Pixels, start: Pixels, end: Pixels) -> Pixels {
+        if end - start > view_end - view_start {
+            px(0.)
+        } else if start < view_start {
+            view_start - start
+        } else if end > view_end {
+            view_end - end
+        } else {
+            px(0.)
+        }
+    }
+    point(
+        axis(viewport.left(), viewport.right(), target.left(), target.right()),
+        axis(viewport.top(), viewport.bottom(), target.top(), target.bottom()),
+    )
 }
 
 #[cfg(test)]

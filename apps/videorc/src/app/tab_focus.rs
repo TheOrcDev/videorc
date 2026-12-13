@@ -410,6 +410,99 @@ mod tests {
         }
     }
 
+    /// #3063: Tab and Shift-Tab scroll the newly focused control into view,
+    /// as a browser does on a focus move (GPUI's `Window::focus_reveal`,
+    /// patched in `patches/gpui-pre`), so focus never disappears below the
+    /// fold of a long page.
+    mod reveal {
+        use gpui::{
+            Context, FocusHandle, IntoElement, Render, ScrollHandle, Subscription, TestAppContext,
+            Window, div, prelude::*, px,
+        };
+
+        use crate::app::tab_focus::{self, TabRoot as _};
+
+        /// A 50 px tall page that scrolls, holding ten 20 px tab stops.
+        struct LongPage {
+            scroll: ScrollHandle,
+            stops: Vec<FocusHandle>,
+            _tab_focus: Subscription,
+        }
+
+        impl Render for LongPage {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().tab_root(cx).child(
+                    div()
+                        .id("page")
+                        .flex()
+                        .flex_col()
+                        .h(px(50.))
+                        .w(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(self.stops.iter().enumerate().map(|(index, stop)| {
+                            div()
+                                .id(index)
+                                .flex_none()
+                                .h(px(20.))
+                                .w_full()
+                                .track_focus(stop)
+                        })),
+                )
+            }
+        }
+
+        #[gpui::test]
+        fn tab_scrolls_the_focused_control_into_view(cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                videorc_kit::init(cx);
+                tab_focus::init(cx);
+            });
+            let scroll = ScrollHandle::new();
+            let (view, window) = cx.add_window_view({
+                let scroll = scroll.clone();
+                move |window, cx| LongPage {
+                    scroll,
+                    stops: (0..10).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+                    _tab_focus: tab_focus::install(window, cx),
+                }
+            });
+            window.run_until_parked();
+            let press = |window: &mut gpui::VisualTestContext, keys: &str| {
+                window.simulate_keystrokes(keys);
+                window.run_until_parked();
+            };
+            let focused = |window: &mut gpui::VisualTestContext, index: usize| {
+                window.update(|window, cx| view.read(cx).stops[index].is_focused(window))
+            };
+
+            // Five Tabs: the fifth stop (80 to 100 px) in the 50 px page. Its
+            // bottom edge comes up to the page's.
+            press(window, "tab tab tab tab tab");
+            assert!(focused(window, 4));
+            assert_eq!(scroll.offset().y, px(-50.));
+
+            // One Shift-Tab: the fourth is in view already, nothing moves.
+            press(window, "shift-tab");
+            assert!(focused(window, 3));
+            assert_eq!(scroll.offset().y, px(-50.));
+
+            // Back to the first: the page is at its top again.
+            press(window, "shift-tab shift-tab shift-tab");
+            assert!(focused(window, 0));
+            assert_eq!(scroll.offset().y, px(0.));
+
+            // Focus that didn't come from Tab (a click, a page's own focus)
+            // leaves the scroll alone, as before.
+            window.update(|window, cx| {
+                let last = view.read(cx).stops[9].clone();
+                window.focus(&last, cx);
+            });
+            window.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.));
+        }
+    }
+
     #[test]
     fn tab_still_moves_the_focus_outside_a_text_input() {
         let keymap = keymap_with_input_indent();

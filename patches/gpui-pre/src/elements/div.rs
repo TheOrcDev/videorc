@@ -2469,6 +2469,12 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            // Tab or Shift+Tab just focused this element: bring it into view in
+            // the scroll containers around it (see `Window::focus_reveal`).
+            if window.focus_reveal == Some(focus_handle.id) && focus_handle.is_focused(window) {
+                window.focus_reveal = None;
+                window.reveal_in_scroll_viewports(bounds);
+            }
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -2548,9 +2554,18 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
+                            // A scroll container: its children may ask it to
+                            // reveal a newly focused element.
+                            let viewport = self.scroll_offset.clone();
+                            if let Some(offset) = viewport.clone() {
+                                window.scroll_viewports.push((bounds, offset));
+                            }
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            if viewport.is_some() {
+                                window.scroll_viewports.pop();
+                            }
                             (result, element_state)
                         },
                     )
