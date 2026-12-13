@@ -349,6 +349,11 @@ share picker are opened and cancelled. No sound plays: the join chime rings only
 - **Still unticked**: P388 ("Listen to the program" is enabled only while the room sends the program's audio, and no
   seed does: the run proves the disabled button), P376 (its words name macOS System Settings) and P389 (Videorc
   Camera).
+- **P388, later (2026-12-13)**: the debug seed's new `program-audio` kind is the open room with the runner's return
+  sending picture and sound, so "Listen to the program" is enabled (Tab reaches it). Pressing it turns it into "Mute
+  the program" with the speaker icon, and Mute turns it back (`ss-program-audio`, `ss-program-listening`). No room is
+  connected, so nothing plays: the proof is the control, not the sound. Ticked. Finding: a tooltip open on the button
+  keeps the words it opened with after the press (the dark shot still reads "Listen to the program").
 
 ## Windows First run (2026-12-09, #2786)
 
@@ -1551,7 +1556,7 @@ Escape closes it.
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,434 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,431 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -2071,7 +2076,7 @@ until the runtime, visual and accessibility checks above can run.
 | P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [x] | [x] |
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [x] | [x] |
 | P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [x] | [x] |
-| P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [ ] | [x] |
+| P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [x] | [x] |
 | P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(dev builds only: Electron offers it only when `roomProgramCameraEnabled()` holds, i.e. `ROOM_PROGRAM_CAMERA_PRODUCTION_ENABLED` (false, pinned by `shared/room-program-camera.test.ts:52`) or an unpackaged build with `VIDEORC_ROOM_PROGRAM_CAMERA=1`; GPUI keeps the same gate in `guests/program_camera.rs`)* | `renderer/components/studio/show-stage.tsx:1043` | dev | dev | dev |
 | P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [x] | [x] |
 | P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [x] | [x] | [x] |
@@ -2369,7 +2374,7 @@ until the runtime, visual and accessibility checks above can run.
 | P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [x] | [x] | [x] |
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [x] | [x] |
 | P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [x] | [x] |
-| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | deferred |
+| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet. Windows: deferred by R3 too, for the same reason)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | deferred | deferred |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [x] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [x] | [x] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [x] | [x] | [x] |
@@ -3488,7 +3493,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1379 | Tabs "General", "Permissions", "Shortcuts", "Remote", "About" | Settings sections. Refreshes on window focus | `renderer/components/tabs/settings-tab.tsx:43` | [x] | [x] | [x] |
 | P1380 | "Appearance" → "Theme" (Light / Dark / System) | Sets the color theme *(all ("Mac"/"PC" wording via platformCopy))* | `renderer/components/settings/general-settings.tsx:77` | [x] | [x] | [x] |
 | P1382 | "Animate scene changes" → Scene | Link to the Scene page | `renderer/components/settings/general-settings.tsx:102` | [x] | [x] | [x] |
-| P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* | `renderer/components/settings/general-settings.tsx:107` | n/a | [ ] | n/a |
+| P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* *(Windows: n/a by design, Electron's status reports Chromium falling back to software drawing after GPU process crashes; GPUI draws with its own DirectX renderer and has no such fallback or GPU process to retry)* | `renderer/components/settings/general-settings.tsx:107` | n/a | n/a | n/a |
 | P1384 | "Chat" → "Show 7TV emotes in chat" switch | Shows 7TV emotes | `renderer/components/settings/seventv-emotes-field.tsx:97` | [x] | [x] | [x] |
 | P1385 | "GIFs in Twitch chat" (Animated / Still / Off) | How Twitch GIFs render | `renderer/components/settings/seventv-emotes-field.tsx:133` | [x] | [x] | [x] |
 | P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [x] | [x] |
@@ -3716,7 +3721,7 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [x] | [x] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
 | P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [x] |
-| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron)* | `main/index.ts:17089` | n/a | [ ] | deferred |
+| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron. Windows: deferred by R3 too, the GPUI app has no page host and its Import HTML… is off)* | `main/index.ts:17089` | n/a | deferred | deferred |
 | P1525 | Linux password store | Forces libsecret on desktops Chromium doesn't recognize *(Linux only)* | `main/linux-password-store.ts:1` | n/a | n/a | [x] |
 
 **P1523 on GPUI: no renderer process** (coordinator, 2026-11-28). Electron's
