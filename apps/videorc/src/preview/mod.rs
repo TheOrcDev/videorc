@@ -1340,7 +1340,13 @@ impl Preview {
                 .size_full(),
             );
         }
-        if let Some(words) = preview.docked_words() {
+        let words = preview.docked_words();
+        // A parity seed that holds the stage's words keeps them in view: the
+        // running element's picture would otherwise cover them (debug only;
+        // a release build has no seed).
+        #[cfg(not(target_os = "macos"))]
+        let seed_shows_words = words.is_some() && parity_seed() != ParitySeed::default();
+        if let Some(words) = words {
             slot = slot.child(words_card(words));
         }
         // Windows, and Linux's CPU route: the image over the words, so they
@@ -1349,6 +1355,7 @@ impl Preview {
         #[cfg(not(target_os = "macos"))]
         if preview.mode == WindowMode::Docked
             && !preview.closed
+            && !seed_shows_words
             && let Some(native) = preview.cpu_native()
         {
             slot = slot.child(native.image.clone());

@@ -480,12 +480,13 @@ state shows it here, opens it with the Preview shortcut or in its own window, or
 
 The same file, grown by 10 states, ran with `pnpm proof:parity --mitm --keywalk`: PASS 29/29 rows over 16 states, then
 P133 (two more states) and P146 passed in a rerun of their states (`--only ps-permission-fix,ps-permission-fix-opens,ps-failed`).
-8 more lines are ticked on Windows: P133–P135, P137, P138, P141, P145 and P146; with their reasons in the row, P136,
-P142 and P144 are n/a. Windows' Preview lines (P124–P147) are now all settled.
+7 more lines are ticked on Windows: P133–P135, P137, P138, P145 and P146; with their reasons in the row, P136, P142
+and P144 are n/a. Of Windows' Preview lines (P124–P147) only P141 is left (below).
 
 The states a healthy Preview passes through too fast or never reaches are held with the debug `preview-parity-seed`
-(phase, native path, the grant it waits for). It holds only what the stage reads: the element keeps running, so the
-docked video keeps painting over the slot's words (they are in the tree), and every state lets go before it closes.
+(phase, native path, the grant it waits for). It holds only what the stage reads: the element keeps running, and while
+the seed holds the slot's words the docked picture is left out so they show (debug only). Every state lets go before
+it closes.
 
 - **P133**: the camera grant is refused with the debug grant override (`os-integration-2-parity-seed`
   `permissionsOverride`), opened URLs are captured, and "Open Windows Settings…" (Tab reaches it) opens
@@ -496,8 +497,14 @@ docked video keeps painting over the slot's words (they are in the tree), and ev
   canvas's aspect (720×405 for an 862×485 canvas).
 - **P135**: the startup card at step 1–3 of 3; with a screen that isn't there (`studio-capture-configure`, "Missing
   Monitor") it says the source hasn't sent a picture and its Open Sources moves focus to the Sources heading.
-- **P137, P141, P145**: the first-frame wait in its own window, Opening, Failed, Needs permission and no native
-  surface's "Open preview". P138 is a pushed `performance.check.completed` that says a check runs.
+- **P137**: the first-frame wait shows in its own window's card. Docked, Electron shows the startup card instead
+  (`dockedStageShowsStartup` is true for every normal-tone state but closing, `preview-stage.tsx:428`), so its docked
+  "Waiting for the first frame…" (`dockedSupervisorDisplay`, `:437`) never reaches the screen; GPUI's docked slot
+  shows the same card (P135).
+- **P141, left open**: Opening, Failed and Needs permission pass, but the GPUI app has no "Closing preview…" (its
+  Preview closes at once) and no "Preview is recovering" (Electron's permission-required state with the grant
+  already given or a device issue, `preview-stage.tsx:725-738`).
+- **P145**: no native surface's "Open preview". P138 is a pushed `performance.check.completed` that says a check runs.
 - **P146**: a failed Preview's "Retry preview" is in the dock row on Windows (Tab reaches it); Electron's card
   (`preview-stage.tsx:660`) offers the same.
 - **n/a on Windows**: P136 (the docked video is painted inside the main window, so nothing places, hides or uncovers
@@ -1754,7 +1761,7 @@ until the runtime, visual and accessibility checks above can run.
 | P138 | Checking spinner label | Preview holds picture while performance check runs | `renderer/components/preview-stage.tsx:397` | [x] | [x] | [x] |
 | P139 | "Pop out" | Moves docked Preview to its own window | `renderer/components/preview-stage.tsx:412` | [x] | [x] | [x] |
 | P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [x] | [x] |
-| P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [x] | [x] |
+| P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [x] |
 | P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* *(Windows: n/a, Windows' normal preview path is the CPU one, so there is no slower path to warn about)* | `renderer/components/preview-stage.tsx:818` | [x] | n/a | n/a |
 | P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
 | P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* *(Windows: n/a, Windows has no fast native surface to turn off; its normal path is the CPU one)* | `renderer/components/preview-stage.tsx:253` | [x] | n/a | n/a |

@@ -116,6 +116,8 @@ const state = (id, steps, close = SHUT, fin = SHUT) => ({
   close,
   finally: fin
 })
+// P133's fix is a macOS and Windows button: Linux has no system access rows, so no fix to offer.
+const GRANT_PLATFORMS = ['darwin', 'win32']
 
 export const SCENARIOS = [
   // P124-P126: closed.
@@ -167,24 +169,30 @@ export const SCENARIOS = [
     HELD_SHUT
   ),
   // P133: the fix for the refused camera, and what it opens.
-  state(
-    'ps-permission-fix',
-    [SHOW_HERE, CAMERA_REFUSED, hold({ phase: 'starting', permission: 'camera' })],
-    REFUSED_SHUT,
-    REFUSED_SHUT
-  ),
-  state(
-    'ps-permission-fix-opens',
-    [
-      SHOW_HERE,
-      CAMERA_REFUSED,
-      hold({ phase: 'starting', permission: 'camera' }),
-      { click: { name: FIX_LABEL, role: 'button' }, wait: 1200 },
-      FIX_OPENED_CAMERA_PAGE
-    ],
-    REFUSED_SHUT,
-    REFUSED_SHUT
-  ),
+  {
+    ...state(
+      'ps-permission-fix',
+      [SHOW_HERE, CAMERA_REFUSED, hold({ phase: 'starting', permission: 'camera' })],
+      REFUSED_SHUT,
+      REFUSED_SHUT
+    ),
+    platforms: GRANT_PLATFORMS
+  },
+  {
+    ...state(
+      'ps-permission-fix-opens',
+      [
+        SHOW_HERE,
+        CAMERA_REFUSED,
+        hold({ phase: 'starting', permission: 'camera' }),
+        { click: { name: FIX_LABEL, role: 'button' }, wait: 1200 },
+        FIX_OPENED_CAMERA_PAGE
+      ],
+      REFUSED_SHUT,
+      REFUSED_SHUT
+    ),
+    platforms: GRANT_PLATFORMS
+  },
   // P145: closed, with no native surface: Open preview.
   state('ps-no-surface', [hold({ native: false })], [LET_GO], [LET_GO]),
   // P138: docked while the performance check runs.
@@ -282,7 +290,8 @@ export const ROWS = [
     '"Open Windows Settings…" (camera refused)',
     ['ps-permission-fix'],
     '^Open (Windows|System) Settings…$',
-    'button'
+    'button',
+    { platforms: GRANT_PLATFORMS }
   ),
   control('P146', '"Retry preview"', ['ps-failed'], '^Retry preview$', 'button'),
   control('P145', '"Open preview"', ['ps-no-surface'], '^Open preview', 'button'),
