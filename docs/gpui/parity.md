@@ -1540,6 +1540,10 @@ installed over the Electron Alpha).
   multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
 - **W05** (open: Chinese still to run): the Microsoft Japanese IME works in Notes (a `Textarea`), the Stream
   Manager's chat composer and Library search: the composition shows underlined, Space converts, Enter commits.
+- **W08** (open on [#3063](https://github.com/TheOrcDev/videorc/issues/3063) only): the page keys (Ctrl+1 to Ctrl+0,
+  Ctrl+,), Ctrl+K, Ctrl+P, Ctrl+Shift+N and Ctrl+Shift+J do what the app shows; with another app in front, Ctrl+Alt+H
+  frosts and shows the screen again and Ctrl+Alt+Shift+1 and 2 switch to the first and second saved scene, and the app
+  in front doesn't react. Tab order follows the screen, except that focus below the fold isn't scrolled into view.
 - **W13** (open, [#3064](https://github.com/TheOrcDev/videorc/pull/3064)): first install (over the Electron Alpha,
   file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
   mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
