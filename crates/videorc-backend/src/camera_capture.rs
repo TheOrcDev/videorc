@@ -73,9 +73,13 @@ pub fn arm_camera_step_down(camera_id: &str) -> bool {
     let Some((width, height)) = state.negotiated else {
         return false;
     };
-    // A portrait 1080x1920 mode is as light as a landscape 1080p one.
-    let (ceiling_width, ceiling_height) = orient_like(CAMERA_STEP_DOWN_CEILING, (width, height));
-    if width <= ceiling_width && height <= ceiling_height {
+    // The ceiling caps the capture's long side (`apply_camera_step_down_ceiling`
+    // and the strict pick under it), so only a mode whose long side is above
+    // the ceiling's has a tier to step down to. A portrait 1080x1920 mode or
+    // a 4:3 1920x1440 one would be picked again: arming for it would only
+    // restart the camera into the same format.
+    let (ceiling_width, ceiling_height) = CAMERA_STEP_DOWN_CEILING;
+    if width.max(height) <= ceiling_width.max(ceiling_height) {
         return false;
     }
     state.ceiling = Some(CAMERA_STEP_DOWN_CEILING);
@@ -141,6 +145,37 @@ pub fn camera_mode_usable_pixels(canvas: (u32, u32), mode_width: u32, mode_heigh
         (width, width * canvas_height / canvas_width)
     };
     (usable_width * usable_height).min(canvas_width * canvas_height)
+}
+
+/// Whether a mode is bigger than the canvas's long side: it is captured
+/// scaled down (`camera_capture_box`), so the camera, the wire and the decoder
+/// carry pixels the capture throws away.
+pub fn camera_mode_is_oversized(canvas: (u32, u32), mode_width: u32, mode_height: u32) -> bool {
+    mode_width.max(mode_height) > canvas.0.max(canvas.1)
+}
+
+/// Whether oversized modes must give way to the modes within the canvas's
+/// long side: some mode within it already reaches that long side, so the
+/// camera can give the capture box its full long side natively. A 1080p
+/// camera on a 1080x1920 canvas reaches it, so a 4:3 2592x1944, 4032x3024 or
+/// 2160x3840 mode (more 9:16 picture once scaled down, but a 5-12 MP sensor
+/// mode, wire and decode) never beats it. On a small canvas whose modes all
+/// fall short (a 1280x720 canvas with only 640x360 below it) the smallest
+/// covering oversized mode still wins.
+///
+/// `strict` (an armed step-down ceiling) makes oversized modes give way to
+/// any mode within the long side, so the step-down never re-picks the
+/// format it stepped down from.
+pub fn camera_oversized_modes_give_way(
+    canvas: (u32, u32),
+    modes: impl IntoIterator<Item = (u32, u32)>,
+    strict: bool,
+) -> bool {
+    let cap = canvas.0.max(canvas.1);
+    modes.into_iter().any(|(width, height)| {
+        let long = width.max(height);
+        long > 0 && if strict { long <= cap } else { long == cap }
+    })
 }
 
 /// Clear an armed ceiling (a future explicit quality setting or camera swap).
@@ -330,12 +365,46 @@ pub fn camera_permission_status(permission: NativeCameraPermission) -> DeviceSta
     }
 }
 
+/// The pick with no step-down ceiling (the device list's shortfall note; the
+/// camera start goes through `choose_camera_format_under_ceiling`).
 #[cfg(any(target_os = "macos", test))]
 pub fn choose_camera_format(
     formats: &[CameraFormatSummary],
     target_width: u32,
     target_height: u32,
     target_fps: u32,
+) -> Option<CameraFormatChoice> {
+    choose_camera_format_with(formats, target_width, target_height, target_fps, false)
+}
+
+/// The macOS pick for a capture box, under an armed step-down ceiling when
+/// there is one: the box is clamped to the ceiling, oriented like the box
+/// (`apply_camera_step_down_ceiling`), and the pick is strict, so a mode
+/// above the ceiling's long side never comes back while one within it
+/// exists. Returns the pick and the box it was made for.
+#[cfg(any(target_os = "macos", test))]
+pub fn choose_camera_format_under_ceiling(
+    formats: &[CameraFormatSummary],
+    target: (u32, u32),
+    target_fps: u32,
+    ceiling: Option<(u32, u32)>,
+) -> Option<(CameraFormatChoice, (u32, u32))> {
+    let target = match ceiling {
+        Some(ceiling) => apply_camera_step_down_ceiling(target, ceiling),
+        None => target,
+    };
+    let choice =
+        choose_camera_format_with(formats, target.0, target.1, target_fps, ceiling.is_some())?;
+    Some((choice, target))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn choose_camera_format_with(
+    formats: &[CameraFormatSummary],
+    target_width: u32,
+    target_height: u32,
+    target_fps: u32,
+    strict: bool,
 ) -> Option<CameraFormatChoice> {
     let target_fps = f64::from(target_fps);
     let supports_target = |format: &&CameraFormatSummary| {
@@ -357,7 +426,24 @@ pub fn choose_camera_format(
         .iter()
         .filter(|format| format_supports_fps(format, target_fps))
         .collect::<Vec<_>>();
-    // The rule every platform shares, among the fps-capable formats: the most
+    let mut candidates = if fps_capable.is_empty() {
+        formats.iter().collect::<Vec<_>>()
+    } else {
+        fps_capable
+    };
+    // A mode within the canvas's long side that reaches it beats any bigger
+    // mode (`camera_oversized_modes_give_way`).
+    if camera_oversized_modes_give_way(
+        canvas,
+        candidates
+            .iter()
+            .map(|format| (format.width, format.height)),
+        strict,
+    ) {
+        candidates.retain(|format| !camera_mode_is_oversized(canvas, format.width, format.height));
+    }
+    // The rule every platform shares, among the fps-capable formats (all of
+    // them when none reaches the rate): the most
     // canvas-shaped picture once the mode is captured
     // (`camera_mode_usable_pixels`). For a 2560x1440 canvas a square
     // 1552x1552 mode only yields 1552x873 of 16:9 picture, while the native
@@ -386,11 +472,7 @@ pub fn choose_camera_format(
             format.max_fps.round().max(0.0) as u64,
         )
     };
-    let selected = fps_capable
-        .iter()
-        .copied()
-        .max_by_key(rank)
-        .or_else(|| formats.iter().max_by_key(rank))?;
+    let selected = candidates.into_iter().max_by_key(rank)?;
 
     Some(CameraFormatChoice {
         format: selected.clone(),
@@ -1761,6 +1843,108 @@ mod tests {
         super::record_negotiated_camera_format(id, 2160, 3840);
         assert!(super::arm_camera_step_down(id));
         super::clear_camera_step_down(id);
+    }
+
+    #[test]
+    fn the_step_down_never_arms_when_the_ceiling_changes_nothing() {
+        // 1920x1440 on a 1080x1920 canvas: under the 1080x1920 ceiling the
+        // same mode would be picked again, so arming would only restart it.
+        let id = "camera:avfoundation-native:test-no-op-step-down";
+        super::clear_camera_step_down(id);
+        super::record_negotiated_camera_format(id, 1920, 1440);
+        assert!(!super::arm_camera_step_down(id));
+        let (choice, target) = super::choose_camera_format_under_ceiling(
+            &formats_at_30(&[(1920, 1080), (1920, 1440)]),
+            (1080, 1920),
+            30,
+            Some(super::CAMERA_STEP_DOWN_CEILING),
+        )
+        .unwrap();
+        assert_eq!(target, (1080, 1920));
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1440));
+        // A 12 MP 4:3 mode has a tier below it.
+        super::record_negotiated_camera_format(id, 4032, 3024);
+        assert!(super::arm_camera_step_down(id));
+        super::clear_camera_step_down(id);
+    }
+
+    #[test]
+    fn a_vertical_canvas_never_takes_an_oversized_4_3_mode_over_1080p() {
+        // Neon on #3071: capped to 1920x1440 these give more 9:16 picture
+        // than 1920x1080, but they open a 5-12 MP sensor mode for it.
+        for big in [(2592, 1944), (3840, 2880), (4032, 3024)] {
+            let formats = formats_at_30(&[(1920, 1080), big]);
+            let choice = choose_camera_format(&formats, 1080, 1920, 30).unwrap();
+            assert_eq!(
+                (choice.format.width, choice.format.height),
+                (1920, 1080),
+                "{big:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vertical_canvas_keeps_1920x1440_over_portrait_4k_and_square_modes() {
+        for big in [(2160, 3840), (2160, 2160)] {
+            let formats = formats_at_30(&[(1920, 1440), big]);
+            let choice = choose_camera_format(&formats, 1080, 1920, 30).unwrap();
+            assert_eq!(
+                (choice.format.width, choice.format.height),
+                (1920, 1440),
+                "{big:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_canvas_still_takes_the_smallest_covering_oversized_mode() {
+        // Nothing within 1280 reaches it, so the smallest covering mode wins
+        // (and 4K is not picked over it).
+        let formats = formats_at_30(&[(640, 360), (3840, 2160), (1920, 1080)]);
+        let choice = choose_camera_format(&formats, 1280, 720, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1080));
+        // 720p is all a 1080p canvas has within its long side: the covering
+        // 4K mode still wins on macOS, as on main (the step-down guards it).
+        let formats = formats_at_30(&[(1280, 720), (3840, 2160)]);
+        let choice = choose_camera_format(&formats, 1920, 1080, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (3840, 2160));
+    }
+
+    #[test]
+    fn the_step_down_never_repicks_an_oversized_mode() {
+        // Neon on #3071: under the ceiling a 1080x1920 box with only 720p
+        // within it would otherwise take the 12 MP mode again.
+        let formats = formats_at_30(&[(1280, 720), (4032, 3024)]);
+        let (choice, target) = super::choose_camera_format_under_ceiling(
+            &formats,
+            (2160, 3840),
+            30,
+            Some(super::CAMERA_STEP_DOWN_CEILING),
+        )
+        .unwrap();
+        assert_eq!(target, (1080, 1920));
+        assert_eq!((choice.format.width, choice.format.height), (1280, 720));
+        // Without a ceiling the 4K-class canvas takes the big mode.
+        let (choice, target) =
+            super::choose_camera_format_under_ceiling(&formats, (2160, 3840), 30, None).unwrap();
+        assert_eq!(target, (2160, 3840));
+        assert_eq!((choice.format.width, choice.format.height), (4032, 3024));
+        // The Cam Link under its ceiling: 1080p60, never 4K again.
+        let (choice, _) = super::choose_camera_format_under_ceiling(
+            &cam_link_4k_formats(),
+            (3840, 2160),
+            60,
+            Some(super::CAMERA_STEP_DOWN_CEILING),
+        )
+        .unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1920, 1080));
+    }
+
+    #[test]
+    fn portrait_only_modes_on_a_landscape_canvas_keep_the_most_16_9_picture() {
+        let formats = formats_at_30(&[(720, 1280), (1080, 1920)]);
+        let choice = choose_camera_format(&formats, 1920, 1080, 30).unwrap();
+        assert_eq!((choice.format.width, choice.format.height), (1080, 1920));
     }
 
     #[test]

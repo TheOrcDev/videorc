@@ -4917,9 +4917,10 @@ impl SelectedCameraSource {
 /// frame, but a preset switch never restarts the camera, so a camera started
 /// under Screen + Camera kept piping ~540x304 after a switch to camera-only
 /// and the compositor stretched it to the canvas (a custom inset enlarged by
-/// hand did the same). Each attempt still pipes its mode's native size fitted
-/// into this box (`windows_camera_attempt_output_dimensions`), and the
-/// compositor fits that frame into whatever box the scene gives it.
+/// hand did the same). Each attempt pipes its mode's native shape, its long
+/// side capped at this box's long side
+/// (`windows_camera_attempt_output_dimensions`), and the compositor fits that
+/// frame into whatever box the scene gives it.
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_preview_output_dimensions(config: &NativeCameraPreviewConfig) -> (u32, u32) {
     camera_capture_target_dimensions(&config.layout, &config.video)
@@ -5173,6 +5174,13 @@ fn windows_camera_preview_ffmpeg_args_for(
         // A plain scale pins every frame to the pipe's size on its own, and
         // skips `pad`'s copy (8 points of a core at 1080p30).
         filters.push(format!("scale={width}:{height}{color}"));
+    } else if pipe == WindowsCameraPipeFormat::Bgra {
+        // An odd-width box (the BGRA pipe's only case): convert before the
+        // pad, as Linux does, since a 4:2:x picture cannot pad to an odd
+        // width.
+        filters.push(format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,format=bgra,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        ));
     } else {
         filters.push(format!(
             "scale={width}:{height}:force_original_aspect_ratio=decrease{color},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
@@ -5233,6 +5241,11 @@ fn sort_windows_camera_capture_modes(
     width: u32,
     height: u32,
 ) -> Vec<(u32, u32)> {
+    // The modes are landscape camera sizes, and the capture keeps the
+    // camera's shape (`camera_capture::camera_capture_box`), so a portrait
+    // target ranks them as its landscape twin: 1920x1080 first on 1080x1920,
+    // not 160x120.
+    let (width, height) = crate::camera_capture::orient_like((width, height), (16, 9));
     let target_width = u64::from(width.max(1));
     let target_height = u64::from(height.max(1));
     let target_pixels = target_width.saturating_mul(target_height);
@@ -5241,9 +5254,14 @@ fn sort_windows_camera_capture_modes(
         let mode_height = u64::from(mode_height);
         let mode_pixels = mode_width.saturating_mul(mode_height);
         let undersized = u8::from(mode_width < target_width || mode_height < target_height);
+        // |mode aspect - target aspect| relative to the target's, in parts
+        // per million: unnormalised, the difference of cross products grows
+        // with the mode's size and ranked tiny modes first.
         let aspect_error = mode_width
             .saturating_mul(target_height)
-            .abs_diff(target_width.saturating_mul(mode_height));
+            .abs_diff(target_width.saturating_mul(mode_height))
+            .saturating_mul(1_000_000)
+            / mode_height.max(1).saturating_mul(target_width);
         (
             undersized,
             aspect_error,
@@ -5483,8 +5501,10 @@ fn parse_dshow_advertised_video_modes(stderr: &str) -> DshowAdvertisedVideoModes
 /// at `fps` (issue #1271).
 ///
 /// - A mode that reaches the target rate beats one that does not.
-/// - Among modes that reach it: the most usable picture for the target's
-///   shape, then the fewest pixels (a mode that just covers the target beats
+/// - Among modes that reach it: a mode bigger than the target's long side
+///   goes last when a mode within it reaches it (a 1080p mode beats a 4:3
+///   4032x3024 one on a 1080x1920 target), then the most usable picture for
+///   the target's shape, then the fewest pixels (a mode that just covers the target beats
 ///   a bigger one), then MJPEG before raw (the start ladder's long-standing
 ///   order), then the camera's own listing order.
 /// - When no mode reaches the target rate, the fastest wins, then the most
@@ -5506,12 +5526,39 @@ fn rank_windows_camera_modes(
         .filter(|mode| !matches!(mode.format, DshowModeFormat::OtherCodec(_)))
         .cloned()
         .collect::<Vec<_>>();
+    let canvas = (width, height);
+    // Within each rate group, a mode bigger than the canvas's long side goes
+    // after the modes within it when one of those reaches it
+    // (`camera_capture::camera_oversized_modes_give_way`).
+    let gives_way = |reaches: bool| {
+        crate::camera_capture::camera_oversized_modes_give_way(
+            canvas,
+            modes
+                .iter()
+                .filter(|mode| mode.sustains(fps) == reaches)
+                .map(|mode| (mode.width, mode.height)),
+            false,
+        )
+    };
+    let (reaching_give_way, others_give_way) = (gives_way(true), gives_way(false));
+    let demoted = |mode: &DshowVideoMode| {
+        let group_gives_way = if mode.sustains(fps) {
+            reaching_give_way
+        } else {
+            others_give_way
+        };
+        group_gives_way
+            && crate::camera_capture::camera_mode_is_oversized(canvas, mode.width, mode.height)
+    };
     modes.sort_by(|a, b| {
         let (a_reaches, b_reaches) = (a.sustains(fps), b.sustains(fps));
         b_reaches.cmp(&a_reaches).then_with(|| {
-            let by_picture = b
-                .usable_pixels(width, height)
-                .cmp(&a.usable_pixels(width, height))
+            let by_picture = demoted(a)
+                .cmp(&demoted(b))
+                .then_with(|| {
+                    b.usable_pixels(width, height)
+                        .cmp(&a.usable_pixels(width, height))
+                })
                 .then_with(|| a.pixels().cmp(&b.pixels()));
             let by_format = || {
                 let raw = |mode: &DshowVideoMode| u8::from(mode.format != DshowModeFormat::Mjpeg);
@@ -8378,9 +8425,7 @@ mod macos {
     use std::slice;
 
     use super::*;
-    use crate::camera_capture::{
-        CameraFormatSummary, NativeCameraPermission, choose_camera_format,
-    };
+    use crate::camera_capture::{CameraFormatSummary, NativeCameraPermission};
     use dispatch2::DispatchQueue;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, ProtocolObject};
@@ -8855,18 +8900,18 @@ mod macos {
             .iter()
             .map(|(summary, _)| summary.clone())
             .collect::<Vec<_>>();
-        let (mut target_width, mut target_height) = camera_capture_target_dimensions(layout, video);
         // An armed adaptive ceiling (Cam Link-class USB bandwidth shortfall)
         // caps the requested capture box; the chooser then prefers the
         // highest format inside it (1080p60 on the Cam Link 4K). The ceiling
-        // is oriented like the box, so a portrait canvas clamps to 1080x1920.
-        if let Some(ceiling) = crate::camera_capture::camera_format_ceiling(camera_id) {
-            (target_width, target_height) = crate::camera_capture::apply_camera_step_down_ceiling(
-                (target_width, target_height),
-                ceiling,
-            );
-        }
-        let choice = choose_camera_format(&summaries, target_width, target_height, video.fps)?;
+        // is oriented like the box, so a portrait canvas clamps to 1080x1920,
+        // and the pick under it never returns to a mode above it.
+        let (choice, (target_width, target_height)) =
+            crate::camera_capture::choose_camera_format_under_ceiling(
+                &summaries,
+                camera_capture_target_dimensions(layout, video),
+                video.fps,
+                crate::camera_capture::camera_format_ceiling(camera_id),
+            )?;
         let selected_entry = entries
             .into_iter()
             .find(|(summary, _)| *summary == choice.format)?;
@@ -13125,6 +13170,119 @@ mod tests {
                 (1920, 1080)
             );
         }
+    }
+
+    fn mjpeg_modes(sizes: &[(u32, u32)]) -> DshowAdvertisedVideoModes {
+        DshowAdvertisedVideoModes {
+            modes: sizes
+                .iter()
+                .map(|&(width, height)| {
+                    test_dshow_mode(DshowModeFormat::Mjpeg, width, height, 5.0, 30.0)
+                })
+                .collect(),
+        }
+    }
+
+    fn best_windows_mode(sizes: &[(u32, u32)], canvas: (u32, u32)) -> String {
+        explicit_modes(&windows_camera_capture_attempts(
+            canvas.0,
+            canvas.1,
+            30,
+            Some(&mjpeg_modes(sizes)),
+        ))[0]
+            .clone()
+    }
+
+    #[test]
+    fn windows_camera_never_takes_an_oversized_mode_over_one_that_reaches_the_long_side() {
+        // Neon on #3071: capped to 1920x1440 these 4:3 modes give more 9:16
+        // picture than 1080p, but open a 5-12 MP mode and scale it on the CPU.
+        for big in [(2592, 1944), (3840, 2880), (4032, 3024)] {
+            assert_eq!(
+                best_windows_mode(&[(1920, 1080), big], (1080, 1920)),
+                "MJPEG 1920x1080@30",
+                "{big:?}"
+            );
+        }
+        for big in [(2160, 3840), (2160, 2160)] {
+            assert_eq!(
+                best_windows_mode(&[(1920, 1440), big], (1080, 1920)),
+                "MJPEG 1920x1440@30",
+                "{big:?}"
+            );
+        }
+        // Nothing within the long side reaches it: the smallest covering
+        // mode, as before (the 360x203 inset keeps 640x360 above; a 1280x720
+        // canvas takes 1080p, not 4K).
+        assert_eq!(
+            best_windows_mode(&[(640, 360), (3840, 2160), (1920, 1080)], (1280, 720)),
+            "MJPEG 1920x1080@30"
+        );
+        // Portrait-only modes on a landscape canvas, and a square canvas.
+        assert_eq!(
+            best_windows_mode(&[(720, 1280), (1080, 1920)], (1920, 1080)),
+            "MJPEG 1080x1920@30"
+        );
+        assert_eq!(
+            best_windows_mode(&[(640, 480), (1920, 1080)], (1080, 1080)),
+            "MJPEG 1920x1080@30"
+        );
+        assert_eq!(
+            best_windows_mode(&[(1920, 1080), (1080, 1080)], (1080, 1080)),
+            "MJPEG 1080x1080@30"
+        );
+    }
+
+    #[test]
+    fn windows_camera_ladder_without_a_probe_ranks_a_portrait_canvas_like_its_landscape_twin() {
+        // Neon on #3071: every common mode is short of 1080x1920, and the
+        // unnormalised aspect error ranked 160x120 first and 1080p last.
+        assert_eq!(
+            windows_camera_mjpeg_capture_modes(1080, 1920),
+            windows_camera_mjpeg_capture_modes(1920, 1080)
+        );
+        assert_eq!(
+            windows_camera_mjpeg_capture_modes(1080, 1920).first(),
+            Some(&(1920, 1080))
+        );
+        // The landscape ladder is unchanged at its head.
+        assert_eq!(
+            windows_camera_mjpeg_capture_modes(1280, 720)[..2],
+            [(1280, 720), (1920, 1080)]
+        );
+    }
+
+    #[test]
+    fn windows_camera_bgra_pipe_converts_before_an_odd_width_pad() {
+        // Neon on #3071: a square camera's fallback box on a portrait canvas
+        // is 873x1552; a 4:2:x picture cannot pad to an odd width.
+        let config = NativeCameraPreviewConfig {
+            camera_id: "camera:windows-dshow:5553422043616d657261".to_string(),
+            unique_id: "USB Camera".to_string(),
+            ffmpeg_path: "C:\\ffmpeg\\bin\\ffmpeg.exe".to_string(),
+            video: test_video(),
+            layout: test_layout(false),
+            studio_effects: Default::default(),
+        };
+        let output = camera_fallback_capture_box((1080, 1920), Some((1552, 1552)));
+        assert_eq!(output, (873, 1552));
+        let args = windows_camera_preview_ffmpeg_args_for(
+            &config,
+            &WindowsCameraCaptureAttempt::ExactRate(30),
+            output,
+            30,
+        );
+        let filter = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-vf").then(|| pair[1].clone()))
+            .expect("video filter");
+        assert!(
+            filter.contains(
+                "scale=873:1552:force_original_aspect_ratio=decrease,format=bgra,pad=873:1552:"
+            ),
+            "{filter}"
+        );
+        assert!(filter.ends_with(",format=bgra"), "{filter}");
     }
 
     #[test]
