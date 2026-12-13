@@ -192,7 +192,7 @@ in dark and light; it needs the same run in the contrast look), W07 and W08 (Nar
 and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
 [item 6](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7496969489), and a second start focuses the
 first; a link that starts the app needs the installer), W11 (the watchdog toast and its click pass; "update ready" is
-unchecked), W13 (the installer) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
+unchecked) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
 than "Quit").
 
 **No contrast run for these ticks.** A line passes "by eye in dark, light and the platform's high-contrast mode" (How to
@@ -1544,14 +1544,18 @@ installed over the Electron Alpha).
   Ctrl+,), Ctrl+K, Ctrl+P, Ctrl+Shift+N and Ctrl+Shift+J do what the app shows; with another app in front, Ctrl+Alt+H
   frosts and shows the screen again and Ctrl+Alt+Shift+1 and 2 switch to the first and second saved scene, and the app
   in front doesn't react. Tab order follows the screen, except that focus below the fold isn't scrolled into view.
-- **W13** (open, [#3064](https://github.com/TheOrcDev/videorc/pull/3064)): first install (over the Electron Alpha,
+- **W13** (ticked): first install (over the Electron Alpha,
   file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
   mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
   no UAC. The uninstaller ran through its pages and removed the app, the Start menu entry, the `videorc://` handler and
   the uninstall entry, and kept `%APPDATA%\Videorc`. But it left `dxcompiler.dll` and `dxil.dll` in
   `%LOCALAPPDATA%\Programs\Videorc`: Electron's, never in the installer's leftover list. That non-empty folder then kept
   Install disabled on the reinstall (`.onVerifyInstDir`), until the two files were deleted; then it installed and
-  started. #3064 fixes both; W13 waits for it and a clean uninstall.
+  started. [#3064](https://github.com/TheOrcDev/videorc/pull/3064) fixes both. Rerun on its installer
+  (`Videorc-0.38.2-win-x64.exe`, GPUI Windows run 49062822544, main 995153c4d), with two stand-in
+  `dxcompiler.dll` and `dxil.dll` put in the install folder first: installing over them removed both, and 0.38.2 showed
+  in Installed apps. With the two put back, Settings' Uninstall removed the whole folder, the uninstall entry and the
+  Start menu entry. The reinstall's Install button was enabled at once, and the app opened (2026-12-13).
 
 ## Counts
 
@@ -3834,7 +3838,7 @@ a change there is made in both places in one PR.
 | W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [x] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
 | W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [x] |
-| W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [ ] |
+| W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [x] |
 | W14 | Performance on your PC: idle and live CPU of the app's process against the Electron baseline (S0.10), reported, not judged | [x] |
 
 ## How this list was made, and how S5.0 remakes it
