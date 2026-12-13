@@ -1538,6 +1538,8 @@ installed over the Electron Alpha).
 - **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
   and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
   multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
+- **W05** (open: Chinese still to run): the Microsoft Japanese IME works in Notes (a `Textarea`), the Stream
+  Manager's chat composer and Library search: the composition shows underlined, Space converts, Enter commits.
 - **W13** (open, [#3064](https://github.com/TheOrcDev/videorc/pull/3064)): first install (over the Electron Alpha,
   file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
   mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
