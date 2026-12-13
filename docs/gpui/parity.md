@@ -1527,6 +1527,11 @@ installed over the Electron Alpha).
   running on another page, the same link brought the one window to the front on Avatar. A second start from the Start
   menu focused the first window. The handler (`HKCU\Software\Classes\videorc`) is the installer's and points at the
   installed `Videorc.exe`.
+- **W07** (ticked): with Narrator on, Tab through the sidebar, Studio, Output and Destinations read every control it
+  reached by name; the Go Live dialog and Notes were announced by title; ↑/↓ read each row in the Library list and the
+  Ctrl+K palette's results. Ctrl+0 (the zero key) opens Library. One gap, filed as
+  [#3063](https://github.com/TheOrcDev/videorc/issues/3063): Tab moves focus below the fold but the page doesn't scroll
+  to show it, so focus seems to stop at the window's edge. W08 stays open on it.
 - **W04** (open, [#3062](https://github.com/TheOrcDev/videorc/issues/3062)): a Windows contrast theme reaches the app
   live (#3004), but the app's Increase Contrast look barely differs from dark or light; only Windows' own frame changes.
   Whether it should draw in the theme's colours, as Chromium's forced colors do for Electron, is the owner's call.
@@ -3812,7 +3817,7 @@ a change there is made in both places in one PR.
 | W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
 | W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [ ] |
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
-| W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
+| W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [x] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
 | W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
 | W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [x] |
