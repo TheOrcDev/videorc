@@ -69,6 +69,28 @@ pub fn meter_only(keep_microphone_warm: bool) -> bool {
     !keep_microphone_warm
 }
 
+/// What owns the microphone besides the standing-by source: a session or the
+/// Clips ring, which meter it on their bus, or a performance check. The
+/// check's takes are hidden from the app (the backend withholds their
+/// `recording.status`), yet each one's start closes the standing-by
+/// microphone; counted here, the check's end re-arms it. Without it first-run
+/// setup, which starts the check as it opens, kept a dead Sound check meter
+/// once the check was over (P1479 on Windows, where the meter is the
+/// backend's).
+pub fn bus_owns_microphone(
+    session_active: bool,
+    audio_bus_active: bool,
+    performance: &super::performance_check::PerformanceView,
+) -> bool {
+    session_active
+        || audio_bus_active
+        || performance.hold
+        || performance
+            .state
+            .as_ref()
+            .is_some_and(|state| state.running)
+}
+
 /// The pages whose meters it feeds (`StudioMicVisualProvider`'s `enabled`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeterPage {
@@ -393,6 +415,66 @@ mod tests {
             captured_frames: 0,
             armed_for_ms: None,
         }
+    }
+
+    #[test]
+    fn a_performance_check_owns_the_microphone_and_its_end_arms_it_again() {
+        use super::super::performance_check::PerformanceView;
+        use videorc_protocol::PerformanceCheckState;
+        let state = |running| PerformanceCheckState {
+            last_run_not_recorded: None,
+            running,
+            result: None,
+            stale: false,
+        };
+        let idle = PerformanceView::default();
+        assert!(!bus_owns_microphone(false, false, &idle));
+        assert!(bus_owns_microphone(true, false, &idle));
+        assert!(bus_owns_microphone(false, true, &idle));
+        // This app's own check, before the backend says it runs.
+        let held = PerformanceView {
+            hold: true,
+            ..PerformanceView::default()
+        };
+        assert!(bus_owns_microphone(false, false, &held));
+        // One the backend says runs (started elsewhere), and one that ended.
+        let running = PerformanceView {
+            state: Some(state(true)),
+            ..PerformanceView::default()
+        };
+        assert!(bus_owns_microphone(false, false, &running));
+        let done = PerformanceView {
+            state: Some(state(false)),
+            ..PerformanceView::default()
+        };
+        assert!(!bus_owns_microphone(false, false, &done));
+
+        // Setup shows and the microphone stands by; the check starts (no
+        // request: its takes close the standing-by source themselves) and
+        // ends: armed again.
+        let now = Instant::now();
+        let mut core = WarmMicCore::default();
+        core.set_page(MeterPage::Setup, true);
+        assert!(core.follow(&inputs(), now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
+        let during = WarmInputs {
+            bus_owns: bus_owns_microphone(false, false, &held),
+            ..inputs()
+        };
+        assert!(!core.follow(&during, now));
+        assert!(core.due.is_none());
+        let after = WarmInputs {
+            bus_owns: bus_owns_microphone(false, false, &done),
+            ..inputs()
+        };
+        assert!(core.follow(&after, now));
+        assert!(matches!(
+            core.take_due(now).map(|due| due.action),
+            Some(WarmAction::Arm { .. })
+        ));
     }
 
     #[test]

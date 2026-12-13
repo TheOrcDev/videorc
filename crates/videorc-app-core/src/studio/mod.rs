@@ -4023,7 +4023,11 @@ impl<B: StudioBackend> Studio<B> {
                 muted: snapshot.settings.capture.audio.microphone_muted,
                 gain_db: f64::from(snapshot.settings.capture.audio.microphone_gain_db),
                 keep_microphone_warm: snapshot.settings.studio.keep_microphone_warm(),
-                bus_owns: session.is_session_active() || snapshot.system_audio.audio_bus_active,
+                bus_owns: warm_microphone::bus_owns_microphone(
+                    session.is_session_active(),
+                    snapshot.system_audio.audio_bus_active,
+                    &inner.performance,
+                ),
             };
             let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
             snapshot.warm_microphone = inner.warm_mic.status.clone();
