@@ -1538,9 +1538,14 @@ installed over the Electron Alpha).
 - **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
   and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
   multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
-- **W13** (open): the installer neither showed SmartScreen nor asked UAC (a per-user install; the file came from the
-  GitHub CLI, so it had no downloaded-from-the-internet mark). The Start menu entry points at the installed app. A
-  browser download and an uninstall are still to check.
+- **W13** (open, [#3064](https://github.com/TheOrcDev/videorc/pull/3064)): first install (over the Electron Alpha,
+  file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
+  mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
+  no UAC. The uninstaller ran through its pages and removed the app, the Start menu entry, the `videorc://` handler and
+  the uninstall entry, and kept `%APPDATA%\Videorc`. But it left `dxcompiler.dll` and `dxil.dll` in
+  `%LOCALAPPDATA%\Programs\Videorc`: Electron's, never in the installer's leftover list. That non-empty folder then kept
+  Install disabled on the reinstall (`.onVerifyInstDir`), until the two files were deleted; then it installed and
+  started. #3064 fixes both; W13 waits for it and a clean uninstall.
 
 ## Counts
 
