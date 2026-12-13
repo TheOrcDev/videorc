@@ -15,7 +15,7 @@ use gpui::{
 use serde_json::json;
 use videorc_app_core::editor::inspector::{
     InspectorSelection, InspectorView, camera_settings_defaults, camera_shape_patch,
-    copy as inspector_copy,
+    copy as inspector_copy, show_whole_picture_patch,
 };
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::camera_background_art::{Art, choice_art};
@@ -25,6 +25,7 @@ use videorc_app_core::studio::camera_background_view::{
     OPEN_IMAGES_LABEL, background_for_choice, bundled_images, choices, key_edges_of, key_edges_set,
 };
 use videorc_app_core::studio::screen_views::talk_show_room;
+use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::chrome::focus_ring;
 use videorc_kit::dialog::{Dialog, DialogSize};
@@ -300,6 +301,27 @@ impl ScenePage {
                 .heading_level(3);
             if let Some(description) = lens.description {
                 section = section.description_text(description);
+            }
+            // Portrait camera plan, Slice 3: a landscape camera cropped to
+            // its middle third, with the one-click way to show all of it.
+            if lens.landscape_hint {
+                let show_page = cx.entity().downgrade();
+                section = section.child(
+                    Alert::new("scene-camera-landscape-hint")
+                        .variant(AlertVariant::Default)
+                        .title(inspector_copy::LANDSCAPE_CAMERA_HINT)
+                        .action(
+                            Button::new("scene-camera-show-whole-picture")
+                                .label(inspector_copy::SHOW_WHOLE_PICTURE)
+                                .size(ButtonSize::Xs)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(move |_, _, cx| {
+                                    let _ = show_page.update(cx, |page, _| {
+                                        page.apply_layout_patch(show_whole_picture_patch())
+                                    });
+                                }),
+                        ),
+                );
             }
             if let Some(fit) = lens.fit {
                 section = section.child(self.camera_row(

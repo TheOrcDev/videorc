@@ -36,6 +36,7 @@ use gpui::{
     Context, Entity, EventEmitter, FocusHandle, KeyBinding, ScrollHandle, Task, Window, actions,
     div, prelude::*,
 };
+use videorc_app_core::editor::inspector::compositor_camera_frame;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::settings_page::SettingsTab;
 use videorc_app_core::studio::Connection;
@@ -194,6 +195,30 @@ impl ScenePage {
             while states.changed().await.is_ok() {
                 if this.update(cx, |page, cx| page.refresh_editor(cx)).is_err() {
                     break;
+                }
+            }
+        })
+        .detach();
+        // The compositor's camera frame size, for the Lens's landscape-camera
+        // hint (portrait camera plan, Slice 3). Redraws only when it changes.
+        let mut events = studio.backend().subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                match events.recv().await {
+                    Ok(videorc_app_core::BackendEvent::CompositorStatus(status)) => {
+                        let frame = compositor_camera_frame(&status);
+                        let alive = this.update(cx, |page, cx| {
+                            if page.editor_state.camera_frame != frame {
+                                page.editor_state.camera_frame = frame;
+                                page.refresh_editor(cx);
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 }
             }
         })
