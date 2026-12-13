@@ -60,7 +60,6 @@ const FOCUS_TEXT = {
 const CLOSE = [FOCUS_TEXT, ESC]
 const FOCUS_FIELD = {
   cmd: ['ui-focus', { label: '{name}  Display name', role: 'button' }],
-  optional: true,
   wait: 200
 }
 // After the Tab walk the page may be scrolled and the box off screen, so a state closes by toggling the row (by id).
