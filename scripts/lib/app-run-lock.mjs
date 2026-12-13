@@ -326,14 +326,14 @@ export async function acquireAppRunLock({
         // by someone else since the read: read it again before the
         // deadline, so a timeout names who holds it now. Only a clearer
         // busy with it waits a poll.
-        if (clearLockIf(lockPath, ownerText) !== 'busy') continue
+        if (clearLockIf(lockPath, ownerText, { now }) !== 'busy') continue
         if (now() >= deadline)
           throw new Error(`${lockPath} could not be cleared (stale, pid ${owner.pid} is gone).`)
         await sleep(pollMs)
         continue
       }
     } else if (lockAgeMs(lockPath, now) > OWNERLESS_GRACE_MS) {
-      if (clearLockIf(lockPath, ownerText) !== 'busy') continue
+      if (clearLockIf(lockPath, ownerText, { now }) !== 'busy') continue
       if (now() >= deadline) throw new Error(`${lockPath} could not be cleared (no owner).`)
       await sleep(pollMs)
       continue
