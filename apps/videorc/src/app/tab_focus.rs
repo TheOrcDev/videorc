@@ -417,15 +417,18 @@ mod tests {
     mod reveal {
         use gpui::{
             Context, FocusHandle, IntoElement, Render, ScrollHandle, Subscription, TestAppContext,
-            Window, div, prelude::*, px,
+            Window, div, prelude::*, px, red,
         };
 
         use crate::app::tab_focus::{self, TabRoot as _};
 
-        /// A 50 px tall page that scrolls, holding ten 20 px tab stops.
+        /// A 50 px tall page that scrolls, holding ten 20 px tab stops; with
+        /// `border`, it scrolls both ways inside a 2 px opaque border, so
+        /// its clip (`Style::overflow_mask`) is the 46 px inside.
         struct LongPage {
             scroll: ScrollHandle,
             stops: Vec<FocusHandle>,
+            border: bool,
             _tab_focus: Subscription,
         }
 
@@ -439,6 +442,9 @@ mod tests {
                         .h(px(50.))
                         .w(px(100.))
                         .overflow_y_scroll()
+                        .when(self.border, |page| {
+                            page.overflow_scroll().border_2().border_color(red())
+                        })
                         .track_scroll(&self.scroll)
                         .children(self.stops.iter().enumerate().map(|(index, stop)| {
                             div()
@@ -452,8 +458,14 @@ mod tests {
             }
         }
 
-        #[gpui::test]
-        fn tab_scrolls_the_focused_control_into_view(cx: &mut TestAppContext) {
+        fn open_page(
+            border: bool,
+            cx: &mut TestAppContext,
+        ) -> (
+            ScrollHandle,
+            gpui::Entity<LongPage>,
+            &mut gpui::VisualTestContext,
+        ) {
             cx.update(|cx| {
                 videorc_kit::init(cx);
                 tab_focus::init(cx);
@@ -464,9 +476,29 @@ mod tests {
                 move |window, cx| LongPage {
                     scroll,
                     stops: (0..10).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+                    border,
                     _tab_focus: tab_focus::install(window, cx),
                 }
             });
+            (scroll, view, window)
+        }
+
+        #[gpui::test]
+        fn tab_reveals_a_control_inside_the_page_border(cx: &mut TestAppContext) {
+            let (scroll, view, window) = open_page(true, cx);
+            window.run_until_parked();
+            // The fifth stop sits at 82 to 102 px (inside the 2 px border);
+            // the page shows 2 to 48 px, so its bottom comes up to 48, not to
+            // the border's outer edge at 50.
+            window.simulate_keystrokes("tab tab tab tab tab");
+            window.run_until_parked();
+            assert!(window.update(|window, cx| view.read(cx).stops[4].is_focused(window)));
+            assert_eq!(scroll.offset().y, px(-54.));
+        }
+
+        #[gpui::test]
+        fn tab_scrolls_the_focused_control_into_view(cx: &mut TestAppContext) {
+            let (scroll, view, window) = open_page(false, cx);
             window.run_until_parked();
             let press = |window: &mut gpui::VisualTestContext, keys: &str| {
                 window.simulate_keystrokes(keys);

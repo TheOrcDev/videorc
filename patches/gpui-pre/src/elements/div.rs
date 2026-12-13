@@ -2555,10 +2555,15 @@ impl Interactivity {
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
                             // A scroll container: its children may ask it to
-                            // reveal a newly focused element.
+                            // reveal a newly focused element, into the part
+                            // it shows (inside its border; ancestors' clips
+                            // are their own viewports).
                             let viewport = self.scroll_offset.clone();
                             if let Some(offset) = viewport.clone() {
-                                window.scroll_viewports.push((bounds, offset));
+                                let shown = style
+                                    .overflow_mask(bounds, window.rem_size())
+                                    .map_or(bounds, |mask| mask.bounds);
+                                window.scroll_viewports.push((shown, offset));
                             }
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
