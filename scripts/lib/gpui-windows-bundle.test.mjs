@@ -179,6 +179,18 @@ test('NSIS script preserves Electron identity, uninstall GUID, URL scheme and us
   assert.ok(uninstallSection.includes('Delete "$INSTDIR\\${APP_EXECUTABLE}"'))
   assert.ok(uninstallSection.includes('RMDir /r "$INSTDIR\\resources"'))
   assert.ok(uninstallSection.includes('RMDir "$INSTDIR"'))
+  // An install that came over from Electron is emptied too, so its folder goes (W13).
+  for (const dir of LEGACY_ELECTRON_DIRS) {
+    assert.ok(uninstallSection.includes(`RMDir /r "$INSTDIR\\${dir}"`), dir)
+  }
+  for (const file of LEGACY_ELECTRON_FILES) {
+    assert.ok(uninstallSection.includes(`Delete "$INSTDIR\\${file}"`), file)
+  }
+  assert.ok(
+    uninstallSection.indexOf('Delete "$INSTDIR\\dxil.dll"') <
+      uninstallSection.indexOf('RMDir "$INSTDIR"'),
+    'legacy files go before the folder itself'
+  )
   assert.ok(uninstallSection.includes('DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"'))
   assert.ok(uninstallSection.includes('DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"'))
   assert.equal(/RMDir[^\n]*APPDATA/i.test(uninstallSection), false)
