@@ -137,6 +137,50 @@ struct Native {
     redocked_at: Option<std::time::Instant>,
 }
 
+/// What the Studio's stage reads from the Preview, held by the debug-only
+/// `preview-parity-seed` so the parity proof can judge states a working
+/// preview passes through too fast, or never reaches on a healthy PC: the
+/// startup card, the first-frame wait, a failed Preview, one waiting for a
+/// grant, and no native surface. The element keeps running underneath; only
+/// the stage's reads are held (never `native_ready`, which decides who
+/// commits the scene). Release builds have no seed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParitySeed {
+    pub phase: Option<Phase>,
+    /// The native surface as the stage sees it (Open preview, the failed card).
+    pub native: Option<bool>,
+    /// The grant the preview's sources wait for.
+    pub permission: Option<PermissionStatus>,
+}
+
+#[cfg(debug_assertions)]
+static PARITY_SEED: std::sync::Mutex<ParitySeed> = std::sync::Mutex::new(ParitySeed {
+    phase: None,
+    native: None,
+    permission: None,
+});
+
+/// Holds the stage's reads (`preview-parity-seed`); the default lets go.
+#[cfg(debug_assertions)]
+pub fn set_parity_seed(seed: ParitySeed) {
+    *PARITY_SEED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = seed;
+}
+
+fn parity_seed() -> ParitySeed {
+    #[cfg(debug_assertions)]
+    {
+        *PARITY_SEED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        ParitySeed::default()
+    }
+}
+
 pub struct Preview {
     phase: Phase,
     mode: WindowMode,
@@ -541,13 +585,19 @@ impl Preview {
     /// The element's phase (Starting, Presenting, Healing, Stalled,
     /// Fallback; Disconnected): the Studio's preview health reads it.
     pub fn phase(&self) -> Phase {
-        self.phase
+        parity_seed().phase.unwrap_or(self.phase)
+    }
+
+    /// The native surface as the Studio's stage sees it: Open preview, the
+    /// failed card and the Preview window's door read it.
+    fn stage_native(&self) -> bool {
+        parity_seed().native.unwrap_or_else(|| self.native_ready())
     }
 
     /// Retry preview has something to re-arm: the native element started.
     /// (A refused start has none: Retry stays off.)
     pub fn can_retry(&self) -> bool {
-        self.native_ready()
+        self.stage_native()
     }
 
     /// Retry preview (P117, P146; Electron's `refreshPreview`): the native
@@ -602,8 +652,11 @@ impl Preview {
     /// or none: the status behind "Preview needs permission" (P141), for
     /// the Studio's fix button (P133, `previewPermissionPane`).
     pub fn permission_wait(&self) -> Option<PermissionStatus> {
-        if self.phase == Phase::Presenting {
+        if self.phase() == Phase::Presenting {
             return None;
+        }
+        if let Some(seeded) = parity_seed().permission {
+            return Some(seeded);
         }
         let watch = self.studio.as_ref()?.watch();
         let snapshot = watch.borrow();
@@ -629,7 +682,7 @@ impl Preview {
         if self.is_closed() {
             return Some(words::LIVES_IN_ITS_OWN_WINDOW);
         }
-        if !self.native_ready() {
+        if !self.stage_native() {
             return Some(words::FAILED);
         }
         #[cfg(target_os = "linux")]
@@ -644,15 +697,16 @@ impl Preview {
             return Some(waiting);
         }
         match self.mode {
-            WindowMode::Floating => Some(words::away(self.phase)),
-            WindowMode::Docked => words::phase(self.phase),
+            WindowMode::Floating => Some(words::away(self.phase())),
+            WindowMode::Docked => words::phase(self.phase()),
         }
     }
 
     /// What the Preview window says over its video while no frame shows
     /// there (opening, failed or stalled), or nothing.
     pub(crate) fn floating_words(&self) -> Option<PreviewWords> {
-        self.permission_words().or_else(|| words::phase(self.phase))
+        self.permission_words()
+            .or_else(|| words::phase(self.phase()))
     }
 
     /// A started preview element commits the Studio's scene; its captures
@@ -750,7 +804,7 @@ impl Preview {
         serde_json::json!({
             "mode": self.mode.as_str(),
             "nativeOwnsPlacement": native_owns_placement,
-            "phase": self.phase.as_str(),
+            "phase": self.phase().as_str(),
             "nativeReady": self.native_ready(),
             "dockedShown": self.docked_shown,
             "canFloat": self.can_float(),
@@ -918,7 +972,7 @@ impl Preview {
 
     /// Whether the Preview can open in its own window here.
     pub fn can_float(&self) -> bool {
-        self.native_ready()
+        self.stage_native()
     }
 
     /// Closed (P131): neither docked nor in its own window.

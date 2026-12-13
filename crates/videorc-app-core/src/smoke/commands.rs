@@ -240,6 +240,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "permissions-relaunch",
     "permissions-request",
     "permissions-state",
+    #[cfg(debug_assertions)]
+    "preview-parity-seed",
     "preview-retry",
     "preview-route-set",
     "preview-route-state",
@@ -1337,6 +1339,23 @@ mod tests {
         assert!(security::is_smoke_command(name));
         assert!(APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn preview_parity_seed_is_debug_only_unpackaged_command() {
+        let name = "preview-parity-seed";
+        assert!(security::is_smoke_command(name));
+        assert!(APP_WINDOW_COMMANDS.contains(&name));
+        assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_build_has_no_preview_parity_seed_command() {
+        let name = "preview-parity-seed";
+        assert!(!security::is_smoke_command(name));
+        assert!(!APP_WINDOW_COMMANDS.contains(&name));
     }
 
     #[cfg(debug_assertions)]
