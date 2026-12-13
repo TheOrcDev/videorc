@@ -181,12 +181,12 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
   `session.start`, since the remote's `streamStart` is refused by design) reads 0x1 idle, 0x3 3 s into the stream and
   0x1 after Stop, with the same guard lines in the log, and the sink got 106 H.264 frames.
 
-**W04 fails on its contrast part ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light follow Windows live (item 3), but a contrast theme does not: with
-`SPI_SETHIGHCONTRAST` switched on for 4 s (same build as W03), `window-theme-tokens` read the same dark tokens with
-`increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
-(only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
+**W04 failed on its contrast part here ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light
+followed Windows live (item 3), but a contrast theme did not reach the app: with `SPI_SETHIGHCONTRAST` on for 4 s,
+`window-theme-tokens` read the same dark tokens with `increaseContrast: false` throughout. #3004 made it reach the app,
+and #3072 draws it in the theme's own colours; W04 is ticked in "Windows by hand" below.
 
-Left unticked, with what is missing: W04 (above), W06 (Win+., Ctrl+C,
+Left unticked, with what is missing: W06 (Win+., Ctrl+C,
 Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste pass by hand in Notes, Library search and the Go Live title,
 in dark and light; it needs the same run in the contrast look), W07 and W08 (Narrator gaps
 and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
@@ -196,8 +196,8 @@ unchecked) and P1522 (the dialog only shows below build 22000, and its button re
 than "Quit").
 
 **No contrast run for these ticks.** A line passes "by eye in dark, light and the platform's high-contrast mode" (How to
-read it). None of the lines above was run in a contrast look, and while #2990 is open no Windows contrast theme reaches
-the app anyway. They stay ticked because each checks behaviour, not how the controls look: scaling, the title bar and
+read it). None of the lines above was run in a contrast look; at the time no Windows contrast theme reached the app
+(#2990, fixed since: W04). They stay ticked because each checks behaviour, not how the controls look: scaling, the title bar and
 snap (W01, W02), window frames (W03), capture exclusion (W09, P1547), one instance and quitting (P1509, P1514, P1553),
 files and display sleep (W12) and CPU (W14). The look of their controls is proven where each control's own line is
 ticked, from window shots in dark, light and the forced Increase Contrast look. W06 is different: it is the text you
@@ -215,8 +215,8 @@ has a `focus` action and is a Tab stop in the injected-key walk, and Shift-Tab r
 macOS, the accessible name is the tree's label, not a Narrator listening test, and behaviour is not part of this proof.
 
 - Window shots are a `PrintWindow` of the client area (`capture-page`, `platform/windows/window_capture.rs`). The
-  contrast look is forced inside the app, as on macOS, so these shots don't depend on Windows' own contrast themes, which
-  the app doesn't follow yet ([#2990](https://github.com/TheOrcDev/videorc/issues/2990), W04).
+  contrast look is forced inside the app, as on macOS, so these shots don't depend on Windows' own contrast themes. A
+  forced look draws the stylesheet's tokens even while a contrast theme is on (W04), so the shots stay comparable.
 - Windows has no app cards in the scene picker, so the picker states (P302, P303, P307, P308, P494, P496, P498) are
   seeded with fixture devices (`studio-screen-privacy-seed`) and pick a display and a window card.
 - Left out because their Windows cell is `n/a`: P305 and P490 (the picker's Apps group), P624 (Follow the app in front)
@@ -1532,9 +1532,19 @@ installed over the Electron Alpha).
   Ctrl+K palette's results. Ctrl+0 (the zero key) opens Library. One gap, filed as
   [#3063](https://github.com/TheOrcDev/videorc/issues/3063): Tab moves focus below the fold but the page doesn't scroll
   to show it, so focus seems to stop at the window's edge. W08 stays open on it.
-- **W04** (open, [#3062](https://github.com/TheOrcDev/videorc/issues/3062)): a Windows contrast theme reaches the app
-  live (#3004), but the app's Increase Contrast look barely differs from dark or light; only Windows' own frame changes.
-  Whether it should draw in the theme's colours, as Chromium's forced colors do for Electron, is the owner's call.
+- **W04** (ticked 2026-12-13, with [#3072](https://github.com/TheOrcDev/videorc/pull/3072) and
+  [videorc-ui#144](https://github.com/TheOrcDev/videorc-ui/pull/144); merge them first): on 2026-12-12 a Windows
+  contrast theme reached the app live (#3004), but its Increase Contrast look barely differed from dark or light
+  ([#3062](https://github.com/TheOrcDev/videorc/issues/3062)). The owner chose the Electron look: under a contrast theme
+  the app now draws in the theme's own system colours (`GetSysColor`), as Chromium's forced colours did. Checked on the
+  debug build of #3072, in the OS look, by window shots of Settings, Studio, the Ctrl+K palette and Destinations:
+  - Night sky: black grounds, white text and edges, yellow buttons and chips, Go Live in lilac with dark text.
+  - Desert: cream grounds, dark text, brown for the active segment, on switches and Go Live.
+  - Switches read on, off and disabled. The palette's chosen row and the hovered or active sidebar row read on a wash
+    (a third of the highlight over the ground).
+  - Live: with the app open, the theme was applied from its `.theme` file, Night sky → Desert → Night sky. Each shot was
+    in the new theme with no relaunch. Turning the contrast off and on again (`SPI_SETHIGHCONTRAST`) went Night sky →
+    the dark stylesheet → Night sky.
 - **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
   and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
   multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
@@ -3831,7 +3841,7 @@ a change there is made in both places in one PR.
 | W01 | Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two displays with different scales: no blurry text, nothing cut off | [x] |
 | W02 | Title bar: Windows' own minimise, maximise and close buttons and snap layouts | [x] |
 | W03 | The window frame and saved window positions after restart | [x] |
-| W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
+| W04 | Dark, light and contrast themes follow Windows' setting live | [x] |
 | W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [x] |
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [x] |
