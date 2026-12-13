@@ -2452,9 +2452,9 @@ impl Shell {
                 self.settings
                     .update(cx, |settings, cx| settings.refresh(cx));
             }
-            if page == PageId::Assets {
-                self.images.update(cx, |images, cx| images.refresh(cx));
-            }
+            self.images.update(cx, |images, cx| {
+                images.set_active(page == PageId::Assets, cx)
+            });
             window.set_window_title(&nav::window_title(page));
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
