@@ -1518,6 +1518,25 @@ Escape closes it.
 - **Words in the tree**: the section's line ("What Flint says when someone chats…") and the "Write greetings with AI"
   row's On/Off line were bare strings; each is now a text node.
 
+## Windows by hand: links, contrast and right-click (2026-12-12, #2786)
+
+Checked by the owner at the PC on the installed GPUI test build (the `gpui-windows.yml` installer, main `973a385d4`,
+installed over the Electron Alpha).
+
+- **W10** (ticked): with the app closed, `videorc://buddy` typed in the browser started it on the Avatar page. With it
+  running on another page, the same link brought the one window to the front on Avatar. A second start from the Start
+  menu focused the first window. The handler (`HKCU\Software\Classes\videorc`) is the installer's and points at the
+  installed `Videorc.exe`.
+- **W04** (open, [#3062](https://github.com/TheOrcDev/videorc/issues/3062)): a Windows contrast theme reaches the app
+  live (#3004), but the app's Increase Contrast look barely differs from dark or light; only Windows' own frame changes.
+  Whether it should draw in the theme's colours, as Chromium's forced colors do for Electron, is the owner's call.
+- **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
+  and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
+  multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
+- **W13** (open): the installer neither showed SmartScreen nor asked UAC (a per-user install; the file came from the
+  GitHub CLI, so it had no downloaded-from-the-internet mark). The Start menu entry points at the installed app. A
+  browser download and an uninstall are still to check.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -3796,7 +3815,7 @@ a change there is made in both places in one PR.
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
 | W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
-| W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [ ] |
+| W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [x] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
 | W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [x] |
 | W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [ ] |
