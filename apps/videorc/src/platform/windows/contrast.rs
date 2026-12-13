@@ -7,9 +7,11 @@
 //! window and not a message-only one (`HWND_MESSAGE`), because broadcasts
 //! such as `WM_SETTINGCHANGE` reach only top-level windows. On each setting
 //! or colour change it reads `SPI_GETHIGHCONTRAST` again
-//! ([`super::high_contrast_on`]) and sends the value when it changed
-//! (`videorc_app_core::desktop::windows_contrast`). `app::contrast` applies
-//! it on the main thread, under any forced look.
+//! ([`super::high_contrast_on`]) with the theme's system colours
+//! ([`super::contrast_colors`]), and sends the contrast when either changed
+//! (`videorc_app_core::desktop::windows_contrast`), so a switch from one
+//! contrast theme to another is sent too. `app::contrast` applies it on the
+//! main thread, under any forced look, and reads the colours there again.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -27,12 +29,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::wide;
 
+/// What the listener follows: the contrast and, while it is on, its colours.
+type Reading = (bool, Option<videorc_kit::theme::SystemColors>);
+
+/// The contrast and its colours now.
+fn read() -> Reading {
+    (super::high_contrast_on(), super::contrast_colors())
+}
+
 /// The listener window's class.
 const CLASS_NAME: &str = "VideorcContrastListener";
 
 thread_local! {
     /// The listener thread's sender and the last value it sent.
-    static LISTENER: RefCell<Option<(UnboundedSender<bool>, ContrastFollower)>> =
+    static LISTENER: RefCell<Option<(UnboundedSender<bool>, ContrastFollower<Reading>)>> =
         const { RefCell::new(None) };
 }
 
@@ -59,7 +69,7 @@ fn listen(sender: UnboundedSender<bool>, started: std::sync::mpsc::Sender<bool>)
         return;
     };
     let mut follower = ContrastFollower::default();
-    if let Some(on) = follower.observe(super::high_contrast_on()) {
+    if let Some((on, _)) = follower.observe(read()) {
         let _ = sender.send(on);
     }
     LISTENER.with(|listener| *listener.borrow_mut() = Some((sender, follower)));
@@ -163,8 +173,8 @@ unsafe extern "system" fn window_procedure(
             };
             let gone = sender.is_closed()
                 || follower
-                    .observe(super::high_contrast_on())
-                    .is_some_and(|on| sender.send(on).is_err());
+                    .observe(read())
+                    .is_some_and(|(on, _)| sender.send(on).is_err());
             if gone {
                 // SAFETY: called on this thread, which owns the loop.
                 unsafe { PostQuitMessage(0) };
@@ -179,6 +189,26 @@ unsafe extern "system" fn window_procedure(
 mod tests {
     use videorc_app_core::desktop::windows_contrast;
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE};
+
+    /// app-core names the system colours by index; they are Windows' own.
+    #[test]
+    fn the_colour_indexes_are_windows_own() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+            COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+        };
+        let windows = [
+            COLOR_WINDOW,
+            COLOR_WINDOWTEXT,
+            COLOR_HIGHLIGHT,
+            COLOR_HIGHLIGHTTEXT,
+            COLOR_HOTLIGHT,
+            COLOR_GRAYTEXT,
+            COLOR_BTNFACE,
+            COLOR_BTNTEXT,
+        ];
+        assert_eq!(windows_contrast::SYSTEM_COLOR_INDEXES, windows);
+    }
 
     /// app-core names the two messages by number (it has no Win32 binding);
     /// they are Windows' own.

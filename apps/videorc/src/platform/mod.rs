@@ -404,6 +404,20 @@ pub fn increase_contrast_now() -> Option<bool> {
     }
 }
 
+/// A platform contrast theme's colours while one is on, for the kit's
+/// forced palette (Chromium's forced colours): a Windows contrast theme's
+/// system colours. `None` elsewhere, and while no contrast theme is on.
+pub fn contrast_colors_now() -> Option<videorc_kit::theme::SystemColors> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::contrast_colors()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Starts sending the OS's contrast on `sender` each time it changes (and
 /// first its value now on Linux and Windows). False where the app can't
 /// follow it live: Linux without a session bus, a Windows listener that
