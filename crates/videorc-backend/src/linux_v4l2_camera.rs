@@ -231,28 +231,27 @@ fn mode_reaches(mode: &V4l2Mode, fps: u32) -> bool {
     mode.max_fps + 0.5 >= f64::from(fps)
 }
 
-/// The camera's own mode for a session: one that reaches the session rate,
-/// the most picture that still fits the canvas (by pixel count, so a
-/// portrait canvas keeps a landscape camera's full mode), then the format
-/// the cost rule above prefers. The compositor scales the result, so the
-/// camera is never asked for more than it has.
+/// The camera's own mode for a session: one that reaches the session rate;
+/// one within the canvas's long side before any bigger one (Linux scales a
+/// bigger mode down on the CPU, so a 1080p canvas keeps a 720p mode over 4K,
+/// as it always has, and a 1080x1920 canvas a 1080p mode over a 4:3
+/// 2592x1944 one); the most canvas-shaped picture once captured (the rule
+/// every platform shares, `camera_capture::camera_mode_usable_pixels`: a
+/// portrait canvas takes a 4:3 1920x1440 over 1920x1080); then the fewest
+/// pixels, then the format the cost rule above prefers. The compositor
+/// scales the result, so the camera is never asked for more than it has.
 pub fn choose_v4l2_mode(modes: &[V4l2Mode], target: (u32, u32), fps: u32) -> Option<V4l2Mode> {
-    let target_pixels = u64::from(target.0) * u64::from(target.1);
     modes
         .iter()
         .filter(|mode| ffmpeg_input_format(mode.fourcc).is_some())
         .filter(|mode| mode.width > 0 && mode.height > 0)
         .min_by(|a, b| {
             let pixels = |mode: &V4l2Mode| u64::from(mode.width) * u64::from(mode.height);
-            let size_rank = |mode: &V4l2Mode| {
-                let pixels = pixels(mode);
-                // Fitting modes first, biggest first; then the smallest
-                // oversized one.
-                if pixels <= target_pixels {
-                    (0, u64::MAX - pixels)
-                } else {
-                    (1, pixels)
-                }
+            let usable = |mode: &V4l2Mode| {
+                crate::camera_capture::camera_mode_usable_pixels(target, mode.width, mode.height)
+            };
+            let oversized = |mode: &V4l2Mode| {
+                crate::camera_capture::camera_mode_is_oversized(target, mode.width, mode.height)
             };
             mode_reaches(b, fps)
                 .cmp(&mode_reaches(a, fps))
@@ -264,7 +263,9 @@ pub fn choose_v4l2_mode(modes: &[V4l2Mode], target: (u32, u32), fps: u32) -> Opt
                         b.max_fps.total_cmp(&a.max_fps)
                     }
                 })
-                .then_with(|| size_rank(a).cmp(&size_rank(b)))
+                .then_with(|| oversized(a).cmp(&oversized(b)))
+                .then_with(|| usable(b).cmp(&usable(a)))
+                .then_with(|| pixels(a).cmp(&pixels(b)))
                 .then_with(|| {
                     format_rank(a.fourcc, pixels(a)).cmp(&format_rank(b.fourcc, pixels(b)))
                 })
@@ -1887,10 +1888,123 @@ mod tests {
             choose_v4l2_mode(&fast_raw, (1280, 720), 30),
             Some(mode(b"YUYV", 1280, 720, 30.0))
         );
-        // A portrait canvas compares by pixels, so it keeps 1080p.
+        // A portrait canvas keeps the landscape 1080p mode: it is within the
+        // canvas's long side and the most 9:16 picture there.
         assert_eq!(
             choose_v4l2_mode(&usb_webcam(), (1080, 1920), 30),
             Some(mode(b"MJPG", 1920, 1080, 30.0))
+        );
+    }
+
+    #[test]
+    fn a_vertical_canvas_takes_the_mode_with_the_most_9_16_picture() {
+        // Portrait camera plan, L2: 1920x1440 gives 810x1440 of 9:16
+        // picture, 1920x1080 only 608x1080.
+        let modes = vec![
+            mode(b"MJPG", 1920, 1080, 30.0),
+            mode(b"MJPG", 1920, 1440, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&modes, (1080, 1920), 30),
+            Some(mode(b"MJPG", 1920, 1440, 30.0))
+        );
+        // 4K is not picked over 1920x1440 on a 1080p-class canvas.
+        let with_4k = vec![
+            mode(b"MJPG", 3840, 2160, 30.0),
+            mode(b"MJPG", 1920, 1440, 30.0),
+        ];
+        for canvas in [(1080, 1920), (1920, 1080)] {
+            assert_eq!(
+                choose_v4l2_mode(&with_4k, canvas, 30),
+                Some(mode(b"MJPG", 1920, 1440, 30.0)),
+                "{canvas:?} canvas"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mode_within_the_canvas_long_side_beats_any_bigger_one() {
+        // Neon on #3071: capped to 1920x1440 these 4:3 modes give more 9:16
+        // picture than 1080p, but open a 5-12 MP mode and scale it on the CPU.
+        for (width, height) in [(2592, 1944), (3840, 2880), (4032, 3024)] {
+            let modes = [
+                mode(b"MJPG", 1920, 1080, 30.0),
+                mode(b"MJPG", width, height, 30.0),
+            ];
+            assert_eq!(
+                choose_v4l2_mode(&modes, (1080, 1920), 30),
+                Some(mode(b"MJPG", 1920, 1080, 30.0)),
+                "{width}x{height}"
+            );
+        }
+        // A stepwise 5 MP camera lists no 1920x1440: it keeps 1080p.
+        let stepwise: Vec<_> = stepwise_sizes((160, 2592, 16), (120, 1944, 8))
+            .into_iter()
+            .map(|(width, height)| mode(b"MJPG", width, height, 30.0))
+            .collect();
+        assert_eq!(
+            choose_v4l2_mode(&stepwise, (1080, 1920), 30),
+            Some(mode(b"MJPG", 1920, 1080, 30.0))
+        );
+        for (width, height) in [(2160, 3840), (2160, 2160)] {
+            let modes = [
+                mode(b"MJPG", 1920, 1440, 30.0),
+                mode(b"MJPG", width, height, 30.0),
+            ];
+            assert_eq!(
+                choose_v4l2_mode(&modes, (1080, 1920), 30),
+                Some(mode(b"MJPG", 1920, 1440, 30.0)),
+                "{width}x{height}"
+            );
+        }
+        // A 1080p canvas with no 1080p mode keeps 720p over 4K, as on main.
+        let modes = [
+            mode(b"MJPG", 1280, 720, 30.0),
+            mode(b"MJPG", 3840, 2160, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&modes, (1920, 1080), 30),
+            Some(mode(b"MJPG", 1280, 720, 30.0))
+        );
+        // Linux never scales a bigger mode down while a smaller one exists,
+        // as on main: a 1280x720 canvas keeps 640x360.
+        let modes = [
+            mode(b"MJPG", 640, 360, 30.0),
+            mode(b"MJPG", 1920, 1080, 30.0),
+            mode(b"MJPG", 3840, 2160, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&modes, (1280, 720), 30),
+            Some(mode(b"MJPG", 640, 360, 30.0))
+        );
+        // Only bigger modes: the smallest that covers the canvas.
+        let modes = [
+            mode(b"MJPG", 3840, 2160, 30.0),
+            mode(b"MJPG", 1920, 1080, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&modes, (640, 360), 30),
+            Some(mode(b"MJPG", 1920, 1080, 30.0))
+        );
+    }
+
+    #[test]
+    fn portrait_only_and_square_cases_rank_by_the_canvas_shape() {
+        let portrait = [
+            mode(b"MJPG", 720, 1280, 30.0),
+            mode(b"MJPG", 1080, 1920, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&portrait, (1920, 1080), 30),
+            Some(mode(b"MJPG", 1080, 1920, 30.0))
+        );
+        let square_canvas = [
+            mode(b"MJPG", 1920, 1080, 30.0),
+            mode(b"MJPG", 1080, 1080, 30.0),
+        ];
+        assert_eq!(
+            choose_v4l2_mode(&square_canvas, (1080, 1080), 30),
+            Some(mode(b"MJPG", 1080, 1080, 30.0))
         );
     }
 
