@@ -36,7 +36,8 @@ use gpui::{
     Context, Entity, EventEmitter, FocusHandle, KeyBinding, ScrollHandle, Task, Window, actions,
     div, prelude::*,
 };
-use videorc_app_core::editor::inspector::compositor_camera_frame;
+use videorc_app_core::client::methods::CompositorStatusGet;
+use videorc_app_core::editor::inspector::{compositor_camera_frame, wants_camera_frame};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::settings_page::SettingsTab;
 use videorc_app_core::studio::Connection;
@@ -132,7 +133,14 @@ pub struct ScenePage {
     editor_state: EditorState,
     editor: EditorModel,
     controls: Controls,
+    /// Asks the compositor for its camera frame while the page shows
+    /// (`entered` starts it, `left` drops it).
+    camera_frame_poll: Option<Task<()>>,
 }
+
+/// How often the Scene page asks for the compositor's camera frame while
+/// the landscape-camera hint can show.
+const CAMERA_FRAME_POLL: Duration = Duration::from_secs(1);
 
 impl EventEmitter<SceneNavigate> for ScenePage {}
 
@@ -195,37 +203,6 @@ impl ScenePage {
             while states.changed().await.is_ok() {
                 if this.update(cx, |page, cx| page.refresh_editor(cx)).is_err() {
                     break;
-                }
-            }
-        })
-        .detach();
-        // The compositor's camera frame size, for the Lens's landscape-camera
-        // hint (portrait camera plan, Slice 3). Redraws only when it changes;
-        // `update_editor` forgets it while the backend is away, and a status
-        // that lands then is ignored.
-        let mut events = studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
-            loop {
-                match events.recv().await {
-                    Ok(videorc_app_core::BackendEvent::CompositorStatus(status)) => {
-                        let frame = compositor_camera_frame(&status);
-                        let alive = this.update(cx, |page, cx| {
-                            let connected = matches!(
-                                page.studio.snapshot().connection,
-                                Connection::Connected { .. }
-                            );
-                            let frame = frame.filter(|_| connected);
-                            if page.editor_state.camera_frame != frame {
-                                page.editor_state.camera_frame = frame;
-                                page.refresh_editor(cx);
-                            }
-                        });
-                        if alive.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => break,
                 }
             }
         })
@@ -304,6 +281,7 @@ impl ScenePage {
             editor_state,
             editor,
             controls,
+            camera_frame_poll: None,
         };
         let snapshot = page.studio.watch().borrow().clone();
         page.schedule_status_line(&snapshot, cx);
@@ -440,12 +418,78 @@ impl ScenePage {
     /// The page closes (another page opened): the stage lets go of what it
     /// holds on the live picture.
     pub fn left(&mut self, cx: &mut Context<Self>) {
+        // Dropping the task stops the camera frame questions.
+        self.camera_frame_poll = None;
+        if self.editor_state.camera_frame.take().is_some() {
+            self.refresh_editor(cx);
+        }
         self.stage_left(cx);
+    }
+
+    /// Whether the page asks the compositor for its camera frame now: the
+    /// backend is there and the scene is the vertical camera-only one.
+    fn camera_frame_wanted(&self) -> bool {
+        let snapshot = self.studio.watch();
+        let snapshot = snapshot.borrow();
+        matches!(snapshot.connection, Connection::Connected { .. })
+            && wants_camera_frame(&snapshot.settings.capture_doc["layout"])
+    }
+
+    /// The compositor's camera frame size, for the Lens's landscape-camera
+    /// hint (portrait camera plan, Slice 3). The app's socket doesn't hear
+    /// `compositor.status` (main.rs `backend_events` leaves it out, so the
+    /// Health and Images screens don't wake on one every second), so while
+    /// the page shows it asks once a second, and only in the vertical
+    /// camera-only scene with the backend there (`camera_frame_wanted`).
+    /// Redraws only when the size changes; the size is forgotten while not
+    /// asked for, and `update_editor` forgets it while the backend is away.
+    fn start_camera_frame_poll(&mut self, cx: &mut Context<Self>) {
+        if self.camera_frame_poll.is_some() {
+            return;
+        }
+        let client = self.studio.backend().clone();
+        let runtime = self.runtime.clone();
+        self.camera_frame_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(wanted) = this.update(cx, |page, cx| {
+                    let wanted = page.camera_frame_wanted();
+                    if !wanted && page.editor_state.camera_frame.take().is_some() {
+                        page.refresh_editor(cx);
+                    }
+                    wanted
+                }) else {
+                    break;
+                };
+                if wanted {
+                    let call = client.clone();
+                    let frame = match runtime
+                        .spawn(async move { call.call::<CompositorStatusGet>(&()).await })
+                        .await
+                    {
+                        Ok(Ok(status)) => compositor_camera_frame(&status),
+                        _ => None,
+                    };
+                    let alive = this.update(cx, |page, cx| {
+                        // The scene or the backend may have changed meanwhile.
+                        let frame = frame.filter(|_| page.camera_frame_wanted());
+                        if page.editor_state.camera_frame != frame {
+                            page.editor_state.camera_frame = frame;
+                            page.refresh_editor(cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(CAMERA_FRAME_POLL).await;
+            }
+        }));
     }
 
     /// The page opens: the banners, the overlay layout and the avatar's
     /// picture are read again (another page may have changed them).
     pub fn entered(&mut self, cx: &mut Context<Self>) {
+        self.start_camera_frame_poll(cx);
         let snapshot = self.studio.snapshot();
         if matches!(snapshot.connection, Connection::Connected { .. }) {
             self.load_lists(cx);
@@ -651,5 +695,21 @@ impl ScenePage {
 
         cx.notify();
         Ok(serde_json::json!({ "ok": true }))
+    }
+}
+
+#[cfg(test)]
+mod camera_frame_tests {
+    /// The landscape-camera hint asks for `compositor.status` while the Scene
+    /// page shows (`start_camera_frame_poll`). The event stays out of the
+    /// app's socket on purpose: the Health and Images screens listen for it
+    /// too and would wake on one every second (2026-12-13, #3070's hint never
+    /// showed because the page waited for this event).
+    #[test]
+    fn compositor_status_stays_out_of_the_app_event_list() {
+        assert!(
+            !crate::backend_events().contains(&"compositor.status"),
+            "compositor.status joined the app's event list: the Scene page polls it instead, and Health and Images would start reacting to it"
+        );
     }
 }

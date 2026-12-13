@@ -581,6 +581,34 @@ fn the_hint_reads_the_camera_frame_the_compositor_reports() {
     assert_eq!(compositor_camera_frame(&status(json!([starting]))), None);
 }
 
+/// The app hears no `compositor.status` events, so the Scene page asks for
+/// the camera frame, but only in the scene the hint can show in.
+#[test]
+fn the_camera_frame_is_asked_for_only_in_the_vertical_camera_only_scene() {
+    assert!(wants_camera_frame(
+        &json!({"layoutPreset": "vertical-camera-only"})
+    ));
+    // On Fit too, so switching back to Fill shows the hint at once.
+    assert!(wants_camera_frame(&json!({
+        "layoutPreset": "vertical-camera-only", "verticalCameraFraming": "fit"
+    })));
+    for preset in [
+        "camera-only",
+        "screen-camera",
+        "screen-only",
+        "vertical-split",
+        "vertical-camera-top",
+        "vertical-screen-camera",
+    ] {
+        assert!(
+            !wants_camera_frame(&json!({"layoutPreset": preset})),
+            "{preset}"
+        );
+    }
+    assert!(!wants_camera_frame(&json!({})));
+    assert!(!wants_camera_frame(&Value::Null));
+}
+
 #[test]
 fn show_whole_picture_sets_fit_and_the_hint_goes() {
     // What the Button applies, on the layout it applies to: Fit, kept by the

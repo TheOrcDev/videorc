@@ -307,6 +307,15 @@ pub fn compositor_camera_frame(status: &videorc_protocol::CompositorStatus) -> O
         .and_then(|source| Some((source.width?, source.height?)))
 }
 
+/// Whether the Scene page asks the compositor for its camera frame, for the
+/// landscape-camera hint: only in the vertical camera-only scene, the one
+/// scene the hint can show in. The app's socket doesn't hear
+/// `compositor.status` (its event list leaves it out: the Health and Images
+/// screens would wake on every one), so the page asks while this holds.
+pub fn wants_camera_frame(layout: &Value) -> bool {
+    layout.get("layoutPreset").and_then(Value::as_str) == Some("vertical-camera-only")
+}
+
 /// What **Show whole picture** applies: the vertical camera-only scene's
 /// Framing set to Fit, and the zoom and pan back to their defaults, since
 /// a zoom over 100% frames a crop and would keep the picture cut.
