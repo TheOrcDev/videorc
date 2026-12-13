@@ -186,7 +186,7 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
 `increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
 (only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
 
-Left unticked, with what is missing: W04 (above), W05 (a real IME: the run pasted CJK text), W06 (Win+., Ctrl+C,
+Left unticked, with what is missing: W04 (above), W06 (Win+., Ctrl+C,
 Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste pass by hand in Notes, Library search and the Go Live title,
 in dark and light; it needs the same run in the contrast look), W07 and W08 (Narrator gaps
 and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
@@ -1538,8 +1538,10 @@ installed over the Electron Alpha).
 - **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
   and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
   multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
-- **W05** (open: Chinese still to run): the Microsoft Japanese IME works in Notes (a `Textarea`), the Stream
+- **W05** (ticked): the Microsoft Japanese IME works in Notes (a `Textarea`), the Stream
   Manager's chat composer and Library search: the composition shows underlined, Space converts, Enter commits.
+  Microsoft Pinyin (Simplified Chinese) works in the same three, in the installed 0.38.2: `nihao` and `zhongwen` show
+  their candidates beside the text and commit 你好 and 中文, with no letters left behind (2026-12-13).
 - **W08** (open on [#3063](https://github.com/TheOrcDev/videorc/issues/3063) only): the page keys (Ctrl+1 to Ctrl+0,
   Ctrl+,), Ctrl+K, Ctrl+P, Ctrl+Shift+N and Ctrl+Shift+J do what the app shows; with another app in front, Ctrl+Alt+H
   frosts and shows the screen again and Ctrl+Alt+Shift+1 and 2 switch to the first and second saved scene, and the app
@@ -3830,7 +3832,7 @@ a change there is made in both places in one PR.
 | W02 | Title bar: Windows' own minimise, maximise and close buttons and snap layouts | [x] |
 | W03 | The window frame and saved window positions after restart | [x] |
 | W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
-| W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [ ] |
+| W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [x] |
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
 | W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [x] |
 | W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
