@@ -444,6 +444,13 @@ impl BackendSocket {
                     tx,
                 },
             );
+        // The entry goes with this future however it ends: a caller that
+        // drops it (an outer timeout, a `select!`, a replaced future) left
+        // the entry until the engine answered, or forever if it never did.
+        let _forget = ForgetOnDrop {
+            socket: self,
+            id: &id,
+        };
         // One deadline for the whole request, sending included.
         let deadline = tokio::time::Instant::now() + timeout;
         let outgoing = self
@@ -565,6 +572,27 @@ impl BackendSocket {
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(id);
         }
+    }
+
+    /// How many requests wait for an answer (tests).
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0)
+    }
+}
+
+/// Forgets a request's pending entry when its future drops.
+struct ForgetOnDrop<'a> {
+    socket: &'a BackendSocket,
+    id: &'a str,
+}
+
+impl Drop for ForgetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.socket.forget(self.id);
     }
 }
 
