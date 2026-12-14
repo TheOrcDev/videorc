@@ -707,6 +707,37 @@ mod tests {
         (kinds, watch, last)
     }
 
+    /// Plan 261 S2: a Preview whose picture does not change gets a new frame
+    /// only from the backend's heartbeat, once a second (or a little later
+    /// on a loaded Mac). The watch ticks every 750 ms, so some ticks see no
+    /// new frame; it must never heal or stall for that.
+    #[test]
+    fn a_heartbeat_a_second_keeps_an_unchanged_preview_presenting() {
+        for heartbeat_ms in [1000_u64, 1200, 1400] {
+            let mut last_frame = 0_u64;
+            let snapshots: Vec<Snapshot> = (1..=80_u64)
+                .map(|tick| {
+                    let frame = tick * TICK_MS / heartbeat_ms;
+                    let advancing = frame > last_frame;
+                    last_frame = frame;
+                    Snapshot {
+                        frames_advancing: advancing,
+                        presentation_advancing: advancing,
+                        ..snapshot()
+                    }
+                })
+                .collect();
+            let (kinds, _, _) = run(&snapshots, PresentingWatch::default());
+            assert!(
+                kinds
+                    .iter()
+                    .all(|kind| matches!(*kind, "presenting" | "observing")),
+                "heartbeat {heartbeat_ms} ms: {kinds:?}"
+            );
+            assert!(kinds.contains(&"presenting"), "heartbeat {heartbeat_ms} ms");
+        }
+    }
+
     #[test]
     fn presenting_stays_quiet_while_the_chain_is_healthy() {
         let (kinds, _, _) = run(
