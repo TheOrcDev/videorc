@@ -20,6 +20,8 @@ docs/acceptance/artifacts/
 *.log
 # A real Chromium localStorage LevelDB (its write-ahead log is data).
 !crates/videorc-app-core/tests/fixtures/electron-0371-local-storage/*.log
+# Synthetic 0.37.1-alpha.1 Linux crossover LevelDB fixture (plan 262 C8).
+!scripts/fixtures/gpui-linux-crossover-0371/leveldb/*.log
 *.tmp
 
 .env

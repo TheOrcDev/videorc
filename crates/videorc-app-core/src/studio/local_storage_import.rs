@@ -1006,4 +1006,104 @@ mod tests {
         assert!(sends[0].put.contains_key("videorc.theme"));
         assert!(!sends[0].local_storage_migrated, "never marked done");
     }
+
+    /// Plan 262 C8: the synthetic 0.37.1-alpha.1 (`3aeaf6516`, pre-S1.4)
+    /// Linux crossover fixture generated under
+    /// `scripts/fixtures/gpui-linux-crossover-0371/`. Exercises realistic
+    /// renderer keys across both an uncompressed `.ldb` SSTable and a newer
+    /// `.log` WAL (value update + deletion tombstone + UTF-16LE emoji scene
+    /// name + non-ASCII Latin-1), plus ignored journal/non-videorc/other-
+    /// origin entries.
+    #[test]
+    fn synthetic_0371_alpha_1_crossover_fixture_imports_cleanly_and_read_only() {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/fixtures/gpui-linux-crossover-0371");
+        let folder = fixture_root.join("leveldb");
+        let spec: Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture_root.join("profile.json")).unwrap(),
+        )
+        .unwrap();
+
+        let mut expected = BTreeMap::<String, String>::new();
+        for (key, value) in spec["tableEntries"].as_object().unwrap() {
+            expected.insert(key.clone(), value.as_str().unwrap().to_string());
+        }
+        for (key, value) in spec["walPutEntries"].as_object().unwrap() {
+            expected.insert(key.clone(), value.as_str().unwrap().to_string());
+        }
+        for key in spec["walDeleteKeys"].as_array().unwrap() {
+            expected.remove(key.as_str().unwrap());
+        }
+
+        let files = ["000004.ldb", "000005.log", "CURRENT", "MANIFEST-000001"];
+        let read_all = || -> Vec<Vec<u8>> {
+            files
+                .iter()
+                .map(|name| std::fs::read(folder.join(name)).unwrap())
+                .collect()
+        };
+        let before = read_all();
+
+        let storage = read_local_storage(&folder).unwrap();
+        assert!(
+            storage.unreadable.is_empty(),
+            "no unreadable entries: {:?}",
+            storage.unreadable
+        );
+        let actual: BTreeMap<String, String> = storage.entries.iter().cloned().collect();
+        assert_eq!(
+            actual, expected,
+            "every 0.37.1-alpha.1 key arrives verbatim; WAL overrides SSTable and deletes win; journals and other origins stay out"
+        );
+        assert_eq!(
+            actual.get("videorc.theme").map(String::as_str),
+            Some("light")
+        );
+        assert_eq!(
+            actual
+                .get("videorc.whatsNewLastSeenVersion")
+                .map(String::as_str),
+            Some("0.37.1-alpha.1")
+        );
+        assert!(
+            actual["videorc.buddyPetReviewMarks"].contains("café"),
+            "non-ASCII Latin-1 preserved"
+        );
+        assert!(
+            actual["videorc.scenes.v2"].contains("Unmigrated 0.37.1 🎬"),
+            "UTF-16LE emoji scene name preserved"
+        );
+        assert!(!actual.contains_key("videorc.deletedPad"));
+        assert!(!actual.contains_key("other.ignored"));
+        assert!(!actual.contains_key("videorc.uiSettings.journal.v1:studio:1"));
+
+        let plan = plan_migration(&storage, |_| false);
+        assert!(plan.complete());
+        assert_eq!(plan.batches.len(), 1);
+        assert_eq!(plan.batches[0].len(), expected.len());
+        let sends = plan.sends("studio:c8");
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].if_absent && sends[0].local_storage_migrated);
+
+        assert_eq!(before, read_all(), "the fixture folder is only read");
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            files.len(),
+            "nothing is added to the fixture folder"
+        );
+
+        // Damaged copies of the synthetic fixture fail closed instead of reading short.
+        for (file, offset) in [("000004.ldb", 100), ("000005.log", 40)] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in files {
+                std::fs::copy(folder.join(name), dir.path().join(name)).unwrap();
+            }
+            flip(dir.path(), file, offset);
+            let error = read_local_storage(dir.path()).unwrap_err();
+            assert!(
+                error.contains(file) && error.contains("checksum"),
+                "{file}: {error}"
+            );
+        }
+    }
 }
