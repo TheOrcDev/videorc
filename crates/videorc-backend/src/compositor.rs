@@ -4131,9 +4131,10 @@ pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
     }
     let status = {
         let mut compositor = state.compositor.lock().await;
-        let mut status = stopped_status(Some("Compositor stopped.".to_string()));
-        status.image_cache = compositor.image_sources.status();
-        status.screen_switch = compositor.status.screen_switch.take();
+        let status = stopped_status_preserving_scene(
+            &mut compositor,
+            Some("Compositor stopped.".to_string()),
+        );
         compositor.status = status.clone();
         compositor.frame_evidence.clear();
         compositor.stream_frame_store = None;
@@ -4269,9 +4270,10 @@ async fn stop_compositor_if_run_id_with_lifecycle(
         compositor.source_iso_frame_stores = None;
         compositor.stream_output = None;
         compositor.banner_session_shape = None;
-        let mut status = stopped_status(Some("Compositor stopped.".to_string()));
-        status.image_cache = compositor.image_sources.status();
-        status.screen_switch = compositor.status.screen_switch.take();
+        let mut status = stopped_status_preserving_scene(
+            &mut compositor,
+            Some("Compositor stopped.".to_string()),
+        );
         status.preview_hold = compositor
             .preview_hold
             .as_ref()
@@ -15984,6 +15986,24 @@ fn screen_state_name(state: &PreviewScreenState) -> &'static str {
     }
 }
 
+/// Builds a stopped [`CompositorStatus`] that keeps the committed scene
+/// metadata (`compositor.scene` outlives a stopped or resting preview run, and
+/// `start_synthetic_compositor` carries these same fields into the next run).
+fn stopped_status_preserving_scene(
+    compositor: &mut CompositorRuntime,
+    message: Option<String>,
+) -> CompositorStatus {
+    let mut status = stopped_status(message);
+    status.scene_revision = compositor.status.scene_revision;
+    status.scene_id = compositor.status.scene_id.clone();
+    status.scene_layout = compositor.status.scene_layout.clone();
+    status.active_screen_id = compositor.status.active_screen_id.clone();
+    status.scene_sources = compositor.status.scene_sources.clone();
+    status.image_cache = compositor.image_sources.status();
+    status.screen_switch = compositor.status.screen_switch.take();
+    status
+}
+
 fn stopped_status(message: Option<String>) -> CompositorStatus {
     CompositorStatus {
         state: CompositorState::Stopped,
@@ -25129,6 +25149,55 @@ mod tests {
             release_compositor_capture_lease(&state, "session-arm")
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_compositor_preserves_committed_scene_status() {
+        let state = test_state();
+        let _run_guard = StopSyntheticRunOnDrop::new(state.clone());
+        let preview = start_synthetic_compositor(state.clone(), preview_params(64, 36)).await;
+        let run_id = preview.run_id.expect("preview run id");
+        let scene = crate::scene::default_scene();
+        let mut layout = crate::protocol::default_layout_settings();
+        layout.layout_preset = crate::protocol::LayoutPreset::ScreenOnly;
+        update_compositor_scene(
+            &state,
+            CompositorSceneUpdateParams {
+                transition_ms: None,
+                revision: 42,
+                scene: Some(scene.clone()),
+                layout: layout.clone(),
+                active_screen: None,
+            },
+        )
+        .await;
+
+        let stopped = stop_compositor_if_run_id(&state, &run_id)
+            .await
+            .expect("matching preview run stops");
+        assert_eq!(stopped.state, CompositorState::Stopped);
+        assert_eq!(stopped.run_id, None);
+        assert_eq!(stopped.frame_scene_revision, None);
+        assert_eq!(stopped.scene_revision, Some(42));
+        assert_eq!(stopped.scene_id.as_deref(), Some(scene.id.as_str()));
+        assert_eq!(
+            stopped
+                .scene_layout
+                .as_ref()
+                .map(|saved| &saved.layout_preset),
+            Some(&crate::protocol::LayoutPreset::ScreenOnly)
+        );
+        assert_eq!(stopped.scene_sources.len(), scene.sources.len());
+
+        let restarted = start_synthetic_compositor(state.clone(), preview_params(64, 36)).await;
+        assert_eq!(restarted.scene_revision, Some(42));
+        assert_eq!(
+            restarted
+                .scene_layout
+                .as_ref()
+                .map(|saved| &saved.layout_preset),
+            Some(&crate::protocol::LayoutPreset::ScreenOnly)
         );
     }
 

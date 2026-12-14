@@ -10,6 +10,7 @@ import {
   collectProcessResourceDetails,
   collectStableProcessResourceCheckpoint,
   compareProcessResourceCheckpoints,
+  isPreExecForkChild,
   ownedProcessLedgerPaths,
   parseProcessTable,
   parseWindowsProcessTable,
@@ -965,4 +966,56 @@ test('a checkout under a path that names FFmpeg is still the Electron app (Linux
   assert.equal(census.summary.backend?.count, 1)
   assert.equal(census.summary.ffmpeg?.count, 1)
   assert.equal(census.summary.ffprobe?.count, 1)
+})
+
+test('ignores a pre-execve fork child carrying its backend parent image (Linux census race)', async () => {
+  // Sampled during smoke:process-memory on Linux (2026-12-14): videorc-backend
+  // forked a child to exec ps/ffprobe and ps snapshotted it before execve(),
+  // producing a duplicate backend row with ppid === backend.pid and identical
+  // command, args, and CoW RSS (2 * 143260 KB).
+  const table = parseProcessTable(`
+  1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate
+  1010  1000 1000 141000 Videorc /repo/target/release/Videorc --backend /repo/target/release/videorc-backend
+  1020  1010 1000 143260 videorc-backend /repo/target/release/videorc-backend --port 0
+  1021  1020 1000 143260 videorc-backend /repo/target/release/videorc-backend --port 0
+`)
+  const byPid = new Map(table.map((row) => [row.pid, row]))
+  assert.equal(isPreExecForkChild(table[2], byPid, { app: 'gpui' }), false)
+  assert.equal(isPreExecForkChild(table[3], byPid, { app: 'gpui' }), true)
+  assert.equal(classifyProcessInTable(table[3], byPid, { app: 'gpui' }), 'pre-exec-fork')
+
+  const census = await collectProcessCensus({
+    ledgerPaths: [],
+    pgid: 1000,
+    app: 'gpui',
+    readProcessTable: async () => table
+  })
+  assert.deepEqual(census.summary['gpui-app'], { count: 1, rssKb: 141000 })
+  assert.deepEqual(census.summary.backend, { count: 1, rssKb: 143260 })
+  assert.equal(
+    census.processRows.some((row) => row.pid === 1021),
+    false
+  )
+  assert.equal(
+    census.processGroupRows.some((row) => row.pid === 1021),
+    false
+  )
+})
+
+test('still counts a real second backend spawned by the app or orphaned under pid 1', async () => {
+  const table = parseProcessTable(`
+  1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate
+  1010  1000 1000 141000 Videorc /repo/target/release/Videorc --backend /repo/target/release/videorc-backend
+  1020  1010 1000 143260 videorc-backend /repo/target/release/videorc-backend --port 0
+  1022  1010 1000 143260 videorc-backend /repo/target/release/videorc-backend --port 0
+  1023     1 1000  80000 videorc-backend /repo/target/release/videorc-backend --port 0
+`)
+  const census = await collectProcessCensus({
+    ledgerPaths: [],
+    pgid: 1000,
+    app: 'gpui',
+    readProcessTable: async () => table
+  })
+  assert.equal(census.summary.backend?.count, 3)
+  assert.equal(census.summary.backend?.rssKb, 143260 + 143260 + 80000)
 })

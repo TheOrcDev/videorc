@@ -1724,7 +1724,12 @@ impl Render for FirstRunScreen {
                 _ => None,
             };
             if let Some(target) = target {
-                cx.on_next_frame(window, move |_, window, cx| window.focus(&target, cx));
+                // Defer to the end of this render's effect flush rather than
+                // `on_next_frame`: waiting for the next platform frame callback
+                // lets a pointer click on another control (such as the Sound
+                // step's gain slider) land first and then have its focus stolen
+                // back to the step's initial control.
+                window.defer(cx, move |window, cx| window.focus(&target, cx));
             }
         }
 

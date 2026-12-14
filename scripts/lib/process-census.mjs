@@ -108,8 +108,11 @@ export async function collectProcessCensus({
   for (const row of processGroupRows) {
     interestingPids.add(row.pid)
   }
+  const recordPids = new Set(records.map((record) => record.pid))
+  const isForkTransient = (row) =>
+    !recordPids.has(row.pid) && isPreExecForkChild(row, rowsByPid, { app })
   const processRows = processTable
-    .filter((row) => interestingPids.has(row.pid))
+    .filter((row) => interestingPids.has(row.pid) && !isForkTransient(row))
     .map((row) => ({ ...row, role: classifyProcessInTable(row, rowsByPid, { app }) }))
     .sort((a, b) => a.pid - b.pid)
   const aliveRecords = records.filter((record) => rowsByPid.has(record.pid))
@@ -120,10 +123,12 @@ export async function collectProcessCensus({
     aliveRecords,
     deadRecords,
     processRows,
-    processGroupRows: processGroupRows.map((row) => ({
-      ...row,
-      role: classifyProcessInTable(row, rowsByPid, { app })
-    })),
+    processGroupRows: processGroupRows
+      .filter((row) => !isForkTransient(row))
+      .map((row) => ({
+        ...row,
+        role: classifyProcessInTable(row, rowsByPid, { app })
+      })),
     summary: summarizeRows(processRows)
   }
 }
@@ -559,6 +564,35 @@ export function parseWindowsProcessTable(stdout) {
 }
 
 /**
+ * Singleton app/engine roles that never legitimately spawn a child keeping the
+ * parent's own executable and argv. On POSIX, `ps` can snapshot a child in the
+ * window between `fork()` and `execve()` (for example `videorc-backend`
+ * spawning its 1 s diagnostics `ps` or an `ffmpeg`/`ffprobe` worker): the child
+ * briefly carries the parent's `comm`, `args`, and CoW `rssKb`. Ignoring that
+ * pre-exec child avoids a phantom duplicate role and doubled RSS while still
+ * flagging a real second backend spawned by the app or orphaned under pid 1.
+ */
+const PRE_EXEC_FORK_PARENT_ROLES = new Set([
+  'backend',
+  'gpui-app',
+  'electron-main',
+  'native-preview-helper'
+])
+
+export function isPreExecForkChild(row, rowsByPid, { app = processAppKind() } = {}) {
+  if (!row || !rowsByPid) return false
+  const parent = rowsByPid.get(row.ppid)
+  if (!parent || parent.pid === row.pid) return false
+  const role = classifyProcess(row, { app })
+  if (!PRE_EXEC_FORK_PARENT_ROLES.has(role)) return false
+  if (classifyProcess(parent, { app }) !== role) return false
+  return (
+    String(row.command ?? '').trim() === String(parent.command ?? '').trim() &&
+    String(row.args ?? '').trim() === String(parent.args ?? '').trim()
+  )
+}
+
+/**
  * Linux Chromium forks renderers and the GPU process from its zygotes, so
  * `ps` shows them all as `--type=zygote` (they inherit the zygote's argv).
  * Their role follows from ancestry instead: main → sandboxed zygote →
@@ -567,6 +601,7 @@ export function parseWindowsProcessTable(stdout) {
  * (Linux plan 0020).
  */
 export function classifyProcessInTable(row, rowsByPid, { app = processAppKind() } = {}) {
+  if (isPreExecForkChild(row, rowsByPid, { app })) return 'pre-exec-fork'
   const role = classifyProcess(row, { app })
   if (role !== 'electron-child' || !/--type=zygote(?:\s|$)/.test(row.args ?? '')) return role
   const isZygote = (candidate) => /--type=zygote(?:\s|$)/.test(candidate?.args ?? '')
