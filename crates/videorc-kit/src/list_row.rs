@@ -21,7 +21,7 @@
 //! enabled rows, wrapping, without choosing (Electron's rows move focus
 //! only; Enter, Space or a click chooses, through the row's `on_click`).
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, Axis, ClickEvent, ElementId, FocusHandle, FontWeight, IntoElement, KeyBinding,
@@ -747,19 +747,22 @@ impl RenderOnce for ListRadioGroup {
         let enabled: Vec<bool> = self.rows.iter().map(|row| !row.disabled).collect();
         let checked = self.rows.iter().position(|row| row.radio == Some(true));
         let stop = radio_tab_stop(&enabled, checked);
-        // Keyed by the row's id, not its place, so a row inserted or removed
-        // above the focused one leaves the focus on the same row.
-        let handles: Vec<FocusHandle> = self
-            .rows
-            .iter()
-            .map(|row| {
-                let key = SharedString::from(format!("{}/focus/{}", self.id, row.id));
-                window
-                    .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
-                    .read(cx)
-                    .clone()
-            })
-            .collect();
+        // Keyed by the row's own id, not its place, so a row inserted or
+        // removed above the focused one leaves the focus on the same row. The
+        // ids stay typed (`("row", 1)` and `"row-1"` print alike), under the
+        // group's own namespace.
+        let namespace = ElementId::NamedChild(Arc::new(self.id.clone()), "focus".into());
+        let handles: Vec<FocusHandle> = window.with_element_namespace(namespace, |window| {
+            self.rows
+                .iter()
+                .map(|row| {
+                    window
+                        .use_keyed_state(row.id.clone(), cx, |_, cx| cx.focus_handle())
+                        .read(cx)
+                        .clone()
+                })
+                .collect()
+        });
         let move_focus: MoveFocus = {
             let handles = handles.clone();
             let enabled = enabled.clone();
