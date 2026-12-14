@@ -109,3 +109,113 @@ test('a waiter whose wait ends inside the race names who holds the lock now', as
     s.done()
   }
 })
+
+const eperm = (path) =>
+  Object.assign(new Error(`EPERM: operation not permitted, mkdir '${path}'`), { code: 'EPERM' })
+
+// #3073 review (Windows): another process removes the stale lock while a
+// handle is still open on it, so it sits in STATUS_DELETE_PENDING. The
+// waiter's clear finds it "gone" and goes straight back to mkdir, which fails
+// with EPERM until the last handle closes. That is a lock still held: the
+// waiter sleeps a poll and takes it, instead of throwing.
+test('on Windows a lock still being removed (EPERM) is waited for a poll, then taken', async () => {
+  const s = scratch()
+  try {
+    const DEAD = 999_999
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), formatOwner({ lane: 'old run', pid: DEAD }))
+    let removed = false
+    let pending = false
+    const sleeps = []
+    const lock = await acquireAppRunLock({
+      lockPath: s.lockPath,
+      lane: 'crash smoke',
+      pid: 1234,
+      timeoutMs: 1_000,
+      pollMs: 5,
+      platform: 'win32',
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        // The last handle closes: the removal completes.
+        pending = false
+      },
+      makeDir: (path) => {
+        if (pending) throw eperm(path)
+        mkdirSync(path)
+      },
+      ancestors: () => [],
+      alive: (pid) => {
+        if (pid === DEAD && !removed) {
+          // Another waiter removes the stale lock inside this one's
+          // check-then-clear window, and it stays delete-pending.
+          removed = true
+          rmSync(s.lockPath, { recursive: true, force: true })
+          pending = true
+        }
+        return false
+      }
+    })
+    assert.equal(lock.held, 'taken')
+    assert.deepEqual(sleeps, [5], 'one poll while the removal finished')
+    assert.match(readFileSync(join(s.lockPath, 'owner'), 'utf8'), /^crash smoke pid 1234 /)
+    lock.release()
+  } finally {
+    s.done()
+  }
+})
+
+test('on Windows a lock that stays delete-pending past the wait throws, naming it', async () => {
+  const s = scratch()
+  try {
+    let clock = 1_000
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 50,
+        pollMs: 5,
+        platform: 'win32',
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms
+        },
+        makeDir: (path) => {
+          throw eperm(path)
+        },
+        ancestors: () => []
+      }),
+      /is still being removed \(EPERM\)/
+    )
+  } finally {
+    s.done()
+  }
+})
+
+test('off Windows EPERM from mkdir is a real permission error and throws at once', async () => {
+  const s = scratch()
+  try {
+    const sleeps = []
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 1_000,
+        pollMs: 5,
+        platform: 'darwin',
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        },
+        makeDir: (path) => {
+          throw eperm(path)
+        },
+        ancestors: () => []
+      }),
+      { code: 'EPERM' }
+    )
+    assert.deepEqual(sleeps, [])
+  } finally {
+    s.done()
+  }
+})

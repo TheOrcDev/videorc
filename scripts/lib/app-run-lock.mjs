@@ -242,6 +242,18 @@ function lockAgeMs(lockPath, now) {
   }
 }
 
+/**
+ * Windows: a lock directory another process is removing while some handle
+ * (a waiter's stat, Defender, the indexer) is still open on it stays in
+ * STATUS_DELETE_PENDING. stat, read and mkdir on it fail with EPERM until the
+ * last handle closes, so it reads as "gone" but can't be made yet. That is a
+ * lock still on its way out: wait a poll and try again. On POSIX, EPERM from
+ * mkdir is a real permission problem and is thrown.
+ */
+export function isDeletePending(error, platform = process.platform) {
+  return platform === 'win32' && error?.code === 'EPERM'
+}
+
 // What this process holds, for `requireAppRunLock` and the exit hooks.
 let held = null
 /** Does this process hold the app-run lock it took itself? */
@@ -267,7 +279,8 @@ function installReleaseHooks() {
 /**
  * Takes the lock, waiting for a live holder. Resolves with `{ lockPath,
  * release, held }` (`held: 'self' | 'ancestor' | 'taken'`).
- * Injection points (`alive`, `ancestors`, `now`, `sleep`) are for tests.
+ * Injection points (`alive`, `ancestors`, `now`, `sleep`, `makeDir`,
+ * `platform`) are for tests.
  */
 export async function acquireAppRunLock({
   lane = process.env.VIDEORC_LANE || 'unnamed-lane',
@@ -280,14 +293,16 @@ export async function acquireAppRunLock({
   now = Date.now,
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   onWait = () => {},
-  pid = process.pid
+  pid = process.pid,
+  makeDir = mkdirSync,
+  platform = process.platform
 } = {}) {
   if (held && held.lockPath === lockPath) return { ...held, held: 'self' }
   const deadline = now() + timeoutMs
   let lastWaitNote = Number.NEGATIVE_INFINITY
   for (;;) {
     try {
-      mkdirSync(lockPath)
+      makeDir(lockPath)
       const owner = formatOwner({ lane, pid, time: new Date(now()) })
       writeFileSync(join(lockPath, 'owner'), owner)
       const mine = owner
@@ -311,6 +326,17 @@ export async function acquireAppRunLock({
       installReleaseHooks()
       return handle
     } catch (error) {
+      if (isDeletePending(error, platform)) {
+        // The lock is still being removed (it read as cleared or gone a
+        // moment ago): held for now, so wait a poll before the next take.
+        if (now() >= deadline) {
+          throw new Error(
+            `${lockPath} is still being removed (${error.code}); waited ${Math.round(timeoutMs / 1000)} s. Try again when it is gone.`
+          )
+        }
+        await sleep(pollMs)
+        continue
+      }
       if (error.code !== 'EEXIST') throw error
     }
     const ownerText = readOwnerRaw(lockPath)
