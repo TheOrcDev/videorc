@@ -411,7 +411,10 @@ impl RenderOnce for Button {
             FontWeight::MEDIUM
         };
         let focus_id = ElementId::from((self.id.clone(), "focus"));
-        let tooltip_id = ElementId::from((self.id.clone(), "tooltip"));
+        let tooltip_id = self
+            .tooltip
+            .is_some()
+            .then(|| ElementId::from((self.id.clone(), "tooltip")));
         let mut button = gpui_base::Button::new(self.id)
             .group(GROUP)
             .disabled(disabled)
@@ -456,16 +459,14 @@ impl RenderOnce for Button {
             button = button.child(chrome::ring_outline(t.ring, r));
         }
         button = button.track_focus(&focus);
-        if let Some(text) = self.tooltip {
+        if let Some((text, tooltip_id)) = self.tooltip.zip(tooltip_id) {
             // GPUI keeps a shown tooltip's view until the pointer leaves, so
             // the tooltip reads the button's words as they are now: a press
             // that changes them (the theme button) updates it at once.
             let words = window.use_keyed_state(tooltip_id, cx, |_, _| text.clone());
             if *words.read(cx) != text {
-                words.update(cx, |words, cx| {
-                    *words = text;
-                    cx.notify();
-                });
+                // No notify: this render is the frame the tooltip draws in.
+                words.update(cx, |words, _| *words = text);
             }
             button = button.tooltip(crate::tooltip::live_tooltip(words, self.tooltip_action));
         }

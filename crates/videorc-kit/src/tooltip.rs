@@ -38,6 +38,34 @@ pub struct Tooltip {
     shortcut: Option<ShortcutSource>,
 }
 
+// Tooltip views alive on this thread (GPUI's), in a debug build: GPUI drops
+// each one when it hides, and a test holds that across shows.
+#[cfg(debug_assertions)]
+thread_local! {
+    static LIVE_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tooltip views are alive on this thread (debug builds; tests).
+#[cfg(debug_assertions)]
+pub fn live_views() -> usize {
+    LIVE_VIEWS.with(std::cell::Cell::get)
+}
+
+impl Tooltip {
+    fn new(text: Words, shortcut: Option<ShortcutSource>) -> Self {
+        #[cfg(debug_assertions)]
+        LIVE_VIEWS.with(|live| live.set(live.get() + 1));
+        Self { text, shortcut }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Tooltip {
+    fn drop(&mut self) {
+        LIVE_VIEWS.with(|live| live.set(live.get().saturating_sub(1)));
+    }
+}
+
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current(window, cx).theme();
@@ -98,11 +126,8 @@ pub fn tooltip(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: Words::Fixed(text.clone()),
-            shortcut: None,
-        })
-        .into()
+        cx.new(|_| Tooltip::new(Words::Fixed(text.clone()), None))
+            .into()
     }
 }
 
@@ -115,36 +140,31 @@ pub fn tooltip_with_action(
     let text = text.into();
     let action = action.boxed_clone();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: Words::Fixed(text.clone()),
-            shortcut: Some(ShortcutSource::Action(action.boxed_clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Action(action.boxed_clone())),
+            )
         })
         .into()
     }
 }
 
 /// A tooltip that says `words` as they are whenever it draws, with the key
-/// chip for `action` if any: the owner updates `words` and a tooltip already
-/// on screen follows at once.
+/// chip for `action` if any. The owner updates `words` while it renders
+/// (`Button` does), and GPUI prepaints a shown tooltip after the window's
+/// views in the same frame, so the tooltip follows at once. It holds no
+/// subscription: nothing outlives the view when the tooltip hides.
 pub fn live_tooltip(
     words: Entity<SharedString>,
     action: Option<Box<dyn Action>>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
-        let words = words.clone();
         let shortcut = action
             .as_ref()
             .map(|action| ShortcutSource::Action(action.boxed_clone()));
-        cx.new(|cx| {
-            // A change of words draws the tooltip again, even when nothing
-            // else in the window moves.
-            cx.observe(&words, |_, _, cx| cx.notify()).detach();
-            Tooltip {
-                text: Words::Live(words),
-                shortcut,
-            }
-        })
-        .into()
+        cx.new(|_| Tooltip::new(Words::Live(words.clone()), shortcut))
+            .into()
     }
 }
 
@@ -157,9 +177,11 @@ pub fn tooltip_with_shortcut(
     let text = text.into();
     let shortcut = shortcut.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: Words::Fixed(text.clone()),
-            shortcut: Some(ShortcutSource::Keystrokes(shortcut.clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Keystrokes(shortcut.clone())),
+            )
         })
         .into()
     }
@@ -174,9 +196,11 @@ pub fn tooltip_with_accelerator(
     let text = text.into();
     let accelerator = accelerator.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: Words::Fixed(text.clone()),
-            shortcut: Some(ShortcutSource::Accelerator(accelerator.clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Accelerator(accelerator.clone())),
+            )
         })
         .into()
     }

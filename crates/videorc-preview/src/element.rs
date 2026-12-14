@@ -1740,8 +1740,7 @@ async fn watchdog(
             // park, the contract isn't reset: the phase stays,
             // so a Preview that was presenting is still presenting when it
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
-            last_frames_rendered = None;
-            last_presented = None;
+            // The frame counters restart where they stand at the return.
             was_hidden = true;
             continue;
         }
