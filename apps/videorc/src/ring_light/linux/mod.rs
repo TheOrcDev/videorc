@@ -739,6 +739,10 @@ fn open_one(
 }
 
 impl Presenter for LinuxPresenter {
+    fn capture_note(&self) -> Option<&'static str> {
+        Some(CAPTURE_NOTE)
+    }
+
     fn unavailable_reason(&self) -> Option<String> {
         match &self.shared.borrow().server {
             Server::Wayland { probe } => wayland_unavailable(probe).map(str::to_string),

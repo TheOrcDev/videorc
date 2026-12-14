@@ -9,6 +9,8 @@ import {
   bannerKeyLit,
   buddyKeyIntent,
   buddyKeyLit,
+  ringLightKeyIntent,
+  ringLightKeyLit,
   layoutKeyLit,
   sceneActionIntent,
   sceneActionOptions,
@@ -246,6 +248,18 @@ class BuddyLiveToggle extends VideorcAction<JsonObject> {
   }
 }
 
+@action({ UUID: 'com.videorc.streamdeck.ring-light-toggle' })
+class RingLightToggle extends VideorcAction<JsonObject> {
+  protected renderTitle: TitleRenderer = (state, connected) =>
+    !connected ? 'Videorc\noffline' : ringLightKeyLit(state) ? 'Ring light\nON' : 'Ring light'
+  protected override renderPressed(state: RemoteState | null): boolean {
+    return ringLightKeyLit(state)
+  }
+  protected intentFor(): Record<string, unknown> {
+    return ringLightKeyIntent()
+  }
+}
+
 type SavedSceneSettings = { sceneId?: string }
 
 @action({ UUID: 'com.videorc.streamdeck.saved-scene' })
@@ -476,6 +490,7 @@ streamDeck.actions.registerAction(new StreamToggle())
 streamDeck.actions.registerAction(new MicToggle())
 streamDeck.actions.registerAction(new SystemAudioToggle())
 streamDeck.actions.registerAction(new BuddyLiveToggle())
+streamDeck.actions.registerAction(new RingLightToggle())
 streamDeck.actions.registerAction(new SceneApply())
 streamDeck.actions.registerAction(new SavedSceneApply())
 streamDeck.actions.registerAction(new ScreenHideToggle())

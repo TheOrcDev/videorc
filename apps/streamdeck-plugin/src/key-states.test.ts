@@ -5,6 +5,8 @@ import {
   bannerKeyLit,
   buddyKeyIntent,
   buddyKeyLit,
+  ringLightKeyIntent,
+  ringLightKeyLit,
   layoutKeyLit,
   micKeyLit,
   recordKeyIntent,
@@ -130,6 +132,9 @@ test('the Buddy key lights while Buddy Live is on, and a press toggles it', () =
   assert.equal(buddyKeyLit({ buddyLive: true }), true)
   assert.equal(buddyKeyLit({ buddyLive: false }), false)
   assert.equal(buddyKeyLit({}), false)
+  assert.equal(ringLightKeyLit({ ringLight: true }), true)
+  assert.equal(ringLightKeyLit({}), false, 'an app without the ring light')
+  assert.deepEqual(ringLightKeyIntent(), { kind: 'ringLightToggle' })
   assert.equal(buddyKeyLit(null), false)
   assert.deepEqual(buddyKeyIntent(), { kind: 'buddyLiveToggle' })
 })

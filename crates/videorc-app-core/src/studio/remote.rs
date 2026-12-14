@@ -40,7 +40,7 @@ use videorc_protocol::{DeviceKind, DeviceStatus, RecordingState};
 
 use super::audio_mixer;
 use super::remote_actions::{BannerVerb, PrivacyMode, SoundVerb};
-use super::remote_app::BuddyLiveVerb;
+use super::remote_app::{BuddyLiveVerb, RingLightVerb};
 use super::session::{SessionActivity, SessionStartIntent};
 use super::{Connection, MicrophoneMode, StartOutcome, Studio, StudioBackend, StudioSnapshot};
 use crate::client::RemoteIntentEnvelope;
@@ -141,6 +141,9 @@ pub struct RemoteState {
     pub system_audio_on: bool,
     pub system_audio_available: bool,
     pub buddy_live: bool,
+    /// Plan 263 R7: the ring light is on (the Stream Deck key's lit state).
+    /// One boolean; no screen, name or setting.
+    pub ring_light: bool,
     pub stream_manager: RemoteStreamManager,
 }
 
@@ -237,6 +240,7 @@ pub struct RemoteExtras {
     pub stream_manager: RemoteStreamManager,
     pub screens: Vec<RemoteNamed>,
     pub screen_moves: ScreenMoves,
+    pub ring_light: bool,
 }
 
 /// What only the app can tell the surface: which of its windows are open,
@@ -247,6 +251,8 @@ pub struct RemoteAppFacts {
     pub stream_manager: RemoteStreamManager,
     pub screens: Vec<RemoteNamed>,
     pub screen_moves: ScreenMoves,
+    /// Plan 263 R7: the ring light is on.
+    pub ring_light: bool,
 }
 
 /// An intent's string field (`typeof fields.x === 'string' ? fields.x :
@@ -400,6 +406,7 @@ pub fn surface_of(snapshot: &StudioSnapshot, extras: &RemoteExtras) -> RemoteSur
             system_audio_on: available && shown,
             system_audio_available: available,
             buddy_live: extras.buddy_live,
+            ring_light: extras.ring_light,
             stream_manager: extras.stream_manager.clone(),
         },
         describe: RemoteDescribe {
@@ -510,6 +517,7 @@ impl<B: StudioBackend> Studio<B> {
             extras.stream_manager = facts.stream_manager;
             extras.screens = facts.screens;
             extras.screen_moves = facts.screen_moves;
+            extras.ring_light = facts.ring_light;
         });
     }
 
@@ -846,6 +854,10 @@ impl<B: StudioBackend> Studio<B> {
             "buddyLiveOn" => self.remote_buddy_live(BuddyLiveVerb::On).await,
             "buddyLiveOff" => self.remote_buddy_live(BuddyLiveVerb::Off).await,
             "buddyLiveToggle" => self.remote_buddy_live(BuddyLiveVerb::Toggle).await,
+            // Plan 263 R7: the ring light, run by the app.
+            "ringLightOn" => self.remote_ring_light(RingLightVerb::On).await,
+            "ringLightOff" => self.remote_ring_light(RingLightVerb::Off).await,
+            "ringLightToggle" => self.remote_ring_light(RingLightVerb::Toggle).await,
             _ => refused(copy::UNSUPPORTED),
         }
     }

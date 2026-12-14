@@ -221,6 +221,7 @@ impl RingLightPanel {
             Target::Screen(id) => Some(id),
             _ => None,
         });
+        let capture_note = core.capture_note();
         let camera_on_picked = picked
             .as_ref()
             .is_some_and(|picked| camera_screen(&screens, core.camera_builtin()) == Some(picked));
@@ -405,6 +406,10 @@ impl RingLightPanel {
                     .children(
                         camera_on_picked
                             .then(|| line("ring-light-camera-screen", CAMERA_SCREEN_LINE.into())),
+                    )
+                    // Linux: the portal can't leave the light out (R6).
+                    .children(
+                        capture_note.map(|note| line("ring-light-capture-note", note.to_string())),
                     ),
             )
             .children(sliders)

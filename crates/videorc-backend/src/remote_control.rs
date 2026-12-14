@@ -74,6 +74,12 @@ pub enum RemoteIntent {
     BuddyLiveOn,
     BuddyLiveOff,
     BuddyLiveToggle,
+    /// The ring light on/off (plan 263 R7), the Stream Deck's Ring light
+    /// key. The app runs it through its own toggle and its three-a-second
+    /// limit; the leak argument is in docs/remote-control.md.
+    RingLightOn,
+    RingLightOff,
+    RingLightToggle,
     #[serde(rename_all = "camelCase")]
     SceneApply {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +184,7 @@ impl RemoteIntent {
             Self::MicMute | Self::MicUnmute | Self::MicToggle => "mic",
             Self::SystemAudioOn | Self::SystemAudioOff | Self::SystemAudioToggle => "system-audio",
             Self::BuddyLiveOn | Self::BuddyLiveOff | Self::BuddyLiveToggle => "buddy",
+            Self::RingLightOn | Self::RingLightOff | Self::RingLightToggle => "ring-light",
             Self::SceneApply { .. } => "scene",
             Self::TakeoverShow { .. } | Self::TakeoverHide => "takeover",
             // A banner key and a takeover key are two keys: a "Be right back"
@@ -608,6 +615,33 @@ mod tests {
             RemoteIntent::MicToggle.debounce_kind()
         );
         assert!(serde_json::from_str::<RemoteIntent>(r#"{"kind":"systemAudioMute"}"#).is_err());
+    }
+
+    /// Plan 263 R7: the Ring light key's three forms, one bucket of their
+    /// own, so a bouncing key never interleaves them and the Sidekick key
+    /// beside it still passes.
+    #[test]
+    fn ring_light_intents_use_their_wire_tags_and_one_bucket() {
+        for (wire, intent) in [
+            ("ringLightOn", RemoteIntent::RingLightOn),
+            ("ringLightOff", RemoteIntent::RingLightOff),
+            ("ringLightToggle", RemoteIntent::RingLightToggle),
+        ] {
+            let parsed: RemoteIntent =
+                serde_json::from_str(&format!(r#"{{"kind":"{wire}"}}"#)).unwrap();
+            assert_eq!(parsed, intent);
+            assert!(parsed.validate().is_ok());
+            assert_eq!(parsed.debounce_kind(), "ring-light");
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                serde_json::json!({ "kind": wire })
+            );
+        }
+        assert_ne!(
+            RemoteIntent::RingLightToggle.debounce_kind(),
+            RemoteIntent::BuddyLiveToggle.debounce_kind()
+        );
+        assert!(serde_json::from_str::<RemoteIntent>(r#"{"kind":"ringLightBrightness"}"#).is_err());
     }
 
     #[test]

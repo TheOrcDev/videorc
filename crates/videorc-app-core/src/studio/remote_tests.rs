@@ -171,6 +171,8 @@ fn the_apps_extras_reach_the_surface() {
     assert_eq!(surface["state"]["screenHidden"], json!(true));
     assert_eq!(surface["state"]["activeTakeoverId"], json!("t1"));
     assert_eq!(surface["state"]["buddyLive"], json!(true));
+    // Plan 263 R7: off until the app says the ring light is on.
+    assert_eq!(surface["state"]["ringLight"], json!(false));
     assert_eq!(
         surface["state"]["streamManager"],
         json!({"screenId": "2", "visible": true, "hiddenFromStream": true})
@@ -307,6 +309,57 @@ async fn a_window_key_needs_a_window_videorc_has() {
             "{fields}"
         );
     }
+}
+
+/// Plan 263 R7: the ring light's three keys go to the app, which answers;
+/// with no app listening they answer as an update would.
+#[tokio::test]
+async fn the_ring_light_keys_are_the_apps_to_run() {
+    use super::super::remote_app::{AppRemoteAction, RingLightVerb};
+    let studio = silent_studio();
+    let press = |kind: &'static str| {
+        let studio = studio.clone();
+        async move {
+            studio
+                .execute_remote_intent(&intent_with(json!({ "kind": kind })))
+                .await
+        }
+    };
+    assert_eq!(press("ringLightToggle").await, no(copy::UNSUPPORTED));
+
+    let (listener, mut keys) = tokio::sync::mpsc::unbounded_channel();
+    studio.set_remote_app_listener(Some(listener));
+    let app = tokio::spawn(async move {
+        let mut asked = Vec::new();
+        while let Some(key) = keys.recv().await {
+            let outcome = match key.action {
+                AppRemoteAction::RingLight(RingLightVerb::Off) => {
+                    refused("Pressed too fast. Press again in a moment.")
+                }
+                _ => accepted(),
+            };
+            asked.push(key.action.clone());
+            key.answer(outcome);
+            if asked.len() == 3 {
+                break;
+            }
+        }
+        asked
+    });
+    assert_eq!(press("ringLightOn").await, accepted());
+    assert_eq!(
+        press("ringLightOff").await,
+        no("Pressed too fast. Press again in a moment.")
+    );
+    assert_eq!(press("ringLightToggle").await, accepted());
+    assert_eq!(
+        app.await.expect("the app"),
+        [
+            AppRemoteAction::RingLight(RingLightVerb::On),
+            AppRemoteAction::RingLight(RingLightVerb::Off),
+            AppRemoteAction::RingLight(RingLightVerb::Toggle),
+        ]
+    );
 }
 
 #[tokio::test]

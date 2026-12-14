@@ -39,6 +39,7 @@ use videorc_app_core::ring_light::{
     AutoOn, AutoOnStep, DisplayId, Edge, Edges, Exclusion, FADE, Look, RingLight,
     RingLightSettings, RingLightState, ScreenInfo, Target, target_display,
 };
+use videorc_app_core::studio::remote_app::RingLightVerb;
 use videorc_app_core::studio::ui_local::UiLocal;
 
 /// The control's disabled reason where no presenter exists yet.
@@ -200,6 +201,11 @@ pub trait Presenter {
     fn capture_source_id(&self, _display: &DisplayId) -> Option<String> {
         None
     }
+    /// A line the popover shows under Screen when this platform can't keep
+    /// the light out of a capture at all (Linux's portal has no exclusion).
+    fn capture_note(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A platform without a presenter: the control is disabled with a reason.
@@ -317,6 +323,10 @@ impl Core {
 
     pub fn screens(&self) -> Vec<ScreenInfo> {
         self.presenter.screens()
+    }
+
+    pub fn capture_note(&self) -> Option<&'static str> {
+        self.presenter.capture_note()
     }
 
     pub fn camera_builtin(&self) -> Option<bool> {
@@ -905,6 +915,50 @@ pub fn set_on(on: bool, cx: &mut App) {
     }
 }
 
+/// A remote key's refusal when it came inside the flash limit.
+pub const PRESSED_TOO_FAST: &str = "Pressed too fast. Press again in a moment.";
+/// A remote key's refusal with no screen connected.
+pub const NO_SCREEN: &str = "There's no screen to light.";
+
+/// What a remote key asks for, from the state the light is in.
+fn remote_wants(verb: RingLightVerb, on: bool) -> bool {
+    match verb {
+        RingLightVerb::On => true,
+        RingLightVerb::Off => false,
+        RingLightVerb::Toggle => !on,
+    }
+}
+
+/// Plan 263 R7: a Stream Deck, phone or agent key, through the toggle's
+/// own path (the flash limit included). Answers accepted, or why not; it
+/// says nothing about the screens (the leak argument in
+/// docs/remote-control.md).
+pub fn remote(
+    verb: RingLightVerb,
+    cx: &mut App,
+) -> videorc_app_core::studio::remote::IntentOutcome {
+    use videorc_app_core::studio::remote::{accepted, copy, refused};
+    let Some(controller) = controller(cx) else {
+        return refused(copy::UNSUPPORTED);
+    };
+    controller.update(cx, |this, cx| {
+        if let RingLightState::Unavailable { reason } = this.state() {
+            return refused(reason.clone());
+        }
+        let want = remote_wants(verb, this.state().is_on());
+        if this.state().is_on() != want {
+            this.set_on(want, cx);
+        }
+        if this.state().is_on() == want {
+            accepted()
+        } else if want && this.core.target() == Target::NoScreens {
+            refused(NO_SCREEN)
+        } else {
+            refused(PRESSED_TOO_FAST)
+        }
+    })
+}
+
 /// ⌘K's "Ring light settings": the Studio's control opens its popover.
 pub fn request_settings(cx: &mut App) {
     if let Some(controller) = controller(cx) {
@@ -1432,6 +1486,15 @@ mod tests {
         core.set_capture_status(None);
         assert!(core.settle_exclusion());
         assert_eq!(core.snapshot()["exclusion"], json!("not-needed"));
+    }
+
+    #[test]
+    fn a_remote_key_wants_its_verb_or_the_other_state() {
+        assert!(remote_wants(RingLightVerb::On, true));
+        assert!(remote_wants(RingLightVerb::On, false));
+        assert!(!remote_wants(RingLightVerb::Off, true));
+        assert!(remote_wants(RingLightVerb::Toggle, false));
+        assert!(!remote_wants(RingLightVerb::Toggle, true));
     }
 
     #[test]

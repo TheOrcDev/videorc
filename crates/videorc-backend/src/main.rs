@@ -32332,6 +32332,10 @@ mod agent_role_tests {
     /// on the phone"). Re-pinned for StreamManagerScreenSwap and
     /// StreamManagerFrontOrClose (the Stream Manager Screen key), with their
     /// leak argument in plans/230-stream-manager-screen-key.md (D5).
+    /// Re-pinned for RingLightOn / RingLightOff / RingLightToggle (plan 263
+    /// R7, the Stream Deck's Ring light key), with their leak argument in
+    /// docs/remote-control.md ("Ring light on the Stream Deck and the
+    /// phone").
     #[test]
     fn remote_surface_is_pinned_to_dc1309cb() {
         assert_eq!(
@@ -32360,7 +32364,7 @@ mod agent_role_tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
-            hash, "d9b675dbe0e1bc284d5ff648f18e36946066ebe13ec50cb6bdb04a684fdfbbd3",
+            hash, "97a78212d5899a150deb795c1b1db7b3a9e8b4d69c4efc63ad0fc9328f285626",
             "RemoteIntent is not byte-identical to its Stream Manager Screen pin"
         );
     }

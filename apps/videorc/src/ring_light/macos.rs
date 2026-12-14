@@ -24,8 +24,10 @@
 //! The panel's coordinates are AppKit's (bottom-left origin); the core's
 //! geometry is top-left, so each rect flips against the screen's height.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
@@ -47,6 +49,7 @@ use objc2_quartz_core::{
 use serde_json::{Value, json};
 use videorc_app_core::ring_light::geometry::FADE_START;
 use videorc_app_core::ring_light::{DisplayId, Edge, FADE, Look, ScreenInfo, band_layout};
+use videorc_app_core::ring_light::{Edges, recede};
 
 use super::Presenter;
 
@@ -192,6 +195,102 @@ struct Panel {
     screen: Option<(DisplayId, NSRect)>,
     /// A fade out is running; `finish_hide` takes the panel away.
     fading: bool,
+    /// Plan 263 R7: where the light recedes around the pointer.
+    recede: Rc<RefCell<Recede>>,
+    /// The mouse-moved monitors (global and local), only while lit.
+    monitors: Vec<Retained<AnyObject>>,
+}
+
+/// Plan 263 R7: a radial mask on the light layer, clear at the pointer and
+/// whole again at [`recede::SOFT_RADIUS`] points, set only while the
+/// pointer is within reach of a lit edge.
+struct Recede {
+    light: Retained<CALayer>,
+    mask: Retained<CAGradientLayer>,
+    /// The screen's AppKit frame, its band and lit edges.
+    frame: NSRect,
+    band: f64,
+    edges: Edges,
+    masked: bool,
+}
+
+/// `NSEventMaskMouseMoved | LeftMouseDragged | RightMouseDragged`.
+const POINTER_EVENTS: u64 = (1 << 5) | (1 << 6) | (1 << 7);
+
+impl Recede {
+    fn new(light: Retained<CALayer>) -> Self {
+        let mask = CAGradientLayer::new();
+        // SAFETY: AppKit's constant gradient type string.
+        mask.setType(unsafe { kCAGradientLayerRadial });
+        Self {
+            light,
+            mask,
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+            band: 0.0,
+            edges: Edges::ALL,
+            masked: false,
+        }
+    }
+
+    /// The pointer moved: recede around it near a lit edge, whole elsewhere.
+    fn update(&mut self) {
+        // SAFETY: a class method on the main thread (the monitors run there)
+        // returning an NSPoint in global bottom-left coordinates.
+        let location: NSPoint = unsafe { msg_send![objc2::class!(NSEvent), mouseLocation] };
+        let (w, h) = (self.frame.size.width, self.frame.size.height);
+        let pointer = (
+            location.x - self.frame.origin.x,
+            h - (location.y - self.frame.origin.y),
+        );
+        let at = recede::recede_at((w, h), self.band, self.edges, Some(pointer));
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        match at {
+            Some((x, y)) if w > 0.0 && h > 0.0 => {
+                let reach = (w * w + h * h).sqrt();
+                let (ux, uy) = (x / w, 1.0 - y / h);
+                let clear = CGColor::new_srgb(0.0, 0.0, 0.0, 0.0);
+                let solid = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
+                self.mask
+                    .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
+                self.mask.setStartPoint(NSPoint::new(ux, uy));
+                self.mask
+                    .setEndPoint(NSPoint::new(ux + reach / w, uy + reach / h));
+                // SAFETY: an array of CGColors, as `colors` documents.
+                unsafe {
+                    self.mask
+                        .setColors(Some(&colours(&[&*clear, &*clear, &*solid, &*solid])))
+                };
+                self.mask.setLocations(Some(&stops(&[
+                    0.0,
+                    recede::CLEAR_RADIUS / reach,
+                    recede::SOFT_RADIUS / reach,
+                    1.0,
+                ])));
+                if !self.masked {
+                    self.light.setMask(Some(&self.mask));
+                    self.masked = true;
+                }
+            }
+            _ => {
+                if self.masked {
+                    self.light.setMask(None);
+                    self.masked = false;
+                }
+            }
+        }
+        CATransaction::commit();
+    }
+
+    fn clear(&mut self) {
+        if self.masked {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.light.setMask(None);
+            CATransaction::commit();
+            self.masked = false;
+        }
+    }
 }
 
 fn rect_json(rect: NSRect) -> Value {
@@ -271,6 +370,7 @@ impl Panel {
         view.setLayer(Some(&root));
         view.setWantsLayer(true);
         let light = CALayer::new();
+        let light_for_recede = light.clone();
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         light.setOpacity(0.0);
@@ -285,6 +385,8 @@ impl Panel {
             built: None,
             screen: None,
             fading: false,
+            recede: Rc::new(RefCell::new(Recede::new(light_for_recede))),
+            monitors: Vec::new(),
         }
     }
 
@@ -365,7 +467,59 @@ impl Panel {
             self.bands.push(band);
         }
         CATransaction::commit();
+        {
+            let mut recede = self.recede.borrow_mut();
+            recede.band = layout.band;
+            recede.edges = look.edges;
+        }
         self.built = Some((size, scale, *look));
+    }
+
+    /// The mouse-moved monitors while lit, none otherwise (plan 263 R7).
+    fn follow_pointer(&mut self, lit: bool) {
+        if lit == !self.monitors.is_empty() {
+            return;
+        }
+        if !lit {
+            for monitor in self.monitors.drain(..) {
+                // SAFETY: a monitor NSEvent handed out, removed once.
+                let _: () = unsafe { msg_send![objc2::class!(NSEvent), removeMonitor: &*monitor] };
+            }
+            self.recede.borrow_mut().clear();
+            return;
+        }
+        let global = self.recede.clone();
+        let global_block = block2::RcBlock::new(move |_: NonNull<AnyObject>| {
+            if let Ok(mut recede) = global.try_borrow_mut() {
+                recede.update();
+            }
+        });
+        let local = self.recede.clone();
+        let local_block =
+            block2::RcBlock::new(move |event: NonNull<AnyObject>| -> *mut AnyObject {
+                if let Ok(mut recede) = local.try_borrow_mut() {
+                    recede.update();
+                }
+                event.as_ptr()
+            });
+        // SAFETY: NSEvent's monitor class methods on the main thread, with
+        // blocks of the documented shapes; mouse events need no
+        // accessibility grant.
+        unsafe {
+            let global: Option<Retained<AnyObject>> = msg_send![
+                objc2::class!(NSEvent),
+                addGlobalMonitorForEventsMatchingMask: POINTER_EVENTS,
+                handler: &*global_block
+            ];
+            let local: Option<Retained<AnyObject>> = msg_send![
+                objc2::class!(NSEvent),
+                addLocalMonitorForEventsMatchingMask: POINTER_EVENTS,
+                handler: &*local_block
+            ];
+            self.monitors.extend(global);
+            self.monitors.extend(local);
+        }
+        self.recede.borrow_mut().update();
     }
 
     fn set_lit(&self, lit: bool) {
@@ -442,7 +596,9 @@ impl Presenter for MacPresenter {
         if !panel.window.isVisible() {
             panel.window.orderFrontRegardless();
         }
+        panel.recede.borrow_mut().frame = screen.frame;
         panel.set_lit(lit);
+        panel.follow_pointer(lit);
         Ok(())
     }
 
@@ -450,13 +606,15 @@ impl Presenter for MacPresenter {
         if let Some(panel) = &mut self.panel {
             panel.fading = true;
             panel.set_lit(false);
+            panel.follow_pointer(false);
         }
     }
 
     fn finish_hide(&mut self) {
         if self.panel.as_ref().is_some_and(|panel| panel.fading)
-            && let Some(panel) = self.panel.take()
+            && let Some(mut panel) = self.panel.take()
         {
+            panel.follow_pointer(false);
             panel.window.orderOut(None);
             panel.window.close();
         }
@@ -499,6 +657,8 @@ impl Presenter for MacPresenter {
             "alpha": window.alphaValue(),
             "lightOpacity": panel.light.opacity(),
             "bands": panel.bands.len(),
+            "receding": panel.recede.borrow().masked,
+            "pointerMonitors": panel.monitors.len(),
             "windowNumber": window.windowNumber(),
             "visible": window.isVisible(),
             "isKey": window.isKeyWindow(),

@@ -38,7 +38,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     return useValue ? value : void 0;
 };
 import { privacyKeyTitle, privacyKeyIntent } from './privacy-key.js';
-import { bannerKeyLit, buddyKeyIntent, buddyKeyLit, layoutKeyLit, micKeyLit, recordKeyIntent, recordKeyLit, soundKeyLit, streamKeyIntent, streamKeyLit, streamManagerFrontOrCloseIntent, streamManagerScreenKeyAllows, streamManagerScreenKeyBlock, streamManagerScreenKeyIntent, streamManagerScreenKeyNotice, streamManagerScreenKeyLit, streamManagerScreenKeyTitle, systemAudioKeyLit, takeoverKeyIntent, takeoverKeyLit } from './key-states.js';
+import { bannerKeyLit, buddyKeyIntent, buddyKeyLit, ringLightKeyIntent, ringLightKeyLit, layoutKeyLit, sceneActionIntent, sceneActionOptions, sceneActionTitle, micKeyLit, recordKeyIntent, recordKeyLit, soundKeyLit, streamKeyIntent, streamKeyLit, streamManagerFrontOrCloseIntent, streamManagerScreenKeyAllows, streamManagerScreenKeyBlock, streamManagerScreenKeyIntent, streamManagerScreenKeyNotice, streamManagerScreenKeyLit, streamManagerScreenKeyTitle, systemAudioKeyLit, takeoverKeyIntent, takeoverKeyLit } from './key-states.js';
 import streamDeck, { action, SingletonAction } from '@elgato/streamdeck';
 import { createHoldGesture } from './hold-gesture.js';
 import { VideorcClient, sceneKeyIntent, sceneKeyTitle, bannerKeyIntent, bannerKeyTitle, soundKeyIntent, soundKeyTitle } from './videorc-client.js';
@@ -267,6 +267,31 @@ let BuddyLiveToggle = (() => {
     };
     return BuddyLiveToggle = _classThis;
 })();
+let RingLightToggle = (() => {
+    let _classDecorators = [action({ UUID: 'com.videorc.streamdeck.ring-light-toggle' })];
+    let _classDescriptor;
+    let _classExtraInitializers = [];
+    let _classThis;
+    let _classSuper = VideorcAction;
+    var RingLightToggle = class extends _classSuper {
+        static { _classThis = this; }
+        static {
+            const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(_classSuper[Symbol.metadata] ?? null) : void 0;
+            __esDecorate(null, _classDescriptor = { value: _classThis }, _classDecorators, { kind: "class", name: _classThis.name, metadata: _metadata }, null, _classExtraInitializers);
+            RingLightToggle = _classThis = _classDescriptor.value;
+            if (_metadata) Object.defineProperty(_classThis, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
+            __runInitializers(_classThis, _classExtraInitializers);
+        }
+        renderTitle = (state, connected) => !connected ? 'Videorc\noffline' : ringLightKeyLit(state) ? 'Ring light\nON' : 'Ring light';
+        renderPressed(state) {
+            return ringLightKeyLit(state);
+        }
+        intentFor() {
+            return ringLightKeyIntent();
+        }
+    };
+    return RingLightToggle = _classThis;
+})();
 let SavedSceneApply = (() => {
     let _classDecorators = [action({ UUID: 'com.videorc.streamdeck.saved-scene' })];
     let _classDescriptor;
@@ -310,21 +335,19 @@ let SceneApply = (() => {
             if (_metadata) Object.defineProperty(_classThis, Symbol.metadata, { enumerable: true, configurable: true, writable: true, value: _metadata });
             __runInitializers(_classThis, _classExtraInitializers);
         }
-        renderTitle = (state, connected) => !connected ? 'Videorc\noffline' : `Scene\n${state?.layoutPreset ?? ''}`;
+        // An old key names its own layout until a scene is chosen, never the
+        // scene on stream: each old key asks for a different scene.
+        renderTitle = (state, connected, settings) => sceneActionTitle(state, settings, connected);
         renderPressed(state, settings) {
-            return layoutKeyLit(state, settings.layoutPreset);
+            return settings.sceneId
+                ? state?.activeSavedSceneId === settings.sceneId
+                : layoutKeyLit(state, settings.layoutPreset);
         }
         intentFor(settings) {
-            if (!settings.layoutPreset) {
-                return null;
-            }
-            return { kind: 'sceneApply', layoutPreset: settings.layoutPreset };
+            return sceneActionIntent(settings);
         }
         inspectorOptions() {
-            return (client.describe?.layoutPresets ?? []).map((preset) => ({
-                value: preset,
-                label: preset
-            }));
+            return sceneActionOptions(client.state);
         }
     };
     return SceneApply = _classThis;
@@ -572,6 +595,7 @@ streamDeck.actions.registerAction(new StreamToggle());
 streamDeck.actions.registerAction(new MicToggle());
 streamDeck.actions.registerAction(new SystemAudioToggle());
 streamDeck.actions.registerAction(new BuddyLiveToggle());
+streamDeck.actions.registerAction(new RingLightToggle());
 streamDeck.actions.registerAction(new SceneApply());
 streamDeck.actions.registerAction(new SavedSceneApply());
 streamDeck.actions.registerAction(new ScreenHideToggle());

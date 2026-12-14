@@ -13,6 +13,7 @@ pub mod color;
 pub mod displays;
 pub mod flash;
 pub mod geometry;
+pub mod recede;
 pub mod settings;
 pub mod state;
 
