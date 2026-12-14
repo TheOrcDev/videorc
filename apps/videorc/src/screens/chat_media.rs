@@ -49,8 +49,50 @@ impl Picture {
     pub fn release(self, cx: &mut gpui::App) {
         match self {
             Self::Decoded { image, .. } => cx.drop_image(image, None),
-            Self::Ready { image, .. } => image.remove_asset(cx),
+            Self::Ready { image, .. } => release_image(image, cx),
             Self::Loading | Self::Failed => {}
+        }
+    }
+}
+
+/// Drops an `Image` shown with `img(..)` from GPUI: its texture from every
+/// window's sprite atlas and its decoded copy from the asset cache. GPUI
+/// keeps both until told: `remove_asset` alone left the texture in the
+/// atlas, and an image replaced without either stayed whole. Deferred, so it
+/// runs with no window borrowed (each window drops its own texture).
+pub fn release_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
+    cx.defer(move |cx| {
+        for handle in cx.windows() {
+            let image = image.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(render) = image.get_render_image(window, cx) {
+                    let _ = window.drop_image(render);
+                }
+            });
+        }
+        image.remove_asset(cx);
+    });
+}
+
+/// [`release_image`] for each image of a dropped set.
+pub fn release_images(images: impl IntoIterator<Item = Arc<gpui::Image>>, cx: &mut gpui::App) {
+    for image in images {
+        release_image(image, cx);
+    }
+}
+
+/// [`release_image`] for each replaced image the new set doesn't show too.
+/// An image's id is its bytes' hash, so the same picture loaded again
+/// shares the cache entry; releasing it would make the new one decode again.
+pub fn release_replaced<'a>(
+    old: impl IntoIterator<Item = Arc<gpui::Image>>,
+    new: impl IntoIterator<Item = &'a Arc<gpui::Image>>,
+    cx: &mut gpui::App,
+) {
+    let kept: std::collections::HashSet<u64> = new.into_iter().map(|image| image.id()).collect();
+    for image in old {
+        if !kept.contains(&image.id()) {
+            release_image(image, cx);
         }
     }
 }
@@ -370,6 +412,67 @@ fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small PNG `img(..)` can decode.
+    fn png() -> Vec<u8> {
+        let mut out = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    struct Shown(Option<Arc<gpui::Image>>);
+
+    impl gpui::Render for Shown {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement, Styled};
+            gpui::div().size_full().children(
+                self.0
+                    .clone()
+                    .map(|image| gpui::img(image).size(gpui::px(8.0))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_released_image_leaves_the_atlas_and_the_cache(cx: &mut gpui::TestAppContext) {
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png()));
+        let (view, window) = cx.add_window_view(|_, _| Shown(Some(image.clone())));
+        window.run_until_parked();
+        let render = window
+            .update(|window, cx| image.clone().get_render_image(window, cx))
+            .expect("the image decoded");
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&render)));
+        // Off screen, GPUI still keeps it: that is what leaked when a
+        // picture was replaced or evicted.
+        view.update(window, |shown, cx| {
+            shown.0 = None;
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&render)));
+        assert!(window.update(|_, cx| image.is_asset_cached(cx)));
+        window.update(|_, cx| release_image(image.clone(), cx));
+        window.run_until_parked();
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&render)));
+        assert!(!window.update(|_, cx| image.is_asset_cached(cx)));
+    }
+
+    #[gpui::test]
+    fn a_replacement_with_the_same_bytes_is_not_released(cx: &mut gpui::TestAppContext) {
+        let old = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png()));
+        let (_view, window) = cx.add_window_view(|_, _| Shown(Some(old.clone())));
+        window.run_until_parked();
+        let same = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png()));
+        window.update(|_, cx| release_replaced([old.clone()], [&same], cx));
+        window.run_until_parked();
+        assert!(window.update(|_, cx| same.is_asset_cached(cx)));
+    }
 
     const TINY_GIF: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
