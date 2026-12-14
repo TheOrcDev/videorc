@@ -102,6 +102,41 @@ impl ParentElement for ScrollArea {
     }
 }
 
+/// Tracks classic-scrollbar overflow across frames without oscillating when
+/// reserving the gutter narrows an aspect-ratio child just enough to drop
+/// below the overflow threshold (plan 261 S1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OverflowLatch {
+    overflow: bool,
+    width: f32,
+    height: f32,
+    toggles: u8,
+}
+
+impl OverflowLatch {
+    /// Updates the latch for the measured viewport size and overflow flag.
+    /// Returns `true` when the gutter state changed and one redraw is needed.
+    fn update(&mut self, width: f32, height: f32, now: bool) -> bool {
+        if (self.width - width).abs() > 0.5 || (self.height - height).abs() > 0.5 {
+            self.width = width;
+            self.height = height;
+            self.toggles = 0;
+        }
+        if self.overflow == now {
+            return false;
+        }
+        // If reserving the gutter just turned overflow off at the same
+        // viewport size (e.g. an aspect-ratio box grew slightly shorter),
+        // keep the gutter latched instead of toggling forever.
+        if self.toggles >= 1 && self.overflow && !now {
+            return false;
+        }
+        self.overflow = now;
+        self.toggles = self.toggles.saturating_add(1);
+        true
+    }
+}
+
 impl RenderOnce for ScrollArea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
@@ -119,18 +154,20 @@ impl RenderOnce for ScrollArea {
         let overflow = window.use_keyed_state(
             gpui::SharedString::from(format!("{}/overflow", self.id)),
             cx,
-            |_, _| false,
+            |_, _| OverflowLatch::default(),
         );
-        let gutter = classic && (self.stable_gutter || *overflow.read(cx));
+        let gutter = classic && (self.stable_gutter || overflow.read(cx).overflow);
         let watch = handle.clone();
         div()
             .relative()
             .size_full()
             .when(classic, |area| {
-                area.on_prepaint(move |_, window, cx| {
+                area.on_prepaint(move |bounds, window, cx| {
                     let now = watch.max_offset().y > px(0.5);
-                    if *overflow.read(cx) != now {
-                        overflow.update(cx, |o, _| *o = now);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    let changed = overflow.update(cx, |latch, _| latch.update(w, h, now));
+                    if changed {
                         // A redraw asked for in prepaint is dropped; ask
                         // from the next frame.
                         window.on_next_frame(|window, _| window.refresh());
@@ -193,5 +230,26 @@ impl RenderOnce for ScrollArea {
                         }),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_latch_stops_classic_gutter_oscillation_at_fixed_size() {
+        let mut latch = OverflowLatch::default();
+        // Initial overflow turns the gutter on (1 redraw).
+        assert!(latch.update(400.0, 600.0, true));
+        assert!(latch.overflow);
+        // Narrowing by the gutter drops an aspect-ratio child just under
+        // overflow at the same viewport size: keep the gutter latched rather
+        // than toggling forever.
+        assert!(!latch.update(400.0, 600.0, false));
+        assert!(latch.overflow);
+        // A real resize resets the latch so the gutter can drop again.
+        assert!(latch.update(500.0, 600.0, false));
+        assert!(!latch.overflow);
     }
 }

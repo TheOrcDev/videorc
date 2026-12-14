@@ -1,0 +1,999 @@
+{
+ "meta": {
+  "git": "7016fe76776c3e4abeec41d0c03eb0fb0dd50a4b",
+  "startedAt": "2026-12-14T06:03:17.211Z",
+  "args": {
+   "runs": 1,
+   "idleS": 60,
+   "recS": 60,
+   "settleS": 15,
+   "phases": [
+    "launch",
+    "idle",
+    "record",
+    "live",
+    "ui"
+   ],
+   "seed": null,
+   "budgets": null,
+   "maxLoad": 10,
+   "libraryRows": 500,
+   "pageRepeats": 5,
+   "waitMin": 60,
+   "camera": "none"
+  },
+  "loadAtStart": [
+   7.5712890625,
+   9.38623046875,
+   13.36865234375
+  ],
+  "host": "Apple M4",
+  "finishedAt": "2026-12-14T06:10:56.966Z",
+  "loaded": false
+ },
+ "summary": {
+  "launchBackendReadyMs": {
+   "n": 2,
+   "median": 122,
+   "p95": 177,
+   "min": 67,
+   "max": 177
+  },
+  "launchBackendConnectedMs": {
+   "n": 1,
+   "median": 639,
+   "p95": 639,
+   "min": 639,
+   "max": 639
+  },
+  "launchWindowMs": {
+   "n": 2,
+   "median": 326.5,
+   "p95": 403,
+   "min": 250,
+   "max": 403
+  },
+  "launchFirstFrameMs": {
+   "n": 1,
+   "median": 1395,
+   "p95": 1395,
+   "min": 1395,
+   "max": 1395
+  },
+  "launchInteractiveMs": {
+   "n": 1,
+   "median": 476,
+   "p95": 476,
+   "min": 476,
+   "max": 476
+  },
+  "idleCpuPct": {
+   "n": 1,
+   "median": 6.09,
+   "p95": 6.09,
+   "min": 6.09,
+   "max": 6.09
+  },
+  "idleAppCpuPct": {
+   "n": 1,
+   "median": 3.35,
+   "p95": 3.35,
+   "min": 3.35,
+   "max": 3.35
+  },
+  "idleBackendCpuPct": {
+   "n": 1,
+   "median": 2.75,
+   "p95": 2.75,
+   "min": 2.75,
+   "max": 2.75
+  },
+  "idleRedrawsPerSecond": {
+   "n": 1,
+   "median": 0,
+   "p95": 0,
+   "min": 0,
+   "max": 0
+  },
+  "idleEventsPerSecond": {
+   "n": 1,
+   "median": 33.54,
+   "p95": 33.54,
+   "min": 33.54,
+   "max": 33.54
+  },
+  "idleEventKbPerSecond": {
+   "n": 1,
+   "median": 33.04,
+   "p95": 33.04,
+   "min": 33.04,
+   "max": 33.04
+  },
+  "idlePatternCpuPct": {
+   "n": 1,
+   "median": 2.96,
+   "p95": 2.96,
+   "min": 2.96,
+   "max": 2.96
+  },
+  "idlePatternRedrawsPerSecond": {
+   "n": 1,
+   "median": 0.02,
+   "p95": 0.02,
+   "min": 0.02,
+   "max": 0.02
+  },
+  "idleClipsCpuPct": {
+   "n": 1,
+   "median": 11.01,
+   "p95": 11.01,
+   "min": 11.01,
+   "max": 11.01
+  },
+  "idleClipsFfmpegCpuPct": {
+   "n": 1,
+   "median": 1.62,
+   "p95": 1.62,
+   "min": 1.62,
+   "max": 1.62
+  },
+  "memoryAppMb": {
+   "n": 1,
+   "median": 165,
+   "p95": 165,
+   "min": 165,
+   "max": 165
+  },
+  "memoryBackendMb": {
+   "n": 1,
+   "median": 98,
+   "p95": 98,
+   "min": 98,
+   "max": 98
+  },
+  "recordCpuPct": {
+   "n": 1,
+   "median": 22.09,
+   "p95": 22.09,
+   "min": 22.09,
+   "max": 22.09
+  },
+  "recordAppCpuPct": {
+   "n": 1,
+   "median": 13.31,
+   "p95": 13.31,
+   "min": 13.31,
+   "max": 13.31
+  },
+  "recordRedrawsPerSecond": {
+   "n": 1,
+   "median": 11.46,
+   "p95": 11.46,
+   "min": 11.46,
+   "max": 11.46
+  },
+  "recordStartMs": {
+   "n": 1,
+   "median": 106,
+   "p95": 106,
+   "min": 106,
+   "max": 106
+  },
+  "stopToFileMs": {
+   "n": 1,
+   "median": 226,
+   "p95": 226,
+   "min": 226,
+   "max": 226
+  },
+  "liveCpuPct": {
+   "n": 1,
+   "median": 24.99,
+   "p95": 24.99,
+   "min": 24.99,
+   "max": 24.99
+  },
+  "liveAppCpuPct": {
+   "n": 1,
+   "median": 15.97,
+   "p95": 15.97,
+   "min": 15.97,
+   "max": 15.97
+  },
+  "pageSwitchMs": {
+   "n": 110,
+   "median": 31.3,
+   "p95": 41.4,
+   "min": 11,
+   "max": 55.2
+  },
+  "frameBuildMedianMs": {
+   "n": 12,
+   "median": 1.96,
+   "p95": 2.89,
+   "min": 1.22,
+   "max": 2.89
+  },
+  "frameBuildP95Ms": {
+   "n": 12,
+   "median": 7.38,
+   "p95": 12.9,
+   "min": 3.91,
+   "max": 12.9
+  },
+  "keystrokeMs": {
+   "n": 20,
+   "median": 16.6,
+   "p95": 24.4,
+   "min": 13.4,
+   "max": 25.6
+  },
+  "sceneSwitchPresentedMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "smokeRttMs": {
+   "n": 1,
+   "median": 0.75,
+   "p95": 0.75,
+   "min": 0.75,
+   "max": 0.75
+  },
+  "libraryOpenMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "libraryFirstOpenMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "libraryScrollFrameP95Ms": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  }
+ },
+ "budgets": null,
+ "runs": {
+  "quiet": [
+   {
+    "launch": {
+     "backendReadyMs": 177,
+     "backendConnectedMs": 639,
+     "smokeServerMs": 403,
+     "load1": 7.57,
+     "firstPresentMs": 1395
+    },
+    "idle": {
+     "seconds": 60.1,
+     "cpu": {
+      "totalPct": 6.09,
+      "byRolePct": {
+       "app": 3.35,
+       "backend": 2.75
+      }
+     },
+     "redrawsPerSecond": 0,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 165,
+      "backend": 98
+     },
+     "events": {
+      "perSecond": 33.54,
+      "kbPerSecond": 33.04,
+      "events": [
+       {
+        "name": "preview.frameReady",
+        "perSecond": 30.02,
+        "bytesEach": 356
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 1.5,
+        "bytesEach": 13761
+       },
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.5,
+        "bytesEach": 1054
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.5,
+        "bytesEach": 1897
+       },
+       {
+        "name": "log",
+        "perSecond": 0.02,
+        "bytesEach": 151
+       }
+      ]
+     },
+     "load1": {
+      "before": 6.92,
+      "after": 5.57
+     }
+    },
+    "previewRuntime": {
+     "mode": "docked",
+     "nativeOwnsPlacement": true,
+     "phase": "presenting",
+     "nativeReady": true,
+     "dockedShown": true,
+     "canFloat": true,
+     "floatingOpen": false,
+     "closed": false,
+     "sceneHostsDocked": true,
+     "words": null,
+     "open": true,
+     "visible": true,
+     "contentBounds": null,
+     "videoBounds": null
+    },
+    "source": "test-pattern",
+    "idlePattern": {
+     "seconds": 60.1,
+     "cpu": {
+      "totalPct": 2.96,
+      "byRolePct": {
+       "app": 0.55,
+       "backend": 2.41
+      }
+     },
+     "redrawsPerSecond": 0.02,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 114,
+      "backend": 98
+     },
+     "events": {
+      "perSecond": 3.5,
+      "kbPerSecond": 22.66,
+      "events": [
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.5,
+        "bytesEach": 1051
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 1.5,
+        "bytesEach": 13778
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.5,
+        "bytesEach": 1967
+       }
+      ]
+     },
+     "load1": {
+      "before": 5.38,
+      "after": 4.71
+     }
+    },
+    "previewPattern": {
+     "transport": "native-surface",
+     "backing": "cametal-layer",
+     "state": "stalled",
+     "phase": "stalled",
+     "bounds": {
+      "x": 224,
+      "y": 56,
+      "width": 619,
+      "height": 348,
+      "screenX": 390,
+      "screenY": 140,
+      "scaleFactor": 2,
+      "visible": true
+     },
+     "presentedFrameId": 2291,
+     "presented": 2291,
+     "framesRendered": 2291,
+     "frameWidth": 1238,
+     "frameHeight": 696,
+     "presentedSceneRevision": 1797228198636,
+     "presentFps": 29.977032762713254,
+     "intervalP95Ms": 36.707625,
+     "intervalP99Ms": 38.190625,
+     "skipped": 0,
+     "refused": 2,
+     "dropped": 0,
+     "lastBounds": {
+      "screenX": 390,
+      "screenY": 140,
+      "width": 619,
+      "height": 348,
+      "scaleFactor": 2,
+      "screenHeight": 982,
+      "visible": true,
+      "cornerRadius": 12,
+      "hostX": 0,
+      "hostY": 0,
+      "hostHeight": 781
+     },
+     "message": "Compositor frames are not advancing.",
+     "layerFrame": {
+      "x": 0,
+      "y": 0,
+      "width": 619,
+      "height": 348
+     },
+     "displayedFrame": {
+      "x": 0,
+      "y": 0,
+      "width": 619,
+      "height": 348
+     },
+     "slot": {
+      "x": 224,
+      "y": 56,
+      "width": 619,
+      "height": 348
+     }
+    },
+    "idleClips": {
+     "seconds": 60.1,
+     "cpu": {
+      "totalPct": 11.01,
+      "byRolePct": {
+       "app": 1.76,
+       "backend": 7.63,
+       "ffmpeg": 1.62
+      }
+     },
+     "redrawsPerSecond": 0.42,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 115,
+      "backend": 130
+     },
+     "events": {
+      "perSecond": 10.01,
+      "kbPerSecond": 55.02,
+      "events": [
+       {
+        "name": "audio.levels",
+        "perSecond": 3.6,
+        "bytesEach": 200
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 3.5,
+        "bytesEach": 15117
+       },
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.5,
+        "bytesEach": 1051
+       },
+       {
+        "name": "stream.health",
+        "perSecond": 0.5,
+        "bytesEach": 250
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.5,
+        "bytesEach": 1984
+       },
+       {
+        "name": "replay.state",
+        "perSecond": 0.42,
+        "bytesEach": 176
+       }
+      ]
+     },
+     "load1": {
+      "before": 4.24,
+      "after": 3.76
+     }
+    },
+    "record": {
+     "startMs": 106,
+     "window": {
+      "seconds": 60,
+      "cpu": {
+       "totalPct": 22.09,
+       "byRolePct": {
+        "app": 13.31,
+        "backend": 7.28,
+        "ffmpeg": 1.5
+       }
+      },
+      "redrawsPerSecond": 11.46,
+      "windowVisible": true,
+      "memoryMb": {
+       "app": 170,
+       "backend": 131
+      },
+      "events": {
+       "perSecond": 9.63,
+       "kbPerSecond": 55.44,
+       "events": [
+        {
+         "name": "audio.levels",
+         "perSecond": 3.63,
+         "bytesEach": 200
+        },
+        {
+         "name": "diagnostics.stats",
+         "perSecond": 3.5,
+         "bytesEach": 15252
+        },
+        {
+         "name": "preview.surface.status",
+         "perSecond": 1.5,
+         "bytesEach": 1051
+        },
+        {
+         "name": "stream.health",
+         "perSecond": 0.5,
+         "bytesEach": 249
+        },
+        {
+         "name": "compositor.status",
+         "perSecond": 0.5,
+         "bytesEach": 1982
+        }
+       ]
+      },
+      "load1": {
+       "before": 3.86,
+       "after": 4.54
+      }
+     },
+     "stopAckMs": 12,
+     "stopToFileMs": 226,
+     "fileMb": 6.2
+    },
+    "live": {
+     "startAckMs": 101,
+     "window": {
+      "seconds": 60,
+      "cpu": {
+       "totalPct": 24.99,
+       "byRolePct": {
+        "app": 15.97,
+        "backend": 7.06,
+        "ffmpeg": 1.95
+       }
+      },
+      "redrawsPerSecond": 14.21,
+      "windowVisible": true,
+      "memoryMb": {
+       "app": 187,
+       "backend": 132
+      },
+      "events": {
+       "perSecond": 10.19,
+       "kbPerSecond": 56.95,
+       "events": [
+        {
+         "name": "audio.levels",
+         "perSecond": 3.56,
+         "bytesEach": 200
+        },
+        {
+         "name": "diagnostics.stats",
+         "perSecond": 3.5,
+         "bytesEach": 15625
+        },
+        {
+         "name": "preview.surface.status",
+         "perSecond": 1.5,
+         "bytesEach": 1052
+        },
+        {
+         "name": "watchdog.alerts",
+         "perSecond": 0.62,
+         "bytesEach": 386
+        },
+        {
+         "name": "stream.health",
+         "perSecond": 0.5,
+         "bytesEach": 265
+        },
+        {
+         "name": "compositor.status",
+         "perSecond": 0.5,
+         "bytesEach": 1981
+        },
+        {
+         "name": "health.event",
+         "perSecond": 0.02,
+         "bytesEach": 322
+        }
+       ]
+      },
+      "load1": {
+       "before": 4.54,
+       "after": 5.52
+      }
+     },
+     "stopAckMs": 80
+    },
+    "guardTripped": false
+   }
+  ],
+  "ui": [
+   {
+    "pages": {
+     "Sources": [
+      41.4,
+      32.7,
+      27,
+      22.4,
+      28.3
+     ],
+     "Studio (back)": [
+      36.7,
+      24.3,
+      15.5,
+      27.3,
+      35.1,
+      17.7,
+      30.1,
+      16,
+      27.8,
+      29.7,
+      27,
+      37,
+      11,
+      37.2,
+      37.9,
+      29.1,
+      38.4,
+      28.6,
+      25.9,
+      38.6,
+      39.6,
+      23.5,
+      29.3,
+      12.5,
+      30.4,
+      38.8,
+      32.8,
+      30.4,
+      27.2,
+      29.1,
+      36.8,
+      31.5,
+      24.8,
+      23.7,
+      12.1,
+      26.7,
+      33.8,
+      40.1,
+      34.8,
+      35,
+      33.6,
+      40.2,
+      38.2,
+      17.2,
+      38.5,
+      12.5,
+      35.9,
+      39.3,
+      34.9,
+      39.8,
+      35.7,
+      30.1,
+      35.8,
+      31.8,
+      22.1
+     ],
+     "Scene": [
+      33,
+      32.4,
+      32.4,
+      28.6,
+      30.2
+     ],
+     "Captions": [
+      26.3,
+      16.6,
+      16.1,
+      11.2,
+      13.1
+     ],
+     "Output": [
+      30,
+      34.8,
+      31.7,
+      33.5,
+      29.7
+     ],
+     "Destinations": [
+      37.9,
+      39.9,
+      33.2,
+      36.8,
+      42
+     ],
+     "Avatar": [
+      42.8,
+      55.2,
+      38.1,
+      44.6,
+      38.7
+     ],
+     "Sidekick": [
+      17.4,
+      28.3,
+      27.5,
+      33.2,
+      29.3
+     ],
+     "Images": [
+      46.6,
+      37.5,
+      34.7,
+      18.3,
+      32.1
+     ],
+     "Sounds": [
+      26.1,
+      30.6,
+      30.4,
+      32.4,
+      35.5
+     ],
+     "Library": [
+      27,
+      29.9,
+      24,
+      32,
+      30.5
+     ],
+     "Settings": [
+      31,
+      32.2,
+      20.6,
+      16,
+      34.8
+     ]
+    },
+    "frameBuild": {
+     "Studio": {
+      "count": 30,
+      "mean": 3.02,
+      "p50": 2.24,
+      "p95": 8.12,
+      "p99": 11.41,
+      "max": 11.41,
+      "over8_3": 1,
+      "over16_7": 0
+     },
+     "Sources": {
+      "count": 30,
+      "mean": 2.29,
+      "p50": 1.85,
+      "p95": 4.05,
+      "p99": 4.31,
+      "max": 4.31,
+      "over8_3": 0,
+      "over16_7": 0
+     },
+     "Scene": {
+      "count": 30,
+      "mean": 3.19,
+      "p50": 2.48,
+      "p95": 8.23,
+      "p99": 11.38,
+      "max": 11.38,
+      "over8_3": 1,
+      "over16_7": 0
+     },
+     "Captions": {
+      "count": 30,
+      "mean": 1.85,
+      "p50": 1.38,
+      "p95": 3.91,
+      "p99": 5.7,
+      "max": 5.7,
+      "over8_3": 0,
+      "over16_7": 0
+     },
+     "Output": {
+      "count": 30,
+      "mean": 2.53,
+      "p50": 1.96,
+      "p95": 5.45,
+      "p99": 6.73,
+      "max": 6.73,
+      "over8_3": 0,
+      "over16_7": 0
+     },
+     "Destinations": {
+      "count": 30,
+      "mean": 4.33,
+      "p50": 2.89,
+      "p95": 12.9,
+      "p99": 17.73,
+      "max": 17.73,
+      "over8_3": 3,
+      "over16_7": 1
+     },
+     "Avatar": {
+      "count": 30,
+      "mean": 3.06,
+      "p50": 2.47,
+      "p95": 8.96,
+      "p99": 11.63,
+      "max": 11.63,
+      "over8_3": 2,
+      "over16_7": 0
+     },
+     "Sidekick": {
+      "count": 30,
+      "mean": 2.1,
+      "p50": 1.62,
+      "p95": 5.5,
+      "p99": 6.55,
+      "max": 6.55,
+      "over8_3": 0,
+      "over16_7": 0
+     },
+     "Images": {
+      "count": 30,
+      "mean": 2.54,
+      "p50": 1.81,
+      "p95": 8.53,
+      "p99": 9.35,
+      "max": 9.35,
+      "over8_3": 2,
+      "over16_7": 0
+     },
+     "Sounds": {
+      "count": 30,
+      "mean": 3.25,
+      "p50": 2.47,
+      "p95": 8.83,
+      "p99": 10.22,
+      "max": 10.22,
+      "over8_3": 2,
+      "over16_7": 0
+     },
+     "Library": {
+      "count": 30,
+      "mean": 1.75,
+      "p50": 1.22,
+      "p95": 4.73,
+      "p99": 5.38,
+      "max": 5.38,
+      "over8_3": 0,
+      "over16_7": 0
+     },
+     "Settings": {
+      "count": 30,
+      "mean": 2.68,
+      "p50": 1.95,
+      "p95": 6.64,
+      "p99": 9.43,
+      "max": 9.43,
+      "over8_3": 1,
+      "over16_7": 0
+     }
+    },
+    "keystroke": [
+     18.1,
+     17.1,
+     13.6,
+     15.9,
+     16.1,
+     16.3,
+     15,
+     24.4,
+     20.7,
+     16.8,
+     16.1,
+     18,
+     15.3,
+     13.4,
+     19,
+     17.3,
+     16.4,
+     21.3,
+     14.6,
+     25.6
+    ],
+    "sceneSwitch": [
+     {
+      "ackMs": 4.7,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 2,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.5,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.7,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.7,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 2.2,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.6,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.4,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.5,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 1.5,
+      "presentedMs": null
+     },
+     {
+      "ackMs": 2.8,
+      "presentedMs": null
+     }
+    ],
+    "launch": {
+     "backendReadyMs": 67,
+     "backendConnectedMs": null,
+     "smokeServerMs": 250,
+     "load1": 5.52,
+     "interactiveMs": 476
+    },
+    "smokeRttMs": {
+     "n": 30,
+     "median": 0.75,
+     "p95": 1.74,
+     "min": 0.56,
+     "max": 2.32
+    },
+    "pageNames": [
+     "Studio",
+     "Sources",
+     "Scene",
+     "Captions",
+     "Output",
+     "Destinations",
+     "Avatar",
+     "Sidekick",
+     "Images",
+     "Sounds",
+     "Library",
+     "Settings"
+    ],
+    "keystrokeFieldValue": "abcdefghijklmnopqrst",
+    "source": "test-pattern",
+    "guardTripped": false
+   }
+  ],
+  "library": [],
+  "errors": []
+ }
+}

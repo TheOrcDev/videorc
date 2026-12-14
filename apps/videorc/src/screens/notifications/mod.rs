@@ -578,6 +578,9 @@ pub struct Centre {
     who: &'static str,
     open: bool,
     ticking: bool,
+    /// The bell's last drawn count/tone so closed-popover live clock updates
+    /// on open watchdog entries do not redraw the whole window (plan 261 S1).
+    bell_count: n::Count,
     toaster: Entity<Toaster>,
     /// Titles delivered to this window, retained only while the toaster holds the id.
     smoke_toasts: HashMap<String, String>,
@@ -593,7 +596,15 @@ impl Centre {
         cx: &mut Context<Self>,
     ) -> Self {
         let toaster = cx.new(Toaster::new);
-        cx.observe(&hub, |_, _, cx| cx.notify()).detach();
+        let bell_count = hub.read(cx).store.count();
+        cx.observe(&hub, |this, hub, cx| {
+            let count = hub.read(cx).store.count();
+            if this.open || this.bell_count != count {
+                this.bell_count = count;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&hub, window, |this, _, delivery: &Delivery, window, cx| {
             // Automatic pops have one home, even with both windows open.
             if this.who == "main" {
@@ -620,6 +631,7 @@ impl Centre {
             who,
             open: false,
             ticking: false,
+            bell_count,
             toaster,
             smoke_toasts: HashMap::new(),
             focuses: HashMap::new(),
@@ -643,6 +655,7 @@ impl Centre {
             hub.pressed();
             hub.set_open(self.who, open, cx);
         });
+        self.bell_count = self.hub.read(cx).store.count();
         if open && !self.ticking {
             self.ticking = true;
             cx.spawn(async move |entity, cx| {

@@ -516,7 +516,7 @@ export function gpuiLaunchProblems({
  * @param {(line:string)=>void} [options.onLine] - called for every stdout/stderr line.
  * @param {boolean} [options.skipPrebuild] - the caller already ran
  *   `prebuildDevBackend` (asynchronously), so the synchronous one is skipped.
- * @returns {Promise<{connections:Record<string,object>, process:import('node:child_process').ChildProcess, stop:()=>Promise<void>}>}
+ * @returns {Promise<{connections:Record<string,object>, process:import('node:child_process').ChildProcess, stop:()=>Promise<void>, spawnedAt:number, markerAt:Record<string,number>}>} `spawnedAt` and `markerAt` are `performance.now()` ms (the spawn, each marker's first arrival).
  */
 // Environment the backend honours only in debug builds (`cfg!(debug_assertions)`):
 // the fake API origins (discord_announce/client.rs, youtube_quota.rs,
@@ -676,6 +676,10 @@ export async function launchDevApp({
       mkdirSync(dirname(spawnSpec.appOwnership.path), { recursive: true })
     }
 
+    // When the process started and when each marker arrived (performance.now()
+    // ms), for the launch timings of `pnpm perf:gpui` (plan 261).
+    const markerAt = {}
+    const spawnedAt = performance.now()
     const child = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options)
 
     const stop = async () => {
@@ -718,7 +722,7 @@ export async function launchDevApp({
       if (requiredMarkers.every((marker) => connections[marker])) {
         settled = true
         clearTimeout(timer)
-        resolveLaunch({ connections, process: child, stop })
+        resolveLaunch({ connections, process: child, stop, spawnedAt, markerAt })
       }
     }
 
@@ -753,6 +757,7 @@ export async function launchDevApp({
           return
         }
       }
+      markerAt[marker] ??= performance.now()
       connections[marker] = connection
       settleIfReady()
     }
