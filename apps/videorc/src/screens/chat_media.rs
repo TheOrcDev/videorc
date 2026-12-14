@@ -74,6 +74,50 @@ pub fn release_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
     });
 }
 
+/// A small PNG `img(..)` can decode, for release tests.
+#[cfg(test)]
+pub(crate) fn test_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+/// An image decoded into GPUI's asset cache through `window`, for release
+/// tests: `(image, still cached?)` checks follow.
+#[cfg(test)]
+pub(crate) fn cached_test_image(
+    seed: u8,
+    window: &mut gpui::VisualTestContext,
+) -> Arc<gpui::Image> {
+    let mut bytes = test_png();
+    // A different picture per seed (ids hash the bytes).
+    bytes.extend_from_slice(&[seed]);
+    let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+    window.update(|window, cx| {
+        image.clone().get_render_image(window, cx);
+    });
+    window.run_until_parked();
+    assert!(window.update(|_, cx| image.is_asset_cached(cx)));
+    image
+}
+
+/// A blank window view for release tests.
+#[cfg(test)]
+pub(crate) struct Blank;
+
+#[cfg(test)]
+impl gpui::Render for Blank {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::Empty
+    }
+}
+
 /// [`release_image`] for each image of a dropped set.
 pub fn release_images(images: impl IntoIterator<Item = Arc<gpui::Image>>, cx: &mut gpui::App) {
     for image in images {

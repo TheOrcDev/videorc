@@ -436,11 +436,18 @@ impl AvatarScreen {
         cx.notify();
     }
 
+    /// Drops the draft's pictures and releases them from GPUI (cleared
+    /// alone, a saved or discarded draft's poses stayed decoded and in the
+    /// atlas).
+    pub(super) fn drop_draft_pictures(&mut self, cx: &mut gpui::App) {
+        release_draft_pictures(&mut self.look_ui.draft_pictures, cx);
+    }
+
     /// The draft's pictures, read again on a new draft or a redrawn pose
     /// (its path stays, so the picture cache would keep the old one).
     fn load_draft_pictures(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = self.look_ui.look.draft.clone() else {
-            self.look_ui.draft_pictures.clear();
+            self.drop_draft_pictures(cx);
             self.look_ui.draft_key = None;
             return;
         };
@@ -1671,6 +1678,12 @@ pub(super) fn new_previews(
     (preview, draft)
 }
 
+/// Empties `pictures` and releases each from GPUI.
+fn release_draft_pictures(pictures: &mut BTreeMap<String, Arc<Image>>, cx: &mut gpui::App) {
+    let old = std::mem::take(pictures);
+    crate::screens::chat_media::release_images(old.into_values(), cx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1745,5 +1758,28 @@ mod tests {
         assert!(target.join("sources").join("pilot.png").exists());
         assert!(!target.join("readme.txt").exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::screens::chat_media::cached_test_image;
+
+    #[gpui::test]
+    fn a_finished_drafts_pictures_leave_gpui(cx: &mut gpui::TestAppContext) {
+        let (_, window) = cx.add_window_view(|_, _| crate::screens::chat_media::Blank);
+        let poses: Vec<Arc<Image>> = (0..4).map(|n| cached_test_image(n, window)).collect();
+        let mut pictures: BTreeMap<String, Arc<Image>> = poses
+            .iter()
+            .enumerate()
+            .map(|(n, image)| (format!("pose-{n}"), image.clone()))
+            .collect();
+        window.update(|_, cx| release_draft_pictures(&mut pictures, cx));
+        window.run_until_parked();
+        assert!(pictures.is_empty());
+        for pose in &poses {
+            assert!(!window.update(|_, cx| pose.is_asset_cached(cx)));
+        }
     }
 }
