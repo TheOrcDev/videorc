@@ -438,13 +438,15 @@ impl<B: StudioBackend> Studio<B> {
                 .await;
         }
 
-        if reset_folder || keep_original_patch.is_some() || chat_in_studio_patch.is_some() {
+        // Output's Use default: this app's folder key and Electron's record of
+        // a folder both go, so the next start records into the default.
+        if reset_folder {
+            self.use_default_recordings_folder().await;
+        }
+
+        if keep_original_patch.is_some() || chat_in_studio_patch.is_some() {
             let _ = self
                 .update_studio_settings(move |settings| {
-                    if reset_folder {
-                        settings.set("outputDirectory", json!(""));
-                        settings.remove("outputDirectoryHandle");
-                    }
                     if let Some(on) = keep_original_patch {
                         settings.set("keepOriginalRecording", json!(on));
                     }

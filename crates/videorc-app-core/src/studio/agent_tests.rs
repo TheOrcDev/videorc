@@ -934,6 +934,59 @@ async fn update_settings_writes_a_custom_preset_and_the_output_pages_rate() {
     );
 }
 
+/// Plan 262 B1: `recordingFolder: "default"` is Output's Use default: the
+/// folder this app reads (`videorc.recordingsFolder`) goes, and Electron's
+/// record of one too, so the next start really records into the default.
+#[tokio::test]
+async fn update_settings_default_folder_forgets_the_chosen_folder() {
+    let backend = AgentFakeBackend::new(true);
+    {
+        let mut state = backend.lock();
+        state.settings.insert(
+            keys::RECORDINGS_FOLDER.into(),
+            Value::String(json!({"path": "/srv/Takes", "displayName": "Takes"}).to_string()),
+        );
+        state.settings.insert(
+            keys::SETTINGS.into(),
+            Value::String(
+                json!({
+                    "outputDirectory": "Takes",
+                    "outputDirectoryHandle": "directory:11111111-2222-4333-8444-555555555555",
+                    "keepOriginalRecording": false
+                })
+                .to_string(),
+            ),
+        );
+    }
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    assert!(studio.recordings_folder().is_some());
+
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "update_settings",
+        json!({ "recordingFolder": "default", "keepOriginalRecording": true }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(studio.recordings_folder(), None);
+    let state = backend.lock();
+    assert!(
+        !state.settings.contains_key(keys::RECORDINGS_FOLDER),
+        "the folder the GPUI app records into is gone"
+    );
+    let stored: Value =
+        serde_json::from_str(state.settings[keys::SETTINGS].as_str().unwrap()).unwrap();
+    assert_eq!(stored["outputDirectory"], json!(""));
+    assert!(stored.get("outputDirectoryHandle").is_none());
+    assert_eq!(
+        stored["keepOriginalRecording"],
+        json!(true),
+        "the other setting in the same call still lands"
+    );
+}
+
 /// I14: `start_recording` and `go_live` refuse with the start-block rule's
 /// one fix (here the scene shows a camera and Camera is off), as Electron's
 /// `recordStart` answers `recordBlockedReason`, and nothing is sent to the
