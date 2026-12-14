@@ -469,7 +469,12 @@ impl AvatarScreen {
             let pictures = read.await;
             let _ = this.update(cx, |screen, cx| {
                 if screen.look_ui.draft_key.as_deref() == Some(key.as_str()) {
-                    screen.look_ui.draft_pictures = pictures;
+                    let old = std::mem::replace(&mut screen.look_ui.draft_pictures, pictures);
+                    crate::screens::chat_media::release_replaced(
+                        old.into_values(),
+                        screen.look_ui.draft_pictures.values(),
+                        cx,
+                    );
                     screen.sync_draft_preview(cx);
                     cx.notify();
                 }

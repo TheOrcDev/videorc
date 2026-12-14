@@ -108,7 +108,14 @@ impl AvatarScreen {
                 .and_then(decode_base64)
                 .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
             let _ = this.update(cx, |screen, cx| {
-                screen.test.bubble = image;
+                // The last bubble leaves GPUI with its replacement.
+                if let Some(old) = std::mem::replace(&mut screen.test.bubble, image) {
+                    crate::screens::chat_media::release_replaced(
+                        [old],
+                        screen.test.bubble.iter(),
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         })
