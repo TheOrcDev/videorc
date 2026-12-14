@@ -180,8 +180,109 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 // ---------------------------------------------------------------- raster
 
 thread_local! {
-    static RASTERS: RefCell<HashMap<String, Arc<RenderImage>>> = RefCell::new(HashMap::new());
+    static RASTERS: RefCell<Rasters> = RefCell::new(Rasters::default());
     static MASKS: RefCell<HashMap<String, Arc<[u8]>>> = RefCell::new(HashMap::new());
+}
+
+/// The kit's rasters, least recently used out first.
+///
+/// Keys change with the fill's pixel size and the SVG (a slider's range
+/// fill at every width it passes through, the sound pad's ring at every
+/// progress), so an unbounded map kept every raster ever drawn, and each
+/// one's texture in every window's sprite atlas. Past [`Rasters::MAX_ENTRIES`]
+/// or [`Rasters::MAX_BYTES`] of pixels the oldest go, and their atlas
+/// textures are dropped before the window's next frame.
+#[derive(Default)]
+struct Rasters {
+    entries: HashMap<String, RasterEntry>,
+    bytes: usize,
+    clock: u64,
+    /// Evicted rasters whose atlas textures are still to be dropped.
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+struct RasterEntry {
+    image: Arc<RenderImage>,
+    bytes: usize,
+    used: u64,
+}
+
+impl Rasters {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn get(&mut self, key: &str) -> Option<Arc<RenderImage>> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(key)?;
+        entry.used = self.clock;
+        Some(entry.image.clone())
+    }
+
+    fn insert(&mut self, key: String, image: Arc<RenderImage>, bytes: usize) {
+        self.clock += 1;
+        if let Some(old) = self.entries.insert(
+            key,
+            RasterEntry {
+                image,
+                bytes,
+                used: self.clock,
+            },
+        ) {
+            self.bytes -= old.bytes;
+            self.evicted.push(old.image);
+        }
+        self.bytes += bytes;
+        while self.entries.len() > Self::MAX_ENTRIES
+            || (self.bytes > Self::MAX_BYTES && self.entries.len() > 1)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes -= entry.bytes;
+                self.evicted.push(entry.image);
+            }
+        }
+    }
+}
+
+/// Drops the evicted rasters' textures from every window's atlas before
+/// `window`'s next frame (one callback per batch; nothing when none).
+fn release_evicted(window: &mut Window) {
+    if RASTERS.with(|cache| cache.borrow().evicted.is_empty()) {
+        return;
+    }
+    // One callback per batch. A window closed before its next frame never
+    // runs its callback, so a release asked for over a second ago is asked
+    // for again here.
+    let now = std::time::Instant::now();
+    let due = RELEASE_ASKED.with(|asked| match asked.get() {
+        Some(at) if now.duration_since(at) < std::time::Duration::from_secs(1) => false,
+        _ => {
+            asked.set(Some(now));
+            true
+        }
+    });
+    if !due {
+        return;
+    }
+    window.on_next_frame(|window, cx| {
+        RELEASE_ASKED.with(|asked| asked.set(None));
+        let evicted = RASTERS.with(|cache| std::mem::take(&mut cache.borrow_mut().evicted));
+        for image in evicted {
+            cx.drop_image(image, Some(window));
+        }
+    });
+}
+
+thread_local! {
+    static RELEASE_ASKED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// 65 stops sampled from the gradient, for an SVG gradient.
@@ -214,15 +315,26 @@ fn rounded_path(w: f32, h: f32, radii: [f32; 4]) -> String {
 }
 
 /// The SVG drawn once into an image, cached by its source.
-pub(crate) fn rasterise_for_kit(svg: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
-    rasterise(svg, w, h)
+pub(crate) fn rasterise_for_kit(
+    svg: &str,
+    w: u32,
+    h: u32,
+    window: &mut Window,
+) -> Option<Arc<RenderImage>> {
+    rasterise(svg, w, h, window)
 }
 
-fn rasterise(svg: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
+fn rasterise(svg: &str, w: u32, h: u32, window: &mut Window) -> Option<Arc<RenderImage>> {
+    let image = rasterise_cached(svg, w, h)?;
+    release_evicted(window);
+    Some(image)
+}
+
+fn rasterise_cached(svg: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
     // One raster per SVG and pixel size: the same mark at two sizes (a
     // brand mark at 1x and 2x) must not reuse the first one's pixels.
     let key = format!("{w}x{h}:{svg}");
-    if let Some(hit) = RASTERS.with(|cache| cache.borrow().get(&key).cloned()) {
+    if let Some(hit) = RASTERS.with(|cache| cache.borrow_mut().get(&key)) {
         return Some(hit);
     }
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
@@ -255,11 +367,12 @@ fn rasterise(svg: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
         pixel[1] = g;
         pixel[2] = r;
     }
+    let bytes = data.len();
     let buffer = image::RgbaImage::from_raw(width, height, data)?;
     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
         buffer
     )]));
-    RASTERS.with(|cache| cache.borrow_mut().insert(key, image.clone()));
+    RASTERS.with(|cache| cache.borrow_mut().insert(key, image.clone(), bytes));
     Some(image)
 }
 
@@ -300,7 +413,7 @@ pub fn paint_metal(
         svg_stops(stops),
         rounded_path(w as f32, h as f32, radii.map(|r| r * scale))
     );
-    if let Some(image) = rasterise(&svg, w, h) {
+    if let Some(image) = rasterise(&svg, w, h, window) {
         let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
     }
 }
@@ -321,7 +434,7 @@ pub fn paint_bead(window: &mut Window, bounds: Bounds<Pixels>, stops: &[Stop]) {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{d}\" height=\"{d}\"><defs><radialGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" cx=\"{cx}\" cy=\"{cy}\" r=\"{r}\">{}</radialGradient></defs><circle cx=\"{half}\" cy=\"{half}\" r=\"{half}\" fill=\"url(#g)\"/></svg>",
         svg_stops(stops)
     );
-    if let Some(image) = rasterise(&svg, d, d) {
+    if let Some(image) = rasterise(&svg, d, d, window) {
         let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
     }
 }
@@ -482,6 +595,49 @@ pub fn ring_sprite(
 mod tests {
     use super::*;
     use crate::tokens::{DARK, LIGHT};
+
+    #[test]
+    fn the_raster_cache_keeps_a_bounded_set_and_hands_back_the_rest() {
+        // A sound pad's ring at every progress, a slider's fill at every
+        // width: a new key each time. The cache used to keep them all.
+        RASTERS.with(|cache| *cache.borrow_mut() = Rasters::default());
+        let made = Rasters::MAX_ENTRIES + 300;
+        for width in 1..=made {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"4\"><rect width=\"{width}\" height=\"4\" fill=\"red\"/></svg>"
+            );
+            assert!(rasterise_cached(&svg, width as u32, 4).is_some());
+        }
+        RASTERS.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.entries.len(), Rasters::MAX_ENTRIES);
+            assert!(cache.bytes <= Rasters::MAX_BYTES);
+            // Every evicted raster waits for its atlas texture to be dropped.
+            assert_eq!(cache.evicted.len(), made - Rasters::MAX_ENTRIES);
+            // The newest stay; the oldest went.
+            assert!(
+                cache
+                    .entries
+                    .keys()
+                    .any(|key| key.starts_with(&format!("{made}x4:")))
+            );
+            assert!(!cache.entries.keys().any(|key| key.starts_with("1x4:")));
+        });
+        // A hit refreshes an entry so it outlives newer misses.
+        RASTERS.with(|cache| *cache.borrow_mut() = Rasters::default());
+        let svg = |w: usize| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"2\"><rect width=\"{w}\" height=\"2\"/></svg>"
+            )
+        };
+        let kept = rasterise_cached(&svg(1), 1, 2).unwrap();
+        for width in 2..=(Rasters::MAX_ENTRIES + 10) {
+            rasterise_cached(&svg(width), width as u32, 2);
+            let again = rasterise_cached(&svg(1), 1, 2).unwrap();
+            assert!(Arc::ptr_eq(&kept, &again));
+        }
+        RASTERS.with(|cache| *cache.borrow_mut() = Rasters::default());
+    }
 
     #[test]
     fn samples_the_stops_at_their_ends() {

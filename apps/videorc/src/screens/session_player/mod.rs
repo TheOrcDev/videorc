@@ -128,6 +128,8 @@ pub struct Player {
     smoke_slot: Option<gpui::Bounds<gpui::Pixels>>,
     #[cfg(debug_assertions)]
     smoke_seed: Option<videorc_app_core::studio::cloud_clips::SmokePlayerSeed>,
+    /// Stops playback at quit; dropped with the player.
+    _quit: gpui::Subscription,
 }
 
 /// The live players, for the smoke driver's `session-player-geometry`.
@@ -217,11 +219,12 @@ impl Player {
         })
         .detach();
         cx.on_release(|this, cx| this.flush_deletes(cx)).detach();
-        cx.on_app_quit(move |this, cx| {
+        // Kept, not detached: a detached quit handler stayed in the app's
+        // list after its player was gone, one per player ever made.
+        let quit = cx.on_app_quit(move |this, cx| {
             this.stop(cx);
             async {}
-        })
-        .detach();
+        });
         #[cfg(debug_assertions)]
         {
             let mut seed_rx = studio.smoke_library_cloud();
@@ -246,6 +249,7 @@ impl Player {
         #[cfg(debug_assertions)]
         let initial_smoke_seed = studio.smoke_library_cloud_now().and_then(|s| s.player);
         Self {
+            _quit: quit,
             mode: Mode::Dialog,
             skip: Vec::new(),
             skipping_to: None,

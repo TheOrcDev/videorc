@@ -979,13 +979,27 @@ async fn run_ffmpeg_volume_meter(ffmpeg_path: &str, args: Vec<String>) -> AudioM
     run_ffmpeg_volume_meter_command(ffmpeg_path, command).await
 }
 
-async fn run_ffmpeg_volume_meter_command(
+async fn run_ffmpeg_volume_meter_command(ffmpeg_path: &str, command: Command) -> AudioMeterResult {
+    run_ffmpeg_volume_meter_within(ffmpeg_path, command, AUDIO_METER_LIMIT).await
+}
+
+/// How long one `volumedetect` capture may run.
+const AUDIO_METER_LIMIT: Duration = Duration::from_secs(6);
+
+async fn run_ffmpeg_volume_meter_within(
     ffmpeg_path: &str,
     mut command: Command,
+    limit: Duration,
 ) -> AudioMeterResult {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A timed-out capture is killed when its future drops: without
+    // `kill_on_drop` FFmpeg kept running (and kept the microphone open)
+    // after "timed out", one more per meter check.
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = timeout(Duration::from_secs(6), output_owned_tokio(&mut command)).await;
+    let output = timeout(limit, output_owned_tokio(&mut command)).await;
     let output = match output {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
@@ -1431,6 +1445,27 @@ mod tests {
 
     fn ids(devices: &[Device]) -> Vec<&str> {
         devices.iter().map(|device| device.id.as_str()).collect()
+    }
+
+    /// A meter capture that outlives its limit is killed, not left running
+    /// with the microphone open after "timed out".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_audio_meter_capture_does_not_outlive_its_check() {
+        use crate::process_job::hung_child;
+        let (command, pid_file) = hung_child::command("meter");
+        let result =
+            run_ffmpeg_volume_meter_within("ffmpeg", command, Duration::from_millis(400)).await;
+        assert_eq!(result.status, AudioMeterStatus::Unavailable);
+        assert_eq!(
+            result.message.as_deref(),
+            Some("Audio meter check timed out.")
+        );
+        let pid = hung_child::pid(&pid_file);
+        assert!(
+            hung_child::gone_within(pid, Duration::from_secs(3)).await,
+            "the timed-out capture {pid} is still running"
+        );
     }
 
     /// W180: with the caption contract env on, a debug build lists the

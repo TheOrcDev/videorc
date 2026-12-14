@@ -538,20 +538,23 @@ export function treeProblem(
   { has = [], lacks = [], enabled = [], disabled = [], focused } = {}
 ) {
   const nodes = collectNodes(tree)
-  // A name, `{ role, label }` when the name alone is not enough (the sidebar's Search button and Search's dialog), or
-  // `{ id }` for a node the app names by id (a control whose words change with the state).
+  // A name, a RegExp for words that move a little (a playhead's "0:05" read a frame early as "0:04"), `{ role, label }`
+  // when the name alone is not enough (the sidebar's Search button and Search's dialog), or `{ id }` for a node the app
+  // names by id (a control whose words change with the state).
   const matches = (want) =>
     nodes.filter((node) =>
       typeof want === 'string'
         ? node.label === want
-        : want.id !== undefined
-          ? node.id === want.id
-          : node.label === want.label && node.role === want.role
+        : want instanceof RegExp
+          ? want.test(node.label ?? '')
+          : want.id !== undefined
+            ? node.id === want.id
+            : node.label === want.label && node.role === want.role
     )
   const shows = (want) => matches(want).length > 0
   const named = (want) =>
-    typeof want === 'string'
-      ? want
+    typeof want === 'string' || want instanceof RegExp
+      ? String(want)
       : want.id !== undefined
         ? `#${want.id}`
         : `${want.role} ${want.label}`

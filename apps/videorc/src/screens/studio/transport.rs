@@ -356,7 +356,9 @@ impl Transport {
                 color
             })
         };
-        let record_ink = theme.live_foreground;
+        // Lit under a contrast theme, Record's plate is `Highlight` and its
+        // ink `HighlightText`: the glyph and keycap take what the words do.
+        let record_ink = videorc_kit::button::record_ink(theme, record.lit);
         let record_button = Button::new("session-record")
             .variant(ButtonVariant::Record)
             .size(ButtonSize::Lg)

@@ -48,6 +48,12 @@ use crate::screens::sidekick::{OpenLibrarySession, SidekickScreen};
 use crate::screens::sources::SourcesPanel;
 use crate::screens::studio::{StudioPage, transport::OpenPage};
 
+/// Whole-window renders since launch: the Shell is the main window's root
+/// view, so it renders once per window draw. `main-window-state` reports it
+/// (`shellRenders`) and the perf bench (`pnpm perf:gpui`, plan 261) turns it
+/// into whole-window redraws a second, the cost every wasted notify pays.
+static SHELL_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The status bar's line: the supervisor's words, and whether the typed
 /// client has the backend's `backend.ready`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1224,6 +1230,7 @@ impl Shell {
             "livestreamOnAir": crate::app::exit::ExitGuard::livestream_on_air(cx),
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
+            "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -2452,9 +2459,9 @@ impl Shell {
                 self.settings
                     .update(cx, |settings, cx| settings.refresh(cx));
             }
-            if page == PageId::Assets {
-                self.images.update(cx, |images, cx| images.refresh(cx));
-            }
+            self.images.update(cx, |images, cx| {
+                images.set_active(page == PageId::Assets, cx)
+            });
             window.set_window_title(&nav::window_title(page));
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
@@ -2651,6 +2658,12 @@ impl Shell {
             .flex_none()
             .h(px(40.))
             .rounded(px(radius::ROW))
+            // Under a contrast theme the metal is `ButtonFace`, the window's
+            // own colour, with no shadow: the slab's edge is `ButtonText`, as
+            // the kit's Default button draws it.
+            .when(theme::is_forced(t), |slab| {
+                slab.border_1().border_color(hsla(t.secondary_foreground))
+            })
             .bg(hsla(t.chrome_fill_flat))
             .shadow(chrome::shadows(t.chrome_fill_shadow))
             .text_color(ink)
@@ -3009,6 +3022,7 @@ use super::tab_focus::TabRoot as _;
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SHELL_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = theme::current(window, cx).theme();
         window.set_window_title(&nav::window_title(self.page));
         let root_error = self.errors.read(cx).is_root();

@@ -302,11 +302,14 @@ pub fn graphics_opacity(layer: &PreviewLayer, now_ms: f64) -> f64 {
 }
 
 /// Whether any layer is still fading (the preview redraws every frame only
-/// then).
+/// then). Bounding both ends guards against a backward wall-clock jump keeping
+/// `request_animation_frame()` spinning (plan 261 S1).
 pub fn fading(layers: &[PreviewLayer], now_ms: f64) -> bool {
-    layers
-        .iter()
-        .any(|layer| layer.fade.is_some_and(|fade| now_ms < fade.at + 200.))
+    layers.iter().any(|layer| {
+        layer
+            .fade
+            .is_some_and(|fade| now_ms >= fade.at && now_ms < fade.at + 200.)
+    })
 }
 
 /// When the next drawn layer expires: the one redraw a layer's end needs.
@@ -468,6 +471,8 @@ mod tests {
         assert_eq!(graphics_opacity(&banner, 1000.), 0.);
         assert!((graphics_opacity(&banner, 1100.) - 0.875).abs() < 1e-9);
         assert_eq!(graphics_opacity(&banner, 1200.), 1.);
+        assert!(!fading(std::slice::from_ref(&banner), 999.));
+        assert!(fading(std::slice::from_ref(&banner), 1000.));
         assert!(fading(std::slice::from_ref(&banner), 1100.));
         assert!(!fading(std::slice::from_ref(&banner), 1300.));
         banner.expires_at = Some(2000.);

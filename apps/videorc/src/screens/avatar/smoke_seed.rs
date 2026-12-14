@@ -31,7 +31,7 @@ impl AvatarScreen {
             if let Some(onboarding) = seed.onboarding.as_ref() {
                 self.seed_onboarding_for_smoke(onboarding, cx);
             } else {
-                self.clear_onboarding_for_smoke();
+                self.clear_onboarding_for_smoke(cx);
             }
             if let Some(creator) = seed.creator.as_ref() {
                 self.seed_creator_for_smoke(creator, cx);
@@ -40,7 +40,7 @@ impl AvatarScreen {
             }
             cx.notify();
         } else {
-            self.clear_onboarding_for_smoke();
+            self.clear_onboarding_for_smoke(cx);
             self.clear_creator_for_smoke();
             // While the page follows the account store, `refresh` reads no
             // `account.get`, and the store's changes were held off while the

@@ -37,22 +37,44 @@ pub fn class_is_usable(atom: u16, last_error: u32) -> bool {
     atom != 0 || last_error == ERROR_CLASS_ALREADY_EXISTS
 }
 
-/// The last contrast passed on, so only a change is sent.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ContrastFollower {
-    last: Option<bool>,
+/// The last contrast passed on, so only a change is sent. The Windows
+/// listener follows the contrast with its system colours (`T` is both), so a
+/// switch from one contrast theme to another is passed on too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContrastFollower<T = bool> {
+    last: Option<T>,
 }
 
-impl ContrastFollower {
+impl<T> Default for ContrastFollower<T> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<T: PartialEq + Clone> ContrastFollower<T> {
     /// The value read now: `Some` to pass on (the first read, or a change),
     /// `None` when it is what was last passed on.
-    pub fn observe(&mut self, on: bool) -> Option<bool> {
-        if self.last == Some(on) {
+    pub fn observe(&mut self, value: T) -> Option<T> {
+        if self.last.as_ref() == Some(&value) {
             return None;
         }
-        self.last = Some(on);
-        Some(on)
+        self.last = Some(value.clone());
+        Some(value)
     }
+}
+
+/// `GetSysColor`'s indexes for the colours a contrast theme sets, in the
+/// order of the kit's `SystemColors`: `COLOR_WINDOW`, `COLOR_WINDOWTEXT`,
+/// `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_HOTLIGHT`,
+/// `COLOR_BTNFACE`, `COLOR_BTNTEXT`.
+pub const SYSTEM_COLOR_INDEXES: [i32; 7] = [5, 8, 13, 14, 26, 15, 18];
+
+/// A `COLORREF` (`0x00BBGGRR`) as the kit's `0xRRGGBBAA`, opaque.
+pub fn colorref_rgba(colorref: u32) -> u32 {
+    let red = colorref & 0xff;
+    let green = (colorref >> 8) & 0xff;
+    let blue = (colorref >> 16) & 0xff;
+    (red << 24) | (green << 16) | (blue << 8) | 0xff
 }
 
 #[cfg(test)]
@@ -81,6 +103,26 @@ mod tests {
             "the colour change that follows it"
         );
         assert_eq!(follower.observe(false), Some(false), "and off again");
+    }
+
+    #[test]
+    fn a_switch_between_two_contrast_themes_is_passed_on() {
+        let mut follower = ContrastFollower::<(bool, Option<[u32; 2]>)>::default();
+        let night_sky = (true, Some([0x0000_00ff, 0xffff_ffff]));
+        let desert = (true, Some([0xfffa_efff, 0x3d3d_3dff]));
+        assert_eq!(follower.observe(night_sky), Some(night_sky));
+        assert_eq!(follower.observe(night_sky), None, "nothing changed");
+        assert_eq!(follower.observe(desert), Some(desert), "contrast stays on");
+        assert_eq!(follower.observe((false, None)), Some((false, None)));
+    }
+
+    #[test]
+    fn a_colorref_reads_as_rgba() {
+        // COLORREF is 0x00BBGGRR.
+        assert_eq!(colorref_rgba(0x0000_00ff), 0xff00_00ff, "red");
+        assert_eq!(colorref_rgba(0x00ff_0000), 0x0000_ffff, "blue");
+        assert_eq!(colorref_rgba(0x00ef_faff), 0xfffa_efff, "Desert's ground");
+        assert_eq!(colorref_rgba(0x0000_0000), 0x0000_00ff, "black, opaque");
     }
 
     #[test]

@@ -257,6 +257,10 @@ impl Render for SceneDrag {
             .map(|card_box| {
                 if card.on_stream {
                     card_box
+                        // The card's own light and rim, so the ghost keeps its
+                        // edge where the plate is the window's colour (a
+                        // contrast theme's rim is `ButtonText`).
+                        .shadow(on_stream_plate(t))
                         .border_color(hsla(with_alpha(t.foreground, 0.25)))
                         .bg(linear_gradient(
                             180.,
@@ -912,6 +916,28 @@ impl Paint {
     }
 }
 
+/// The on-stream card's plate: its top light and its 1 px rim, inset.
+fn on_stream_plate(t: &Theme) -> Vec<gpui::BoxShadow> {
+    vec![
+        box_shadow(&Shadow {
+            inset: true,
+            x: 0.,
+            y: 1.,
+            blur: 0.,
+            spread: 0.,
+            color: t.chrome_plate_hi,
+        }),
+        box_shadow(&Shadow {
+            inset: true,
+            x: 0.,
+            y: 0.,
+            blur: 0.,
+            spread: 1.,
+            color: t.chrome_plate_rim,
+        }),
+    ]
+}
+
 /// `MediaCard`'s 4% fill on the solid, opaque (the ground faded colours
 /// blend over).
 fn card_ground(t: &Theme) -> Color {
@@ -1338,24 +1364,7 @@ impl ScenesSection {
         let accent = hsla(t.accent);
         // The selected plate's light and shade, and the keyboard's ring.
         let plate = if card.on_stream {
-            vec![
-                box_shadow(&Shadow {
-                    inset: true,
-                    x: 0.,
-                    y: 1.,
-                    blur: 0.,
-                    spread: 0.,
-                    color: t.chrome_plate_hi,
-                }),
-                box_shadow(&Shadow {
-                    inset: true,
-                    x: 0.,
-                    y: 0.,
-                    blur: 0.,
-                    spread: 1.,
-                    color: t.chrome_plate_rim,
-                }),
-            ]
+            on_stream_plate(t)
         } else {
             Vec::new()
         };

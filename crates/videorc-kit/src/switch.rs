@@ -10,7 +10,7 @@ use gpui::{App, ElementId, IntoElement, SharedString, Window, div, prelude::*, p
 
 use crate::{
     chrome::{self, Direction, box_shadow},
-    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, is_forced, resolve, with_alpha},
     tokens::{Color, Shadow, Stop},
 };
 
@@ -178,6 +178,35 @@ impl RenderOnce for Switch {
         }
         // On, the knob slides to the far end: translate-x(100% - 4px).
         let offset = if on { size - 4.0 } else { 0.0 };
+        if is_forced(t) {
+            // A contrast theme's toggle, as Windows draws its own: on, a
+            // Highlight track and a HighlightText knob; off, a ButtonText
+            // outline and knob. The 1 px edge takes 1 px of the padding.
+            let (track, edge, plate) = if on {
+                (t.primary, t.primary, t.primary_foreground)
+            } else {
+                (t.background, t.secondary_foreground, t.secondary_foreground)
+            };
+            let tone = |color| {
+                hsla(if self.disabled {
+                    faded_over(color, ground, 0.5)
+                } else {
+                    color
+                })
+            };
+            return switch
+                .p(px(1.0))
+                .border_1()
+                .border_color(tone(edge))
+                .bg(tone(track))
+                .child(
+                    div()
+                        .ml(px(offset))
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(tone(plate)),
+                );
+        }
         if self.disabled {
             // Flat and pre-blended over the ground, as Chromium's group fade
             // reads: the track's tone and a plain knob.

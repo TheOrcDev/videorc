@@ -144,7 +144,7 @@ fn layer(radius: f32, build: impl Fn(u32, u32, f32) -> String + 'static) -> AnyE
             let w = (f32::from(bounds.size.width) * scale).round().max(1.0) as u32;
             let h = (f32::from(bounds.size.height) * scale).round().max(1.0) as u32;
             let image: Option<Arc<RenderImage>> =
-                chrome::rasterise_for_kit(&build(w, h, scale), w, h);
+                chrome::rasterise_for_kit(&build(w, h, scale), w, h, window);
             if let Some(image) = image {
                 let corners = gpui::Corners::all(gpui::px(radius));
                 let _ = window.paint_image(bounds, bounds, corners, image, 0, false);

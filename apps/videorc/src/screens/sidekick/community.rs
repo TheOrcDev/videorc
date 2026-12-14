@@ -489,9 +489,19 @@ impl SidekickScreen {
         });
         if community.avatars.len() + wanted.len() > AVATAR_CACHE {
             let keep: HashSet<&str> = shown.iter().map(String::as_str).collect();
-            community
+            // Evicted pictures leave GPUI's image cache too (dropped from the
+            // map alone, each stayed decoded for the life of the app).
+            let evicted: Vec<String> = community
                 .avatars
-                .retain(|url, _| keep.contains(url.as_str()));
+                .keys()
+                .filter(|url| !keep.contains(url.as_str()))
+                .cloned()
+                .collect();
+            for url in evicted {
+                if let Some(picture) = community.avatars.remove(&url) {
+                    picture.release(cx);
+                }
+            }
             community
                 .avatar_failures
                 .retain(|url, _| keep.contains(url.as_str()));

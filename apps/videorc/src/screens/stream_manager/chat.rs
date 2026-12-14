@@ -93,8 +93,9 @@ const UNDO: &str = "Undo";
 /// `overlays.layout`: the backend's placement as it changes.
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
 /// The untyped events `ChatPane::on_event` reads (with the connection's
-/// news): the loop hops to the UI thread for these only.
-const ON_EVENT_NAMES: [&str; 6] = [
+/// news): the loop hops to the UI thread for these only. `main.rs` adds
+/// them to the client's filter too, or the backend never sends them.
+pub const ON_EVENT_NAMES: [&str; 6] = [
     driver::STATUS_EVENT,
     OVERLAY_LAYOUT_EVENT,
     "session.marker.created",

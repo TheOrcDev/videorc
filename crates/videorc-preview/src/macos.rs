@@ -38,7 +38,7 @@ use videorc_gpu_import::{ImportedMetalTexture, import_iosurface_metal};
 
 use crate::LayerRect;
 use crate::stats::{
-    ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp,
+    ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp, StampLog,
 };
 
 /// The addon keeps three imported textures: one per slot of the backend's
@@ -446,7 +446,7 @@ pub struct Presenter {
     device: Retained<MetalDevice>,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
-    stamps: Arc<Mutex<Vec<PresentedStamp>>>,
+    stamps: Arc<Mutex<StampLog>>,
     anchor: ClockAnchor,
 }
 
@@ -456,7 +456,7 @@ impl Presenter {
     pub fn start() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let anchor = ClockAnchor::now();
-        let stamps: Arc<Mutex<Vec<PresentedStamp>>> = Arc::new(Mutex::new(Vec::new()));
+        let stamps: Arc<Mutex<StampLog>> = Arc::new(Mutex::new(StampLog::default()));
         let (commands, inbox) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let thread_device = SendRetained(device.clone());
@@ -540,7 +540,7 @@ impl Presenter {
 #[derive(Clone)]
 pub struct PresenterClient {
     commands: Sender<Command>,
-    stamps: Arc<Mutex<Vec<PresentedStamp>>>,
+    stamps: Arc<Mutex<StampLog>>,
 }
 
 impl PresenterClient {
@@ -568,7 +568,7 @@ impl PresenterClient {
     /// Drains the presented-time stamps the display delivered so far.
     pub fn take_presented(&self) -> Vec<PresentedStamp> {
         match self.stamps.lock() {
-            Ok(mut stamps) => std::mem::take(&mut *stamps),
+            Ok(mut stamps) => stamps.take(),
             Err(_) => Vec::new(),
         }
     }
@@ -596,14 +596,14 @@ struct Worker {
     layers: Vec<AttachedLayer>,
     cache: Vec<ImportedMetalTexture>,
     counters: ImportCounters,
-    stamps: Arc<Mutex<Vec<PresentedStamp>>>,
+    stamps: Arc<Mutex<StampLog>>,
     anchor: ClockAnchor,
 }
 
 impl Worker {
     fn new(
         device: Retained<MetalDevice>,
-        stamps: Arc<Mutex<Vec<PresentedStamp>>>,
+        stamps: Arc<Mutex<StampLog>>,
         anchor: ClockAnchor,
     ) -> Result<Self, String> {
         let queue = device.newCommandQueue().ok_or("no Metal command queue")?;

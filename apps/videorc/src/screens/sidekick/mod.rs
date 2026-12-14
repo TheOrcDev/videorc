@@ -555,9 +555,13 @@ impl SidekickScreen {
                         if changed.is_err() { break; }
                         let _ = this.update(cx, |screen, cx| {
                             // `sessionIsLive`: Sidekick Live answers on air only.
-                            screen.live = studio_rx.borrow().session.phase == SessionPhase::Live;
-                            screen.consented = studio.read_ui_settings(families::ai_consent);
-                            cx.notify();
+                            let live = studio_rx.borrow_and_update().session.phase == SessionPhase::Live;
+                            let consented = studio.read_ui_settings(families::ai_consent);
+                            if screen.live != live || screen.consented != consented {
+                                screen.live = live;
+                                screen.consented = consented;
+                                cx.notify();
+                            }
                         });
                     }
                     event = events.recv() => {
@@ -570,8 +574,10 @@ impl SidekickScreen {
                                         && let Ok(state) = serde_json::from_value::<CohostState>(payload.clone())
                                     {
                                         let _ = this.update(cx, |screen, cx| {
-                                            screen.state = state;
-                                            cx.notify();
+                                            if screen.state != state {
+                                                screen.state = state;
+                                                cx.notify();
+                                            }
                                         });
                                     }
                                     if event == "cleanCut.status" {

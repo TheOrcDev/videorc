@@ -224,6 +224,9 @@ pub struct EditorState {
     pub background_draft: BackgroundDraft,
     /// A stage gesture runs: the inspector waits (`inert={stageDragging}`).
     pub stage_dragging: bool,
+    /// The camera frame (width, height) the compositor last reported, for
+    /// the Lens's landscape-camera hint (portrait camera plan, Slice 3).
+    pub camera_frame: Option<(u32, u32)>,
     /// Debug-only Scene/Banners parity seed overrides (`P543`-`P615`).
     #[cfg(debug_assertions)]
     pub smoke_seed: Option<SmokeSceneBannersParitySeed>,
@@ -592,6 +595,7 @@ impl EditorModel {
             overlay_layout: state.overlay_layout.as_ref(),
             captions,
             banners: banners_slice,
+            camera_frame: state.camera_frame,
         });
 
         // The camera's Background (plan 258 S5): the shown background is

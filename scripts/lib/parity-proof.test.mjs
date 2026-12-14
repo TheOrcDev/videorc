@@ -1350,6 +1350,20 @@ test('treeProblem checks a control is enabled or disabled, and names a missing o
   assert.equal(treeProblem(tree, { disabled: ['Stop'] }), '"Stop" is not in the tree')
 })
 
+test('treeProblem matches a RegExp against labels and names it when missing', () => {
+  const tree = {
+    role: 'window',
+    label: 'Sidekick – Videorc',
+    children: [
+      { role: 'text', label: '0:04', id: 'player-position-time' },
+      { role: 'button', label: 'Pause', enabled: true }
+    ]
+  }
+  assert.equal(treeProblem(tree, { has: [/^0:0[45]$/], enabled: [/^Pause$/] }), null)
+  assert.equal(treeProblem(tree, { has: [/^0:1[01]$/] }), '"/^0:1[01]$/" is not in the tree')
+  assert.equal(treeProblem(tree, { lacks: [/^0:0/] }), '"/^0:0/" is still in the tree')
+})
+
 test('treeProblem names the label that is missing, still there, or the wrong focus', () => {
   const tree = {
     role: 'window',

@@ -114,7 +114,7 @@ impl RenderOnce for QrCode {
         let text = self.text.to_string();
         let raster = svg_for(&text).and_then(|svg| {
             let d = self.size.round().max(1.0) as u32;
-            chrome::rasterise_for_kit(&svg, d, d)
+            chrome::rasterise_for_kit(&svg, d, d, window)
         });
         div()
             .id(self.id)
