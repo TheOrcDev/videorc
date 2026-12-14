@@ -705,6 +705,25 @@ async fn refresh_reads_the_first_page_the_totals_and_the_refused_rows_logs() {
 }
 
 #[tokio::test]
+async fn a_refused_rows_logs_go_when_the_row_leaves_the_list() {
+    let (library, fake, _) = library();
+    library.refresh().await.unwrap();
+    assert!(library.data().logs.contains_key("s2"));
+    // s2 deleted: the next first page lists s1 only.
+    fake.answer(
+        "sessions.list",
+        json!({"items": [
+            {"id": "s1", "title": "First", "startedAt": "2026-11-01T10:00:00Z", "status": "completed",
+             "mode": "record", "healthEventCount": 0, "sessionLogCount": 0, "aiArtifactCount": 0,
+             "commentCount": 0, "outputPath": "/r/s1.mkv"}
+        ], "nextCursor": null}),
+    );
+    library.refresh().await.unwrap();
+    assert!(library.data().logs.is_empty());
+    assert!(library.lock().logs_asked.is_empty());
+}
+
+#[tokio::test]
 async fn load_more_appends_the_next_page_once() {
     let (library, fake, _) = library();
     library.refresh().await.unwrap();
