@@ -885,10 +885,17 @@ try {
           { scroll: scrollViewport(windowName), sleep }
         )
       } else if (step.run) {
-        // `run: async ({ command, sleep, mitm, profileDir }) => …`: a step whose command needs an answer read at run time (a fixture
-        // tone into the session that is recording, by its id). It throws to fail the state, unless `optional`.
+        // `run: async ({ command, sleep, mitm, profileDir, appPid }) => …`: a step whose command needs an answer read at run time (a
+        // fixture tone into the session that is recording, by its id). `appPid` is the launched app's own process, so a step that
+        // reaches outside the app (a native dialog) touches only this run's windows. It throws to fail the state, unless `optional`.
         try {
-          await step.run({ command, sleep, mitm, profileDir: join(stateDir, 'profile') })
+          await step.run({
+            command,
+            sleep,
+            mitm,
+            profileDir: join(stateDir, 'profile'),
+            appPid: app.process?.pid
+          })
         } catch (error) {
           if (!step.optional) throw error
         }

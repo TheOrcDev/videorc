@@ -44,29 +44,33 @@ const CANCEL_IMPORT_PICKER = `
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [Windows.Automation.AutomationElement]
 $root = $A::RootElement
-$ids = @(Get-Process -Name Videorc -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+# Only the launched app's own dialog: another Videorc (another profile) may have one open too.
+$appPid = [int]$env:VIDEORC_PROOF_APP_PID
 $deadline = (Get-Date).AddSeconds(10)
 $dialog = $null
 while (-not $dialog -and (Get-Date) -lt $deadline) {
   $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants,
     (New-Object Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')))
-  foreach ($window in $all) { if ($ids -contains $window.Current.ProcessId) { $dialog = $window; break } }
+  foreach ($window in $all) { if ($window.Current.ProcessId -eq $appPid) { $dialog = $window; break } }
   if (-not $dialog) { Start-Sleep -Milliseconds 250 }
 }
 if (-not $dialog) {
   $seen = ($root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
-    Where-Object { $ids -contains $_.Current.ProcessId } | ForEach-Object { "$($_.Current.ClassName)/$($_.Current.Name)" }) -join '; '
+    Where-Object { $_.Current.ProcessId -eq $appPid } | ForEach-Object { "$($_.Current.ClassName)/$($_.Current.Name)" }) -join '; '
   throw "no folder picker; Videorc windows: $seen"
 }
 $byId = { param($id) $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,
   (New-Object Windows.Automation.PropertyCondition($A::AutomationIdProperty, $id))) }
 $ok = & $byId '1'
 "ok=$($ok.Current.Name)"
+# Only the Import moves picker is closed; any other dialog is left as it is.
+if ($ok.Current.Name -ne 'Import moves') { throw "not the Import moves picker (OK says '$($ok.Current.Name)')" }
 # Closing the dialog is its Cancel.
 $dialog.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
 `
 const KEY_I_PICKER = {
-  run: async ({ command, sleep }) => {
+  run: async ({ command, sleep, appPid }) => {
+    if (!appPid) throw new Error("the app's process id is unknown")
     const { execFileSync } = await import('node:child_process')
     // While the picker is open the button says it is importing.
     const importing = await command('ui-find', { label: 'Importing…' }).catch(() => null)
@@ -77,6 +81,7 @@ const KEY_I_PICKER = {
         ['-NoProfile', '-NonInteractive', '-Command', CANCEL_IMPORT_PICKER],
         {
           encoding: 'utf8',
+          env: { ...process.env, VIDEORC_PROOF_APP_PID: String(appPid) },
           stdio: ['ignore', 'pipe', 'pipe']
         }
       )
