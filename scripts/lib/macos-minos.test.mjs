@@ -172,6 +172,17 @@ test('an object answers to its innermost bundle, so a system extension keeps its
   assert.equal(owningInfoPlist('/elsewhere/bin/ffmpeg', app, { exists }), null)
 })
 
+test('a sibling sharing the bundle name as a prefix is not inside the bundle', () => {
+  const app = '/x/Videorc.app'
+  const plists = new Set([`${app}/Contents/Info.plist`, '/x/Videorc.app.other/Contents/Info.plist'])
+  const exists = (file) => plists.has(file)
+  assert.equal(owningInfoPlist('/x/Videorc.app.other/Contents/MacOS/foo', app, { exists }), null)
+  assert.equal(
+    owningInfoPlist(`${app}/Contents/MacOS/Videorc`, app, { exists }),
+    `${app}/Contents/Info.plist`
+  )
+})
+
 test('a bundle scan finds Mach-O files, skips the rest, and uses each bundle floor', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'macos-minos-test-'))
   try {
