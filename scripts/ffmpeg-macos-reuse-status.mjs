@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 
 import { probeCaptureClock, verifyCaptureClockManifest } from './ffmpeg-capture-clock.mjs'
+import { readOtool } from './check-macos-minos.mjs'
+import { MACOS_MINIMUM_SYSTEM_VERSION, minosFromOtool, minosProblems } from './lib/macos-minos.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const bundle = resolve(process.env.VIDEORC_FFMPEG_BUNDLE ?? join(repoRoot, 'vendor/ffmpeg/current'))
@@ -34,6 +36,16 @@ if (!existsSync(ffmpeg) || !existsSync(ffprobe)) {
 }
 
 try {
+  // build-ffmpeg-macos.sh rebuilds a bundle that needs a newer macOS than
+  // the app's floor, so this check says the same.
+  const minos = minosProblems(
+    [ffmpeg, ffprobe].map((file) => ({
+      label: file,
+      floor: MACOS_MINIMUM_SYSTEM_VERSION,
+      slices: minosFromOtool(readOtool(file))
+    }))
+  )
+  if (minos.length > 0) throw new Error(minos.join('; '))
   const fingerprint = verifyCaptureClockManifest(bundle, patch)
   const probe = probeCaptureClock(ffmpeg)
   let version = 'unknown'
@@ -63,6 +75,8 @@ try {
   )
 } catch (error) {
   log(`bundle is not reusable: ${error.message}`)
-  log('pnpm ffmpeg:build:macos will rebuild. Do not set FFMPEG_REBUILD=1 unless the pin or patch changed.')
+  log(
+    'pnpm ffmpeg:build:macos will rebuild. Do not set FFMPEG_REBUILD=1 unless the pin or patch changed.'
+  )
   process.exitCode = 1
 }

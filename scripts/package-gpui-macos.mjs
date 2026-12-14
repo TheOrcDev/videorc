@@ -39,6 +39,8 @@ import {
   matchesFilter,
   plistXml
 } from './lib/gpui-macos-bundle.mjs'
+import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
+import { scanApp } from './check-macos-minos.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -186,6 +188,21 @@ function main() {
   fs.writeFileSync(plist, plistXml(values))
   fs.writeFileSync(path.join(contents, 'PkgInfo'), 'APPL????')
   execFileSync('/usr/bin/plutil', ['-lint', plist], { stdio: 'pipe' })
+
+  // Fail closed: every Mach-O must start on the macOS the bundle claims
+  // (LSMinimumSystemVersion). 0.38.4 shipped an ffmpeg with minos 26.0 in an
+  // app that says 12.0; dyld refuses it on macOS 12-25.
+  const objects = scanApp(partial)
+  const minos = minosProblems(objects)
+  if (minos.length > 0) {
+    fs.rmSync(partial, { recursive: true, force: true })
+    throw new Error(
+      `a bundled binary needs a newer macOS than ${values.LSMinimumSystemVersion}:\n  ${minos.join('\n  ')}`
+    )
+  }
+  for (const [label, value] of Object.entries(minosSummary(objects))) {
+    console.log(`[package-gpui-macos] ${label}: minos ${value}`)
+  }
 
   fs.rmSync(app, { recursive: true, force: true })
   fs.renameSync(partial, app)

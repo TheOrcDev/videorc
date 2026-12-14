@@ -107,7 +107,9 @@ match.
   code except `apple_decode.rs`, the one place that turns an access unit
   into a frame in the camera frame store (D9).
 - libsrt 1.5.7 (MPL-2.0) is loaded at run time. `pnpm libsrt:build:macos`
-  stages it at `vendor/libsrt/current/`, with OpenSSL linked statically;
+  stages it at `vendor/libsrt/current/`, with OpenSSL linked statically
+  (built from source for the app's macOS floor by
+  `scripts/build-openssl-macos.sh`);
   the packaged app ships it in `Contents/Resources/libsrt/` and main names
   it in `VIDEORC_BUNDLED_LIBSRT_PATH`. A dev backend also tries Homebrew's
   copy (`brew install srt`).

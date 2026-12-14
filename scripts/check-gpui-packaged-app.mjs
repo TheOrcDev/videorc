@@ -8,6 +8,8 @@
 // - Info.plist names the app, its version, the permission words and the
 //   videorc:// scheme;
 // - every code object has one architecture set;
+// - every Mach-O needs no newer macOS than its bundle's LSMinimumSystemVersion
+//   (`lib/macos-minos.mjs`; 0.38.4 shipped an ffmpeg with minos 26.0);
 // - the bundle is signed (or --allow-unsigned): every code object signed by
 //   one identity with the hardened runtime, and `codesign --verify --deep
 //   --strict` passes;
@@ -52,6 +54,7 @@ import {
   loadCameraExtensionIdentifiers,
   restrictedCameraEntitlementKeys
 } from './lib/camera-extension-identifiers.mjs'
+import { scanApp } from './check-macos-minos.mjs'
 import { bridgeHandoffProblems } from './lib/gpui-bridge-version.mjs'
 import { APP_NAME, BACKEND, EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
 import {
@@ -69,6 +72,7 @@ import {
   signatureFromDisplay,
   signatureProblems
 } from './lib/gpui-macos-package.mjs'
+import { minosProblems, minosSummary } from './lib/macos-minos.mjs'
 import { findEmbeddedProfiles } from './lib/macos-release-artifact-validation.mjs'
 import { inspectBundledOauthBinary, stripBundledOauthEnv } from './lib/release-bundled-oauth.mjs'
 
@@ -161,6 +165,9 @@ function check(appPath, options) {
     problems.push(
       `the code objects disagree on architecture: ${JSON.stringify(Object.fromEntries(archs))}`
     )
+
+  const minosObjects = scanApp(appPath)
+  problems.push(...minosProblems(minosObjects))
 
   const signatures = targets.map((target) => {
     const shown = read('/usr/bin/codesign', ['-dv', '--verbose=4', target.path])
@@ -295,6 +302,8 @@ function check(appPath, options) {
       app: appPath,
       version: info.CFBundleShortVersionString,
       arch: [...new Set(archs.values())].join(' / '),
+      minimumSystemVersion: info.LSMinimumSystemVersion ?? null,
+      minos: minosSummary(minosObjects),
       signature:
         signed.length === 0
           ? 'unsigned'

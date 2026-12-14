@@ -188,9 +188,15 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
    `libsrt.dylib` (`pnpm libsrt:build:macos`), and the Videorc Camera extension.
    It waits while Videorc is streaming live (`wait-until-not-live.mjs`); never
    bypass that wait unless the owner asks. The extension is embedded and signed
-   from the same profile as Electron's.
+   from the same profile as Electron's. FFmpeg and libsrt compile for the app's
+   floor (`LSMinimumSystemVersion` 12.0, `scripts/lib/macos-minos.mjs`) with a
+   static OpenSSL built from source (`scripts/build-openssl-macos.sh`), not
+   Homebrew's: a staged copy built for a newer macOS (every copy before plan
+   262's fix said minos 26.0) is rebuilt once, which adds about ten minutes.
 2. `pnpm package:gpui:macos -- --binaries target/release --out <dir> --version <V'>`
-   builds `Videorc.app` **unsigned**.
+   builds `Videorc.app` **unsigned**. It fails if any Mach-O in the bundle needs
+   a newer macOS than the bundle's `LSMinimumSystemVersion`
+   (`pnpm check:macos-minos -- --app <Videorc.app>` runs the same check alone).
 3. **Sign** (an agent may, owner 3 December 2026):
    `pnpm sign:gpui:macos:local -- --app <dir>/Videorc.app --identity "Developer ID Application: Uros Miric (C2PA37RB58)"`.
    Inside out, never `--deep`, hardened runtime everywhere, the app's entitlements
