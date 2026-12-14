@@ -20,24 +20,36 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+# The oldest macOS the app says it runs on (LSMinimumSystemVersion). Without
+# an explicit target clang stamps the build host's macOS as minos, and dyld
+# refuses the binary on every older system: 0.38.4 shipped an ffmpeg with
+# minos 26.0 inside an app that claims 12.0.
+MACOS_TARGET="$(node "${REPO_ROOT}/scripts/check-macos-minos.mjs" --print-target)"
+export MACOSX_DEPLOYMENT_TARGET="${MACOS_TARGET}"
+
+if [[ -x "${CURRENT_DIR}/bin/ffmpeg" && -x "${CURRENT_DIR}/bin/ffprobe" && "${FFMPEG_REBUILD:-0}" != "1" ]]; then
+  if ! node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${CURRENT_DIR}/bin/ffmpeg" "${CURRENT_DIR}/bin/ffprobe" >/dev/null 2>&1; then
+    echo "Rebuilding FFmpeg: the current bundle needs a newer macOS than ${MACOS_TARGET}." >&2
+  elif node "${REPO_ROOT}/scripts/ffmpeg-capture-clock.mjs" "${CURRENT_DIR}"; then
+    "${CURRENT_DIR}/bin/ffmpeg" -version | head -1
+    echo "Using existing bundled FFmpeg at ${CURRENT_DIR}/bin/ffmpeg"
+    exit 0
+  else
+    echo "Rebuilding FFmpeg: current bundle lacks the required capture clock patch." >&2
+  fi
+fi
+
 # RTMPS needs a real TLS stack. Without OpenSSL, ffmpeg falls back to Apple
 # SecureTransport, whose rtmps writes stall on video-sized payloads to X's
 # ingest (measured 2026-07-08: video arrived at 0.0 fps via SecureTransport
 # vs 29.998 fps via OpenSSL, same file/source/network). OpenSSL is linked
-# STATICALLY so packaged apps never depend on Homebrew being installed.
-OPENSSL_PREFIX="${VIDEORC_OPENSSL_PREFIX:-$(brew --prefix openssl@3 2>/dev/null || true)}"
-if [[ -z "${OPENSSL_PREFIX}" || ! -f "${OPENSSL_PREFIX}/lib/libssl.a" || ! -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]]; then
-  echo "OpenSSL static libraries not found. Install openssl@3 (brew install openssl@3) or set VIDEORC_OPENSSL_PREFIX." >&2
+# STATICALLY so packaged apps never depend on Homebrew being installed, and
+# built from source for MACOS_TARGET: Homebrew's archives carry the Homebrew
+# host's macOS as minos.
+OPENSSL_PREFIX="$(bash "${REPO_ROOT}/scripts/build-openssl-macos.sh" | tail -1)"
+if [[ ! -f "${OPENSSL_PREFIX}/lib/libssl.a" || ! -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]]; then
+  echo "OpenSSL static libraries were not staged at ${OPENSSL_PREFIX}." >&2
   exit 1
-fi
-
-if [[ -x "${CURRENT_DIR}/bin/ffmpeg" && -x "${CURRENT_DIR}/bin/ffprobe" && "${FFMPEG_REBUILD:-0}" != "1" ]]; then
-  if node "${REPO_ROOT}/scripts/ffmpeg-capture-clock.mjs" "${CURRENT_DIR}"; then
-    "${CURRENT_DIR}/bin/ffmpeg" -version | head -1
-    echo "Using existing bundled FFmpeg at ${CURRENT_DIR}/bin/ffmpeg"
-    exit 0
-  fi
-  echo "Rebuilding FFmpeg: current bundle lacks the required capture clock patch." >&2
 fi
 
 mkdir -p "${SOURCE_DIR}" "${BUILD_DIR}"
@@ -60,12 +72,8 @@ mkdir -p "${BUILD_DIR}" "${INSTALL_DIR}"
 tar -xJf "${TARBALL}" -C "${SOURCE_DIR}"
 patch --batch --forward -d "${EXTRACTED_DIR}" -p1 < "${CLOCK_PATCH}"
 
-# Stage ONLY the static archives: if the linker can see Homebrew's .dylib next
-# to the .a it will pick the dylib, and the packaged binary would break on
-# machines without Homebrew.
-OPENSSL_STATIC_DIR="${BUILD_DIR}/openssl-static"
-mkdir -p "${OPENSSL_STATIC_DIR}"
-cp "${OPENSSL_PREFIX}/lib/libssl.a" "${OPENSSL_PREFIX}/lib/libcrypto.a" "${OPENSSL_STATIC_DIR}/"
+# The OpenSSL prefix holds only static archives (no-shared), so the linker
+# cannot pick a dylib.
 
 CONFIGURE_FLAGS=(
   "--prefix=${INSTALL_DIR}"
@@ -78,8 +86,9 @@ CONFIGURE_FLAGS=(
   # combine with it. Still LGPL — the gpl/nonfree gate below stays intact.
   "--enable-version3"
   "--enable-openssl"
-  "--extra-cflags=-I${OPENSSL_PREFIX}/include"
-  "--extra-ldflags=-L${OPENSSL_STATIC_DIR}"
+  "--extra-cflags=-mmacosx-version-min=${MACOS_TARGET} -I${OPENSSL_PREFIX}/include"
+  "--extra-objcflags=-mmacosx-version-min=${MACOS_TARGET}"
+  "--extra-ldflags=-mmacosx-version-min=${MACOS_TARGET} -L${OPENSSL_PREFIX}/lib"
   # configure auto-detects Homebrew desktop libs when present on the build
   # host; the resulting binary then hard-links /opt/homebrew dylibs and
   # cannot launch on user machines without Homebrew (the shipped 0.9.22
@@ -118,6 +127,8 @@ if ! "${INSTALL_DIR}/bin/ffmpeg" -hide_banner -protocols 2>/dev/null | grep -qw 
   echo "Refusing to stage FFmpeg build: tls protocol is missing." >&2
   exit 1
 fi
+# Fail closed on the 0.38.4 class: both tools must start on MACOS_TARGET.
+node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
 if otool -L "${INSTALL_DIR}/bin/ffmpeg" | grep -Eq '/(opt/homebrew|usr/local)/'; then
   echo "Refusing to stage FFmpeg build linked against Homebrew/local dylibs:" >&2
   otool -L "${INSTALL_DIR}/bin/ffmpeg" >&2
@@ -128,6 +139,7 @@ mkdir -p "${INSTALL_DIR}/licenses"
 cp "${EXTRACTED_DIR}/COPYING.LGPLv2.1" "${INSTALL_DIR}/licenses/"
 cp "${EXTRACTED_DIR}/COPYING.LGPLv3" "${INSTALL_DIR}/licenses/"
 cp "${EXTRACTED_DIR}/LICENSE.md" "${INSTALL_DIR}/licenses/"
+cp "${OPENSSL_PREFIX}/LICENSE.txt" "${INSTALL_DIR}/licenses/LICENSE-OpenSSL-Apache-2.0.txt"
 
 cat > "${INSTALL_DIR}/NOTICE.txt" <<NOTICE
 This product includes FFmpeg and FFprobe as separate executables.
@@ -137,7 +149,8 @@ Videorc bundle is built without --enable-gpl and without --enable-nonfree,
 with --enable-version3 (LGPL version 3) to permit linking OpenSSL.
 
 This bundle statically links OpenSSL (https://www.openssl.org/), licensed
-under the Apache License 2.0, to provide TLS for rtmps:// outputs.
+under the Apache License 2.0 (licenses/LICENSE-OpenSSL-Apache-2.0.txt), to
+provide TLS for rtmps:// outputs.
 
 FFmpeg project: https://ffmpeg.org/
 NOTICE
@@ -154,7 +167,10 @@ Videorc AVF clock patch SHA-256: ${CLOCK_PATCH_SHA256}
 Patch: source-patches/avfoundation-capture-clock.patch
 
 Exact configure command:
-${EXTRACTED_DIR}/configure ${CONFIGURE_FLAGS[*]}
+MACOSX_DEPLOYMENT_TARGET=${MACOS_TARGET} ${EXTRACTED_DIR}/configure ${CONFIGURE_FLAGS[*]}
+
+OpenSSL (static, built by scripts/build-openssl-macos.sh):
+$(cat "${OPENSSL_PREFIX}/SOURCE.txt")
 
 Source code for this exact archive AND the source-patches directory must be made available beside public Videorc binary downloads. Apply the patch with patch -p1 before configuring.
 SOURCE
@@ -163,6 +179,7 @@ cat > "${INSTALL_DIR}/BUILD-CONFIG.txt" <<CONFIG
 Built at: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 Build host: $(uname -a)
 Architecture: ${ARCH}
+Minimum macOS: ${MACOS_TARGET}
 Jobs: ${JOBS}
 Videorc AVF clock protocol: 1
 Videorc AVF clock patch SHA-256: ${CLOCK_PATCH_SHA256}

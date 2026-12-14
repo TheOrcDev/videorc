@@ -3,6 +3,10 @@
 # stages it at vendor/libsrt/current/, the way build-ffmpeg-macos.sh stages
 # FFmpeg. OpenSSL 3 is linked statically, so the packaged app never needs
 # Homebrew. The backend loads the dylib at run time (srt_camera/libsrt.rs).
+# Both libsrt and its OpenSSL compile for the app's LSMinimumSystemVersion
+# (scripts/lib/macos-minos.mjs): Homebrew's libcrypto.a carries the Homebrew
+# host's macOS as minos (26.0), which printed 838 linker warnings and put
+# code built for macOS 26 inside a dylib that claimed 13.0.
 set -euo pipefail
 
 SRT_VERSION="${SRT_VERSION:-1.5.7}"
@@ -16,6 +20,8 @@ CURRENT_DIR="${REPO_ROOT}/vendor/libsrt/current"
 TARBALL="${SOURCE_DIR}/srt-${SRT_VERSION}.tar.gz"
 EXTRACTED_DIR="${SOURCE_DIR}/srt-${SRT_VERSION}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+MACOS_TARGET="$(node "${REPO_ROOT}/scripts/check-macos-minos.mjs" --print-target)"
+export MACOSX_DEPLOYMENT_TARGET="${MACOS_TARGET}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "The libsrt bundle build must run on macOS." >&2
@@ -27,6 +33,10 @@ staged_copy_is_current() {
   grep -q "SRT version: ${SRT_VERSION}$" "${CURRENT_DIR}/SOURCE.txt" || return 1
   # A copy built in another shell (Rosetta, say) is for another machine.
   [[ "$(lipo -archs "${CURRENT_DIR}/lib/libsrt.dylib")" == "${ARCH}" ]] || return 1
+  # A copy built for a newer macOS than the app's floor (before plan 262's
+  # minos fix, 13.0 with OpenSSL objects for 26.0) is rebuilt.
+  grep -q "^Deployment target: ${MACOS_TARGET}$" "${CURRENT_DIR}/SOURCE.txt" || return 1
+  node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${CURRENT_DIR}/lib/libsrt.dylib" >/dev/null 2>&1 || return 1
   local license
   for license in "${LICENSE_FILES[@]}"; do
     [[ -f "${CURRENT_DIR}/licenses/${license}" ]] || return 1
@@ -38,7 +48,7 @@ if [[ -f "${CURRENT_DIR}/lib/libsrt.dylib" && -f "${CURRENT_DIR}/SOURCE.txt" && 
     echo "Using existing libsrt ${SRT_VERSION} (${ARCH}) at ${CURRENT_DIR}/lib/libsrt.dylib"
     exit 0
   fi
-  echo "Rebuilding libsrt: the staged copy is not ${SRT_VERSION} for ${ARCH} with its licences." >&2
+  echo "Rebuilding libsrt: the staged copy is not ${SRT_VERSION} for ${ARCH} and macOS ${MACOS_TARGET} with its licences." >&2
 fi
 
 if ! command -v cmake >/dev/null 2>&1; then
@@ -46,9 +56,11 @@ if ! command -v cmake >/dev/null 2>&1; then
   exit 1
 fi
 
-OPENSSL_PREFIX="${VIDEORC_OPENSSL_PREFIX:-$(brew --prefix openssl@3 2>/dev/null || true)}"
-if [[ -z "${OPENSSL_PREFIX}" || ! -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]]; then
-  echo "OpenSSL static libraries not found. Install openssl@3 (brew install openssl@3) or set VIDEORC_OPENSSL_PREFIX." >&2
+# Static OpenSSL built from source for MACOS_TARGET (no dylibs in the prefix,
+# so the linker cannot pick one).
+OPENSSL_PREFIX="$(bash "${REPO_ROOT}/scripts/build-openssl-macos.sh" | tail -1)"
+if [[ ! -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]]; then
+  echo "OpenSSL static libraries were not staged at ${OPENSSL_PREFIX}." >&2
   exit 1
 fi
 if [[ ! -f "${OPENSSL_PREFIX}/LICENSE.txt" ]]; then
@@ -72,18 +84,11 @@ fi
 rm -rf "${EXTRACTED_DIR}" "${BUILD_DIR}" "${CURRENT_DIR}"
 tar -xzf "${TARBALL}" -C "${SOURCE_DIR}"
 
-# Only the static archive is visible to the linker: with the .dylib beside
-# it, the linker would pick Homebrew's dylib.
-OPENSSL_STATIC_DIR="${BUILD_DIR}/openssl-static"
-mkdir -p "${OPENSSL_STATIC_DIR}/lib"
-cp "${OPENSSL_PREFIX}/lib/libcrypto.a" "${OPENSSL_STATIC_DIR}/lib/"
-ln -s "${OPENSSL_PREFIX}/include" "${OPENSSL_STATIC_DIR}/include"
-
 CMAKE_FLAGS=(
   "-DCMAKE_BUILD_TYPE=Release"
   "-DCMAKE_INSTALL_PREFIX=${BUILD_DIR}/install"
   "-DCMAKE_OSX_ARCHITECTURES=${ARCH}"
-  "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+  "-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_TARGET}"
   "-DCMAKE_INSTALL_NAME_DIR=@rpath"
   "-DENABLE_SHARED=ON"
   "-DENABLE_STATIC=OFF"
@@ -92,8 +97,8 @@ CMAKE_FLAGS=(
   "-DUSE_ENCLIB=openssl-evp"
   "-DUSE_OPENSSL_PC=OFF"
   "-DOPENSSL_USE_STATIC_LIBS=ON"
-  "-DOPENSSL_ROOT_DIR=${OPENSSL_STATIC_DIR}"
-  "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_STATIC_DIR}/lib/libcrypto.a"
+  "-DOPENSSL_ROOT_DIR=${OPENSSL_PREFIX}"
+  "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_PREFIX}/lib/libcrypto.a"
   "-DOPENSSL_INCLUDE_DIR=${OPENSSL_PREFIX}/include"
   "-DENABLE_BONDING=OFF"
   "-DENABLE_CXX_DEPS=OFF"
@@ -115,6 +120,8 @@ if otool -L "${DYLIB}" | tail -n +2 | grep -Eq '/(opt/homebrew|usr/local)/'; the
   otool -L "${DYLIB}" >&2
   exit 1
 fi
+# Fail closed on the minos class: the dylib must load on MACOS_TARGET.
+node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${DYLIB}"
 if ! nm -gU "${DYLIB}" | grep -q ' _srt_listen_callback$'; then
   echo "Refusing to stage libsrt without srt_listen_callback." >&2
   exit 1
@@ -153,9 +160,13 @@ cat > "${CURRENT_DIR}/SOURCE.txt" <<SOURCE
 SRT source archive: ${SOURCE_URL}
 SRT version: ${SRT_VERSION}
 Source SHA-256: ${SRT_SOURCE_SHA256}
+Deployment target: ${MACOS_TARGET}
 
 Exact CMake configuration:
 cmake ${CMAKE_FLAGS[*]}
+
+OpenSSL (static, built by scripts/build-openssl-macos.sh):
+$(cat "${OPENSSL_PREFIX}/SOURCE.txt")
 SOURCE
 
 echo "Staged libsrt ${SRT_VERSION} at ${CURRENT_DIR}/lib/libsrt.dylib"

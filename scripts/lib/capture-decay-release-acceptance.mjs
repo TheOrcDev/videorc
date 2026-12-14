@@ -83,6 +83,8 @@ const CAPTURE_DECAY_D3_SENSITIVE_EXACT_PATHS = new Set([
   'scripts/build-ffmpeg-macos.sh',
   // Plan 255: libsrt ships inside the signed macOS bundle.
   'scripts/build-libsrt-macos.sh',
+  // Plan 262: the static OpenSSL inside the bundled ffmpeg and libsrt.
+  'scripts/build-openssl-macos.sh',
   'scripts/patches/avfoundation-capture-clock.patch'
 ])
 const CAPTURE_DECAY_D3_SENSITIVE_PREFIXES = Object.freeze([
@@ -119,6 +121,7 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/check-real-source-evidence.mjs',
   'scripts/build-native-preview-addon.mjs',
   'scripts/build-camera-extension.mjs',
+  'scripts/check-macos-minos.mjs',
   'scripts/dist-desktop-macos-release.mjs',
   'scripts/electron-builder-after-pack-macos.cjs',
   'scripts/generate-macos-beta-manifest.mjs',
@@ -153,6 +156,7 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/lib/final-recording-path.mjs',
   'scripts/lib/frame-cadence.mjs',
   'scripts/lib/gpui-bridge-version.mjs',
+  'scripts/lib/macos-minos.mjs',
   'scripts/lib/macos-release-artifact-validation.mjs',
   'scripts/lib/macos-release-preflight.mjs',
   'scripts/lib/media-quality-mode.mjs',

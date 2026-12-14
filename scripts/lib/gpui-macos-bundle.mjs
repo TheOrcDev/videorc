@@ -21,6 +21,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { MACOS_MINIMUM_SYSTEM_VERSION } from './macos-minos.mjs'
+
 export const APP_NAME = 'Videorc'
 export const BUNDLE_ID = 'dev.theorcdev.videorc'
 export const EXECUTABLE = 'Videorc'
@@ -34,8 +36,11 @@ export const BRIDGE = 'videorc-mcp'
  * through `on_open_urls`.
  */
 export const URL_SCHEME = 'videorc'
-/** Electron's `LSMinimumSystemVersion`. */
-export const MINIMUM_SYSTEM_VERSION = '12.0'
+/**
+ * Electron's `LSMinimumSystemVersion`, and the deployment target every bundled
+ * native build compiles for (`macos-minos.mjs`).
+ */
+export const MINIMUM_SYSTEM_VERSION = MACOS_MINIMUM_SYSTEM_VERSION
 
 /**
  * The usage words a streamer reads in the permission prompts: Electron's

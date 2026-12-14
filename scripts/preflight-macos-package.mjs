@@ -11,6 +11,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { probeMacosFfmpegCapabilities } from './lib/repair-encoder-capabilities.mjs'
+import { readOtool } from './check-macos-minos.mjs'
+import { MACOS_MINIMUM_SYSTEM_VERSION, minosFromOtool, minosProblems } from './lib/macos-minos.mjs'
 import { probeCaptureClock, verifyCaptureClockManifest } from './ffmpeg-capture-clock.mjs'
 import {
   CAMERA_EXTENSION_BUILD_DIR,
@@ -105,6 +107,28 @@ const libsrtArchs = archs(join(repoRoot, 'vendor', 'libsrt', 'current', 'lib', '
 if (libsrtArchs !== backendArchs) {
   console.error(
     `preflight-macos-package: libsrt is ${libsrtArchs}, the backend is ${backendArchs}\nRebuild with: LIBSRT_REBUILD=1 pnpm libsrt:build:macos`
+  )
+  process.exit(1)
+}
+
+// dyld refuses a binary whose minos is newer than the running macOS, so an
+// ffmpeg or libsrt built for the build host's macOS (0.38.4 shipped minos 26.0)
+// fails on every older system the app still installs on.
+const minosProblemsFound = minosProblems(
+  [
+    join(repoRoot, 'vendor', 'ffmpeg', 'current', 'bin', 'ffmpeg'),
+    join(repoRoot, 'vendor', 'ffmpeg', 'current', 'bin', 'ffprobe'),
+    join(repoRoot, 'vendor', 'libsrt', 'current', 'lib', 'libsrt.dylib')
+  ].map((file) => ({
+    label: file,
+    floor: MACOS_MINIMUM_SYSTEM_VERSION,
+    slices: minosFromOtool(readOtool(file))
+  }))
+)
+if (minosProblemsFound.length > 0) {
+  for (const problem of minosProblemsFound) console.error(`preflight-macos-package: ${problem}`)
+  console.error(
+    'Rebuild with: FFMPEG_REBUILD=1 pnpm ffmpeg:build:macos && LIBSRT_REBUILD=1 pnpm libsrt:build:macos'
   )
   process.exit(1)
 }

@@ -63,6 +63,7 @@
     "notarize:gpui:macos": "node scripts/notarize-gpui-macos.mjs",
     "feed:gpui": "node scripts/make-gpui-update-feed.mjs",
     "check:gpui-packaged-app": "node scripts/check-gpui-packaged-app.mjs",
+    "check:macos-minos": "node scripts/check-macos-minos.mjs",
     "check:linux-pipewire-wrap": "node scripts/check-linux-pipewire-wrap.mjs",
     "package:gpui:linux": "node scripts/package-gpui-linux.mjs",
     "rehearse:gpui-crossover:linux": "node scripts/rehearse-gpui-linux-crossover.mjs",
