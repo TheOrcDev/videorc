@@ -483,3 +483,58 @@ mod tests {
         );
     }
 }
+
+/// A child that hangs past any limit and says its pid, for tests that
+/// prove a timed-out child is gone afterwards (not left running).
+#[cfg(all(test, unix))]
+pub(crate) mod hung_child {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use tokio::process::Command;
+
+    /// `sh` that writes its pid to the returned file, then becomes
+    /// `sleep 30` (same pid).
+    pub(crate) fn command(name: &str) -> (Command, PathBuf) {
+        let pid_file = std::env::temp_dir().join(format!(
+            "videorc-hung-child-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", pid_file.display()));
+        (command, pid_file)
+    }
+
+    /// The pid the child wrote.
+    pub(crate) fn pid(pid_file: &PathBuf) -> u32 {
+        let text = std::fs::read_to_string(pid_file).expect("the child wrote its pid");
+        let _ = std::fs::remove_file(pid_file);
+        text.trim().parse().expect("a pid")
+    }
+
+    /// Whether `pid` is still running (a zombie is not), within `limit`.
+    pub(crate) async fn gone_within(pid: u32, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return true;
+            }
+            if Instant::now() >= until {
+                // Don't leave it behind after a failing test.
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
