@@ -134,6 +134,16 @@ cached round 2 launch ran during a spike, its windows at 5-8):
 | Page switch median       | 31.4 ms | 33.0 ms |     30.8 ms |     32.5 ms |
 | Keystroke → drawn median | 14.8 ms | 13.8 ms |     13.2 ms |     14.1 ms |
 
+**By-eye check (window shots, base and cached, same script, 04:20):** the
+Studio while recording (timer 0:03 → 0:06, Stop recording), Sources, Output,
+Library, Settings and the stopped Studio match between the builds. One
+difference is open: after a theme switch while recording, base still shows the
+preview's "Starting the preview" card (the release backend refuses test-pattern
+frames, so the preview never presents) and the cached build shows the bare black
+stage. `PreviewStartup` (`screens/studio/mod.rs:583`) is its own entity and
+arms its own stall timer, so the cause is not yet known; **S1a must not merge
+until this is explained** (S1 step 3).
+
 Same redraw rate, each redraw about 45 % cheaper: the app's recording cost
 halves. What is left is the Shell itself (sidebar, toolbar, status bar),
 rebuilt on every ping step: S1's step 2.
@@ -204,10 +214,12 @@ Ranked by CPU recovered per unit of work. Each line names its evidence.
   500 rows lays out on each scroll frame, p50 10.6 ms, all over 8.3 ms), the
   smoke round trip (0.43 ms), memory growth (flat over each 5-minute run).
 
-`sample` profiles of the app and backend (idle, test pattern, recording) were
-taken twice and came back empty: the two samplers ran on both processes at
-once. A sequential re-run is owed (S1/S2 start by taking it); the ranking above
-rests on the counters and A/B windows, not on stacks.
+`sample` profiles of the app and backend (idle, test pattern, recording) came
+back with empty call graphs, once in parallel and once one process at a time:
+`sample` reports "failed to get thread state" for every thread of the
+smoke-launched app and backend (macOS 26.5). Stacks need Instruments/`xctrace`
+or a root `sample`; S1 and S2 start by taking them. The ranking above rests on
+the counters and the A/B windows, not on stacks.
 
 ## Battle order
 
