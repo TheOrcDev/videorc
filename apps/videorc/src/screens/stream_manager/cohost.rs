@@ -48,8 +48,9 @@ use super::sidekick::SidekickPane;
 /// [`SidekickPane::cohost_event`]'s. The loop hands the UI thread only
 /// these, so a name missing here is an event the pane never sees (the
 /// avatar's bubble, its outputs and the message on stream stopped updating
-/// when the loop kept only the first three).
-pub(super) const PANE_EVENTS: &[&str] = &[
+/// when the loop kept only the first three). `main.rs` adds them to the
+/// client's filter too, or the backend never sends them.
+pub const PANE_EVENTS: &[&str] = &[
     "cohost.state",
     "cohost.settings.changed",
     "account.changed",

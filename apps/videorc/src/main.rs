@@ -1651,6 +1651,11 @@ fn backend_events() -> Vec<&'static str> {
         .chain(screens::avatar::EVENTS)
         .chain(screens::sidekick::EVENTS)
         .chain(screens::studio::chat::EVENTS)
+        // The Stream Manager's Sidekick and Chat panes: the avatar's state
+        // and bubble (`cohost.buddy.state`) and a voice marker's status
+        // (`session.marker.voice.status`) were in no other list.
+        .chain(screens::stream_manager::cohost::PANE_EVENTS.iter().copied())
+        .chain(screens::stream_manager::chat::ON_EVENT_NAMES)
         .chain(screens::studio::soundboard::EVENTS)
         // The talk show room's media for the Show stage, the guest tiles and
         // the Program monitor, and the agents in the Studio's session.
@@ -1685,6 +1690,28 @@ mod backend_event_filter_tests {
         ] {
             assert!(
                 events.contains(&wanted),
+                "{wanted} is not in the event filter"
+            );
+        }
+    }
+
+    /// The Sidekick pane's avatar bubble and outputs never updated: its loop
+    /// forwards `cohost.buddy.state`, but the filter left it out, so the
+    /// backend never sent it (#3066 review). The Chat pane's voice marker
+    /// status was missing the same way. Every event a Stream Manager pane's
+    /// loop forwards is in the filter.
+    #[test]
+    fn the_filter_takes_every_event_the_stream_manager_panes_read() {
+        use crate::screens::stream_manager::{chat, cohost};
+
+        let events = super::backend_events();
+        for wanted in cohost::PANE_EVENTS
+            .iter()
+            .chain(&chat::ON_EVENT_NAMES)
+            .chain(&["cohost.buddy.state", "session.marker.voice.status"])
+        {
+            assert!(
+                events.contains(wanted),
                 "{wanted} is not in the event filter"
             );
         }
