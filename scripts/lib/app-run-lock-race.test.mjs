@@ -185,7 +185,7 @@ test('on Windows a lock that stays delete-pending past the wait throws, naming i
         },
         ancestors: () => []
       }),
-      /is still being removed \(EPERM\)/
+      /is still being removed or access denied \(EPERM\)/
     )
   } finally {
     s.done()
@@ -214,6 +214,82 @@ test('off Windows EPERM from mkdir is a real permission error and throws at once
       }),
       { code: 'EPERM' }
     )
+    assert.deepEqual(sleeps, [])
+  } finally {
+    s.done()
+  }
+})
+
+// #3085 review: a Windows permission denial is EPERM too. Consecutive EPERM
+// from mkdir is retried only for a short grace (not the 30-minute wait), the
+// wait is reported through onWait, and the error says it may be either.
+test('on Windows EPERM that never clears gives up after the short grace, not the full wait', async () => {
+  const s = scratch()
+  try {
+    let clock = 1_000
+    const waits = []
+    const error = await acquireAppRunLock({
+      lockPath: s.lockPath,
+      lane: 'crash smoke',
+      pid: 1234,
+      timeoutMs: 30 * 60 * 1000,
+      pollMs: 2_000,
+      platform: 'win32',
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      onWait: (owner) => waits.push(owner),
+      makeDir: (path) => {
+        throw eperm(path)
+      },
+      ancestors: () => []
+    }).then(
+      () => assert.fail('took a lock it was denied'),
+      (caught) => caught
+    )
+    assert.match(error.message, /is still being removed or access denied \(EPERM\); retried 10 s/)
+    assert.equal(error.cause?.code, 'EPERM')
+    assert.equal(clock - 1_000, 10_000, 'stopped at the 10 s grace, not the 30-minute wait')
+    assert.deepEqual(waits, [null], 'the wait was reported once')
+  } finally {
+    s.done()
+  }
+})
+
+// #3085 review: only the take (mkdir) can meet a delete-pending lock. EPERM
+// from the owner write is a real error: thrown at once, never retried into an
+// ownerless lock directory and a 10 s EEXIST stall.
+test('on Windows EPERM from the owner write throws at once', async () => {
+  const s = scratch()
+  try {
+    const sleeps = []
+    let made = 0
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 1_000,
+        pollMs: 5,
+        platform: 'win32',
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        },
+        makeDir: (path) => {
+          made += 1
+          mkdirSync(path)
+        },
+        writeFile: (path) => {
+          throw Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
+            code: 'EPERM'
+          })
+        },
+        ancestors: () => []
+      }),
+      { code: 'EPERM', message: /^EPERM: operation not permitted, open / }
+    )
+    assert.equal(made, 1, 'one take, no retry')
     assert.deepEqual(sleeps, [])
   } finally {
     s.done()
