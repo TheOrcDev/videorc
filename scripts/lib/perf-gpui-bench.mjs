@@ -307,3 +307,16 @@ export function summarizeAll(results) {
     )
   }
 }
+
+/**
+ * Whether `binary` sits in a cargo profile folder (`…/target/debug/` or
+ * `…/target/release/`), the layout the app reads as a dev build
+ * (`apps/videorc/src/smoke/shell.rs` `packaged()`): anywhere else a release
+ * binary runs as packaged, with its smoke server off.
+ */
+export function isCargoProfileBinary(binary) {
+  const parts = String(binary).split(/[\\/]+/)
+  const profile = parts.at(-2)
+  const target = parts.at(-3)
+  return target === 'target' && (profile === 'debug' || profile === 'release')
+}

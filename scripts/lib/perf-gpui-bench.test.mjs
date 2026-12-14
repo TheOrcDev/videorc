@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import {
   checkBudgets,
   cpuBetween,
+  isCargoProfileBinary,
   parseCpuTime,
   parsePsRows,
   parseTimelineMarks,
@@ -121,4 +122,13 @@ test('a recording that never started leaves its metrics empty, not a crash', () 
   assert.equal(summary.recordRedrawsPerSecond.n, 1)
   assert.equal(summary.liveCpuPct.n, 0)
   assert.equal(summary.idleCpuPct.median, 5.5)
+})
+
+test('only a binary in a cargo profile folder runs as a dev build (never packaged)', () => {
+  assert.equal(isCargoProfileBinary('/w/targets/s3/release/Videorc'), false)
+  assert.equal(isCargoProfileBinary('/w/bins/base/Videorc'), false)
+  assert.equal(isCargoProfileBinary('/w/targets/s3/target/release/Videorc'), true)
+  assert.equal(isCargoProfileBinary('/w/target/debug/Videorc'), true)
+  assert.equal(isCargoProfileBinary('C:\\w\\target\\release\\Videorc.exe'), true)
+  assert.equal(isCargoProfileBinary('/w/target/profiling/Videorc'), false)
 })
