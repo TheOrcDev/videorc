@@ -949,13 +949,20 @@ impl PreviewElement {
             .ok_or_else(|| "the presenter is down".to_string())?;
         self.native.layer = None;
         let mut layer = VideoLayer::attach(window, presenter.device())?;
-        layer.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
-        if layer_presents(self.route, self.handover) {
+        layer.set_hidden(!self.layer_on_screen());
+        let presents = layer_presents(self.route, self.handover);
+        if presents {
             presenter.add_layer(0, &layer);
         }
         self.native.layer = Some(layer);
         if let (Some(rect), Some(geometry)) = (self.rect, self.geometry) {
             self.place(rect, geometry);
+        }
+        // The new layer starts empty, and a Preview-only run on a static
+        // scene skips ticks until the 1 s heartbeat (plan 261 S2): present
+        // the latest held frame into it now.
+        if presents && let Some(feed) = &self.feed {
+            feed.send(FeedCommand::Kick);
         }
         Ok(())
     }
