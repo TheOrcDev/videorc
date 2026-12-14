@@ -1319,8 +1319,8 @@ pub struct Window {
     /// `scrollIntoView({block: 'nearest'})` does on a focus move.
     pub(crate) focus_reveal: Option<FocusId>,
     /// The scroll containers around the element being laid out (innermost
-    /// last): their visible bounds and scroll offsets.
-    pub(crate) scroll_viewports: Vec<(Bounds<Pixels>, Rc<RefCell<Point<Pixels>>>)>,
+    /// last).
+    pub(crate) scroll_viewports: Vec<ScrollViewport>,
     /// A reveal moved a scroll offset this frame: draw once more.
     focus_revealed: bool,
     /// Incremented every time focus moves. Used to invalidate a
@@ -2821,8 +2821,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus_reveal = Some(handle.id);
-            self.focus(&handle, cx)
+            self.reveal_on_next_frame(&handle, cx);
         }
     }
 
@@ -2833,27 +2832,37 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus_reveal = Some(handle.id);
-            self.focus(&handle, cx)
+            self.reveal_on_next_frame(&handle, cx);
         }
+    }
+
+    /// Focuses `handle` and asks the next frame to reveal it. A Tab that
+    /// wraps back to the focused handle changes no focus, so `focus` draws
+    /// nothing: refresh here, or the reveal would wait for unrelated input.
+    fn reveal_on_next_frame(&mut self, handle: &FocusHandle, cx: &mut App) {
+        self.focus_reveal = Some(handle.id);
+        self.focus(handle, cx);
+        self.refresh();
     }
 
     /// Scrolls the scroll containers around `bounds` (window coordinates,
     /// this frame's offsets applied) just enough to show it: the nearest
     /// edge, innermost container first, as `scrollIntoView({block:
     /// 'nearest', inline: 'nearest'})`. An element larger than a container
-    /// on an axis leaves that axis alone. The next frame clamps each offset
-    /// to its container's range and draws the element where it now is.
+    /// on an axis leaves that axis alone, and so does a container on an
+    /// axis it doesn't scroll. Each offset stays in its container's range,
+    /// and the next container out reveals the element where the inner ones
+    /// actually moved it, not where they were asked to.
     pub(crate) fn reveal_in_scroll_viewports(&mut self, bounds: Bounds<Pixels>) {
         let mut target = bounds;
         let mut moved = false;
-        for (viewport, offset) in self.scroll_viewports.iter().rev() {
-            let delta = reveal_delta(*viewport, target);
-            if delta != Point::default() {
-                let mut offset = offset.borrow_mut();
-                offset.x = (offset.x + delta.x).min(px(0.));
-                offset.y = (offset.y + delta.y).min(px(0.));
-                target.origin += delta;
+        for viewport in self.scroll_viewports.iter().rev() {
+            let mut offset = viewport.offset.borrow_mut();
+            let next = revealed_offset(viewport, *offset, target);
+            let moved_by = next - *offset;
+            if moved_by != Point::default() {
+                *offset = next;
+                target.origin += moved_by;
                 moved = true;
             }
         }
@@ -8544,6 +8553,43 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
+}
+
+/// A scroll container around the element being laid out, for
+/// `Window::reveal_in_scroll_viewports`.
+pub(crate) struct ScrollViewport {
+    /// The part of its content it shows, in window coordinates (its clip:
+    /// inside a painted border).
+    pub(crate) bounds: Bounds<Pixels>,
+    /// The axes it scrolls (`Overflow::Scroll`); a reveal leaves the others
+    /// alone.
+    pub(crate) scrolls: Point<bool>,
+    /// Its scroll range this frame: each offset runs from `-max` to zero.
+    pub(crate) max: Point<Pixels>,
+    /// Its scroll offset.
+    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
+}
+
+/// The offset `viewport` takes to show `target` (window coordinates, its
+/// current `offset` applied): `reveal_delta` on the axes it scrolls, kept
+/// in its range.
+pub(crate) fn revealed_offset(
+    viewport: &ScrollViewport,
+    offset: Point<Pixels>,
+    target: Bounds<Pixels>,
+) -> Point<Pixels> {
+    fn axis(scrolls: bool, offset: Pixels, delta: Pixels, max: Pixels) -> Pixels {
+        if scrolls && delta != px(0.) {
+            (offset + delta).clamp(-max.max(px(0.)), px(0.))
+        } else {
+            offset
+        }
+    }
+    let delta = reveal_delta(viewport.bounds, target);
+    point(
+        axis(viewport.scrolls.x, offset.x, delta.x, viewport.max.x),
+        axis(viewport.scrolls.y, offset.y, delta.y, viewport.max.y),
+    )
 }
 
 /// How far a scroll container's content moves (added to its offset) to

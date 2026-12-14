@@ -35,7 +35,13 @@
 # 8. Tab and Shift+Tab (Window::focus_next / focus_prev) scroll the newly
 #    focused element into view: each scroll container around it moves just
 #    enough to show it, as the web's scrollIntoView({block: 'nearest'}) on a
-#    focus move. Focus below the fold of a long page was invisible (#3063).
+#    focus move, only on the axes it scrolls and within its range, and the
+#    next container out reveals it where the inner one actually put it.
+#    Focus below the fold of a long page was invisible (#3063). With it, a
+#    scroll container's clip (Style::overflow_mask) is inside its painted
+#    border on both axes (a bordered overflow_y_scroll clipped under its top
+#    and bottom border), and its scroll range counts the border, so its last
+#    child can come out from under it.
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -358,8 +364,8 @@
 +    /// `scrollIntoView({block: 'nearest'})` does on a focus move.
 +    pub(crate) focus_reveal: Option<FocusId>,
 +    /// The scroll containers around the element being laid out (innermost
-+    /// last): their visible bounds and scroll offsets.
-+    pub(crate) scroll_viewports: Vec<(Bounds<Pixels>, Rc<RefCell<Point<Pixels>>>)>,
++    /// last).
++    pub(crate) scroll_viewports: Vec<ScrollViewport>,
 +    /// A reveal moved a scroll offset this frame: draw once more.
 +    focus_revealed: bool,
      /// Incremented every time focus moves. Used to invalidate a
@@ -375,49 +381,59 @@
              focus_generation: 0,
              pending_input: None,
              pending_modifier: ModifierState::default(),
-@@ -2804,6 +2821,7 @@
+@@ -2804,7 +2821,7 @@
          }
  
          if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-+            self.focus_reveal = Some(handle.id);
-             self.focus(&handle, cx)
+-            self.focus(&handle, cx)
++            self.reveal_on_next_frame(&handle, cx);
          }
      }
-@@ -2815,10 +2833,33 @@
+ 
+@@ -2815,8 +2832,41 @@
          }
  
          if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-+            self.focus_reveal = Some(handle.id);
-             self.focus(&handle, cx)
-         }
-     }
- 
+-            self.focus(&handle, cx)
++            self.reveal_on_next_frame(&handle, cx);
++        }
++    }
++
++    /// Focuses `handle` and asks the next frame to reveal it. A Tab that
++    /// wraps back to the focused handle changes no focus, so `focus` draws
++    /// nothing: refresh here, or the reveal would wait for unrelated input.
++    fn reveal_on_next_frame(&mut self, handle: &FocusHandle, cx: &mut App) {
++        self.focus_reveal = Some(handle.id);
++        self.focus(handle, cx);
++        self.refresh();
++    }
++
 +    /// Scrolls the scroll containers around `bounds` (window coordinates,
 +    /// this frame's offsets applied) just enough to show it: the nearest
 +    /// edge, innermost container first, as `scrollIntoView({block:
 +    /// 'nearest', inline: 'nearest'})`. An element larger than a container
-+    /// on an axis leaves that axis alone. The next frame clamps each offset
-+    /// to its container's range and draws the element where it now is.
++    /// on an axis leaves that axis alone, and so does a container on an
++    /// axis it doesn't scroll. Each offset stays in its container's range,
++    /// and the next container out reveals the element where the inner ones
++    /// actually moved it, not where they were asked to.
 +    pub(crate) fn reveal_in_scroll_viewports(&mut self, bounds: Bounds<Pixels>) {
 +        let mut target = bounds;
 +        let mut moved = false;
-+        for (viewport, offset) in self.scroll_viewports.iter().rev() {
-+            let delta = reveal_delta(*viewport, target);
-+            if delta != Point::default() {
-+                let mut offset = offset.borrow_mut();
-+                offset.x = (offset.x + delta.x).min(px(0.));
-+                offset.y = (offset.y + delta.y).min(px(0.));
-+                target.origin += delta;
++        for viewport in self.scroll_viewports.iter().rev() {
++            let mut offset = viewport.offset.borrow_mut();
++            let next = revealed_offset(viewport, *offset, target);
++            let moved_by = next - *offset;
++            if moved_by != Point::default() {
++                *offset = next;
++                target.origin += moved_by;
 +                moved = true;
 +            }
-+        }
+         }
 +        self.focus_revealed |= moved;
-+    }
-+
+     }
+ 
      /// Accessor for the text system.
-     pub fn text_system(&self) -> &Rc<WindowTextSystem> {
-         &self.text_system
-@@ -3977,6 +4018,13 @@
+@@ -3977,6 +4027,13 @@
          if self.focus != focus_before_listeners {
              self.refresh();
          }
@@ -431,7 +447,7 @@
          self.needs_present.set(true);
  
          #[cfg(feature = "profiler")]
-@@ -4267,9 +4315,13 @@
+@@ -4267,9 +4324,13 @@
                  continue;
              }
  
@@ -445,7 +461,7 @@
  
              self.tooltip_bounds = Some(TooltipBounds {
                  id: tooltip_request.id,
-@@ -4309,7 +4361,15 @@
+@@ -4309,7 +4370,15 @@
              traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
  
              for deferred_draw_ix in traversal_order {
@@ -462,7 +478,7 @@
                      let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                      self.element_id_stack
                          .clone_from(&deferred_draw.element_id_stack);
-@@ -4322,12 +4382,14 @@
+@@ -4322,12 +4391,14 @@
                          deferred_draw.rem_size,
                          deferred_draw.absolute_offset,
                          deferred_draw.prepaint_range.clone(),
@@ -477,7 +493,7 @@
                      let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                          self.with_rendered_view(current_view, |window| {
                              window.with_rem_size(Some(rem_size), |window| {
-@@ -4337,6 +4399,9 @@
+@@ -4337,6 +4408,9 @@
                              });
                          });
                      });
@@ -487,10 +503,13 @@
                      self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                          accessed_entities;
                      self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
-@@ -4360,6 +4425,21 @@
-         }
-     }
- 
+@@ -4357,6 +4431,21 @@
+             self.element_id_stack.clear();
+             self.text_style_stack.clear();
+             round_start = round_end;
++        }
++    }
++
 +    /// Re-enters the accessibility scope a deferred draw or tooltip was
 +    /// queued in; true when the caller must end it (Videorc patch, W193).
 +    fn enter_a11y_scope(&mut self, scope: Option<a11y::A11yScopeId>) -> bool {
@@ -503,13 +522,10 @@
 +            self.a11y.nodes.current_scope()
 +        } else {
 +            None
-+        }
-+    }
-+
-     fn paint_deferred_draws(&mut self, cx: &mut App) {
-         assert_eq!(self.element_id_stack.len(), 0);
+         }
+     }
  
-@@ -4426,11 +4506,20 @@
+@@ -4426,11 +4515,20 @@
                  .iter()
                  .cloned(),
          );
@@ -531,7 +547,7 @@
          );
          self.next_frame.accessed_element_states.extend(
              self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
-@@ -4468,6 +4557,8 @@
+@@ -4468,6 +4566,8 @@
                      prepaint_range: deferred_draw.prepaint_range.clone(),
                      paint_range: deferred_draw.paint_range.clone(),
                      accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -540,7 +556,7 @@
                  }),
          );
      }
-@@ -4577,9 +4668,12 @@
+@@ -4577,9 +4677,12 @@
      pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
          self.invalidator.debug_assert_prepaint();
          let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
@@ -556,7 +572,7 @@
          id
      }
  
-@@ -4951,6 +5045,7 @@
+@@ -4951,6 +5054,7 @@
              prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
              paint_range: PaintIndex::default()..PaintIndex::default(),
              accessed_entities: FxHashSet::default(),
@@ -564,7 +580,7 @@
          });
      }
  
-@@ -7547,6 +7642,18 @@
+@@ -7547,6 +7651,18 @@
          self.a11y.is_active()
      }
  
@@ -583,10 +599,12 @@
      /// Debug representation of the last frame's accessibility information.
      pub fn debug_a11y_tree_json(&self) -> Option<String> {
          self.a11y.debug_tree_json()
-@@ -7570,6 +7677,36 @@
+@@ -7568,6 +7684,36 @@
+             .entry(node_id)
+             .or_default()
              .push((action, Box::new(listener)));
-     }
- 
++    }
++
 +    /// Send `action` to the last frame's node named `label`, as assistive
 +    /// technology does (VoiceOver's press, Narrator's Invoke), through the
 +    /// same handling: the node's own listener, else GPUI's built-in one.
@@ -615,15 +633,50 @@
 +            cx,
 +        );
 +        true
-+    }
-+
+     }
+ 
      #[cfg(not(target_family = "wasm"))]
-     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-         // Take listeners out temporarily so the closures can borrow Window
-@@ -8409,6 +8546,28 @@
+@@ -8409,6 +8555,65 @@
      }
  }
  
++/// A scroll container around the element being laid out, for
++/// `Window::reveal_in_scroll_viewports`.
++pub(crate) struct ScrollViewport {
++    /// The part of its content it shows, in window coordinates (its clip:
++    /// inside a painted border).
++    pub(crate) bounds: Bounds<Pixels>,
++    /// The axes it scrolls (`Overflow::Scroll`); a reveal leaves the others
++    /// alone.
++    pub(crate) scrolls: Point<bool>,
++    /// Its scroll range this frame: each offset runs from `-max` to zero.
++    pub(crate) max: Point<Pixels>,
++    /// Its scroll offset.
++    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
++}
++
++/// The offset `viewport` takes to show `target` (window coordinates, its
++/// current `offset` applied): `reveal_delta` on the axes it scrolls, kept
++/// in its range.
++pub(crate) fn revealed_offset(
++    viewport: &ScrollViewport,
++    offset: Point<Pixels>,
++    target: Bounds<Pixels>,
++) -> Point<Pixels> {
++    fn axis(scrolls: bool, offset: Pixels, delta: Pixels, max: Pixels) -> Pixels {
++        if scrolls && delta != px(0.) {
++            (offset + delta).clamp(-max.max(px(0.)), px(0.))
++        } else {
++            offset
++        }
++    }
++    let delta = reveal_delta(viewport.bounds, target);
++    point(
++        axis(viewport.scrolls.x, offset.x, delta.x, viewport.max.x),
++        axis(viewport.scrolls.y, offset.y, delta.y, viewport.max.y),
++    )
++}
++
 +/// How far a scroll container's content moves (added to its offset) to
 +/// show `target` in `viewport`, both in window coordinates: none when it
 +/// shows already, else to the nearest edge. The leading edge wins when the
@@ -804,10 +857,21 @@
  #[cfg(test)]
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
-@@ -1420,6 +1420,46 @@
-         self
-     }
- 
+@@ -25,6 +25,7 @@
+     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
+     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
+     TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
++    window::ScrollViewport,
+ };
+ use collections::HashMap;
+ use gpui_util::ResultExt;
+@@ -1417,9 +1418,49 @@
+     /// focused, the claim is ignored.
+     fn aria_active_descendant(mut self) -> Self {
+         self.interactivity().report_active_descendant_focus = true;
++        self
++    }
++
 +    /// Mark this element as the active descendant of `owner` while `owner`
 +    /// holds focus, wherever `owner` sits in the tree: the web's
 +    /// `aria-activedescendant` set on a combobox's text input that points
@@ -821,9 +885,9 @@
 +    /// (Videorc patch: the command palette's results, plan 260.)
 +    fn aria_active_descendant_of(mut self, owner: &FocusHandle) -> Self {
 +        self.interactivity().active_descendant_of = Some(owner.clone());
-+        self
-+    }
-+
+         self
+     }
+ 
 +    /// Make this element modal for assistive technology, as the web's
 +    /// `aria-modal` dialog with the page behind it inert: while it is drawn,
 +    /// the accessibility tree holds only the nodes inside it and its
@@ -851,7 +915,7 @@
      /// Contribute synthetic accessibility nodes — nodes that don't correspond
      /// to any element — as children of this element's a11y node. For example,
      /// text runs describing an editor's text content.
-@@ -2114,6 +2154,7 @@
+@@ -2114,6 +2155,7 @@
              (child_max - child_min).into()
          };
  
@@ -859,7 +923,7 @@
          self.interactivity.prepaint(
              global_id,
              inspector_id,
-@@ -2127,6 +2168,13 @@
+@@ -2127,6 +2169,13 @@
                      return hitbox;
                  }
  
@@ -873,7 +937,7 @@
                  window.with_image_cache(image_cache, |window| {
                      window.with_element_offset(scroll_offset, |window| {
                          if let Some(order_fn) = &self.prepaint_order_fn {
-@@ -2147,6 +2195,9 @@
+@@ -2147,6 +2196,9 @@
                          listener(children_bounds, window, cx);
                      }
                  });
@@ -883,7 +947,7 @@
  
                  hitbox
              },
-@@ -2285,6 +2336,8 @@
+@@ -2285,6 +2337,8 @@
          Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
      pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
      pub(crate) report_active_descendant_focus: bool,
@@ -892,7 +956,7 @@
      pub(crate) override_role: Option<accesskit::Role>,
      pub(crate) aria: AriaProperties,
  
-@@ -2416,6 +2469,12 @@
+@@ -2416,6 +2470,12 @@
  
          if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
              window.set_focus_handle(focus_handle, cx);
@@ -905,7 +969,7 @@
  
              if window.a11y.is_active() {
                  if let Some(global_id) = global_id {
-@@ -2442,6 +2501,15 @@
+@@ -2442,6 +2502,15 @@
                      .set_active_descendant(global_id.accesskit_node_id());
              }
          }
@@ -921,27 +985,123 @@
          window.with_optional_element_state::<InteractiveElementState, _>(
              global_id,
              |element_state, window| {
-@@ -2486,9 +2554,23 @@
+@@ -2484,11 +2553,34 @@
+                                 None
+                             };
  
-                             let scroll_offset =
+-                            let scroll_offset =
++                            let (scroll_offset, scroll_max) =
                                  self.clamp_scroll_position(bounds, &style, window, cx);
 +                            // A scroll container: its children may ask it to
 +                            // reveal a newly focused element, into the part
 +                            // it shows (inside its border; ancestors' clips
-+                            // are their own viewports).
-+                            let viewport = self.scroll_offset.clone();
-+                            if let Some(offset) = viewport.clone() {
-+                                let shown = style
-+                                    .overflow_mask(bounds, window.rem_size())
-+                                    .map_or(bounds, |mask| mask.bounds);
-+                                window.scroll_viewports.push((shown, offset));
-+                            }
++                            // are their own viewports), on the axes it
++                            // scrolls and within its range.
++                            let pushed = if let Some(offset) = self.scroll_offset.clone() {
++                                window.scroll_viewports.push(ScrollViewport {
++                                    bounds: style
++                                        .overflow_mask(bounds, window.rem_size())
++                                        .map_or(bounds, |mask| mask.bounds),
++                                    scrolls: style
++                                        .overflow
++                                        .map(|overflow| overflow == Overflow::Scroll),
++                                    max: scroll_max,
++                                    offset,
++                                });
++                                true
++                            } else {
++                                false
++                            };
                              let result = window.with_element_opacity(style.opacity, |window| {
                                  f(&style, scroll_offset, hitbox, window, cx)
                              });
-+                            if viewport.is_some() {
++                            if pushed {
 +                                window.scroll_viewports.pop();
 +                            }
                              (result, element_state)
                          },
                      )
+@@ -2531,7 +2623,7 @@
+         style: &Style,
+         window: &mut Window,
+         _cx: &mut App,
+-    ) -> Point<Pixels> {
++    ) -> (Point<Pixels>, Point<Pixels>) {
+         fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+             const ROUNDING_FACTOR: f32 = 100.0;
+             (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+@@ -2566,13 +2658,21 @@
+                 .to_pixels(bounds.size.into(), rem_size)
+                 .map(|edge| window.pixel_snap(*edge));
+             let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
++            // The border takes room inside `bounds` too (snapped as Taffy
++            // snaps it, `border_widths_to_taffy`): without it the range ends
++            // a border-width short and the last child stays under the border.
++            let scale_factor = window.scale_factor();
++            let border = style.border_widths.to_pixels(rem_size).map(|edge| {
++                px(crate::util::round_stroke_to_device_pixel(edge.0, scale_factor) / scale_factor)
++            });
++            let border_size = size(border.left + border.right, border.top + border.bottom);
+             // The floating point values produced by Taffy and ours often vary
+             // slightly after ~5 decimal places. This can lead to cases where after
+             // subtracting these, the container becomes scrollable for less than
+             // 0.00000x pixels. As we generally don't benefit from a precision that
+             // high for the maximum scroll, we round the scroll max to 2 decimal
+             // places here.
+-            let padded_content_size = self.content_size + padding_size;
++            let padded_content_size = self.content_size + padding_size + border_size;
+             let scroll_max = Point::from(padded_content_size - bounds.size)
+                 .map(round_to_two_decimals)
+                 .max(&Default::default());
+@@ -2592,9 +2692,9 @@
+                 scroll_handle_state.bounds = bounds;
+             }
+ 
+-            *scroll_offset
++            (*scroll_offset, scroll_max)
+         } else {
+-            Point::default()
++            Default::default()
+         }
+     }
+ 
+--- a/src/style.rs
++++ b/src/style.rs
+@@ -659,27 +659,16 @@
+                     max.y -= self.border_widths.bottom.to_pixels(rem_size);
+                 }
+ 
+-                let bounds = match (
+-                    self.overflow.x == Overflow::Visible,
+-                    self.overflow.y == Overflow::Visible,
+-                ) {
+-                    // x and y both visible
+-                    (true, true) => return None,
+-                    // x visible, y hidden
+-                    (true, false) => Bounds::from_corners(
+-                        point(min.x, bounds.origin.y),
+-                        point(max.x, bounds.bottom_right().y),
+-                    ),
+-                    // x hidden, y visible
+-                    (false, true) => Bounds::from_corners(
+-                        point(bounds.origin.x, min.y),
+-                        point(bounds.bottom_right().x, max.y),
+-                    ),
+-                    // both hidden
+-                    (false, false) => Bounds::from_corners(min, max),
+-                };
+-
+-                Some(ContentMask { bounds })
++                // One axis not visible clips both (like CSS, where `visible`
++                // beside `hidden` or `scroll` computes to `auto`), and both
++                // inside the painted border: `paint` draws the border over
++                // the children. Per-axis arms here used to clip both axes but
++                // inset only the visible one, so a bordered
++                // `overflow_y_scroll` drew (and revealed focus) under its top
++                // and bottom border.
++                Some(ContentMask {
++                    bounds: Bounds::from_corners(min, max),
++                })
+             }
+         }
+     }
