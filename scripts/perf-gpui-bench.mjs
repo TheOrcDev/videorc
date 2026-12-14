@@ -60,7 +60,8 @@ import {
   parseTopMem,
   processTree,
   round,
-  summarize
+  summarize,
+  isCargoProfileBinary
 } from './lib/perf-gpui-bench.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
@@ -116,6 +117,17 @@ function parseArgs(argv) {
     throw new Error('perf:gpui: --camera is none or fixture')
   args.binary = resolve(args.binary)
   if (!existsSync(args.binary)) throw new Error(`perf:gpui: ${args.binary} does not exist`)
+  // A release binary outside cargo's `target/<profile>/` runs as a packaged
+  // app (`apps/videorc/src/smoke/shell.rs` `packaged()`): its smoke server
+  // stays off without the harness's capability, so none of the smoke run's
+  // device protections apply and a fresh profile takes the real camera and
+  // microphone (2026-12-14, plan 261 S3). Refuse it before anything launches.
+  if (!isCargoProfileBinary(args.binary))
+    throw new Error(
+      `perf:gpui: ${args.binary} is not under a cargo target/<debug|release>/ folder; ` +
+        'the app would run as packaged with its smoke server off. Point --binary at target/release/Videorc ' +
+        '(a copy keeps that layout: <dir>/target/release/Videorc beside videorc-backend).'
+    )
   for (const phase of args.phases) {
     if (!ALL_PHASES.includes(phase)) throw new Error(`perf:gpui: unknown phase ${phase}`)
   }
