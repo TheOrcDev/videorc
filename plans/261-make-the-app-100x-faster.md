@@ -399,6 +399,58 @@ stops its work at once (`set_active(false)` stays eager: mic meters, the camera
 frame poll, clocks), checked by `idleCpuPct` after visiting every page.
 **Risk:** low.
 
+### S3 measured (2026-12-14): the switch is the frame, not `set_active`
+
+Release builds, base 7d6583e54, seeded profile with devices Off, devguard2,
+one launch each, 66 clicks (every page 3 times each way), load 4-7. A
+timing build of the same base (an `Instant` around each `set_active`, the UI
+driver's click phases, and the new page's first and second draw timed
+in-process) gave the split; it is not committed.
+
+| Page          | base median | base p95 | driver tree read | driver press frame | release + navigate | new page 1st frame | 2nd frame |
+| ------------- | ----------: | -------: | ---------------: | -----------------: | -----------------: | -----------------: | --------: |
+| Sources       |     24.1 ms |  35.7 ms |           1.3 ms |             6.2 ms |             3.2 ms |             7.6 ms |    1.7 ms |
+| Studio (back) |        27.8 |     38.7 |              1.0 |                4.7 |                3.1 |               12.0 |       4.9 |
+| Scene         |        28.8 |     32.9 |              1.3 |                7.4 |                2.4 |               15.4 |       4.1 |
+| Captions      |        26.7 |     31.2 |              1.5 |                7.5 |                3.6 |                9.4 |       3.8 |
+| Output        |        27.6 |     28.2 |              1.3 |                6.2 |                3.0 |                9.1 |       3.9 |
+| Destinations  |        31.7 |     35.2 |              1.3 |                6.7 |                3.7 |               16.4 |       3.6 |
+| Avatar        |        34.4 |     38.9 |              1.3 |                6.3 |                3.2 |               15.5 |       3.2 |
+| Sidekick      |        27.5 |     28.4 |              1.3 |                6.3 |                2.9 |                7.9 |       3.1 |
+| Images        |        40.5 |     69.5 |              1.3 |                6.9 |                2.9 |               10.6 |       5.2 |
+| Sounds        |        26.6 |     27.0 |              1.4 |                6.4 |                3.1 |                9.9 |       6.2 |
+| Library       |        23.1 |     24.5 |              1.5 |                6.5 |                3.5 |                4.5 |       2.5 |
+| Settings      |        24.6 |     27.8 |              1.3 |                5.8 |                2.8 |               12.3 |       4.3 |
+| **All**       | **27.8 ms** | **38.9** |                  |                    |                    |                    |           |
+
+- `set_active` on all ten pages costs under 1 ms a switch together (the
+  Studio's 0.4-0.7 ms, Destinations' rebuild 0.8 ms on its own page, the
+  rest ~0). Deferring rebuilds cannot reach the goal.
+- `pageSwitchMs` includes the UI driver's own click: its accessibility tree
+  read (~1.3 ms) and the press frame it draws synchronously before the
+  release (~6.5 ms), which a person's click pays before letting go.
+- The new page's first frame costs 2-4 times its second (Destinations 16.4
+  vs 3.6 ms). A `sample` profile of a tour puts text shaping of strings the
+  page had not drawn (`LineLayoutCache::layout_line` misses; GPUI keeps
+  only the last frame's layouts) at ~1.3 ms a switch. The unchanged press
+  frame also takes 6.5 ms against 2-3 ms when warm, so part of the first
+  frame is a cold CPU after the bench's 150 ms pause.
+- In `navigate`, the native window title (AppKit: the Window menu item,
+  title bar, traffic lights) is ~0.4 ms when it changes, and it was set
+  again on every frame from `render`; the docked Preview's hide or show
+  is a Core Animation commit (~0.4 ms) that must land with the new frame.
+
+This PR (S3) ships what the numbers support: `main-window-state` reports
+`pageFrameMs` (navigate → the new page's frame painted, the app's own clock)
+and the bench reads it as `pageSwitchInAppMs`; the title is set only when
+the page changes; the bench measures the Studio's idle before and after the
+page tour (`tourIdleBeforeCpuPct`, `tourIdleAfterCpuPct`); and it refuses a
+release binary outside `target/<profile>/` (one runs as packaged, with its
+smoke server and so its device protections off). Not measured: no A/B of
+this head and no `pageSwitchInAppMs` or tour idle numbers yet (the owner
+called the merge before the Mac was quiet). The goal above is not met; the
+remaining cost is the first frame (S1/S1b) and the driver's press frame.
+
 ## Slice S4 — Event diet: send what a screen reads, when it changes
 
 **Goal:** idle events to the app ≤ 1 /s; no 14 KB payload parsed while nobody reads it.

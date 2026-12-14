@@ -54,6 +54,31 @@ use crate::screens::studio::{StudioPage, transport::OpenPage};
 /// into whole-window redraws a second, the cost every wasted notify pays.
 static SHELL_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The last page switch as the app sees it (plan 261 S3): from `navigate`
+/// to the end of the new page's first painted frame, in µs (the present
+/// follows at once), and how many switches were timed. `main-window-state`
+/// reports both (`pageFrameMs`, `pageFrames`); the perf bench reads them as
+/// `pageSwitchInAppMs`, the part of a click a person waits for after the
+/// release lands, without the UI driver's own press frame and tree read.
+static PAGE_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAGE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Painted last in the frame after a page switch: stores how long the
+/// switch took from `from` (`navigate`) to here. A canvas: no layout, no
+/// accessibility node, no focus.
+fn page_frame_probe(from: std::time::Instant) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, _, _| {
+            let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+            PAGE_FRAME_US.store(micros, std::sync::atomic::Ordering::Relaxed);
+            PAGE_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// The status bar's line: the supervisor's words, and whether the typed
 /// client has the backend's `backend.ready`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +366,11 @@ pub struct Shell {
     /// Witness for `first-run-state.workspaceBeforeSetup`: true if the
     /// workspace sidebar/body was ever rendered before setup opened.
     workspace_painted_before_setup: bool,
+    /// When the page last changed (`navigate`), until the frame that draws
+    /// the new page takes it ([`page_frame_probe`]).
+    page_frame_from: Option<std::time::Instant>,
+    /// The page whose title the window shows (`render` sets it on change).
+    titled: Option<PageId>,
 }
 
 impl Shell {
@@ -841,6 +871,8 @@ impl Shell {
             guests_visible,
             preview_replaced,
             workspace_painted_before_setup: false,
+            page_frame_from: None,
+            titled: None,
         };
         shell.sync_docked_preview(cx);
         // The page it opens on hears that it shows, as a switch to it says
@@ -1231,6 +1263,8 @@ impl Shell {
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
             "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
+            "pageFrameMs": PAGE_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
+            "pageFrames": PAGE_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -2412,6 +2446,7 @@ impl Shell {
             self.command_held = false;
         }
         if self.page != page {
+            self.page_frame_from = Some(std::time::Instant::now());
             let focused_before = window.focused(cx);
             self.settings
                 .update(cx, |settings, cx| settings.disarm_shortcut(cx));
@@ -2462,7 +2497,8 @@ impl Shell {
             self.images.update(cx, |images, cx| {
                 images.set_active(page == PageId::Assets, cx)
             });
-            window.set_window_title(&nav::window_title(page));
+            // The window's title follows in the frame that draws the page
+            // (`render`), where it is set only when the page changed.
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
             self.sync_docked_preview(cx);
@@ -3024,7 +3060,14 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         SHELL_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = theme::current(window, cx).theme();
-        window.set_window_title(&nav::window_title(self.page));
+        // The native title (AppKit's Window menu item, title bar and
+        // traffic lights, ~0.4 ms when it changes) is set only when the page
+        // changed, not on every frame (plan 261 S3). It stays in the frame,
+        // so the accessibility tree's window title moves with the page.
+        if self.titled != Some(self.page) {
+            window.set_window_title(&nav::window_title(self.page));
+            self.titled = Some(self.page);
+        }
         let root_error = self.errors.read(cx).is_root();
         let status = self.backend.read(cx).value().clone();
         let connection = self.connection.read(cx).value().clone();
@@ -3202,6 +3245,8 @@ impl Render for Shell {
                     .aria_exposed_behind_modal()
                     .child(self.notices.read(cx).toasts()),
             )
+            // Last, so its paint ends the frame (plan 261 S3).
+            .children(self.page_frame_from.take().map(page_frame_probe))
     }
 }
 

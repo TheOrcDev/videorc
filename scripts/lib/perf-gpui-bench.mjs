@@ -291,6 +291,29 @@ export function summarizeAll(results) {
       2
     ),
     pageSwitchMs: summarize(pageAll),
+    // navigate → the new page's frame painted, on the app's clock (S3).
+    pageSwitchInAppMs: summarize(
+      u.flatMap((run) => Object.values(run.pagesInApp ?? {}).flat()),
+      2
+    ),
+    // Plan 261 S3: the Studio idle before the page tour and after it, in
+    // the same launch (leaving a page stops its work at once).
+    tourIdleBeforeCpuPct: summarize(
+      pick(u, (r) => r.idleBeforeTour?.cpu.totalPct),
+      2
+    ),
+    tourIdleAfterCpuPct: summarize(
+      pick(u, (r) => r.idleAfterTour?.cpu.totalPct),
+      2
+    ),
+    tourIdleAfterAppCpuPct: summarize(
+      pick(u, (r) => r.idleAfterTour?.cpu.byRolePct.app),
+      2
+    ),
+    tourIdleAfterRedrawsPerSecond: summarize(
+      pick(u, (r) => r.idleAfterTour?.redrawsPerSecond),
+      2
+    ),
     frameBuildMedianMs: summarize(frameMedian, 2),
     frameBuildP95Ms: summarize(frameP95, 2),
     keystrokeMs: summarize(u.flatMap((r) => r.keystroke)),

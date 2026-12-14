@@ -132,3 +132,29 @@ test('only a binary in a cargo profile folder runs as a dev build (never package
   assert.equal(isCargoProfileBinary('C:\\w\\target\\release\\Videorc.exe'), true)
   assert.equal(isCargoProfileBinary('/w/target/profiling/Videorc'), false)
 })
+
+test('the page tour idle windows and the in-app switch time summarize', () => {
+  const window = (pct) => ({ cpu: { totalPct: pct, byRolePct: { app: pct / 2 } }, redrawsPerSecond: 0 })
+  const summary = summarizeAll({
+    quiet: [],
+    ui: [
+      {
+        pages: { Sources: [20, 22] },
+        pagesInApp: { Sources: [5, 7] },
+        frameBuild: {},
+        keystroke: [],
+        sceneSwitch: [],
+        idleBeforeTour: window(5),
+        idleAfterTour: window(6)
+      }
+    ],
+    library: [],
+    errors: []
+  })
+  assert.equal(summary.tourIdleBeforeCpuPct.median, 5)
+  assert.equal(summary.tourIdleAfterCpuPct.median, 6)
+  assert.equal(summary.tourIdleAfterAppCpuPct.median, 3)
+  assert.equal(summary.tourIdleAfterRedrawsPerSecond.median, 0)
+  assert.equal(summary.pageSwitchMs.n, 2)
+  assert.equal(summary.pageSwitchInAppMs.n, 2)
+})
