@@ -1777,6 +1777,42 @@ pub const TWITCH_SIGN_IN_EXPIRED: &str =
 /// One EventSub socket. `subscribe` is false for a socket opened from a
 /// Twitch `session_reconnect` URL: its subscriptions carry over, and making
 /// them again would be refused.
+/// The chat message ids already delivered, newest [`SeenMessages::CAP`]
+/// only: EventSub redelivers recent messages after a reconnect, never old
+/// ones. A plain set kept every message id of a live session.
+#[derive(Default)]
+struct SeenMessages {
+    ids: HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl SeenMessages {
+    const CAP: usize = 4096;
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// `true` when `id` is new.
+    fn insert(&mut self, id: String) -> bool {
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > Self::CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_eventsub_session(
     state: &AppState,
@@ -1786,7 +1822,7 @@ async fn run_eventsub_session(
     client: &reqwest::Client,
     ws_url: &str,
     subscribe: bool,
-    seen: &mut HashSet<String>,
+    seen: &mut SeenMessages,
     avatars: &mut TwitchAvatarCache,
     points_name: &mut ChannelPointsName,
     extras_live: &mut ExtraEvents,
@@ -2019,7 +2055,7 @@ pub async fn run_twitch_chat_connector(
         .eventsub_ws_url
         .clone()
         .unwrap_or_else(|| EVENTSUB_WS_URL.to_string());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = SeenMessages::default();
     let mut backoff_ms = MIN_BACKOFF_MS;
     let mut token = crate::session_token::SessionToken::new(
         config.access_token.clone(),
@@ -4232,6 +4268,21 @@ mod tests {
         assert!(seen.insert(make().provider_message_id));
         assert!(!seen.insert(make().provider_message_id));
         assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn the_seen_message_ids_stay_bounded_over_a_long_stream() {
+        let mut seen = SeenMessages::default();
+        for n in 0..(SeenMessages::CAP * 3) {
+            assert!(seen.insert(format!("m{n}")));
+        }
+        assert_eq!(seen.len(), SeenMessages::CAP);
+        assert_eq!(seen.order.len(), SeenMessages::CAP);
+        // A recent redelivery is still skipped; the oldest are forgotten.
+        let newest = format!("m{}", SeenMessages::CAP * 3 - 1);
+        assert!(seen.contains(&newest));
+        assert!(!seen.insert(newest));
+        assert!(!seen.contains("m0"));
     }
 
     #[test]
