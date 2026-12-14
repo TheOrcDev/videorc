@@ -74,7 +74,8 @@ every number with its load average (the bench records it per window; on this
 Mac system daemons alone hold the load at 6 to 10).
 
 Raw results (per window, scrubbed of local paths): `plans/261-evidence/*.json`
-(`baseline-1`, the A/B runs `ab-{base,cached}-{1,2}`, `camera-1`).
+(`baseline-1`, the reverted S1a A/B `ab-{base,cached}-{1,2}`, the S1 sprite A/B
+`ab2-{base,fix}-{1,2}`, `camera-1`).
 
 Profiler evidence: `sample` of the app and backend at idle, idle with the test
 pattern and while recording (`evidence` below); backend log timings; the event
@@ -220,7 +221,7 @@ Ranked by CPU recovered per unit of work. Each line names its evidence.
   (`apps/videorc/src/app/shell.rs:189`, `:2978`). The timer notifies the view
   that drew it (`patches/gpui-pre/src/elements/animation.rs:436-447`): the root
   Shell. App CPU 10.9-11.0 % recording against 2.9 % idle ≈ 0.7 % per redraw/s
-  (~7 ms of CPU per redraw). The A/B above shows caching the page halves it.
+  (~7 ms of CPU per redraw). The S1 A/B above (the ping as a timed sprite) takes recording to one redraw a second and halves the app's cost.
 - **B2, an unchanged preview presents 30 fps (S2).** At idle with an empty
   scene: `preview.frameReady` 30.1 /s (355 B) on the preview feed, each frame
   leased and released over the lease socket (`crates/videorc-preview/src/feed.rs:1394`,
