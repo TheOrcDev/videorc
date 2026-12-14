@@ -383,6 +383,10 @@ pub struct SidekickScreen {
     posters: Option<gpui::Entity<crate::app::posters::Posters>>,
     /// The shell has Sidekick on screen (Community's living preview ticks).
     page_shown: bool,
+    /// The Voice tab's "remove messages" rows as last seen on the platform
+    /// accounts' own watch: a connect, disconnect or token expiry redraws
+    /// Voice (and only Voice, on screen) once its rows actually change.
+    voice_rows: Vec<voice::RemoveMessagesRow>,
 }
 
 /// Whether a backend event requires re-reading Sidekick settings, account
@@ -452,6 +456,7 @@ impl SidekickScreen {
             pending_on: false,
             save_error: None,
             page_shown: false,
+            voice_rows: Vec::new(),
             chat: None,
             community: None,
             reports: None,
@@ -459,6 +464,7 @@ impl SidekickScreen {
             posters,
         };
         screen.follow_account(cx);
+        screen.follow_platforms(cx);
         // Subscribed before the first read (W187): a `Ready` that lands
         // between a read refused before the connection and a later
         // subscription was lost, and Sidekick stayed on what it read then.
@@ -498,6 +504,39 @@ impl SidekickScreen {
             }
         })
         .detach();
+    }
+
+    /// The platform accounts live on their own watch, apart from the studio
+    /// snapshot (plan 261 S1 stopped redrawing on every snapshot), so the
+    /// Voice tab follows that watch itself: idle, with no recording clock
+    /// ticking, a connect or a token expiry still reaches its rows.
+    fn follow_platforms(&mut self, cx: &mut Context<Self>) {
+        let mut platforms = self.studio.platforms();
+        self.voice_rows = remove_messages_rows(&platforms.borrow_and_update());
+        cx.spawn(async move |this, cx| {
+            while platforms.changed().await.is_ok() {
+                let rows = remove_messages_rows(&platforms.borrow_and_update());
+                if this
+                    .update(cx, |screen, cx| screen.voice_rows_changed(rows, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Keeps the Voice rows and redraws only when they changed while the
+    /// Voice tab is on screen; hidden, the next render reads them fresh.
+    fn voice_rows_changed(&mut self, rows: Vec<voice::RemoveMessagesRow>, cx: &mut Context<Self>) {
+        if self.voice_rows == rows {
+            return;
+        }
+        self.voice_rows = rows;
+        if self.page_shown && self.tab == Tab::Voice {
+            cx.notify();
+        }
     }
 
     fn ensure_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1799,5 +1838,102 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!signed_in(cx), "and its sign-out");
+    }
+
+    /// Plan 261 S1 follow-up: Sidekick no longer redraws on every studio
+    /// snapshot, so the Voice tab's "remove messages" rows follow the
+    /// platform accounts' own watch. A connect redraws Voice on screen; on
+    /// another tab, or with the page hidden, nothing redraws; and a change
+    /// that leaves the rows as they were redraws nothing either.
+    #[gpui::test]
+    fn platform_change_redraws_sidekick_only_on_the_voice_tab(cx: &mut TestAppContext) {
+        use gpui::AppContext as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use videorc_app_core::livestream::PlatformsState;
+        use videorc_app_core::livestream::accounts::{
+            AccountStatus, PlatformAccount, TWITCH_MODERATION_SCOPE,
+        };
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend.clone(), ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let local_dir = std::env::temp_dir().join(format!(
+            "videorc-261-sidekick-voice-platforms-{}",
+            std::process::id()
+        ));
+        let sidekick = cx.new(|cx| {
+            super::SidekickScreen::new(studio, runtime.handle().clone(), local_dir, backend, cx)
+        });
+        cx.run_until_parked();
+
+        let redraws = Rc::new(Cell::new(0));
+        let _observe = cx.update(|cx| {
+            let redraws = redraws.clone();
+            cx.observe(&sidekick, move |_, _| redraws.set(redraws.get() + 1))
+        });
+        let connected = |scopes: &[&str]| PlatformsState {
+            accounts: vec![PlatformAccount {
+                platform: "twitch".into(),
+                account_label: "orc".into(),
+                scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+                status: AccountStatus::Connected,
+                ..PlatformAccount::default()
+            }],
+            ..PlatformsState::default()
+        };
+        let change =
+            |cx: &mut TestAppContext, shown: bool, tab: super::Tab, platforms: PlatformsState| {
+                let before = redraws.get();
+                sidekick.update(cx, |screen, cx| {
+                    screen.page_shown = shown;
+                    screen.tab = tab;
+                    let rows = super::remove_messages_rows(&platforms);
+                    screen.voice_rows_changed(rows, cx);
+                });
+                cx.run_until_parked();
+                redraws.get() - before
+            };
+
+        assert_eq!(
+            change(cx, true, super::Tab::Voice, connected(&[])),
+            1,
+            "a connect redraws the Voice tab on screen"
+        );
+        assert_eq!(
+            change(cx, true, super::Tab::Voice, connected(&[])),
+            0,
+            "a platforms change that leaves the rows alone redraws nothing"
+        );
+        assert_eq!(
+            change(cx, true, super::Tab::Chat, PlatformsState::default()),
+            0,
+            "a disconnect on another tab redraws nothing"
+        );
+        assert_eq!(
+            change(cx, false, super::Tab::Voice, connected(&[])),
+            0,
+            "a connect with the page hidden redraws nothing"
+        );
+        assert_eq!(
+            change(
+                cx,
+                true,
+                super::Tab::Voice,
+                connected(&[TWITCH_MODERATION_SCOPE])
+            ),
+            1,
+            "a scope change that readies the row redraws the Voice tab"
+        );
     }
 }
