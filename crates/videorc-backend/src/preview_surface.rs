@@ -694,7 +694,7 @@ async fn create_preview_surface_with_reconcile_hook(
                 );
             let host_destroy = slot.native_host.destroy();
             if had_surface && let Some(command) = host_destroy.command {
-                slot.pending_native_host_commands.push(command);
+                push_host_command(&mut slot.pending_native_host_commands, command);
             }
             if let Some(run_id) = slot.run_id.take() {
                 queue_retiring_preview_run(&mut slot, run_id);
@@ -845,7 +845,7 @@ async fn destroy_preview_surface_with_reconcile_hook(
             );
         let host_update = slot.native_host.destroy();
         if had_surface && let Some(command) = host_update.command {
-            slot.pending_native_host_commands.push(command);
+            push_host_command(&mut slot.pending_native_host_commands, command);
         }
         #[cfg(any(target_os = "windows", test))]
         {
@@ -2034,13 +2034,31 @@ async fn sync_preview_surface_source_from_compositor(state: &AppState) {
     state.emit_event("preview.surface.status", status);
 }
 
+/// How many native host commands wait for a taker. Electron takes them as
+/// they come; the GPUI app places its own layer and never takes them, so an
+/// unbounded queue kept one command per surface create, bounds change and
+/// destroy for the life of the backend.
+const MAX_PENDING_HOST_COMMANDS: usize = 64;
+
+/// Queues `command`, dropping the oldest past [`MAX_PENDING_HOST_COMMANDS`].
+fn push_host_command(
+    pending: &mut Vec<NativePreviewHostCommand>,
+    command: NativePreviewHostCommand,
+) {
+    if pending.len() >= MAX_PENDING_HOST_COMMANDS {
+        let excess = pending.len() + 1 - MAX_PENDING_HOST_COMMANDS;
+        pending.drain(..excess);
+    }
+    pending.push(command);
+}
+
 fn apply_native_host_update(
     status: &mut PreviewSurfaceStatus,
     pending_commands: &mut Vec<NativePreviewHostCommand>,
     update: NativePreviewHostLifecycleUpdate,
 ) {
     if let Some(command) = update.command {
-        pending_commands.push(command);
+        push_host_command(pending_commands, command);
     }
 
     if let Some(activation) = update.activation {
@@ -4779,6 +4797,47 @@ mod tests {
         assert_eq!(status.width, 640);
         assert_eq!(status.height, 360);
         assert_eq!(preview_run_id, None);
+    }
+
+    #[tokio::test]
+    async fn untaken_native_host_commands_stay_bounded() {
+        // The GPUI app never takes them: a long session of bounds changes
+        // used to queue one command each, forever.
+        let state = test_state();
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(800.0, 450.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Synthetic,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        for step in 0..500 {
+            update_preview_surface_bounds(
+                &state,
+                PreviewSurfaceBoundsParams {
+                    bounds: bounds(640.0 + (step % 50) as f64, 360.0),
+                },
+            )
+            .await
+            .expect("preview surface lifecycle available");
+        }
+        let destroyed = destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        assert_eq!(
+            destroyed.pending_host_command_count,
+            MAX_PENDING_HOST_COMMANDS as u64
+        );
+        let commands = take_native_preview_host_commands(&state).await;
+        assert_eq!(commands.len(), MAX_PENDING_HOST_COMMANDS);
+        // The newest survive: the last is the destroy.
+        assert_eq!(
+            commands.last().map(|command| command.kind),
+            Some(NativePreviewHostCommandKind::Destroy)
+        );
     }
 
     #[tokio::test]
