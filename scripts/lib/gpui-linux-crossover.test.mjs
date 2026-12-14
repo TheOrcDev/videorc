@@ -1,20 +1,36 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 
+import {
+  DEFAULT_LEVELDB_DIR,
+  buildUnmigrated0371LevelDbFiles,
+  encodeChromiumString,
+  expectedMigratedEntries,
+  loadUnmigrated0371Profile
+} from '../fixtures/gpui-linux-crossover-0371/generate.mjs'
 import {
   LIGHT_THEME_MIN_LUMA,
   crossoverEnv,
   desktopEntryExecProgram,
+  electron0371DesktopEntry,
+  electron0371Mimeapps,
   firstRunSkippedEntries,
   labDisplayProblem,
+  levelDbUntouchedProblems,
   librarySavingScene,
+  migrationLogProblems,
   mimeappsDefault,
+  parseCrossoverArgs,
   ppmMeanLuma,
   remoteSnapshot,
   remoteSnapshotProblems,
   seededRecording,
+  settingsJournalProblems,
   throwawayHomeProblem,
   unixSocketPaths,
+  unmigratedImportProblems,
   windowMatchesEntry
 } from './gpui-linux-crossover.mjs'
 
@@ -316,5 +332,190 @@ test('the seeded recording is listed once, as the same row, completed, with its 
   assert.equal(
     seededRecording(page(row), title, { fileExists: () => false }).problem,
     `crossover-electron-recording has no file on disk (${row.mp4Path})`
+  )
+})
+
+test('parseCrossoverArgs supports default and --unmigrated-0371 modes', () => {
+  const defaultOpts = parseCrossoverArgs([
+    '--electron',
+    '/a/Electron.AppImage',
+    '--gpui',
+    '/a/GPUI.AppImage',
+    '--home',
+    '/tmp/h',
+    '--out',
+    '/tmp/o'
+  ])
+  assert.equal(defaultOpts.unmigrated0371, false)
+  assert.equal(defaultOpts.electron, '/a/Electron.AppImage')
+  assert.equal(defaultOpts.gpui, '/a/GPUI.AppImage')
+
+  assert.throws(
+    () => parseCrossoverArgs(['--gpui', '/a/GPUI.AppImage', '--home', '/tmp/h', '--out', '/tmp/o']),
+    /--electron is required/
+  )
+
+  const unmigratedOpts = parseCrossoverArgs([
+    '--unmigrated-0371',
+    '--gpui',
+    '/a/GPUI.AppImage',
+    '--home',
+    '/tmp/h',
+    '--out',
+    '/tmp/o'
+  ])
+  assert.equal(unmigratedOpts.unmigrated0371, true)
+  assert.equal(unmigratedOpts.electron, undefined)
+
+  assert.throws(
+    () =>
+      parseCrossoverArgs([
+        '--unmigrated-0371',
+        '--rollback',
+        '--gpui',
+        '/a/GPUI.AppImage',
+        '--home',
+        '/tmp/h',
+        '--out',
+        '/tmp/o'
+      ]),
+    /--rollback requires --electron/
+  )
+})
+
+test('synthetic 0.37.1-alpha.1 generator matches the checked-in LevelDB fixture byte-for-byte', () => {
+  const profile = loadUnmigrated0371Profile()
+  const generated = buildUnmigrated0371LevelDbFiles(profile)
+  const onDisk = fs.readdirSync(DEFAULT_LEVELDB_DIR).sort()
+  assert.deepEqual(onDisk, Object.keys(generated).sort())
+  for (const [name, expectedBytes] of Object.entries(generated)) {
+    const actualBytes = fs.readFileSync(path.join(DEFAULT_LEVELDB_DIR, name))
+    assert.ok(actualBytes.equals(expectedBytes), `${name} drifted from generate.mjs`)
+  }
+  // Confirm both Chromium string formats are exercised.
+  assert.equal(encodeChromiumString('café')[0], 1, 'Latin-1 format byte')
+  assert.equal(encodeChromiumString(profile.customScene.name)[0], 0, 'UTF-16LE format byte')
+  const expected = expectedMigratedEntries(profile)
+  assert.equal(expected['videorc.theme'], 'light')
+  assert.equal(expected['videorc.deletedPad'], undefined)
+})
+
+test('unmigratedImportProblems validates migrated flag, keys, custom scene, and post-import writes', () => {
+  const profile = loadUnmigrated0371Profile()
+  const expectedEntries = expectedMigratedEntries(profile)
+  const forbiddenKeys = [...profile.walDeleteKeys, ...Object.keys(profile.ignoredFileOriginEntries)]
+  const capture = JSON.parse(expectedEntries['videorc.captureConfig'])
+  capture.audio.microphoneMuted = true
+  const afterLaunchEntries = {
+    ...expectedEntries,
+    'videorc.captureConfig': JSON.stringify(capture),
+    'videorc.whatsNewLastSeenVersion': '0.38.0',
+    'videorc.working-scene.v1': JSON.stringify({
+      version: 1,
+      origin: 'saved',
+      sceneId: profile.customScene.id,
+      visual: { layout: { layoutPreset: 'screen-camera' }, sources: {} }
+    })
+  }
+  delete afterLaunchEntries['videorc.screenTakeoverMuteOwnership.v1']
+  const goodSnapshot = {
+    localStorageMigrated: true,
+    entries: afterLaunchEntries
+  }
+  assert.deepEqual(
+    unmigratedImportProblems({
+      snapshot: goodSnapshot,
+      expectedEntries,
+      forbiddenKeys,
+      expectedMicMuted: true,
+      customScene: profile.customScene
+    }),
+    []
+  )
+
+  // Unmigrated flag caught.
+  assert.ok(
+    unmigratedImportProblems({
+      snapshot: { ...goodSnapshot, localStorageMigrated: false },
+      expectedEntries,
+      forbiddenKeys,
+      expectedMicMuted: true,
+      customScene: profile.customScene
+    }).some((p) => /localStorageMigrated/.test(p))
+  )
+
+  // Held write caught (microphoneMuted stayed false in SQLite).
+  assert.ok(
+    unmigratedImportProblems({
+      snapshot: { localStorageMigrated: true, entries: { ...expectedEntries } },
+      expectedEntries,
+      forbiddenKeys,
+      expectedMicMuted: true,
+      customScene: profile.customScene
+    }).some((p) => /microphoneMuted.*held in memory/.test(p))
+  )
+
+  // Forbidden key caught.
+  assert.ok(
+    unmigratedImportProblems({
+      snapshot: {
+        localStorageMigrated: true,
+        entries: { ...goodSnapshot.entries, 'videorc.deletedPad': 'leaked' }
+      },
+      expectedEntries,
+      forbiddenKeys,
+      expectedMicMuted: true,
+      customScene: profile.customScene
+    }).some((p) => /forbidden key videorc\.deletedPad/.test(p))
+  )
+})
+
+test('settingsJournalProblems, migrationLogProblems, levelDbUntouchedProblems, and desktop seed helpers', () => {
+  assert.deepEqual(settingsJournalProblems(null), [])
+  assert.deepEqual(settingsJournalProblems('{"put":{},"delete":[]}'), [])
+  assert.ok(
+    settingsJournalProblems('{"put":{"videorc.theme":"dark"},"delete":[]}').some((p) =>
+      /pending puts/.test(p)
+    )
+  )
+
+  assert.deepEqual(
+    migrationLogProblems("Studio: carried over Electron's settings: 31 of 31 keys copied", {
+      expectImported: true,
+      expectedCount: 31
+    }),
+    []
+  )
+  assert.ok(
+    migrationLogProblems(
+      "Studio: Electron's settings were not carried over; settings stay held this run",
+      {
+        expectImported: true,
+        expectedCount: 31
+      }
+    ).length >= 2
+  )
+  assert.deepEqual(migrationLogProblems('Studio: ready', { expectImported: false }), [])
+  assert.ok(
+    migrationLogProblems("Studio: carried over Electron's settings: 0 of 31 keys copied", {
+      expectImported: false
+    }).some((p) => /second launch unexpectedly ran/.test(p))
+  )
+
+  assert.deepEqual(levelDbUntouchedProblems({ CURRENT: 'aaa' }, { CURRENT: 'aaa' }), [])
+  assert.ok(
+    levelDbUntouchedProblems({ CURRENT: 'aaa' }, { CURRENT: 'bbb', LOG: 'ccc' }).length === 2
+  )
+
+  const entry = electron0371DesktopEntry(
+    '/h/Applications/Videorc-0.37.1-alpha.1-linux-x64.AppImage'
+  )
+  assert.equal(
+    desktopEntryExecProgram(entry),
+    '/h/Applications/Videorc-0.37.1-alpha.1-linux-x64.AppImage'
+  )
+  assert.equal(
+    mimeappsDefault(electron0371Mimeapps(), 'x-scheme-handler/videorc'),
+    'videorc.desktop'
   )
 })

@@ -46,6 +46,20 @@
 //        --gpui <AppImage> --home <new empty dir> --out <evidence dir>
 //        [--rollback] [--timeout-ms N]
 //
+// Plan 262 C8 (--unmigrated-0371): public Linux Alpha users are on Electron
+// 0.37.1-alpha.1 (commit 3aeaf6516, before S1.4), where UI settings live only
+// in Chromium's LevelDB localStorage and `localStorageMigrated` is false.
+// This mode seeds a synthetic 0.37.1-alpha.1 profile (from
+// `scripts/fixtures/gpui-linux-crossover-0371/`) directly into `--home` and
+// proves the GPUI AppImage imports every key, marks `localStorageMigrated`
+// true, lifts the in-memory settings hold (a post-import write persists to
+// SQLite), leaves LevelDB untouched on disk, and launches cleanly a second
+// time without re-running the import:
+//
+//   node scripts/rehearse-gpui-linux-crossover.mjs --unmigrated-0371
+//        --gpui <AppImage> --home <new empty dir> --out <evidence dir>
+//        [--timeout-ms N]
+//
 // Run it inside a headless lab (`pnpm lab:linux-headless`, or Warchief's
 // `videorc-lab`): it opens windows, and window shots come from `swaymsg` and
 // `grim` when they are on PATH. It refuses to start unless it is provably in
@@ -63,19 +77,31 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import {
+  expectedMigratedEntries,
+  loadUnmigrated0371Profile,
+  writeUnmigrated0371LevelDb
+} from './fixtures/gpui-linux-crossover-0371/generate.mjs'
+import {
   crossoverEnv,
   desktopEntryExecProgram,
+  electron0371DesktopEntry,
+  electron0371Mimeapps,
   firstRunSkippedEntries,
   labDisplayProblem,
+  levelDbUntouchedProblems,
   LIGHT_THEME_MIN_LUMA,
   librarySavingScene,
+  migrationLogProblems,
   mimeappsDefault,
+  parseCrossoverArgs,
   ppmMeanLuma,
   remoteSnapshot,
   remoteSnapshotProblems,
   seededRecording,
+  settingsJournalProblems,
   throwawayHomeProblem,
   unixSocketPaths,
+  unmigratedImportProblems,
   windowMatchesEntry
 } from './lib/gpui-linux-crossover.mjs'
 import {
@@ -98,31 +124,7 @@ const SAVED_SCENE = 'Crossover scene'
 let savedSceneId = null
 let electronShotLuma = null
 
-function parseArgs(argv) {
-  const options = { timeoutMs: 120_000 }
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]
-    const value = () => {
-      index += 1
-      if (index >= argv.length) throw new Error(`${arg} needs a value`)
-      return argv[index]
-    }
-    if (arg === '--') continue
-    else if (arg === '--electron') options.electron = path.resolve(value())
-    else if (arg === '--gpui') options.gpui = path.resolve(value())
-    else if (arg === '--home') options.home = path.resolve(value())
-    else if (arg === '--out') options.out = path.resolve(value())
-    else if (arg === '--rollback') options.rollback = true
-    else if (arg === '--timeout-ms') options.timeoutMs = Number(value())
-    else throw new Error(`unknown argument ${arg}`)
-  }
-  for (const required of ['electron', 'gpui', 'home', 'out']) {
-    if (!options[required]) throw new Error(`--${required} is required`)
-  }
-  return options
-}
-
-const options = parseArgs(process.argv.slice(2))
+const options = parseCrossoverArgs(process.argv.slice(2), (value) => path.resolve(value))
 const timeoutMs = options.timeoutMs
 const home = options.home
 const out = options.out
@@ -673,6 +675,451 @@ async function runElectron(label, { firstRun }) {
   }
 }
 
+// -------------------------------------------------- unmigrated 0.37.1 mode
+
+function directoryHashes(dir) {
+  const hashes = {}
+  if (!fs.existsSync(dir)) return hashes
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    hashes[entry.name] = sha256(path.join(dir, entry.name))
+  }
+  return hashes
+}
+
+/** Polls `remote.describe` until `predicate(payload)` holds (race-free). */
+async function waitForRemoteState(deck, label, predicate) {
+  return waitFor(
+    label,
+    async () => {
+      const response = await remoteRequest(deck, 'remote.describe', undefined, { timeoutMs })
+      const payload = response.payload
+      return payload?.state && predicate(payload) ? payload : null
+    },
+    { within: 30_000, every: 250 }
+  )
+}
+
+/**
+ * Plan 262 C8: crossover from a synthetic pre-S1.4 Electron 0.37.1-alpha.1
+ * profile (Chromium LevelDB localStorage on disk, `localStorageMigrated`
+ * false and zero rows in backend `ui.settings`).
+ */
+async function runUnmigrated0371Crossover() {
+  const profile = loadUnmigrated0371Profile()
+  const expectedEntries = expectedMigratedEntries(profile)
+  const expectedCount = Object.keys(expectedEntries).length
+  const forbiddenKeys = [
+    ...(profile.walDeleteKeys ?? []),
+    ...Object.keys(profile.ignoredFileOriginEntries ?? {})
+  ]
+  const leveldbDir = path.join(userData, 'Local Storage', 'leveldb')
+  const journalFile = path.join(userData, 'ui-settings-journal.json')
+  const previousElectronPath = path.join(
+    home,
+    'Applications',
+    `Videorc-${profile.releaseVersion}-linux-x64.AppImage`
+  )
+
+  // 0. Seed synthetic 0.37.1-alpha.1 LevelDB + Electron-era desktop entry +
+  //    mode-less preview-window.json (as Electron 0.37.1 leaves behind).
+  writeUnmigrated0371LevelDb(leveldbDir, { profile, includeLockFile: true })
+  fs.writeFileSync(previewPrefsFile, `${JSON.stringify({ open: true })}\n`)
+  fs.writeFileSync(desktopFile, electron0371DesktopEntry(previousElectronPath))
+  fs.writeFileSync(mimeapps, electron0371Mimeapps())
+  const leveldbBefore = directoryHashes(leveldbDir)
+  report['unmigrated-profile'] = {
+    sourceCommit: profile.sourceCommit,
+    releaseVersion: profile.releaseVersion,
+    expectedKeyCount: expectedCount,
+    customScene: profile.customScene,
+    leveldbFiles: Object.keys(leveldbBefore).sort()
+  }
+  save()
+  step('seed-0371-leveldb', Object.keys(leveldbBefore).length === 5, {
+    note: `${expectedCount} synthetic ${profile.releaseVersion} keys in ${leveldbDir}`
+  })
+
+  // 1. Seed pre-crossover backend state (Library clip, renamed sound, Remote
+  //    control enabled) while proving `ui.settings` starts empty and
+  //    `localStorageMigrated` is false.
+  const gpuiRoot = extractMembers(options.gpui, path.join(out, 'gpui-extract'), [
+    'videorc-backend',
+    'resources/ffmpeg/bin/ffmpeg',
+    'resources/ffmpeg/bin/ffprobe'
+  ])
+  const gpuiBackendBinary = path.join(gpuiRoot, 'videorc-backend')
+  const ffmpeg = path.join(gpuiRoot, 'resources/ffmpeg/bin/ffmpeg')
+  const clip = path.join(out, 'fixtures', `${SEEDED_RECORDING}.mp4`)
+  const soundClip = path.join(out, 'fixtures', 'crossover-sound.wav')
+  fs.mkdirSync(path.dirname(clip), { recursive: true })
+  execFileSync(ffmpeg, [
+    ...['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30'],
+    ...['-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '2'],
+    ...['-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clip]
+  ])
+  execFileSync(ffmpeg, [
+    ...['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1'],
+    ...['-ar', '48000', '-ac', '2', soundClip]
+  ])
+
+  const seeded = await withPackagedBackend(
+    'seed-0371-backend',
+    gpuiBackendBinary,
+    async (backend) => {
+      const initialSettings = await backend.rpc('ui.settings.get', {})
+      const source = await backend.rpcMain('resource.capability.issue', {
+        kind: 'input-file',
+        path: clip
+      })
+      await backend.rpc(
+        'sessions.import',
+        { sourceCapability: source.capabilityId, ffmpegPath: ffmpeg },
+        timeoutMs
+      )
+      const page = await backend.rpc('sessions.list', { limit: 200 })
+      const recording = seededRecording(page, SEEDED_RECORDING, { fileExists: fs.existsSync })
+      const soundSource = await backend.rpcMain('resource.capability.issue', {
+        kind: 'input-file',
+        path: soundClip
+      })
+      await backend.rpc('sounds.import', { sourceCapability: soundSource.capabilityId }, timeoutMs)
+      await backend.rpc('sounds.settings', { startersSeeded: true })
+      const sounds = await backend.rpc('sounds.list')
+      const list = Array.isArray(sounds) ? sounds : (sounds?.sounds ?? [])
+      if (list[0]?.id) {
+        await backend.rpc('sounds.update', { id: list[0].id, name: RENAMED_SOUND })
+      }
+      const remoteStatus = await backend.rpc('remote.control.enable')
+      const afterSeedSettings = await backend.rpc('ui.settings.get', {})
+      fs.writeFileSync(
+        path.join(out, 'ui-settings-before-gpui.json'),
+        `${JSON.stringify(afterSeedSettings, null, 2)}\n`
+      )
+      return {
+        initialSettings,
+        afterSeedSettings,
+        recording,
+        soundCount: list.length,
+        token: remoteStatus?.token ?? null,
+        port: remoteStatus?.port ?? null
+      }
+    }
+  )
+  seededRecordingId = seeded.recording.row?.id ?? null
+  step(
+    'seed-0371-unmigrated-store',
+    seeded.initialSettings?.localStorageMigrated === false &&
+      Object.keys(seeded.initialSettings?.entries ?? {}).length === 0 &&
+      seeded.afterSeedSettings?.localStorageMigrated === false &&
+      Object.keys(seeded.afterSeedSettings?.entries ?? {}).length === 0,
+    {
+      note: `localStorageMigrated=${seeded.afterSeedSettings?.localStorageMigrated}, entries=${Object.keys(seeded.afterSeedSettings?.entries ?? {}).length}`
+    }
+  )
+  step('seed-0371-library-recording', seeded.recording.problem === null, {
+    note:
+      seeded.recording.problem ??
+      `${seeded.recording.row.id} ${seeded.recording.row.mp4Path ?? seeded.recording.row.outputPath}`
+  })
+  step('seed-0371-remote-control', Boolean(seeded.token) && seeded.soundCount > 0, {
+    note: `port ${seeded.port}, ${seeded.soundCount} sounds`
+  })
+  const before = dataInventory('before-gpui')
+
+  // 2. First GPUI launch: must import LevelDB settings, mark migrated, lift
+  //    the in-memory hold, and persist a new write (`micMute`) to SQLite.
+  const downloaded = path.join(home, 'Downloads', path.basename(options.gpui))
+  fs.copyFileSync(options.gpui, downloaded)
+  fs.chmodSync(downloaded, 0o755)
+  const gpuiFirst = startApp('gpui', downloaded)
+
+  const gpuiPair1 = await pairDeck(seeded.token, seeded.token)
+  step('gpui-same-pairing-token', gpuiPair1.discovery.token === seeded.token, {
+    note: `port ${seeded.port} -> ${gpuiPair1.discovery.port}`
+  })
+  step('gpui-discovery-owner-only', gpuiPair1.mode === 0o600)
+  const gpuiPayload1 = await waitForRemoteDescribe(gpuiPair1.deck, { timeoutMs })
+  fs.writeFileSync(
+    path.join(out, 'remote-gpui-first.json'),
+    `${JSON.stringify(gpuiPayload1, null, 2)}\n`
+  )
+  const gpuiSnapshot1 = remoteSnapshot(gpuiPayload1)
+  step(
+    'gpui-imported-custom-scene',
+    gpuiSnapshot1.savedScenes.some(
+      (scene) => scene.id === profile.customScene.id && scene.name === profile.customScene.name
+    ),
+    { note: gpuiSnapshot1.savedScenes.map((scene) => `${scene.name} (${scene.id})`).join(', ') }
+  )
+  step(
+    'gpui-imported-capture-switches',
+    gpuiSnapshot1.recordEnabled === true &&
+      gpuiSnapshot1.streamEnabled === false &&
+      gpuiSnapshot1.micMuted === false,
+    {
+      note: `recordEnabled=${gpuiSnapshot1.recordEnabled}, streamEnabled=${gpuiSnapshot1.streamEnabled}, micMuted=${gpuiSnapshot1.micMuted}`
+    }
+  )
+  step(
+    'gpui-renamed-sound',
+    gpuiSnapshot1.sounds.some((sound) => sound.name === RENAMED_SOUND),
+    { note: gpuiSnapshot1.sounds.map((sound) => sound.name).join(', ') }
+  )
+
+  const gpuiWindows1 = await mostWindows(gpuiFirst)
+  const gpuiPrefsText = readText(previewPrefsFile)
+  report['preview-prefs-after-gpui'] = gpuiPrefsText
+  report['gpui-windows'] = gpuiWindows1
+  const gpuiPrefs = JSON.parse(gpuiPrefsText ?? 'null')
+  step(
+    'preview-docked-after-crossover',
+    gpuiPrefs?.mode === 'docked' && gpuiPrefs?.gpuiAdopted === true && gpuiWindows1.length === 1,
+    {
+      note: `GPUI ${gpuiPrefsText}, ${gpuiWindows1.length} window(s)`
+    }
+  )
+
+  await delay(1500)
+  const gpuiShot1 = await shoot('gpui-first-studio', gpuiFirst)
+  report['gpui-window'] = appWindow(gpuiFirst)
+  if (gpuiShot1) {
+    step('gpui-imported-light-theme', gpuiShot1.luma >= LIGHT_THEME_MIN_LUMA, {
+      note: `GPUI launch 1 brightness ${gpuiShot1.luma} (light from ${LIGHT_THEME_MIN_LUMA})`
+    })
+  }
+  step('gpui-studio-title', /Studio/.test(report['gpui-window']?.title ?? ''), {
+    note: `window title "${report['gpui-window']?.title}", app_id ${report['gpui-window']?.appId}`
+  })
+
+  // Trigger a real settings write after import (`micMute` -> videorc.captureConfig).
+  // If writes were still held in memory, SQLite after quit would still say false.
+  const mutePress = await deckPress(gpuiPair1.deck, { kind: 'micMute' })
+  report['gpui-first-mic-mute'] = mutePress
+  step('gpui-first-post-import-write-acked', mutePress.accepted && mutePress.ok, {
+    note: JSON.stringify(mutePress)
+  })
+  const mutedState = await waitForRemoteState(
+    gpuiPair1.deck,
+    'micMuted=true after post-import micMute',
+    (payload) => payload.state.micMuted === true
+  )
+  step('gpui-first-post-import-write-applied', mutedState.state.micMuted === true)
+
+  // Desktop entry and videorc:// handoff.
+  const gpuiDesktop = await waitFor(
+    'the GPUI app to register videorc://',
+    () => {
+      const state = desktopState('gpui')
+      return state.entryProgram === downloaded ? state : null
+    },
+    { within: 30_000 }
+  ).catch(() => desktopState('gpui'))
+  step('gpui-desktop-entry-moved', gpuiDesktop.entryProgram === downloaded && gpuiDesktop.managed, {
+    note: `${previousElectronPath} -> ${gpuiDesktop.entryProgram}`
+  })
+  step('gpui-link-handler', gpuiDesktop.defaultHandler === 'videorc.desktop', {
+    note: gpuiDesktop.defaultHandler
+  })
+  const entryNow = readText(desktopFile)
+  step('gpui-window-matches-launcher', windowMatchesEntry(report['gpui-window'], entryNow), {
+    note: `window ${report['gpui-window']?.appId ?? report['gpui-window']?.x11Class}`
+  })
+  const link = startApp('gpui-link', gpuiDesktop.entryProgram, ['videorc://buddy'])
+  const linkExit = await Promise.race([link.exited, delay(60_000).then(() => null)])
+  if (!linkExit) await stopApp(link)
+  step('gpui-link-reaches-the-app', linkExit?.code === 0, {
+    note: `second launch with videorc://buddy exited ${JSON.stringify(linkExit)}`
+  })
+  gpuiPair1.deck.close()
+
+  const gpuiFirstStop = await stopApp(gpuiFirst)
+  step('gpui-first-quit', gpuiFirstStop.clean, { note: JSON.stringify(gpuiFirstStop) })
+
+  // 3. Post-launch #1 verification: LevelDB untouched, logs clean, journal
+  //    empty, SQLite marked migrated with every imported key AND micMuted=true.
+  const leveldbAfterFirst = directoryHashes(leveldbDir)
+  const leveldbProblems1 = levelDbUntouchedProblems(leveldbBefore, leveldbAfterFirst)
+  step('gpui-first-leveldb-read-only', leveldbProblems1.length === 0, {
+    note: leveldbProblems1.join('; ') || `${Object.keys(leveldbAfterFirst).length} files unchanged`
+  })
+  const logProblems1 = migrationLogProblems(readText(path.join(out, 'gpui.log')), {
+    expectImported: true,
+    expectedCount
+  })
+  step('gpui-first-migration-log-clean', logProblems1.length === 0, {
+    note: logProblems1.join('; ') || `carried over ${expectedCount} of ${expectedCount}, no hold`
+  })
+  const journalProblems1 = settingsJournalProblems(readText(journalFile))
+  step('gpui-first-no-held-journal-writes', journalProblems1.length === 0, {
+    note: journalProblems1.join('; ') || 'journal empty/absent'
+  })
+
+  const afterFirst = await withPackagedBackend(
+    'gpui-backend-after-first',
+    gpuiBackendBinary,
+    async (backend) => {
+      const settingsSnapshot = await backend.rpc('ui.settings.get', {})
+      fs.writeFileSync(
+        path.join(out, 'ui-settings-after-first.json'),
+        `${JSON.stringify(settingsSnapshot, null, 2)}\n`
+      )
+      const page = await backend.rpc('sessions.list', { limit: 200 })
+      fs.writeFileSync(
+        path.join(out, 'library-gpui-backend.json'),
+        `${JSON.stringify(page, null, 2)}\n`
+      )
+      return {
+        settingsSnapshot,
+        recording: seededRecording(page, SEEDED_RECORDING, {
+          id: seededRecordingId,
+          fileExists: fs.existsSync
+        })
+      }
+    }
+  )
+  step(
+    'gpui-first-local-storage-migrated-true',
+    afterFirst.settingsSnapshot?.localStorageMigrated === true,
+    {
+      note: `localStorageMigrated=${afterFirst.settingsSnapshot?.localStorageMigrated}, revision=${afterFirst.settingsSnapshot?.revision}`
+    }
+  )
+  const importProblems1 = unmigratedImportProblems({
+    snapshot: afterFirst.settingsSnapshot,
+    expectedEntries,
+    forbiddenKeys,
+    expectedMicMuted: true,
+    customScene: profile.customScene
+  })
+  step('gpui-first-settings-imported-and-write-persisted', importProblems1.length === 0, {
+    note:
+      importProblems1.join('; ') ||
+      `${expectedCount} keys imported, forbidden keys absent, micMuted=true persisted in SQLite`
+  })
+  step('gpui-library-kept-recording', afterFirst.recording.problem === null, {
+    note:
+      afterFirst.recording.problem ?? `${afterFirst.recording.row.id}, listed once, file on disk`
+  })
+
+  const after1 = dataInventory('after-gpui-first')
+  const kept = Object.keys(before).filter((file) => !(file in after1))
+  step('gpui-kept-electron-files', kept.length === 0, {
+    note: kept.length ? `gone: ${kept.join(', ')}` : `${Object.keys(before).length} files kept`
+  })
+
+  // 4. Second GPUI launch on the same profile (LevelDB still on disk): must
+  //    skip the import, keep every setting and launch #1's micMuted=true write,
+  //    and persist a new write (`micUnmute`) cleanly.
+  const gpuiSecond = startApp('gpui-second', downloaded)
+  const gpuiPair2 = await pairDeck(seeded.token, seeded.token)
+  step('gpui-second-same-pairing-token', gpuiPair2.discovery.token === seeded.token)
+  const gpuiPayload2 = await waitForRemoteDescribe(gpuiPair2.deck, { timeoutMs })
+  fs.writeFileSync(
+    path.join(out, 'remote-gpui-second.json'),
+    `${JSON.stringify(gpuiPayload2, null, 2)}\n`
+  )
+  const gpuiSnapshot2 = remoteSnapshot(gpuiPayload2)
+  const secondSurfaceProblems = remoteSnapshotProblems(gpuiSnapshot1, gpuiSnapshot2)
+  step('gpui-second-same-remote-surface', secondSurfaceProblems.length === 0, {
+    note:
+      secondSurfaceProblems.join('; ') ||
+      `${gpuiSnapshot2.savedScenes.length} scenes, ${gpuiSnapshot2.sounds.length} sounds preserved`
+  })
+  step('gpui-second-kept-first-launch-write', gpuiSnapshot2.micMuted === true, {
+    note: `micMuted=${gpuiSnapshot2.micMuted}`
+  })
+
+  await delay(1500)
+  const gpuiShot2 = await shoot('gpui-second-studio', gpuiSecond)
+  report['gpui-second-window'] = appWindow(gpuiSecond)
+  if (gpuiShot2) {
+    step('gpui-second-light-theme', gpuiShot2.luma >= LIGHT_THEME_MIN_LUMA, {
+      note: `GPUI launch 2 brightness ${gpuiShot2.luma}`
+    })
+  }
+  step('gpui-second-studio-title', /Studio/.test(report['gpui-second-window']?.title ?? ''), {
+    note: `window title "${report['gpui-second-window']?.title}"`
+  })
+
+  const unmutePress = await deckPress(gpuiPair2.deck, { kind: 'micUnmute' })
+  step('gpui-second-write-acked', unmutePress.accepted && unmutePress.ok, {
+    note: JSON.stringify(unmutePress)
+  })
+  await waitForRemoteState(
+    gpuiPair2.deck,
+    'micMuted=false after second-launch micUnmute',
+    (payload) => payload.state.micMuted === false
+  )
+  gpuiPair2.deck.close()
+
+  const gpuiSecondStop = await stopApp(gpuiSecond)
+  step('gpui-second-quit', gpuiSecondStop.clean, { note: JSON.stringify(gpuiSecondStop) })
+
+  const logProblems2 = migrationLogProblems(readText(path.join(out, 'gpui-second.log')), {
+    expectImported: false
+  })
+  step('gpui-second-launch-clean-no-reimport', logProblems2.length === 0, {
+    note: logProblems2.join('; ') || 'no re-import, no hold warning'
+  })
+  const journalProblems2 = settingsJournalProblems(readText(journalFile))
+  step('gpui-second-no-held-journal-writes', journalProblems2.length === 0, {
+    note: journalProblems2.join('; ') || 'journal empty/absent'
+  })
+  const leveldbAfterSecond = directoryHashes(leveldbDir)
+  const leveldbProblems2 = levelDbUntouchedProblems(leveldbBefore, leveldbAfterSecond)
+  step('gpui-second-leveldb-still-read-only', leveldbProblems2.length === 0, {
+    note: leveldbProblems2.join('; ') || 'LevelDB untouched across both launches'
+  })
+
+  const afterSecondSettings = await withPackagedBackend(
+    'gpui-backend-after-second',
+    gpuiBackendBinary,
+    async (backend) => {
+      const settingsSnapshot = await backend.rpc('ui.settings.get', {})
+      fs.writeFileSync(
+        path.join(out, 'ui-settings-after-second.json'),
+        `${JSON.stringify(settingsSnapshot, null, 2)}\n`
+      )
+      return settingsSnapshot
+    }
+  )
+  const importProblems2 = unmigratedImportProblems({
+    snapshot: afterSecondSettings,
+    expectedEntries,
+    forbiddenKeys,
+    expectedMicMuted: false,
+    customScene: profile.customScene
+  })
+  step('gpui-second-write-persisted', importProblems2.length === 0, {
+    note: importProblems2.join('; ') || 'localStorageMigrated=true, micMuted=false persisted'
+  })
+
+  // 5. Control: a fresh GPUI profile opens dark, proving the light theme came
+  //    from the unmigrated 0.37.1-alpha.1 LevelDB import.
+  const fresh = startApp('gpui-fresh-profile', downloaded, [
+    '--profile',
+    path.join(home, 'fresh-profile')
+  ])
+  const freshWindow = await waitFor('the fresh GPUI window', () => appWindow(fresh), {
+    within: 60_000
+  })
+  await delay(4000)
+  const freshShot = await shoot('control-gpui-fresh-profile', fresh)
+  report['control-fresh-window'] = appWindow(fresh) ?? freshWindow
+  if (freshShot) {
+    step('control-fresh-gpui-is-dark', freshShot.luma < LIGHT_THEME_MIN_LUMA, {
+      note: `fresh profile brightness ${freshShot.luma}, title "${report['control-fresh-window']?.title}"`
+    })
+  }
+  await stopApp(fresh)
+
+  report.pass = report.steps.every((entry) => entry.ok)
+  report.finishedAt = new Date().toISOString()
+  save()
+  console.log(`${TAG} ${report.pass ? 'PASS' : 'FAIL'} (${out}/report.json)`)
+}
+
 // ------------------------------------------------------------------ main
 
 let installedElectron = null
@@ -714,13 +1161,21 @@ async function main() {
     fs.mkdirSync(path.join(home, dir), { recursive: true })
   }
   report.inputs = {
-    electron: { file: options.electron, sha256: sha256(options.electron) },
+    mode: options.unmigrated0371 ? 'unmigrated-0371' : 'electron-migrated',
+    ...(options.electron
+      ? { electron: { file: options.electron, sha256: sha256(options.electron) } }
+      : {}),
     gpui: { file: options.gpui, sha256: sha256(options.gpui) },
     home,
     extractAndRun,
     session: process.env.WAYLAND_DISPLAY ? 'wayland' : 'x11'
   }
   save()
+
+  if (options.unmigrated0371) {
+    await runUnmigrated0371Crossover()
+    return
+  }
 
   // 0. A recording already in the Library (made with the Electron build's backend).
   const seeded = await seedElectronLibrary()

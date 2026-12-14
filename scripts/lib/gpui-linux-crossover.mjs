@@ -24,7 +24,8 @@ export function remoteSnapshot(payload) {
     takeovers: named(describe.takeovers),
     layoutPresets: Array.isArray(describe.layoutPresets) ? [...describe.layoutPresets] : [],
     recordEnabled: state.recordEnabled ?? null,
-    streamEnabled: state.streamEnabled ?? null
+    streamEnabled: state.streamEnabled ?? null,
+    micMuted: state.micMuted ?? null
   }
 }
 
@@ -340,4 +341,280 @@ export function windowMatchesEntry(window, entryText, fileName = 'videorc.deskto
     else if (inMainGroup && line.startsWith('StartupWMClass=')) wmClass = line.slice(15).trim()
   }
   return windowClass === fileName.replace(/\.desktop$/, '') || windowClass === wmClass
+}
+
+/**
+ * Parses CLI arguments for `rehearse-gpui-linux-crossover.mjs`.
+ * Default mode requires `--electron`, `--gpui`, `--home`, `--out`.
+ * `--unmigrated-0371` (plan 262 C8) seeds a synthetic pre-S1.4 0.37.1-alpha.1
+ * profile directly and requires `--gpui`, `--home`, `--out` (no `--electron`;
+ * `--rollback` is refused unless `--electron` is also given).
+ */
+export function parseCrossoverArgs(argv, resolvePath = (value) => value) {
+  const options = { timeoutMs: 120_000, unmigrated0371: false }
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    const value = () => {
+      index += 1
+      if (index >= argv.length) throw new Error(`${arg} needs a value`)
+      return argv[index]
+    }
+    if (arg === '--') continue
+    else if (arg === '--electron') options.electron = resolvePath(value())
+    else if (arg === '--gpui') options.gpui = resolvePath(value())
+    else if (arg === '--home') options.home = resolvePath(value())
+    else if (arg === '--out') options.out = resolvePath(value())
+    else if (arg === '--rollback') options.rollback = true
+    else if (arg === '--unmigrated-0371') options.unmigrated0371 = true
+    else if (arg === '--timeout-ms') options.timeoutMs = Number(value())
+    else throw new Error(`unknown argument ${arg}`)
+  }
+  const required = options.unmigrated0371
+    ? ['gpui', 'home', 'out']
+    : ['electron', 'gpui', 'home', 'out']
+  for (const key of required) {
+    if (!options[key]) throw new Error(`--${key} is required`)
+  }
+  if (options.rollback && !options.electron) {
+    throw new Error('--rollback requires --electron')
+  }
+  return options
+}
+
+/**
+ * Keys that Studio legitimately normalizes or advances after the 1:1 import
+ * (`videorc.captureConfig` capture/audio writes, `videorc.settings` camera
+ * background migration, `videorc.scenes.v2` scene library normalization,
+ * `videorc.working-scene.v1` layout expansion, `videorc.whatsNewLastSeenVersion`
+ * bumped to the running GPUI version). Every other migrated key must stay verbatim.
+ */
+const STUDIO_MUTABLE_KEYS = new Set([
+  'videorc.captureConfig',
+  'videorc.settings',
+  'videorc.scenes.v2',
+  'videorc.working-scene.v1',
+  'videorc.whatsNewLastSeenVersion'
+])
+
+/**
+ * Keys that Studio intentionally clears on relaunch when no session/takeover
+ * owns them (`a_relaunch_releases_the_mute_a_takeover_left`), so they arrive
+ * in the initial import batch (`N of N`) and are then deleted cleanly once the
+ * hold is lifted.
+ */
+const STUDIO_LAUNCH_CLEARED_KEYS = new Set(['videorc.screenTakeoverMuteOwnership.v1'])
+
+/**
+ * Checks the backend `ui.settings.get` snapshot after GPUI runs against a
+ * synthetic 0.37.1-alpha.1 profile (plan 262 C8). Returns problem strings
+ * (empty means pass).
+ */
+export function unmigratedImportProblems({
+  snapshot,
+  expectedEntries,
+  forbiddenKeys = [],
+  expectedMicMuted = null,
+  customScene = null,
+  expectedStudioSettings = {
+    keepOriginalRecording: true,
+    openStreamManagerOnLive: true,
+    studioChat: true
+  }
+}) {
+  const problems = []
+  if (!snapshot || typeof snapshot !== 'object') {
+    return ['ui.settings.get returned no snapshot']
+  }
+  if (snapshot.localStorageMigrated !== true) {
+    problems.push(
+      `localStorageMigrated is ${JSON.stringify(snapshot.localStorageMigrated)}, expected true`
+    )
+  }
+  const entries = snapshot.entries ?? {}
+  for (const [key, expected] of Object.entries(expectedEntries ?? {})) {
+    if (STUDIO_LAUNCH_CLEARED_KEYS.has(key)) continue
+    if (!(key in entries)) {
+      problems.push(`missing imported key ${key}`)
+      continue
+    }
+    if (!STUDIO_MUTABLE_KEYS.has(key) && entries[key] !== expected) {
+      problems.push(
+        `key ${key} drifted: got ${JSON.stringify(entries[key])}, expected ${JSON.stringify(expected)}`
+      )
+    }
+  }
+  for (const key of forbiddenKeys) {
+    if (key in entries) {
+      problems.push(`forbidden key ${key} was imported into ui.settings`)
+    }
+  }
+  if (customScene && 'videorc.scenes.v2' in entries) {
+    try {
+      const parsed = JSON.parse(entries['videorc.scenes.v2'])
+      const scenes = Array.isArray(parsed?.scenes) ? parsed.scenes : []
+      if (
+        !scenes.some((scene) => scene?.id === customScene.id && scene?.name === customScene.name)
+      ) {
+        problems.push(`videorc.scenes.v2 lost custom scene ${customScene.name} (${customScene.id})`)
+      }
+    } catch (error) {
+      problems.push(`videorc.scenes.v2 is not valid JSON: ${error.message}`)
+    }
+  }
+  if (customScene && 'videorc.working-scene.v1' in entries) {
+    try {
+      const parsed = JSON.parse(entries['videorc.working-scene.v1'])
+      if (parsed?.sceneId !== customScene.id) {
+        problems.push(
+          `videorc.working-scene.v1.sceneId is ${JSON.stringify(parsed?.sceneId)}, expected ${JSON.stringify(customScene.id)}`
+        )
+      }
+    } catch (error) {
+      problems.push(`videorc.working-scene.v1 is not valid JSON: ${error.message}`)
+    }
+  }
+  if ('videorc.whatsNewLastSeenVersion' in entries) {
+    if (
+      typeof entries['videorc.whatsNewLastSeenVersion'] !== 'string' ||
+      entries['videorc.whatsNewLastSeenVersion'].trim() === ''
+    ) {
+      problems.push(
+        `videorc.whatsNewLastSeenVersion is invalid: ${JSON.stringify(entries['videorc.whatsNewLastSeenVersion'])}`
+      )
+    }
+  }
+  if ('videorc.settings' in entries) {
+    try {
+      const parsed = JSON.parse(entries['videorc.settings'])
+      for (const [field, expectedValue] of Object.entries(expectedStudioSettings ?? {})) {
+        if (parsed?.[field] !== expectedValue) {
+          problems.push(
+            `videorc.settings.${field} is ${JSON.stringify(parsed?.[field])}, expected ${JSON.stringify(expectedValue)}`
+          )
+        }
+      }
+    } catch (error) {
+      problems.push(`videorc.settings is not valid JSON: ${error.message}`)
+    }
+  }
+  if ('videorc.captureConfig' in entries) {
+    try {
+      const parsed = JSON.parse(entries['videorc.captureConfig'])
+      if (parsed?.recordEnabled !== true) {
+        problems.push(
+          `videorc.captureConfig.recordEnabled is ${JSON.stringify(parsed?.recordEnabled)}, expected true`
+        )
+      }
+      if (parsed?.streamEnabled !== false) {
+        problems.push(
+          `videorc.captureConfig.streamEnabled is ${JSON.stringify(parsed?.streamEnabled)}, expected false`
+        )
+      }
+      if (typeof expectedMicMuted === 'boolean') {
+        const actualMuted = parsed?.audio?.microphoneMuted
+        if (actualMuted !== expectedMicMuted) {
+          problems.push(
+            `videorc.captureConfig.audio.microphoneMuted is ${JSON.stringify(actualMuted)}, expected ${expectedMicMuted} (write may have been held in memory)`
+          )
+        }
+      }
+    } catch (error) {
+      problems.push(`videorc.captureConfig is not valid JSON: ${error.message}`)
+    }
+  }
+  return problems
+}
+
+/**
+ * Checks `~/.config/Videorc/ui-settings-journal.json` after a clean quit:
+ * absent or empty (`put` empty and `delete` empty) means no writes were left
+ * pending or stuck.
+ */
+export function settingsJournalProblems(text) {
+  if (text === null || text === undefined || text.trim() === '') return []
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    return [`ui-settings-journal.json is not valid JSON: ${error.message}`]
+  }
+  const problems = []
+  const putKeys = Object.keys(parsed?.put ?? {})
+  const deleteKeys = Array.isArray(parsed?.delete) ? parsed.delete : []
+  if (putKeys.length > 0) {
+    problems.push(`journal still has pending puts: ${putKeys.join(', ')}`)
+  }
+  if (deleteKeys.length > 0) {
+    problems.push(`journal still has pending deletes: ${deleteKeys.join(', ')}`)
+  }
+  return problems
+}
+
+/**
+ * Checks a GPUI launch log for localStorage import / hold messages.
+ * - Both launches must never log a failed migration or held-settings warning.
+ * - First launch (`expectImported: true`) must log the carry-over summary.
+ * - Second launch (`expectImported: false`) must not re-run the carry-over.
+ */
+export function migrationLogProblems(logText, { expectImported, expectedCount = null } = {}) {
+  const text = String(logText ?? '')
+  const problems = []
+  if (/Electron's settings were not carried over/i.test(text)) {
+    problems.push('log reported that Electron settings were not carried over')
+  }
+  if (/settings stay held this run/i.test(text)) {
+    problems.push('log reported that settings stayed held in memory')
+  }
+  const carriedPattern =
+    typeof expectedCount === 'number'
+      ? new RegExp(`carried over Electron's settings: ${expectedCount} of ${expectedCount}\\b`)
+      : /carried over Electron's settings:/
+  const sawCarryOver = /carried over Electron's settings:/.test(text)
+  if (expectImported === true && !carriedPattern.test(text)) {
+    problems.push(
+      typeof expectedCount === 'number'
+        ? `first launch log did not report "carried over Electron's settings: ${expectedCount} of ${expectedCount}"`
+        : `first launch log did not report carrying over Electron's settings`
+    )
+  }
+  if (expectImported === false && sawCarryOver) {
+    problems.push('second launch unexpectedly ran the Electron localStorage import again')
+  }
+  return problems
+}
+
+/**
+ * Compares `{ filename: sha256 }` snapshots of `Local Storage/leveldb` before
+ * and after GPUI runs. The importer must be strictly read-only.
+ */
+export function levelDbUntouchedProblems(before, after) {
+  const problems = []
+  const allNames = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])
+  for (const name of [...allNames].sort()) {
+    if (!(name in before)) problems.push(`unexpected file added to leveldb: ${name}`)
+    else if (!(name in after)) problems.push(`file removed from leveldb: ${name}`)
+    else if (before[name] !== after[name]) {
+      problems.push(`leveldb file modified: ${name} (${before[name]} -> ${after[name]})`)
+    }
+  }
+  return problems
+}
+
+/** Pre-crossover Electron 0.37.1 managed desktop entry for the throwaway home. */
+export function electron0371DesktopEntry(appImagePath) {
+  return [
+    '[Desktop Entry]',
+    'Type=Application',
+    'Name=Videorc',
+    `Exec=${appImagePath} %U`,
+    'StartupWMClass=Videorc',
+    'MimeType=x-scheme-handler/videorc;',
+    'X-Videorc-Managed=true',
+    ''
+  ].join('\n')
+}
+
+/** Pre-crossover mimeapps.list registering videorc:// to videorc.desktop. */
+export function electron0371Mimeapps() {
+  return ['[Default Applications]', 'x-scheme-handler/videorc=videorc.desktop', ''].join('\n')
 }

@@ -1300,6 +1300,180 @@ async fn a_migration_that_cannot_finish_stays_held_and_says_why() {
     }
 }
 
+/// Plan 262 C8: end-to-end scripted crossover on the synthetic 0.37.1-alpha.1
+/// (`3aeaf6516`, pre-S1.4) LevelDB fixture:
+/// - Launch 1 imports every realistic key, marks `localStorageMigrated` true,
+///   lifts the in-memory hold (a post-import write lands in the store, not
+///   held in memory), shows no earlier-settings notice, and leaves LevelDB
+///   untouched on disk (with Electron's `LOCK` file present).
+/// - Launch 2 on the same profile does not re-run the import, sees the
+///   imported settings AND the post-import write from launch 1, and persists
+///   new writes cleanly.
+#[tokio::test]
+async fn synthetic_0371_alpha_1_crossover_fixture_migrates_lifts_hold_and_second_launch_is_clean() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/fixtures/gpui-linux-crossover-0371");
+    let fixture_leveldb = fixture_root.join("leveldb");
+    let spec: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_root.join("profile.json")).unwrap())
+            .unwrap();
+    let mut expected_count = spec["tableEntries"].as_object().unwrap().len();
+    for key in spec["walPutEntries"].as_object().unwrap().keys() {
+        if !spec["tableEntries"].as_object().unwrap().contains_key(key) {
+            expected_count += 1;
+        }
+    }
+    expected_count -= spec["walDeleteKeys"].as_array().unwrap().len();
+
+    let profile = tempfile::tempdir().unwrap();
+    let folder = profile.path().join("Local Storage").join("leveldb");
+    std::fs::create_dir_all(&folder).unwrap();
+    for entry in std::fs::read_dir(&fixture_leveldb).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+    }
+    // Electron leaves an empty LOCK file in Local Storage/leveldb.
+    std::fs::write(folder.join("LOCK"), b"").unwrap();
+    let before = folder_bytes(&folder);
+
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.local_storage_unmigrated = true;
+    });
+
+    // Launch 1: unmigrated store + synthetic 0.37.1-alpha.1 LevelDB on disk.
+    let logger1 = Logger::silent();
+    let studio1 = electron_studio(&backend, profile.path(), folder.clone(), &logger1);
+    let mut notices1 = studio1.notices();
+    studio1.handle_event(ready()).await;
+
+    let snap1 = studio1.snapshot();
+    assert!(snap1.bootstrapped && snap1.scenes.loaded);
+    assert_eq!(snap1.settings.theme.as_deref(), Some("light"));
+    assert!(
+        snap1.scenes.scenes.iter().any(
+            |scene| scene.id == "scene-0371-unmigrated" && scene.name == "Unmigrated 0.37.1 🎬"
+        ),
+        "custom UTF-16LE scene imported: {:?}",
+        snap1
+            .scenes
+            .scenes
+            .iter()
+            .map(|s| (&s.id, &s.name))
+            .collect::<Vec<_>>()
+    );
+    assert!(snap1.settings.studio.keep_original_recording());
+    assert!(snap1.settings.studio.open_stream_manager_on_live());
+    assert!(snap1.settings.studio.studio_chat());
+    assert_eq!(earlier_settings_notices(&mut notices1), 0);
+    assert!(
+        logger1.recent().iter().any(|line| {
+            line.message.contains(&format!(
+                "carried over Electron's settings: {expected_count} of {expected_count}"
+            ))
+        }),
+        "{:?}",
+        logger1.recent()
+    );
+    assert!(
+        !logger1
+            .recent()
+            .iter()
+            .any(|line| line.message.contains("were not carried over")),
+        "{:?}",
+        logger1.recent()
+    );
+    {
+        let script = backend.script.lock().unwrap();
+        assert!(!script.local_storage_unmigrated, "marked migrated");
+        assert_eq!(
+            script.settings.get("videorc.whatsNewLastSeenVersion"),
+            Some(&json!("0.37.1-alpha.1"))
+        );
+        assert_eq!(script.settings.get(keys::THEME), Some(&json!("light")));
+        assert!(!script.settings.contains_key("videorc.deletedPad"));
+        assert!(!script.settings.contains_key("other.ignored"));
+        assert!(
+            !script
+                .settings
+                .contains_key("videorc.uiSettings.journal.v1:studio:1")
+        );
+    }
+
+    // Prove no write is held in memory after import: micMute lands in SQLite.
+    assert!(
+        studio1
+            .set_microphone_muted(videorc_app_core::studio::MicrophoneMode::Mute)
+            .await
+    );
+    {
+        let script = backend.script.lock().unwrap();
+        let capture: Value =
+            serde_json::from_str(script.settings[keys::CAPTURE_CONFIG].as_str().unwrap()).unwrap();
+        assert_eq!(
+            capture["audio"]["microphoneMuted"],
+            json!(true),
+            "post-import write landed in backend store, not held in memory"
+        );
+    }
+    assert_eq!(before, folder_bytes(&folder), "LevelDB is read-only");
+    drop(studio1);
+
+    // Launch 2: same profile (LevelDB still present on disk), migrated store.
+    let sets_before_launch2 = backend.script.lock().unwrap().settings_sent.len();
+    let logger2 = Logger::silent();
+    let studio2 = electron_studio(&backend, profile.path(), folder.clone(), &logger2);
+    let mut notices2 = studio2.notices();
+    studio2.handle_event(ready()).await;
+
+    let snap2 = studio2.snapshot();
+    assert!(snap2.bootstrapped && snap2.scenes.loaded);
+    assert_eq!(snap2.settings.theme.as_deref(), Some("light"));
+    assert!(
+        snap2.scenes.scenes.iter().any(
+            |scene| scene.id == "scene-0371-unmigrated" && scene.name == "Unmigrated 0.37.1 🎬"
+        )
+    );
+    assert!(
+        snap2.settings.capture.audio.microphone_muted,
+        "launch 1 write survived restart"
+    );
+    assert_eq!(earlier_settings_notices(&mut notices2), 0);
+    assert!(
+        !logger2.recent().iter().any(|line| line
+            .message
+            .contains("carried over Electron's settings")
+            || line.message.contains("were not carried over")),
+        "second launch does not re-import or warn: {:?}",
+        logger2.recent()
+    );
+    {
+        let script = backend.script.lock().unwrap();
+        assert!(
+            script.settings_sent[sets_before_launch2..]
+                .iter()
+                .all(|sent| !sent.local_storage_migrated),
+            "second launch never sends a migration batch again"
+        );
+    }
+    assert!(
+        studio2
+            .set_microphone_muted(videorc_app_core::studio::MicrophoneMode::Unmute)
+            .await
+    );
+    {
+        let script = backend.script.lock().unwrap();
+        let capture: Value =
+            serde_json::from_str(script.settings[keys::CAPTURE_CONFIG].as_str().unwrap()).unwrap();
+        assert_eq!(
+            capture["audio"]["microphoneMuted"],
+            json!(false),
+            "second launch writes persist cleanly"
+        );
+    }
+    assert_eq!(before, folder_bytes(&folder), "LevelDB stays untouched");
+}
+
 #[tokio::test]
 async fn bootstrap_reconciles_working_sources_while_platform_accounts_are_pending() {
     let backend = Scripted::new();
