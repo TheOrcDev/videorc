@@ -2901,15 +2901,22 @@ impl Shell {
             .min_h(px(0.))
             .flex()
             .flex_col();
+        // Plan 261 S1: each page is a cached view. A redraw the page did not
+        // cause (the status bar's ping while recording, a sidebar hover, a
+        // toast) reuses the page's last layout and paint instead of building
+        // its whole tree again; the page renders again when it notifies or
+        // when anything it read during its last render notifies (GPUI tracks
+        // the entities a view reads), and on any bounds change.
+        let page_box = || gpui::StyleRefinement::default().size_full();
         let body = if page_error {
             body.child(self.errors.clone())
         } else {
             match page {
-                PageId::Studio => body.child(self.studio.clone()),
-                PageId::Sources => body.child(self.sources.clone()),
-                PageId::Layouts => body.child(self.scene.clone()),
+                PageId::Studio => body.child(self.studio.clone().cached(page_box())),
+                PageId::Sources => body.child(self.sources.clone().cached(page_box())),
+                PageId::Layouts => body.child(self.scene.clone().cached(page_box())),
                 PageId::Captions => match &self.captions {
-                    Some(captions) => body.child(captions.clone()),
+                    Some(captions) => body.child(captions.clone().cached(page_box())),
                     None => body.child(
                         div()
                             .p(px(size::GUTTER))
@@ -2918,16 +2925,16 @@ impl Shell {
                             .child("This page comes in plan 260's Phase 3."),
                     ),
                 },
-                PageId::Recording => body.child(self.output.clone()),
-                PageId::Live => body.child(self.destinations.clone()),
-                PageId::Guests => body.child(self.guests.clone()),
-                PageId::Avatar => body.child(self.avatar.clone()),
-                PageId::Ai => body.child(self.sidekick.clone()),
-                PageId::Assets => body.child(self.images.clone()),
-                PageId::Sounds => body.child(self.sounds.clone()),
-                PageId::Library => body.child(self.library.clone()),
-                PageId::Settings => body.child(self.settings.clone()),
-                PageId::Diagnostics => body.child(self.health.clone()),
+                PageId::Recording => body.child(self.output.clone().cached(page_box())),
+                PageId::Live => body.child(self.destinations.clone().cached(page_box())),
+                PageId::Guests => body.child(self.guests.clone().cached(page_box())),
+                PageId::Avatar => body.child(self.avatar.clone().cached(page_box())),
+                PageId::Ai => body.child(self.sidekick.clone().cached(page_box())),
+                PageId::Assets => body.child(self.images.clone().cached(page_box())),
+                PageId::Sounds => body.child(self.sounds.clone().cached(page_box())),
+                PageId::Library => body.child(self.library.clone().cached(page_box())),
+                PageId::Settings => body.child(self.settings.clone().cached(page_box())),
+                PageId::Diagnostics => body.child(self.health.clone().cached(page_box())),
             }
         };
         pane.child(toolbar(page.label(), &self.title_focus, t))
