@@ -11,7 +11,7 @@ use gpui::{App, ElementId, IntoElement, SharedString, Window, div, prelude::*, p
 use crate::{
     chrome::{self, Direction},
     icon::{IconName, icon},
-    theme::{Appearance, TypeScale, faded_over, ground, hsla, resolve, with_alpha},
+    theme::{Appearance, TypeScale, faded_over, ground, hsla, is_forced, resolve, with_alpha},
     tokens::{Color, radius, text},
 };
 
@@ -160,7 +160,17 @@ impl RenderOnce for Checkbox {
             .size(px(SIZE))
             .rounded(px(radius::CHIP))
             .border_1()
-            .border_color(gpui::transparent_black())
+            // Chromium's forced colours draw the clear edge in ButtonText, so
+            // an empty box still shows under a contrast theme.
+            .border_color(if is_forced(t) {
+                hsla(if disabled {
+                    faded_over(t.secondary_foreground, ground, 0.5)
+                } else {
+                    t.secondary_foreground
+                })
+            } else {
+                gpui::transparent_black()
+            })
             .flex()
             .items_center()
             .justify_center();

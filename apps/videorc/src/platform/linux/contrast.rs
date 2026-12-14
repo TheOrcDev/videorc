@@ -13,6 +13,8 @@ use ashpd::desktop::settings::{Contrast, Settings};
 use futures_util::StreamExt;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::platform::ContrastReading;
+
 /// Whether the portal's value asks for more contrast.
 pub fn is_high(contrast: Contrast) -> bool {
     contrast == Contrast::High
@@ -20,7 +22,7 @@ pub fn is_high(contrast: Contrast) -> bool {
 
 /// Starts sending the portal's contrast: its value now, then each change.
 /// False without a session bus runtime.
-pub fn watch(sender: UnboundedSender<bool>) -> bool {
+pub fn watch(sender: UnboundedSender<ContrastReading>) -> bool {
     let Ok(bus) = super::platform().bus() else {
         return false;
     };
@@ -43,7 +45,7 @@ pub fn watch(sender: UnboundedSender<bool>) -> bool {
         };
         match settings.contrast().await {
             Ok(contrast) => {
-                if sender.send(is_high(contrast)).is_err() {
+                if sender.send((is_high(contrast), None)).is_err() {
                     return;
                 }
             }
@@ -59,7 +61,7 @@ pub fn watch(sender: UnboundedSender<bool>) -> bool {
         };
         let mut changes = pin!(changes);
         while let Some(contrast) = changes.next().await {
-            if sender.send(is_high(contrast)).is_err() {
+            if sender.send((is_high(contrast), None)).is_err() {
                 return;
             }
         }

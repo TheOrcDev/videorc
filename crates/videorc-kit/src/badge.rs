@@ -11,7 +11,7 @@ use gpui::{
 use crate::{
     chrome::{self, Direction, box_shadow},
     tabular_nums::TabularNums,
-    theme::{Appearance, hsla, resolve, with_alpha},
+    theme::{Appearance, hsla, is_forced, resolve, with_alpha},
     tokens::{Color, Shadow, Theme, radius},
 };
 
@@ -234,6 +234,11 @@ impl RenderOnce for Badge {
                 };
                 chip()
                     .gap(px(6.0))
+                    // Under a contrast theme the metal is `ButtonFace`, the
+                    // window's own colour: the chip's edge is `ButtonText`.
+                    .when(is_forced(t), |chip| {
+                        chip.border_color(hsla(t.secondary_foreground))
+                    })
                     .shadow(chrome::shadows(t.chrome_fill_shadow))
                     .text_color(hsla(t.chrome_fill_ink))
                     .child(chrome::metal(

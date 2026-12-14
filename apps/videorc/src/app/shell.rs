@@ -2651,6 +2651,12 @@ impl Shell {
             .flex_none()
             .h(px(40.))
             .rounded(px(radius::ROW))
+            // Under a contrast theme the metal is `ButtonFace`, the window's
+            // own colour, with no shadow: the slab's edge is `ButtonText`, as
+            // the kit's Default button draws it.
+            .when(theme::is_forced(t), |slab| {
+                slab.border_1().border_color(hsla(t.secondary_foreground))
+            })
             .bg(hsla(t.chrome_fill_flat))
             .shadow(chrome::shadows(t.chrome_fill_shadow))
             .text_color(ink)
