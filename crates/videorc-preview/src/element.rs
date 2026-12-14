@@ -1246,12 +1246,18 @@ impl PreviewElement {
     /// The host's words cover the picture (a failure or a permission wait):
     /// the layer hides while the surface, the feed and the watchdog go on,
     /// so the Preview can still recover and Retry can still rearm it. Not a
-    /// host hide: the watchdog's `hidden_by_host` hold stays as it is.
+    /// host hide: the watchdog's `hidden_by_host` hold stays as it is, and
+    /// the frames the hidden presenter holds stay its evidence.
     pub fn set_covered(&mut self, covered: bool) {
         if self.covered == covered {
             return;
         }
         self.covered = covered;
+        if let Some(handle) = self.telemetry_handle()
+            && let Ok(mut t) = handle.lock()
+        {
+            t.covered = covered;
+        }
         self.apply_layer_hidden();
     }
 
@@ -1660,6 +1666,7 @@ async fn watchdog(
     let mut failures_at_opening = 0_u64;
     let mut last_frames_rendered: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
+    let mut last_covered: Option<u64> = None;
     // The host hid the video at the last tick.
     let mut was_hidden = false;
     let mut current = PreviewStatus::initial();
@@ -1712,6 +1719,7 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             // Retry preview while it can't open: "Opening preview…" again
             // until a new attempt fails.
             let rearmed = rearm.load(Ordering::Relaxed);
@@ -1742,6 +1750,7 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             let reason = if t.suspended {
                 SUSPENDED_REASON
             } else {
@@ -1766,6 +1775,7 @@ async fn watchdog(
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             was_hidden = true;
             continue;
         }
@@ -1785,13 +1795,20 @@ async fn watchdog(
             seen_rearm = rearmed;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             mode = Mode::FirstFrame {
                 started_at: Instant::now(),
                 ledger: Ledger::default(),
             };
         }
-        let presentation_advancing = t.presented_frame_id > 0
-            && last_presented.is_none_or(|last| t.presented_frame_id > last);
+        // Covered by the host's words, the presenter holds each frame without
+        // drawing it: the frames it holds still say the feed is healthy.
+        let covered_advancing = t.covered
+            && t.covered_frames > 0
+            && last_covered.is_none_or(|last| t.covered_frames > last);
+        let presentation_advancing = (t.presented_frame_id > 0
+            && last_presented.is_none_or(|last| t.presented_frame_id > last))
+            || covered_advancing;
         let ring_advancing = t.cpu_ring_open && presentation_advancing;
         let source_live = if t.cpu_ring_open {
             t.cpu_source_live
@@ -1811,6 +1828,7 @@ async fn watchdog(
         );
         last_frames_rendered = Some(t.frames_rendered);
         last_presented = Some(t.presented_frame_id);
+        last_covered = Some(t.covered_frames);
         let snapshot = Snapshot {
             elapsed_ms: 0,
             surface_live: t.surface_live,
@@ -2103,6 +2121,61 @@ mod tests {
         assert_eq!(request, Some(UiRequest::Kick));
         assert!(invalidated.load(Ordering::Relaxed));
         assert_eq!(status.borrow().phase, Phase::Presenting);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn frames_held_under_the_hosts_words_keep_the_watchdog_from_healing() {
+        // Linux hides the child under a failure card: its presenter holds each
+        // frame without drawing it, so `presented_frame_id` stands still.
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.presented_frame_id = 1;
+        initial.presented_scene_revision = Some(1);
+        initial.renderer_scene_revision = Some(1);
+        initial.metal_target_present = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let holding = tokio::spawn({
+            let telemetry = telemetry.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(TICK / 4).await;
+                    telemetry.lock().unwrap().covered_frames += 1;
+                }
+            }
+        });
+        let healed = |inbox: &mut tokio::sync::mpsc::UnboundedReceiver<FeedCommand>| {
+            std::iter::from_fn(|| inbox.try_recv().ok())
+                .any(|command| matches!(command, FeedCommand::Kick | FeedCommand::ResyncScene))
+        };
+
+        tokio::time::sleep(TICK * 2).await;
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+        telemetry.lock().unwrap().covered = true;
+        tokio::time::sleep(TICK * 5).await;
+        assert!(!healed(&mut inbox), "held frames are the feed's evidence");
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+
+        // Uncovered, the same held frames prove nothing on screen.
+        telemetry.lock().unwrap().covered = false;
+        tokio::time::sleep(TICK * 5).await;
+        assert!(healed(&mut inbox), "a frozen screen still heals");
+        holding.abort();
         task.abort();
     }
 
