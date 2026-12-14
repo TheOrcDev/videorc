@@ -258,6 +258,68 @@ pub fn strips(size: (f64, f64), scale: f64, width: f32, edges: Edges) -> Vec<Edg
         .collect()
 }
 
+/// The light's strength at one point (a pixel's centre), 0 to 1, for a
+/// presenter that draws pixels (plan 263 R8, Windows' layered windows): 0
+/// inside the rounded hole the band leaves, full from 40 % of the band in
+/// from the hole out to the screen edge, a straight ramp between. The hole
+/// is inset one band on each lit edge, its corners rounded with a radius of
+/// one band where both edges are lit, as [`band_layout`] draws it.
+pub fn band_coverage(point: (f64, f64), size: (f64, f64), band: f64, edges: Edges) -> f32 {
+    if band <= 0.0 {
+        return 0.0;
+    }
+    let (w, h) = size;
+    let left = if edges.left { band } else { f64::NEG_INFINITY };
+    let right = if edges.right { w - band } else { f64::INFINITY };
+    let top = if edges.top { band } else { f64::NEG_INFINITY };
+    let bottom = if edges.bottom {
+        h - band
+    } else {
+        f64::INFINITY
+    };
+    let (x, y) = point;
+    // A rounded corner of the hole, where both its edges are lit.
+    let corner = |lit: bool, cx: f64, cy: f64, inside: bool| -> Option<f64> {
+        (lit && inside).then(|| (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - band).max(0.0))
+    };
+    let distance = corner(
+        edges.top && edges.left,
+        left + band,
+        top + band,
+        x < left + band && y < top + band,
+    )
+    .or_else(|| {
+        corner(
+            edges.top && edges.right,
+            right - band,
+            top + band,
+            x > right - band && y < top + band,
+        )
+    })
+    .or_else(|| {
+        corner(
+            edges.bottom && edges.left,
+            left + band,
+            bottom - band,
+            x < left + band && y > bottom - band,
+        )
+    })
+    .or_else(|| {
+        corner(
+            edges.bottom && edges.right,
+            right - band,
+            bottom - band,
+            x > right - band && y > bottom - band,
+        )
+    })
+    .unwrap_or_else(|| {
+        let dx = (left - x).max(x - right).max(0.0);
+        let dy = (top - y).max(y - bottom).max(0.0);
+        (dx * dx + dy * dy).sqrt()
+    });
+    (distance / (band * (1.0 - FADE_START))).clamp(0.0, 1.0) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +458,39 @@ mod tests {
         );
         assert_eq!(sides.len(), 2);
         assert_eq!(sides[0].rect, Rect::new(0.0, 0.0, 54.0, 1080.0));
+    }
+
+    #[test]
+    fn coverage_is_clear_in_the_middle_and_full_at_a_lit_edge() {
+        let size = (1000.0, 600.0);
+        let band = 50.0;
+        assert_eq!(band_coverage((500.0, 300.0), size, band, Edges::ALL), 0.0);
+        assert_eq!(band_coverage((500.0, 0.5), size, band, Edges::ALL), 1.0);
+        assert_eq!(band_coverage((500.0, 30.0), size, band, Edges::ALL), 1.0);
+        // Half way down the 40 % ramp: 10 points into the hole's side.
+        let ramp = band_coverage((500.0, 40.0), size, band, Edges::ALL);
+        assert!((ramp - 0.5).abs() < 1e-6, "{ramp}");
+        assert_eq!(band_coverage((500.0, 50.0), size, band, Edges::ALL), 0.0);
+    }
+
+    #[test]
+    fn coverage_is_clear_along_an_unlit_edge_and_rounded_at_a_lit_corner() {
+        let size = (1000.0, 600.0);
+        let band = 50.0;
+        let top_only = Edges {
+            top: true,
+            left: false,
+            right: false,
+            bottom: false,
+        };
+        assert_eq!(band_coverage((500.0, 599.5), size, band, top_only), 0.0);
+        assert_eq!(band_coverage((0.5, 0.5), size, band, top_only), 1.0);
+        // The screen corner is full; just inside the hole's rounded corner
+        // the light still reaches (the corner is rounded, not square).
+        assert_eq!(band_coverage((0.5, 0.5), size, band, Edges::ALL), 1.0);
+        let inner = band_coverage((52.0, 52.0), size, band, Edges::ALL);
+        assert!(inner > 0.0, "{inner}");
+        assert_eq!(band_coverage((100.0, 100.0), size, band, Edges::ALL), 0.0);
     }
 
     #[test]

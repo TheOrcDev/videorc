@@ -21,6 +21,8 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod ui;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,7 +45,10 @@ use videorc_app_core::studio::remote_app::RingLightVerb;
 use videorc_app_core::studio::ui_local::UiLocal;
 
 /// The control's disabled reason where no presenter exists yet.
-#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    test
+))]
 pub const UNAVAILABLE_ELSEWHERE: &str = "The ring light isn't available on this system yet.";
 
 type AppStudio = Studio<BackendClient>;
@@ -201,6 +206,12 @@ pub trait Presenter {
     fn capture_source_id(&self, _display: &DisplayId) -> Option<String> {
         None
     }
+    /// Plan 263 R8: a platform that keeps the light out of every capture
+    /// itself (Windows' `WDA_EXCLUDEFROMCAPTURE`) says whether that held;
+    /// `None` where Videorc's own filter decides (macOS).
+    fn self_excluded(&self) -> Option<bool> {
+        None
+    }
     /// A line the popover shows under Screen when this platform can't keep
     /// the light out of a capture at all (Linux's portal has no exclusion).
     fn capture_note(&self) -> Option<&'static str> {
@@ -209,12 +220,18 @@ pub trait Presenter {
 }
 
 /// A platform without a presenter: the control is disabled with a reason.
-#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    test
+))]
 pub struct Unsupported {
     reason: String,
 }
 
-#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    test
+))]
 impl Unsupported {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -223,7 +240,10 @@ impl Unsupported {
     }
 }
 
-#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    test
+))]
 impl Presenter for Unsupported {
     fn unavailable_reason(&self) -> Option<String> {
         Some(self.reason.clone())
@@ -259,7 +279,12 @@ fn platform_presenter(cx: &mut App) -> Box<dyn Presenter> {
     {
         Box::new(linux::LinuxPresenter::new(cx))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cx;
+        Box::new(windows::WinPresenter::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = cx;
         Box::new(Unsupported::new(UNAVAILABLE_ELSEWHERE))
@@ -425,6 +450,13 @@ impl Core {
         };
         if !self.light.state().panel_shown() {
             return false;
+        }
+        if let Some(excluded) = self.presenter.self_excluded() {
+            return self.exclusion(if excluded {
+                Exclusion::Confirmed
+            } else {
+                Exclusion::Unconfirmed
+            });
         }
         let source = self.presenter.capture_source_id(&display);
         let exclusion = exclusion_from_capture(
