@@ -591,6 +591,76 @@ async fn a_dropped_request_leaves_no_pending_entry() {
     server.abort();
 }
 
+/// A backend that sends `backend.ready`, then `count` status events, then
+/// holds the connection open.
+async fn chatty_backend(count: usize) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let ready = json!({
+            "event": "backend.ready",
+            "payload": {"host": "127.0.0.1", "port": port, "token": TOKEN, "pid": 4242}
+        });
+        socket.send(Message::text(ready.to_string())).await.unwrap();
+        // After the client's own ready wait.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for n in 0..count {
+            let event = json!({"event": "compositor.status", "payload": {"n": n}});
+            socket.send(Message::text(event.to_string())).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(socket);
+    });
+    (port, server)
+}
+
+async fn connect_chatty(keep_initial_events: bool) -> (BackendSocket, tokio::task::JoinHandle<()>) {
+    let (port, server) = chatty_backend(100).await;
+    let credential = Credential {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TOKEN.to_string(),
+        verify: None,
+    };
+    let socket = BackendSocket::connect_with(
+        &credential,
+        SocketOptions {
+            keep_initial_events,
+            ..SocketOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Every event has been read off the wire.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    (socket, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_nobody_takes_initial_events_from_holds_none() {
+    // The preview's sockets subscribe and never take the initial events:
+    // the untaken receiver used to keep the newest 1024 events alive.
+    let (socket, server) = connect_chatty(false).await;
+    assert_eq!(socket.retained_events(), 0);
+    assert!(socket.take_initial_events().is_none());
+    socket.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_main_client_still_gets_its_initial_events() {
+    let (socket, server) = connect_chatty(true).await;
+    assert_eq!(socket.retained_events(), 100);
+    let mut initial = socket.take_initial_events().expect("kept for the taker");
+    let first = initial.try_recv().expect("the first status event");
+    assert_eq!(first.event, "compositor.status");
+    assert_eq!(first.payload["n"], 0);
+    socket.close().await;
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_says_closed_even_when_the_reader_never_saw_it() {
     let (port, server) = silent_backend().await;

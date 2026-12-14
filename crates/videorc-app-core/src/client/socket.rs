@@ -140,6 +140,12 @@ pub struct SocketOptions {
     pub timeouts: RequestTimeouts,
     /// Unreadable messages are logged here (`Logger::silent()` drops them).
     pub logger: Logger,
+    /// Keep every event since `backend.ready` for
+    /// [`BackendSocket::take_initial_events`]. Only a caller that takes them
+    /// (the app's main client) should: an untaken receiver keeps the newest
+    /// 1024 events alive for the socket's life (the preview's sockets held
+    /// a few MB of status events each that way).
+    pub keep_initial_events: bool,
 }
 
 impl Default for SocketOptions {
@@ -148,6 +154,7 @@ impl Default for SocketOptions {
             ready_timeout: Duration::from_secs(30),
             timeouts: RequestTimeouts::PerMethod,
             logger: Logger::silent(),
+            keep_initial_events: false,
         }
     }
 }
@@ -205,6 +212,7 @@ impl BackendSocket {
                 ready_timeout,
                 timeouts: RequestTimeouts::Uniform(request_timeout),
                 logger: Logger::silent(),
+                keep_initial_events: false,
             },
         )
         .await
@@ -216,6 +224,7 @@ impl BackendSocket {
             ready_timeout,
             timeouts,
             logger,
+            keep_initial_events,
         } = options;
         // S4.M1 follow-up: the token goes to the port only once the port
         // proves it is the backend (one round trip; a squatter gets nothing).
@@ -257,7 +266,7 @@ impl BackendSocket {
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (events, mut ready_rx) = broadcast::channel::<ServerEvent>(EVENT_CHANNEL_CAPACITY);
-        let initial_rx = events.subscribe();
+        let initial_rx = keep_initial_events.then(|| events.subscribe());
         let (closed_tx, closed) = watch::channel(None::<String>);
         let closed_tx = Arc::new(closed_tx);
         let (outgoing, mut outgoing_rx) = mpsc::channel::<Message>(OUTGOING_CHANNEL_CAPACITY);
@@ -313,7 +322,7 @@ impl BackendSocket {
             outgoing: Mutex::new(Some(outgoing)),
             pending,
             events,
-            initial_events: Mutex::new(Some(initial_rx)),
+            initial_events: Mutex::new(initial_rx),
             closed,
             closed_tx,
             reader,
@@ -572,6 +581,12 @@ impl BackendSocket {
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(id);
         }
+    }
+
+    /// How many events the socket still holds for a receiver (tests).
+    #[cfg(test)]
+    pub(crate) fn retained_events(&self) -> usize {
+        self.events.len()
     }
 
     /// How many requests wait for an answer (tests).

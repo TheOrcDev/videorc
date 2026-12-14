@@ -439,6 +439,8 @@ async fn connect(
             ready_timeout: config.ready_timeout,
             timeouts: RequestTimeouts::PerMethod,
             logger: config.logger.clone(),
+            // This client takes them (`take_initial_events` below).
+            keep_initial_events: true,
         },
     )
     .await?;
