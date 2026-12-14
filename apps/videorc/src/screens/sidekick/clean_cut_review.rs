@@ -1856,7 +1856,11 @@ fn ready_body(
 /// control inside it (a Condensed block row's keep/cut Button) already took
 /// focus for this press. GPUI runs that button's focus listener first, and it
 /// calls `prevent_default` so a parent leaves the focus alone: the same rule
-/// GPUI's own focusable div follows. No review open: nothing is focused.
+/// GPUI's own focusable div follows. Focusing the review prevents the default
+/// in turn: with the review scrolled down inside the page's scroll area, the
+/// lower transcript is outside `#clean-cut-review`'s hitbox, so the press
+/// would bubble on to the Shell's focusable root and take the keys back. No
+/// review open: nothing is focused.
 fn focus_review_on_transcript_press(
     review: Option<&FocusHandle>,
     window: &mut Window,
@@ -1867,6 +1871,7 @@ fn focus_review_on_transcript_press(
     }
     if let Some(review) = review {
         review.focus(window, cx);
+        window.prevent_default();
     }
 }
 
@@ -2744,13 +2749,23 @@ mod tests {
 
     /// The transcript area as `ready_body` builds it: a block row's keep/cut
     /// Button and a plain word inside the press-to-focus area.
+    /// Inside a focusable parent, as the Shell's root (`track_focus`) holds
+    /// the page: a press the review's hitbox doesn't cover (the review
+    /// scrolled down in the page) bubbles to it.
     struct Transcript {
+        root: FocusHandle,
         review: FocusHandle,
         block: FocusHandle,
     }
 
     impl Render for Transcript {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.root).child(self.transcript(cx))
+        }
+    }
+
+    impl Transcript {
+        fn transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .id("clean-cut-transcript")
                 .w(px(600.))
@@ -2791,42 +2806,52 @@ mod tests {
         window.run_until_parked();
     }
 
-    /// P1247 + review: a press on a word gives the keys to the review, but a
-    /// press on a block row's Button keeps them on that Button (it focused
-    /// itself and prevented the default), so Space or Enter right after it
-    /// still reaches the Button.
+    /// P1247 + review: a press on a word gives the keys to the review and the
+    /// focusable parent (the Shell's root) does not take them back; a press
+    /// on a block row's Button keeps them on that Button (it focused itself
+    /// and prevented the default), so Space or Enter right after it still
+    /// reaches the Button.
     #[gpui::test]
     fn a_transcript_press_focuses_the_review_unless_a_button_took_focus(cx: &mut TestAppContext) {
         cx.update(videorc_kit::init);
         let (view, window) = cx.add_window_view(|_, cx| Transcript {
+            root: cx.focus_handle(),
             review: cx.focus_handle(),
             block: cx.focus_handle(),
         });
         window.run_until_parked();
-        let (review, block) =
-            view.read_with(window, |view, _| (view.review.clone(), view.block.clone()));
+        let (root, review, block) = view.read_with(window, |view, _| {
+            (view.root.clone(), view.review.clone(), view.block.clone())
+        });
+        // (root, review, block)
         let focused = |window: &mut VisualTestContext| {
-            window.update(|window, _| (review.is_focused(window), block.is_focused(window)))
+            window.update(|window, _| {
+                (
+                    root.is_focused(window),
+                    review.is_focused(window),
+                    block.is_focused(window),
+                )
+            })
         };
 
         press(window, "word");
         assert_eq!(
             focused(window),
-            (true, false),
-            "a word press focuses the review"
+            (false, true, false),
+            "a word press focuses the review, and the root leaves it there"
         );
 
         press(window, "block");
         assert_eq!(
             focused(window),
-            (false, true),
+            (false, false, true),
             "the Button keeps its own focus"
         );
 
         press(window, "word");
         assert_eq!(
             focused(window),
-            (true, false),
+            (false, true, false),
             "a word press takes the keys back"
         );
     }
