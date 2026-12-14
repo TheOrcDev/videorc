@@ -697,6 +697,9 @@ pub struct ListRadioGroup {
     accessibility_label: SharedString,
     list: GroupedList,
     rows: Vec<ListRow>,
+    /// The group's appearance, given to every row at render, so a row added
+    /// after [`Self::appearance`] takes it too.
+    appearance: Option<Appearance>,
 }
 
 impl ListRadioGroup {
@@ -707,6 +710,7 @@ impl ListRadioGroup {
             accessibility_label: accessibility_label.into(),
             list: GroupedList::new(),
             rows: Vec::new(),
+            appearance: None,
         }
     }
 
@@ -725,11 +729,7 @@ impl ListRadioGroup {
     /// Draws in this appearance instead of the window's (the gallery).
     pub fn appearance(mut self, appearance: Appearance) -> Self {
         self.list = self.list.appearance(appearance);
-        self.rows = self
-            .rows
-            .into_iter()
-            .map(|row| row.appearance(appearance))
-            .collect();
+        self.appearance = Some(appearance);
         self
     }
 }
@@ -764,6 +764,9 @@ impl RenderOnce for ListRadioGroup {
         };
         let mut list = self.list;
         for (index, mut row) in self.rows.into_iter().enumerate() {
+            if let Some(appearance) = self.appearance {
+                row = row.appearance(appearance);
+            }
             row.radio_place = Some(RadioPlace {
                 position: index + 1,
                 size,
