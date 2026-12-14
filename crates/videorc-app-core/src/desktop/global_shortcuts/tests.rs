@@ -203,7 +203,9 @@ fn the_entries_put_scenes_first_then_hide_screen_the_actions_and_the_nine_positi
     assert_eq!(entries[0], entry("scene:abc", "Cmd+1"));
     assert_eq!(entries[1], entry("screen-hide-toggle", "Control+Alt+H"));
     assert_eq!(entries[2], entry("record-toggle", "Cmd+Shift+R"));
-    assert_eq!(entries.len(), 1 + 9 + 9);
+    assert_eq!(entries.len(), 1 + 9 + 9 + GPUI_ACTIONS.len());
+    // Plan 263 R5: the ring light's key, unset by default, comes last.
+    assert_eq!(entries.last(), Some(&(RING_LIGHT_TOGGLE.to_string(), None)));
     // Layout keys are migration input only: never registered.
     assert!(
         entries
@@ -395,7 +397,10 @@ fn the_scenes_rows_list_nine_positions_then_custom_keys() {
 
 #[test]
 fn the_action_rows_hide_system_audio_only_when_it_cannot_work() {
-    assert_eq!(global_shortcut_rows(true, false).len(), 9);
+    assert_eq!(
+        global_shortcut_rows(true, false).len(),
+        9 + GPUI_ACTIONS.len()
+    );
     assert!(!global_shortcut_rows(false, false).contains(&"system-audio-toggle"));
     assert!(global_shortcut_rows(false, true).contains(&"system-audio-toggle"));
 }
@@ -435,4 +440,28 @@ fn the_actions_labels_and_defaults_are_the_renderers() {
     ] {
         assert!(renderer.contains(line), "{line}");
     }
+}
+
+/// Plan 263 R5: the ring light's key is the GPUI app's own: an action, a
+/// stored field, a row and a label, never in Electron's tables.
+#[test]
+fn the_ring_light_toggle_is_a_gpui_action_unset_by_default() {
+    assert!(is_global_shortcut_action(RING_LIGHT_TOGGLE));
+    assert!(!FIXED_ACTIONS.contains(&RING_LIGHT_TOGGLE));
+    assert_eq!(
+        global_shortcut_label(RING_LIGHT_TOGGLE),
+        "Turn the ring light on or off"
+    );
+    assert_eq!(GlobalShortcutsConfig::default().ring_light_toggle, None);
+    let config: GlobalShortcutsConfig =
+        serde_json::from_value(json!({ "ringLightToggle": "Control+Alt+L" })).unwrap();
+    assert_eq!(config.ring_light_toggle.as_deref(), Some("Control+Alt+L"));
+    assert!(global_shortcut_entries(&config, Some("darwin")).contains(&(
+        RING_LIGHT_TOGGLE.to_string(),
+        Some("Control+Alt+L".to_string())
+    )));
+    assert_eq!(
+        global_shortcut_rows(false, false).last(),
+        Some(&RING_LIGHT_TOGGLE)
+    );
 }

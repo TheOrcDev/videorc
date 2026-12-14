@@ -8,6 +8,7 @@
 //! lights ([`displays`]) and the flash limiter ([`flash`]). The app's
 //! controller drives one platform presenter from it.
 
+pub mod auto_on;
 pub mod color;
 pub mod displays;
 pub mod flash;
@@ -15,6 +16,7 @@ pub mod geometry;
 pub mod settings;
 pub mod state;
 
+pub use auto_on::{AutoOn, AutoOnStep};
 pub use color::{Warmth, kelvin_to_srgb, warmth_word};
 pub use displays::{DisplayId, ScreenInfo, Target, target_display};
 pub use flash::FlashLimiter;

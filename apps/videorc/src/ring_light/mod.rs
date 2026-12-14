@@ -30,10 +30,11 @@ use serde_json::{Map, Value, json};
 use videorc_app_core::BackendClient;
 use videorc_app_core::Studio;
 use videorc_app_core::desktop::capture_protection::WindowRole;
+use videorc_app_core::desktop::capture_state::MainCaptureState;
 use videorc_app_core::ring_light::settings::UI_LOCAL_KEY;
 use videorc_app_core::ring_light::{
-    DisplayId, Edge, Edges, Exclusion, FADE, Look, RingLight, RingLightSettings, RingLightState,
-    ScreenInfo, Target, target_display,
+    AutoOn, AutoOnStep, DisplayId, Edge, Edges, Exclusion, FADE, Look, RingLight,
+    RingLightSettings, RingLightState, ScreenInfo, Target, target_display,
 };
 use videorc_app_core::studio::ui_local::UiLocal;
 
@@ -560,6 +561,8 @@ impl Core {
 /// The GPUI entity around [`Core`].
 pub struct RingLightController {
     core: Core,
+    /// Plan 263 R5: "Turn on when I record or go live".
+    auto_on: AutoOn,
     /// ⌘K's "Ring light settings": the Studio's control opens its popover.
     settings_requested: bool,
     local_dir: PathBuf,
@@ -603,6 +606,7 @@ impl RingLightController {
         let _ = &cx;
         Self {
             core,
+            auto_on: AutoOn::default(),
             settings_requested: false,
             local_dir,
             arming: None,
@@ -614,6 +618,22 @@ impl RingLightController {
 
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    /// Plan 263 R5: the session's state, for auto-on.
+    pub fn capture_state_changed(&mut self, state: MainCaptureState, cx: &mut Context<Self>) {
+        let enabled = self.core.settings().auto_on_session;
+        let on = self.core.state().is_on();
+        match self.auto_on.observe(state, enabled, on) {
+            Some(AutoOnStep::TurnOn) => {
+                self.set_on(true, cx);
+                if !self.core.state().is_on() {
+                    self.auto_on.turn_on_refused();
+                }
+            }
+            Some(AutoOnStep::TurnOff) => self.set_on(false, cx),
+            None => {}
+        }
     }
 
     /// ⌘K's "Ring light settings".
@@ -831,6 +851,54 @@ pub fn studio_control(cx: &App) -> Option<Entity<ui::RingLightPanel>> {
 pub fn status_chip(cx: &App) -> Option<Entity<ui::RingLightPanel>> {
     cx.try_global::<RingLightGlobal>()
         .map(|g| g.panels.status_bar.clone())
+}
+
+/// Plan 263 R5: the global shortcut's presses, from the core's runtime
+/// (where `StudioActions` runs) to GPUI's.
+static SHORTCUT_TOGGLES: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<()>> =
+    std::sync::OnceLock::new();
+
+/// The global shortcut fired: one toggle, through the flash limiter.
+/// False before the ring light is installed.
+pub fn request_toggle() -> bool {
+    SHORTCUT_TOGGLES
+        .get()
+        .is_some_and(|toggles| toggles.send(()).is_ok())
+}
+
+/// Hands the shortcut's presses and the session's state to the controller.
+pub fn follow_shortcut_and_session(
+    controller: &Entity<RingLightController>,
+    mut capture: tokio::sync::watch::Receiver<MainCaptureState>,
+    cx: &mut App,
+) {
+    let (toggles, mut presses) = tokio::sync::mpsc::unbounded_channel();
+    let _ = SHORTCUT_TOGGLES.set(toggles);
+    let pressed = controller.downgrade();
+    cx.spawn(async move |cx| {
+        while presses.recv().await.is_some() {
+            if pressed.update(cx, |this, cx| this.toggle(cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    let session = controller.downgrade();
+    cx.spawn(async move |cx| {
+        loop {
+            let state = *capture.borrow_and_update();
+            if session
+                .update(cx, |this, cx| this.capture_state_changed(state, cx))
+                .is_err()
+            {
+                break;
+            }
+            if capture.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// ⌘K: on or off through the toggle's path.

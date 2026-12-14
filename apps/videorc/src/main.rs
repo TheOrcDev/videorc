@@ -515,6 +515,8 @@ fn main() -> Result<()> {
     // core from the command line, the Apple Event and a second launch.
     let capture_state = capture::follow(runtime.handle(), capture_events);
     let sleep_guard = sleep::follow(runtime.handle(), capture_state.clone(), logger.clone());
+    // Plan 263 R5: the ring light's auto-on follows the session too.
+    let ring_light_capture = capture_state.clone();
     let permissions = Permissions::install(
         runtime.handle(),
         supervisor.restarter(),
@@ -793,6 +795,7 @@ fn main() -> Result<()> {
         // while the main window is open (`ExitGuard::close_main`, quit).
         let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
         ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
+        ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
