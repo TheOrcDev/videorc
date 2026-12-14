@@ -603,10 +603,13 @@ impl Preview {
             self.apply_windows_visibility();
             return;
         }
+        // A failure or a permission wait in the docked slot hides the child
+        // too, so its words show over any buffer it still holds.
         let covered = self
             .native
             .as_ref()
-            .is_some_and(|native| native.cover.is_covered());
+            .is_some_and(|native| native.cover.is_covered())
+            || (self.mode == WindowMode::Docked && self.words_beat_picture());
         let visible = child_visible(
             self.closed,
             self.mode == WindowMode::Floating,
@@ -816,6 +819,9 @@ impl Preview {
             UiRequest::Status(status) => {
                 if self.phase != status.phase {
                     self.phase = status.phase;
+                    // A failed start hides the docked child, and a retry's
+                    // new phase shows it again.
+                    self.apply_linux_visibility();
                     cx.notify();
                 }
             }

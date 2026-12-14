@@ -45,7 +45,9 @@ const SLOT_KEEPS_ASPECT = {
   run: async ({ command }) => {
     const state = await command('preview-window-state', {})
     const { slot, canvas } = state
-    if (state.mode !== 'docked' || state.dockedShown !== true || !slot || !canvas) {
+    // A collapsed slot (or canvas) has no aspect: 0 / 0 is NaN, which no comparison below would catch.
+    const sized = (box) => box?.width > 0 && box?.height > 0
+    if (state.mode !== 'docked' || state.dockedShown !== true || !sized(slot) || !sized(canvas)) {
       throw new Error(
         `P134: no docked slot on screen (${JSON.stringify({ mode: state.mode, slot, canvas })})`
       )
@@ -244,6 +246,9 @@ export const ROWS = [
   control('P131', '"Close Preview"', FLOATING, '^Close Preview$', 'button'),
   control('P132', '"Keep on top of other apps"', FLOATING, '^Keep on top of other apps$', 'switch'),
   control('P139', '"Pop out"', DOCKED, '^Pop out$', 'button'),
+  // P134's own line: the state fails (and with it this line) when the slot is off screen, collapsed or not at the
+  // canvas's aspect.
+  control('P134', 'The docked slot keeps the canvas aspect', ['ps-slot'], '^Pop out$', 'button'),
   control('P140', '"Close"', DOCKED, '^Close$', 'button'),
   text(
     'P147',
@@ -289,6 +294,16 @@ export const ROWS = [
     'P133',
     '"Open Windows Settings…" (camera refused)',
     ['ps-permission-fix'],
+    '^Open (Windows|System) Settings…$',
+    'button',
+    { platforms: GRANT_PLATFORMS }
+  ),
+  // Its own line, not a second state of the one above (a line takes the first state that passes): the state fails
+  // when the button opens anything but the camera's settings page.
+  control(
+    'P133',
+    'It opens the camera settings page',
+    ['ps-permission-fix-opens'],
     '^Open (Windows|System) Settings…$',
     'button',
     { platforms: GRANT_PLATFORMS }

@@ -702,6 +702,28 @@ impl Preview {
         }
     }
 
+    /// The stage's words that its picture must not cover: a failed start
+    /// (`Fallback`: Windows still holds a frame from before a disconnect,
+    /// and Linux's child its last buffer) or a source waiting for its grant,
+    /// which no held frame answers; and in a debug build a parity seed's
+    /// words, which the running picture would otherwise hide from the
+    /// proof. Opening and healing words stay under the picture, so a held
+    /// frame shows while the preview comes back.
+    #[cfg(not(target_os = "macos"))]
+    fn words_beat_picture(&self) -> bool {
+        self.docked_words().is_some()
+            && (self.phase() == Phase::Fallback
+                || self.permission_words().is_some()
+                || parity_seed() != ParitySeed::default())
+    }
+
+    /// A parity seed changed what the stage reads: Linux's child above the
+    /// slot hides or shows again by it (Windows' image follows the draw).
+    pub fn parity_seed_changed(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.apply_linux_visibility();
+    }
+
     /// What the Preview window says over its video while no frame shows
     /// there (opening, failed or stalled), or nothing.
     pub(crate) fn floating_words(&self) -> Option<PreviewWords> {
@@ -1340,22 +1362,19 @@ impl Preview {
                 .size_full(),
             );
         }
-        let words = preview.docked_words();
-        // A parity seed that holds the stage's words keeps them in view: the
-        // running element's picture would otherwise cover them (debug only;
-        // a release build has no seed).
         #[cfg(not(target_os = "macos"))]
-        let seed_shows_words = words.is_some() && parity_seed() != ParitySeed::default();
-        if let Some(words) = words {
+        let words_beat_picture = preview.words_beat_picture();
+        if let Some(words) = preview.docked_words() {
             slot = slot.child(words_card(words));
         }
         // Windows, and Linux's CPU route: the image over the words, so they
-        // show only while no frame does (as Linux's child above them). GPUI
-        // draws dialogs over it and its scroll view clips it.
+        // show only while no frame does (as Linux's child above them), but
+        // never over a failure or a permission wait (`words_beat_picture`).
+        // GPUI draws dialogs over it and its scroll view clips it.
         #[cfg(not(target_os = "macos"))]
         if preview.mode == WindowMode::Docked
             && !preview.closed
-            && !seed_shows_words
+            && !words_beat_picture
             && let Some(native) = preview.cpu_native()
         {
             slot = slot.child(native.image.clone());

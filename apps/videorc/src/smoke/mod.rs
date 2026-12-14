@@ -972,7 +972,10 @@ fn preview_parity_seed(
         native,
         permission,
     });
-    preview.update(cx, |_, cx| cx.notify());
+    preview.update(cx, |preview, cx| {
+        preview.parity_seed_changed();
+        cx.notify();
+    });
     cx.refresh_windows();
     Ok(preview.read(cx).smoke_state())
 }
