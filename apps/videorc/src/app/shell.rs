@@ -2500,8 +2500,12 @@ impl Shell {
             self.images.update(cx, |images, cx| {
                 images.set_active(page == PageId::Assets, cx)
             });
-            // The window's title follows in the frame that draws the page
-            // (`render`), where it is set only when the page changed.
+            // Set the window title immediately when the page changes, before
+            // the next frame's `a11y.begin_frame` stamps the root window label
+            // (setting it only inside `render` left the accessibility tree one
+            // frame stale after a page switch).
+            window.set_window_title(&nav::window_title(page));
+            self.titled = Some(page);
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
             self.sync_docked_preview(cx);
