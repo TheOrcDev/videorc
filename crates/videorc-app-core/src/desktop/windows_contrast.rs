@@ -66,8 +66,8 @@ impl<T: PartialEq + Clone> ContrastFollower<T> {
 /// `GetSysColor`'s indexes for the colours a contrast theme sets, in the
 /// order of the kit's `SystemColors`: `COLOR_WINDOW`, `COLOR_WINDOWTEXT`,
 /// `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_HOTLIGHT`,
-/// `COLOR_GRAYTEXT`, `COLOR_BTNFACE`, `COLOR_BTNTEXT`.
-pub const SYSTEM_COLOR_INDEXES: [i32; 8] = [5, 8, 13, 14, 26, 17, 15, 18];
+/// `COLOR_BTNFACE`, `COLOR_BTNTEXT`.
+pub const SYSTEM_COLOR_INDEXES: [i32; 7] = [5, 8, 13, 14, 26, 15, 18];
 
 /// A `COLORREF` (`0x00BBGGRR`) as the kit's `0xRRGGBBAA`, opaque.
 pub fn colorref_rgba(colorref: u32) -> u32 {

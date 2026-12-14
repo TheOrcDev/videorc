@@ -4,7 +4,10 @@
 use std::{
     cell::RefCell,
     panic::Location,
-    sync::{Mutex, RwLock},
+    sync::{
+        Mutex,
+        atomic::{AtomicPtr, Ordering},
+    },
 };
 
 use gpui::{
@@ -54,7 +57,6 @@ pub struct SystemColors {
     pub highlight: Color,
     pub highlight_text: Color,
     pub hotlight: Color,
-    pub gray_text: Color,
     pub button_face: Color,
     pub button_text: Color,
 }
@@ -62,8 +64,10 @@ pub struct SystemColors {
 /// The forced palette every Increase Contrast appearance draws while a
 /// platform contrast theme is on (Windows' Night sky, Desert…), or `None`.
 /// Process-wide, as the OS setting is; the app keeps it current
-/// ([`set_forced_colors`]) and refreshes its windows.
-static FORCED: RwLock<Option<&'static Theme>> = RwLock::new(None);
+/// ([`set_forced_colors`]) and refreshes its windows. An atomic pointer, so
+/// a render's read takes no lock; null for none, else a theme leaked into
+/// [`FORCED_THEMES`], which is never freed.
+static FORCED: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
 
 /// One leaked theme per palette ever shown: a contrast theme switch is rare,
 /// and a palette shown again reuses its theme.
@@ -84,19 +88,18 @@ pub fn set_forced_colors(colors: Option<SystemColors>) -> bool {
         themes.push((colors, theme));
         theme
     });
-    let mut forced = FORCED
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let changed = forced.map(std::ptr::from_ref) != next.map(std::ptr::from_ref);
-    *forced = next;
-    changed
+    let next = next.map_or(std::ptr::null_mut(), |theme| {
+        std::ptr::from_ref(theme).cast_mut()
+    });
+    FORCED.swap(next, Ordering::AcqRel) != next
 }
 
 /// The forced palette in use, if any.
 pub fn forced_colors() -> Option<&'static Theme> {
-    *FORCED
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let forced = FORCED.load(Ordering::Acquire);
+    // SAFETY: `FORCED` holds null or a `&'static Theme` from
+    // `set_forced_colors`, leaked and never freed or written through.
+    unsafe { forced.cast_const().as_ref() }
 }
 
 /// Whether `theme` is the forced palette in use: a control told only by its
@@ -296,15 +299,10 @@ pub fn resolve(given: Option<Appearance>, window: &Window, cx: &App) -> &'static
 
 /// Whether `theme` is one of the dark columns (dark, or dark with
 /// Increase Contrast): the stylesheet's `dark:` variants.
+/// The stock columns' grounds are #070707 and #FAFAFA, and a forced
+/// palette's is its `Window`, so one read of the ground answers for all:
+/// dark when it is (Night sky, Aquatic, Dusk).
 pub fn is_dark(theme: &Theme) -> bool {
-    use crate::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
-    if [&LIGHT, &LIGHT_INCREASE_CONTRAST].contains(&theme) {
-        return false;
-    }
-    if [&DARK, &DARK_INCREASE_CONTRAST].contains(&theme) {
-        return true;
-    }
-    // A forced palette: dark when its ground is (Night sky, Aquatic).
     luminance(theme.background) < 0.5
 }
 
@@ -581,7 +579,6 @@ mod tests {
         highlight: 0xd6b4fdff,
         highlight_text: 0x2b2b2bff,
         hotlight: 0x75e9fcff,
-        gray_text: 0xa6a6a6ff,
         button_face: 0x000000ff,
         button_text: 0xffee32ff,
     };
@@ -591,10 +588,36 @@ mod tests {
         highlight: 0x903909ff,
         highlight_text: 0xfff5e3ff,
         hotlight: 0x1c5e75ff,
-        gray_text: 0x676767ff,
         button_face: 0xfffaefff,
         button_text: 0x202020ff,
     };
+    /// Windows' `hcblack.theme`.
+    const AQUATIC: SystemColors = SystemColors {
+        window: 0x202020ff,
+        window_text: 0xffffffff,
+        highlight: 0x8ee3f0ff,
+        highlight_text: 0x263b50ff,
+        hotlight: 0x75e9fcff,
+        button_face: 0x202020ff,
+        button_text: 0xffffffff,
+    };
+    /// Windows' `hc1.theme`.
+    const DUSK: SystemColors = SystemColors {
+        window: 0x2d3236ff,
+        window_text: 0xffffffff,
+        highlight: 0xa1bfdeff,
+        highlight_text: 0x212d3bff,
+        hotlight: 0x70ebdeff,
+        button_face: 0x2d3236ff,
+        button_text: 0xb6f6f0ff,
+    };
+    /// Windows 11's four contrast themes, as their `.theme` files set them.
+    const PALETTES: [SystemColors; 4] = [NIGHT_SKY, DESERT, AQUATIC, DUSK];
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
 
     #[test]
     fn a_forced_palette_paints_in_the_system_colours() {
@@ -638,11 +661,7 @@ mod tests {
 
     #[test]
     fn a_hovered_or_chosen_row_still_reads_in_every_palette() {
-        let contrast = |a: Color, b: Color| {
-            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
-            a.max(b) / a.min(b)
-        };
-        for colors in [NIGHT_SKY, DESERT] {
+        for colors in PALETTES {
             let t = forced_theme(&colors);
             for (ground, ink) in [
                 (t.accent, t.foreground),
@@ -659,10 +678,6 @@ mod tests {
 
     #[test]
     fn record_chat_rows_and_channel_toggles_read_in_every_palette() {
-        let contrast = |a: Color, b: Color| {
-            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
-            a.max(b) / a.min(b)
-        };
         // A fill laid at `alpha` over the window, as `ChannelToggle` does.
         let over = |fill: Color, ground: Color, alpha: f32| -> Color {
             let channel = |c: Color, shift: u32| ((c >> shift) & 0xff) as f32;
@@ -672,7 +687,7 @@ mod tests {
             };
             (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xff
         };
-        for colors in [NIGHT_SKY, DESERT] {
+        for colors in PALETTES {
             let t = forced_theme(&colors);
             for (ground, ink, what) in [
                 (t.chrome_led_off_flat, t.live_foreground, "Record"),
@@ -689,6 +704,11 @@ mod tests {
                     t.channel_solo_foreground,
                     "Solo on",
                 ),
+                (
+                    over(t.channel_monitor, t.background, 0.15),
+                    t.channel_monitor_foreground,
+                    "Monitor on",
+                ),
             ] {
                 assert!(
                     contrast(ground, ink) >= 4.5,
@@ -697,6 +717,29 @@ mod tests {
             }
             // Record off is told from the window it sits on.
             assert!(contrast(t.chrome_led_off_flat, t.background) >= 3.0);
+        }
+    }
+
+    /// What draws the metal (`ButtonFace`) is the window's own colour under
+    /// every contrast theme, so a part told only by its metal takes another
+    /// colour there: Progress's and a slider's fill `Highlight`, a Default
+    /// button's and a Chrome badge's edge `ButtonText`. Each is told from the
+    /// window (WCAG's 3:1 for a control's parts).
+    #[test]
+    fn metal_parts_are_told_from_the_window_in_every_palette() {
+        for colors in PALETTES {
+            let t = forced_theme(&colors);
+            assert_eq!(t.chrome_fill_flat, t.background, "the metal vanishes");
+            for (part, what) in [
+                (t.primary, "a Progress or slider fill"),
+                (t.secondary_foreground, "a Default button's or badge's edge"),
+            ] {
+                assert!(
+                    contrast(part, t.background) >= 3.0,
+                    "{what}: {part:08x} on {:08x}",
+                    t.background
+                );
+            }
         }
     }
 
@@ -734,6 +777,8 @@ mod tests {
     #[test]
     fn a_forced_palette_is_dark_when_its_ground_is() {
         assert!(is_dark(&forced_theme(&NIGHT_SKY)));
+        assert!(is_dark(&forced_theme(&AQUATIC)));
+        assert!(is_dark(&forced_theme(&DUSK)));
         assert!(!is_dark(&forced_theme(&DESERT)));
         assert!(is_dark(&DARK));
         assert!(is_dark(&crate::tokens::DARK_INCREASE_CONTRAST));

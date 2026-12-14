@@ -8,16 +8,16 @@
 //! such as `WM_SETTINGCHANGE` reach only top-level windows. On each setting
 //! or colour change it reads `SPI_GETHIGHCONTRAST` again
 //! ([`super::high_contrast_on`]) with the theme's system colours
-//! ([`super::contrast_colors`]), and sends the contrast when either changed
+//! ([`super::system_colors`]), and sends both together when either changed
 //! (`videorc_app_core::desktop::windows_contrast`), so a switch from one
-//! contrast theme to another is sent too. `app::contrast` applies it on the
-//! main thread, under any forced look, with the colours the listener saw
-//! ([`observed_colors`]), never a later read of its own: a palette that
-//! changed and changed back before the listener saw it would otherwise stay
-//! in the app.
+//! contrast theme to another is sent too. `app::contrast` applies the reading
+//! as sent, on the main thread, under any forced look, and never reads the
+//! colours again itself: a palette that changed and changed back before the
+//! listener saw it would otherwise stay in the app, and a quick on and off
+//! could pair one reading's contrast with another's colours.
 
 use std::cell::RefCell;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::desktop::windows_contrast::{
@@ -32,55 +32,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::wide;
 
-/// What the listener follows: the contrast and, while it is on, its colours.
-type Reading = (bool, Option<videorc_kit::theme::SystemColors>);
+/// What the listener follows and sends: the contrast and, while it is on,
+/// its colours.
+type Reading = crate::platform::ContrastReading;
 
-/// The contrast and its colours now.
-fn read() -> Reading {
-    (super::high_contrast_on(), super::contrast_colors())
+/// The contrast and, while it is on, its colours now: the flag read once,
+/// so the colours always belong to the contrast they are sent with.
+pub fn read() -> Reading {
+    let on = super::high_contrast_on();
+    (on, on.then(super::system_colors))
 }
 
 /// The listener window's class.
 const CLASS_NAME: &str = "VideorcContrastListener";
 
-/// The colours in the reading the listener last passed on, set before each
-/// send: the app's last update always comes after the last change here.
-static OBSERVED: Observed = Mutex::new(None);
-
-/// A reading's colours, once one was passed on.
-type Observed = Mutex<Option<Option<videorc_kit::theme::SystemColors>>>;
-
-/// The contrast theme's colours as the listener last saw them, or `None`
-/// before it has seen any (then read them now).
-pub fn observed_colors() -> Option<Option<videorc_kit::theme::SystemColors>> {
-    observed_in(&OBSERVED)
-}
-
-fn observed_in(slot: &Observed) -> Option<Option<videorc_kit::theme::SystemColors>> {
-    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Records a reading to pass on in `slot`, then hands back its contrast to
-/// send.
-fn record_in(slot: &Observed, (on, colors): Reading) -> bool {
-    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(colors);
-    on
-}
-
-fn record(reading: Reading) -> bool {
-    record_in(&OBSERVED, reading)
-}
-
 thread_local! {
     /// The listener thread's sender and the last value it sent.
-    static LISTENER: RefCell<Option<(UnboundedSender<bool>, ContrastFollower<Reading>)>> =
+    static LISTENER: RefCell<Option<(UnboundedSender<Reading>, ContrastFollower<Reading>)>> =
         const { RefCell::new(None) };
 }
 
 /// Starts sending the contrast theme's state on `sender`: its value now,
 /// then each change. False when the listener could not start (the value at
 /// start still comes from `platform::increase_contrast_now`).
-pub fn watch(sender: UnboundedSender<bool>) -> bool {
+pub fn watch(sender: UnboundedSender<Reading>) -> bool {
     let (started, ready) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("videorc-contrast".into())
@@ -94,14 +69,14 @@ pub fn watch(sender: UnboundedSender<bool>) -> bool {
 
 /// The listener thread: the window, the first value, then the message loop
 /// until the app no longer listens.
-fn listen(sender: UnboundedSender<bool>, started: std::sync::mpsc::Sender<bool>) {
+fn listen(sender: UnboundedSender<Reading>, started: std::sync::mpsc::Sender<bool>) {
     let Some(window) = create_window() else {
         let _ = started.send(false);
         return;
     };
     let mut follower = ContrastFollower::default();
     if let Some(reading) = follower.observe(read()) {
-        let _ = sender.send(record(reading));
+        let _ = sender.send(reading);
     }
     LISTENER.with(|listener| *listener.borrow_mut() = Some((sender, follower)));
     let _ = started.send(true);
@@ -205,7 +180,7 @@ unsafe extern "system" fn window_procedure(
             let gone = sender.is_closed()
                 || follower
                     .observe(read())
-                    .is_some_and(|reading| sender.send(record(reading)).is_err());
+                    .is_some_and(|reading| sender.send(reading).is_err());
             if gone {
                 // SAFETY: called on this thread, which owns the loop.
                 unsafe { PostQuitMessage(0) };
@@ -219,48 +194,14 @@ unsafe extern "system" fn window_procedure(
 #[cfg(test)]
 mod tests {
     use videorc_app_core::desktop::windows_contrast;
-
-    /// What the app applies is the reading the listener sent last, not a
-    /// read of its own: a palette sent and then changed back is sent again.
-    #[test]
-    fn the_app_takes_the_colours_the_listener_sent() {
-        use videorc_app_core::desktop::windows_contrast::ContrastFollower;
-        use videorc_kit::theme::SystemColors;
-        let a = SystemColors {
-            window: 0x000000ff,
-            window_text: 0xffffffff,
-            highlight: 0xd6b4fdff,
-            highlight_text: 0x2b2b2bff,
-            hotlight: 0x75e9fcff,
-            gray_text: 0xa6a6a6ff,
-            button_face: 0x000000ff,
-            button_text: 0xffffffff,
-        };
-        let b = SystemColors {
-            window: 0xfffaefff,
-            ..a
-        };
-        // A slot of its own: another test here starts the real listener.
-        let slot = std::sync::Mutex::new(None);
-        assert_eq!(super::observed_in(&slot), None);
-        let mut follower = ContrastFollower::default();
-        let mut sent = Vec::new();
-        for reading in [(true, Some(a)), (true, Some(b)), (true, Some(a))] {
-            if let Some(reading) = follower.observe(reading) {
-                sent.push(super::record_in(&slot, reading));
-            }
-        }
-        assert_eq!(sent, [true, true, true]);
-        assert_eq!(super::observed_in(&slot), Some(Some(a)));
-    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE};
 
     /// app-core names the system colours by index; they are Windows' own.
     #[test]
     fn the_colour_indexes_are_windows_own() {
         use windows_sys::Win32::Graphics::Gdi::{
-            COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-            COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+            COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
+            COLOR_WINDOW, COLOR_WINDOWTEXT,
         };
         let windows = [
             COLOR_WINDOW,
@@ -268,7 +209,6 @@ mod tests {
             COLOR_HIGHLIGHT,
             COLOR_HIGHLIGHTTEXT,
             COLOR_HOTLIGHT,
-            COLOR_GRAYTEXT,
             COLOR_BTNFACE,
             COLOR_BTNTEXT,
         ];
@@ -329,7 +269,7 @@ mod tests {
         let (second, mut second_values) = tokio::sync::mpsc::unbounded_channel();
         assert!(super::watch(first), "the first listener");
         assert!(super::watch(second), "the second listener");
-        let now = super::super::high_contrast_on();
+        let now = super::read();
         assert_eq!(first_values.try_recv(), Ok(now));
         assert_eq!(second_values.try_recv(), Ok(now));
     }

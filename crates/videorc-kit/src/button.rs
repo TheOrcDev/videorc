@@ -483,7 +483,14 @@ impl RenderOnce for Button {
                         .child(content)
                 } else {
                     let lit_glow = self.variant == ButtonVariant::Record && self.lit;
+                    // Under a contrast theme Default's metal is `ButtonFace`,
+                    // the window's own colour, with no shadow: its edge is
+                    // `ButtonText`, as Windows draws a button. Record and Go
+                    // Live are filled and need none.
+                    let edge = (self.variant == ButtonVariant::Default && is_forced(t))
+                        .then_some(t.secondary_foreground);
                     button
+                        .when_some(edge, |button, edge| button.border_color(hsla(edge)))
                         .bg(hsla(metal.flat))
                         .shadow(chrome::shadows(metal.shadow))
                         .active(|style| style.shadow(chrome::shadows(t.chrome_pressed_shadow)))
