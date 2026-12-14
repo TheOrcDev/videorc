@@ -112,6 +112,69 @@ fn warning(title: &'static str) -> NoticeCommand {
 // The watchdog's cards
 // ---------------------------------------------------------------------------
 
+/// Replaces `M:SS` / `H:MM:SS` live clocks inside a watchdog card's text so
+/// clock-only ticks can be told apart from real wording or state changes.
+fn strip_watchdog_clock(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 2 < bytes.len()
+                && bytes[i] == b':'
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+            {
+                i += 3;
+                if i + 2 < bytes.len()
+                    && bytes[i] == b':'
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2].is_ascii_digit()
+                {
+                    i += 3;
+                }
+                if i == bytes.len() || !bytes[i].is_ascii_digit() {
+                    out.push_str("<clock>");
+                    continue;
+                }
+            }
+            out.push_str(&text[start..i]);
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// True when two non-empty card lists describe the exact same open alerts and
+/// differ only in their live clock digits (`0:26` -> `0:27`). While the
+/// session clock is already ticking once a second, those updates ride on the
+/// session clock's redraw instead of adding a second out-of-phase whole-window
+/// redraw every second (plan 261 S1).
+fn cards_differ_only_by_clock(before: &[WatchdogCardView], after: &[WatchdogCardView]) -> bool {
+    if before.is_empty() || before.len() != after.len() {
+        return false;
+    }
+    before.iter().zip(after.iter()).all(|(a, b)| {
+        a.id == b.id
+            && a.check == b.check
+            && a.tone == b.tone
+            && a.source_line == b.source_line
+            && a.primary_fix == b.primary_fix
+            && a.more_fixes == b.more_fixes
+            && a.quiet == b.quiet
+            && a.snooze == b.snooze
+            && strip_watchdog_clock(&a.title) == strip_watchdog_clock(&b.title)
+            && strip_watchdog_clock(&a.detail) == strip_watchdog_clock(&b.detail)
+    })
+}
+
 /// The alerts as listed (a fix reads its alert's target) and the cards
 /// they make.
 fn cards_of(
@@ -138,7 +201,8 @@ impl EventEmitter<StudioRequest> for WatchdogCards {}
 
 impl WatchdogCards {
     /// Follows the watchdog's list and the snapshot (the silence notice);
-    /// it redraws only when the cards change.
+    /// it redraws immediately on any structural change and coalesces
+    /// clock-only ticks onto the active 1 Hz session clock.
     pub fn new(
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
@@ -156,13 +220,24 @@ impl WatchdogCards {
                 if !open {
                     break;
                 }
-                let (alerts, cards) =
-                    cards_of(&watchdog.borrow_and_update(), &snapshot.borrow_and_update());
+                let (alerts, cards, clock_ticking) = {
+                    let snap = snapshot.borrow_and_update();
+                    let (alerts, cards) = cards_of(&watchdog.borrow_and_update(), &snap);
+                    let clock_ticking = videorc_app_core::studio::transport::session_status_pulses(
+                        &snap.session,
+                        &snap.connection,
+                    );
+                    (alerts, cards, clock_ticking)
+                };
                 let alive = this.update(cx, |section, cx| {
                     if section.cards != cards || section.alerts != alerts {
+                        let notify =
+                            !clock_ticking || !cards_differ_only_by_clock(&section.cards, &cards);
                         section.alerts = alerts;
                         section.cards = cards;
-                        cx.notify();
+                        if notify {
+                            cx.notify();
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -725,5 +800,46 @@ mod tests {
         ] {
             assert_eq!(fix_page(&action), None, "{action:?}");
         }
+    }
+
+    #[test]
+    fn clock_only_watchdog_card_ticks_are_recognized_without_hiding_real_changes() {
+        let card = |title: &str, detail: &str, tone: CardTone| WatchdogCardView {
+            id: "a1".into(),
+            check: "mic-muted".into(),
+            tone,
+            title: title.into(),
+            detail: detail.into(),
+            source_line: None,
+            primary_fix: None,
+            more_fixes: Vec::new(),
+            quiet: None,
+            snooze: None,
+        };
+        let t26 = vec![card(
+            "YouTube has been down for 0:26",
+            "Muted for 0:26. Viewers hear no voice.",
+            CardTone::Warning,
+        )];
+        let t27 = vec![card(
+            "YouTube has been down for 0:27",
+            "Muted for 0:27. Viewers hear no voice.",
+            CardTone::Warning,
+        )];
+        let t1h = vec![card(
+            "YouTube has been down for 1:00:01",
+            "Muted for 1:00:01. Viewers hear no voice.",
+            CardTone::Warning,
+        )];
+        let escalated = vec![card(
+            "YouTube has been down for 0:27",
+            "Muted for 0:27. Viewers hear no voice.",
+            CardTone::Destructive,
+        )];
+        assert!(cards_differ_only_by_clock(&t26, &t27));
+        assert!(cards_differ_only_by_clock(&t26, &t1h));
+        assert!(!cards_differ_only_by_clock(&t26, &escalated));
+        assert!(!cards_differ_only_by_clock(&[], &t26));
+        assert!(!cards_differ_only_by_clock(&t26, &[]));
     }
 }
