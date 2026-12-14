@@ -756,10 +756,10 @@ mod tests {
     /// Plan 263 R5: the ring light's key is one the app runs.
     #[test]
     fn the_ring_light_toggle_is_supported() {
-        assert!(supported(
+        assert!(super::supported(
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
-        assert!(!supported("ring-light"));
+        assert!(!super::supported("ring-light"));
     }
 
     use std::collections::BTreeMap;

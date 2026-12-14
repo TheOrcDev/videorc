@@ -39,6 +39,7 @@ use videorc_app_core::ring_light::{
 use videorc_app_core::studio::ui_local::UiLocal;
 
 /// The control's disabled reason where no presenter exists yet.
+#[cfg(any(not(target_os = "macos"), test))]
 pub const UNAVAILABLE_ELSEWHERE: &str = "The ring light isn't available on this system yet.";
 
 type AppStudio = Studio<BackendClient>;
@@ -199,10 +200,12 @@ pub trait Presenter {
 }
 
 /// A platform without a presenter: the control is disabled with a reason.
+#[cfg(any(not(target_os = "macos"), test))]
 pub struct Unsupported {
     reason: String,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl Unsupported {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -211,6 +214,7 @@ impl Unsupported {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl Presenter for Unsupported {
     fn unavailable_reason(&self) -> Option<String> {
         Some(self.reason.clone())
@@ -367,10 +371,6 @@ impl Core {
 
     pub fn set_presentation(&mut self, presentation: Presentation) {
         self.presentation = presentation;
-    }
-
-    pub fn presentation(&self) -> Presentation {
-        self.presentation
     }
 
     fn invisible(&self) -> bool {
@@ -696,19 +696,6 @@ impl RingLightController {
         let mut next = self.core.settings().clone();
         update(&mut next);
         self.set_settings(next, cx);
-    }
-
-    pub fn set_camera_builtin(&mut self, builtin: Option<bool>, cx: &mut Context<Self>) {
-        if self.core.camera_builtin() != builtin {
-            self.core.set_camera_builtin(builtin);
-            cx.notify();
-        }
-    }
-
-    pub fn exclusion(&mut self, exclusion: Exclusion, cx: &mut Context<Self>) {
-        if self.core.exclusion(exclusion) {
-            self.changed(cx);
-        }
     }
 
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
@@ -1190,10 +1177,12 @@ mod tests {
         }
     }
 
+    type Shared<T> = Rc<RefCell<T>>;
+
     fn core_with(
         screens: Vec<ScreenInfo>,
         settings: RingLightSettings,
-    ) -> (Core, Rc<RefCell<Vec<ScreenInfo>>>, Rc<RefCell<Calls>>) {
+    ) -> (Core, Shared<Vec<ScreenInfo>>, Shared<Calls>) {
         let list = Rc::new(RefCell::new(screens));
         let calls = Rc::new(RefCell::new(Calls::default()));
         let fake = Fake {

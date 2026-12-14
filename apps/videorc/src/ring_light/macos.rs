@@ -29,7 +29,7 @@ use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSPanel,
     NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType,
