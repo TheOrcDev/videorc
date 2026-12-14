@@ -225,7 +225,9 @@ describe('Linux AppImage and updater names', () => {
     assert.ok(steps.includes('Build unsigned Linux AppImage'))
     assert.ok(steps.includes('Validate AppImage, sha256, feed, and bundled LGPL FFmpeg'))
     assert.ok(steps.includes('Store immutable private Linux Alpha candidate'))
-    const clippy = workflow.jobs.candidate.steps.find((step) => step.name === 'Run Linux clippy gate')
+    const clippy = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Run Linux clippy gate'
+    )
     const unit = workflow.jobs.candidate.steps.find((step) => step.name === 'Run Linux unit gate')
     assert.equal(clippy.if, "${{ steps.reuse.outputs.reused != 'true' }}")
     assert.equal(unit.if, "${{ steps.reuse.outputs.reused != 'true' }}")
@@ -240,6 +242,43 @@ describe('Linux AppImage and updater names', () => {
     assert.match(unit.run, /143/)
     assert.doesNotMatch(clippy.run, /pnpm test:scripts/)
     assert.doesNotMatch(unit.run, /pnpm test:scripts/)
+
+    // Plan 262 B6 (Q8): app=gpui path builds the GPUI AppImage while keeping Electron intact.
+    assert.deepEqual(workflow.on.workflow_dispatch.inputs.app.options, ['gpui', 'electron'])
+    assert.equal(workflow.on.workflow_dispatch.inputs.app.default, 'gpui')
+    assert.ok(steps.includes('Free runner disk space'))
+    assert.ok(steps.includes('Install GPUI Linux packaging dependencies'))
+    assert.ok(steps.includes('Install clang 21 for libwebrtc'))
+    assert.ok(steps.includes('Build unsigned GPUI Linux AppImage'))
+    const gpuiBuild = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Build unsigned GPUI Linux AppImage'
+    )
+    const electronBuild = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Build unsigned Linux AppImage'
+    )
+    const validateStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Validate AppImage, sha256, feed, and bundled LGPL FFmpeg'
+    )
+    const uploadStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Store immutable private Linux Alpha candidate'
+    )
+    assert.match(gpuiBuild.if, /== 'gpui'/)
+    assert.match(electronBuild.if, /== 'electron'/)
+    assert.equal(gpuiBuild.env.CARGO_BUILD_JOBS, '1')
+    assert.match(
+      gpuiBuild.run,
+      /cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp/
+    )
+    assert.match(gpuiBuild.run, /cargo build --locked --release -p videorc-app --bin Videorc/)
+    assert.match(gpuiBuild.run, /pnpm package:gpui:linux -- --appimage/)
+    assert.match(validateStep.run, /pnpm release:validate:linux -- --app/)
+    assert.match(validateStep.run, /pnpm check:gpui-packaged-app --/)
+    assert.match(validateStep.run, /--release/)
+    assert.match(uploadStep.env.VIDEORC_RELEASE_DIR, /target\/gpui-package\/linux/)
+    assert.match(
+      uploadStep.env.VIDEORC_LINUX_FFMPEG_LICENSE_PATH,
+      /target\/gpui-package\/linux\/Videorc\/resources\/ffmpeg\/LICENSE\.txt/
+    )
   })
 
   it('rejects object keys that would mutate another platform lane', () => {

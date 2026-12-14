@@ -7,6 +7,7 @@
 // (`gpui-linux-package.mjs`).
 
 import { appImageDesktopEntryProblems } from './packaged-app-hardening.mjs'
+import { inspectBundledOauthBinary } from './release-bundled-oauth.mjs'
 import {
   APPIMAGE_ICON,
   APPIMAGE_TOOLSET,
@@ -277,4 +278,30 @@ export function extractRefusal({ runtimeSha256, magicAfterRuntime }) {
 export function packageVersionFromDesktopEntry(text) {
   const version = desktopEntryKeys(text)['X-AppImage-Version']
   return isPackageVersion(version) ? version : null
+}
+
+/**
+ * Plan 262 B6: what `--release` adds on Linux. A shippable Linux AppImage
+ * cannot waive the Ubuntu 24.04 glibc floor (`--allow-newer-glibc`) and must
+ * carry all bundled OAuth credentials compiled into `videorc-backend`
+ * (presence and byte length only; never prints secret values).
+ */
+export function linuxReleaseProblems({
+  allowNewerGlibc = false,
+  backendBinary = null,
+  env = process.env
+}) {
+  const problems = []
+  if (allowNewerGlibc) {
+    problems.push(
+      '--allow-newer-glibc is refused with --release: a Linux release must meet the Ubuntu 24.04 glibc floor.'
+    )
+  }
+  const oauth = inspectBundledOauthBinary({
+    binary: backendBinary,
+    binaryLabel: BACKEND,
+    env
+  })
+  problems.push(...oauth.problems)
+  return { problems, bundledOauth: oauth.summary }
 }

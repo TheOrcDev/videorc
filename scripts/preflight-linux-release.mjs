@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url'
 
 import { findChangelogEntry, loadChangelogEntries } from './lib/changelog.mjs'
 import {
+  defaultLinuxReleaseDir,
+  parseLinuxReleaseCliArgs
+} from './lib/linux-release-artifact-validation.mjs'
+import {
   evaluateLinuxReleasePreflight,
   formatLinuxReleasePreflightReport
 } from './lib/linux-release-preflight.mjs'
@@ -15,6 +19,12 @@ import {
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 async function main() {
+  const options = parseLinuxReleaseCliArgs(process.argv.slice(2))
+  if (options.help) {
+    console.log('pnpm release:preflight:linux [-- --app <electron|gpui>] [--release-dir <dir>]')
+    return
+  }
+  const releaseDir = resolve(options.releaseDir ?? defaultLinuxReleaseDir(repoRoot, options.app))
   const packageJson = JSON.parse(
     await readFile(join(repoRoot, 'apps', 'desktop', 'package.json'), 'utf8')
   )
@@ -31,7 +41,7 @@ async function main() {
       ffmpegPin: existsSync(join(repoRoot, 'vendor', 'ffmpeg', 'linux-pin.json')),
       ffmpegPolicy: existsSync(join(repoRoot, 'vendor', 'ffmpeg', 'README.md')),
       icon: existsSync(join(repoRoot, 'apps', 'desktop', 'build-resources', 'icon.icns')),
-      releaseOutputDir: await canWriteDirectory(join(repoRoot, 'apps', 'desktop', 'release'))
+      releaseOutputDir: await canWriteDirectory(releaseDir)
     },
     platform: process.platform,
     tools: {

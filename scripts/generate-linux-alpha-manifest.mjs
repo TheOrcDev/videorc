@@ -14,20 +14,30 @@ import {
   sha256File,
   sha512File
 } from './lib/linux-alpha-release.mjs'
+import {
+  defaultLinuxReleaseDir,
+  parseLinuxReleaseCliArgs
+} from './lib/linux-release-artifact-validation.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const releaseDir = join(repoRoot, 'apps', 'desktop', 'release')
 
 async function main() {
-  const artifactPath = await resolveArtifactPath()
+  const options = parseLinuxReleaseCliArgs(process.argv.slice(2))
+  if (options.help) {
+    console.log(
+      'pnpm release:manifest:linux [-- --app <electron|gpui>] [--release-dir <dir>] [--no-update-feed]'
+    )
+    return
+  }
+  const releaseDir = resolve(options.releaseDir ?? defaultLinuxReleaseDir(repoRoot, options.app))
+  const artifactPath = await resolveArtifactPath(releaseDir)
   if (!artifactPath) {
-    throw new Error('No Linux x64 AppImage found under apps/desktop/release.')
+    throw new Error(`No Linux x64 AppImage found under ${relativeToRepo(releaseDir)}.`)
   }
 
   const packageVersion = await readPackageVersion()
   const info = await stat(artifactPath)
   const sha256 = await sha256File(artifactPath)
-  const sha512 = await sha512File(artifactPath)
   const manifest = buildLinuxAlphaReleaseManifest({
     artifactPath,
     packageVersion,
@@ -40,26 +50,32 @@ async function main() {
   await mkdir(outputDir, { recursive: true })
   const manifestPath = join(outputDir, 'release.json')
   const shaPath = join(outputDir, `${manifest.filename}.sha256`)
-  const feedPath = join(outputDir, LINUX_ALPHA_UPDATE_FEED_NAME)
-  const feedYml = buildLinuxUpdateFeedYml({
-    filename: manifest.filename,
-    releaseDate: manifest.releasedAt,
-    sha512,
-    sizeBytes: manifest.sizeBytes,
-    version: manifest.bundleVersion
-  })
 
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
   await writeFile(shaPath, formatSha256File({ sha256, filename: manifest.filename }))
-  await writeFile(feedPath, feedYml)
 
   console.log(`linux-alpha-release-manifest: wrote ${relativeToRepo(manifestPath)}`)
   console.log(`linux-alpha-release-manifest: wrote ${relativeToRepo(shaPath)}`)
-  console.log(`linux-alpha-release-manifest: wrote ${relativeToRepo(feedPath)}`)
-  console.log(`linux-alpha-release-manifest: ${manifest.releaseId} ${manifest.filename}`)
+
+  if (!options.noUpdateFeed) {
+    const sha512 = await sha512File(artifactPath)
+    const feedPath = join(outputDir, LINUX_ALPHA_UPDATE_FEED_NAME)
+    const feedYml = buildLinuxUpdateFeedYml({
+      filename: manifest.filename,
+      releaseDate: manifest.releasedAt,
+      sha512,
+      sizeBytes: manifest.sizeBytes,
+      version: manifest.bundleVersion
+    })
+    await writeFile(feedPath, feedYml)
+    console.log(`linux-alpha-release-manifest: wrote ${relativeToRepo(feedPath)}`)
+  }
+  console.log(
+    `linux-alpha-release-manifest: ${manifest.releaseId} ${manifest.filename} (${options.app})`
+  )
 }
 
-async function resolveArtifactPath() {
+async function resolveArtifactPath(releaseDir) {
   const explicit = process.env.VIDEORC_RELEASE_ARTIFACT
   if (explicit?.trim()) {
     return resolve(explicit)

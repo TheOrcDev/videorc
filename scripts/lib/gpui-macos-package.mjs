@@ -45,13 +45,28 @@ export const MACOS_HELPERS = [
 /** The bundled FFmpeg (`Contents/Resources/ffmpeg`), optional in a local bundle. */
 export const FFMPEG_TOOLS = ['ffmpeg/bin/ffmpeg', 'ffmpeg/bin/ffprobe']
 
+/** The bundled SRT library (`Contents/Resources/libsrt`), optional in a local bundle. */
+export const LIBSRT_LIBRARY = 'libsrt/lib/libsrt.dylib'
+
+/**
+ * Files optional in local dev bundles but required in a macOS `--release`
+ * bundle (plan 262 B6). `Contents/MacOS/videorc-mcp` and its Electron-era
+ * `Contents/Resources/videorc-mcp` symlink are checked by the bridge rule in
+ * [`gpuiLayoutProblems`] so they are not duplicated here.
+ */
+export const RELEASE_REQUIRED_FILES = Object.freeze([
+  { relative: path.join('Resources', 'ffmpeg', 'bin', 'ffmpeg'), what: 'bundled ffmpeg' },
+  { relative: path.join('Resources', 'ffmpeg', 'bin', 'ffprobe'), what: 'bundled ffprobe' },
+  { relative: path.join('Resources', 'libsrt', 'lib', 'libsrt.dylib'), what: 'bundled libsrt' }
+])
+
 /** Codesign's `flags=` bit for the hardened runtime. */
 const RUNTIME_FLAG = 0x10000
 
 /**
  * Every code object the check reads, with its role: the main executable
- * (`app`, read through the bundle) and each helper and FFmpeg tool present.
- * `exists` is injected.
+ * (`app`, read through the bundle), each helper and FFmpeg tool (`helper`),
+ * and any bundled dynamic library (`library`) present. `exists` is injected.
  */
 export function gpuiCodeTargets(appPath, { exists }) {
   const contents = path.join(appPath, 'Contents')
@@ -65,6 +80,10 @@ export function gpuiCodeTargets(appPath, { exists }) {
     const file = path.join(contents, 'Resources', tool)
     if (exists(file))
       targets.push({ label: `Contents/Resources/${tool}`, path: file, role: 'helper' })
+  }
+  const libsrt = path.join(contents, 'Resources', ...LIBSRT_LIBRARY.split('/'))
+  if (exists(libsrt)) {
+    targets.push({ label: `Contents/Resources/${LIBSRT_LIBRARY}`, path: libsrt, role: 'library' })
   }
   return targets
 }
@@ -88,13 +107,14 @@ function safeReadlink(readlink, file) {
 /**
  * Missing required files or broken bridge compatibility link, in words.
  * `exists`, `lstat`, and `readlink` are injected. When `release` is true,
- * `Contents/MacOS/videorc-mcp` (and its `Contents/Resources/videorc-mcp`
- * compatibility symlink for Electron-era MCP configs, plan 262) are required.
+ * `Contents/MacOS/videorc-mcp` (with its `Contents/Resources/videorc-mcp`
+ * compatibility symlink for Electron-era MCP configs, plan 262), bundled
+ * `ffmpeg`/`ffprobe`, and `libsrt.dylib` are required.
  */
 export function gpuiLayoutProblems(appPath, { exists, lstat, readlink, release = false }) {
   const contents = path.join(appPath, 'Contents')
   const problems = []
-  for (const [relative, what] of [
+  const required = [
     ['Info.plist', 'Info.plist'],
     [path.join('MacOS', EXECUTABLE), 'the app'],
     ...MACOS_HELPERS.filter((helper) => helper.required).map((helper) => [
@@ -102,7 +122,13 @@ export function gpuiLayoutProblems(appPath, { exists, lstat, readlink, release =
       helper.name
     ]),
     [path.join('Resources', 'background-assets', 'bundled'), 'the bundled backgrounds']
-  ]) {
+  ]
+  if (release) {
+    for (const entry of RELEASE_REQUIRED_FILES) {
+      required.push([entry.relative, entry.what])
+    }
+  }
+  for (const [relative, what] of required) {
     if (!exists(path.join(contents, relative)))
       problems.push(`${what} is missing (Contents/${relative}).`)
   }
@@ -239,8 +265,10 @@ export function signatureProblems({ signatures, verifyOk, allowUnsigned = false 
   }
   for (const { label } of unsigned)
     problems.push(`${label} is not signed: the signed app would not launch it.`)
-  for (const { label, signature } of signatures) {
-    if (signature.signed && !signature.runtime)
+  for (const { label, role, signature } of signatures) {
+    // Dynamic libraries (.dylib) are loaded by the hardened executables and do
+    // not carry the CS_RUNTIME flag on macOS; executables (app + helpers) must.
+    if (role !== 'library' && signature.signed && !signature.runtime)
       problems.push(`${label} is signed without the hardened runtime (notarisation refuses it).`)
   }
   const authorities = new Set(
@@ -354,6 +382,17 @@ export function entitlementProblems({
       if (!same(plain, appKeys))
         problems.push(
           `${label} has entitlements ${JSON.stringify(sorted(plain))}, expected ${JSON.stringify(sorted(appKeys))}.`
+        )
+      continue
+    }
+    if (role === 'library') {
+      if (restricted.length > 0)
+        problems.push(
+          `${label} carries ${restricted.join(', ')}: a library without a profile must not claim restricted keys.`
+        )
+      if ((keys ?? []).length > 0 && !same(keys, inheritKeys))
+        problems.push(
+          `${label} has entitlements ${JSON.stringify(sorted(keys))}, expected none or the inherit plist's ${JSON.stringify(sorted(inheritKeys))}.`
         )
       continue
     }

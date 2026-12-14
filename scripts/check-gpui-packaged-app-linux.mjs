@@ -19,13 +19,16 @@
 //   carries the package's version, never passes --no-sandbox, and has no
 //   managed marker (an entry a tool installs from it is the tool's, as with
 //   Electron's); AppRun execs the app;
+// - with --release (plan 262 B6): refuses --allow-newer-glibc and checks that
+//   every bundled OAuth credential is compiled into `videorc-backend`
+//   (presence and byte length only; never prints values);
 // - with --bridge-version X.Y.Z, the package's version is a plain x.y.z
 //   above the bridge build's (`lib/gpui-bridge-version.mjs`).
 //
 //   pnpm check:gpui-packaged-app [-- --app <AppImage|AppDir>] [--version X.Y.Z]
 //                                  [--electron <Electron AppImage>]
 //                                  [--glibc-floor X.Y] [--allow-newer-glibc]
-//                                  [--bridge-version X.Y.Z]
+//                                  [--release] [--bridge-version X.Y.Z]
 //
 // Extracting runs the AppImage's own runtime with --appimage-extract (no
 // FUSE, nothing of the app runs), so the runtime's digest is checked first:
@@ -52,6 +55,7 @@ import {
   glibcProblems,
   glibcVersions,
   layoutProblems,
+  linuxReleaseProblems,
   packageDesktopEntryProblems,
   packageVersionFromDesktopEntry,
   parseGlibcVersion
@@ -59,6 +63,7 @@ import {
 import {
   APPIMAGE_TOOLSET,
   APP_RUN,
+  BACKEND,
   DESKTOP_FILE,
   DIR_ICON,
   EXECUTABLE,
@@ -91,6 +96,9 @@ function parseArgs(argv) {
         break
       case '--allow-newer-glibc':
         options.allowNewerGlibc = true
+        break
+      case '--release':
+        options.release = true
         break
       case '-h':
       case '--help':
@@ -238,10 +246,12 @@ function checkLinuxPackage(given, options = {}) {
   if (!parseGlibcVersion(floor)) throw new Error(`--glibc-floor ${floor} is not x.y`)
   const glibc = {}
   const glibcOver = []
+  let backendBytes = null
   for (const program of ELF_PROGRAMS) {
     const file = path.join(appDir, ...program.split('/'))
     if (!fs.existsSync(file)) continue
     const bytes = fs.readFileSync(file)
+    if (program === BACKEND) backendBytes = bytes
     problems.push(...elfProblems(program, elfFacts(bytes.subarray(0, 20)), fs.statSync(file).mode))
     const versions = glibcVersions(bytes)
     const newest = versions.at(-1)
@@ -253,10 +263,20 @@ function checkLinuxPackage(given, options = {}) {
       )
     }
   }
-  if (options.allowNewerGlibc) {
+  if (options.allowNewerGlibc && !options.release) {
     report.glibcWarnings = glibcOver
   } else {
     problems.push(...glibcOver)
+  }
+
+  if (options.release) {
+    const releaseCheck = linuxReleaseProblems({
+      allowNewerGlibc: Boolean(options.allowNewerGlibc),
+      backendBinary: backendBytes,
+      env: process.env
+    })
+    problems.push(...releaseCheck.problems)
+    report.bundledOauth = releaseCheck.bundledOauth
   }
 
   if (options['bridge-version']) {
@@ -278,7 +298,7 @@ function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
     console.log(
-      'pnpm check:gpui-packaged-app [-- --app <AppImage|AppDir>] [--version X.Y.Z] [--electron <AppImage>] [--glibc-floor X.Y] [--allow-newer-glibc] [--bridge-version X.Y.Z]'
+      'pnpm check:gpui-packaged-app [-- --app <AppImage|AppDir>] [--version X.Y.Z] [--electron <AppImage>] [--glibc-floor X.Y] [--allow-newer-glibc] [--release] [--bridge-version X.Y.Z]'
     )
     return
   }

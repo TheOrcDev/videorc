@@ -4,6 +4,13 @@ name: GPUI Linux AppImage
 # as Electron's is (a build on a newer distro needs a newer glibc than
 # Ubuntu 24.04 has), read back by `check:gpui-packaged-app`, and kept as a
 # short-lived workflow artifact. Unsigned; nothing is published.
+#
+# Test/layout build only (plan 262 B6 / Q8): this workflow accepts dispatches
+# from any branch without a protected-main gate or release environment, so it
+# deliberately carries NO `VIDEORC_BUNDLED_*` OAuth secrets and is NOT a
+# shippable release (its artifact fails `check:gpui-packaged-app --release`).
+# Shippable Linux GPUI candidates with bundled platform sign-ins are built by
+# `.github/workflows/release-linux-alpha.yml` (`app=gpui`) from protected main.
 on:
   workflow_dispatch:
 
@@ -115,7 +122,9 @@ jobs:
 
       - name: Build release app, backend and MCP bridge
         # Separate invocations, as gpui-compile.yml (no feature unification
-        # between the backend's tokio stack and GPUI's async-io).
+        # between the backend's tokio stack and GPUI's async-io). Intentionally
+        # omits VIDEORC_BUNDLED_* OAuth secrets: use release-linux-alpha.yml
+        # (app=gpui) from protected main for shippable builds with sign-ins.
         run: |
           cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp
           cargo build --locked --release -p videorc-app --bin Videorc

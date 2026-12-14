@@ -7,6 +7,14 @@ on:
         description: Exact <package version>-alpha.N id matching apps/desktop/package.json
         required: true
         type: string
+      app:
+        description: Linux desktop shell to package (gpui or electron; Q5 keeps electron as previous version)
+        required: false
+        type: choice
+        default: gpui
+        options:
+          - gpui
+          - electron
 
 concurrency:
   group: linux-alpha-candidate
@@ -55,6 +63,17 @@ jobs:
             exit 1
           fi
 
+      - name: Free runner disk space
+        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        # The GPUI candidate builds both videorc-backend and videorc-app in
+        # release mode, packs the AppImage, extracts it for --release checks,
+        # and caches target/. Drop unused preinstalled toolchains for headroom.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Set up pnpm
         # pnpm/action-setup v4.1.0, pinned from the verified upstream tag.
         uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
@@ -80,7 +99,7 @@ jobs:
         # from a cold target/ (~15-21 min of the 20-30 min job).
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
         with:
-          shared-key: release-linux-package-v1
+          shared-key: ${{ (inputs.app || 'gpui') == 'gpui' && 'release-linux-gpui-package-v1' || 'release-linux-package-v1' }}
           cache-workspace-crates: true
           cache-on-failure: false
 
@@ -102,6 +121,51 @@ jobs:
             libpipewire-0.3-dev \
             libspa-0.2-dev \
             libglib2.0-dev
+
+      - name: Install GPUI Linux packaging dependencies
+        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        # Matches gpui-linux-appimage.yml for the GPUI shell headers and
+        # desktop-file-utils fallback on Ubuntu 24.04 (glibc 2.39 floor).
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            libssl-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxcursor-dev \
+            libegl1-mesa-dev \
+            libvulkan-dev \
+            desktop-file-utils
+
+      - name: Install clang 21 for libwebrtc
+        # webrtc-sys (LiveKit libwebrtc, compiled into videorc-backend on Linux)
+        # refuses clang older than 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101).
+        # ubuntu-24.04 ships clang 18, and this job stays on 24.04 for the glibc
+        # 2.39 floor, so clang 21 comes from apt.llvm.org after verifying its
+        # published GPG fingerprint.
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/apt.llvm.org.asc"
+          fingerprint="$(gpg --show-keys --with-colons "$RUNNER_TEMP/apt.llvm.org.asc" | awk -F: '/^fpr:/ { print $10; exit }')"
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -D -m 0644 "$RUNNER_TEMP/apt.llvm.org.asc" /etc/apt/keyrings/apt.llvm.org.asc
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+          clang++-21 --version
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -181,7 +245,9 @@ jobs:
       - name: Preflight Linux Alpha candidate
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
           VIDEORC_LINUX_RELEASE_STAGE: candidate
+          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
           # Checked here (fail closed) and compiled into the backend below.
@@ -192,9 +258,37 @@ jobs:
           VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET: ${{ secrets.VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET }}
           VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID }}
           VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET }}
-        run: pnpm release:preflight:linux
+        run: pnpm release:preflight:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
+
+      - name: Build unsigned GPUI Linux AppImage
+        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        # Plan 262 B6 (Q8): builds the GPUI AppImage with the same bundled OAuth
+        # secrets as Electron. Separate cargo invocations keep the backend's
+        # tokio stack and GPUI's async-io free of feature unification, and one
+        # rustc job keeps opt-level 3 codegen inside the 16 GB runner ceiling.
+        env:
+          CARGO_BUILD_JOBS: '1'
+          VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
+          VIDEORC_LINUX_RELEASE_STAGE: candidate
+          VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
+          VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
+          # Sign-in credentials compiled into the backend (option_env! in
+          # oauth.rs / x_live.rs); values are masked in logs.
+          VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}
+          VIDEORC_BUNDLED_KICK_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_ID }}
+          VIDEORC_BUNDLED_KICK_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_SECRET }}
+          VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_KEY: ${{ secrets.VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_KEY }}
+          VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET: ${{ secrets.VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET }}
+          VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID }}
+          VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked --release -p videorc-app --bin Videorc
+          pnpm package:gpui:linux -- --appimage
 
       - name: Build unsigned Linux AppImage
+        if: ${{ (inputs.app || 'gpui') == 'electron' }}
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
           VIDEORC_LINUX_RELEASE_STAGE: candidate
@@ -214,15 +308,37 @@ jobs:
       - name: Generate isolated Linux Alpha manifests
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
           VIDEORC_LINUX_RELEASE_STAGE: candidate
+          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
-        run: pnpm release:manifest:linux
+        run: pnpm release:manifest:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
 
       - name: Validate AppImage, sha256, feed, and bundled LGPL FFmpeg
         env:
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
+          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
-        run: pnpm release:validate:linux
+          # Presence/length verification that bundled sign-ins are compiled into
+          # videorc-backend (never printed).
+          VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}
+          VIDEORC_BUNDLED_KICK_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_ID }}
+          VIDEORC_BUNDLED_KICK_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_SECRET }}
+          VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_KEY: ${{ secrets.VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_KEY }}
+          VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET: ${{ secrets.VIDEORC_BUNDLED_X_OAUTH1_CONSUMER_SECRET }}
+          VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_ID }}
+          VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_YOUTUBE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          pnpm release:validate:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
+          if [ "${VIDEORC_LINUX_RELEASE_APP}" = "gpui" ]; then
+            version="$(node -p "require('./apps/desktop/package.json').version")"
+            pnpm check:gpui-packaged-app -- \
+              --app "${VIDEORC_RELEASE_DIR}/Videorc-${version}-linux-x64.AppImage" \
+              --version "${version}" \
+              --release
+          fi
 
       - name: Record Ubuntu 24.04 packaged-smoke follow-up
         run: |
@@ -242,8 +358,9 @@ jobs:
 
       - name: Store immutable private Linux Alpha candidate
         env:
-          VIDEORC_LINUX_FFMPEG_LICENSE_PATH: apps/desktop/release/linux-unpacked/resources/ffmpeg/LICENSE.txt
-          VIDEORC_LINUX_FFMPEG_SOURCE_PATH: apps/desktop/release/linux-unpacked/resources/ffmpeg/SOURCE.txt
+          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
+          VIDEORC_LINUX_FFMPEG_LICENSE_PATH: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/LICENSE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/LICENSE.txt' }}
+          VIDEORC_LINUX_FFMPEG_SOURCE_PATH: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/SOURCE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/SOURCE.txt' }}
           VIDEORC_DOWNLOAD_STORAGE_PRIMARY: ${{ vars.VIDEORC_DOWNLOAD_STORAGE_PRIMARY || 'neon' }}
           VIDEORC_RELEASE_UPLOAD_NEON_S3_ACCESS_KEY_ID: ${{ secrets.VIDEORC_RELEASE_UPLOAD_NEON_S3_ACCESS_KEY_ID }}
           VIDEORC_RELEASE_UPLOAD_NEON_S3_SECRET_ACCESS_KEY: ${{ secrets.VIDEORC_RELEASE_UPLOAD_NEON_S3_SECRET_ACCESS_KEY }}

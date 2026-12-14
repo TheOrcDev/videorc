@@ -13,10 +13,12 @@ import {
   glibcProblems,
   glibcVersions,
   layoutProblems,
+  linuxReleaseProblems,
   packageDesktopEntryProblems,
   packageVersionFromDesktopEntry
 } from './gpui-linux-package-check.mjs'
 import { APPIMAGE_TOOLSET, appRunScript, desktopEntryText } from './gpui-linux-package.mjs'
+import { RELEASE_BUNDLED_OAUTH_ENV } from './release-bundled-oauth.mjs'
 
 const WHOLE = [
   ...REQUIRED_FILES,
@@ -147,4 +149,46 @@ test('an AppImage is extracted (its runtime run) only on the pinned runtime', ()
     /not extracted: .* not electron-builder's pinned type2-runtime/
   )
   assert.match(extractRefusal({ ...pinned, magicAfterRuntime: 'ELF\0' }), /no squashfs/)
+})
+
+test('a Linux package requires videorc-mcp, ffmpeg and ffprobe', () => {
+  for (const requiredBinary of [
+    'videorc-mcp',
+    'resources/ffmpeg/bin/ffmpeg',
+    'resources/ffmpeg/bin/ffprobe'
+  ]) {
+    const problems = layoutProblems(WHOLE.filter((file) => file !== requiredBinary))
+    assert.ok(problems.includes(`missing ${requiredBinary}`), requiredBinary)
+  }
+})
+
+test('--release on Linux checks compiled-in bundled OAuth credentials and refuses --allow-newer-glibc', () => {
+  const env = Object.fromEntries(
+    RELEASE_BUNDLED_OAUTH_ENV.map((name) => [name, `${name.toLowerCase()}-secret-token`])
+  )
+  const backendWithAll = Buffer.from(Object.values(env).join('\0'), 'utf8')
+  const ok = linuxReleaseProblems({
+    allowNewerGlibc: false,
+    backendBinary: backendWithAll,
+    env
+  })
+  assert.deepEqual(ok.problems, [])
+  assert.equal(ok.bundledOauth.VIDEORC_BUNDLED_TWITCH_CLIENT_ID.compiledIn, true)
+  assert.doesNotMatch(JSON.stringify(ok), /secret-token/)
+
+  const withWaiver = linuxReleaseProblems({
+    allowNewerGlibc: true,
+    backendBinary: backendWithAll,
+    env
+  })
+  assert.equal(withWaiver.problems.length, 1)
+  assert.match(withWaiver.problems[0], /--allow-newer-glibc is refused with --release/)
+
+  const missingCredential = linuxReleaseProblems({
+    allowNewerGlibc: false,
+    backendBinary: Buffer.from('empty-backend'),
+    env
+  })
+  assert.equal(missingCredential.problems.length, RELEASE_BUNDLED_OAUTH_ENV.length)
+  assert.doesNotMatch(JSON.stringify(missingCredential), /secret-token/)
 })
