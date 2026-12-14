@@ -40,6 +40,7 @@ pub mod peer_proof;
 pub mod process;
 pub mod resources;
 pub mod restart;
+pub mod ring_light;
 pub mod scenes;
 pub mod settings_page;
 pub mod shortcuts;
