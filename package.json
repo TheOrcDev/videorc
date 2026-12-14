@@ -133,6 +133,8 @@
     "icons:build": "node scripts/build-icons.mjs",
     "sounds:build-starters": "node scripts/build-starter-sounds.mjs",
     "test:scripts": "node --test scripts/lib/*.test.mjs scripts/live-lab/lib/*.test.mjs",
+    "perf:gpui": "node scripts/perf-gpui-bench.mjs",
+    "perf:gpui:gate": "node scripts/perf-gpui-bench.mjs --budgets scripts/perf-gpui-budgets.json",
     "perf:scenario": "node scripts/performance-scenario-runner.mjs",
     "perf:scenario:list": "node scripts/performance-scenario-runner.mjs --list",
     "perf:calibrate": "node scripts/aggregate-performance-calibration.mjs",
