@@ -61,6 +61,32 @@ const pack = (packId, name, source, gazeCount = 30) => ({
   reactions: ['wave', 'nod'],
   source
 })
+// P1120: the radio group's radios, the one checked (`worn`) and the one focused (`focused`), read from the tree.
+const MOVES_WORN = (worn, focused) => ({
+  run: async ({ command }) => {
+    const radios = []
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (
+        node.role === 'radio-button' &&
+        [NAME, 'Proof moves'].some((n) => node.label?.startsWith(n))
+      )
+        radios.push(node)
+      for (const child of node.children ?? []) walk(child)
+    }
+    const answer = await command('ui-tree', {})
+    walk(answer?.tree ?? answer)
+    const checked = radios.filter((radio) => radio.checked === true).map((radio) => radio.label)
+    const focusedNow = radios.filter((radio) => radio.focused === true).map((radio) => radio.label)
+    const named = (labels, name) => labels.length === 1 && labels[0].startsWith(name)
+    if (radios.length !== 2 || !named(checked, worn) || !named(focusedNow, focused)) {
+      throw new Error(
+        `P1120: want ${worn} worn and ${focused} focused, got ${JSON.stringify({ radios: radios.length, checked, focusedNow })}`
+      )
+    }
+    console.log(`proof: P1120 ${worn} worn, ${focused} focused`)
+  }
+})
 const DRAFT = { draft: { requestId: 'proof-look', images: {}, failed: {} } }
 const RUNNING = { running: { requestId: 'proof-look', kind: 'create', state: 'idle' } }
 
@@ -127,6 +153,30 @@ export const SCENARIOS = [
           patch: { persona: { avatar: { kind: 'alive', packId: IMPORTED } } }
         }
       })
+    ],
+    []
+  ),
+  // P1120: the moves are one radio group. The imported pack is worn (checked); Up from it moves focus to Flint and
+  // wears nothing (Electron's arrows only move focus; Enter, Space or a click wears).
+  scenario(
+    'av-moves-keys',
+    [
+      ...answer({
+        'cohost.pet.list': ok([
+          pack(BUILT_IN, NAME, 'videorc-creator', 36),
+          pack(IMPORTED, 'Proof moves', 'page-pet-import')
+        ]),
+        'cohost.settings.get': {
+          patch: { persona: { avatar: { kind: 'alive', packId: IMPORTED } } }
+        }
+      }),
+      ...DOWN,
+      { cmd: ['ui-focus', { label: 'Proof moves', role: 'radio-button' }], wait: 400 },
+      MOVES_WORN('Proof moves', 'Proof moves'),
+      { key: 'ArrowUp', wait: 600 },
+      MOVES_WORN('Proof moves', NAME),
+      { key: 'ArrowDown', wait: 600 },
+      MOVES_WORN('Proof moves', 'Proof moves')
     ],
     []
   ),
@@ -269,7 +319,16 @@ export const ROWS = [
   ),
   control('P1119', '"Allow cloud AI"', ['av-consent-gate'], '^Allow cloud AI$', 'button'),
   text('P1120', '"Moves"', ALIVE, '^Moves$'),
-  control('P1120', `Row "${NAME}"`, ALIVE, `^${NAME}`, null),
+  control('P1120', `Radio "${NAME}"`, ALIVE, `^${NAME}`, 'radio-button'),
+  text('P1120', 'Radio group "Your moves"', ALIVE, '^Your moves$', 'radio-group'),
+  // The arrows move focus between the radios and wear nothing (the state fails otherwise).
+  control(
+    'P1120',
+    'Up and Down move between moves',
+    ['av-moves-keys'],
+    '^Proof moves',
+    'radio-button'
+  ),
   text('P1120', '"Wearing"', ALIVE, '^Wearing$'),
   text('P1121', '"No moves yet…"', ['av-packs-empty'], '^No moves yet\\.'),
   control('P1122', '"Create"', ['av-create-ready'], '^Create$', 'button'),
