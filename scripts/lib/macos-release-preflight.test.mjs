@@ -167,6 +167,44 @@ describe('evaluateMacosReleasePreflight', () => {
     assert.equal(result.ok, false)
     assert.match(formatMacosReleasePreflightReport(result), /platform: macOS host \(got linux\)/)
   })
+
+  it('includes the live GPUI feed bridge-version gate when provided (plan 262 B2)', () => {
+    const passed = evaluateMacosReleasePreflight({
+      env: completeEnv(),
+      tools: completeTools,
+      paths: completePaths,
+      signing: keychainSigning,
+      bridgeVersionCheck: {
+        ok: true,
+        bridgeVersion: '0.39.0',
+        liveGpuiVersion: '0.38.4',
+        problems: []
+      }
+    })
+    assert.equal(passed.ok, true)
+    assert.match(
+      formatMacosReleasePreflightReport(passed),
+      /\[ok\] bridge-version: bridge version above live GPUI feed \(0\.39\.0 > live 0\.38\.4\)/
+    )
+
+    const refused = evaluateMacosReleasePreflight({
+      env: completeEnv(),
+      tools: completeTools,
+      paths: completePaths,
+      signing: keychainSigning,
+      bridgeVersionCheck: {
+        ok: false,
+        bridgeVersion: '0.38.4',
+        liveGpuiVersion: '0.38.4',
+        problems: ['the bridge build 0.38.4 is at or below the live GPUI feed version 0.38.4']
+      }
+    })
+    assert.equal(refused.ok, false)
+    assert.match(
+      formatMacosReleasePreflightReport(refused),
+      /\[missing\] bridge-version: bridge version above live GPUI feed \(the bridge build 0\.38\.4 is at or below the live GPUI feed version 0\.38\.4\)/
+    )
+  })
 })
 
 describe('evaluateMacosReleasePreflight signing', () => {

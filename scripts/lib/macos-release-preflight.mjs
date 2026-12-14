@@ -39,7 +39,8 @@ export function evaluateMacosReleasePreflight({
   env = {},
   tools = {},
   paths = {},
-  signing = {}
+  signing = {},
+  bridgeVersionCheck
 } = {}) {
   const checks = []
 
@@ -121,6 +122,18 @@ export function evaluateMacosReleasePreflight({
       label: path.label,
       ok: paths[path.id] === true,
       detail: paths[path.id] === true ? 'ready' : 'missing or not writable'
+    })
+  }
+
+  if (bridgeVersionCheck !== undefined) {
+    checks.push({
+      type: 'bridge-version',
+      label: 'bridge version above live GPUI feed',
+      ok: bridgeVersionCheck.ok === true,
+      detail:
+        bridgeVersionCheck.ok === true
+          ? `${bridgeVersionCheck.bridgeVersion} > live ${bridgeVersionCheck.liveGpuiVersion}`
+          : (bridgeVersionCheck.problems ?? ['failed']).join('; ')
     })
   }
 

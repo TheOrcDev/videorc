@@ -66,11 +66,11 @@ async function main() {
       ['ffmpeg:build:macos'],
       ['libsrt:build:macos'],
       ['package:preflight:macos'],
-      ['--filter', '@videorc/desktop', 'dist:release'],
+      ['--filter', '@videorc/desktop', 'dist:release:bridge'],
       ['release:manifest:macos'],
       ['release:validate:macos']
     ]) {
-      if (args.includes('dist:release'))
+      if (args.includes('dist:release:bridge'))
         await store.write(`local-builds/${requestId}/macos-start.json`, {
           requestId,
           sourceSha: head()

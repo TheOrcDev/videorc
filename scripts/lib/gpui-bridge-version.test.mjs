@@ -6,8 +6,15 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  GPUI_MACOS_FEED_BASE_URL,
+  GPUI_MACOS_FEED_URL,
+  MACOS_BRIDGE_FLOOR_VERSION,
+  bridgeAboveLiveGpuiProblems,
   bridgeHandoffProblems,
+  checkBridgeVersionAgainstLiveGpuiFeed,
   comparePlainVersions,
+  isAtOrAboveBridgeFloor,
+  parseFeedVersion,
   plainVersion
 } from './gpui-bridge-version.mjs'
 
@@ -100,5 +107,105 @@ describe('the bridge build hands over only to a higher GPUI release (I7)', () =>
     assert.equal(plainVersion(undefined), null)
     assert.equal(comparePlainVersions([0, 40, 10], [0, 40, 9]), 1)
     assert.equal(comparePlainVersions([0, 40, 0], [0, 40, 0]), 0)
+  })
+})
+
+describe('the bridge build version stays above the live GPUI feed (plan 262 B2)', () => {
+  const fakeFeed = (yaml, { ok = true, status = 200, statusText = 'OK' } = {}) => {
+    const requested = []
+    const fetchImpl = async (url) => {
+      requested.push(url)
+      return { ok, status, statusText, text: async () => yaml }
+    }
+    return { fetchImpl, requested }
+  }
+
+  it('reads latest-mac.yml from the live GPUI feed, refusing 0.38.4 and accepting 0.39.0', async () => {
+    assert.equal(GPUI_MACOS_FEED_BASE_URL, 'https://www.videorc.com/api/updates/gpui/')
+    assert.equal(GPUI_MACOS_FEED_URL, 'https://www.videorc.com/api/updates/gpui/latest-mac.yml')
+
+    const yaml = [
+      'version: 0.38.4',
+      'files:',
+      '  - url: Videorc-0.38.4-mac-arm64.zip',
+      '    sha512: abc',
+      '    size: 123',
+      'path: Videorc-0.38.4-mac-arm64.zip',
+      "releaseDate: '2026-12-14T00:00:00.000Z'"
+    ].join('\n')
+
+    const equalFeed = fakeFeed(yaml)
+    const refused = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.38.4',
+      fetchImpl: equalFeed.fetchImpl
+    })
+    assert.deepEqual(equalFeed.requested, [GPUI_MACOS_FEED_URL])
+    assert.equal(refused.ok, false)
+    assert.equal(refused.liveGpuiVersion, '0.38.4')
+    assert.equal(refused.problems.length, 1)
+    assert.match(refused.problems[0], /at or below the live GPUI feed version 0\.38\.4/)
+
+    const lowerFeed = fakeFeed(yaml)
+    const lower = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.38.3',
+      fetchImpl: lowerFeed.fetchImpl
+    })
+    assert.equal(lower.ok, false)
+    assert.match(lower.problems[0], /at or below the live GPUI feed version 0\.38\.4/)
+
+    const higherFeed = fakeFeed(yaml)
+    const accepted = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0',
+      fetchImpl: higherFeed.fetchImpl
+    })
+    assert.deepEqual(higherFeed.requested, [GPUI_MACOS_FEED_URL])
+    assert.equal(accepted.ok, true)
+    assert.equal(accepted.liveGpuiVersion, '0.38.4')
+    assert.deepEqual(accepted.problems, [])
+  })
+
+  it('fails closed on HTTP errors, network errors, missing version, or non-plain versions', async () => {
+    const httpErr = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0',
+      fetchImpl: fakeFeed('', { ok: false, status: 503, statusText: 'Service Unavailable' })
+        .fetchImpl
+    })
+    assert.equal(httpErr.ok, false)
+    assert.match(httpErr.problems[0], /HTTP 503/)
+
+    const netErr = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0',
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED')
+      }
+    })
+    assert.equal(netErr.ok, false)
+    assert.match(netErr.problems[0], /ECONNREFUSED/)
+
+    const emptyYaml = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0',
+      fetchImpl: fakeFeed('files:\n  - url: x.zip\n').fetchImpl
+    })
+    assert.equal(emptyYaml.ok, false)
+    assert.match(emptyYaml.problems[0], /top-level version field/)
+
+    assert.equal(parseFeedVersion("version: '0.38.4'\n"), '0.38.4')
+    assert.equal(parseFeedVersion('version: "0.38.4" # beta 5\r\n'), '0.38.4')
+    assert.equal(parseFeedVersion('  version: 0.38.4\n'), null)
+    assert.equal(
+      bridgeAboveLiveGpuiProblems({ bridgeVersion: '0.39.0-beta.1', liveGpuiVersion: '0.38.4' })
+        .length,
+      1
+    )
+  })
+
+  it('identifies versions at or above the 0.39.0 macOS bridge floor (plan 262 B3)', () => {
+    assert.equal(MACOS_BRIDGE_FLOOR_VERSION, '0.39.0')
+    for (const below of ['0.38.0', '0.38.4', '0.38.99', '', null, 'not-a-version']) {
+      assert.equal(isAtOrAboveBridgeFloor(below), false, String(below))
+    }
+    for (const atOrAbove of ['0.39.0', '0.39.0-beta.1', '0.39.1', '0.40.0', '1.0.0']) {
+      assert.equal(isAtOrAboveBridgeFloor(atOrAbove), true, atOrAbove)
+    }
   })
 })

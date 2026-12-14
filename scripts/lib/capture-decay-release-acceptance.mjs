@@ -151,6 +151,7 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/lib/ffmpeg-sibling-paths.mjs',
   'scripts/lib/final-recording-path.mjs',
   'scripts/lib/frame-cadence.mjs',
+  'scripts/lib/gpui-bridge-version.mjs',
   'scripts/lib/macos-release-artifact-validation.mjs',
   'scripts/lib/macos-release-preflight.mjs',
   'scripts/lib/media-quality-mode.mjs',

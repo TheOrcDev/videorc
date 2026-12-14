@@ -249,12 +249,14 @@ describe('a normal Electron release build', () => {
     expect(updaterFeed(bridge, false).pinned).toBe(true)
   })
 
-  it('has nothing in the repo that adds the marker or turns the bridge on, but the bridge build config', () => {
-    // The marker is the bridge release's to add (S5.5), and exactly one file adds
-    // it: `electron-builder.bridge.cjs`, used only by `dist:release:bridge` (the
-    // tests below pin both). No other build step, release script, workflow or
-    // package script may write it, and nothing may set the variable: this fails
-    // the day one does, so that day is a decision.
+  it('keeps the bridge marker and bridge build config scoped to the decided macOS release path', () => {
+    // Plan 260 S5.5 + Plan 262 B3: exactly one build config adds the marker
+    // (`electron-builder.bridge.cjs`, used only by `dist:release:bridge`). From
+    // 0.39.0 on (B3), the two macOS Electron release entry points
+    // (`package.json` `dist:desktop:release` and `scripts/release-build-macos.mjs`)
+    // invoke `dist:release:bridge`, and the macOS release validator checks for
+    // the marker. Nothing else may write the marker, invoke the bridge config,
+    // or set `BRIDGE_ENV_NAME` (and no Linux/Windows script or workflow may).
     // fileURLToPath, not URL#pathname: on Windows the pathname is '/D:/...' and
     // finds no files, and any checkout path with a space reads as '%20'.
     const root = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -300,24 +302,34 @@ describe('a normal Electron release build', () => {
         return null
       }
     }
+    const allowedMarkerFiles = new Set([
+      BRIDGE_BUILD_CONFIG,
+      'scripts/lib/macos-release-artifact-validation.mjs',
+      'scripts/lib/macos-release-artifact-validation.test.mjs'
+    ])
     const offenders = files.filter((file) => {
       const text = textOf(file)
       if (text === null) return false
       if (text.includes(BRIDGE_ENV_NAME)) return true
-      return text.includes(BRIDGE_MARKER_FILE) && repoPath(file) !== BRIDGE_BUILD_CONFIG
+      return text.includes(BRIDGE_MARKER_FILE) && !allowedMarkerFiles.has(repoPath(file))
     })
     expect(offenders.map(repoPath)).toEqual([])
     expect(files.map(repoPath)).toContain(BRIDGE_BUILD_CONFIG)
-    // No script or workflow builds the bridge: only the owner runs
-    // dist:release:bridge, by hand, for the bridge release.
+    // Only the decided macOS release build script and validator mention
+    // `dist:release:bridge`; nothing in scripts/ or .github/ references
+    // `electron-builder.bridge.cjs` directly.
+    const allowedBridgeScriptRefs = new Set([
+      'scripts/release-build-macos.mjs',
+      'scripts/lib/macos-release-artifact-validation.mjs',
+      'scripts/lib/macos-release-artifact-validation.test.mjs'
+    ])
     const bridgeBuilders = files
       .filter((file) => /^(scripts|\.github)\//.test(repoPath(file)))
       .filter((file) => {
         const text = textOf(file)
-        return (
-          text !== null &&
-          (text.includes('electron-builder.bridge.cjs') || text.includes('dist:release:bridge'))
-        )
+        if (text === null) return false
+        if (text.includes('electron-builder.bridge.cjs')) return true
+        return text.includes('dist:release:bridge') && !allowedBridgeScriptRefs.has(repoPath(file))
       })
     expect(bridgeBuilders.map(repoPath)).toEqual([])
   })

@@ -19,6 +19,7 @@ import {
   buildMacosReleaseArtifactChecks,
   entitlementKeyFailures,
   evaluateBinaryContainsEnvSecretCheck,
+  evaluateBridgeMarkerCheck,
   evaluateFileExcludesEnvSecretCheck,
   evaluatePathAbsentCheck,
   evaluateSingleEmbeddedProfileCheck,
@@ -234,6 +235,16 @@ function runCheck(check) {
   }
   if (check.type === 'single-embedded-profile') {
     const result = evaluateSingleEmbeddedProfileCheck(check)
+    return {
+      label: check.label,
+      ok: result.ok,
+      output: sanitizeReleaseValidationOutput(result.output, context())
+    }
+  }
+  // Plan 262 B3: every macOS Electron release from 0.39.0 on must carry the
+  // GPUI bridge marker.
+  if (check.type === 'bridge-marker') {
+    const result = evaluateBridgeMarkerCheck(check)
     return {
       label: check.label,
       ok: result.ok,

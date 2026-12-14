@@ -2,10 +2,11 @@
 
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { checkBridgeVersionAgainstLiveGpuiFeed } from './lib/gpui-bridge-version.mjs'
 import {
   evaluateMacosReleasePreflight,
   formatMacosReleasePreflightReport
@@ -33,13 +34,20 @@ async function main() {
   const signing = {
     keychainIdentity: hasDeveloperIdIdentity()
   }
+  const desktopPackage = JSON.parse(
+    await readFile(join(repoRoot, 'apps', 'desktop', 'package.json'), 'utf8')
+  )
+  const bridgeVersionCheck = await checkBridgeVersionAgainstLiveGpuiFeed({
+    bridgeVersion: desktopPackage.version
+  })
 
   const result = evaluateMacosReleasePreflight({
     platform: process.platform,
     env: process.env,
     tools,
     paths,
-    signing
+    signing,
+    bridgeVersionCheck
   })
 
   const report = formatMacosReleasePreflightReport(result)
