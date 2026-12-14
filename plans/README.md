@@ -1,5 +1,15 @@
 # Implementation Plans
 
+- 2026-12-14: [Plan 261](261-make-the-app-100x-faster.md), the owner's ask:
+  make the app 100 times faster. MEASURED 2026-12-14 on the release GPUI
+  app (`pnpm perf:gpui`, new): idle 5.4 % of a core for an unchanged
+  preview, the whole window redrawn ~12 times a second while recording,
+  the first preview frame at 1.3-2.1 s, page switch 31 ms. 100x is real for
+  idle and wasted work, 2-5x for latency (floors: the display frame, the
+  camera interval, hardware encode). 10 slices (S1-S10) plus the budgets
+  gate; S1a (each page a cached view) landed in the same PR: recording app
+  CPU 11.0 % -> 5.8 %. Owner call: the Clips ring armed at idle costs
+  9.3 % against 2.5 %.
 - 2026-11-23: [Plan 260](260-gpui-rewrite.md), the owner's ask: rewrite
   the whole Electron app in GPUI (Zed's UI framework) instead of plan
   220's Slint. DECIDED 2026-11-23, about 110 slices in seven phases, run
