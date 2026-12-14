@@ -12,8 +12,9 @@
 //
 // Linux 4K60 (record-4k60-experimental) on an encoder that cannot hold 60 fps
 // writes an honest VFR file (#984). Its CFR-only laws give way to timing
-// truth: length vs wall clock, frame gaps, a half-rate floor, and the
-// backend's recording-risk flag (lib/recording-matrix-vfr-underspeed.mjs).
+// truth: length vs wall clock, frame gaps and a held tail, a half-rate floor
+// and no over-speed, and the backend's recording-risk flag below its own
+// floor (lib/recording-matrix-vfr-underspeed.mjs).
 //
 // The 640×360 layout smoke cannot see any of these regressions — this matrix
 // is the gate that would have caught the 60fps second-class pipeline, the
@@ -370,6 +371,7 @@ async function recordCombo({
       encodeBackend: bridgeDiagnostics.encodeBackend,
       effectiveVideoOutput: bridgeDiagnostics.encoderBridgeEffectiveVideoOutput,
       stress,
+      hardContent,
       transientFifoPressure: requireTransientFifoPressure
     })
       ? 'vfr-underspeed'

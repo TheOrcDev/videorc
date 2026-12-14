@@ -296,8 +296,18 @@ export function parseCsvFloatColumn(text, column = 0) {
 export function pacingStats(ptsTimes) {
   const sorted = [...ptsTimes].sort((a, b) => a - b)
   const count = sorted.length
+  const firstPtsSeconds = count > 0 ? sorted[0] : null
+  const lastPtsSeconds = count > 0 ? sorted[count - 1] : null
   if (count < 2) {
-    return { count, meanIntervalMs: null, maxGapMs: null, jitterMs: null, observedFps: null }
+    return {
+      count,
+      meanIntervalMs: null,
+      maxGapMs: null,
+      jitterMs: null,
+      observedFps: null,
+      firstPtsSeconds,
+      lastPtsSeconds
+    }
   }
   const intervals = []
   for (let i = 1; i < count; i += 1) intervals.push(sorted[i] - sorted[i - 1])
@@ -310,7 +320,9 @@ export function pacingStats(ptsTimes) {
     meanIntervalMs: mean * 1000,
     maxGapMs: maxGap * 1000,
     jitterMs: Math.sqrt(variance) * 1000,
-    observedFps: span > 0 ? (count - 1) / span : null
+    observedFps: span > 0 ? (count - 1) / span : null,
+    firstPtsSeconds,
+    lastPtsSeconds
   }
 }
 
@@ -1197,6 +1209,10 @@ export async function analyzeRecording(filePath, options = {}) {
     meanIntervalMs: pacing.meanIntervalMs,
     maxFrameGapMs: pacing.maxGapMs,
     frameJitterMs: pacing.jitterMs,
+    // First/last video packet stamps: `durationSeconds` minus their span is
+    // how long the final frame is held (a VFR take can hide a stall there).
+    firstFramePtsSeconds: pacing.firstPtsSeconds,
+    lastFramePtsSeconds: pacing.lastPtsSeconds,
     observedFrames,
     expectedFrames,
     observedFrameHashes: uniqueFrames.observedFrameHashes,
