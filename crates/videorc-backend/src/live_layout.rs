@@ -1455,8 +1455,12 @@ async fn apply_simulcast_leg_scene(
         crate::protocol::VerticalScreenFraming::Fill => "fill",
         crate::protocol::VerticalScreenFraming::Fit => "fit",
     };
+    let camera_framing = match params.layout.vertical_camera_framing {
+        crate::protocol::VerticalCameraFraming::Fill => "fill",
+        crate::protocol::VerticalCameraFraming::Fit => "fit",
+    };
     tracing::info!(
-        "[simulcast-leg] vertical scene changed live: {:?}, screen framing {framing}",
+        "[simulcast-leg] vertical scene changed live: {:?}, screen framing {framing}, camera framing {camera_framing}",
         params.layout.layout_preset
     );
     Ok(layout_apply_status(intent_id, "hot", scene, status, None))
@@ -4647,6 +4651,7 @@ mod tests {
             side_by_side_split: SideBySideSplit::SeventyThirty,
             side_by_side_camera_side: SideBySideCameraSide::Right,
             vertical_screen_framing: crate::protocol::VerticalScreenFraming::Fill,
+            vertical_camera_framing: crate::protocol::VerticalCameraFraming::Fill,
             horizontal_screen_framing: crate::protocol::HorizontalScreenFraming::Fit,
             arrangement_mode: crate::protocol::ArrangementMode::Preset,
             source_transform_overrides: std::collections::BTreeMap::new(),

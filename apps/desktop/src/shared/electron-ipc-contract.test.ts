@@ -891,6 +891,23 @@ describe('Electron IPC contract', () => {
         }
       ])
     ).toThrow('one of screen-camera')
+    // Portrait camera plan, Slice 2: the vertical camera-only scene's Framing
+    // crosses this preload too, so a GPUI-saved scene still validates.
+    expect(
+      validateElectronInvokeArgs('preview-surface:update-scene', [
+        {
+          revision: 4,
+          scene: null,
+          layout: { ...layout, layoutPreset: 'vertical-camera-only', verticalCameraFraming: 'fit' },
+          activeScreen: null
+        }
+      ])
+    ).toHaveLength(1)
+    expect(() =>
+      validateElectronInvokeArgs('preview-surface:update-scene', [
+        { revision: 4, scene: null, layout: { ...layout, verticalCameraFraming: 'stretch' } }
+      ])
+    ).toThrow()
     // Plan 227 B: Hide edges cross this preload too, whole percents 0–25.
     const cameraChromaKeyEdges = { leftPct: 3, topPct: 0, rightPct: 0, bottomPct: 25 }
     expect(

@@ -122,11 +122,12 @@ impl AvatarScreen {
             let _ = this.update(cx, |screen, cx| {
                 screen.bubbles.asked.retain(|asked| *asked != key);
                 if let Some(drawn) = drawn {
-                    if key.1 {
-                        screen.bubbles.zoomed = Some(drawn);
+                    let slot = if key.1 {
+                        &mut screen.bubbles.zoomed
                     } else {
-                        screen.bubbles.inline = Some(drawn);
-                    }
+                        &mut screen.bubbles.inline
+                    };
+                    put_drawn(slot, drawn, cx);
                 }
                 cx.notify();
             });
@@ -164,6 +165,16 @@ impl AvatarScreen {
             Some(path) => Some(path.into()),
             None => pictures::default_state("talk").map(Into::into),
         }
+    }
+}
+
+/// Puts a new bubble in its slot: a style or name change draws a new one,
+/// and the last one leaves GPUI (replaced alone, it stayed decoded and in
+/// the atlas).
+fn put_drawn(slot: &mut Option<Drawn>, drawn: Drawn, cx: &mut gpui::App) {
+    let kept = drawn.image.clone();
+    if let Some(old) = slot.replace(drawn) {
+        crate::screens::chat_media::release_replaced([old.image], [&kept], cx);
     }
 }
 
@@ -309,5 +320,29 @@ mod tests {
         assert_eq!(metrics(false), (345.0, 11.0));
         // Twice the canvas: 36 px type, a 22 px pad, a 691 px avatar.
         assert_eq!(metrics(true), (691.0, 22.0));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::screens::chat_media::cached_test_image;
+
+    #[gpui::test]
+    fn a_redrawn_bubble_releases_the_last_one(cx: &mut gpui::TestAppContext) {
+        let (_, window) = cx.add_window_view(|_, _| crate::screens::chat_media::Blank);
+        let first = cached_test_image(1, window);
+        let second = cached_test_image(2, window);
+        let drawn = |image: &Arc<Image>| Drawn {
+            key: ("style".to_string(), false),
+            image: image.clone(),
+            size: (4, 4),
+        };
+        let mut slot = None;
+        window.update(|_, cx| put_drawn(&mut slot, drawn(&first), cx));
+        window.update(|_, cx| put_drawn(&mut slot, drawn(&second), cx));
+        window.run_until_parked();
+        assert!(!window.update(|_, cx| first.is_asset_cached(cx)));
+        assert!(window.update(|_, cx| second.is_asset_cached(cx)));
     }
 }

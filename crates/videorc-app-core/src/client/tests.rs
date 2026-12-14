@@ -564,6 +564,34 @@ async fn silent_backend() -> (u16, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_request_leaves_no_pending_entry() {
+    // A caller's own timeout (or select!) drops the request before the
+    // engine answers: the entry used to stay until an answer that a silent
+    // engine never sends.
+    let (port, server) = silent_backend().await;
+    let credential = Credential {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TOKEN.to_string(),
+        verify: None,
+    };
+    let socket = BackendSocket::connect_with(&credential, SocketOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(20),
+            socket.request_with_timeout("never.answers", Value::Null, Duration::from_secs(60)),
+        )
+        .await;
+        assert!(dropped.is_err(), "the outer timeout fired first");
+    }
+    assert_eq!(socket.pending_count(), 0);
+    socket.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_says_closed_even_when_the_reader_never_saw_it() {
     let (port, server) = silent_backend().await;
     let credential = Credential {

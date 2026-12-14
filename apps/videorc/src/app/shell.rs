@@ -2452,9 +2452,9 @@ impl Shell {
                 self.settings
                     .update(cx, |settings, cx| settings.refresh(cx));
             }
-            if page == PageId::Assets {
-                self.images.update(cx, |images, cx| images.refresh(cx));
-            }
+            self.images.update(cx, |images, cx| {
+                images.set_active(page == PageId::Assets, cx)
+            });
             window.set_window_title(&nav::window_title(page));
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
@@ -2651,6 +2651,12 @@ impl Shell {
             .flex_none()
             .h(px(40.))
             .rounded(px(radius::ROW))
+            // Under a contrast theme the metal is `ButtonFace`, the window's
+            // own colour, with no shadow: the slab's edge is `ButtonText`, as
+            // the kit's Default button draws it.
+            .when(theme::is_forced(t), |slab| {
+                slab.border_1().border_color(hsla(t.secondary_foreground))
+            })
             .bg(hsla(t.chrome_fill_flat))
             .shadow(chrome::shadows(t.chrome_fill_shadow))
             .text_color(ink)

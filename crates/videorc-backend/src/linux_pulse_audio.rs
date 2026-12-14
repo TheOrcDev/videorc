@@ -226,7 +226,9 @@ pub async fn list_linux_microphones(ffmpeg_path: &str) -> Vec<Device> {
         .args(["-hide_banner", "-sources", "pulse"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // The timed-out listing dies with its future, not after it.
+        .kill_on_drop(true);
     let output = tokio::time::timeout(
         Duration::from_secs(4),
         crate::process_job::output_owned_tokio(&mut command),

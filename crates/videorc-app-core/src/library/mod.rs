@@ -480,7 +480,13 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
         let mut rows = page.items;
         self.lock().journal.reconcile(&mut rows, checkpoint);
         let totals = read_totals(&totals);
+        // A refused row's logs go when the row leaves the list (deleted, or
+        // past the first page until it loads again): kept, every failed
+        // take's logs stayed for the life of the app.
+        let listed: BTreeSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+        self.lock().logs_asked.retain(|id| listed.contains(id));
         self.data.send_modify(|data| {
+            data.logs.retain(|id, _| listed.contains(id));
             data.sessions = rows;
             data.next_cursor = page.next_cursor;
             data.totals = totals.or(data.totals);

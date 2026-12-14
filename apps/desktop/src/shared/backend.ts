@@ -778,6 +778,8 @@ export const LAYOUT_PRESET_VALUES = [
 export type CameraTransformMode = 'preset' | 'custom'
 export type SideBySideSplit = '50-50' | '60-40' | '70-30'
 export type VerticalScreenFraming = 'fill' | 'fit'
+/** The vertical camera-only scene's camera framing (portrait camera plan); Fill by default. */
+export type VerticalCameraFraming = 'fill' | 'fit'
 /** The landscape screen scenes' framing (plan 213 G3); Fit by default. */
 export type HorizontalScreenFraming = 'fit' | 'fill'
 export type ArrangementMode = 'preset' | 'freeform'
@@ -926,6 +928,14 @@ export interface LayoutSettings {
    * covers the rest. Horizontal scenes ignore it.
    */
   verticalScreenFraming: VerticalScreenFraming
+  /**
+   * How the CAMERA is framed in the vertical camera-only scene (portrait
+   * camera plan, Slice 2): 'fit' shows the whole camera picture over the
+   * scene background. Left out while 'fill' (the backend omits it too).
+   * Only the GPUI app sets it; Electron keeps it so a GPUI-saved scene
+   * stays valid and keeps its framing.
+   */
+  verticalCameraFraming?: VerticalCameraFraming
   /**
    * How the SCREEN is framed in the landscape screen scenes (Screen + camera,
    * Screen only, and Freeform over them), plan 213 G3. 'fit' (default) shows

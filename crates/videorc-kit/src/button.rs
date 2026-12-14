@@ -31,7 +31,9 @@ use crate::{
         ring_sprite, sample,
     },
     icon::{IconName, icon},
-    theme::{Appearance, faded_over, ground, hsla, is_dark, motion, resolve, with_alpha},
+    theme::{
+        Appearance, faded_over, ground, hsla, is_dark, is_forced, motion, resolve, with_alpha,
+    },
     tokens::{Color, Shadow, Stop, Theme, radius, size},
 };
 
@@ -288,7 +290,7 @@ fn metal_of(t: &Theme, variant: ButtonVariant, lit: bool) -> Option<Metal> {
             } else {
                 t.chrome_led_off_flat
             },
-            ink: t.live_foreground,
+            ink: record_ink(t, lit),
             lift: t.chrome_led_lift,
             shadow: t.chrome_led_shadow,
         }),
@@ -300,6 +302,18 @@ fn metal_of(t: &Theme, variant: ButtonVariant, lit: bool) -> Option<Metal> {
             shadow: t.chrome_copper_shadow,
         }),
         _ => None,
+    }
+}
+
+/// Record's ink, for its words and for a glyph or keycap a caller lays on it:
+/// `live_foreground`, except lit under a contrast theme, where the plate is
+/// `Highlight` and its ink `HighlightText` (`primary_foreground`), the pair
+/// Windows keeps readable in any palette a user edits.
+pub fn record_ink(t: &Theme, lit: bool) -> Color {
+    if lit && is_forced(t) {
+        t.primary_foreground
+    } else {
+        t.live_foreground
     }
 }
 
@@ -397,6 +411,10 @@ impl RenderOnce for Button {
             FontWeight::MEDIUM
         };
         let focus_id = ElementId::from((self.id.clone(), "focus"));
+        let tooltip_id = self
+            .tooltip
+            .is_some()
+            .then(|| ElementId::from((self.id.clone(), "tooltip")));
         let mut button = gpui_base::Button::new(self.id)
             .group(GROUP)
             .disabled(disabled)
@@ -441,13 +459,16 @@ impl RenderOnce for Button {
             button = button.child(chrome::ring_outline(t.ring, r));
         }
         button = button.track_focus(&focus);
-        if let Some(text) = self.tooltip {
-            button = match self.tooltip_action {
-                Some(action) => {
-                    button.tooltip(crate::tooltip::tooltip_with_action(text, action.as_ref()))
-                }
-                None => button.tooltip(crate::tooltip::tooltip(text)),
-            };
+        if let Some((text, tooltip_id)) = self.tooltip.zip(tooltip_id) {
+            // GPUI keeps a shown tooltip's view until the pointer leaves, so
+            // the tooltip reads the button's words as they are now: a press
+            // that changes them (the theme button) updates it at once.
+            let words = window.use_keyed_state(tooltip_id, cx, |_, _| text.clone());
+            if *words.read(cx) != text {
+                // No notify: this render is the frame the tooltip draws in.
+                words.update(cx, |words, _| *words = text);
+            }
+            button = button.tooltip(crate::tooltip::live_tooltip(words, self.tooltip_action));
         }
         if let Some(on_click) = self.on_click {
             button = button.on_click(move |event, window, cx| on_click(event, window, cx));
@@ -481,7 +502,14 @@ impl RenderOnce for Button {
                         .child(content)
                 } else {
                     let lit_glow = self.variant == ButtonVariant::Record && self.lit;
+                    // Under a contrast theme Default's metal is `ButtonFace`,
+                    // the window's own colour, with no shadow: its edge is
+                    // `ButtonText`, as Windows draws a button. Record and Go
+                    // Live are filled and need none.
+                    let edge = (self.variant == ButtonVariant::Default && is_forced(t))
+                        .then_some(t.secondary_foreground);
                     button
+                        .when_some(edge, |button, edge| button.border_color(hsla(edge)))
                         .bg(hsla(metal.flat))
                         .shadow(chrome::shadows(metal.shadow))
                         .active(|style| style.shadow(chrome::shadows(t.chrome_pressed_shadow)))
@@ -625,7 +653,15 @@ fn chromatic(
             .shadow(vec![edge(with_alpha(t.chrome_edge, 0.5))])
             .text_color(hsla(faded_over(t.foreground, ground, 0.5)));
     }
-    let key = if is_dark(t) { "dark" } else { "light" };
+    // The masks are cached by name. A contrast theme's bands and glints are
+    // all clear, whichever theme it is, so they share one name of their own.
+    let key = if is_forced(t) {
+        "forced"
+    } else if is_dark(t) {
+        "dark"
+    } else {
+        "light"
+    };
     let period = |stops: &[Stop]| stops.last().map_or(1.0, |stop| stop.at.max(0.01));
     let bands = t.chrome_chromatic_bands;
     let glints = t.chrome_chromatic_glints;

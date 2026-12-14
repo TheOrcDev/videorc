@@ -1001,6 +1001,27 @@ describe('backend RPC contract', () => {
       layout: { ...layoutParams.layout, sourceVisibility: { camera: false, capture: true } }
     }
     expect(validateBackendRpcParams('scene.layout.apply_live', hidden)).toEqual(hidden)
+    // Portrait camera plan, Slice 2: the vertical camera-only scene's Framing
+    // rides the layout, so a GPUI-saved scene still validates here.
+    for (const verticalCameraFraming of ['fill', 'fit'] as const) {
+      const framed = {
+        ...layoutParams,
+        layout: {
+          ...layoutParams.layout,
+          layoutPreset: 'vertical-camera-only',
+          verticalCameraFraming
+        }
+      }
+      for (const method of ['scene.layout.apply_live', 'scene.layout.apply_preview'] as const)
+        expect(validateBackendRpcParams(method, framed)).toEqual(framed)
+    }
+    for (const verticalCameraFraming of ['stretch', null, 1])
+      expect(() =>
+        validateBackendRpcParams('scene.layout.apply_live', {
+          ...layoutParams,
+          layout: { ...layoutParams.layout, verticalCameraFraming }
+        })
+      ).toThrow()
     // Plan 227 B: Hide edges ride the layout, whole percents 0–25 a side.
     const edged = {
       ...layoutParams,
@@ -4901,6 +4922,30 @@ describe('Scene pictures contract (plan 231 S5)', () => {
       ].map((picture) => ({ pictures: [picture], elapsedMs: 1 }))
     ])
       expect(() => validateBackendRpcResult('sources.scene_pictures', result)).toThrow()
+  })
+})
+
+describe('Vertical camera framing (portrait camera plan, Slice 2)', () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('../../../../protocol-fixtures/vertical-camera-framing.json', import.meta.url),
+      'utf8'
+    )
+  )
+  it('accepts a layout without the key and one that a GPUI-saved scene sent with Fit', () => {
+    for (const method of ['scene.layout.apply_preview', 'scene.layout.apply_live'] as const)
+      for (const params of [fixture.legacy, fixture.fit])
+        expect(validateBackendRpcParams(method, params)).toEqual(params)
+  })
+
+  it('rejects what serde rejects', () => {
+    for (const verticalCameraFraming of fixture.rejected)
+      expect(() =>
+        validateBackendRpcParams('scene.layout.apply_preview', {
+          ...fixture.fit,
+          layout: { ...fixture.fit.layout, verticalCameraFraming }
+        })
+      ).toThrow()
   })
 })
 

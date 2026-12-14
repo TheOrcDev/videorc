@@ -119,7 +119,7 @@ impl RenderOnce for CaptionPreviewBackdropEl {
                     CaptionPreviewBackdrop::Dark => dark_svg(),
                     _ => mixed_svg(),
                 };
-                let raster = chrome::rasterise_for_kit(svg, 512, 288);
+                let raster = chrome::rasterise_for_kit(svg, 512, 288, window);
                 div()
                     .size_full()
                     .rounded(px(radius))

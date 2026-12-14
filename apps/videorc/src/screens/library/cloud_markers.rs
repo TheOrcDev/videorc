@@ -36,6 +36,10 @@ pub(super) struct MarkersState {
     pending: bool,
     /// Only the latest read lands.
     read: u64,
+    /// The listener for new marks: it ends with this state, so a closed
+    /// dialog stops listening (a detached one read every backend event
+    /// until the next mark, one more per opening).
+    _follow: Option<gpui::Task<()>>,
 }
 
 impl LibraryScreen {
@@ -55,10 +59,14 @@ impl LibraryScreen {
             failure: None,
             pending: false,
             read: 0,
+            _follow: None,
         });
         self.markers_dialog.open(window, cx);
         self.read_markers(cx);
-        self.follow_created_markers(opening, show_id, cx);
+        let follow = self.follow_created_markers(opening, show_id, cx);
+        if let Some(state) = self.markers.as_mut() {
+            state._follow = Some(follow);
+        }
     }
 
     /// The show's Clips status and its marks, together (`useEffect` on
@@ -121,7 +129,12 @@ impl LibraryScreen {
 
     /// A new mark on the open show reads the list again; the listener ends
     /// with the dialog (or another show's).
-    fn follow_created_markers(&self, opening: u64, show_id: String, cx: &mut Context<Self>) {
+    fn follow_created_markers(
+        &self,
+        opening: u64,
+        show_id: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
         let mut events = self.studio.backend().subscribe();
         cx.spawn(async move |this, cx| {
             loop {
@@ -153,7 +166,6 @@ impl LibraryScreen {
                 }
             }
         })
-        .detach();
     }
 
     fn save_marker_clip(&mut self, marker_id: String, cx: &mut Context<Self>) {

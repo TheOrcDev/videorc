@@ -393,31 +393,40 @@ where
     let Some(lease) = lease else {
         return Ok(false);
     };
-    let mut renewal: Option<tokio::task::JoinHandle<()>> = None;
+    // Aborted when this future ends or is dropped: a caller that dropped it
+    // mid-action left the renewal running every few seconds until quit.
+    let mut renewal: Option<AbortOnDrop> = None;
     let outcome = async {
         lease.consume().await?;
         let renewing = lease.clone();
         let every = renewal_interval(lease.expires_in_ms());
-        renewal = Some(tokio::spawn(async move {
+        renewal = Some(AbortOnDrop(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
                 // A lost renew is never permanent: the consumed lease keeps
                 // its longer TTL and expires on its own.
                 let _ = renewing.renew().await;
             }
-        }));
+        })));
         action.await
     }
     .await;
-    if let Some(renewal) = renewal {
-        renewal.abort();
-    }
+    drop(renewal);
     match outcome {
         Ok(()) => Ok(true),
         Err(error) => {
             let _ = lease.release().await;
             Err(error)
         }
+    }
+}
+
+/// A task aborted when its handle drops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -514,6 +523,47 @@ mod tests {
                 ACQUIRE_REQUEST_TIMEOUT
             )
         );
+    }
+
+    /// A lease that only counts its renews.
+    struct Counting(AtomicUsize);
+
+    impl Lease for Counting {
+        fn id(&self) -> &str {
+            "counting"
+        }
+        fn expires_in_ms(&self) -> u64 {
+            750
+        }
+        fn consume(&self) -> LeaseFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn renew(&self) -> LeaseFuture<'_, Result<(), String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn release(&self) -> LeaseFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_action_stops_renewing_its_lease() {
+        let lease = Arc::new(Counting(AtomicUsize::new(0)));
+        // The caller gives up while the action still runs.
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(600),
+            run_interrupting_action(
+                Some(lease.clone() as Arc<dyn Lease>),
+                std::future::pending::<Result<(), String>>(),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+        let renewed = lease.0.load(Ordering::SeqCst);
+        assert!(renewed >= 1, "it renewed while the action ran: {renewed}");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(lease.0.load(Ordering::SeqCst), renewed);
     }
 
     #[tokio::test]

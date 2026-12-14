@@ -386,17 +386,24 @@ pub fn apply_window_appearance(appearance: Option<gpui::WindowAppearance>, cx: &
     cx.refresh_windows();
 }
 
-/// Whether the OS asks for more contrast now, where the OS answers at once:
-/// macOS's Increase Contrast, a Windows contrast theme. `None` on Linux,
-/// whose portal answers through [`watch_increase_contrast`].
-pub fn increase_contrast_now() -> Option<bool> {
+/// Whether the OS asks for more contrast and, under a Windows contrast
+/// theme, the theme's system colours (for the kit's forced palette,
+/// Chromium's forced colours), read together so one never belongs to an
+/// earlier reading than the other. The colours are `None` elsewhere and
+/// while no contrast theme is on.
+pub type ContrastReading = (bool, Option<videorc_kit::theme::SystemColors>);
+
+/// The OS's contrast now, where the OS answers at once: macOS's Increase
+/// Contrast, a Windows contrast theme. `None` on Linux, whose portal answers
+/// through [`watch_increase_contrast`].
+pub fn increase_contrast_now() -> Option<ContrastReading> {
     #[cfg(target_os = "macos")]
     {
-        macos::contrast::now()
+        macos::contrast::now().map(|on| (on, None))
     }
     #[cfg(target_os = "windows")]
     {
-        Some(windows::high_contrast_on())
+        Some(windows::contrast::read())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -408,7 +415,9 @@ pub fn increase_contrast_now() -> Option<bool> {
 /// first its value now on Linux and Windows). False where the app can't
 /// follow it live: Linux without a session bus, a Windows listener that
 /// could not start.
-pub fn watch_increase_contrast(sender: tokio::sync::mpsc::UnboundedSender<bool>) -> bool {
+pub fn watch_increase_contrast(
+    sender: tokio::sync::mpsc::UnboundedSender<ContrastReading>,
+) -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::contrast::watch(sender)
