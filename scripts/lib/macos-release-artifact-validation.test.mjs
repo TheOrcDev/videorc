@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   APP_EMBEDDED_PROFILE_RELATIVE_PATH,
+  BRIDGE_MARKER_RELATIVE_PATH,
   CAMERA_EXTENSION_ENTITLEMENT_KEYS,
   CAMERA_EXTENSION_FORBIDDEN_ENTITLEMENTS,
   CAMERA_EXTENSION_RELATIVE_PATH,
@@ -15,6 +20,7 @@ import {
   buildMacosReleaseArtifactChecks,
   cameraExtensionCheckTargets,
   entitlementKeyFailures,
+  evaluateBridgeMarkerCheck,
   evaluatePathAbsentCheck,
   evaluateSingleEmbeddedProfileCheck,
   nestedExecutableCheckTargets,
@@ -99,7 +105,8 @@ describe('buildMacosReleaseArtifactChecks', () => {
         'bundled X OAuth1 consumer secret (videorc-backend)',
         'bundled YouTube OAuth client ID (videorc-backend)',
         'bundled YouTube OAuth client secret (videorc-backend)',
-        'bundled Kick client secret absent from app.asar'
+        'bundled Kick client secret absent from app.asar',
+        'GPUI bridge marker (Contents/Resources/bridge-to-gpui from 0.39.0)'
       ]
     )
     assert.deepEqual(checks[0].args, [
@@ -738,5 +745,123 @@ describe('release artifact report redaction', () => {
     assert.match(report, /\[fail\] Gatekeeper assess/)
     assert.match(report, /  rejected/)
     assert.doesNotMatch(report, /unused success output/)
+  })
+})
+
+describe('GPUI bridge release gate (plan 262 B3)', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+  it('requires Contents/Resources/bridge-to-gpui at/above 0.39.0 and refuses it below 0.39.0', () => {
+    assert.equal(BRIDGE_MARKER_RELATIVE_PATH, 'Contents/Resources/bridge-to-gpui')
+    const check = buildMacosReleaseArtifactChecks('/release/Videorc.app').find(
+      (candidate) => candidate.id === 'bridge-marker'
+    )
+    assert.ok(check, 'bridge-marker check must be included for .app artifacts')
+    assert.equal(check.markerPath, '/release/Videorc.app/Contents/Resources/bridge-to-gpui')
+    assert.equal(
+      buildMacosReleaseArtifactChecks('/release/Videorc.dmg').some(
+        (candidate) => candidate.id === 'bridge-marker'
+      ),
+      false
+    )
+
+    // 0.39.0 without the marker: refused.
+    const missing = evaluateBridgeMarkerCheck(check, {
+      readAppVersion: () => '0.39.0',
+      exists: () => false
+    })
+    assert.equal(missing.ok, false)
+    assert.match(missing.output, /Contents\/Resources\/bridge-to-gpui/)
+    assert.match(missing.output, /0\.39\.0/)
+    assert.match(missing.output, /dist:release:bridge/)
+
+    // 0.39.0 and higher with the marker: accepted.
+    for (const version of ['0.39.0', '0.39.1', '0.40.0']) {
+      assert.deepEqual(
+        evaluateBridgeMarkerCheck(check, {
+          readAppVersion: () => version,
+          exists: (file) => file === check.markerPath
+        }),
+        { ok: true, output: '' }
+      )
+    }
+
+    // Below 0.39.0 without the marker: accepted; WITH the marker: refused.
+    for (const version of ['0.38.4', '0.38.5']) {
+      assert.deepEqual(
+        evaluateBridgeMarkerCheck(check, {
+          readAppVersion: () => version,
+          exists: () => false
+        }),
+        { ok: true, output: '' }
+      )
+      const premature = evaluateBridgeMarkerCheck(check, {
+        readAppVersion: () => version,
+        exists: (file) => file === check.markerPath
+      })
+      assert.equal(premature.ok, false)
+      assert.match(premature.output, /unexpected Contents\/Resources\/bridge-to-gpui/)
+      assert.match(premature.output, new RegExp(version.replaceAll('.', '\\.')))
+    }
+
+    // Unreadable Info.plist fails closed.
+    const unreadable = evaluateBridgeMarkerCheck(check, {
+      readAppVersion: () => null,
+      exists: () => true
+    })
+    assert.equal(unreadable.ok, false)
+    assert.match(unreadable.output, /CFBundleShortVersionString/)
+  })
+
+  it('reads CFBundleShortVersionString from an on-disk Info.plist and checks the marker both ways', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'videorc-bridge-marker-check-'))
+    try {
+      const appPath = join(dir, 'Videorc.app')
+      mkdirSync(join(appPath, 'Contents', 'Resources'), { recursive: true })
+      const writePlist = (version) =>
+        writeFileSync(
+          join(appPath, 'Contents', 'Info.plist'),
+          [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<plist version="1.0"><dict>',
+            '  <key>CFBundleShortVersionString</key>',
+            `  <string>${version}</string>`,
+            '</dict></plist>'
+          ].join('\n')
+        )
+      const check = buildMacosReleaseArtifactChecks(appPath).find(
+        (candidate) => candidate.id === 'bridge-marker'
+      )
+
+      // 0.38.5 without marker passes; with marker fails.
+      writePlist('0.38.5')
+      assert.deepEqual(evaluateBridgeMarkerCheck(check), { ok: true, output: '' })
+      writeFileSync(join(appPath, 'Contents', 'Resources', 'bridge-to-gpui'), '')
+      assert.equal(evaluateBridgeMarkerCheck(check).ok, false)
+
+      // 0.39.0 with marker passes; without marker fails.
+      writePlist('0.39.0')
+      assert.deepEqual(evaluateBridgeMarkerCheck(check), { ok: true, output: '' })
+      rmSync(join(appPath, 'Contents', 'Resources', 'bridge-to-gpui'))
+      assert.equal(evaluateBridgeMarkerCheck(check).ok, false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('both macOS Electron release entry points pick the bridge script only at/above 0.39.0', () => {
+    const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
+    assert.match(
+      rootPkg.scripts['dist:desktop:release'],
+      /node scripts\/dist-desktop-macos-release\.mjs\b/
+    )
+    const distRunner = readFileSync(
+      join(repoRoot, 'scripts', 'dist-desktop-macos-release.mjs'),
+      'utf8'
+    )
+    assert.match(distRunner, /macosDesktopReleaseScript\(desktopPackage\.version\)/)
+    const releaseBuild = readFileSync(join(repoRoot, 'scripts', 'release-build-macos.mjs'), 'utf8')
+    assert.match(releaseBuild, /macosDesktopReleaseScript\(desktopPackage\.version\)/)
+    assert.match(releaseBuild, /args\.includes\(distScript\)/)
   })
 })

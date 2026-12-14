@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
-import { dirname, resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { evaluateMacosBridgeFeedPreflight } from './lib/gpui-bridge-version.mjs'
 import {
   assertNoReleaseOriginPending,
   probeReleaseUploadOrigin,
@@ -13,9 +15,30 @@ import { releaseUploadOriginCapabilities } from './lib/release-upload-s3.mjs'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 try {
+  const desktopPackage = JSON.parse(
+    await readFile(join(repoRoot, 'apps', 'desktop', 'package.json'), 'utf8')
+  )
+  const bridgeCheck = await evaluateMacosBridgeFeedPreflight({
+    version: desktopPackage.version
+  })
   const { origins, primaryName } = resolveReleaseUploadOrigins()
   await assertNoReleaseOriginPending(repoRoot)
   const lines = []
+  if (bridgeCheck.ok) {
+    if (bridgeCheck.skipped) {
+      lines.push(`[ok] bridge version: ${bridgeCheck.note}`)
+    } else if (bridgeCheck.note) {
+      lines.push(`[note] bridge version: ${bridgeCheck.note}`)
+    } else {
+      lines.push(
+        `[ok] bridge version: ${bridgeCheck.bridgeVersion} > live GPUI ${bridgeCheck.liveGpuiVersion}`
+      )
+    }
+  } else {
+    for (const problem of bridgeCheck.problems) {
+      lines.push(`[fail] bridge version: ${problem}`)
+    }
+  }
   let primaryReachable = false
   for (const { config, name } of origins) {
     const role = name === primaryName ? 'primary' : 'mirror'
@@ -35,6 +58,11 @@ try {
         ? `[ok] origin ${name} (${role}): reachable with a trusted TLS issuer`
         : `[warn] origin ${name} (${role}): UNREACHABLE (${probe.reason})`
     )
+  }
+  if (!bridgeCheck.ok) {
+    console.error(`macos-release-upload-preflight: FAIL (${bridgeCheck.problems.join('; ')})`)
+    for (const line of lines) console.error(line)
+    process.exit(1)
   }
   if (!primaryReachable) {
     console.error(

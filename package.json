@@ -123,7 +123,7 @@
     "dist:desktop:windows:release": "pnpm dist:desktop:windows:signed && pnpm release:validate:windows",
     "dist:desktop": "pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos && pnpm package:preflight:macos && pnpm --filter @videorc/desktop dist",
     "dist:desktop:signed": "pnpm release:preflight:macos && pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos && pnpm package:preflight:macos && pnpm --filter @videorc/desktop dist:signed && pnpm release:manifest:macos",
-    "dist:desktop:release": "pnpm release:preflight:macos && pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos && pnpm package:preflight:macos && pnpm --filter @videorc/desktop dist:release && pnpm release:manifest:macos",
+    "dist:desktop:release": "pnpm release:preflight:macos && pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos && pnpm package:preflight:macos && node scripts/dist-desktop-macos-release.mjs && pnpm release:manifest:macos",
     "analyze:recording": "node scripts/analyze-recording.mjs",
     "analyze:startup": "node scripts/analyze-startup-resolution.mjs",
     "probe:video-understanding": "node scripts/video-understanding-probe.mjs",

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, lstatSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +12,7 @@ import {
   parsePlistXml,
   restrictedCameraEntitlementKeys
 } from './camera-extension-identifiers.mjs'
+import { MACOS_BRIDGE_FLOOR_VERSION, isAtOrAboveBridgeFloor } from './gpui-bridge-version.mjs'
 
 export function artifactKindFromPath(path) {
   if (String(path).endsWith('.app')) {
@@ -121,6 +123,89 @@ export function nestedExecutableCheckTargets(appPath) {
 }
 
 export const LIBSRT_RELATIVE_PATH = 'Contents/Resources/libsrt/lib/libsrt.dylib'
+
+/**
+ * Plan 262 B3: every macOS Electron release from `0.39.0` on must carry the
+ * GPUI bridge marker so held installs keep reading the bridge path on future
+ * fixes.
+ */
+export const BRIDGE_MARKER_RELATIVE_PATH = 'Contents/Resources/bridge-to-gpui'
+
+function readPlistShortVersion(infoPlistPath) {
+  try {
+    const raw = readFileSync(infoPlistPath)
+    if (!raw.subarray(0, 6).equals(Buffer.from('bplist', 'ascii'))) {
+      const text = raw.toString('utf8')
+      const match = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(text)
+      if (match) return match[1].trim()
+    }
+  } catch {
+    return null
+  }
+  const result = spawnSync(
+    'plutil',
+    [
+      '-extract',
+      'CFBundleShortVersionString',
+      'raw',
+      '-expect',
+      'string',
+      '-n',
+      '-o',
+      '-',
+      infoPlistPath
+    ],
+    { encoding: 'utf8' }
+  )
+  return result.status === 0 ? result.stdout.trim() || null : null
+}
+
+/**
+ * Pure (IO injected). Plan 262 B3: refuses a macOS Electron app bundle at or
+ * above `0.39.0` that lacks `Contents/Resources/bridge-to-gpui`, and refuses a
+ * bundle below `0.39.0` that carries it (so a pre-switch hotfix like `0.38.5`
+ * cannot ship as a bridge). Fails closed when the version cannot be read from
+ * `Info.plist`.
+ */
+export function evaluateBridgeMarkerCheck(
+  check,
+  { exists = existsSync, readAppVersion = readPlistShortVersion } = {}
+) {
+  if (check.type !== 'bridge-marker') {
+    throw new Error(`Unsupported release validation check type: ${check.type}`)
+  }
+  const version =
+    typeof check.appVersion === 'string' && check.appVersion.trim().length > 0
+      ? check.appVersion.trim()
+      : readAppVersion(check.infoPlistPath)
+  if (!version) {
+    return {
+      ok: false,
+      output: `could not read CFBundleShortVersionString from ${check.infoPlistPath}`
+    }
+  }
+  if (!isAtOrAboveBridgeFloor(version)) {
+    if (exists(check.markerPath)) {
+      return {
+        ok: false,
+        output:
+          `unexpected ${BRIDGE_MARKER_RELATIVE_PATH}: macOS Electron builds below ` +
+          `${MACOS_BRIDGE_FLOOR_VERSION} (got ${version}) must not carry the GPUI bridge marker`
+      }
+    }
+    return { ok: true, output: '' }
+  }
+  if (exists(check.markerPath)) {
+    return { ok: true, output: '' }
+  }
+  return {
+    ok: false,
+    output:
+      `missing ${BRIDGE_MARKER_RELATIVE_PATH}: macOS Electron builds at or above ` +
+      `${MACOS_BRIDGE_FLOOR_VERSION} (got ${version}) must be bridge builds ` +
+      '(pnpm --filter @videorc/desktop dist:release:bridge)'
+  }
+}
 
 /**
  * Plan 255: the SRT Camera's library (electron-builder extraResources, signed
@@ -493,7 +578,7 @@ export function stdoutExpectationFailures(check, stdout) {
   return failures
 }
 
-export function buildMacosReleaseArtifactChecks(path) {
+export function buildMacosReleaseArtifactChecks(path, { appVersion } = {}) {
   const kind = artifactKindFromPath(path)
   if (!kind) {
     throw new Error(`Unsupported macOS release artifact: ${path}`)
@@ -599,7 +684,16 @@ export function buildMacosReleaseArtifactChecks(path) {
       ...cameraExtensionCheckTargets(path),
       ...bundledXOauth1ConsumerCheckTargets(path),
       ...bundledYoutubeOauthCheckTargets(path),
-      ...bundledKickSecretLeakCheckTargets(path)
+      ...bundledKickSecretLeakCheckTargets(path),
+      {
+        id: 'bridge-marker',
+        label: `GPUI bridge marker (${BRIDGE_MARKER_RELATIVE_PATH} from ${MACOS_BRIDGE_FLOOR_VERSION})`,
+        type: 'bridge-marker',
+        appPath: path,
+        markerPath: `${path}/${BRIDGE_MARKER_RELATIVE_PATH}`,
+        infoPlistPath: infoPlist,
+        ...(appVersion !== undefined ? { appVersion } : {})
+      }
     ]
   }
 

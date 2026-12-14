@@ -3147,6 +3147,7 @@ async function captureDecayD3GateScriptClosure() {
       ['scripts/smoke-recording-session-decay.mjs']
     ],
     ['scripts/preflight-macos-package.mjs', ['scripts/smoke-noise-cleanup.mjs']],
+    ['scripts/dist-desktop-macos-release.mjs', ['apps/desktop/scripts/staple-dmg.mjs']],
     ['scripts/lib/macos-d3-sealed-candidate.mjs', ['scripts/validate-macos-release-artifact.mjs']]
   ])
   const queuedPackageScripts = []
