@@ -3218,6 +3218,8 @@ impl Render for Shell {
                                         },
                                     )),
                                 )
+                                // Plan 263 R4: "Ring light" while it is on.
+                                .children(crate::ring_light::status_chip(cx))
                                 .child(self.notices.clone()),
                         ),
                 )

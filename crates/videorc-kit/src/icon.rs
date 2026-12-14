@@ -107,6 +107,9 @@ pub enum IconName {
     DownloadSimple,
     /// `FastIcon` (Phosphor's Lightning).
     Lightning,
+    /// `RingLightIcon` (Phosphor's Lightbulb): Videorc's ring light, the
+    /// frame of light along a screen's edges (plan 263).
+    Lightbulb,
     /// `VerifiedIcon` (Phosphor's ShieldCheck).
     ShieldCheck,
     /// `VideoFileIcon` (Phosphor's FileVideo).
@@ -382,6 +385,7 @@ impl IconName {
             IconName::Crosshair => include_bytes!("../icons/crosshair.svg"),
             IconName::DownloadSimple => include_bytes!("../icons/download-simple.svg"),
             IconName::Lightning => include_bytes!("../icons/lightning.svg"),
+            IconName::Lightbulb => include_bytes!("../icons/lightbulb.svg"),
             IconName::ShieldCheck => include_bytes!("../icons/shield-check.svg"),
             IconName::FileVideo => include_bytes!("../icons/file-video.svg"),
             IconName::Waveform => include_bytes!("../icons/waveform.svg"),

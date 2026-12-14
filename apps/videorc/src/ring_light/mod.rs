@@ -17,9 +17,12 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod ui;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, Global, Task};
@@ -260,11 +263,19 @@ pub struct Core {
     /// Debug smokes (`smoke:ring-light-capture`): the light in the ring
     /// light's marker colour, so a capture can be searched for it.
     marker: bool,
+    /// Every screen's name seen this run, so a disconnected one is still
+    /// named ("Studio Display was disconnected.").
+    known_names: BTreeMap<DisplayId, String>,
 }
 
 impl Core {
     pub fn new(settings: RingLightSettings, mut presenter: Box<dyn Presenter>) -> Self {
         presenter.refresh_screens();
+        let known_names = presenter
+            .screens()
+            .into_iter()
+            .map(|screen| (screen.id, screen.name))
+            .collect();
         let mut light = RingLight::default();
         if let Some(reason) = presenter.unavailable_reason() {
             light.set_unavailable(reason);
@@ -278,6 +289,7 @@ impl Core {
             last_error: None,
             capture: None,
             marker: false,
+            known_names,
         }
     }
 
@@ -407,6 +419,10 @@ impl Core {
     pub fn screens_changed(&mut self, now: Instant) -> bool {
         self.presenter.refresh_screens();
         let screens = self.presenter.screens();
+        for screen in &screens {
+            self.known_names
+                .insert(screen.id.clone(), screen.name.clone());
+        }
         self.light.screens_changed(
             &screens,
             self.settings.display.as_ref(),
@@ -457,6 +473,12 @@ impl Core {
 
     pub fn set_capturable(&mut self, capturable: bool) {
         self.presenter.set_capturable(capturable);
+    }
+
+    /// The name of the screen it is lost from, as last seen this run.
+    pub fn lost_display_name(&self) -> Option<String> {
+        let display = self.light.state().display()?;
+        self.known_names.get(display).cloned()
     }
 
     /// The name of the screen it is on or lost from.
@@ -538,6 +560,8 @@ impl Core {
 /// The GPUI entity around [`Core`].
 pub struct RingLightController {
     core: Core,
+    /// ⌘K's "Ring light settings": the Studio's control opens its popover.
+    settings_requested: bool,
     local_dir: PathBuf,
     arming: Option<Task<()>>,
     fade: Option<Task<()>>,
@@ -579,6 +603,7 @@ impl RingLightController {
         let _ = &cx;
         Self {
             core,
+            settings_requested: false,
             local_dir,
             arming: None,
             fade: None,
@@ -589,6 +614,16 @@ impl RingLightController {
 
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    /// ⌘K's "Ring light settings".
+    pub fn request_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_requested = true;
+        cx.notify();
+    }
+
+    pub fn take_settings_request(&mut self) -> bool {
+        std::mem::take(&mut self.settings_requested)
     }
 
     pub fn state(&self) -> &RingLightState {
@@ -729,23 +764,87 @@ impl RingLightController {
             self.core.sync();
             self.arming = None;
         }
+        mirror_for_palette(self.core.state());
         cx.notify();
     }
 }
 
-pub struct RingLightGlobal(pub Entity<RingLightController>);
+pub struct RingLightGlobal {
+    pub controller: Entity<RingLightController>,
+    pub panels: ui::Panels,
+}
 
 impl Global for RingLightGlobal {}
+
+/// What ⌘K reads (its rows are built without a GPUI context): off, on, or
+/// unavailable, mirrored on every change.
+static PALETTE_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteState {
+    Off,
+    On,
+    Unavailable,
+}
+
+fn mirror_for_palette(state: &RingLightState) {
+    let value = match state {
+        RingLightState::Unavailable { .. } => 2,
+        state if state.is_on() => 1,
+        _ => 0,
+    };
+    PALETTE_STATE.store(value, Ordering::Relaxed);
+}
+
+pub fn palette_state() -> PaletteState {
+    match PALETTE_STATE.load(Ordering::Relaxed) {
+        1 => PaletteState::On,
+        2 => PaletteState::Unavailable,
+        _ => PaletteState::Off,
+    }
+}
 
 /// Sets the ring light up for the app's life; it starts off.
 pub fn install(local_dir: PathBuf, cx: &mut App) -> Entity<RingLightController> {
     let controller = cx.new(|cx| RingLightController::new(local_dir, platform_presenter(), cx));
-    cx.set_global(RingLightGlobal(controller.clone()));
+    mirror_for_palette(controller.read(cx).state());
+    let panels = ui::Panels::new(&controller, cx);
+    cx.set_global(RingLightGlobal {
+        controller: controller.clone(),
+        panels,
+    });
     controller
 }
 
 pub fn controller(cx: &App) -> Option<Entity<RingLightController>> {
-    cx.try_global::<RingLightGlobal>().map(|g| g.0.clone())
+    cx.try_global::<RingLightGlobal>()
+        .map(|g| g.controller.clone())
+}
+
+/// The control under the Preview.
+pub fn studio_control(cx: &App) -> Option<Entity<ui::RingLightPanel>> {
+    cx.try_global::<RingLightGlobal>()
+        .map(|g| g.panels.studio.clone())
+}
+
+/// The status bar chip (it draws nothing while the light is off).
+pub fn status_chip(cx: &App) -> Option<Entity<ui::RingLightPanel>> {
+    cx.try_global::<RingLightGlobal>()
+        .map(|g| g.panels.status_bar.clone())
+}
+
+/// ⌘K: on or off through the toggle's path.
+pub fn set_on(on: bool, cx: &mut App) {
+    if let Some(controller) = controller(cx) {
+        controller.update(cx, |this, cx| this.set_on(on, cx));
+    }
+}
+
+/// ⌘K's "Ring light settings": the Studio's control opens its popover.
+pub fn request_settings(cx: &mut App) {
+    if let Some(controller) = controller(cx) {
+        controller.update(cx, |this, cx| this.request_settings(cx));
+    }
 }
 
 /// The main window closed (`ExitGuard::close_main`): the light goes off.

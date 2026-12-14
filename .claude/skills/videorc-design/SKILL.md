@@ -174,6 +174,11 @@ for the owner, not a design choice.
     Liquid Chrome under the coats; the owner disliked it moving (2026-10-29)
     and then had it removed entirely the same day. Windows are the plain
     solid; never bring the still back.
+    - **One exception: the ring light** (owner, 2026-12-14, plan 263). Its
+      native panel is transparent and click-through, over every app, while
+      the main window is open. It is not UI but a light source: no text,
+      no control, never a window to read. Don't "fix" it into an opaque
+      window; every other window stays opaque.
   - **Shine on the controls and edges only** (D2): primary buttons, switch
     and slider beads, selected plates, chips and keys. Panels, menus,
     dialogs, toasts and text stay flat. No gradient text, no sheen on the
@@ -692,6 +697,18 @@ links home.
   room is open (until plan 258 S8) the effect tiles are disabled with
   "Background effects come to rooms in a later update."; Off and the two
   screens stay.
+- **Ring light** (plan 263, owner 2026-12-14): under the Preview, at the
+  start of the stage's foot row in every Preview state (the Show stage
+  included): the Ring light toggle (pressed on the chrome plate while on)
+  and its caret, "Ring light settings", which opens a 320 px popover below
+  it so the Preview stays in view (the switch, Screen, Brightness, Width,
+  Warmth with its word, Edges, "Turn on when I record or go live", and the
+  honest lines). Mirrors: the status bar's "Ring light" chip, only while it
+  is on, on every page; ⌘K's "Turn on ring light" / "Turn off ring light"
+  and "Ring light settings"; the global shortcut, unset by default. No
+  menu bar icon and no Window menu entry: it lives only while the main
+  window is open. A setting applies at once, and the Preview right above
+  is the confirmation, so no toast.
 - **The local file**: Output ("Where recordings go", quality). Recordings
   themselves live in Library.
 - **Avatar** (plan 239, owner 2026-11-15): the Avatar page (Livestream, ⌘8;

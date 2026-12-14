@@ -927,6 +927,33 @@ impl StudioPage {
     /// buttons while it is closed or has no native surface (P131). Retry
     /// preview while the open Preview failed (P146) and the permission fix
     /// while it waits for a grant (P133) join the row.
+    /// Plan 263 R4: the row under the stage in every Preview state: the
+    /// Ring light control at its start, then whatever the dock row (or the
+    /// stage buttons) draws, pushed to the end. With the closed card or the
+    /// Show stage it holds the Ring light control alone; the Show stage's
+    /// column has no gutter, so the row carries its own there.
+    fn stage_foot(
+        &self,
+        preview_replaced: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let end = (!preview_replaced)
+            .then(|| self.dock_row(window, cx))
+            .flatten();
+        div()
+            .id("studio-stage-foot")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(preview_replaced, |row| {
+                row.px(px(size::GUTTER)).pb(px(size::GUTTER))
+            })
+            .children(crate::ring_light::studio_control(cx))
+            .child(div().flex_1().min_w_0().children(end))
+            .into_any_element()
+    }
+
     fn dock_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (closed, can_float) = {
             let preview = self.preview.read(cx);
@@ -1233,11 +1260,7 @@ impl Render for StudioPage {
             .min_w_0()
             .children(title)
             .child(stage)
-            .children(
-                (!preview_replaced)
-                    .then(|| self.dock_row(window, cx))
-                    .flatten(),
-            )
+            .child(self.stage_foot(preview_replaced, window, cx))
             .children(health);
         // "Session inspector" (P114): cloud resume, the session section,
         // chat, audio, quick settings and takeover, in that order. Open Audio
