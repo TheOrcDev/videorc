@@ -458,6 +458,30 @@ fn finalization_patches_rows_and_journals_late_pages() {
     assert!(is_finalizing(&later[0]));
 }
 
+#[test]
+fn the_finalization_journal_keeps_only_the_newest_takes() {
+    // One event per take used to stay for the life of the app.
+    let mut journal = FinalizationJournal::default();
+    for take in 0..1000 {
+        journal.record(&finalization(
+            &format!("s{take}"),
+            RecordingFinalizationState::Finalized,
+        ));
+    }
+    assert_eq!(journal.len(), FINALIZATION_JOURNAL_CAP);
+    // A page asked for before the newest take still gets its event.
+    let checkpoint = journal.checkpoint() - 1;
+    let mut done = finalization("s1000", RecordingFinalizationState::Finalized);
+    done.mp4_path = Some("/new.mp4".into());
+    journal.record(&done);
+    let mut late = vec![session(
+        json!({"id": "s1000", "outputPath": "/new.mkv", "finalizationState": "finalizing"}),
+    )];
+    journal.reconcile(&mut late, checkpoint);
+    assert_eq!(late[0].mp4_path.as_deref(), Some("/new.mp4"));
+    assert_eq!(journal.len(), FINALIZATION_JOURNAL_CAP);
+}
+
 fn log(code: &str, message: &str) -> SessionLogEntry {
     serde_json::from_value(json!({
         "id": "l1", "sessionId": "s1", "level": "error", "code": code,

@@ -746,11 +746,19 @@ pub fn finalization_event_needs_refresh(
 /// `FinalizationSnapshotJournal`: events received after a list request
 /// began are replayed onto its answer, so a late page never turns a
 /// finished MP4 back into an MKV.
+///
+/// It keeps the newest [`FINALIZATION_JOURNAL_CAP`] takes only: a list
+/// request is answered in seconds, so an event that many takes old can't
+/// be newer than any page still in flight. Unbounded, it kept one event per
+/// take for the life of the app.
 #[derive(Debug, Default, Clone)]
 pub struct FinalizationJournal {
     sequence: u64,
     events: BTreeMap<String, (u64, RecordingFinalizationEvent)>,
 }
+
+/// How many takes' last finalization events [`FinalizationJournal`] keeps.
+pub const FINALIZATION_JOURNAL_CAP: usize = 64;
 
 impl FinalizationJournal {
     pub fn checkpoint(&self) -> u64 {
@@ -761,6 +769,26 @@ impl FinalizationJournal {
         self.sequence += 1;
         self.events
             .insert(event.session_id.clone(), (self.sequence, event.clone()));
+        if self.events.len() > FINALIZATION_JOURNAL_CAP {
+            // The oldest take's event goes (one at most per record).
+            if let Some(oldest) = self
+                .events
+                .iter()
+                .min_by_key(|(_, (sequence, _))| *sequence)
+                .map(|(id, _)| id.clone())
+            {
+                self.events.remove(&oldest);
+            }
+        }
+    }
+
+    /// How many takes' events the journal holds.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 
     pub fn reconcile(&self, rows: &mut [SessionListItem], since: u64) {
