@@ -242,6 +242,25 @@ function lockAgeMs(lockPath, now) {
   }
 }
 
+/**
+ * Windows: a lock directory another process is removing while some handle
+ * (a waiter's stat, Defender, the indexer) is still open on it stays in
+ * STATUS_DELETE_PENDING. stat, read and mkdir on it fail with EPERM until the
+ * last handle closes, so it reads as "gone" but can't be made yet. That is a
+ * lock still on its way out: wait a poll and try again. On POSIX, EPERM from
+ * mkdir is a real permission problem and is thrown.
+ *
+ * A real Windows permission denial is EPERM too and looks the same, so the
+ * wait is bounded: after DELETE_PENDING_GRACE_MS of EPERM in a row the take
+ * gives up and says it may be either.
+ */
+export function isDeletePending(error, platform = process.platform) {
+  return platform === 'win32' && error?.code === 'EPERM'
+}
+
+/** How long mkdir may keep failing with EPERM on Windows before the take gives up. */
+export const DELETE_PENDING_GRACE_MS = 10_000
+
 // What this process holds, for `requireAppRunLock` and the exit hooks.
 let held = null
 /** Does this process hold the app-run lock it took itself? */
@@ -267,7 +286,8 @@ function installReleaseHooks() {
 /**
  * Takes the lock, waiting for a live holder. Resolves with `{ lockPath,
  * release, held }` (`held: 'self' | 'ancestor' | 'taken'`).
- * Injection points (`alive`, `ancestors`, `now`, `sleep`) are for tests.
+ * Injection points (`alive`, `ancestors`, `now`, `sleep`, `makeDir`,
+ * `writeFile`, `platform`) are for tests.
  */
 export async function acquireAppRunLock({
   lane = process.env.VIDEORC_LANE || 'unnamed-lane',
@@ -280,16 +300,48 @@ export async function acquireAppRunLock({
   now = Date.now,
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   onWait = () => {},
-  pid = process.pid
+  pid = process.pid,
+  makeDir = mkdirSync,
+  writeFile = writeFileSync,
+  platform = process.platform
 } = {}) {
   if (held && held.lockPath === lockPath) return { ...held, held: 'self' }
   const deadline = now() + timeoutMs
   let lastWaitNote = Number.NEGATIVE_INFINITY
+  // When mkdir started failing with EPERM (Windows delete-pending), or null.
+  let epermSince = null
   for (;;) {
+    let made = false
     try {
-      mkdirSync(lockPath)
+      makeDir(lockPath)
+      made = true
+    } catch (error) {
+      // Only the take itself (mkdir) can meet a lock still being removed. An
+      // EPERM from the owner write below is a real error: it throws.
+      if (isDeletePending(error, platform)) {
+        // The lock is still being removed (it read as cleared or gone a
+        // moment ago): held for now, so wait a poll before the next take.
+        // Only for a short grace: a real permission denial is EPERM too.
+        epermSince ??= now()
+        if (now() - epermSince >= DELETE_PENDING_GRACE_MS || now() >= deadline) {
+          throw new Error(
+            `${lockPath} is still being removed or access denied (EPERM); retried ${Math.round((now() - epermSince) / 1000)} s.`,
+            { cause: error }
+          )
+        }
+        if (now() - lastWaitNote >= 60_000) {
+          lastWaitNote = now()
+          onWait(null)
+        }
+        await sleep(pollMs)
+        continue
+      }
+      if (error.code !== 'EEXIST') throw error
+    }
+    epermSince = null
+    if (made) {
       const owner = formatOwner({ lane, pid, time: new Date(now()) })
-      writeFileSync(join(lockPath, 'owner'), owner)
+      writeFile(join(lockPath, 'owner'), owner)
       const mine = owner
       const handle = {
         lockPath,
@@ -310,8 +362,6 @@ export async function acquireAppRunLock({
       held = handle
       installReleaseHooks()
       return handle
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error
     }
     const ownerText = readOwnerRaw(lockPath)
     const owner = ownerText === null ? null : parseOwner(ownerText)
