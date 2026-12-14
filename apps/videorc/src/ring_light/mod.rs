@@ -5,9 +5,10 @@
 //!   window is open (owner, Q2): closing it (on macOS it hides, `app::exit`)
 //!   or quitting turns it off, and it always starts off (Q3).
 //! - **One presenter per platform** behind [`Presenter`]: on macOS a native
-//!   `NSPanel` of Core Animation layers ([`macos`]); elsewhere, for now, the
-//!   control is disabled with its reason (Linux is slice R6; Windows stays
-//!   on Electron, plan 262 D18).
+//!   `NSPanel` of Core Animation layers ([`macos`]); on Linux GPUI windows,
+//!   layer shell on Wayland and override-redirect on X11 (`linux`, R6);
+//!   elsewhere the control is disabled with its reason (Windows stays on
+//!   Electron, plan 262 D18).
 //! - **Settings** live in `ui-local.json` as one string
 //!   ([`RingLightSettings::to_stored`]); the on state is never stored.
 //!
@@ -15,6 +16,8 @@
 //! presenter; [`RingLightController`] is its GPUI entity (the arming timer,
 //! the fade, the screen observer, the views that follow it).
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod ui;
@@ -39,7 +42,7 @@ use videorc_app_core::ring_light::{
 use videorc_app_core::studio::ui_local::UiLocal;
 
 /// The control's disabled reason where no presenter exists yet.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
 pub const UNAVAILABLE_ELSEWHERE: &str = "The ring light isn't available on this system yet.";
 
 type AppStudio = Studio<BackendClient>;
@@ -200,12 +203,12 @@ pub trait Presenter {
 }
 
 /// A platform without a presenter: the control is disabled with a reason.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
 pub struct Unsupported {
     reason: String,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
 impl Unsupported {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -214,7 +217,7 @@ impl Unsupported {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "linux")), test))]
 impl Presenter for Unsupported {
     fn unavailable_reason(&self) -> Option<String> {
         Some(self.reason.clone())
@@ -240,13 +243,19 @@ impl Presenter for Unsupported {
 }
 
 /// This platform's presenter.
-fn platform_presenter() -> Box<dyn Presenter> {
+fn platform_presenter(cx: &mut App) -> Box<dyn Presenter> {
     #[cfg(target_os = "macos")]
     {
+        let _ = cx;
         Box::new(macos::MacPresenter::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
+        Box::new(linux::LinuxPresenter::new(cx))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = cx;
         Box::new(Unsupported::new(UNAVAILABLE_ELSEWHERE))
     }
 }
@@ -813,7 +822,8 @@ pub fn palette_state() -> PaletteState {
 
 /// Sets the ring light up for the app's life; it starts off.
 pub fn install(local_dir: PathBuf, cx: &mut App) -> Entity<RingLightController> {
-    let controller = cx.new(|cx| RingLightController::new(local_dir, platform_presenter(), cx));
+    let presenter = platform_presenter(cx);
+    let controller = cx.new(|cx| RingLightController::new(local_dir, presenter, cx));
     mirror_for_palette(controller.read(cx).state());
     let panels = ui::Panels::new(&controller, cx);
     cx.set_global(RingLightGlobal {

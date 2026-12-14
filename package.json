@@ -196,6 +196,7 @@
     "smoke:remote-control": "node scripts/smoke-remote-control-app.mjs",
     "smoke:replay-buffer": "node scripts/smoke-replay-buffer-app.mjs",
     "smoke:remote-lan": "node scripts/smoke-remote-lan-app.mjs",
+    "smoke:ring-light:linux": "node scripts/smoke-ring-light-linux.mjs",
     "smoke:agent-mcp": "node scripts/smoke-agent-mcp-app.mjs",
     "smoke:record-latency": "node scripts/smoke-record-latency-app.mjs",
     "smoke:record-latency:gate": "node scripts/smoke-record-latency-app.mjs --enforce",

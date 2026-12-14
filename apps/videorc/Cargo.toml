@@ -43,7 +43,7 @@ videorc-app-core = { workspace = true }
 # The Session section's clock for the core's on-air facts.
 chrono = "0.4"
 # New scene ids (the Scene page's Duplicate, plan 260 Phase 3).
-uuid = { version = "1.19", features = ["v4"] }
+uuid = { version = "1.19", features = ["v4", "v5"] }
 # The core's own runtime (two workers), beside GPUI's executor.
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros"] }
 # The preview element (plan 260 S2.3a, L1): the presenter, the lease feed,
@@ -88,7 +88,12 @@ futures-util = "0.3"
 # Follow the app in front on X11 (`_NET_ACTIVE_WINDOW`); same crate the
 # preview's X11 child already uses. `screensaver`: the watchdog's
 # still-there idle time on X11 (`platform/idle.rs`).
-x11rb = { version = "0.13", features = ["screensaver"] }
+# `shape`, `randr`: the ring light's click-through and monitors on X11 (plan
+# 263 R6).
+x11rb = { version = "0.13", features = ["randr", "screensaver", "shape"] }
+# The ring light's Wayland probe: layer shell present, output names (plan
+# 263 R6). The version the preview's crate already uses.
+wayland-client = "0.31"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The smoke driver asks its own window's view for its accessibility children,
