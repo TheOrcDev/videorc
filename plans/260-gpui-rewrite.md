@@ -51,6 +51,12 @@ The owner's answers, the same day:
   (the switch does not wait for the cloud comparison checks, the HTML
   banner page host or the S7a/S13a re-spec) and [D16](#owner-decisions)
   (GPUI shows an honest state for an HTML banner until the host ships).
+- **Update 2026-12-14 (owner, [D18](#owner-decisions)): macOS and Linux
+  switch now, Windows stays on Electron.** The bridge release (S5.5) is
+  macOS only, Linux switches by its download (S5.4 on Linux), Windows
+  switches later, and Phase 6 waits for Windows. The switch itself is
+  planned in [Plan 262](262-gpui-final-switch-mac-linux.md). This replaces
+  "one release for all three platforms" wherever this file still says it.
 - **Review 2026-11-28 (independent, read-only):** the corrections it made
   are marked `(review 2026-11-28)` in this file. Where the work stood on
   `origin/main` `1038aa260`: 969 of 1,496 macOS parity lines ticked, 0 of
@@ -658,7 +664,9 @@ silently or being dropped on import.
   anyone switches: Windows on real PCs with no waiver (the two
   contributors), Linux on its Tier 1 boxes (plan 257). Each screen slice is
   done on all three before Phase 5, so the platform passes trail each
-  macOS screen PR by days, not phases.
+  macOS screen PR by days, not phases. _Amended 2026-12-14 (D18): macOS and
+  Linux switch first, Windows later; the bridge build is macOS only and
+  Linux crosses over by download._
 
 ### The drift is the largest risk
 
@@ -1367,6 +1375,14 @@ platform as each passes its gates, macOS first (D17; it may start without
 the room, D9, and waits for S4.M1); S5.5 the bridge release on all three at
 once. About 14 slices. Every release slice: Release · `fable-5.1` · 10.
 
+**Amended 2026-12-14 (D18):** S5.5 is the macOS bridge release only. Linux
+has no updater for either app, so its switch is S5.4's download: the GPUI
+AppImage becomes the Linux Alpha download and a changelog entry naming
+`linux` tells Electron AppImage users. Windows keeps the Electron Alpha and
+its own feed, and its S5.0, S5.1b and S5.3 checks are deferred, not dropped.
+[Plan 262](262-gpui-final-switch-mac-linux.md) holds the switch's order,
+gates and slices.
+
 **Not blocking the switch (D15, 2026-11-28):** the cloud comparison checks
 of `smoke:cloud-parity` (the other cloud smokes already pass on GPUI), the
 HTML banner page host (D16 gives the honest state meanwhile) and the S7a
@@ -1446,6 +1462,11 @@ native preview addon, the BMP proof surface and the PNG overlay
 parameters; rewrite `AGENTS.md`, `CLAUDE.md` and the `videorc-design` skill
 for GPUI first; delete the `spikes/gpui` branch; archive `videorc-rust`.
 About 6 slices.
+
+**Amended 2026-12-14 (D18):** Phase 6 waits for the Windows switch as well.
+Until then `apps/desktop` keeps shipping the Windows Electron Alpha (and
+bridge builds for macOS installs held by R3), D7 still applies, and the
+version source stays in `apps/desktop/package.json`.
 
 ## Lanes: at least four agents at once
 
@@ -1758,7 +1779,7 @@ switches without Windows.
 | Accessibility is newer in GPUI than in Slint, and Zed's Windows screen-reader issue (#41138) is open | S0.6 with VoiceOver, Narrator and Orca before screens; every screen's done check names its controls |
 | Build cost and disk on a shared Mac: 31 GB free, two build slots | The lane rules above; free disk before dispatching more than one heavy lane; one GPUI compile per lane target |
 | The update from Electron into the GPUI app fails | S5.0 proves it on all three before any release slice; the fallback is a one-time manual download |
-| The Developer ID certificate expires on 2027-02-01, before the earliest switch | Renew it and the Videorc Camera profile before the bridge release (`docs/releases/macos-signing.md`) |
+| The Developer ID certificate expires on 2027-02-01, before the earliest switch | Renew it and the Videorc Camera profile before 2027-02-01; since D18 (2026-12-14) that is after the macOS switch, not before it (`docs/releases/macos-signing.md`) |
 | Two UIs maintained for months | D7's rule and a fixed end: Electron bug fixes only from the GPUI beta |
 | A crash of the GPUI app ends the take and the stream, where Electron's window crash did not (review 2026-11-28) | S4.M1 and S4.M2 in Phase 4; a smoke that kills only the app while live; S4.M1 gates the opt-in beta and the bridge release, S4.M2 the bridge release |
 | Ticks that prove the look and not the behaviour (review 2026-11-28) | The proof sweep writes a record per line and platform; the switch counts records, not ticks; the kit's accessibility gaps are fixed before the sweep |
@@ -1809,7 +1830,9 @@ recommended; the rest are the recommended defaults.
   ([Phases](#phases-and-slices)). _Amended 2026-11-28 (D17, R1): the
   opt-in beta (S5.4) opens on a platform as soon as that platform passes
   its own gates, macOS first; the switch for everyone, the bridge release
-  (S5.5), stays one release for all three._ **The hardware it needs:**
+  (S5.5), stays one release for all three._ _Amended again 2026-12-14
+  (D18): macOS and Linux switch now and Windows later; S5.5 is macOS only._
+  **The hardware it needs:**
   - **Windows: the two contributors' own PCs.** Windows 11 x64 on real
     hardware (no VM), no waiver; ideally one with integrated and one with
     discrete graphics, and at least one display above 100 % scale. Their
@@ -1876,7 +1899,8 @@ recommended; the rest are the recommended defaults.
   2026-11-28:**
   - **R1, yes: the opt-in beta opens per platform** as each passes its
     gates (macOS first). The bridge release, the switch for everyone,
-    stays one release for all three (amends D8; S5.4, S5.5).
+    stays one release for all three (amends D8; S5.4, S5.5). _Replaced
+    2026-12-14 by D18: the switch is macOS and Linux now, Windows later._
   - **R2, yes: Windows switches on route (d),** the CPU-frame preview; the
     native route (a) comes later only if real-PC numbers ask for it
     (amends D12).
@@ -1890,6 +1914,28 @@ recommended; the rest are the recommended defaults.
   - **R5: the opt-in beta waits for S4.M1** (the session outlives an app
     crash). The beta is not published before it, and S4.M1 also gates the
     bridge release, as S4.M2 does.
+
+- **D18. macOS and Linux switch now, Windows later. Decided 2026-12-14**
+  (asked on 2026-12-03, "can we make a switch for mac and linux and leave win
+  for later?", and on 2026-12-14, "ok prepare final switch for mac and
+  linux"; confirmed with Plan 262's Q1 to Q8 the same day). Replaces D17 R1's
+  "one release for all three" and amends D5 and D8:
+  - The bridge release (S5.5) is macOS only. Linux switches by its download
+    (S5.4 on Linux). Windows stays on the Electron Alpha and switches later;
+    its unproven checks are deferred, not dropped.
+  - Phase 6 (delete Electron) waits for the Windows switch.
+  - Versions: the bridge is 0.39.0 and the GPUI app 0.39.1 (Plan 262 Q2).
+  - S5.3 on macOS counts the signed betas the owner has used since
+    2026-12-08; Linux replaces its week with nightly runs (Q3).
+  - Rollback: the GPUI feed off plus the previous Electron download for one
+    cycle; a reverse bridge only if the signed bridge test finds trouble
+    (Q4).
+  - Linux HTML-banner users keep the Electron AppImage as the previous
+    version, with a note (Q5).
+  - The Developer ID certificate is renewed after the switch, before
+    2027-02-01 (Q6), so S5-CERT no longer gates S5.5.
+  - Cloud on Linux (L-CLOUD) follows the switch (Q7).
+  - `release-linux-alpha.yml` learns to build the GPUI AppImage (Q8).
 
 ## Questions for the owner
 
@@ -1919,7 +1965,8 @@ open for the owner here.
   screen.
 - Every Windows preview route misses its lines (S0.2c), or both Linux
   routes do (S0.3): stop before Phase 2 and bring it to the owner. All
-  platforms switch together, so no platform goes ahead alone.
+  platforms switch together, so no platform goes ahead alone. _(Since D18,
+  2026-12-14, macOS and Linux switch without Windows.)_
 - GPUI needs a fork of more than the platform crates, or a fourth patch:
   stop and bring it to the owner.
 - A Phase 1 PR changes a recording, a stream or a remote's behaviour:
@@ -1927,8 +1974,8 @@ open for the owner here.
 - A design owner call can't be met in GPUI: ask the owner; never bend the
   call.
 - No Windows contributor can run the next Windows slice for two weeks:
-  report to the owner. The switch date moves; nothing switches without
-  Windows.
+  report to the owner. The Windows switch date moves; since D18
+  (2026-12-14) macOS and Linux do not wait for it.
 - The crossover cannot update an installed Electron app into the GPUI app
   and a manual download is not accepted: stop before the release slices.
 - `main` fails two checks in a row (the sentinel's, the local gate's or
