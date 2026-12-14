@@ -2255,6 +2255,76 @@ mod tests {
         task.abort();
     }
 
+    /// The same return, under the host's words: frames the presenter held
+    /// (covered) while the Preview was away are not new frames either, so a
+    /// healing CPU-ring Preview doesn't read "presenting" on the return.
+    #[tokio::test(start_paused = true)]
+    async fn frames_held_while_away_are_not_new_frames_on_the_return() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.metal_target_present = true;
+        initial.renderer_scene_revision = Some(1);
+        initial.presented_scene_revision = Some(1);
+        initial.compositor_scene_revision = Some(1);
+        initial.compositor_frame_scene_revision = Some(1);
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, mut status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        async fn next(status: &mut watch::Receiver<PreviewStatus>) -> Phase {
+            status.changed().await.unwrap();
+            status.borrow_and_update().phase
+        }
+
+        assert_eq!(next(&mut status).await, Phase::Starting);
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.presented_frame_id = 1;
+            t.frames_rendered = 1;
+        }
+        assert_eq!(next(&mut status).await, Phase::Presenting);
+        let mut phase = Phase::Presenting;
+        for _ in 0..4 {
+            phase = next(&mut status).await;
+        }
+        assert_eq!(phase, Phase::Healing);
+
+        // Away, under the words: the presenter holds frames meanwhile.
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.hidden_by_host = true;
+            t.covered = true;
+            t.covered_frames = 5;
+        }
+        tokio::time::sleep(TICK * 4).await;
+        telemetry.lock().unwrap().hidden_by_host = false;
+        status.mark_unchanged();
+        for tick in 0..6 {
+            assert_eq!(
+                next(&mut status).await,
+                Phase::Healing,
+                "tick {tick} after the return, with no frame held since"
+            );
+        }
+
+        // A frame held after the return is the feed's evidence again.
+        telemetry.lock().unwrap().covered_frames = 6;
+        assert_eq!(next(&mut status).await, Phase::Presenting);
+        task.abort();
+    }
+
     #[test]
     fn a_blocking_wait_from_a_plain_thread_neither_panics_nor_hangs() {
         // report_blocking is called from the host's own thread, not a runtime

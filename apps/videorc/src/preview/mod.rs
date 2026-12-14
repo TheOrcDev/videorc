@@ -702,23 +702,24 @@ impl Preview {
         }
     }
 
-    /// The stage's words that its picture must not cover: a failed start
-    /// (`Fallback`: Windows still holds a frame from before a disconnect,
-    /// and Linux's child its last buffer) or a source waiting for its grant,
-    /// which no held frame answers; and in a debug build a parity seed's
-    /// words, which the running picture would otherwise hide from the
-    /// proof. Opening and healing words stay under the picture, so a held
-    /// frame shows while the preview comes back.
+    /// The stage's words that its picture must not cover: a failure (see
+    /// `failure_beats_picture`) or a source waiting for its grant, which no
+    /// held frame answers; and in a debug build a parity seed's words, which
+    /// the running picture would otherwise hide from the proof. Opening and
+    /// healing words stay under the picture, so a held frame shows while the
+    /// preview comes back.
     #[cfg(not(target_os = "macos"))]
     fn words_beat_picture(&self) -> bool {
         self.docked_words().is_some()
-            && (self.phase() == Phase::Fallback
+            && (failure_beats_picture(self.phase())
                 || self.permission_words().is_some()
                 || parity_seed() != ParitySeed::default())
     }
 
     /// A parity seed changed what the stage reads: Linux's child above the
     /// slot hides or shows again by it (Windows' image follows the draw).
+    /// Only the debug build's `preview-parity-seed` calls it.
+    #[cfg(debug_assertions)]
     pub fn parity_seed_changed(&mut self) {
         #[cfg(target_os = "linux")]
         self.apply_linux_visibility();
@@ -2024,6 +2025,44 @@ mod tests {
             places.of(Host::Floating).map(|(r, _)| r),
             Some(rect(960.0, 540.0))
         );
+    }
+}
+
+/// A failure the held picture must not hide: a failed start (`Fallback`:
+/// Windows still holds a frame from before a disconnect, and Linux's child
+/// its last buffer) or a stall (`Stalled`, "Preview failed": frames had
+/// presented, then the healing ladder ran out, so the last one sits frozen
+/// on the stage).
+#[cfg(any(not(target_os = "macos"), test))]
+fn failure_beats_picture(phase: Phase) -> bool {
+    matches!(phase, Phase::Fallback | Phase::Stalled)
+}
+
+#[cfg(test)]
+mod failure_beats_picture_tests {
+    use super::{Phase, failure_beats_picture};
+    use videorc_preview::words;
+
+    #[test]
+    fn a_failed_or_stalled_preview_reads_over_its_held_frame() {
+        for phase in [Phase::Fallback, Phase::Stalled] {
+            assert!(failure_beats_picture(phase), "{phase:?}");
+        }
+        // "Preview failed" is what a stall says, so the frozen frame must
+        // not cover it.
+        assert_eq!(words::phase(Phase::Stalled), Some(words::STALLED));
+    }
+
+    #[test]
+    fn opening_and_healing_words_stay_under_the_held_frame() {
+        for phase in [
+            Phase::Disconnected,
+            Phase::Starting,
+            Phase::Presenting,
+            Phase::Healing,
+        ] {
+            assert!(!failure_beats_picture(phase), "{phase:?}");
+        }
     }
 }
 
