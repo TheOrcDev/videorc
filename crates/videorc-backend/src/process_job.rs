@@ -25,7 +25,13 @@ pub fn spawn_owned_std(command: &mut StdCommand) -> io::Result<StdChild> {
     Ok(child)
 }
 
+/// The child's whole output. The child dies with this future: a caller's
+/// timeout or a dropped request kills it instead of leaving it running (the
+/// audio meter once kept the microphone open that way). Spawned children
+/// that must outlive their caller (MP4 exports) use [`spawn_owned_tokio`] or
+/// [`status_owned_tokio`], which leave `kill_on_drop` to the caller.
 pub async fn output_owned_tokio(command: &mut TokioCommand) -> io::Result<ProcessOutput> {
+    command.kill_on_drop(true);
     spawn_owned_tokio(command)?.wait_with_output().await
 }
 
@@ -480,6 +486,29 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "inherited pipe drain must remain bounded with the child process tree"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod output_tests {
+    use std::time::Duration;
+
+    use super::{hung_child, output_owned_tokio};
+
+    /// A timed-out `output_owned_tokio` kills its child, whatever the
+    /// caller set on the command.
+    #[tokio::test]
+    async fn a_timed_out_output_kills_its_child() {
+        let (mut command, pid_file) = hung_child::command("output");
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(400), output_owned_tokio(&mut command))
+                .await;
+        assert!(timed_out.is_err());
+        let pid = hung_child::pid(&pid_file);
+        assert!(
+            hung_child::gone_within(pid, Duration::from_secs(3)).await,
+            "the timed-out child {pid} is still running"
         );
     }
 }
