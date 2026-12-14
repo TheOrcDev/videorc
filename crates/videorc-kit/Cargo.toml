@@ -20,3 +20,7 @@ resvg.workspace = true
 image.workspace = true
 smallvec.workspace = true
 qrcode = { workspace = true }
+
+[dev-dependencies]
+# Headless GPUI windows for the kit's leak tests (`#[gpui::test]`).
+gpui = { workspace = true, features = ["test-support"] }

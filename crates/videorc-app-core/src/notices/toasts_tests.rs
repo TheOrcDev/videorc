@@ -1260,6 +1260,31 @@ fn finalization(
 }
 
 #[test]
+fn the_toast_dedupe_remembers_only_the_newest_takes() {
+    // One key per take used to stay for the life of the app.
+    let mut notices = SessionNotices::new();
+    for take in 0..500 {
+        let mut done = finalization(RecordingFinalizationState::Finalized, None);
+        done.session_id = format!("s{take}");
+        assert_eq!(shown(&notices.on_finalization(&done)).len(), 1);
+        // A repeat of the newest take's event says nothing.
+        assert!(shown(&notices.on_finalization(&done)).is_empty());
+    }
+    assert_eq!(notices.announced_finalizations.len(), RecentKeys::CAP);
+    let now = Instant::now();
+    for broadcast in 0..500 {
+        let event = XPlaybackEvent {
+            broadcast_id: format!("b{broadcast}"),
+            status: "pending".to_string(),
+            share_url: String::new(),
+        };
+        notices.on_x_playback(&event, now);
+        assert!(notices.on_x_playback(&event, now).is_empty());
+    }
+    assert_eq!(notices.x_playback_shown.len(), RecentKeys::CAP);
+}
+
+#[test]
 fn the_mp4_export_spins_then_is_ready_once() {
     let mut notices = SessionNotices::new();
     let commands = notices.on_finalization(&finalization(

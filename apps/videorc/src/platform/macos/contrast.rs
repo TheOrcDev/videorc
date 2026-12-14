@@ -13,8 +13,10 @@ use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 use objc2_foundation::NSString;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::platform::ContrastReading;
+
 thread_local! {
-    static SENDER: RefCell<Option<UnboundedSender<bool>>> = const { RefCell::new(None) };
+    static SENDER: RefCell<Option<UnboundedSender<ContrastReading>>> = const { RefCell::new(None) };
     static OBSERVER: RefCell<Option<Retained<ContrastObserver>>> = const { RefCell::new(None) };
 }
 
@@ -44,7 +46,7 @@ define_class!(
             if let Some(on) = now() {
                 SENDER.with_borrow(|sender| {
                     if let Some(sender) = sender {
-                        let _ = sender.send(on);
+                        let _ = sender.send((on, None));
                     }
                 });
             }
@@ -54,7 +56,7 @@ define_class!(
 
 /// Starts following Increase Contrast. False off the main thread or
 /// without AppKit.
-pub fn watch(sender: UnboundedSender<bool>) -> bool {
+pub fn watch(sender: UnboundedSender<ContrastReading>) -> bool {
     let Some(_main) = MainThreadMarker::new() else {
         return false;
     };

@@ -1050,6 +1050,64 @@ fn by_id<'a>(library: &'a SceneLibrary, id: &str) -> &'a Scene {
     library.scenes.iter().find(|scene| scene.id == id).unwrap()
 }
 
+// Portrait camera plan: an old vertical scene holding the ignored
+// `cameraFit: "fit"` loads, saves and loads again to the same layout bytes,
+// with no Framing key added, and stays on Fill.
+#[test]
+fn an_old_vertical_scene_with_camera_fit_round_trips_byte_identical() {
+    let mut stored = owner()[SCENES_KEY].clone();
+    for scene in stored["scenes"].as_array_mut().unwrap() {
+        if scene["id"] == "default-camera-only" {
+            scene["layouts"]["vertical"]["cameraFit"] = json!("fit");
+        }
+    }
+    let first = by_id(&hydrated(&stored), "default-camera-only").clone();
+    let layout = first.layout(Orientation::Vertical);
+    assert_eq!(layout["cameraFit"], json!("fit"));
+    assert!(layout.get("verticalCameraFraming").is_none());
+    let saved = json!({"version": stored["version"], "scenes": [first.to_json()]});
+    let second = by_id(&hydrated(&saved), "default-camera-only").clone();
+    assert_eq!(
+        serde_json::to_string(second.layout(Orientation::Vertical)).unwrap(),
+        serde_json::to_string(layout).unwrap()
+    );
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(layout.clone()).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fill
+    );
+}
+
+// Portrait camera plan, Slice 2: a v2 scene saved before the vertical
+// camera-only scene had a Framing loads as Fill, and a saved Fit survives.
+#[test]
+fn a_v2_vertical_camera_only_scene_without_the_framing_loads_as_fill() {
+    let library = hydrated(&owner()[SCENES_KEY]);
+    let vertical = by_id(&library, "default-camera-only").layout(Orientation::Vertical);
+    assert_eq!(vertical["layoutPreset"], json!("vertical-camera-only"));
+    assert!(vertical.get("verticalCameraFraming").is_none());
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(vertical.clone()).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fill
+    );
+
+    let mut saved = owner()[SCENES_KEY].clone();
+    for scene in saved["scenes"].as_array_mut().unwrap() {
+        if scene["id"] == "default-camera-only" {
+            scene["layouts"]["vertical"]["verticalCameraFraming"] = json!("fit");
+        }
+    }
+    let library = hydrated(&saved);
+    let vertical = by_id(&library, "default-camera-only").layout(Orientation::Vertical);
+    assert_eq!(vertical["verticalCameraFraming"], json!("fit"));
+    let typed: videorc_protocol::LayoutSettings = serde_json::from_value(vertical.clone()).unwrap();
+    assert_eq!(
+        typed.vertical_camera_framing,
+        videorc_protocol::VerticalCameraFraming::Fit
+    );
+}
+
 fn without_preset(layout: &Value) -> Value {
     let mut layout = layout.clone();
     layout["layoutPreset"] = Value::Null;

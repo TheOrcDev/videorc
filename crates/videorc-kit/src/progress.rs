@@ -8,7 +8,7 @@ use gpui::{App, FontWeight, IntoElement, SharedString, Window, div, prelude::*, 
 use crate::{
     chrome::{self, Direction},
     tabular_nums::TabularNums,
-    theme::{Appearance, FONT, hsla, resolve},
+    theme::{Appearance, FONT, hsla, is_forced, resolve},
 };
 
 const DEFAULT_MAX: f32 = 100.0;
@@ -80,6 +80,7 @@ impl Progress {
 impl RenderOnce for Progress {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
+        let forced = is_forced(t);
         let max = if self.max > 0.0 {
             self.max
         } else {
@@ -144,17 +145,26 @@ impl RenderOnce for Progress {
                     .overflow_hidden()
                     .rounded_full()
                     .bg(hsla(t.muted))
+                    // A contrast theme's track and chrome are both `Window`:
+                    // the track takes an edge and the fill `Highlight`.
+                    .when(forced, |track| {
+                        track.border_1().border_color(hsla(t.border))
+                    })
                     .child(
                         div()
                             .h_full()
                             .w(relative(fraction))
                             .rounded_full()
-                            .shadow(chrome::shadows(t.chrome_fill_shadow))
-                            .child(chrome::metal(
-                                t.chrome_fill_stops,
-                                [TRACK_H, 0.0, 0.0, TRACK_H],
-                                Direction::Down,
-                            )),
+                            .when(forced, |fill| fill.bg(hsla(t.primary)))
+                            .when(!forced, |fill| {
+                                fill.shadow(chrome::shadows(t.chrome_fill_shadow)).child(
+                                    chrome::metal(
+                                        t.chrome_fill_stops,
+                                        [TRACK_H, 0.0, 0.0, TRACK_H],
+                                        Direction::Down,
+                                    ),
+                                )
+                            }),
                     ),
             )
     }

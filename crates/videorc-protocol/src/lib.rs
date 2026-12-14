@@ -723,6 +723,14 @@ pub struct LayoutSettings {
     /// the renderer contract — serde null trap).
     #[serde(default)]
     pub vertical_screen_framing: VerticalScreenFraming,
+    /// How the CAMERA is framed in the vertical camera-only scene (portrait
+    /// camera plan, Slice 2). Its own field on purpose: `camera_fit` never
+    /// applied to a vertical scene, and old vertical layouts may hold an
+    /// ignored `cameraFit: "fit"` that must not start to letterbox. Omitted
+    /// while Fill (serde null trap: never a bare `Option`), so layouts saved
+    /// before it round-trip unchanged.
+    #[serde(default, skip_serializing_if = "VerticalCameraFraming::is_fill")]
+    pub vertical_camera_framing: VerticalCameraFraming,
     /// How the SCREEN is framed in the landscape screen scenes (Screen +
     /// camera, Screen only, and Freeform over them), plan 213 G3. Non-optional
     /// with a default on purpose (serde null trap).
@@ -771,6 +779,28 @@ pub enum VerticalScreenFraming {
     #[default]
     Fill,
     Fit,
+}
+
+/// Camera framing for the vertical camera-only scene (portrait camera plan,
+/// Slice 2).
+///
+/// `Fill` (the default) covers the 9:16 canvas, so a landscape camera shows
+/// only its middle third. `Fit` contains the whole camera picture, centred,
+/// with the scene background above and below. Every other scene ignores it:
+/// the stacked bands always cover, and the inset bubbles keep `camera_fit`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerticalCameraFraming {
+    #[default]
+    Fill,
+    Fit,
+}
+
+impl VerticalCameraFraming {
+    /// The default, which a layout leaves out of its JSON.
+    pub fn is_fill(&self) -> bool {
+        matches!(self, Self::Fill)
+    }
 }
 
 /// Screen framing for the landscape screen scenes (plan 213 G3).
@@ -1478,6 +1508,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         side_by_side_split: default_side_by_side_split(),
         side_by_side_camera_side: default_side_by_side_camera_side(),
         vertical_screen_framing: crate::VerticalScreenFraming::Fill,
+        vertical_camera_framing: crate::VerticalCameraFraming::Fill,
         horizontal_screen_framing: crate::HorizontalScreenFraming::Fit,
         arrangement_mode: ArrangementMode::Preset,
         source_transform_overrides: std::collections::BTreeMap::new(),
@@ -8201,5 +8232,91 @@ impl ServerEvent {
             event: event.into(),
             payload: serde_json::to_value(payload).expect("serializable event payload"),
         }
+    }
+}
+
+#[cfg(test)]
+mod vertical_camera_framing_tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../protocol-fixtures/vertical-camera-framing.json");
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(FIXTURE).unwrap()
+    }
+
+    /// Portrait camera plan, Slice 2: a layout saved before the key reads as
+    /// Fill and writes back without it; an old ignored `cameraFit: "fit"`
+    /// stays `camera_fit` only.
+    #[test]
+    fn vertical_camera_framing_fixture_defaults_to_fill_and_omits_it() {
+        let wire = fixture()["legacy"]["layout"].clone();
+        assert!(wire.get("verticalCameraFraming").is_none());
+        let layout: LayoutSettings = serde_json::from_value(wire).unwrap();
+        assert_eq!(layout.vertical_camera_framing, VerticalCameraFraming::Fill);
+        assert_eq!(layout.camera_fit, CameraFit::Fit);
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert!(encoded.get("verticalCameraFraming").is_none());
+        assert!(
+            serde_json::to_value(default_layout_settings())
+                .unwrap()
+                .get("verticalCameraFraming")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vertical_camera_framing_fixture_round_trips_fit_and_rejects_junk() {
+        let fixture = fixture();
+        let wire = fixture["fit"]["layout"].clone();
+        let layout: LayoutSettings = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(layout.vertical_camera_framing, VerticalCameraFraming::Fit);
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert_eq!(
+            encoded.get("verticalCameraFraming"),
+            wire.get("verticalCameraFraming")
+        );
+        for junk in fixture["rejected"].as_array().unwrap() {
+            let mut wire = wire.clone();
+            wire["verticalCameraFraming"] = junk.clone();
+            assert!(
+                serde_json::from_value::<LayoutSettings>(wire).is_err(),
+                "{junk}"
+            );
+        }
+    }
+
+    /// An explicit `"fill"` reads as Fill and writes back without the key.
+    #[test]
+    fn vertical_camera_framing_explicit_fill_round_trips_without_the_key() {
+        let mut wire = fixture()["fit"]["layout"].clone();
+        wire["verticalCameraFraming"] = serde_json::json!("fill");
+        let layout: LayoutSettings = serde_json::from_value(wire).unwrap();
+        assert_eq!(layout.vertical_camera_framing, VerticalCameraFraming::Fill);
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert!(encoded.get("verticalCameraFraming").is_none());
+        // The same JSON as the legacy layout, which differs only in its
+        // ignored `cameraFit`.
+        let mut expected = fixture()["legacy"]["layout"].clone();
+        expected["cameraFit"] = serde_json::json!("fill");
+        assert_eq!(encoded, expected);
+    }
+
+    /// An old vertical scene holding the ignored `cameraFit: "fit"` round-trips
+    /// to the same JSON and the same bytes: the new field adds nothing to it.
+    #[test]
+    fn an_old_vertical_layout_with_camera_fit_round_trips_byte_identical() {
+        let wire = fixture()["legacy"]["layout"].clone();
+        let layout: LayoutSettings = serde_json::from_value(wire.clone()).unwrap();
+        let encoded = serde_json::to_value(&layout).unwrap();
+        assert_eq!(encoded, wire, "the same JSON as saved");
+        let bytes = serde_json::to_string(&layout).unwrap();
+        let again: LayoutSettings = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            bytes,
+            "the same bytes"
+        );
+        assert!(!bytes.contains("verticalCameraFraming"));
     }
 }

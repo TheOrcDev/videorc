@@ -22,7 +22,6 @@
 
 #![cfg(target_os = "macos")]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -514,8 +513,14 @@ pub(crate) struct MetalEffectRenderer {
     half: Retained<ComputePipeline>,
     matte: Option<Retained<Texture>>,
     blank: Retained<Texture>,
-    pictures: HashMap<PathBuf, Option<Picture>>,
+    /// The newest [`PICTURES_KEPT`] pictures, newest last. Each is a texture
+    /// of up to 2560 px a side; a map kept every picture ever chosen while
+    /// the effect stayed on.
+    pictures: Vec<(PathBuf, Option<Picture>)>,
 }
+
+/// The current picture and the one before it (a switch back stays warm).
+const PICTURES_KEPT: usize = 2;
 
 // SAFETY: Metal devices, queues, pipelines and textures may be used from any
 // thread; the stage keeps the renderer behind a mutex, one pass at a time.
@@ -582,7 +587,7 @@ impl MetalEffectRenderer {
             half,
             matte: None,
             blank,
-            pictures: HashMap::new(),
+            pictures: Vec::new(),
         })
     }
 
@@ -706,14 +711,24 @@ impl MetalEffectRenderer {
 
     /// The picture at `path`, decoded once (at most [`MAX_PICTURE_SIDE`]).
     fn picture(&mut self, path: &Path) -> Option<(Retained<Texture>, f32, f32)> {
-        if !self.pictures.contains_key(path) {
-            let loaded = load_picture(&self.device, path)
-                .map_err(|error| tracing::warn!("Camera background picture: {error}"))
-                .ok();
-            self.pictures.insert(path.to_path_buf(), loaded);
+        match self.pictures.iter().position(|(kept, _)| kept == path) {
+            Some(index) => {
+                let entry = self.pictures.remove(index);
+                self.pictures.push(entry);
+            }
+            None => {
+                let loaded = load_picture(&self.device, path)
+                    .map_err(|error| tracing::warn!("Camera background picture: {error}"))
+                    .ok();
+                if self.pictures.len() >= PICTURES_KEPT {
+                    self.pictures.remove(0);
+                }
+                self.pictures.push((path.to_path_buf(), loaded));
+            }
         }
         self.pictures
-            .get(path)?
+            .last()?
+            .1
             .as_ref()
             .map(|picture| (picture.texture.clone(), picture.width, picture.height))
     }
@@ -1099,6 +1114,25 @@ mod tests {
             height,
             pixels: EffectPixels::Bytes(bytes),
         }
+    }
+
+    #[test]
+    fn the_renderer_keeps_only_the_newest_pictures() {
+        // Every picture chosen while the effect stayed on used to keep its
+        // texture (up to 2560 px a side) until the effect was turned off.
+        let Ok(mut renderer) = MetalEffectRenderer::new() else {
+            eprintln!("skipping: no Metal device available in this environment");
+            return;
+        };
+        let path = |n: usize| PathBuf::from(format!("/nonexistent/videorc-picture-{n}.png"));
+        for n in 0..10 {
+            renderer.picture(&path(n));
+        }
+        assert_eq!(renderer.pictures.len(), PICTURES_KEPT);
+        // A switch back to a kept picture keeps it, newest last.
+        renderer.picture(&path(8));
+        let kept: Vec<_> = renderer.pictures.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(kept, vec![path(9), path(8)]);
     }
 
     fn blur_look() -> EffectLook {

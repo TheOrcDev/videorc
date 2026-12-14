@@ -4,7 +4,7 @@
 //! element, or `Button::tooltip`.
 
 use gpui::{
-    Action, AnyView, App, Context, IntoElement, Render, Role, SharedString, Window, div,
+    Action, AnyView, App, Context, Entity, IntoElement, Render, Role, SharedString, Window, div,
     prelude::*, px,
 };
 
@@ -24,14 +24,33 @@ enum ShortcutSource {
     Accelerator(SharedString),
 }
 
+/// What a tooltip says: words fixed when it was built, or its owner's
+/// current words. GPUI keeps a shown tooltip's view until the pointer
+/// leaves, so fixed words go stale when a press changes them under the
+/// pointer (the theme button's "Switch to light theme").
+enum Words {
+    Fixed(SharedString),
+    Live(Entity<SharedString>),
+}
+
 pub struct Tooltip {
-    text: SharedString,
+    text: Words,
     shortcut: Option<ShortcutSource>,
+}
+
+impl Tooltip {
+    fn new(text: Words, shortcut: Option<ShortcutSource>) -> Self {
+        Self { text, shortcut }
+    }
 }
 
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = current(window, cx).theme();
+        let text = match &self.text {
+            Words::Fixed(text) => text.clone(),
+            Words::Live(words) => words.read(cx).clone(),
+        };
         // Each tooltip is a new view, so it fades and grows in from the
         // start. GPUI drops a tooltip the moment the pointer leaves, so it
         // has no fade out.
@@ -50,7 +69,7 @@ impl Render for Tooltip {
         div()
             .id("tooltip")
             .role(Role::Tooltip)
-            .aria_label(self.text.clone())
+            .aria_label(text.clone())
             .child(
                 floating(
                     glass,
@@ -64,7 +83,7 @@ impl Render for Tooltip {
                         // below their one-line width, so a long tooltip wraps
                         // inside the 320 px box (`max-w-xs`) instead of
                         // running past it.
-                        .child(div().flex_1().min_w(px(0.0)).child(self.text.clone()))
+                        .child(div().flex_1().min_w(px(0.0)).child(text))
                         .children(chip),
                 )
                 .max_w(px(320.0))
@@ -85,11 +104,8 @@ pub fn tooltip(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: text.clone(),
-            shortcut: None,
-        })
-        .into()
+        cx.new(|_| Tooltip::new(Words::Fixed(text.clone()), None))
+            .into()
     }
 }
 
@@ -102,11 +118,31 @@ pub fn tooltip_with_action(
     let text = text.into();
     let action = action.boxed_clone();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: text.clone(),
-            shortcut: Some(ShortcutSource::Action(action.boxed_clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Action(action.boxed_clone())),
+            )
         })
         .into()
+    }
+}
+
+/// A tooltip that says `words` as they are whenever it draws, with the key
+/// chip for `action` if any. The owner updates `words` while it renders
+/// (`Button` does), and GPUI prepaints a shown tooltip after the window's
+/// views in the same frame, so the tooltip follows at once. It holds no
+/// subscription: nothing outlives the view when the tooltip hides.
+pub fn live_tooltip(
+    words: Entity<SharedString>,
+    action: Option<Box<dyn Action>>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        let shortcut = action
+            .as_ref()
+            .map(|action| ShortcutSource::Action(action.boxed_clone()));
+        cx.new(|_| Tooltip::new(Words::Live(words.clone()), shortcut))
+            .into()
     }
 }
 
@@ -119,9 +155,11 @@ pub fn tooltip_with_shortcut(
     let text = text.into();
     let shortcut = shortcut.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: text.clone(),
-            shortcut: Some(ShortcutSource::Keystrokes(shortcut.clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Keystrokes(shortcut.clone())),
+            )
         })
         .into()
     }
@@ -136,9 +174,11 @@ pub fn tooltip_with_accelerator(
     let text = text.into();
     let accelerator = accelerator.into();
     move |_, cx| {
-        cx.new(|_| Tooltip {
-            text: text.clone(),
-            shortcut: Some(ShortcutSource::Accelerator(accelerator.clone())),
+        cx.new(|_| {
+            Tooltip::new(
+                Words::Fixed(text.clone()),
+                Some(ShortcutSource::Accelerator(accelerator.clone())),
+            )
         })
         .into()
     }

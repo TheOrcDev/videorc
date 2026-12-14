@@ -224,7 +224,7 @@ jobs:
       - name: Install Rust advisory auditor
         # Plan 242 S3: the prebuilt binary, as ci.yml installs it. Building
         # cargo-audit from source took 5.4 min on every run.
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19 (7z fallback when the runner lacks unzip)
         with:
           tool: cargo-audit
 

@@ -1740,13 +1740,19 @@ async fn watchdog(
             // park, the contract isn't reset: the phase stays,
             // so a Preview that was presenting is still presenting when it
             // shows again. ogre, 2026-11-26: 30 s away read "Preview failed".
-            last_frames_rendered = None;
-            last_presented = None;
+            // The frame counters restart where they stand at the return.
             was_hidden = true;
             continue;
         }
         if std::mem::take(&mut was_hidden) {
             resume_after_hidden(&mut mode);
+            // The frame counters held still while hidden; judge advancing
+            // from where they stand now. Forgetting them made the last frame
+            // shown before the hide count as a new one, so a Preview that
+            // never presents (a release build's black stage) read
+            // "presenting" for three ticks on every return to the Studio.
+            last_frames_rendered = Some(t.frames_rendered);
+            last_presented = Some(t.presented_frame_id);
         }
         let rearmed = rearm.load(Ordering::Relaxed);
         if rearmed != seen_rearm {
@@ -2079,6 +2085,76 @@ mod tests {
         assert_eq!(request, Some(UiRequest::Kick));
         assert!(invalidated.load(Ordering::Relaxed));
         assert_eq!(status.borrow().phase, Phase::Presenting);
+        task.abort();
+    }
+
+    /// Plan 261's speed check, 2026-12-14: a Preview that showed one black
+    /// frame and never another read "presenting" (a bare black stage) for
+    /// about 2.3 s on every return to the Studio, then "Opening preview…"
+    /// again. The last frame before the hide is not a new frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_return_to_the_studio_is_not_a_new_frame() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.metal_target_present = true;
+        initial.renderer_scene_revision = Some(1);
+        initial.compositor_scene_revision = Some(1);
+        initial.compositor_frame_scene_revision = Some(1);
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, mut status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        // One status per tick the watchdog judges.
+        async fn next(status: &mut watch::Receiver<PreviewStatus>) -> Phase {
+            status.changed().await.unwrap();
+            status.borrow_and_update().phase
+        }
+
+        assert_eq!(next(&mut status).await, Phase::Starting);
+        // The one frame the stage ever shows.
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.presented_frame_id = 1;
+            t.frames_rendered = 1;
+        }
+        assert_eq!(next(&mut status).await, Phase::Presenting);
+        // It never advances again: the presenting watch heals.
+        let mut phase = Phase::Presenting;
+        for _ in 0..4 {
+            phase = next(&mut status).await;
+        }
+        assert_eq!(phase, Phase::Healing);
+
+        // Away from the Studio: the watchdog holds (no status sent).
+        telemetry.lock().unwrap().hidden_by_host = true;
+        tokio::time::sleep(TICK * 4).await;
+        telemetry.lock().unwrap().hidden_by_host = false;
+        status.mark_unchanged();
+        for tick in 0..6 {
+            assert_eq!(
+                next(&mut status).await,
+                Phase::Healing,
+                "tick {tick} after the return, with no new frame"
+            );
+        }
+
+        // A real frame after the return still presents at once.
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.presented_frame_id = 2;
+            t.frames_rendered = 2;
+        }
+        assert_eq!(next(&mut status).await, Phase::Presenting);
         task.abort();
     }
 

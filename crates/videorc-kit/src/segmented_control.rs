@@ -601,15 +601,37 @@ impl RenderOnce for SegmentedControl {
                 div()
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .child(crate::label::static_text(reason)),
+                    .child(crate::label::static_text_with_id(
+                        reason_text_id(&key),
+                        reason,
+                    )),
             )
             .into_any_element()
     }
 }
 
+/// The reason's words are scoped by the control's own id, so two disabled
+/// controls with the same reason under one parent don't share a node id.
+fn reason_text_id(key: &str) -> SharedString {
+    SharedString::from(format!("{key}/reason"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::segment_widths;
+    use super::{reason_text_id, segment_widths};
+
+    /// Two controls that share a reason still get two reason nodes.
+    #[test]
+    fn reason_ids_follow_the_control() {
+        assert_ne!(
+            reason_text_id("video-layout"),
+            reason_text_id("audio-layout")
+        );
+        assert_eq!(
+            reason_text_id("video-layout").as_ref(),
+            "video-layout/reason"
+        );
+    }
 
     /// Chrome 2026-11 on `flex-1` segments, `px-3`, 13 px medium (the
     /// kit owner's segment-measure page).

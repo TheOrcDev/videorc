@@ -364,7 +364,7 @@ destinations are fake accounts with every sign-in page captured. Setup is left w
   `SectionLabel`'s ("Background", "Layout", "Camera shape") are now text nodes too, on every screen that uses them.
 - **Still unticked**: P1454 (the auto-show decision is behaviour, not a picture), P1457 (the drag band shows nothing to
   shoot), P1462 (the placeholder lasts only while setup loads), P1479 ("Set level for me" needs a speech peak, so
-  someone talking). P1486 was ticked 2026-12-12 (see "Windows Sources audio and the Sounds page").
+  someone talking; ticked 2026-12-12, see "Windows Sources audio and the Sounds page"). P1486 was ticked 2026-12-12 (see "Windows Sources audio and the Sounds page").
 
 ## Windows Sidekick → Community (2026-12-10, #2786)
 
@@ -1500,6 +1500,19 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   `windows-sys` as a Windows-only dependency of `videorc-app-core`; and the Library's footer shows a chosen folder's
   free space, read again when the folder or the number of recordings changes, as Electron's `checkDirectory` effect.
   The footer never showed free space before, on any platform: GPUI passed none. P676 ticked.
+- **"Set level for me" with the owner talking (P1479)**: `scripts/lib/parity-proof-first-run-talk.mjs` with
+  `--real-devices` on the C920's microphone, PASS 1/1. Setup's Sound check opened on the real microphone at +6 dB; the
+  meter moved with the owner's voice, "Set level for me" came on after 3 s of speech, its press cleared what it heard
+  ("Say something…" again) and set the Gain, and talking on brought "Sounds good.". Nothing recorded or played; the
+  proof's throwaway profile took the Gain and the microphone was closed at the end. Two tries the night before never
+  moved the meter (USB mic and C920); the meter fix in #3046 (the standing-by microphone feeds setup's meter) is what
+  this run proves. Ticked.
+  Later reruns failed whenever setup started the performance check, as a real first run always does: each of the
+  check's hidden takes closes the standing-by microphone and the app never armed it again, so the meter froze. The
+  afternoon pass had nothing to check (this PC was already measured). Fixed in
+  `fix/gpui-setup-mic-after-performance-check`: a running check counts as owning the microphone, so its end re-arms it.
+  A silent rerun with the check starting shows the meter's readings back about 7 s after setup opens, and the talk
+  proof passed 1/1 on the USB microphone (2026-12-13).
 - **Screen / window picker (P413)**: `scripts/lib/parity-proof-screen-picker.mjs`, PASS 3/3, mouse and the tree's
   set-value only; it opens the picker, searches and shuts it with Escape, picking nothing. The list has a search field
   and "None"; "Display 2" typed leaves only Display 2. Changed: the picker is searchable, and the backend's "Screens" /
@@ -1507,6 +1520,20 @@ synced from videorc-ui, so the fix belongs there (as the Output steppers' names 
   groups (shown only with both kinds, as Electron's) were not seen. P422 stays open: the kit's search field has no
   accessible name and its placeholder is always "Search…" (Electron's names screens and windows), a videorc-ui
   change. Ticked.
+
+## Windows Avatar → Greetings (2026-12-12, #2786)
+
+`scripts/lib/parity-proof-avatar-greetings.mjs` ran with `pnpm proof:parity --mitm --keywalk`: PASS 28/28 rows. 12 lines
+are ticked on Windows: P1150–P1161. The greetings are the proxy's `cohost.settings.get` answer with one line of the
+proof's own (a Raid line), so its editor shows what a line of yours has: Platform, Add variant and Remove greeting.
+`cohost.settings.set` is answered with the same settings and never stored, so the editor's blur save and the typed
+`{nope}` (P1161's note) are not kept. No switch, Add variant, Remove, Sidekick → Chat or Add a greeting choice is
+pressed; the Fields list and the Add a greeting choices are opened and closed with Escape. The section has no sound of
+its own and nothing plays. Opening a line doesn't focus its box, in Electron too, so the proof focuses the box before
+Escape closes it.
+
+- **Words in the tree**: the section's line ("What Flint says when someone chats…") and the "Write greetings with AI"
+  row's On/Off line were bare strings; each is now a text node.
 
 ## Counts
 
@@ -3147,18 +3174,18 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1150 | Section "Greetings" + "Greetings" switch | Turns greetings for new chatters and events on or off | `renderer/components/buddy-greetings-section.tsx:137` | [x] | [ ] | [x] |
-| P1151 | "Write greetings with AI" row + "Sidekick → Chat" link | Points to the AI switch on the Sidekick page | `renderer/components/buddy-greetings-section.tsx:165` | [x] | [ ] | [x] |
-| P1152 | "Welcomes" list rows + "{title} welcome on" switch | Welcome lines, each with an enable switch | `renderer/components/buddy-greetings-section.tsx:185` | [x] | [ ] | [x] |
-| P1153 | "Activity" list rows (per kind, Default rows) + "{title} greeting on" switch | Lines for follow, sub, raid and the rest | `renderer/components/buddy-greetings-section.tsx:201` | [x] | [ ] | [x] |
-| P1154 | "Add a greeting…" select | Adds a greeting kind | `renderer/components/buddy-greetings-section.tsx:262` | [x] | [ ] | [x] |
-| P1155 | Editor textarea (counter, Esc closes) | Edits the greeting text | `renderer/components/buddy-greetings-section.tsx:586` | [x] | [ ] | [x] |
-| P1156 | "Avatar state" segmented control | Sets the pose used while it speaks | `renderer/components/buddy-greetings-section.tsx:600` | [x] | [ ] | [x] |
-| P1157 | "Platform" select (Any + platforms) | Limits a line to one chat platform | `renderer/components/buddy-greetings-section.tsx:616` | [x] | [ ] | [x] |
-| P1158 | "Fields" popover | Inserts template fields such as the name | `renderer/components/buddy-greetings-section.tsx:630` | [x] | [ ] | [x] |
-| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [ ] | [x] |
-| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [ ] | [x] |
-| P1161 | Warning notes | Show length and platform-limit warnings | `renderer/components/buddy-greetings-section.tsx:684` | [x] | [ ] | [x] |
+| P1150 | Section "Greetings" + "Greetings" switch | Turns greetings for new chatters and events on or off | `renderer/components/buddy-greetings-section.tsx:137` | [x] | [x] | [x] |
+| P1151 | "Write greetings with AI" row + "Sidekick → Chat" link | Points to the AI switch on the Sidekick page | `renderer/components/buddy-greetings-section.tsx:165` | [x] | [x] | [x] |
+| P1152 | "Welcomes" list rows + "{title} welcome on" switch | Welcome lines, each with an enable switch | `renderer/components/buddy-greetings-section.tsx:185` | [x] | [x] | [x] |
+| P1153 | "Activity" list rows (per kind, Default rows) + "{title} greeting on" switch | Lines for follow, sub, raid and the rest | `renderer/components/buddy-greetings-section.tsx:201` | [x] | [x] | [x] |
+| P1154 | "Add a greeting…" select | Adds a greeting kind | `renderer/components/buddy-greetings-section.tsx:262` | [x] | [x] | [x] |
+| P1155 | Editor textarea (counter, Esc closes) | Edits the greeting text | `renderer/components/buddy-greetings-section.tsx:586` | [x] | [x] | [x] |
+| P1156 | "Avatar state" segmented control | Sets the pose used while it speaks | `renderer/components/buddy-greetings-section.tsx:600` | [x] | [x] | [x] |
+| P1157 | "Platform" select (Any + platforms) | Limits a line to one chat platform | `renderer/components/buddy-greetings-section.tsx:616` | [x] | [x] | [x] |
+| P1158 | "Fields" popover | Inserts template fields such as the name | `renderer/components/buddy-greetings-section.tsx:630` | [x] | [x] | [x] |
+| P1159 | "Add variant" (⌘/Ctrl+N) | Adds an alternate line | `renderer/components/buddy-greetings-section.tsx:655` | [x] | [x] | [x] |
+| P1160 | "Remove greeting" (X) | Deletes the line | `renderer/components/buddy-greetings-section.tsx:669` | [x] | [x] | [x] |
+| P1161 | Warning notes | Show length and platform-limit warnings | `renderer/components/buddy-greetings-section.tsx:684` | [x] | [x] | [x] |
 
 ### Sidekick page (⌘8, or ⌘9 with Guests): shell and Overview (tabs/buddy-tab.tsx)
 
@@ -3586,7 +3613,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1476 | Sound "Sound check": Microphone picker (None = "Off") | Switches the live microphone | `renderer/components/first-run/sound-step.tsx:172` | [x] | [x] | [x] |
 | P1477 | Sound: "Videorc can't hear your microphone yet." + "Back to permissions" | Blocked-mic alert | `renderer/components/first-run/sound-step.tsx:200` | [x] | [x] | [x] |
 | P1478 | Sound: level meter + "Microphone gain" fader + verdict | Live level and manual gain | `renderer/components/first-run/sound-step.tsx:206` | [x] | [x] | [x] |
-| P1479 | Sound: "Set level for me" | Sets gain automatically from speech peak | `renderer/components/first-run/sound-step.tsx:228` | [x] | [ ] | [x] |
+| P1479 | Sound: "Set level for me" | Sets gain automatically from speech peak | `renderer/components/first-run/sound-step.tsx:228` | [x] | [x] | [x] |
 | P1480 | Sound: "System audio" switch | Enables system audio capture *(row hidden where unsupported (lib/system-audio.ts:92))* | `renderer/components/first-run/sound-step.tsx:151` | [x] | [x] | [x] |
 | P1481 | Destinations "Where you stream": rows YouTube / Twitch / Kick / X + "Connected" badge | Sign-in status per platform | `renderer/components/first-run/destinations-step.tsx:159` | [x] | [x] | [x] |
 | P1482 | "Sign in…" | Starts OAuth; YouTube asks for consent first | `renderer/components/first-run/destinations-step.tsx:138` | [x] | [x] | [x] |

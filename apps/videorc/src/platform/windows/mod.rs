@@ -278,6 +278,34 @@ pub fn high_contrast_on() -> bool {
     read != 0 && high_contrast.dwFlags & HCF_HIGHCONTRASTON != 0
 }
 
+/// The system colours now (`GetSysColor`), for the kit's forced palette
+/// while a contrast theme is on ([`contrast::read`] reads them only then).
+pub fn system_colors() -> videorc_kit::theme::SystemColors {
+    use videorc_app_core::desktop::windows_contrast::{SYSTEM_COLOR_INDEXES, colorref_rgba};
+    use windows_sys::Win32::Graphics::Gdi::GetSysColor;
+
+    // SAFETY: GetSysColor reads a system colour by index; every index here
+    // is one Windows defines.
+    let [
+        window,
+        window_text,
+        highlight,
+        highlight_text,
+        hotlight,
+        button_face,
+        button_text,
+    ] = SYSTEM_COLOR_INDEXES.map(|index| colorref_rgba(unsafe { GetSysColor(index as _) }));
+    videorc_kit::theme::SystemColors {
+        window,
+        window_text,
+        highlight,
+        highlight_text,
+        hotlight,
+        button_face,
+        button_text,
+    }
+}
+
 /// The window's `HWND`, from the handle GPUI hands out.
 fn hwnd(window: &Window) -> OsResult<HWND> {
     let handle = HasWindowHandle::window_handle(window)

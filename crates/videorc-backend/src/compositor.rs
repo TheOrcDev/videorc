@@ -4097,10 +4097,26 @@ async fn resize_preview_compositor(
     Some(status)
 }
 
+/// How many more stop timeouts a test stop waits through (about 8 s more).
+#[cfg(test)]
+const TEST_STOP_EXTRA_WAITS: usize = 4;
+
 #[cfg(test)]
 pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
     let _lifecycle = state.compositor_lifecycle.lock().await;
-    if !stop_current_compositor(state).await {
+    // A loaded CI runner can stall the whole test process for about two
+    // seconds (the Windows release gate's full pass did, so
+    // compositor_publishes_auxiliary_stream_output_store found its run still
+    // up). A stop that times out puts the signalled worker back, so a test
+    // stop waits for it again instead of leaving the run behind.
+    let mut stopped = stop_current_compositor(state).await;
+    for _ in 0..TEST_STOP_EXTRA_WAITS {
+        if stopped {
+            break;
+        }
+        stopped = stop_current_compositor(state).await;
+    }
+    if !stopped {
         return state.compositor.lock().await.status.clone();
     }
     let status = {
@@ -16141,6 +16157,9 @@ fn source_iso_snapshot(
     layout.camera_shape = crate::protocol::CameraShape::Rectangle;
     layout.camera_chroma_key_enabled = false;
     layout.vertical_screen_framing = crate::protocol::VerticalScreenFraming::default();
+    // The ISO preset is the landscape Camera only, which never reads it; reset
+    // like the screen framing so the snapshot carries no vertical framing.
+    layout.vertical_camera_framing = crate::protocol::VerticalCameraFraming::default();
     // The Screen file is the raw source for editing (plan 213 D5): whole,
     // never filled or cropped like the scene's screen.
     layout.horizontal_screen_framing = crate::protocol::HorizontalScreenFraming::default();
@@ -16563,6 +16582,7 @@ mod tests {
         snapshot.layout.camera_offset_x = 12;
         snapshot.layout.camera_chroma_key_enabled = true;
         snapshot.layout.camera_mirror = true;
+        snapshot.layout.vertical_camera_framing = crate::protocol::VerticalCameraFraming::Fit;
         snapshot.layout.camera_look = crate::protocol::CameraLook {
             brightness: 0.05,
             contrast: 1.1,
@@ -16605,6 +16625,10 @@ mod tests {
         assert_eq!(camera.layout.camera_fit, crate::protocol::CameraFit::Fit);
         assert_eq!(camera.layout.camera_zoom, 100);
         assert_eq!(camera.layout.camera_offset_x, 0);
+        assert_eq!(
+            camera.layout.vertical_camera_framing,
+            crate::protocol::VerticalCameraFraming::Fill
+        );
         assert_eq!(
             camera.layout.camera_shape,
             crate::protocol::CameraShape::Rectangle

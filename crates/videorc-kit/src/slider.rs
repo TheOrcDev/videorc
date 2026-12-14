@@ -21,7 +21,7 @@ pub use gpui_base::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     chrome::{self, Direction, box_shadow},
     switch::knob,
-    theme::{Appearance, faded_over, ground, hsla, resolve, with_alpha},
+    theme::{Appearance, faded_over, ground, hsla, is_forced, resolve, with_alpha},
     tokens::{Color, Shadow},
 };
 
@@ -181,6 +181,9 @@ impl RenderOnce for Slider {
             .rounded_full();
         let range_fill = match self.range {
             Some(color) => range_fill.bg(hsla(fade(color))),
+            // Under a contrast theme the metal is `ButtonFace`, which is the
+            // track's `Window`: the range is `Highlight`, as Progress's fill.
+            None if is_forced(t) => range_fill.bg(hsla(fade(t.primary))),
             None if disabled => range_fill.bg(hsla(fade(t.chrome_fill_flat))),
             None => range_fill
                 .shadow(chrome::shadows(t.chrome_fill_shadow))

@@ -517,6 +517,29 @@ impl Shell {
                     });
                     window.activate_window();
                 }
+                // "Recording saved"'s Play (Electron's
+                // `openFinishedRecording`): the take in the system's player,
+                // or the Library when it has no id or won't open.
+                NoticeNavigate::Action(NoticeAction::PlayRecording {
+                    session_id: Some(session_id),
+                }) => {
+                    let session_id = session_id.clone();
+                    this.library.update(cx, |library, cx| {
+                        library.play_from_notice(session_id, window, cx)
+                    });
+                }
+                NoticeNavigate::Action(NoticeAction::PlayRecording { session_id: None }) => {
+                    this.open_page(PageId::Library, window, cx);
+                    this.library
+                        .update(cx, |library, cx| library.focus_session(None, window, cx));
+                    window.activate_window();
+                }
+                // "MP4 ready"'s Show in Finder (`revealSession`).
+                NoticeNavigate::Action(NoticeAction::RevealSession { session_id }) => {
+                    let session_id = session_id.clone();
+                    this.library
+                        .update(cx, |library, cx| library.reveal_from_notice(session_id, cx));
+                }
                 NoticeNavigate::Action(NoticeAction::OpenHealth) => {
                     this.open_page(PageId::Diagnostics, window, cx);
                     window.activate_window();
@@ -2429,9 +2452,9 @@ impl Shell {
                 self.settings
                     .update(cx, |settings, cx| settings.refresh(cx));
             }
-            if page == PageId::Assets {
-                self.images.update(cx, |images, cx| images.refresh(cx));
-            }
+            self.images.update(cx, |images, cx| {
+                images.set_active(page == PageId::Assets, cx)
+            });
             window.set_window_title(&nav::window_title(page));
             // A docked slot that is not on screen presents nothing. The
             // Scene page's canvas is the other docked slot (X5).
@@ -2628,6 +2651,12 @@ impl Shell {
             .flex_none()
             .h(px(40.))
             .rounded(px(radius::ROW))
+            // Under a contrast theme the metal is `ButtonFace`, the window's
+            // own colour, with no shadow: the slab's edge is `ButtonText`, as
+            // the kit's Default button draws it.
+            .when(theme::is_forced(t), |slab| {
+                slab.border_1().border_color(hsla(t.secondary_foreground))
+            })
             .bg(hsla(t.chrome_fill_flat))
             .shadow(chrome::shadows(t.chrome_fill_shadow))
             .text_color(ink)

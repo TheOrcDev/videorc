@@ -76,6 +76,8 @@ impl AvatarScreen {
             }
         });
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
+        // The last opening's bubble leaves GPUI before the reset drops it.
+        release_bubble(&mut self.test, cx);
         self.test = TestUi::new();
         self.test.preview = Some(preview);
         self.test.want_open = true;
@@ -108,7 +110,14 @@ impl AvatarScreen {
                 .and_then(decode_base64)
                 .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
             let _ = this.update(cx, |screen, cx| {
-                screen.test.bubble = image;
+                // The last bubble leaves GPUI with its replacement.
+                if let Some(old) = std::mem::replace(&mut screen.test.bubble, image) {
+                    crate::screens::chat_media::release_replaced(
+                        [old],
+                        screen.test.bubble.iter(),
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         })
@@ -161,8 +170,9 @@ impl AvatarScreen {
             cx,
         );
         if !self.test.want_open && !self.test.handle.is_open() && self.test.preview.is_some() {
-            // Closed: the sandbox's preview stops.
+            // Closed: the sandbox's preview stops, and its bubble leaves GPUI.
             self.test.preview = None;
+            release_bubble(&mut self.test, cx);
         }
     }
 }
@@ -297,4 +307,30 @@ fn meta(line: impl Into<SharedString>, t: &videorc_kit::tokens::Theme) -> gpui::
         .type_scale(text::META)
         .text_color(hsla(t.muted_foreground))
         .child(videorc_kit::label::static_text(line.into()))
+}
+
+/// Drops the Test dialog's bubble and releases it from GPUI (a closed or
+/// reopened dialog dropped it alone, decoded and in the atlas).
+fn release_bubble(test: &mut TestUi, cx: &mut gpui::App) {
+    if let Some(old) = test.bubble.take() {
+        crate::screens::chat_media::release_image(old, cx);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::screens::chat_media::cached_test_image;
+
+    #[gpui::test]
+    fn a_closed_test_dialogs_bubble_leaves_gpui(cx: &mut gpui::TestAppContext) {
+        let (_, window) = cx.add_window_view(|_, _| crate::screens::chat_media::Blank);
+        let bubble = cached_test_image(1, window);
+        let mut test = TestUi::new();
+        test.bubble = Some(bubble.clone());
+        window.update(|_, cx| release_bubble(&mut test, cx));
+        window.run_until_parked();
+        assert!(test.bubble.is_none());
+        assert!(!window.update(|_, cx| bubble.is_asset_cached(cx)));
+    }
 }

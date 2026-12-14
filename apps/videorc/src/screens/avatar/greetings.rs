@@ -475,7 +475,7 @@ pub(super) fn render_greetings(
     // A horizontal Field: the pointer sits on the label's line.
     let ai_row = SettingsRow::new("avatar-greetings-ai-row", "Write greetings with AI")
         .flush(true)
-        .description(ai_line)
+        .description(static_text(ai_line))
         .child(
             Button::new("avatar-greetings-ai-pointer")
                 .variant(ButtonVariant::Outline)
@@ -545,7 +545,7 @@ pub(super) fn render_greetings(
 
     let mut section = PanelSection::new("avatar-greetings")
         .title("Greetings")
-        .description(format!(
+        .description_text(format!(
             "What {name} says when someone chats for the first time, follows, subs or raids. Free: every kind has a line until you write your own. In Bubble, {name} says it on stream; in Suggest, you post it."
         ))
         .last(true)
