@@ -516,6 +516,22 @@ impl ShellSmoke for ShellWindows {
             }
             _ => Value::Null,
         };
+        // The slot the video is laid out in where the Preview shows now, in
+        // its window's points (P134: the docked slot keeps the canvas's
+        // aspect).
+        state["slot"] = match slot {
+            Some(slot) => json!({
+                "x": f32::from(slot.origin.x),
+                "y": f32::from(slot.origin.y),
+                "width": f32::from(slot.size.width),
+                "height": f32::from(slot.size.height),
+            }),
+            None => Value::Null,
+        };
+        state["canvas"] = match preview.read(cx).smoke_canvas() {
+            Some((width, height)) => json!({ "width": width, "height": height }),
+            None => Value::Null,
+        };
         Ok(state)
     }
 }

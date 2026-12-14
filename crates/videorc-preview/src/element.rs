@@ -630,6 +630,11 @@ pub struct PreviewElement {
     /// The host's visibility decision (S2.3b: a docked preview hides on
     /// purpose behind a dialog; the reason is the host's to report).
     visible: bool,
+    /// The host keeps its own words over the picture (a failure card): the
+    /// layer hides, but unlike `visible` the surface stays visible and the
+    /// watchdog keeps judging (a hidden layer still presents), so recovery
+    /// and Retry go on.
+    covered: bool,
     /// The bounds last handed to the feed (the status reports them).
     last_bounds: Option<PlacedBounds>,
     /// Resend the current bounds after a feed or presenter lifecycle change.
@@ -702,6 +707,7 @@ impl PreviewElement {
             canvas: config.canvas,
             corner_radius: config.corner_radius,
             visible: true,
+            covered: false,
             last_bounds: None,
             bounds_invalidated,
             route,
@@ -908,8 +914,14 @@ impl PreviewElement {
     }
 
     /// The layer's hidden flag: the host's decision and the route's.
+    /// Whether the layer shows: the host shows it, nothing of the host's
+    /// covers it, and the route puts it on screen.
+    fn layer_on_screen(&self) -> bool {
+        self.visible && !self.covered && layer_shown(self.route, self.handover)
+    }
+
     fn apply_layer_hidden(&mut self) {
-        let shown = self.visible && layer_shown(self.route, self.handover);
+        let shown = self.layer_on_screen();
         #[cfg(target_os = "linux")]
         let was_hidden = self.native.is_hidden();
         self.native.set_hidden(!shown);
@@ -968,7 +980,7 @@ impl PreviewElement {
         self.native.on_image = false;
         self.native.image.attached = false;
         let mut presenter = LinuxPresenter::attach_with(window, self.native.stacking)?;
-        presenter.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        presenter.set_hidden(!self.layer_on_screen());
         // A new child: shown until its own probes say otherwise.
         self.occluded.send_replace(false);
         presenter.watch_occlusion(self.occluded.clone());
@@ -1229,6 +1241,24 @@ impl PreviewElement {
 
     pub fn visible(&self) -> bool {
         self.visible
+    }
+
+    /// The host's words cover the picture (a failure or a permission wait):
+    /// the layer hides while the surface, the feed and the watchdog go on,
+    /// so the Preview can still recover and Retry can still rearm it. Not a
+    /// host hide: the watchdog's `hidden_by_host` hold stays as it is, and
+    /// the frames the hidden presenter holds stay its evidence.
+    pub fn set_covered(&mut self, covered: bool) {
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        if let Some(handle) = self.telemetry_handle()
+            && let Ok(mut t) = handle.lock()
+        {
+            t.covered = covered;
+        }
+        self.apply_layer_hidden();
     }
 
     /// The host says a performance check holds the Preview's last picture
@@ -1636,6 +1666,7 @@ async fn watchdog(
     let mut failures_at_opening = 0_u64;
     let mut last_frames_rendered: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
+    let mut last_covered: Option<u64> = None;
     // The host hid the video at the last tick.
     let mut was_hidden = false;
     let mut current = PreviewStatus::initial();
@@ -1688,6 +1719,7 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             // Retry preview while it can't open: "Opening preview…" again
             // until a new attempt fails.
             let rearmed = rearm.load(Ordering::Relaxed);
@@ -1718,6 +1750,7 @@ async fn watchdog(
             was_connected = false;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             let reason = if t.suspended {
                 SUSPENDED_REASON
             } else {
@@ -1753,6 +1786,7 @@ async fn watchdog(
             // "presenting" for three ticks on every return to the Studio.
             last_frames_rendered = Some(t.frames_rendered);
             last_presented = Some(t.presented_frame_id);
+            last_covered = Some(t.covered_frames);
         }
         let rearmed = rearm.load(Ordering::Relaxed);
         if rearmed != seen_rearm {
@@ -1767,13 +1801,20 @@ async fn watchdog(
             seen_rearm = rearmed;
             last_frames_rendered = None;
             last_presented = None;
+            last_covered = None;
             mode = Mode::FirstFrame {
                 started_at: Instant::now(),
                 ledger: Ledger::default(),
             };
         }
-        let presentation_advancing = t.presented_frame_id > 0
-            && last_presented.is_none_or(|last| t.presented_frame_id > last);
+        // Covered by the host's words, the presenter holds each frame without
+        // drawing it: the frames it holds still say the feed is healthy.
+        let covered_advancing = t.covered
+            && t.covered_frames > 0
+            && last_covered.is_none_or(|last| t.covered_frames > last);
+        let presentation_advancing = (t.presented_frame_id > 0
+            && last_presented.is_none_or(|last| t.presented_frame_id > last))
+            || covered_advancing;
         let ring_advancing = t.cpu_ring_open && presentation_advancing;
         let source_live = if t.cpu_ring_open {
             t.cpu_source_live
@@ -1793,6 +1834,7 @@ async fn watchdog(
         );
         last_frames_rendered = Some(t.frames_rendered);
         last_presented = Some(t.presented_frame_id);
+        last_covered = Some(t.covered_frames);
         let snapshot = Snapshot {
             elapsed_ms: 0,
             surface_live: t.surface_live,
@@ -2088,6 +2130,61 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn frames_held_under_the_hosts_words_keep_the_watchdog_from_healing() {
+        // Linux hides the child under a failure card: its presenter holds each
+        // frame without drawing it, so `presented_frame_id` stands still.
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.presented_frame_id = 1;
+        initial.presented_scene_revision = Some(1);
+        initial.renderer_scene_revision = Some(1);
+        initial.metal_target_present = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let holding = tokio::spawn({
+            let telemetry = telemetry.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(TICK / 4).await;
+                    telemetry.lock().unwrap().covered_frames += 1;
+                }
+            }
+        });
+        let healed = |inbox: &mut tokio::sync::mpsc::UnboundedReceiver<FeedCommand>| {
+            std::iter::from_fn(|| inbox.try_recv().ok())
+                .any(|command| matches!(command, FeedCommand::Kick | FeedCommand::ResyncScene))
+        };
+
+        tokio::time::sleep(TICK * 2).await;
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+        telemetry.lock().unwrap().covered = true;
+        tokio::time::sleep(TICK * 5).await;
+        assert!(!healed(&mut inbox), "held frames are the feed's evidence");
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+
+        // Uncovered, the same held frames prove nothing on screen.
+        telemetry.lock().unwrap().covered = false;
+        tokio::time::sleep(TICK * 5).await;
+        assert!(healed(&mut inbox), "a frozen screen still heals");
+        holding.abort();
+        task.abort();
+    }
+
     /// Plan 261's speed check, 2026-12-14: a Preview that showed one black
     /// frame and never another read "presenting" (a bare black stage) for
     /// about 2.3 s on every return to the Studio, then "Opening preview…"
@@ -2154,6 +2251,76 @@ mod tests {
             t.presented_frame_id = 2;
             t.frames_rendered = 2;
         }
+        assert_eq!(next(&mut status).await, Phase::Presenting);
+        task.abort();
+    }
+
+    /// The same return, under the host's words: frames the presenter held
+    /// (covered) while the Preview was away are not new frames either, so a
+    /// healing CPU-ring Preview doesn't read "presenting" on the return.
+    #[tokio::test(start_paused = true)]
+    async fn frames_held_while_away_are_not_new_frames_on_the_return() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.cpu_ring_generation = 1;
+        initial.metal_target_present = true;
+        initial.renderer_scene_revision = Some(1);
+        initial.presented_scene_revision = Some(1);
+        initial.compositor_scene_revision = Some(1);
+        initial.compositor_frame_scene_revision = Some(1);
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, mut status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        async fn next(status: &mut watch::Receiver<PreviewStatus>) -> Phase {
+            status.changed().await.unwrap();
+            status.borrow_and_update().phase
+        }
+
+        assert_eq!(next(&mut status).await, Phase::Starting);
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.presented_frame_id = 1;
+            t.frames_rendered = 1;
+        }
+        assert_eq!(next(&mut status).await, Phase::Presenting);
+        let mut phase = Phase::Presenting;
+        for _ in 0..4 {
+            phase = next(&mut status).await;
+        }
+        assert_eq!(phase, Phase::Healing);
+
+        // Away, under the words: the presenter holds frames meanwhile.
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.hidden_by_host = true;
+            t.covered = true;
+            t.covered_frames = 5;
+        }
+        tokio::time::sleep(TICK * 4).await;
+        telemetry.lock().unwrap().hidden_by_host = false;
+        status.mark_unchanged();
+        for tick in 0..6 {
+            assert_eq!(
+                next(&mut status).await,
+                Phase::Healing,
+                "tick {tick} after the return, with no frame held since"
+            );
+        }
+
+        // A frame held after the return is the feed's evidence again.
+        telemetry.lock().unwrap().covered_frames = 6;
         assert_eq!(next(&mut status).await, Phase::Presenting);
         task.abort();
     }

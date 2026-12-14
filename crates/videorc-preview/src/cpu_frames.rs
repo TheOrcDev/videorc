@@ -93,6 +93,16 @@ const fn frame_wait_for(linux: bool) -> FrameWait {
 /// This build's frame wait.
 const FRAME_WAIT_MODE: FrameWait = frame_wait_for(cfg!(target_os = "linux"));
 
+/// A presenter's answer for one frame.
+enum Answer {
+    /// Drawn: its commit time.
+    Shown(Instant),
+    /// Taken and held without drawing (hidden or unplaced).
+    Held,
+    /// Not shown: an error, or no answer.
+    Lost,
+}
+
 /// What became of a frame handed to the Linux presenter.
 #[cfg(target_os = "linux")]
 enum NativeAnswer {
@@ -694,6 +704,8 @@ impl Reader {
                 presenter.present(leased.pixels(), width, height, stride, leased_id)
             });
             let mut shown = false;
+            // The presenter took the frame but drew nothing (hidden).
+            let mut held = false;
             let mut commit_at: Option<Instant> = None;
             if let Some(sink) = self.sinks.texture.clone() {
                 let texture = self.texture_for(&sink, width, height);
@@ -754,12 +766,14 @@ impl Reader {
             #[cfg(target_os = "linux")]
             if let Some(native) = native {
                 match self.await_native(&native, leased_id) {
-                    NativeAnswer::Report(report) => {
-                        if let Some(at) = self.note_report(report, leased_id) {
+                    NativeAnswer::Report(report) => match self.note_report(report, leased_id) {
+                        Answer::Shown(at) => {
                             shown = true;
                             commit_at = commit_at.or(Some(at));
                         }
-                    }
+                        Answer::Held => held = true,
+                        Answer::Lost => {}
+                    },
                     NativeAnswer::Gone => {
                         if let Ok(mut t) = self.telemetry.lock() {
                             t.dropped += 1;
@@ -778,15 +792,29 @@ impl Reader {
                     }
                 }
             }
-            if let Some(report) = image
-                && let Some(at) = self.note_report(report, leased_id)
-            {
-                shown = true;
-                commit_at = commit_at.or(Some(at));
+            if let Some(report) = image {
+                match self.note_report(report, leased_id) {
+                    Answer::Shown(at) => {
+                        shown = true;
+                        commit_at = commit_at.or(Some(at));
+                    }
+                    Answer::Held => held = true,
+                    Answer::Lost => {}
+                }
             }
             // The upload's staging copy is done and the presenter no longer
             // reads the slot: it goes back to the writer.
             drop(leased);
+            // The host's words cover the picture: the frame the presenter
+            // holds is still the watchdog's evidence that the feed is
+            // healthy, though nothing reached the screen.
+            if !shown
+                && held
+                && let Ok(mut t) = self.telemetry.lock()
+                && t.covered
+            {
+                t.note_covered_frame(source_sequence, source_live);
+            }
             let mut scene_proof: Option<(u64, f64)> = None;
             if shown && let Ok(mut t) = self.telemetry.lock() {
                 let age_ms = videorc_preview_ring::now_micros().saturating_sub(captured_at_micros)
@@ -830,9 +858,8 @@ impl Reader {
         }
     }
 
-    /// Counts a presenter's answer for one frame; the commit time when the
-    /// frame was shown.
-    fn note_report(&self, report: PresentReport, frame_id: u64) -> Option<Instant> {
+    /// Counts a presenter's answer for one frame.
+    fn note_report(&self, report: PresentReport, frame_id: u64) -> Answer {
         match (report.committed_at, report.error) {
             (Some(at), None) if report.shown => {
                 if let Ok(mut t) = self.telemetry.lock() {
@@ -841,7 +868,7 @@ impl Reader {
                     t.cpu_present_to_release_ms =
                         report.released.then(|| at.elapsed().as_secs_f64() * 1000.0);
                 }
-                Some(at)
+                Answer::Shown(at)
             }
             // Hidden or unplaced: acknowledged, not drawn. Neither a present
             // nor a drop; a frame the texture route bound still counts. The
@@ -851,7 +878,7 @@ impl Reader {
                 if let Ok(mut t) = self.telemetry.lock() {
                     t.layer_delivered += 1;
                 }
-                None
+                Answer::Held
             }
             (_, error) => {
                 if let Ok(mut t) = self.telemetry.lock() {
@@ -860,7 +887,7 @@ impl Reader {
                         format!("the presenter showed nothing for frame {frame_id}")
                     }));
                 }
-                None
+                Answer::Lost
             }
         }
     }

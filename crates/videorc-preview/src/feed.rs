@@ -497,6 +497,15 @@ pub struct Telemetry {
     /// check's canvas while nothing new is presented. Not a broken Preview:
     /// the watchdog stands down as for [`Self::hidden_by_host`].
     pub held_by_check: bool,
+    /// The host's words cover the layer (a failure card or a permission
+    /// wait): the presenter holds each frame without drawing it. Unlike
+    /// [`Self::hidden_by_host`] the watchdog keeps judging, from
+    /// [`Self::covered_frames`].
+    pub covered: bool,
+    /// Frames the presenter took and held while [`Self::covered`]: evidence
+    /// that the feed is healthy, never a present (`presented_frame_id`
+    /// stays what the screen shows).
+    pub covered_frames: u64,
     /// S3.1b: the backend's native host commands the feed took.
     pub host_commands_taken: u64,
     /// S3.1b: the backend's latest `preview.surface.status`.
@@ -796,6 +805,14 @@ impl Telemetry {
         self.cpu_last_source_sequence = Some(source_sequence);
         self.cpu_source_live = source_live;
         self.presented_scene_revision = scene_revision;
+    }
+
+    /// A frame the presenter held while covered: the source's health, not a
+    /// present.
+    pub(crate) fn note_covered_frame(&mut self, source_sequence: u64, source_live: Option<bool>) {
+        self.covered_frames += 1;
+        self.cpu_last_source_sequence = Some(source_sequence);
+        self.cpu_source_live = source_live;
     }
 
     fn compositor_frame_lag(&self) -> Option<u64> {

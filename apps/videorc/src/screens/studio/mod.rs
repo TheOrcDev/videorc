@@ -60,6 +60,7 @@ use videorc_app_core::studio::screen_views::{
 };
 use videorc_kit::ShortcutKeys;
 use videorc_kit::icon::{IconName, icon};
+use videorc_kit::label::static_text_with_id;
 use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::theme::{self, Appearance, TypeScale, hsla};
 use videorc_kit::tokens::{radius, size, text};
@@ -651,7 +652,10 @@ impl Render for PreviewStartup {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(hsla(t.video_ground_foreground))
-                                    .child(view.title),
+                                    .child(static_text_with_id(
+                                        "preview-startup-title",
+                                        view.title,
+                                    )),
                             )
                             .child(
                                 div()
@@ -659,7 +663,10 @@ impl Render for PreviewStartup {
                                     .truncate()
                                     .type_scale(text::META)
                                     .text_color(hsla(t.video_ground_muted))
-                                    .child(view.detail),
+                                    .child(static_text_with_id(
+                                        "preview-startup-detail",
+                                        view.detail,
+                                    )),
                             ),
                     )
                     .child(div().flex().items_center().gap(px(6.)).children(segments))

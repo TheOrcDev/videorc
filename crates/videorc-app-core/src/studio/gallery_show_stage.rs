@@ -10,7 +10,7 @@ use crate::guests::program::MANAGED_NODE_ID;
 use crate::guests::wire::Stage;
 use crate::livestream::cloud_status::{CloudShow, CloudStatus};
 use crate::studio::program_graphics::GraphicsContent;
-use crate::studio::room_media::{RoomMedia, RoomPerson, RoomScreen};
+use crate::studio::room_media::{RoomMedia, RoomMonitor, RoomPerson, RoomScreen};
 use crate::studio::room_presentation::{RoomPresentation, presentation_topics};
 
 /// Which Show stage look the gallery wants.
@@ -57,6 +57,10 @@ pub enum GalleryShowStage {
     ProgramUpdating,
     /// The page last reported a minute ago: "Out of date" (P386).
     ProgramStale,
+    /// [`Self::Open`] with the runner's return reaching the Program monitor,
+    /// picture and sound: "Listen to the program" is enabled (P388). No room
+    /// is connected, so listening plays nothing.
+    ProgramAudio,
 }
 
 /// What a `program*` seed's page reports about the stage it draws.
@@ -89,6 +93,7 @@ impl GalleryShowStage {
             "program-confirmed" => Some(Self::ProgramConfirmed),
             "program-updating" => Some(Self::ProgramUpdating),
             "program-stale" => Some(Self::ProgramStale),
+            "program-audio" => Some(Self::ProgramAudio),
             _ => None,
         }
     }
@@ -109,6 +114,7 @@ impl GalleryShowStage {
             Self::ProgramConfirmed => "program-confirmed",
             Self::ProgramUpdating => "program-updating",
             Self::ProgramStale => "program-stale",
+            Self::ProgramAudio => "program-audio",
         }
     }
 
@@ -184,7 +190,9 @@ pub fn gallery_cloud_status_at(kind: GalleryShowStage, now_ms: i64) -> CloudStat
     };
     status.room = Some(match kind {
         GalleryShowStage::None | GalleryShowStage::Closed => room_closed(),
-        GalleryShowStage::Open | GalleryShowStage::Portrait => room_open(),
+        GalleryShowStage::Open | GalleryShowStage::Portrait | GalleryShowStage::ProgramAudio => {
+            room_open()
+        }
         GalleryShowStage::HostCircle => room_host_circle(),
         GalleryShowStage::Screens => room_screens(),
         GalleryShowStage::HostCameraOff => room_host_camera_off(),
@@ -481,6 +489,13 @@ pub fn gallery_room_media(kind: GalleryShowStage) -> Option<RoomMedia> {
         | GalleryShowStage::ProgramConfirmed
         | GalleryShowStage::ProgramUpdating
         | GalleryShowStage::ProgramStale => gallery_room_media(GalleryShowStage::Open),
+        GalleryShowStage::ProgramAudio => Some(RoomMedia {
+            monitor: Some(RoomMonitor {
+                video: true,
+                audio: true,
+            }),
+            ..gallery_room_media(GalleryShowStage::Open)?
+        }),
         GalleryShowStage::HostCameraOff => Some(RoomMedia {
             camera: false,
             // The gallery profile has no microphone, so the room sends none
@@ -691,6 +706,19 @@ mod tests {
             GalleryShowStage::parse("none"),
             Some(GalleryShowStage::None)
         );
+    }
+
+    #[test]
+    fn program_audio_gives_the_monitor_sound_on_an_unmanaged_room() {
+        let kind = GalleryShowStage::parse("program-audio").unwrap();
+        assert_eq!(kind.as_str(), "program-audio");
+        let monitor = gallery_room_media(kind).unwrap().monitor.unwrap();
+        assert!(monitor.audio && monitor.video);
+        let status = gallery_cloud_status(kind);
+        assert!(talk_show_room(Some(&status)).open);
+        // Not a managed show: the Program well is the runner's return, where
+        // the Listen button lives.
+        assert!(!kind.is_program());
     }
 
     #[test]

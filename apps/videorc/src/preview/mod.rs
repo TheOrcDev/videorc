@@ -137,6 +137,50 @@ struct Native {
     redocked_at: Option<std::time::Instant>,
 }
 
+/// What the Studio's stage reads from the Preview, held by the debug-only
+/// `preview-parity-seed` so the parity proof can judge states a working
+/// preview passes through too fast, or never reaches on a healthy PC: the
+/// startup card, the first-frame wait, a failed Preview, one waiting for a
+/// grant, and no native surface. The element keeps running underneath; only
+/// the stage's reads are held (never `native_ready`, which decides who
+/// commits the scene). Release builds have no seed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParitySeed {
+    pub phase: Option<Phase>,
+    /// The native surface as the stage sees it (Open preview, the failed card).
+    pub native: Option<bool>,
+    /// The grant the preview's sources wait for.
+    pub permission: Option<PermissionStatus>,
+}
+
+#[cfg(debug_assertions)]
+static PARITY_SEED: std::sync::Mutex<ParitySeed> = std::sync::Mutex::new(ParitySeed {
+    phase: None,
+    native: None,
+    permission: None,
+});
+
+/// Holds the stage's reads (`preview-parity-seed`); the default lets go.
+#[cfg(debug_assertions)]
+pub fn set_parity_seed(seed: ParitySeed) {
+    *PARITY_SEED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = seed;
+}
+
+fn parity_seed() -> ParitySeed {
+    #[cfg(debug_assertions)]
+    {
+        *PARITY_SEED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        ParitySeed::default()
+    }
+}
+
 pub struct Preview {
     phase: Phase,
     mode: WindowMode,
@@ -541,13 +585,19 @@ impl Preview {
     /// The element's phase (Starting, Presenting, Healing, Stalled,
     /// Fallback; Disconnected): the Studio's preview health reads it.
     pub fn phase(&self) -> Phase {
-        self.phase
+        parity_seed().phase.unwrap_or(self.phase)
+    }
+
+    /// The native surface as the Studio's stage sees it: Open preview, the
+    /// failed card and the Preview window's door read it.
+    fn stage_native(&self) -> bool {
+        parity_seed().native.unwrap_or_else(|| self.native_ready())
     }
 
     /// Retry preview has something to re-arm: the native element started.
     /// (A refused start has none: Retry stays off.)
     pub fn can_retry(&self) -> bool {
-        self.native_ready()
+        self.stage_native()
     }
 
     /// Retry preview (P117, P146; Electron's `refreshPreview`): the native
@@ -602,8 +652,11 @@ impl Preview {
     /// or none: the status behind "Preview needs permission" (P141), for
     /// the Studio's fix button (P133, `previewPermissionPane`).
     pub fn permission_wait(&self) -> Option<PermissionStatus> {
-        if self.phase == Phase::Presenting {
+        if self.phase() == Phase::Presenting {
             return None;
+        }
+        if let Some(seeded) = parity_seed().permission {
+            return Some(seeded);
         }
         let watch = self.studio.as_ref()?.watch();
         let snapshot = watch.borrow();
@@ -629,7 +682,7 @@ impl Preview {
         if self.is_closed() {
             return Some(words::LIVES_IN_ITS_OWN_WINDOW);
         }
-        if !self.native_ready() {
+        if !self.stage_native() {
             return Some(words::FAILED);
         }
         #[cfg(target_os = "linux")]
@@ -644,15 +697,39 @@ impl Preview {
             return Some(waiting);
         }
         match self.mode {
-            WindowMode::Floating => Some(words::away(self.phase)),
-            WindowMode::Docked => words::phase(self.phase),
+            WindowMode::Floating => Some(words::away(self.phase())),
+            WindowMode::Docked => words::phase(self.phase()),
         }
+    }
+
+    /// The stage's words that its picture must not cover: a failure (see
+    /// `failure_beats_picture`) or a source waiting for its grant, which no
+    /// held frame answers; and in a debug build a parity seed's words, which
+    /// the running picture would otherwise hide from the proof. Opening and
+    /// healing words stay under the picture, so a held frame shows while the
+    /// preview comes back.
+    #[cfg(not(target_os = "macos"))]
+    fn words_beat_picture(&self) -> bool {
+        self.docked_words().is_some()
+            && (failure_beats_picture(self.phase())
+                || self.permission_words().is_some()
+                || parity_seed() != ParitySeed::default())
+    }
+
+    /// A parity seed changed what the stage reads: Linux's child above the
+    /// slot hides or shows again by it (Windows' image follows the draw).
+    /// Only the debug build's `preview-parity-seed` calls it.
+    #[cfg(debug_assertions)]
+    pub fn parity_seed_changed(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.apply_linux_visibility();
     }
 
     /// What the Preview window says over its video while no frame shows
     /// there (opening, failed or stalled), or nothing.
     pub(crate) fn floating_words(&self) -> Option<PreviewWords> {
-        self.permission_words().or_else(|| words::phase(self.phase))
+        self.permission_words()
+            .or_else(|| words::phase(self.phase()))
     }
 
     /// A started preview element commits the Studio's scene; its captures
@@ -750,7 +827,7 @@ impl Preview {
         serde_json::json!({
             "mode": self.mode.as_str(),
             "nativeOwnsPlacement": native_owns_placement,
-            "phase": self.phase.as_str(),
+            "phase": self.phase().as_str(),
             "nativeReady": self.native_ready(),
             "dockedShown": self.docked_shown,
             "canFloat": self.can_float(),
@@ -918,7 +995,7 @@ impl Preview {
 
     /// Whether the Preview can open in its own window here.
     pub fn can_float(&self) -> bool {
-        self.native_ready()
+        self.stage_native()
     }
 
     /// Closed (P131): neither docked nor in its own window.
@@ -1286,15 +1363,19 @@ impl Preview {
                 .size_full(),
             );
         }
+        #[cfg(not(target_os = "macos"))]
+        let words_beat_picture = preview.words_beat_picture();
         if let Some(words) = preview.docked_words() {
             slot = slot.child(words_card(words));
         }
         // Windows, and Linux's CPU route: the image over the words, so they
-        // show only while no frame does (as Linux's child above them). GPUI
-        // draws dialogs over it and its scroll view clips it.
+        // show only while no frame does (as Linux's child above them), but
+        // never over a failure or a permission wait (`words_beat_picture`).
+        // GPUI draws dialogs over it and its scroll view clips it.
         #[cfg(not(target_os = "macos"))]
         if preview.mode == WindowMode::Docked
             && !preview.closed
+            && !words_beat_picture
             && let Some(native) = preview.cpu_native()
         {
             slot = slot.child(native.image.clone());
@@ -1944,6 +2025,44 @@ mod tests {
             places.of(Host::Floating).map(|(r, _)| r),
             Some(rect(960.0, 540.0))
         );
+    }
+}
+
+/// A failure the held picture must not hide: a failed start (`Fallback`:
+/// Windows still holds a frame from before a disconnect, and Linux's child
+/// its last buffer) or a stall (`Stalled`, "Preview failed": frames had
+/// presented, then the healing ladder ran out, so the last one sits frozen
+/// on the stage).
+#[cfg(any(not(target_os = "macos"), test))]
+fn failure_beats_picture(phase: Phase) -> bool {
+    matches!(phase, Phase::Fallback | Phase::Stalled)
+}
+
+#[cfg(test)]
+mod failure_beats_picture_tests {
+    use super::{Phase, failure_beats_picture};
+    use videorc_preview::words;
+
+    #[test]
+    fn a_failed_or_stalled_preview_reads_over_its_held_frame() {
+        for phase in [Phase::Fallback, Phase::Stalled] {
+            assert!(failure_beats_picture(phase), "{phase:?}");
+        }
+        // "Preview failed" is what a stall says, so the frozen frame must
+        // not cover it.
+        assert_eq!(words::phase(Phase::Stalled), Some(words::STALLED));
+    }
+
+    #[test]
+    fn opening_and_healing_words_stay_under_the_held_frame() {
+        for phase in [
+            Phase::Disconnected,
+            Phase::Starting,
+            Phase::Presenting,
+            Phase::Healing,
+        ] {
+            assert!(!failure_beats_picture(phase), "{phase:?}");
+        }
     }
 }
 

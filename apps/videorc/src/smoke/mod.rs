@@ -310,6 +310,7 @@ impl SmokeCommandHandler for ShellCommands {
             || (cfg!(debug_assertions) && command == "os-integration-2-parity-seed")
             || (cfg!(debug_assertions) && command == "destinations-upcoming-parity-seed")
             || (cfg!(debug_assertions) && command == "health-alerts-parity-seed")
+            || (cfg!(debug_assertions) && command == "preview-parity-seed")
             || command == "room-switch-set"
             || (cfg!(debug_assertions) && command == "shell-dialogs-parity-seed")
             || PREVIEW_COMMANDS.contains(&command)
@@ -454,6 +455,13 @@ impl SmokeCommandHandler for ShellCommands {
                 return self
                     .ui
                     .run(move |cx| shell(cx)?.os_integration_2_parity_seed(&params, cx))
+                    .await?;
+            }
+            #[cfg(debug_assertions)]
+            if command == "preview-parity-seed" {
+                return self
+                    .ui
+                    .run(move |cx| preview_parity_seed(&params, cx))
                     .await?;
             }
             #[cfg(debug_assertions)]
@@ -894,6 +902,82 @@ fn main_window_id(cx: &mut App) -> Result<Value, String> {
             }))
         })
         .map_err(|_| MAIN_WINDOW_NOT_READY.to_string())?
+}
+
+/// Debug-only `preview-parity-seed {phase?, native?, permission?}`: holds
+/// what the Studio's stage reads from the Preview (`preview::ParitySeed`),
+/// for the parity proof's preview states (P135, P137, P141, P145). `phase`
+/// is an element phase (`starting`, `healing`, `fallback`, `stalled`,
+/// `presenting`, `disconnected`), `native` the surface as the stage sees it,
+/// `permission` `screen`, `camera` or `unknown`. A key left out or `null`
+/// lets that read go; no keys let them all go. Answers the Preview's state.
+#[cfg(debug_assertions)]
+fn preview_parity_seed(
+    params: &serde_json::Map<String, Value>,
+    cx: &mut App,
+) -> Result<Value, String> {
+    use videorc_preview::element::Phase;
+    use videorc_preview::lifecycle::PermissionStatus;
+    const NAME: &str = "preview-parity-seed";
+    if let Some(key) = params
+        .keys()
+        .find(|key| !["phase", "native", "permission"].contains(&key.as_str()))
+    {
+        return Err(format!("{NAME}: unknown key {key}."));
+    }
+    let text = |key: &str| -> Result<Option<&str>, String> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.as_str())),
+            Some(other) => Err(format!(
+                "{NAME}: {key} must be a string or null (got {other})."
+            )),
+        }
+    };
+    let phase = text("phase")?
+        .map(|phase| match phase {
+            "disconnected" => Ok(Phase::Disconnected),
+            "starting" => Ok(Phase::Starting),
+            "presenting" => Ok(Phase::Presenting),
+            "healing" => Ok(Phase::Healing),
+            "stalled" => Ok(Phase::Stalled),
+            "fallback" => Ok(Phase::Fallback),
+            other => Err(format!("{NAME}: phase {other} is not an element phase.")),
+        })
+        .transpose()?;
+    let native = match params.get("native") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(native)) => Some(*native),
+        Some(other) => {
+            return Err(format!(
+                "{NAME}: native must be true, false or null (got {other})."
+            ));
+        }
+    };
+    let permission = text("permission")?
+        .map(|permission| match permission {
+            "screen" => Ok(PermissionStatus::ScreenRecordingRequired),
+            "camera" => Ok(PermissionStatus::CameraRequired),
+            "unknown" => Ok(PermissionStatus::Unknown),
+            other => Err(format!(
+                "{NAME}: permission must be screen, camera or unknown (got {other})."
+            )),
+        })
+        .transpose()?;
+    let preview = shell(cx)?
+        .preview_entity()
+        .ok_or_else(|| MAIN_WINDOW_NOT_READY.to_string())?;
+    crate::preview::set_parity_seed(crate::preview::ParitySeed {
+        phase,
+        native,
+        permission,
+    });
+    preview.update(cx, |preview, cx| {
+        preview.parity_seed_changed();
+        cx.notify();
+    });
+    cx.refresh_windows();
+    Ok(preview.read(cx).smoke_state())
 }
 
 /// `preview-window-set-bounds {x?, y?, width?, height?}`: the Preview

@@ -302,7 +302,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
   message on stream) were dropped before the pane read them. The loop now takes every event the pane reads
   (`PANE_EVENTS`). `scripts/lib/parity-proof-cohost-bubble.mjs` (PASS 2/2) is `cohost-avatar-alive` with the bubble
   pushed by the backend proxy last.
-- **P1510**: the text context menu has no spelling items on Windows.
+- **P1510**: the text context menu has no spelling items on Windows. Marked n/a for now (2026-12-13); the feature is
+  [#3076](https://github.com/TheOrcDev/videorc/issues/3076).
 - **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
   P1359's marker cluster menu in a state of its own that never presses Play.
 
@@ -353,6 +354,11 @@ share picker are opened and cancelled. No sound plays: the join chime rings only
 - **Still unticked**: P388 ("Listen to the program" is enabled only while the room sends the program's audio, and no
   seed does: the run proves the disabled button), P376 (its words name macOS System Settings) and P389 (Videorc
   Camera).
+- **P388, later (2026-12-13)**: the debug seed's new `program-audio` kind is the open room with the runner's return
+  sending picture and sound, so "Listen to the program" is enabled (Tab reaches it). Pressing it turns it into "Mute
+  the program" with the speaker icon, and Mute turns it back (`ss-program-audio`, `ss-program-listening`). No room is
+  connected, so nothing plays: the proof is the control, not the sound. Ticked. Finding: a tooltip open on the button
+  keeps the words it opened with after the press (the dark shot still reads "Listen to the program").
 
 ## Windows First run (2026-12-09, #2786)
 
@@ -473,10 +479,45 @@ state shows it here, opens it with the Preview shortcut or in its own window, or
 - **Shortcut finding (P127)**: with nothing focused in the main window, Ctrl+P (and the other shell keys) don't reach
   the app; after one Tab they do. The proof presses Tab first. Electron listens on the document, so this is worth a
   look in the GPUI shell.
-- **Left open**: P133, P135–P138, P141, P145 and P146 are states the proof can't reach yet (a grant the Preview waits
-  for, the startup card, hidden reasons, the first-frame wait, a performance check, the supervisor's states, no native
-  surface, a failed Preview): they need a debug seed. P134 (the docked surface) has no node of its own in the tree.
-  P142 and P144 are macOS-and-Windows warnings the Windows proof surface never shows.
+- **Left open**: none since the Preview states run below.
+
+## Windows Preview states (2026-12-13, #2786)
+
+The same file, grown by 10 states, ran with `pnpm proof:parity --mitm --keywalk`: PASS 29/29 rows over 16 states, then
+P133 (two more states) and P146 passed in a rerun of their states (`--only ps-permission-fix,ps-permission-fix-opens,ps-failed`).
+7 more lines are ticked on Windows: P133–P135, P137, P138, P145 and P146; with their reasons in the row, P136, P142
+and P144 are n/a. Of Windows' Preview lines (P124–P147) only P141 is left (below).
+
+The states a healthy Preview passes through too fast or never reaches are held with the debug `preview-parity-seed`
+(phase, native path, the grant it waits for). It holds only what the stage reads: the element keeps running, and while
+the seed holds the slot's words the docked picture is left out so they show (debug only). Every state lets go before
+it closes.
+
+- **P133**: the camera grant is refused with the debug grant override (`os-integration-2-parity-seed`
+  `permissionsOverride`), opened URLs are captured, and "Open Windows Settings…" (Tab reaches it) opens
+  `ms-settings:privacy-webcam`. A real refusal can't reach it on Windows: the backend never lists a camera as needing a
+  grant, and with "Let desktop apps access your camera" turned off the app's `DeviceAccessInformation` read still said
+  granted (tried 2026-12-13, setting restored). Electron reads the same API.
+- **P134**: a run step reads `preview-window-state`'s new `slot` and `canvas`: the docked slot is on screen at the
+  canvas's aspect (720×405 for an 862×485 canvas).
+- **P135**: the startup card at step 1–3 of 3; with a screen that isn't there (`studio-capture-configure`, "Missing
+  Monitor") it says the source hasn't sent a picture and its Open Sources moves focus to the Sources heading.
+- **P137**: the first-frame wait shows in its own window's card. Docked, Electron shows the startup card instead
+  (`dockedStageShowsStartup` is true for every normal-tone state but closing, `preview-stage.tsx:428`), so its docked
+  "Waiting for the first frame…" (`dockedSupervisorDisplay`, `:437`) never reaches the screen; GPUI's docked slot
+  shows the same card (P135).
+- **P141, left open**: Opening, Failed and Needs permission pass, but the GPUI app has no "Closing preview…" (its
+  Preview closes at once) and no "Preview is recovering" (Electron's permission-required state with the grant
+  already given or a device issue, `preview-stage.tsx:725-738`).
+- **P145**: no native surface's "Open preview". P138 is a pushed `performance.check.completed` that says a check runs.
+- **P146**: a failed Preview's "Retry preview" is in the dock row on Windows (Tab reaches it); Electron's card
+  (`preview-stage.tsx:660`) offers the same.
+- **n/a on Windows**: P136 (the docked video is painted inside the main window, so nothing places, hides or uncovers
+  it), P142 and P144 (Windows' normal Preview path is the CPU one: there is no slower path or fast surface to warn
+  about).
+- **App change**: the startup card's title and detail are text nodes with ids; `preview-window-state` returns the
+  docked slot and the canvas; the debug-only `preview-parity-seed` smoke command (never in a release build: a test
+  pins it).
 
 ## Windows Avatar → My avatars (2026-12-10, #2786)
 
@@ -1603,7 +1644,7 @@ installed over the Electron Alpha).
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,437 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,430 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -1792,20 +1833,20 @@ until the runtime, visual and accessibility checks above can run.
 | P130 | "Bring to front" | Raises the floating Preview window | `renderer/components/preview-stage.tsx:593` | [x] | [x] | [x] |
 | P131 | "Close Preview" | Closes the floating Preview window | `renderer/components/preview-stage.tsx:596` | [x] | [x] | [x] |
 | P132 | "Keep on top of other apps" switch | Floating Preview always-on-top | `renderer/components/preview-stage.tsx:605` | [x] | [x] | [x] |
-| P133 | Permission fix button ("Allow…"/"Reopen Videorc"/"Open System Settings…"/"Open Permissions") | Fixes missing camera/screen grant blocking preview *(wording per OS (apps/desktop/src/renderer/src/lib/system-access-view.ts))* | `renderer/components/preview-stage.tsx:599` | [x] | [ ] | [x] |
-| P134 | Docked surface slot | Native preview glued over slot, true canvas aspect *(macOS CAMetalLayer in-window; child window elsewhere (preview-stage.tsx:287))* | `renderer/components/preview-stage.tsx:362` | [x] | [ ] | [x] |
-| P135 | Docked startup card ("Step n of N", "Open Sources") | Shows startup step until first frame; opens Sources | `renderer/components/preview-startup-card.tsx:22` | [x] | [ ] | [x] |
-| P136 | Docked hidden-reason text | "Placing preview…", hidden under window/scrolled/fullscreen messages | `renderer/components/preview-stage.tsx:449` | [x] | [ ] | [x] |
-| P137 | "Waiting for the first frame…" | Docked slot text before frame | `renderer/components/preview-stage.tsx:444` | [x] | [ ] | [x] |
-| P138 | Checking spinner label | Preview holds picture while performance check runs | `renderer/components/preview-stage.tsx:397` | [x] | [ ] | [x] |
+| P133 | Permission fix button ("Allow…"/"Reopen Videorc"/"Open System Settings…"/"Open Permissions") | Fixes missing camera/screen grant blocking preview *(wording per OS (apps/desktop/src/renderer/src/lib/system-access-view.ts))* | `renderer/components/preview-stage.tsx:599` | [x] | [x] | [x] |
+| P134 | Docked surface slot | Native preview glued over slot, true canvas aspect *(macOS CAMetalLayer in-window; child window elsewhere (preview-stage.tsx:287))* | `renderer/components/preview-stage.tsx:362` | [x] | [x] | [x] |
+| P135 | Docked startup card ("Step n of N", "Open Sources") | Shows startup step until first frame; opens Sources | `renderer/components/preview-startup-card.tsx:22` | [x] | [x] | [x] |
+| P136 | Docked hidden-reason text | "Placing preview…", hidden under window/scrolled/fullscreen messages *(Windows: n/a, the docked video is painted inside the main window (no child surface to place, hide or uncover), so there is no hidden reason to name)* | `renderer/components/preview-stage.tsx:449` | [x] | n/a | [x] |
+| P137 | "Waiting for the first frame…" | Docked slot text before frame | `renderer/components/preview-stage.tsx:444` | [x] | [x] | [x] |
+| P138 | Checking spinner label | Preview holds picture while performance check runs | `renderer/components/preview-stage.tsx:397` | [x] | [x] | [x] |
 | P139 | "Pop out" | Moves docked Preview to its own window | `renderer/components/preview-stage.tsx:412` | [x] | [x] | [x] |
 | P140 | "Close" (docked) | Closes docked Preview | `renderer/components/preview-stage.tsx:416` | [x] | [x] | [x] |
 | P141 | Supervisor states | "Opening preview…", "Closing preview…", "Preview failed", "Preview needs permission", "Preview is recovering" | `renderer/components/preview-stage.tsx:684` | [x] | [ ] | [x] |
-| P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* | `renderer/components/preview-stage.tsx:818` | [x] | [ ] | n/a |
+| P142 | "Using a slower preview path" | Names non-native fallback path *(macOS + Windows only (preview-stage.tsx:827); not for Windows proof surface (:836))* *(Windows: n/a, Windows' normal preview path is the CPU one, so there is no slower path to warn about)* | `renderer/components/preview-stage.tsx:818` | [x] | n/a | n/a |
 | P143 | "Preview runs on the CPU" | No native surface; Open preview / Retry *(Linux only)* | `renderer/components/preview-stage.tsx:245` | n/a | n/a | [x] |
-| P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* | `renderer/components/preview-stage.tsx:253` | [x] | [ ] | n/a |
-| P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [ ] | [x] |
-| P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [ ] | [x] |
+| P144 | "The fast preview is off" | Native surface disabled warning *(macOS/Windows)* *(Windows: n/a, Windows has no fast native surface to turn off; its normal path is the CPU one)* | `renderer/components/preview-stage.tsx:253` | [x] | n/a | n/a |
+| P145 | "Open preview" (no native surface) | Opens Preview window, with ⌘P | `renderer/components/preview-stage.tsx:652` | [x] | [x] | [x] |
+| P146 | "Retry preview" (card) | Retries preview pipeline | `renderer/components/preview-stage.tsx:660` | [x] | [x] | [x] |
 | P147 | Room-open card + "Close the room" | Preview replaced by Show stage; closes room | `renderer/components/preview-stage.tsx:188` | [x] | [x] | [x] |
 
 ### Session transport (session-panel.tsx SessionTransport)
@@ -2123,7 +2164,7 @@ until the runtime, visual and accessibility checks above can run.
 | P385 | "Program" / "Program preview" monitor | Cloud return or managed-stage preview | `renderer/components/studio/show-stage.tsx:1069` | [x] | [x] | [x] |
 | P386 | Program state badge (tooltip) | Applied/warning page report | `renderer/components/studio/show-stage.tsx:1072` | [x] | [x] | [x] |
 | P387 | Takeover muted badge | Takeover silences voices on program | `renderer/components/studio/show-stage.tsx:1084` | [x] | [x] | [x] |
-| P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [ ] | [x] |
+| P388 | "Listen to the program"/"Mute the program" | Plays return audio | `renderer/components/studio/show-stage.tsx:1107` | [x] | [x] | [x] |
 | P389 | "More for the Program" ⋯ "Send to Videorc Camera"/"Stop sending…" | Sends program preview to virtual camera *(where virtual camera supported (show-stage.tsx:1015))* *(dev builds only: Electron offers it only when `roomProgramCameraEnabled()` holds, i.e. `ROOM_PROGRAM_CAMERA_PRODUCTION_ENABLED` (false, pinned by `shared/room-program-camera.test.ts:52`) or an unpackaged build with `VIDEORC_ROOM_PROGRAM_CAMERA=1`; GPUI keeps the same gate in `guests/program_camera.rs`)* | `renderer/components/studio/show-stage.tsx:1043` | dev | dev | dev |
 | P390 | Program waiting text | "Waiting for the program…" / empty | `renderer/components/studio/show-stage.tsx:1146` | [x] | [x] | [x] |
 | P391 | Graphics/avatar overlays + failure text | Banners, captions, chat, avatar preview | `renderer/components/studio/show-stage.tsx:872` | [x] | [x] | [x] |
@@ -2421,7 +2462,7 @@ until the runtime, visual and accessibility checks above can run.
 | P601 | Banner inspector header "Show" / "Hide" + state line | "Showing" / "Hidden. Viewers don't see it." / "Off…" | `renderer/components/scene/banner-inspector.tsx:72-82, 324-341` | [x] | [x] | [x] |
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [x] | [x] |
 | P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [x] | [x] |
-| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | [ ] | deferred |
+| P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet. Windows: deferred by R3 too, for the same reason)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | deferred | deferred |
 | P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [x] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [x] | [x] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [x] | [x] | [x] |
@@ -3540,7 +3581,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1379 | Tabs "General", "Permissions", "Shortcuts", "Remote", "About" | Settings sections. Refreshes on window focus | `renderer/components/tabs/settings-tab.tsx:43` | [x] | [x] | [x] |
 | P1380 | "Appearance" → "Theme" (Light / Dark / System) | Sets the color theme *(all ("Mac"/"PC" wording via platformCopy))* | `renderer/components/settings/general-settings.tsx:77` | [x] | [x] | [x] |
 | P1382 | "Animate scene changes" → Scene | Link to the Scene page | `renderer/components/settings/general-settings.tsx:102` | [x] | [x] | [x] |
-| P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* | `renderer/components/settings/general-settings.tsx:107` | n/a | [ ] | n/a |
+| P1383 | "Graphics acceleration" status + "Retry on next launch" | GPU fallback status and retry *(Windows only (general-settings.tsx:107))* *(Windows: n/a by design, Electron's status reports Chromium falling back to software drawing after GPU process crashes; GPUI draws with its own DirectX renderer and has no such fallback or GPU process to retry)* | `renderer/components/settings/general-settings.tsx:107` | n/a | n/a | n/a |
 | P1384 | "Chat" → "Show 7TV emotes in chat" switch | Shows 7TV emotes | `renderer/components/settings/seventv-emotes-field.tsx:97` | [x] | [x] | [x] |
 | P1385 | "GIFs in Twitch chat" (Animated / Still / Off) | How Twitch GIFs render | `renderer/components/settings/seventv-emotes-field.tsx:133` | [x] | [x] | [x] |
 | P1386 | Emote error alert | Emote setting failure | `renderer/components/settings/seventv-emotes-field.tsx:57` | [x] | [x] | [x] |
@@ -3721,7 +3762,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [x] | n/a | n/a |
 | P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [x] | n/a | n/a |
 | P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [x] | [x] |
-| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All | `main/context-menu.ts:25` | [x] | [ ] | [x] |
+| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All *(Windows: n/a for now, the GPUI app has no spell checker on Windows, so the menu has only the edit items; spelling suggestions are [#3076](https://github.com/TheOrcDev/videorc/issues/3076))* | `main/context-menu.ts:25` | [x] | n/a | [x] |
 
 **Known gaps in the GPUI menu bar** (plan 260 S2.6a part 1, #1857, lane L4).
 To fix before Phase 3 ticks these lines on macOS:
@@ -3768,7 +3809,7 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [x] | [x] |
 | P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
 | P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [x] |
-| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron)* | `main/index.ts:17089` | n/a | [ ] | deferred |
+| P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron. Windows: deferred by R3 too, the GPUI app has no page host and its Import HTML… is off)* | `main/index.ts:17089` | n/a | deferred | deferred |
 | P1525 | Linux password store | Forces libsecret on desktops Chromium doesn't recognize *(Linux only)* | `main/linux-password-store.ts:1` | n/a | n/a | [x] |
 
 **P1523 on GPUI: no renderer process** (coordinator, 2026-11-28). Electron's

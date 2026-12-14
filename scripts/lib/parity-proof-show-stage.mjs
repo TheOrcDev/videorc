@@ -296,6 +296,30 @@ export const SCENARIOS = [
     steps: [SCROLL_TOP, seed('program')],
     close: [],
     finally: [UNSEED]
+  },
+  {
+    // P388: the room sends the program's sound, so Listen is enabled. No room is connected: listening plays nothing.
+    id: 'ss-program-audio',
+    open: STUDIO,
+    steps: [SCROLL_TOP, seed('program-audio')],
+    close: [],
+    finally: [UNSEED]
+  },
+  {
+    // P388: Listen turns into Mute the program, and Mute turns it back.
+    id: 'ss-program-listening',
+    open: STUDIO,
+    steps: [
+      SCROLL_TOP,
+      seed('program-audio'),
+      { click: { name: 'Listen to the program', role: 'button' }, wait: 800 },
+      { check: { has: [{ role: 'button', label: 'Mute the program' }], timeoutMs: 3000 } }
+    ],
+    close: [
+      { click: { name: 'Mute the program', role: 'button' }, wait: 800 },
+      { check: { has: [{ role: 'button', label: 'Listen to the program' }], timeoutMs: 3000 } }
+    ],
+    finally: [UNSEED]
   }
 ]
 
@@ -393,8 +417,15 @@ export const ROWS = [
   control('P384', '"Invite link"', ['ss-empty-backstage'], '^Invite link$', 'button'),
   text('P385', '"Program" monitor', OPEN, '^Program$', 'region'),
   text('P385', '"Program preview" monitor', ['ss-program'], '^Program preview$'),
-  // Enabled only while the room sends the program's audio; no seed does yet, so this proves the disabled button.
-  control('P388', '"Listen to the program"', OPEN, '^Listen to the program$', 'button'),
+  // Enabled while the room sends the program's audio (the `program-audio` seed).
+  control(
+    'P388',
+    '"Listen to the program"',
+    ['ss-program-audio'],
+    '^Listen to the program$',
+    'button'
+  ),
+  control('P388', '"Mute the program"', ['ss-program-listening'], '^Mute the program$', 'button'),
   text('P390', '"Waiting for the program…"', ['ss-program-waiting'], '^Waiting for the program…$'),
   text(
     'P391',
