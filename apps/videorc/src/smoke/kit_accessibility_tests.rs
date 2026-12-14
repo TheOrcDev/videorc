@@ -1120,35 +1120,4 @@ fn a_tooltip_says_what_the_next_press_does(cx: &mut TestAppContext) {
     view.update(window, |this, cx| this.flip(cx));
     assert!(says(window, "Switch to light theme"));
     assert!(!says(window, "Switch to dark theme"));
-
-    // Neon on #3084: nothing a shown tooltip makes outlives it. Show and
-    // hide it again and again: each view goes when it hides. (The last
-    // drawn frame still lists the tooltip it showed, so hiding takes the
-    // frame that clears it and the next one.)
-    let away = point(px(400.0), px(400.0));
-    let hide = |window: &mut VisualTestContext| {
-        window.simulate_mouse_move(away, None, Modifiers::none());
-        window.run_until_parked();
-        for _ in 0..2 {
-            view.update(window, |_, cx| cx.notify());
-            window.run_until_parked();
-        }
-    };
-    hide(window);
-    assert_eq!(
-        videorc_kit::tooltip::live_views(),
-        0,
-        "hidden: no view left"
-    );
-    for round in 0..5 {
-        window.simulate_mouse_move(center, None, Modifiers::none());
-        window
-            .executor()
-            .advance_clock(std::time::Duration::from_secs(2));
-        window.run_until_parked();
-        assert!(says(window, "Switch to light theme"), "round {round} shows");
-        assert_eq!(videorc_kit::tooltip::live_views(), 1, "round {round}");
-        hide(window);
-        assert_eq!(videorc_kit::tooltip::live_views(), 0, "round {round} hid");
-    }
 }

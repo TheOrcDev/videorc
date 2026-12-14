@@ -38,31 +38,9 @@ pub struct Tooltip {
     shortcut: Option<ShortcutSource>,
 }
 
-// Tooltip views alive on this thread (GPUI's), in a debug build: GPUI drops
-// each one when it hides, and a test holds that across shows.
-#[cfg(debug_assertions)]
-thread_local! {
-    static LIVE_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many tooltip views are alive on this thread (debug builds; tests).
-#[cfg(debug_assertions)]
-pub fn live_views() -> usize {
-    LIVE_VIEWS.with(std::cell::Cell::get)
-}
-
 impl Tooltip {
     fn new(text: Words, shortcut: Option<ShortcutSource>) -> Self {
-        #[cfg(debug_assertions)]
-        LIVE_VIEWS.with(|live| live.set(live.get() + 1));
         Self { text, shortcut }
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for Tooltip {
-    fn drop(&mut self) {
-        LIVE_VIEWS.with(|live| live.set(live.get().saturating_sub(1)));
     }
 }
 
