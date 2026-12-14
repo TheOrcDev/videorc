@@ -59,6 +59,7 @@ mod platform;
 /// the About page, the update check and the release notes all read it.
 pub const APP_VERSION: &str = env!("VIDEORC_APP_VERSION");
 mod preview;
+mod ring_light;
 mod screens;
 // Plan 260 S2.5 (L6): the smoke command server and the UI driver, started
 // once the main window is up when a smoke asks for it. Some of the driver's
@@ -788,6 +789,10 @@ fn main() -> Result<()> {
             });
         }
 
+        // Ring light (plan 263): off until the streamer turns it on, and only
+        // while the main window is open (`ExitGuard::close_main`, quit).
+        ring_light::install(paths.user_data_dir.clone(), cx);
+
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
             cx,
@@ -810,6 +815,8 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // The ring light's panel goes at once, before anything slower.
+            ring_light::quit(cx);
             // The preview releases its lease and destroys its surface while
             // the backend still answers.
             app::remote_keys::stop_taken_preview(&quit_preview, |preview| {

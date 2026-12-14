@@ -260,6 +260,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "preview-window-toggle",
     "raise-window",
     "resize-window",
+    "ring-light-set",
+    "ring-light-state",
     "restore-window",
     "resume-native-preview-surface",
     "room-switch-set",

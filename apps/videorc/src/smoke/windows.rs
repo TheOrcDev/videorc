@@ -53,6 +53,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-set-capture-protection",
     "notes-window-state",
     "raise-window",
+    "ring-light-set",
+    "ring-light-state",
     "session-player-geometry",
     "session-player-open",
     #[cfg(debug_assertions)]
@@ -88,6 +90,9 @@ impl SmokeCommandHandler for WindowCommands {
 
 fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value, String> {
     match command {
+        // Plan 263 R2: the ring light, in the launch's presentation.
+        "ring-light-set" => crate::ring_light::smoke_set(params, cx),
+        "ring-light-state" => crate::ring_light::smoke_state(cx),
         // The Captions reader (⇧⌘C), as Electron's smoke opens it.
         "captions-window-open" => {
             captions::reader::show(cx);

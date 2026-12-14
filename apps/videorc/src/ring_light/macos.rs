@@ -1,0 +1,521 @@
+//! The macOS presenter (plan 263 R2): a native `NSPanel` the controller
+//! owns, built like the legacy preview overlay
+//! (`crates/videorc-backend/src/native_preview_host.rs`), not a GPUI window.
+//! GPUI builds every macOS window Titled, orders it front and frames it
+//! before the app's view exists, and keeps a Metal swapchain per window;
+//! the light needs none of that.
+//!
+//! - **Panel:** `Borderless | NonactivatingPanel`, deferred, created hidden
+//!   with every setting applied before its first `orderFrontRegardless`.
+//!   Level 101 (`NSPopUpMenuWindowLevel`, above the menu bar and the Dock),
+//!   on every Space and beside full-screen apps, out of the window cycle.
+//!   Clear, shadowless, no AppKit animation, click-through, never key or
+//!   main, and it stays while Videorc is in the back.
+//! - **Draw:** a layer-hosting content view; inside it one container layer
+//!   (the fade and the arming clear) with an axial `CAGradientLayer` per lit
+//!   edge and a radial one per rounded inside corner. Core Animation
+//!   composites it: no app redraw, no Metal, no per-frame work.
+//! - **Screens:** `NSScreen.screens`, each by its display uuid
+//!   (`CGDisplayCreateUUIDFromDisplayID`), with `CGDisplayIsBuiltin`; the
+//!   first is the main display (the menu bar's). `NSApplication
+//!   DidChangeScreenParametersNotification` reads them again
+//!   ([`ScreenObserver`]): GPUI's display events miss a rearrangement.
+//!
+//! The panel's coordinates are AppKit's (bottom-left origin); the core's
+//! geometry is top-left, so each rect flips against the screen's height.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, msg_send};
+use objc2_app_kit::{
+    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSPanel,
+    NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType,
+    NSWindowStyleMask,
+};
+use objc2_core_foundation::CFType;
+use objc2_core_graphics::CGColor;
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSRect, NSSize, NSString,
+};
+use objc2_quartz_core::{
+    CAGradientLayer, CALayer, CATransaction, kCAGradientLayerAxial, kCAGradientLayerRadial,
+};
+use serde_json::{Value, json};
+use videorc_app_core::ring_light::geometry::FADE_START;
+use videorc_app_core::ring_light::{DisplayId, Edge, FADE, Look, ScreenInfo, band_layout};
+
+use super::Presenter;
+
+/// `NSPopUpMenuWindowLevel`: above the menu bar (24) and the Dock (20).
+pub const LEVEL: isize = 101;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    /// ColorSync's (through ApplicationServices): a `CFUUIDRef` at +1, or
+    /// null for a display that is gone.
+    fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
+    /// CoreGraphics': `boolean_t`.
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFUUIDCreateString(allocator: *const c_void, uuid: *const c_void) -> *const c_void;
+    fn CFRelease(object: *const c_void);
+}
+
+/// The display's uuid as text, stable across launches and rearrangements.
+fn display_uuid(display: u32) -> Option<String> {
+    // SAFETY: CoreGraphics and CoreFoundation calls with their documented
+    // ownership: the uuid and its string are created at +1 and released
+    // here; a CFStringRef is toll-free bridged to NSString.
+    unsafe {
+        let uuid = CGDisplayCreateUUIDFromDisplayID(display);
+        if uuid.is_null() {
+            return None;
+        }
+        let text = CFUUIDCreateString(std::ptr::null(), uuid);
+        CFRelease(uuid);
+        if text.is_null() {
+            return None;
+        }
+        let string = (*text.cast::<NSString>()).to_string();
+        CFRelease(text);
+        Some(string)
+    }
+}
+
+/// One connected screen with its AppKit frame.
+#[derive(Debug, Clone)]
+struct MacScreen {
+    info: ScreenInfo,
+    frame: NSRect,
+}
+
+/// `NSScreen.screens`, the first one the main display.
+fn read_screens() -> Vec<MacScreen> {
+    let Some(class) = AnyClass::get(c"NSScreen") else {
+        return Vec::new();
+    };
+    let key = NSString::from_str("NSScreenNumber");
+    // SAFETY: AppKit class and instance methods on the main thread (every
+    // caller is a GPUI foreground callback); `frame` returns an NSRect and
+    // `backingScaleFactor` a CGFloat by value.
+    unsafe {
+        let screens: Option<Retained<AnyObject>> = msg_send![class, screens];
+        let Some(screens) = screens else {
+            return Vec::new();
+        };
+        let count: usize = msg_send![&*screens, count];
+        (0..count)
+            .filter_map(|index| {
+                let screen: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: index];
+                let frame: NSRect = msg_send![&*screen, frame];
+                let scale: f64 = msg_send![&*screen, backingScaleFactor];
+                let description: Retained<AnyObject> = msg_send![&*screen, deviceDescription];
+                let number: Option<Retained<AnyObject>> =
+                    msg_send![&*description, objectForKey: &*key];
+                let number = number?;
+                let display: u32 = msg_send![&*number, unsignedIntValue];
+                let name: Option<Retained<NSString>> = msg_send![&*screen, localizedName];
+                let id = display_uuid(display).unwrap_or_else(|| format!("display-{display}"));
+                Some(MacScreen {
+                    info: ScreenInfo {
+                        id: DisplayId::new(id),
+                        name: name.map(|name| name.to_string()).unwrap_or_default(),
+                        builtin: CGDisplayIsBuiltin(display) != 0,
+                        main: index == 0,
+                        size: (frame.size.width, frame.size.height),
+                        scale: if scale > 0.0 { scale } else { 1.0 },
+                    },
+                    frame,
+                })
+            })
+            .collect()
+    }
+}
+
+/// `NSApplicationDidChangeScreenParametersNotification` on the main queue,
+/// for the app's life.
+pub struct ScreenObserver {
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl ScreenObserver {
+    /// `on_change` runs on the main thread for each notification.
+    pub fn start(on_change: impl Fn() + 'static) -> Option<Self> {
+        let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| on_change());
+        // SAFETY: the notification's name is AppKit's constant string; the
+        // block runs on the main queue, where it was made.
+        let token = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationDidChangeScreenParametersNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+        };
+        Some(Self { token })
+    }
+}
+
+impl Drop for ScreenObserver {
+    fn drop(&mut self) {
+        // SAFETY: the token this center handed out.
+        unsafe {
+            let token: &ProtocolObject<dyn NSObjectProtocol> = &self.token;
+            NSNotificationCenter::defaultCenter().removeObserver(<ProtocolObject<
+                dyn NSObjectProtocol,
+            > as AsRef<AnyObject>>::as_ref(
+                token
+            ));
+        }
+    }
+}
+
+/// The panel and its layers.
+struct Panel {
+    window: Retained<NSPanel>,
+    /// Holds the fade: 0 while arming, hidden or invisible, 1 while lit.
+    light: Retained<CALayer>,
+    bands: Vec<Retained<CAGradientLayer>>,
+    /// What the bands were built for: the screen's size, scale and look.
+    built: Option<((f64, f64), f64, Look)>,
+    /// The screen it is framed on.
+    screen: Option<(DisplayId, NSRect)>,
+    /// A fade out is running; `finish_hide` takes the panel away.
+    fading: bool,
+}
+
+fn rect_json(rect: NSRect) -> Value {
+    json!({
+        "x": rect.origin.x,
+        "y": rect.origin.y,
+        "width": rect.size.width,
+        "height": rect.size.height,
+    })
+}
+
+fn srgb(look: &Look, alpha: f32) -> objc2_core_foundation::CFRetained<CGColor> {
+    CGColor::new_srgb(
+        f64::from(look.rgb[0]),
+        f64::from(look.rgb[1]),
+        f64::from(look.rgb[2]),
+        f64::from(alpha),
+    )
+}
+
+/// An `NSArray` of two or more colours, as `CAGradientLayer.colors` takes.
+fn colours(list: &[&CGColor]) -> Retained<NSArray> {
+    let objects: Vec<&AnyObject> = list
+        .iter()
+        .map(|colour| {
+            let cf: &CFType = colour;
+            <CFType as AsRef<AnyObject>>::as_ref(cf)
+        })
+        .collect();
+    NSArray::from_slice(&objects)
+}
+
+fn stops(list: &[f64]) -> Retained<NSArray<NSNumber>> {
+    let numbers: Vec<Retained<NSNumber>> =
+        list.iter().map(|value| NSNumber::new_f64(*value)).collect();
+    NSArray::from_retained_slice(&numbers)
+}
+
+impl Panel {
+    fn build(mtm: MainThreadMarker, frame: NSRect) -> Self {
+        let window = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            true,
+        );
+        // SAFETY: the panel is owned by this `Retained` and closed by it.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        window.setIgnoresMouseEvents(true);
+        // Panels hide when their app deactivates by default.
+        window.setHidesOnDeactivate(false);
+        window.setLevel(LEVEL);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        // Helps legacy CoreGraphics capturers only; Videorc's own capture
+        // leaves the panel out by its window number (slice R3).
+        window.setSharingType(NSWindowSharingType::None);
+        // Never 0: a fully transparent window may drop out of
+        // ScreenCaptureKit's on-screen list, and arming needs it listed.
+        window.setAlphaValue(1.0);
+
+        let view = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
+        );
+        // A layer-hosting view: the layer first, then `wantsLayer`.
+        let root = CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        let light = CALayer::new();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        light.setOpacity(0.0);
+        light.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), frame.size));
+        root.addSublayer(&light);
+        CATransaction::commit();
+        window.setContentView(Some(&view));
+        Self {
+            window,
+            light,
+            bands: Vec::new(),
+            built: None,
+            screen: None,
+            fading: false,
+        }
+    }
+
+    /// The bands for a screen of `size` points at `scale`, in `look`.
+    fn rebuild(&mut self, size: (f64, f64), scale: f64, look: &Look) {
+        if self.built == Some((size, scale, *look)) {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        for band in self.bands.drain(..) {
+            band.removeFromSuperlayer();
+        }
+        self.light.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(size.0, size.1),
+        ));
+        let solid = srgb(look, look.brightness);
+        let clear = srgb(look, 0.0);
+        let height = size.1;
+        let layout = band_layout(size, scale, look.width, look.edges);
+        let flip = |y: f64, h: f64| height - y - h;
+        for strip in &layout.edges {
+            let rect = strip.rect;
+            let band = CAGradientLayer::new();
+            band.setFrame(NSRect::new(
+                NSPoint::new(rect.x, flip(rect.y, rect.height)),
+                NSSize::new(rect.width, rect.height),
+            ));
+            band.setContentsScale(scale);
+            // SAFETY: AppKit's constant gradient type strings.
+            band.setType(unsafe { kCAGradientLayerAxial });
+            // Unit space is bottom-left: full colour on the screen-edge side.
+            let (start, end) = match strip.edge {
+                Edge::Top => ((0.5, 1.0), (0.5, 0.0)),
+                Edge::Bottom => ((0.5, 0.0), (0.5, 1.0)),
+                Edge::Left => ((0.0, 0.5), (1.0, 0.5)),
+                Edge::Right => ((1.0, 0.5), (0.0, 0.5)),
+            };
+            band.setStartPoint(NSPoint::new(start.0, start.1));
+            band.setEndPoint(NSPoint::new(end.0, end.1));
+            // SAFETY: an array of CGColors, as `colors` documents.
+            unsafe { band.setColors(Some(&colours(&[&*solid, &*solid, &*clear]))) };
+            band.setLocations(Some(&stops(&[0.0, FADE_START, 1.0])));
+            self.light.addSublayer(&band);
+            self.bands.push(band);
+        }
+        for piece in &layout.corners {
+            let rect = piece.rect;
+            let band = CAGradientLayer::new();
+            band.setFrame(NSRect::new(
+                NSPoint::new(rect.x, flip(rect.y, rect.height)),
+                NSSize::new(rect.width, rect.height),
+            ));
+            band.setContentsScale(scale);
+            // SAFETY: as above.
+            band.setType(unsafe { kCAGradientLayerRadial });
+            // The arc's centre in the piece's bottom-left unit space, and a
+            // radius reaching the piece's far corner, so every pixel is
+            // inside the gradient.
+            let center_x = (piece.center.0 - rect.x) / rect.width;
+            let center_y = 1.0 - (piece.center.1 - rect.y) / rect.height;
+            let reach = (rect.width * rect.width + rect.height * rect.height).sqrt();
+            band.setStartPoint(NSPoint::new(center_x, center_y));
+            band.setEndPoint(NSPoint::new(
+                center_x + reach / rect.width,
+                center_y + reach / rect.height,
+            ));
+            // SAFETY: as above.
+            unsafe { band.setColors(Some(&colours(&[&*clear, &*clear, &*solid, &*solid]))) };
+            band.setLocations(Some(&stops(&[
+                0.0,
+                piece.clear_radius / reach,
+                piece.solid_radius / reach,
+                1.0,
+            ])));
+            self.light.addSublayer(&band);
+            self.bands.push(band);
+        }
+        CATransaction::commit();
+        self.built = Some((size, scale, *look));
+    }
+
+    fn set_lit(&self, lit: bool) {
+        let target = if lit { 1.0 } else { 0.0 };
+        if self.light.opacity() == target {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(FADE.as_secs_f64());
+        self.light.setOpacity(target);
+        CATransaction::commit();
+    }
+}
+
+pub struct MacPresenter {
+    screens: Vec<MacScreen>,
+    panel: Option<Panel>,
+    capturable: bool,
+}
+
+impl MacPresenter {
+    pub fn new() -> Self {
+        Self {
+            screens: Vec::new(),
+            panel: None,
+            capturable: false,
+        }
+    }
+}
+
+impl Presenter for MacPresenter {
+    fn unavailable_reason(&self) -> Option<String> {
+        None
+    }
+
+    fn refresh_screens(&mut self) {
+        self.screens = read_screens();
+    }
+
+    fn screens(&self) -> Vec<ScreenInfo> {
+        self.screens
+            .iter()
+            .map(|screen| screen.info.clone())
+            .collect()
+    }
+
+    fn show(&mut self, display: &DisplayId, look: &Look, lit: bool) -> Result<(), String> {
+        let screen = self
+            .screens
+            .iter()
+            .find(|screen| &screen.info.id == display)
+            .cloned()
+            .ok_or_else(|| format!("The screen {display} is not connected."))?;
+        let mtm = MainThreadMarker::new().ok_or("The ring light runs on the main thread.")?;
+        let panel = self
+            .panel
+            .get_or_insert_with(|| Panel::build(mtm, screen.frame));
+        panel.fading = false;
+        let framed = panel
+            .screen
+            .as_ref()
+            .map(|(id, frame)| (id.clone(), *frame));
+        if framed != Some((display.clone(), screen.frame)) {
+            // Borderless: AppKit doesn't keep it below the menu bar.
+            panel.window.setFrame_display(screen.frame, true);
+            panel.screen = Some((display.clone(), screen.frame));
+        }
+        panel.rebuild(screen.info.size, screen.info.scale, look);
+        panel.window.setSharingType(if self.capturable {
+            NSWindowSharingType::ReadOnly
+        } else {
+            NSWindowSharingType::None
+        });
+        if !panel.window.isVisible() {
+            panel.window.orderFrontRegardless();
+        }
+        panel.set_lit(lit);
+        Ok(())
+    }
+
+    fn fade_out(&mut self) {
+        if let Some(panel) = &mut self.panel {
+            panel.fading = true;
+            panel.set_lit(false);
+        }
+    }
+
+    fn finish_hide(&mut self) {
+        if self.panel.as_ref().is_some_and(|panel| panel.fading)
+            && let Some(panel) = self.panel.take()
+        {
+            panel.window.orderOut(None);
+            panel.window.close();
+        }
+    }
+
+    fn has_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    fn window_number(&self) -> Option<u32> {
+        let number = self.panel.as_ref()?.window.windowNumber();
+        u32::try_from(number).ok().filter(|number| *number > 0)
+    }
+
+    fn read_back(&self) -> Value {
+        let Some(panel) = &self.panel else {
+            return Value::Null;
+        };
+        let window = &panel.window;
+        let mask = window.styleMask();
+        let behaviour = window.collectionBehavior();
+        let screen_frame = panel.screen.as_ref().map(|(_, frame)| rect_json(*frame));
+        json!({
+            "level": window.level(),
+            "styleMask": mask.bits(),
+            "borderless": (mask & !NSWindowStyleMask::NonactivatingPanel).bits() == 0,
+            "nonactivatingPanel": mask.contains(NSWindowStyleMask::NonactivatingPanel),
+            "ignoresMouseEvents": window.ignoresMouseEvents(),
+            "hasShadow": window.hasShadow(),
+            "hidesOnDeactivate": window.hidesOnDeactivate(),
+            "collectionBehavior": {
+                "canJoinAllSpaces": behaviour.contains(NSWindowCollectionBehavior::CanJoinAllSpaces),
+                "fullScreenAuxiliary": behaviour.contains(NSWindowCollectionBehavior::FullScreenAuxiliary),
+                "stationary": behaviour.contains(NSWindowCollectionBehavior::Stationary),
+                "ignoresCycle": behaviour.contains(NSWindowCollectionBehavior::IgnoresCycle),
+            },
+            "frame": rect_json(window.frame()),
+            "screenFrame": screen_frame,
+            "screen": panel.screen.as_ref().map(|(id, _)| id.as_str()),
+            "alpha": window.alphaValue(),
+            "lightOpacity": panel.light.opacity(),
+            "bands": panel.bands.len(),
+            "windowNumber": window.windowNumber(),
+            "visible": window.isVisible(),
+            "isKey": window.isKeyWindow(),
+            "canBecomeKey": window.canBecomeKeyWindow(),
+            "sharingType": match window.sharingType() {
+                NSWindowSharingType::None => "none",
+                NSWindowSharingType::ReadOnly => "read-only",
+                _ => "read-write",
+            },
+        })
+    }
+
+    fn set_capturable(&mut self, capturable: bool) {
+        self.capturable = capturable;
+        if let Some(panel) = &self.panel {
+            panel.window.setSharingType(if capturable {
+                NSWindowSharingType::ReadOnly
+            } else {
+                NSWindowSharingType::None
+            });
+        }
+    }
+}

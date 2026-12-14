@@ -98,8 +98,14 @@ x11rb = { version = "0.13", features = ["screensaver"] }
 # QuartzCore bindings and AppKit's quartz-core feature.
 objc2 = { version = "0.6.4" }
 objc2-foundation = "0.3.2"
-objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
-objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal"] }
+# Ring light (plan 263 R2): the native panel's clear background (`NSColor`)
+# and the typed screen-parameters notification (`NSApplication`).
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
+# Ring light: its bands are `CAGradientLayer`s.
+objc2-quartz-core = { version = "0.3.2", features = ["CAGradientLayer", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-metal"] }
+# Ring light: the gradient colours are `CGColor`s, bridged to the layer's
+# `NSArray` through `CFType`.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFCGTypes"] }
 # First-run setup's moving backdrop (`screens/first_run/backdrop.rs`): the
 # backend's Liquid Chrome pass drawn into a layer of the app's own, as the
 # preview's presenter draws (the same bindings `videorc-preview` builds).
@@ -109,7 +115,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 # (a block2 completion handler), CoreGraphics' screen capture access.
 block2 = "0.6.1"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor", "CGColorSpace", "CGDirectDisplay", "CGWindow", "objc2"] }
 # Videorc Camera's system extension request (S2.6a part 4), answered on
 # GCD's main queue.
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }

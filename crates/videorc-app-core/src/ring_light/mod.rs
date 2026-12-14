@@ -29,3 +29,43 @@ pub const FADE: Duration = Duration::from_millis(100);
 
 /// The feature's name, as the UI and the glossary write it.
 pub const NAME: &str = "Ring light";
+
+/// What a presenter draws: the warmth colour, the brightness (the colour's
+/// opacity at the screen edge), the band's width and the lit edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub rgb: [f32; 3],
+    pub brightness: f32,
+    pub width: f32,
+    pub edges: Edges,
+}
+
+impl Look {
+    pub fn of(settings: &RingLightSettings) -> Self {
+        let settings = settings.clone().clamped();
+        Self {
+            rgb: kelvin_to_srgb(settings.warmth_kelvin),
+            brightness: settings.brightness,
+            width: settings.width,
+            edges: settings.edges,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_look_follows_the_settings_clamped() {
+        let look = Look::of(&RingLightSettings {
+            brightness: 3.0,
+            warmth_kelvin: 6500,
+            ..RingLightSettings::default()
+        });
+        assert_eq!(look.rgb, [1.0, 1.0, 1.0]);
+        assert_eq!(look.brightness, settings::MAX_BRIGHTNESS);
+        assert_eq!(look.width, settings::DEFAULT_WIDTH);
+        assert_eq!(look.edges, Edges::ALL);
+    }
+}

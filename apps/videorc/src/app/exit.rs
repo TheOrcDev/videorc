@@ -149,6 +149,9 @@ impl ExitGuard {
     /// the others going first, an open Stream Manager or Notes kept the app
     /// running with no Studio (review I19).
     fn close_main(main: AnyWindowHandle, cx: &mut App) {
+        // The ring light lives only while the main window is open (plan
+        // 263, Q2); on macOS the window hides here rather than closing.
+        crate::ring_light::main_window_closed(cx);
         Self::close_others(main, cx);
         #[cfg(target_os = "macos")]
         let _ = main.update(cx, |_, window, _| {
