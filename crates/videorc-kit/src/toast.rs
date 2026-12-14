@@ -31,7 +31,7 @@ use gpui_base::{ToastManager, ToastMotion, ToastOptions, ToastStack, ToastStackS
 use crate::{
     icon::{IconName, icon},
     popover::popup_surface,
-    theme::{Appearance, FONT, current, hsla, is_dark, with_alpha},
+    theme::{Appearance, FONT, current, hsla, is_dark, motion, with_alpha},
     tokens::{Color, Theme, size},
 };
 
@@ -528,10 +528,11 @@ impl Render for Toaster {
                 (id.clone(), card.into_any_element())
             })
             .collect();
+        let stack_motion = toast_stack_motion(items.len(), motion(cx));
         items
             .into_iter()
             .fold(
-                ToastStack::new("toasts", self.stack.clone()),
+                ToastStack::new("toasts", self.stack.clone()).motion(stack_motion),
                 |stack, (id, item)| stack.item(id, item),
             )
             .placement(Anchor::BottomRight)
@@ -542,6 +543,22 @@ impl Render for Toaster {
             .absolute()
             .right(px(16.0))
             .bottom(px(size::STATUS_BAR + 12.0))
+    }
+}
+
+/// The toast stack's layout motion: zero under Reduce Motion or with 0–1
+/// toasts (no stack reflow to animate, and springing an empty or single-toast
+/// wrapper drives ~140 uncapped 120 Hz whole-window redraws per toast; plan
+/// 261 S1), and Sonner's stack spring when two or more toasts overlap.
+pub fn toast_stack_motion(item_count: usize, allow_motion: bool) -> ToastMotion {
+    let base = ToastMotion::sonner();
+    if !allow_motion || item_count <= 1 {
+        ToastMotion {
+            duration: Duration::ZERO,
+            ..base
+        }
+    } else {
+        base
     }
 }
 
@@ -558,5 +575,16 @@ mod tests {
     #[test]
     fn toasts_use_polite_status_role_like_sonner() {
         assert_eq!(toast_live_role(), Role::Status);
+    }
+
+    #[test]
+    fn stack_motion_is_instant_for_zero_or_one_toast_and_reduce_motion() {
+        assert_eq!(toast_stack_motion(0, true).duration, Duration::ZERO);
+        assert_eq!(toast_stack_motion(1, true).duration, Duration::ZERO);
+        assert_eq!(toast_stack_motion(2, false).duration, Duration::ZERO);
+        assert_eq!(
+            toast_stack_motion(2, true).duration,
+            ToastMotion::sonner().duration
+        );
     }
 }
