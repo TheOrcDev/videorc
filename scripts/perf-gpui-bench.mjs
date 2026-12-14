@@ -75,6 +75,7 @@ function parseArgs(argv) {
     runs: 3,
     out: null,
     idleS: 60,
+    tourIdleS: 30,
     recS: 60,
     settleS: 15,
     phases: ALL_PHASES,
@@ -99,6 +100,7 @@ function parseArgs(argv) {
     else if (key === '--runs') args.runs = Number(take())
     else if (key === '--out') args.out = take()
     else if (key === '--idle-s') args.idleS = Number(take())
+    else if (key === '--tour-idle-s') args.tourIdleS = Number(take())
     else if (key === '--rec-s') args.recS = Number(take())
     else if (key === '--settle-s') args.settleS = Number(take())
     else if (key === '--phases') args.phases = take().split(',')
@@ -731,7 +733,7 @@ async function waitRender(session, after, { page } = {}, budgetMs = 3000) {
 async function uiRun({ args, runDir, results }) {
   const session = await launch({ args, runDir, label: 'ui' })
   const ui = createUiDriver(session.smoke, { app: 'gpui' })
-  const r = { pages: {}, frameBuild: {}, keystroke: [], sceneSwitch: [] }
+  const r = { pages: {}, pagesInApp: {}, frameBuild: {}, keystroke: [], sceneSwitch: [] }
   try {
     r.launch = launchTimings(session)
     await ui.waitFor(RECORD, { timeoutMs: 20000 })
@@ -747,6 +749,16 @@ async function uiRun({ args, runDir, results }) {
       rtts.push(performance.now() - t)
     }
     r.smokeRttMs = summarize(rtts, 2)
+
+    // Idle on the Studio before the page tour, and again after it (below):
+    // leaving a page must stop its work at once (meters, polls, clocks), so
+    // the two match (plan 261 S3).
+    if (args.tourIdleS > 0) {
+      r.idleBeforeTour = await measureWindow(session, args.tourIdleS)
+      log(
+        `ui: idle before the tour ${percent(r.idleBeforeTour.cpu.totalPct)} % (${JSON.stringify(r.idleBeforeTour.cpu.byRolePct)}, load ${r.idleBeforeTour.load1.before})`
+      )
+    }
 
     const pages = await sidebarPages(ui)
     r.pageNames = pages
@@ -765,6 +777,14 @@ async function uiRun({ args, runDir, results }) {
           const ms = done.at ? done.at - t0 : null
           const key = target === studio ? `${studio} (back)` : target
           ;(r.pages[key] ??= []).push(round(ms, 1))
+          // The app's own clock (plan 261 S3): navigate → the new page's
+          // frame painted, read off the same frame (the state answers on the
+          // UI thread, after that frame's paint). Absent on older builds.
+          if (
+            typeof clicked.pageFrames === 'number' &&
+            clicked.pageFrames > (before.pageFrames ?? 0)
+          )
+            (r.pagesInApp[key] ??= []).push(round(clicked.pageFrameMs, 2))
           if (before.page === clicked.page && target !== studio) {
             r.pageWarnings ??= []
             r.pageWarnings.push(`${target}: page stayed ${clicked.page}`)
@@ -785,6 +805,13 @@ async function uiRun({ args, runDir, results }) {
     }
     await ui.click(navRow(studio))
     await sleep(500)
+    if (args.tourIdleS > 0) {
+      await sleep(2000)
+      r.idleAfterTour = await measureWindow(session, args.tourIdleS)
+      log(
+        `ui: idle after visiting every page ${percent(r.idleAfterTour.cpu.totalPct)} % (${JSON.stringify(r.idleAfterTour.cpu.byRolePct)}, redraws ${r.idleAfterTour.redrawsPerSecond}/s, load ${r.idleAfterTour.load1.before})`
+      )
+    }
 
     // Keystroke → rendered: letters typed into the open command palette,
     // as a person types right after opening it (the keys go to whatever has
