@@ -301,7 +301,10 @@ back with an environment change only.
   the videorc-web production environment. It names the origin clients are
   redirected to. Origins are published mirrors first, primary last.
 - `pnpm release:upload:preflight:macos` probes every origin with a signed
-  request through the TLS-issuer guard and reports which is primary.
+  request through the TLS-issuer guard, reports which is primary, and from
+  `0.39.0` on checks that the Electron bridge version is strictly above the live
+  GPUI macOS feed (`https://www.videorc.com/api/updates/gpui/latest-mac.yml`,
+  passing with a note on HTTP 404 when the GPUI feed is turned off).
 - **A blocked mirror does not stop the release.** The upload publishes to the
   reachable origins, writes `dist/release-origin-pending/<platform>-<releaseId>-<origin>.json`
   and warns. When the block ends, run `pnpm release:sync:origins -- --pending`.
@@ -337,12 +340,18 @@ git commit -am "Release: bump desktop to 0.9.1"
 
 # 2. Build + sign + notarize + staple, WITH the update feed, + write release.json.
 #    (dist:desktop:release = the signed build incl. the zip/latest-mac.yml feed,
-#    unlike dist:desktop:signed which is dmg-only.) Reuses vendor/ffmpeg/current
-#    and target/ when they are already valid; see "macOS FFmpeg and Rust reuse".
+#    unlike dist:desktop:signed which is dmg-only; from 0.39.0 on it runs
+#    dist:release:bridge so Electron Mac releases carry the GPUI bridge marker,
+#    and release:preflight:macos checks the bridge version against the live GPUI
+#    feed. Local keychain builds bypassing release:preflight:macos use
+#    `node scripts/dist-desktop-macos-release.mjs` / `dist:release:bridge` from
+#    0.39.0 on.) Reuses vendor/ffmpeg/current and target/ when they are already
+#    valid; see "macOS FFmpeg and Rust reuse".
 export APPLE_ID=…  APPLE_APP_SPECIFIC_PASSWORD=…
 pnpm dist:desktop:release
 
-# 3. Validate the signed artifact (codesign / Gatekeeper / staple).
+# 3. Validate the signed artifact (codesign / Gatekeeper / staple / bridge marker
+#    required from 0.39.0 on and refused below 0.39.0).
 pnpm release:validate:macos
 
 # 4. Load every configured origin's creds and upload the download + feed.

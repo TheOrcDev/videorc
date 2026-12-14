@@ -254,10 +254,14 @@ number, and normalize every origin endpoint to its host-only form before running
 pnpm ffmpeg:status:macos
 pnpm package:backend:macos && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos \
   && pnpm package:preflight:macos \
-  && pnpm --filter @videorc/desktop dist:release \
+  && node scripts/dist-desktop-macos-release.mjs \
   && pnpm release:manifest:macos \
   && pnpm release:validate:macos
 ```
+
+`node scripts/dist-desktop-macos-release.mjs` runs `pnpm --filter @videorc/desktop dist:release:bridge`
+from `0.39.0` on (and plain `dist:release` below `0.39.0`), matching `release:validate:macos`
+which requires the GPUI bridge marker at or above `0.39.0` and refuses it below `0.39.0`.
 
 `pnpm ffmpeg:status:macos` is read-only. Keep `vendor/ffmpeg/current`,
 `vendor/ffmpeg/_src`, and `target/` on this Mac between releases so the FFmpeg
@@ -268,7 +272,10 @@ the version PR is on `main`; do not wait for Windows or Linux workflows.
 This local path intentionally bypasses `release:preflight:macos`, whose
 `CSC_LINK` requirement does not apply to the keychain identity. Do not bypass
 artifact validation, signing, notarization, stapling, changelog, or upload
-preflight behavior.
+preflight behavior: `release:upload:preflight:macos` runs the live GPUI feed
+bridge-version check (`https://www.videorc.com/api/updates/gpui/latest-mac.yml`)
+from `0.39.0` on right before publish (refusing a bridge version at or below the
+live GPUI version, and passing with a note on HTTP 404 during a feed-off rollback).
 
 Complete the macOS clean-machine acceptance template, required real-device
 screen/camera/microphone gates, installed-app checks, and strict provider

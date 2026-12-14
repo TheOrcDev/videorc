@@ -6,7 +6,10 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { checkBridgeVersionAgainstLiveGpuiFeed } from './lib/gpui-bridge-version.mjs'
+import {
+  checkBridgeVersionAgainstLiveGpuiFeed,
+  isAtOrAboveBridgeFloor
+} from './lib/gpui-bridge-version.mjs'
 import {
   evaluateMacosReleasePreflight,
   formatMacosReleasePreflightReport
@@ -37,9 +40,11 @@ async function main() {
   const desktopPackage = JSON.parse(
     await readFile(join(repoRoot, 'apps', 'desktop', 'package.json'), 'utf8')
   )
-  const bridgeVersionCheck = await checkBridgeVersionAgainstLiveGpuiFeed({
-    bridgeVersion: desktopPackage.version
-  })
+  // Plan 262 B2: gate against the live GPUI feed only from the bridge floor
+  // (0.39.0) up so plain pre-switch Electron releases are never blocked on it.
+  const bridgeVersionCheck = isAtOrAboveBridgeFloor(desktopPackage.version)
+    ? await checkBridgeVersionAgainstLiveGpuiFeed({ bridgeVersion: desktopPackage.version })
+    : undefined
 
   const result = evaluateMacosReleasePreflight({
     platform: process.platform,

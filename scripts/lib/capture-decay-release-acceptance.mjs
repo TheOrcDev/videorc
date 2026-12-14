@@ -119,6 +119,7 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/check-real-source-evidence.mjs',
   'scripts/build-native-preview-addon.mjs',
   'scripts/build-camera-extension.mjs',
+  'scripts/dist-desktop-macos-release.mjs',
   'scripts/electron-builder-after-pack-macos.cjs',
   'scripts/generate-macos-beta-manifest.mjs',
   'scripts/preflight-macos-package.mjs',

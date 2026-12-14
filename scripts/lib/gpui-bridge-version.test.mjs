@@ -7,13 +7,16 @@ import { fileURLToPath } from 'node:url'
 
 import {
   GPUI_MACOS_FEED_BASE_URL,
+  GPUI_MACOS_FEED_TIMEOUT_MS,
   GPUI_MACOS_FEED_URL,
   MACOS_BRIDGE_FLOOR_VERSION,
   bridgeAboveLiveGpuiProblems,
   bridgeHandoffProblems,
   checkBridgeVersionAgainstLiveGpuiFeed,
   comparePlainVersions,
+  evaluateMacosBridgeFeedPreflight,
   isAtOrAboveBridgeFloor,
+  macosDesktopReleaseScript,
   parseFeedVersion,
   plainVersion
 } from './gpui-bridge-version.mjs'
@@ -113,8 +116,8 @@ describe('the bridge build hands over only to a higher GPUI release (I7)', () =>
 describe('the bridge build version stays above the live GPUI feed (plan 262 B2)', () => {
   const fakeFeed = (yaml, { ok = true, status = 200, statusText = 'OK' } = {}) => {
     const requested = []
-    const fetchImpl = async (url) => {
-      requested.push(url)
+    const fetchImpl = async (url, options) => {
+      requested.push({ url, options })
       return { ok, status, statusText, text: async () => yaml }
     }
     return { fetchImpl, requested }
@@ -123,6 +126,7 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
   it('reads latest-mac.yml from the live GPUI feed, refusing 0.38.4 and accepting 0.39.0', async () => {
     assert.equal(GPUI_MACOS_FEED_BASE_URL, 'https://www.videorc.com/api/updates/gpui/')
     assert.equal(GPUI_MACOS_FEED_URL, 'https://www.videorc.com/api/updates/gpui/latest-mac.yml')
+    assert.equal(GPUI_MACOS_FEED_TIMEOUT_MS, 15_000)
 
     const yaml = [
       'version: 0.38.4',
@@ -139,7 +143,11 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
       bridgeVersion: '0.38.4',
       fetchImpl: equalFeed.fetchImpl
     })
-    assert.deepEqual(equalFeed.requested, [GPUI_MACOS_FEED_URL])
+    assert.deepEqual(
+      equalFeed.requested.map((call) => call.url),
+      [GPUI_MACOS_FEED_URL]
+    )
+    assert.ok(equalFeed.requested[0].options?.signal instanceof AbortSignal)
     assert.equal(refused.ok, false)
     assert.equal(refused.liveGpuiVersion, '0.38.4')
     assert.equal(refused.problems.length, 1)
@@ -158,20 +166,49 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
       bridgeVersion: '0.39.0',
       fetchImpl: higherFeed.fetchImpl
     })
-    assert.deepEqual(higherFeed.requested, [GPUI_MACOS_FEED_URL])
+    assert.deepEqual(
+      higherFeed.requested.map((call) => call.url),
+      [GPUI_MACOS_FEED_URL]
+    )
     assert.equal(accepted.ok, true)
     assert.equal(accepted.liveGpuiVersion, '0.38.4')
     assert.deepEqual(accepted.problems, [])
   })
 
-  it('fails closed on HTTP errors, network errors, missing version, or non-plain versions', async () => {
-    const httpErr = await checkBridgeVersionAgainstLiveGpuiFeed({
+  it('passes with a note when the GPUI feed returns 404 (owner Q4 feed-off rollback)', async () => {
+    const dark = fakeFeed('Not Found', { ok: false, status: 404, statusText: 'Not Found' })
+    const result = await checkBridgeVersionAgainstLiveGpuiFeed({
       bridgeVersion: '0.39.0',
-      fetchImpl: fakeFeed('', { ok: false, status: 503, statusText: 'Service Unavailable' })
+      fetchImpl: dark.fetchImpl
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.feedDark, true)
+    assert.equal(result.liveGpuiVersion, null)
+    assert.deepEqual(result.problems, [])
+    assert.match(result.note, /HTTP 404/)
+    assert.match(result.note, /0\.39\.0/)
+
+    const badBridge = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0-beta.1',
+      fetchImpl: fakeFeed('Not Found', { ok: false, status: 404, statusText: 'Not Found' })
         .fetchImpl
     })
-    assert.equal(httpErr.ok, false)
-    assert.match(httpErr.problems[0], /HTTP 503/)
+    assert.equal(badBridge.ok, false)
+    assert.match(badBridge.problems[0], /not a plain x\.y\.z/)
+  })
+
+  it('fails closed on 5xx, network errors, timeouts, missing version, or non-plain versions', async () => {
+    for (const [status, statusText] of [
+      [500, 'Internal Server Error'],
+      [503, 'Service Unavailable']
+    ]) {
+      const httpErr = await checkBridgeVersionAgainstLiveGpuiFeed({
+        bridgeVersion: '0.39.0',
+        fetchImpl: fakeFeed('', { ok: false, status, statusText }).fetchImpl
+      })
+      assert.equal(httpErr.ok, false)
+      assert.match(httpErr.problems[0], new RegExp(`HTTP ${status}`))
+    }
 
     const netErr = await checkBridgeVersionAgainstLiveGpuiFeed({
       bridgeVersion: '0.39.0',
@@ -181,6 +218,18 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
     })
     assert.equal(netErr.ok, false)
     assert.match(netErr.problems[0], /ECONNREFUSED/)
+
+    // AbortSignal.timeout is wired to the fetch call and aborts a stalled request.
+    const timedOut = await checkBridgeVersionAgainstLiveGpuiFeed({
+      bridgeVersion: '0.39.0',
+      timeoutMs: 15,
+      fetchImpl: (_url, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    })
+    assert.equal(timedOut.ok, false)
+    assert.match(timedOut.problems[0], /could not read/i)
 
     const emptyYaml = await checkBridgeVersionAgainstLiveGpuiFeed({
       bridgeVersion: '0.39.0',
@@ -199,13 +248,40 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
     )
   })
 
-  it('identifies versions at or above the 0.39.0 macOS bridge floor (plan 262 B3)', () => {
+  it('skips the GPUI feed preflight below 0.39.0 without touching the network, and runs it from 0.39.0 on', async () => {
+    let calls = 0
+    const neverCalled = async () => {
+      calls += 1
+      throw new Error('must not be called below bridge floor')
+    }
+    for (const preBridge of ['0.38.4', '0.38.5']) {
+      const skipped = await evaluateMacosBridgeFeedPreflight({
+        version: preBridge,
+        fetchImpl: neverCalled
+      })
+      assert.equal(skipped.ok, true)
+      assert.equal(skipped.skipped, true)
+      assert.equal(calls, 0)
+    }
+
+    const live = fakeFeed('version: 0.38.4\n')
+    const checked = await evaluateMacosBridgeFeedPreflight({
+      version: '0.39.0',
+      fetchImpl: live.fetchImpl
+    })
+    assert.equal(checked.ok, true)
+    assert.equal(live.requested.length, 1)
+  })
+
+  it('picks dist:release below 0.39.0 and dist:release:bridge from 0.39.0 on (plan 262 B3)', () => {
     assert.equal(MACOS_BRIDGE_FLOOR_VERSION, '0.39.0')
-    for (const below of ['0.38.0', '0.38.4', '0.38.99', '', null, 'not-a-version']) {
+    for (const below of ['0.38.0', '0.38.4', '0.38.5', '0.38.99', '', null, 'not-a-version']) {
       assert.equal(isAtOrAboveBridgeFloor(below), false, String(below))
+      assert.equal(macosDesktopReleaseScript(below), 'dist:release', String(below))
     }
     for (const atOrAbove of ['0.39.0', '0.39.0-beta.1', '0.39.1', '0.40.0', '1.0.0']) {
       assert.equal(isAtOrAboveBridgeFloor(atOrAbove), true, atOrAbove)
+      assert.equal(macosDesktopReleaseScript(atOrAbove), 'dist:release:bridge', atOrAbove)
     }
   })
 })

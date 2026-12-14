@@ -25,6 +25,7 @@ const PLAIN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 export const GPUI_MACOS_FEED_BASE_URL = 'https://www.videorc.com/api/updates/gpui/'
 export const GPUI_MACOS_FEED_FILE = 'latest-mac.yml'
 export const GPUI_MACOS_FEED_URL = `${GPUI_MACOS_FEED_BASE_URL}${GPUI_MACOS_FEED_FILE}`
+export const GPUI_MACOS_FEED_TIMEOUT_MS = 15_000
 
 /** Plan 262 B3: every macOS Electron release from this version on is a bridge build. */
 export const MACOS_BRIDGE_FLOOR_VERSION = '0.39.0'
@@ -53,6 +54,15 @@ export function isAtOrAboveBridgeFloor(version) {
   const core = plainVersion(text.split(/[-+]/, 1)[0])
   const floor = plainVersion(MACOS_BRIDGE_FLOOR_VERSION)
   return core !== null && floor !== null && comparePlainVersions(core, floor) >= 0
+}
+
+/**
+ * Plan 262 B3: the `@videorc/desktop` release script for a macOS Electron
+ * version: `dist:release:bridge` at or above `0.39.0`, plain `dist:release`
+ * below it so a pre-switch hotfix (e.g. `0.38.5`) never ships as a bridge.
+ */
+export function macosDesktopReleaseScript(version) {
+  return isAtOrAboveBridgeFloor(version) ? 'dist:release:bridge' : 'dist:release'
 }
 
 /** Extracts the top-level `version:` scalar from an electron-builder `latest-mac.yml`. */
@@ -95,13 +105,16 @@ export function bridgeAboveLiveGpuiProblems({ bridgeVersion, liveGpuiVersion }) 
 
 /**
  * Plan 262 B2: reads `latest-mac.yml` from the live GPUI update feed and
- * refuses a bridge version at or below it. Fails closed on HTTP errors,
- * network errors, or unreadable YAML. `fetchImpl` is injectable for tests.
+ * refuses a bridge version at or below it. A 404 means the feed is dark (owner
+ * Q4 rollback) and passes with a note so an Electron fix can still ship;
+ * transport errors, timeouts, 5xx/other non-2xx responses, and unreadable YAML
+ * fail closed. `fetchImpl` is injectable for tests.
  */
 export async function checkBridgeVersionAgainstLiveGpuiFeed({
   bridgeVersion,
   feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
 }) {
   const normalizedBase = feedBaseUrl.endsWith('/') ? feedBaseUrl : `${feedBaseUrl}/`
   const url = new URL(GPUI_MACOS_FEED_FILE, normalizedBase).toString()
@@ -117,7 +130,8 @@ export async function checkBridgeVersionAgainstLiveGpuiFeed({
   let response
   try {
     response = await fetchImpl(url, {
-      headers: { accept: 'text/yaml, text/plain, */*' }
+      headers: { accept: 'text/yaml, text/plain, */*' },
+      signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (error) {
     return {
@@ -126,6 +140,20 @@ export async function checkBridgeVersionAgainstLiveGpuiFeed({
       bridgeVersion,
       liveGpuiVersion: null,
       problems: [`could not read ${url}: ${error instanceof Error ? error.message : String(error)}`]
+    }
+  }
+  if (response?.status === 404) {
+    const problems = plainVersion(bridgeVersion)
+      ? []
+      : [`the bridge build's version ${JSON.stringify(bridgeVersion)} is not a plain x.y.z`]
+    return {
+      ok: problems.length === 0,
+      url,
+      bridgeVersion,
+      liveGpuiVersion: null,
+      feedDark: true,
+      note: `no live GPUI version at ${url} (HTTP 404): allowing bridge version ${bridgeVersion}`,
+      problems
     }
   }
   if (!response?.ok) {
@@ -158,6 +186,35 @@ export async function checkBridgeVersionAgainstLiveGpuiFeed({
     liveGpuiVersion,
     problems
   }
+}
+
+/**
+ * Plan 262 B2: checks `version` against the live GPUI feed only at or above
+ * `MACOS_BRIDGE_FLOOR_VERSION` (`0.39.0`). Plain pre-0.39.0 Electron releases
+ * skip the GPUI feed check without touching the network.
+ */
+export async function evaluateMacosBridgeFeedPreflight({
+  version,
+  feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
+}) {
+  if (!isAtOrAboveBridgeFloor(version)) {
+    return {
+      ok: true,
+      skipped: true,
+      bridgeVersion: version,
+      liveGpuiVersion: null,
+      note: `skipped below bridge floor ${MACOS_BRIDGE_FLOOR_VERSION} (version ${version})`,
+      problems: []
+    }
+  }
+  return checkBridgeVersionAgainstLiveGpuiFeed({
+    bridgeVersion: version,
+    feedBaseUrl,
+    fetchImpl,
+    timeoutMs
+  })
 }
 
 /**

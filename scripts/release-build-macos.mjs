@@ -7,6 +7,7 @@ import { createReleaseControlStore, controlStoreConfig } from './lib/release-con
 import { requireRelease } from './lib/release-github.mjs'
 import { buildReleaseUploadPlan } from './lib/release-upload-s3.mjs'
 import { hashFile, verifyMacosBundleIntegrity } from './lib/release-macos-integrity.mjs'
+import { macosDesktopReleaseScript } from './lib/gpui-bridge-version.mjs'
 async function main() {
   const { values } = parseArgs({
     args: process.argv.slice(2).filter((arg) => arg !== '--'),
@@ -60,17 +61,21 @@ async function main() {
       'Configured Developer ID identity is missing.'
     )
     const env = { ...process.env, VIDEORC_RELEASE_ID: request.identity.releaseIds.macos }
+    const desktopPackage = JSON.parse(
+      await readFile(join(root, 'apps', 'desktop', 'package.json'), 'utf8')
+    )
+    const distScript = macosDesktopReleaseScript(desktopPackage.version)
     for (const args of [
       ['release:preflight:macos'],
       ['package:backend:macos'],
       ['ffmpeg:build:macos'],
       ['libsrt:build:macos'],
       ['package:preflight:macos'],
-      ['--filter', '@videorc/desktop', 'dist:release:bridge'],
+      ['--filter', '@videorc/desktop', distScript],
       ['release:manifest:macos'],
       ['release:validate:macos']
     ]) {
-      if (args.includes('dist:release:bridge'))
+      if (args.includes(distScript))
         await store.write(`local-builds/${requestId}/macos-start.json`, {
           requestId,
           sourceSha: head()

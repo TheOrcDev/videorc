@@ -162,9 +162,10 @@ function readPlistShortVersion(infoPlistPath) {
 
 /**
  * Pure (IO injected). Plan 262 B3: refuses a macOS Electron app bundle at or
- * above `0.39.0` that lacks `Contents/Resources/bridge-to-gpui`. Bundles below
- * `0.39.0` do not require the marker. Fails closed when the version cannot be
- * read from `Info.plist`.
+ * above `0.39.0` that lacks `Contents/Resources/bridge-to-gpui`, and refuses a
+ * bundle below `0.39.0` that carries it (so a pre-switch hotfix like `0.38.5`
+ * cannot ship as a bridge). Fails closed when the version cannot be read from
+ * `Info.plist`.
  */
 export function evaluateBridgeMarkerCheck(
   check,
@@ -184,6 +185,14 @@ export function evaluateBridgeMarkerCheck(
     }
   }
   if (!isAtOrAboveBridgeFloor(version)) {
+    if (exists(check.markerPath)) {
+      return {
+        ok: false,
+        output:
+          `unexpected ${BRIDGE_MARKER_RELATIVE_PATH}: macOS Electron builds below ` +
+          `${MACOS_BRIDGE_FLOOR_VERSION} (got ${version}) must not carry the GPUI bridge marker`
+      }
+    }
     return { ok: true, output: '' }
   }
   if (exists(check.markerPath)) {

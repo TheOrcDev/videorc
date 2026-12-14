@@ -132,7 +132,8 @@ export function evaluateMacosReleasePreflight({
       ok: bridgeVersionCheck.ok === true,
       detail:
         bridgeVersionCheck.ok === true
-          ? `${bridgeVersionCheck.bridgeVersion} > live ${bridgeVersionCheck.liveGpuiVersion}`
+          ? (bridgeVersionCheck.note ??
+            `${bridgeVersionCheck.bridgeVersion} > live ${bridgeVersionCheck.liveGpuiVersion}`)
           : (bridgeVersionCheck.problems ?? ['failed']).join('; ')
     })
   }

@@ -315,11 +315,13 @@ describe('a normal Electron release build', () => {
     })
     expect(offenders.map(repoPath)).toEqual([])
     expect(files.map(repoPath)).toContain(BRIDGE_BUILD_CONFIG)
-    // Only the decided macOS release build script and validator mention
+    // Only the decided macOS release selector and validator mention
     // `dist:release:bridge`; nothing in scripts/ or .github/ references
     // `electron-builder.bridge.cjs` directly.
     const allowedBridgeScriptRefs = new Set([
-      'scripts/release-build-macos.mjs',
+      'scripts/dist-desktop-macos-release.mjs',
+      'scripts/lib/gpui-bridge-version.mjs',
+      'scripts/lib/gpui-bridge-version.test.mjs',
       'scripts/lib/macos-release-artifact-validation.mjs',
       'scripts/lib/macos-release-artifact-validation.test.mjs'
     ])

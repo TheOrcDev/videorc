@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   REQUIRED_CAMERA_PROFILE_ENV_VARS,
@@ -187,6 +190,23 @@ describe('evaluateMacosReleasePreflight', () => {
       /\[ok\] bridge-version: bridge version above live GPUI feed \(0\.39\.0 > live 0\.38\.4\)/
     )
 
+    const darkFeed = evaluateMacosReleasePreflight({
+      env: completeEnv(),
+      tools: completeTools,
+      paths: completePaths,
+      signing: keychainSigning,
+      bridgeVersionCheck: {
+        ok: true,
+        bridgeVersion: '0.39.0',
+        liveGpuiVersion: null,
+        feedDark: true,
+        note: 'no live GPUI version at https://www.videorc.com/api/updates/gpui/latest-mac.yml (HTTP 404): allowing bridge version 0.39.0',
+        problems: []
+      }
+    })
+    assert.equal(darkFeed.ok, true)
+    assert.match(formatMacosReleasePreflightReport(darkFeed), /HTTP 404/)
+
     const refused = evaluateMacosReleasePreflight({
       env: completeEnv(),
       tools: completeTools,
@@ -204,6 +224,20 @@ describe('evaluateMacosReleasePreflight', () => {
       formatMacosReleasePreflightReport(refused),
       /\[missing\] bridge-version: bridge version above live GPUI feed \(the bridge build 0\.38\.4 is at or below the live GPUI feed version 0\.38\.4\)/
     )
+  })
+
+  it('wires B2 into upload preflight (all paths) and gates release preflight on the 0.39.0 floor', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+    const uploadPreflight = readFileSync(
+      join(repoRoot, 'scripts', 'preflight-macos-release-upload.mjs'),
+      'utf8'
+    )
+    assert.match(uploadPreflight, /evaluateMacosBridgeFeedPreflight/)
+    const releasePreflight = readFileSync(
+      join(repoRoot, 'scripts', 'preflight-macos-release.mjs'),
+      'utf8'
+    )
+    assert.match(releasePreflight, /isAtOrAboveBridgeFloor/)
   })
 })
 
