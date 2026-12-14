@@ -2039,35 +2039,33 @@ async fn sync_preview_surface_source_from_compositor(state: &AppState) {
 /// points, so between takes every bounds change queued one more command.
 const MAX_PENDING_HOST_COMMANDS: usize = 64;
 
-/// Queues `command` so the queue stays bounded without losing what a taker
-/// needs to rebuild the surface:
-/// - a bounds change replaces a bounds change queued right before it (the
-///   taker only ever applies the latest bounds);
-/// - past [`MAX_PENDING_HOST_COMMANDS`], the oldest whole Create..Destroy
-///   cycles go (a surface created and destroyed again is nothing to
-///   replay); a Create on its own is never dropped.
+/// Queues `command`. Under [`MAX_PENDING_HOST_COMMANDS`] every command
+/// stays, in order (a taker sees each one, as before). Past it, what a taker
+/// can't miss is kept:
+/// - first a bounds change followed by another goes (the taker applies the
+///   latest bounds; the earlier one changes nothing);
+/// - then the oldest whole Create..Destroy cycle (a surface created and
+///   destroyed again is nothing to replay); a Create never goes alone.
 fn push_host_command(
     pending: &mut Vec<NativePreviewHostCommand>,
     command: NativePreviewHostCommand,
 ) {
-    if command.kind == NativePreviewHostCommandKind::UpdateBounds
-        && pending
-            .last()
-            .is_some_and(|last| last.kind == NativePreviewHostCommandKind::UpdateBounds)
-    {
-        pending.pop();
-    }
+    use NativePreviewHostCommandKind::{Create, Destroy, UpdateBounds};
     pending.push(command);
     while pending.len() > MAX_PENDING_HOST_COMMANDS {
-        let Some(create) = pending
-            .iter()
-            .position(|queued| queued.kind == NativePreviewHostCommandKind::Create)
-        else {
+        if let Some(superseded) = pending
+            .windows(2)
+            .position(|pair| pair[0].kind == UpdateBounds && pair[1].kind == UpdateBounds)
+        {
+            pending.remove(superseded);
+            continue;
+        }
+        let Some(create) = pending.iter().position(|queued| queued.kind == Create) else {
             break;
         };
         let Some(destroy) = pending[create..]
             .iter()
-            .position(|queued| queued.kind == NativePreviewHostCommandKind::Destroy)
+            .position(|queued| queued.kind == Destroy)
             .map(|offset| create + offset)
         else {
             break;
@@ -4857,17 +4855,53 @@ mod tests {
         }
         let status = preview_surface_status(&state).await;
         assert!(status.pending_host_command_count <= MAX_PENDING_HOST_COMMANDS as u64);
+        // The bounds the last change asked for, as a taker would see them.
+        let last_bounds = {
+            let reference = test_state();
+            create_preview_surface(
+                reference.clone(),
+                PreviewSurfaceCreateParams {
+                    bounds: bounds(800.0, 450.0),
+                    target_fps: 60,
+                    source: PreviewSurfaceSource::Synthetic,
+                },
+            )
+            .await
+            .expect("preview surface lifecycle available");
+            update_preview_surface_bounds(
+                &reference,
+                PreviewSurfaceBoundsParams {
+                    bounds: bounds(640.0 + (49 + 39) as f64, 360.0),
+                },
+            )
+            .await
+            .expect("preview surface lifecycle available");
+            let taken = take_native_preview_host_commands(&reference).await;
+            destroy_preview_surface(&reference)
+                .await
+                .expect("preview surface lifecycle available");
+            taken.last().and_then(|command| command.bounds.clone())
+        };
         let commands = take_native_preview_host_commands(&state).await;
         let kinds: Vec<_> = commands.iter().map(|command| command.kind).collect();
-        // Whole cycles only: the queue starts with a Create, and the live
-        // surface's Create and its latest bounds are last.
+        // Whole cycles only: the queue starts with a Create, the live
+        // surface's Create comes after the last Destroy, and its latest
+        // bounds are last.
         assert_eq!(kinds.first(), Some(&NativePreviewHostCommandKind::Create));
         assert_eq!(
-            kinds[kinds.len() - 2..],
-            [
-                NativePreviewHostCommandKind::Create,
-                NativePreviewHostCommandKind::UpdateBounds
-            ]
+            kinds.last(),
+            Some(&NativePreviewHostCommandKind::UpdateBounds)
+        );
+        let last_create = kinds
+            .iter()
+            .rposition(|kind| *kind == NativePreviewHostCommandKind::Create);
+        let last_destroy = kinds
+            .iter()
+            .rposition(|kind| *kind == NativePreviewHostCommandKind::Destroy);
+        assert!(last_create > last_destroy);
+        assert_eq!(
+            commands.last().and_then(|command| command.bounds.clone()),
+            last_bounds
         );
         // Each Destroy follows its own Create.
         let mut open = false;
