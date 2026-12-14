@@ -10,6 +10,11 @@
 //   - bounded A/V stop tail (maxTailMismatchMs)
 //   - exact requested dimensions and fps
 //
+// Linux 4K60 (record-4k60-experimental) on an encoder that cannot hold 60 fps
+// writes an honest VFR file (#984). Its CFR-only laws give way to timing
+// truth: length vs wall clock, frame gaps, a half-rate floor, and the
+// backend's recording-risk flag (lib/recording-matrix-vfr-underspeed.mjs).
+//
 // The 640×360 layout smoke cannot see any of these regressions — this matrix
 // is the gate that would have caught the 60fps second-class pipeline, the
 // under-spec level tags, and the untagged color that shipped before it.
@@ -40,6 +45,11 @@ import {
   softwareSkipGates,
   softwareSkipWarning
 } from './lib/recording-matrix-software-skip.mjs'
+import {
+  evaluateVfrUnderspeed,
+  isLinuxVfrUnderspeedCandidate,
+  vfrUnderspeedGates
+} from './lib/recording-matrix-vfr-underspeed.mjs'
 import {
   countTransientFifoPauseMarkers,
   evaluateSharedRecordStreamPressure,
@@ -176,6 +186,11 @@ const TRANSIENT_FIFO_GATES = Object.freeze({
 // the 2 s keyframe cadence and the A/V stop tail stay gated.
 const SOFTWARE_SKIP_GATES = softwareSkipGates(MATRIX_GATES)
 
+// Linux keeps arrival VFR timestamps (#984): 4K60 on an under-speed Linux
+// encoder relaxes only the CFR-only laws and is held to timing truth instead
+// (recording-matrix-vfr-underspeed.mjs).
+const VFR_UNDERSPEED_GATES = vfrUnderspeedGates(MATRIX_GATES)
+
 /** The renderer's default ring, on and buffer-only, or off by its switch. */
 async function waitForStableRing(ws, label) {
   const deadline = Date.now() + 45_000
@@ -216,6 +231,7 @@ async function recordCombo({
   if (started.state !== 'recording') {
     throw new Error(`session.start state ${started.state}: ${started.message ?? ''}`)
   }
+  const recordWallStartedAt = performance.now()
   // The tone is decided at session start; any other way of losing it is
   // named here once instead of as every combo's digital-zero failure.
   const toneMissing = incidentToneMissingFailure(
@@ -311,6 +327,7 @@ async function recordCombo({
   ) {
     console.log(`[matrix:${combo.label}] bridge diagnostics ${JSON.stringify(bridgeDiagnostics)}`)
   }
+  const recordWallSeconds = (performance.now() - recordWallStartedAt) / 1000
   const stopped = await request(ws, timeoutMs, 'session.stop')
   let transientFifoCleanFfmpegExitCount = 0
   let lifecycleEntries = []
@@ -339,12 +356,24 @@ async function recordCombo({
     throw new Error('recording produced no output file')
   }
 
-  const contract = hardContentContract({
+  const hardContract = hardContentContract({
     stress,
     hardContent,
     encodeBackend: bridgeDiagnostics.encodeBackend,
     platform: process.platform
   })
+  const contract =
+    hardContract === 'full' &&
+    isLinuxVfrUnderspeedCandidate({
+      platform: process.platform,
+      preset: combo.preset,
+      encodeBackend: bridgeDiagnostics.encodeBackend,
+      effectiveVideoOutput: bridgeDiagnostics.encoderBridgeEffectiveVideoOutput,
+      stress,
+      transientFifoPressure: requireTransientFifoPressure
+    })
+      ? 'vfr-underspeed'
+      : hardContract
   const quality = await analyzeRecording(outputPath, {
     ffmpegPath,
     ffprobePath,
@@ -355,9 +384,11 @@ async function recordCombo({
         ? STRESS_GATES
         : contract === 'software-skip'
           ? SOFTWARE_SKIP_GATES
-          : requireTransientFifoPressure
-            ? TRANSIENT_FIFO_GATES
-            : MATRIX_GATES
+          : contract === 'vfr-underspeed'
+            ? VFR_UNDERSPEED_GATES
+            : requireTransientFifoPressure
+              ? TRANSIENT_FIFO_GATES
+              : MATRIX_GATES
   })
   writeReports(quality)
   const softwareSkip =
@@ -372,6 +403,18 @@ async function recordCombo({
   const failures = [...quality.verdict.failures]
   if (livenessFailure) {
     failures.push(livenessFailure)
+  }
+  let vfrUnderspeed = null
+  if (contract === 'vfr-underspeed') {
+    vfrUnderspeed = evaluateVfrUnderspeed({
+      label: combo.label,
+      requestedFps: combo.fps,
+      recordWallSeconds,
+      metrics: quality.metrics,
+      diagnostics,
+      encodeBackend: bridgeDiagnostics.encodeBackend
+    })
+    failures.push(...vfrUnderspeed.failures)
   }
   if (requireTransientFifoPressure) {
     failures.push(
@@ -404,8 +447,15 @@ async function recordCombo({
     outputPath,
     sizeBytes: statSync(outputPath).size,
     failures,
-    warnings: softwareSkip ? [...quality.verdict.warnings, softwareSkip] : quality.verdict.warnings,
+    warnings: [
+      ...quality.verdict.warnings,
+      ...(softwareSkip ? [softwareSkip] : []),
+      ...(vfrUnderspeed?.warning ? [vfrUnderspeed.warning] : [])
+    ],
     softwareSkipWarning: softwareSkip,
+    contract,
+    recordWallSeconds,
+    vfrUnderspeedWarning: vfrUnderspeed?.warning ?? null,
     metrics: quality.metrics,
     bridgeDiagnostics,
     transientFifoPauseFiredCount,
@@ -554,6 +604,9 @@ async function runPass({
         }
         if (result.softwareSkipWarning) {
           console.log(`  WARN ${result.softwareSkipWarning}`)
+        }
+        if (result.vfrUnderspeedWarning) {
+          console.log(`  WARN ${result.vfrUnderspeedWarning}`)
         }
       } catch (error) {
         if (error instanceof IncidentToneMissingError) {

@@ -46206,6 +46206,51 @@ mod tests {
         );
     }
 
+    /// The CFR fill is a platform decision, not a speed or size one: 4K60 on
+    /// an under-speed Linux encoder keeps arrival timestamps (an honest VFR
+    /// file whose length matches the take) instead of `fps=60` duplicating
+    /// frames into a longer file (plan 262 C7, issue #984), while macOS and
+    /// Windows raw-YUV keep filling to 60. Rawvideo input is stamped on
+    /// arrival and the output muxes VFR on every arm.
+    #[test]
+    fn bridge_filter_fps_fill_at_4k60_follows_the_platform_not_the_profile() {
+        let video = video_preset_defaults(VideoPreset::Record4k60Experimental);
+        assert_eq!((video.width, video.height, video.fps), (3840, 2160, 60));
+        for platform in [
+            FfmpegH264Platform::LinuxVaapi,
+            FfmpegH264Platform::LinuxSoftware,
+        ] {
+            let filter = bridge_recording_video_filter_for_encoder(
+                0,
+                &video,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            );
+            assert!(
+                filter.starts_with("[0:v]setpts=PTS-STARTPTS,"),
+                "{platform:?}: {filter}"
+            );
+            assert!(!filter.contains("fps="), "{platform:?}: {filter}");
+        }
+        for platform in [
+            FfmpegH264Platform::Macos,
+            FfmpegH264Platform::WindowsHardware,
+            FfmpegH264Platform::WindowsSoftware,
+            FfmpegH264Platform::WindowsQsv,
+            FfmpegH264Platform::WindowsQsvStandardPower,
+        ] {
+            let filter = bridge_recording_video_filter_for_encoder(
+                0,
+                &video,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            );
+            assert!(
+                filter.starts_with("[0:v]setpts=PTS-STARTPTS,fps=60"),
+                "{platform:?}: {filter}"
+            );
+            assert_eq!(filter.matches("fps=").count(), 1, "{platform:?}: {filter}");
+        }
+    }
+
     #[test]
     fn linux_raw_yuv_bridge_filter_omits_fps_fill_and_splits_for_replay() {
         let video = VideoSettings {
