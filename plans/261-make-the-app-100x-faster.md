@@ -134,15 +134,23 @@ cached round 2 launch ran during a spike, its windows at 5-8):
 | Page switch median       | 31.4 ms | 33.0 ms |     30.8 ms |     32.5 ms |
 | Keystroke → drawn median | 14.8 ms | 13.8 ms |     13.2 ms |     14.1 ms |
 
-**By-eye check (window shots, base and cached, same script, 04:20):** the
-Studio while recording (timer 0:03 → 0:06, Stop recording), Sources, Output,
-Library, Settings and the stopped Studio match between the builds. One
-difference is open: after a theme switch while recording, base still shows the
-preview's "Starting the preview" card (the release backend refuses test-pattern
-frames, so the preview never presents) and the cached build shows the bare black
-stage. `PreviewStartup` (`screens/studio/mod.rs:583`) is its own entity and
-arms its own stall timer, so the cause is not yet known; **S1a must not merge
-until this is explained** (S1 step 3).
+**By-eye check, base vs cached (window shots, same scripts, 2026-12-14):**
+the first check found one difference: after a theme switch while recording,
+base showed the preview's "Starting the preview" card and cached a bare black
+stage. **It was a timing race in both builds, not the cache.** With the test
+pattern a release build never presents, and returning to the Studio flips the
+preview's phase to "presenting" (the last black frame, no words) for ~2.3 s
+until the next 750 ms watchdog tick sets it back to "healing" ("Opening
+preview…"). The first check's exact order, re-run twice per build with the
+phase logged at each shot: round 1 caught "healing" (the card) in both builds,
+round 2 "presenting" (the black stage) in both, base included. A fixed
+13-moment sequence (recording, a no-switch control, dark → light → dark, four
+pages, stop) matches pixel for pixel between the builds apart from the clock
+digits, the live desktop thumbnail and the Library's relative times. No change
+to S1a was needed. (Seen on both builds and not S1a's: the preview card's
+"healing"/"presenting" flicker on a return to the Studio, and the theme
+button's tooltip keeps "Switch to light theme" after the switch while the
+pointer stays on it.)
 
 Same redraw rate, each redraw about 45 % cheaper: the app's recording cost
 halves. What is left is the Shell itself (sidebar, toolbar, status bar),
