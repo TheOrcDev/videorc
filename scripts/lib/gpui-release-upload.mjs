@@ -11,7 +11,9 @@
 //
 // Every object key is under `updates/gpui/macos/`; anything else is refused
 // before a request is made. Electron's feed (`updates/macos/`), its releases, the
-// download manifest and the changelog are never in a GPUI plan.
+// download manifest and the changelog are never in a GPUI feed plan: the GPUI
+// DMG, its download manifest and the changelog are `release:publish:gpui:macos`
+// (`gpui-download-publish.mjs`, plan 262 B8).
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {

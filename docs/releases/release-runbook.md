@@ -96,7 +96,13 @@ never PASS (see `docs/releases/0.36.0.md`). The candidate lane writes only:
 It must never write `releases/macos/`, `releases/windows/`, `updates/macos/`,
 `updates/windows/`, `latest-mac.yml`, or the Windows `latest.yml` feed. Linux
 moves from Alpha to Beta only with physical acceptance on both Tier 1 boxes
-and no waiver ([plan 257](../../plans/257-linux-beta.md)). When a Linux step changes
+and no waiver ([plan 257](../../plans/257-linux-beta.md)). The candidate lane
+never touches the changelog, and Linux About only says a newer version is out
+for a published `changelog/changelog.json` entry that lists `linux`: publish
+the GPUI AppImage's entry with
+`pnpm release:publish:gpui:linux-changelog -- --release-id <version>-alpha.1`
+(a dry run by default; the owner adds `--upload --confirm-release-id <id>`;
+`.claude/skills/videorc-release/gpui.md`, "Publishing"). When a Linux step changes
 `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY` on videorc-web, apply it with
 `pnpm release:web:redeploy` (see "Redeploying videorc-web production"). Send
 the Linux Discord announcement once that download is public; preview with
@@ -207,7 +213,7 @@ What the release path checks:
 - The packaging hook checks the profile (team, App ID, the restricted key,
   expiry, and that it embeds the certificate signing the build) and logs
   `Videorc Camera embedded at
-  Contents/Library/SystemExtensions/dev.theorcdev.videorc.camera.systemextension (<version>)`.
+Contents/Library/SystemExtensions/dev.theorcdev.videorc.camera.systemextension (<version>)`.
   A release log that says `Videorc Camera skipped` is not a release.
 - `release:validate:macos` fails a release that lacks the extension, its
   signature, its exact two entitlements, `SYSX`, the app's embedded profile or

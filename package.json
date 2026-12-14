@@ -89,6 +89,8 @@
     "release:create:capture-decay-debug-provenance": "node scripts/create-capture-decay-debug-runner-provenance.mjs",
     "release:upload:macos": "node scripts/upload-macos-beta-release.mjs",
     "release:upload:gpui:macos": "node scripts/upload-gpui-macos-release.mjs",
+    "release:publish:gpui:macos": "node scripts/publish-gpui-release.mjs --platform macos",
+    "release:publish:gpui:linux-changelog": "node scripts/publish-gpui-release.mjs --platform linux",
     "release:sync:origins": "node scripts/sync-release-origins.mjs",
     "release:preflight:windows": "node scripts/preflight-windows-release.mjs",
     "release:secrets:windows": "node scripts/check-windows-release-secrets.mjs",

@@ -8,6 +8,7 @@ import { describe, it } from 'node:test'
 import {
   checkGpuiFeedDir,
   gpuiFeedProblems,
+  gpuiMacosChangelogEntry,
   gpuiPackagedAppArgs,
   parseGpuiMacFeed,
   parseValidateArgs
@@ -331,5 +332,33 @@ describe('release:validate:macos as a command', () => {
     const result = run('--app', 'gpui', '/nowhere/Videorc.app')
     assert.equal(result.status, 1)
     assert.match(result.stderr, /needs --version/)
+  })
+})
+
+describe('the GPUI macOS changelog gate (plan 262 B8)', () => {
+  const entry = (version, platforms) => ({ version, platforms, title: version })
+
+  it('takes the entry at the version that lists macos', () => {
+    const entries = [entry('0.39.1-alpha.1', ['linux']), entry('0.39.1-beta.1', ['macos'])]
+    assert.equal(gpuiMacosChangelogEntry(entries, '0.39.1').entry.version, '0.39.1-beta.1')
+    assert.equal(
+      gpuiMacosChangelogEntry([entry('0.39.1-beta.1', ['macos', 'linux'])], '0.39.1').entry.version,
+      '0.39.1-beta.1'
+    )
+  })
+
+  it('refuses a Linux-only entry at the same version, naming it', () => {
+    const result = gpuiMacosChangelogEntry([entry('0.39.1-alpha.1', ['linux'])], '0.39.1')
+    assert.equal(result.entry, null)
+    assert.match(
+      result.problem,
+      /no changelog entry for 0\.39\.1 lists macos \(0\.39\.1-alpha\.1: linux\)/
+    )
+  })
+
+  it('refuses a missing entry, and does not match another version that shares a prefix', () => {
+    const result = gpuiMacosChangelogEntry([entry('0.39.10-beta.1', ['macos'])], '0.39.1')
+    assert.equal(result.entry, null)
+    assert.match(result.problem, /no changelog entry for 0\.39\.1: write/)
   })
 })

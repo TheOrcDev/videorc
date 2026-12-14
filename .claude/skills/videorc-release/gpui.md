@@ -38,6 +38,8 @@ plan 260 and are not covered here.
 | The crossover proof on signed builds: `pnpm crossover:proof`                        | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                      |
 | Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...` | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)     |
 | The GPUI release record: `pnpm release:record:gpui:macos`                           | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                  |
+| The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos` | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload`                     |
+| The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`              | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                         |
 | Release workflows                                                                   | know only Electron (owner only; there is no GPUI workflow)                                                                 |
 
 ## The two versions (review I7)
@@ -182,6 +184,42 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 - While the switch is off the route answers 404, so check the objects with
   `pnpm release:upload:gpui:macos -- --dir <feed dir> --verify` on each origin,
   not through videorc.com.
+- **The download and the changelog** (plan 262 B8) are a second, separate
+  command, so the feed uploader keeps refusing everything outside
+  `updates/gpui/macos/`:
+  ```sh
+  pnpm release:publish:gpui:macos -- --record <feed dir>/gpui-release.json \
+    --dmg <Videorc-<V'>-mac-arm64.dmg> --release-id <V'>-beta.<N>
+  ```
+  It binds the DMG to the record `release:record:gpui:macos` wrote (name, size,
+  SHA-256), requires it stapled and notarised (on the release Mac), and needs a
+  `changelog/<V'>-beta.<N>.md` entry whose `platforms` list `macos`. It writes:
+  `releases/macos/<releaseId>/<dmg>`, `<dmg>.sha256` and `release.json` once and
+  immutable; the GPUI download manifest at its own stable key
+  **`releases/macos/gpui/latest/release.json`** (Electron's
+  `releases/macos/latest/release.json` is refused: it stays the previous Electron
+  download, and a held Electron Mac release keeps moving it); then
+  `changelog/changelog.json`. The changelog is merged additively with the
+  Electron uploader's code: it reads every reachable origin's copy first, keeps
+  every published entry on any of them (origins that disagree stop the run:
+  `release:sync:origins` first), adds only this release's entry and logs
+  `withholding <releaseId>` for another platform's unpublished entry. Every
+  other key, `updates/*` included, is refused before a request is made.
+  `--dry-run` (the default) prints every key and body and reads no origin
+  (`--remote-changelog <file>` merges into a saved copy instead of an empty
+  document); `--fake-target <dir>` and `--verify` work as above; the owner
+  publishes with `--upload --confirm-release-id <V'>-beta.<N>`, origin by
+  origin, mirrors first and the primary last, every object read back. A re-run
+  reuses the immutable objects and leaves an unchanged changelog alone.
+- The Mac download page serves the GPUI DMG only once videorc-web reads
+  `releases/macos/gpui/latest/release.json` (B4: `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY`,
+  applied with `pnpm release:web:redeploy`). Rollback is pointing it back at
+  `releases/macos/latest/release.json`.
+- **Linux:** `pnpm release:publish:gpui:linux-changelog -- --release-id <V'>-alpha.1`
+  publishes only the `changelog/changelog.json` entry (it must list `linux`), with
+  the same modes. That entry is what Electron's Linux notice and the GPUI
+  AppImage's notice read; the AppImage's `release.json` stays the owner-waiver
+  path in the release runbook.
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
   second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").

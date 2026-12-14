@@ -221,6 +221,33 @@ export function gpuiPackagedAppArgs({ path, version, bridgeVersion }) {
   return args
 }
 
+/**
+ * The changelog entry a GPUI macOS release at `version` ships with: a `version`
+ * or `version-<tag>.N` entry whose `platforms` name `macos` (plan 262 B8). One
+ * numeric version can carry a Linux `-alpha.1` entry beside the macOS `-beta.N`
+ * one, so the version alone is not enough: a Linux-only entry must not satisfy
+ * the Mac gate. `{ entry }`, or `{ entry: null, problem }` naming what is wrong.
+ */
+export function gpuiMacosChangelogEntry(entries, version) {
+  const sameVersion = entries.filter(
+    (entry) => entry.version === version || entry.version.startsWith(`${version}-`)
+  )
+  const entry = sameVersion.find((candidate) => (candidate.platforms ?? []).includes('macos'))
+  if (entry) return { entry }
+  if (sameVersion.length > 0) {
+    return {
+      entry: null,
+      problem: `no changelog entry for ${version} lists macos (${sameVersion
+        .map((candidate) => `${candidate.version}: ${(candidate.platforms ?? []).join(', ')}`)
+        .join('; ')}): add macos to platforms in changelog/<releaseId>.md`
+    }
+  }
+  return {
+    entry: null,
+    problem: `no changelog entry for ${version}: write changelog/<releaseId>.md with platforms [macos] (see changelog/README.md)`
+  }
+}
+
 const VALUE_FLAGS = new Set(['--app', '--version', '--bridge-version', '--feed-dir'])
 
 /**
