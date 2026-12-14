@@ -18,7 +18,8 @@
   `351b32da`); see [Owner answers](#owner-answers-2026-12-14). Plan 260 records
   them as D18.
 - **State:** slice A1 done on this PR. B1 (the recordings folder) runs on
-  another lane. Nothing was built, launched, uploaded or changed on the web
+  another lane. Neon's review (G1m7q, at `05caf5560`, CHANGES, 11 findings) is
+  folded in; every finding was checked against the code first. Nothing was built, launched, uploaded or changed on the web
   for this plan.
 - **Base:** `origin/main` `88c0777bb` (GPUI Beta 5, 0.38.4).
 - **Route:** Release + Orchestrator planning, fit 9, Claude Hub Opus. Each
@@ -110,8 +111,18 @@ its own Alpha track, and switches later under plan 260.
 - **Data:** both apps start the same backend on the same data folder and
   database (`~/Library/Application Support/Videorc`), so recordings, scenes,
   banners, sounds and platform sign-ins carry over. UI settings moved to the
-  backend's `app_settings` with a one-time migration in Electron (S1.4). The
-  Library lists Electron-era rows (fixture test, PR #2984).
+  backend's `app_settings` with a one-time migration in Electron (S1.4,
+  #1833, 2026-11-24). Electron 0.38.0 on the Mac feed has it, and the bridge
+  0.39.0 runs it before any swap. The Library lists Electron-era rows
+  (fixture test, PR #2984).
+- **Connect an agent (MCP):** Electron ships `videorc-mcp` in
+  `Contents/Resources/` (`apps/desktop/electron-builder.yml:99-100`) and
+  writes that absolute path into Claude Desktop, Cursor, Codex and Claude
+  Code configs (`apps/desktop/src/main/agent-bridge.ts:8-12`). The GPUI app
+  ships it in `Contents/MacOS/` (`scripts/lib/gpui-macos-bundle.mjs:149`,
+  `crates/videorc-app-core/src/desktop/agent_bridge.rs:8-11`). After the
+  swap every Electron-era config points at a file that is gone. Linux is safe:
+  both apps copy it to `~/.local/share/videorc/bin/`.
 - **Version rule** (plan 260 review I7, `scripts/lib/gpui-bridge-version.mjs`):
   V' is a plain `x.y.z` at least one patch above V; neither carries a
   prerelease tag or build metadata.
@@ -126,7 +137,9 @@ its own Alpha track, and switches later under plan 260.
    `settings.rs:69-72`). No Electron code writes that key (`git grep
 videorc.recordingsFolder -- apps/desktop/src` finds nothing). Today a
    streamer with a custom folder would record into the default folder after
-   the switch, without being told. Slice B1.
+   the switch, without being told. Electron does keep `outputDirectory` and
+   `outputDirectoryHandle` in `videorc.settings`, which the GPUI app ignores.
+   Slice B1.
 2. **The live GPUI feed changes the order in `gpui.md`.** "The order" assumes
    a dark feed until the last step. The feed is now live for beta users, so
    the safe order is: publish the bridge V **above** what the GPUI feed serves
@@ -136,11 +149,26 @@ videorc.recordingsFolder -- apps/desktop/src` finds nothing). Today a
 3. **Every later Electron Mac release must be a bridge build.** Held installs
    (R3) keep reading Electron's feed. A fix for them published without the
    marker would end the hold-and-move behaviour for whoever installs it.
-   Slice B5 makes `dist:release:bridge` the only macOS Electron release
-   command after the switch.
-4. **A dark feed's wording.** On a 404 the GPUI app says "This build doesn't
-   update itself", which is wrong; it is what every GPUI install would show if
-   the owner turns the feed off to roll back. Slice B7.
+   `dist:desktop:release` (`package.json:124`) and
+   `scripts/release-build-macos.mjs:69` both run `dist:release`, not
+   `dist:release:bridge`. Slice B3.
+4. **A 404 stops both apps from checking again.** On a 404 the GPUI app maps
+   `MissingFeed` on macOS to `Unsupported { reason: None }`
+   (`crates/videorc-updater/src/flow.rs:382-395`), which
+   `should_background_recheck` refuses (`status.rs:127-135`), and About says
+   "This build doesn't update itself". Electron does the same on macOS
+   (`apps/desktop/src/main/updater.ts:343-353`, `updater-status.ts:102-120`).
+   A rollback (feed off) would leave GPUI installs and un-swapped bridges with
+   wrong words and no background re-check until a relaunch. Slice B7, which
+   must ride in the bridge 0.39.0.
+5. **Nothing publishes a GPUI download.** `release:record:gpui:macos` writes a
+   local `gpui-release.json` and never `release.json`
+   (`scripts/generate-gpui-macos-release-record.mjs:2-6`);
+   `release:upload:gpui:macos` refuses every key outside `updates/gpui/macos/`
+   (`scripts/lib/gpui-release-upload.mjs:10-13`), so it publishes no DMG, no
+   download manifest and no `changelog/changelog.json`. Only Electron's
+   uploaders publish the changelog. Slice B8.
+6. **MCP configs break at the swap** (above). Slice B9.
 
 ### Order on release day (OWNER runs every step)
 
@@ -168,35 +196,51 @@ user-visible change.
   reads it, and the GPUI route refuses Linux file names (`:209-216`). This
   plan does not add a Linux self-update (plan 257 S19 stays separate).
 - **The Linux switch is a download swap plus a changelog entry:**
-  1. The GPUI AppImage V' becomes the Linux Alpha download (create-only
-     `releases/linux-alpha/<V'>-alpha.1/release.json`, an exact-candidate
+  1. The GPUI AppImage 0.39.1 becomes the Linux Alpha download (create-only
+     `releases/linux-alpha/0.39.1-alpha.1/release.json`, an exact-candidate
      owner-waiver record, `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY` through
      `pnpm release:web:redeploy`). Today GPUI AppImages are only on GitHub
-     prereleases; `release-linux-alpha.yml` still builds Electron, and
-     `gpui-linux-appimage.yml` (owner answer Q250) builds GPUI and publishes
-     nothing. Whether `validate-linux-release-artifact.mjs` and
-     `generate-linux-alpha-manifest.mjs` accept the GPUI AppImage is unknown
-     (slice B6).
-  2. A changelog entry `<V'>-alpha.1` that names `linux`. Betas 1 to 5 had
-     none, so no Electron Linux user has been told about GPUI in the app.
+     prereleases; `release-linux-alpha.yml` still builds Electron (Q8 teaches
+     it the GPUI AppImage, slice B6), and `gpui-linux-appimage.yml` publishes
+     nothing. `validate-linux-release-artifact.mjs:31-54` reads Electron's
+     `linux-unpacked/resources/` layout and `latest-linux.yml`, so it fails on
+     a GPUI AppImage today (B6).
+  2. A changelog entry `0.39.1-alpha.1` that names `linux`, **published** in
+     `changelog/changelog.json`. `upload-linux-alpha-release.mjs` stores
+     private candidates only and never touches the changelog, so without B8
+     the Electron notice never fires. Betas 1 to 5 had no entries, so no
+     Electron Linux user has been told about GPUI in the app.
   3. Data: the GPUI AppImage opens Electron's data in place (the same
      `~/.config/Videorc` and `~/.videorc`, the `videorc.desktop` entry and
      `videorc://`). S5.0-X-LINUX: crossover rehearsal 31/31 on Wayland and
      31/31 on X11 with rollback, and again on candidate `a4e219d2a`
-     (Warchief lab, 2026-12-08).
-  4. Both AppImages are built on Ubuntu 24.04, so the glibc floor (2.39) does
+     (Warchief lab, 2026-12-08). Those runs used a modern Electron build that
+     had already migrated its settings. The public Linux Alpha
+     `0.37.1-alpha.1` (source `3aeaf6516`) predates S1.4, so real Linux users
+     depend on the GPUI app's own LevelDB import
+     (`crates/videorc-app-core/src/studio/local_storage_import.rs`); a failed
+     import holds settings writes in memory for that run. Slice C8 tests that
+     profile shape.
+  4. Platform sign-ins: `gpui-linux-appimage.yml` passes none of the
+     `VIDEORC_BUNDLED_*` keys that `crates/videorc-backend/src/oauth.rs:23-45`
+     and `x_live.rs:32-34` compile in with `option_env!`, so the Linux
+     AppImages of Betas 1 to 5 have the bundled platform sign-ins compiled
+     out. `release-linux-alpha.yml` already passes them (14 references); B6
+     keeps that when it learns the GPUI build.
+  5. Both AppImages are built on Ubuntu 24.04, so the glibc floor (2.39) does
      not change for users.
 - The recordings-folder gap (B1) applies on Linux too, and Linux has no
-  bridge build to carry the fix: the fix must ship in an Electron Linux Alpha
-  before the swap, or the GPUI app must read the old choice itself.
+  bridge build to carry the fix, since users go from `0.37.1-alpha.1`
+  straight to the GPUI app. B1 therefore also makes the GPUI app notice an
+  Electron-era folder it cannot read and ask the streamer to pick it again.
 
 ## Web changes (videorc-web, the owner merges and deploys)
 
 - **Download default per platform.** Add a per-platform "app" setting next to
   `getPlatformDownloadAvailability` (`lib/download.ts:985`): macOS and Linux
-  serve the GPUI build, Windows the Electron Alpha. The macOS manifest stays
-  `releases/macos/latest/release.json` (written from the GPUI DMG by the GPUI
-  release record) unless the owner prefers a separate key.
+  serve the GPUI build, Windows the Electron Alpha. Which manifest key the Mac
+  GPUI download uses (the existing `releases/macos/latest/release.json` or a
+  GPUI-specific key) is decided in B8; no script writes either for GPUI today.
 - **Keep the previous app downloadable for one cycle** (plan 260 rollback
   rule, Q4 and Q5): a "previous version" link to the last Electron DMG and
   AppImage. The Linux one carries a note that HTML banners need it until the
@@ -206,15 +250,15 @@ user-visible change.
   on the Mac.
 - **Feeds:** no change. `/api/updates/gpui/` already serves macOS, and the
   Electron routes keep serving Windows and the held Mac installs.
-- **Changelog:** `/api/changelog` filters by version only. A GPUI entry for
-  `[macos, linux]` is also returned to Windows Electron; the desktop decides
-  what to show. Slice B5 checks Windows Electron's What's New ignores entries
-  that do not name `windows`.
+- **Changelog:** `/api/changelog` filters by version only. Windows Electron
+  already drops entries that do not name `windows`
+  (`apps/desktop/src/renderer/src/lib/whats-new.ts:143-163`, with tests), so a
+  GPUI `[macos]` or `[linux]` entry is not shown there.
 
 ## What the split needs
 
-What keeping Windows on Electron while Mac and Linux switch costs, for the
-owner to confirm consciously (Q1):
+What keeping Windows on Electron while Mac and Linux switch costs, which the
+owner accepted with Q1 on 2026-12-14:
 
 - **Feeds:** Electron's Mac feed freezes at the bridge V (later Mac Electron
   releases only for held installs, each a bridge build). Windows keeps
@@ -247,8 +291,12 @@ Decided (Q2): the bridge is `0.39.0` and the GPUI app `0.39.1`.
   (`[macos]`) and `0.39.1-alpha.1` (`[linux]`).
 - **Records:** `docs/releases/0.39.0.md` (bridge, macOS) and `0.39.1.md`
   (GPUI macOS and Linux) with the two source commits, as the Windows Alpha
-  does. The GPUI release record (`pnpm release:record:gpui:macos`) covers the
-  Mac half.
+  does. `pnpm release:record:gpui:macos` writes only a local
+  `gpui-release.json` for the Mac half; publishing the download, its manifest
+  and the changelog is B8.
+- **The Mac changelog gate:** `scripts/validate-gpui-macos-release.mjs:64`
+  finds an entry by package version without checking that it names `macos`,
+  so the Linux-only `0.39.1-alpha.1` would satisfy it. B6 fixes the check.
 - **Nothing else may take 0.39.0 or 0.39.1 first.** A Windows Alpha cut before
   the switch takes 0.38.5 or a number above 0.39.1, never these two.
 
@@ -270,71 +318,83 @@ bridge only if slice C3 finds trouble.
   `dev.theorcdev.videorc` (`crates/videorc-updater/src/signature.rs:68`). An
   Electron build published on the GPUI feed at a higher version would
   therefore install over the GPUI app. It would need its own rehearsal and an
-  Electron feed at or above that version (slice E4).
+  Electron feed at or above that version (slice E4). **The marker trap:** a
+  reverse-bridge Electron build on the GPUI feed also reaches un-swapped
+  bridges on 0.39.0. If it carries `bridge-to-gpui` (as B3 requires of every
+  Mac Electron release), rolled-back installs keep reading the GPUI feed; if
+  it does not, they return to Electron's feed, and a later re-switch needs a
+  second bridge and GPUI pair (for example 0.39.3 and 0.39.4). E4 must pick
+  one on purpose.
 - **Linux:** point `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY` back at the
   last Electron `release.json` and redeploy. Users run the old AppImage again;
   the data folder is shared.
 
 ## Readiness
 
-Status on 2026-12-14, after the owner's answers. PASS has evidence; **owed**
-is known work not done; **unknown** has no evidence either way. Evidence paths
-are under `~/cloud-test/reports/2026-11-23-plan-260/` unless they are repo
-paths. Gate ids stay stable: M24 and L10 moved to
-[After the switch](#after-the-switch).
+Status on 2026-12-14, after the owner's answers and Neon's review. PASS has
+evidence; **owed** is known work not done; **unknown** has no evidence either
+way. Evidence paths are under `~/cloud-test/reports/2026-11-23-plan-260/`
+unless they are repo paths. Gate ids stay stable: M24 and L10 moved to
+[After the switch](#after-the-switch); M27 to M29 and L17 to L18 came from the
+review.
 
 ### macOS, before the switch
 
-| #   | Gate                                                                                                                                                  | Status             | Evidence                                                                                                                                                                                | Closes it                                                 |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| M1  | Screen parity lines                                                                                                                                   | PASS               | `docs/gpui/parity.md`: 1,487 of 1,487; A1 marked P604 and P1453 `deferred` (R3), as on Linux and Windows                                                                                | -                                                         |
-| M2  | OS integration lines                                                                                                                                  | PASS               | numbers.mjs: 54 of 54                                                                                                                                                                   | -                                                         |
-| M3  | Crash survival (S4.M1) and crash notice (S4.M2)                                                                                                       | PASS               | `evidence/m-crash-live/` (`5a5c7a349`), `evidence/c7-app-crash-notice/`                                                                                                                 | Repeat on the candidate (C6)                              |
-| M4  | Signed, notarised GPUI app (S5.1a-SIGN)                                                                                                               | PASS               | Beta 5 RESULT.md, Part 2                                                                                                                                                                | -                                                         |
-| M5  | GPUI updates itself, signed (S5.2-APP)                                                                                                                | PASS               | Beta 5 RESULT.md, Parts 3 and 4 (loopback and live feed, 0.38.3 to 0.38.4)                                                                                                              | -                                                         |
-| M6  | GPUI feed live on videorc.com (S5.2-FEED)                                                                                                             | PASS               | videorc-web #211 merged 2026-12-13; route serves 0.38.4; ticked by A1                                                                                                                   | -                                                         |
-| M7  | Opt-in beta (S5.4)                                                                                                                                    | PASS               | GitHub prereleases beta 1 to 5; ticked by A1                                                                                                                                            | -                                                         |
-| M8  | Videorc Camera from a signed GPUI app (M-VCAM)                                                                                                        | PASS               | owner hand test, `evidence/owner-build-380aca6c4/RESULT.md`                                                                                                                             | -                                                         |
-| M9  | Videorc Camera hand-over from Electron's activation                                                                                                   | owed               | not run                                                                                                                                                                                 | C4                                                        |
-| M10 | Signed bridge test, 3 cases: quit with hold free; banner added after download stays on Electron; Restart & install relaunches into GPUI (S5.2-BRIDGE) | owed               | ad hoc rehearsal 4/4 only (`s52-updater/bridge-rehearsal/`)                                                                                                                             | C3                                                        |
-| M11 | Crossover in a clean macOS account, `crossover:proof` QUALIFYING RUN (S5.0-X-MAC)                                                                     | owed               | kit at `/Users/Shared/videorc-crossover/`                                                                                                                                               | **OWNER** creates the account, then C4                    |
-| M12 | Data migration on a copy of a real-shaped profile                                                                                                     | owed               | fixture tests only (#2984); the owner's 12-08 report of missing Electron recordings has no root cause                                                                                   | C4 with a synthetic long-lived profile, never the owner's |
-| M13 | Recordings folder crosses over                                                                                                                        | owed               | not built (see above)                                                                                                                                                                   | B1 (another lane)                                         |
-| M14 | Recording-studio gates on GPUI, one candidate (M-LOCAL-GATES, S5-CANDIDATE)                                                                           | owed               | `evidence/candidate-night-a4e219d2a/RESULT.md`: 41/42 plus a `smoke:rnnoise` GPUI port gap; four camera rows waived after the real-camera incident; 60-minute endurance waived for disk | C6                                                        |
-| M15 | The record check skipped in the Beta 5 smoke (record and stream on the signed 0.38.4 build)                                                           | owed               | Beta 5 smoke opened Studio and About only                                                                                                                                               | C1                                                        |
-| M16 | Memory leak runs                                                                                                                                      | owed (in progress) | lane G8jnb; soak harness #3080                                                                                                                                                          | C2                                                        |
-| M17 | VoiceOver pass over every page (M-VOICEOVER, S0.6-mac, D13)                                                                                           | owed               | none                                                                                                                                                                                    | C5, in an owner-idle window                               |
-| M18 | Owner's preview verdict, docked and floating (S2.3a)                                                                                                  | owed               | probes PASS on `f0ae06f04`                                                                                                                                                              | **OWNER**                                                 |
-| M19 | A week on signed builds (S5.3-MAC)                                                                                                                    | PASS               | owner, Q3 (2026-12-14): the signed betas used since 2026-12-08 count                                                                                                                    | -                                                         |
-| M20 | Parity list at the candidate (S5.0-FINAL)                                                                                                             | owed               | last at `a4e219d2a` (draft #2998)                                                                                                                                                       | C6                                                        |
-| M21 | Bridge version above the live GPUI feed                                                                                                               | owed               | `--bridge-version` checks V' > V only                                                                                                                                                   | B2                                                        |
-| M22 | Release skill, scripts, workflows know a Mac-only bridge, GPUI Linux and Electron Windows (S5.2-RELEASE)                                              | owed               | `gpui.md` assumes a dark feed                                                                                                                                                           | B5, **OWNER** approves workflow changes                   |
-| M23 | Web download default to GPUI on macOS                                                                                                                 | owed               | no setting exists                                                                                                                                                                       | B4, **OWNER** merges                                      |
-| M25 | Dark-feed wording ("doesn't update itself")                                                                                                           | owed               | flagged in Beta 4                                                                                                                                                                       | B7                                                        |
-| M26 | Rollback rehearsal: feed off leaves a bridge and a GPUI install quiet and correct                                                                     | owed               | ad hoc 404 behaviour only                                                                                                                                                               | C3                                                        |
+| #   | Gate                                                                                                                                                                                                           | Status             | Evidence                                                                                                                                                                                | Closes it                                                 |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| M1  | Screen parity lines                                                                                                                                                                                            | PASS               | `docs/gpui/parity.md`: 1,487 of 1,487; A1 marked P604 and P1453 `deferred` (R3), as on Linux and Windows                                                                                | -                                                         |
+| M2  | OS integration lines                                                                                                                                                                                           | PASS               | numbers.mjs: 54 of 54                                                                                                                                                                   | -                                                         |
+| M3  | Crash survival (S4.M1) and crash notice (S4.M2)                                                                                                                                                                | PASS               | `evidence/m-crash-live/` (`5a5c7a349`), `evidence/c7-app-crash-notice/`                                                                                                                 | Repeat on the candidate (C6)                              |
+| M4  | Signed, notarised GPUI app (S5.1a-SIGN)                                                                                                                                                                        | PASS               | Beta 5 RESULT.md, Part 2                                                                                                                                                                | -                                                         |
+| M5  | GPUI updates itself, signed (S5.2-APP)                                                                                                                                                                         | PASS               | Beta 5 RESULT.md, Parts 3 and 4 (loopback and live feed, 0.38.3 to 0.38.4)                                                                                                              | -                                                         |
+| M6  | GPUI feed live on videorc.com (S5.2-FEED)                                                                                                                                                                      | PASS               | videorc-web #211 merged 2026-12-13; route serves 0.38.4; ticked by A1                                                                                                                   | -                                                         |
+| M7  | Opt-in beta (S5.4)                                                                                                                                                                                             | PASS               | GitHub prereleases beta 1 to 5; ticked by A1                                                                                                                                            | -                                                         |
+| M8  | Videorc Camera from a signed GPUI app (M-VCAM)                                                                                                                                                                 | PASS               | owner hand test, `evidence/owner-build-380aca6c4/RESULT.md`                                                                                                                             | -                                                         |
+| M9  | Videorc Camera hand-over from Electron's activation                                                                                                                                                            | owed               | not run; `crossover:proof` starts only the backend after the swap                                                                                                                       | C4                                                        |
+| M10 | Signed bridge test: an HTML banner before the download stays on Electron; the 3 late-hold cases (quit with hold free; banner added after download stays; Restart & install relaunches into GPUI) (S5.2-BRIDGE) | owed               | ad hoc rehearsal 4/4 only (`s52-updater/bridge-rehearsal/`)                                                                                                                             | C3                                                        |
+| M11 | Crossover in a clean macOS account, `crossover:proof` QUALIFYING RUN, then the swapped GPUI app launched (S5.0-X-MAC)                                                                                          | owed               | kit at `/Users/Shared/videorc-crossover/`                                                                                                                                               | **OWNER** creates the account, then C4                    |
+| M12 | Data migration on a copy of a real-shaped profile                                                                                                                                                              | owed               | fixture tests only (#2984); the owner's 12-08 report of missing Electron recordings has no root cause                                                                                   | C4 with a synthetic long-lived profile, never the owner's |
+| M13 | Recordings folder crosses over                                                                                                                                                                                 | owed               | not built (see above)                                                                                                                                                                   | B1 (another lane)                                         |
+| M14 | Recording-studio gates on GPUI, one candidate (M-LOCAL-GATES, S5-CANDIDATE)                                                                                                                                    | owed               | `evidence/candidate-night-a4e219d2a/RESULT.md`: 41/42 plus a `smoke:rnnoise` GPUI port gap; four camera rows waived after the real-camera incident; 60-minute endurance waived for disk | C6                                                        |
+| M15 | The record check skipped in the Beta 5 smoke (record and stream on the signed 0.38.4 build)                                                                                                                    | owed               | Beta 5 smoke opened Studio and About only                                                                                                                                               | C1                                                        |
+| M16 | Memory leak runs                                                                                                                                                                                               | owed (in progress) | lane G8jnb; soak harness #3080                                                                                                                                                          | C2                                                        |
+| M17 | VoiceOver pass over every page (M-VOICEOVER, S0.6-mac, D13)                                                                                                                                                    | owed               | none                                                                                                                                                                                    | C5, in an owner-idle window                               |
+| M18 | Owner's preview verdict, docked and floating (S2.3a)                                                                                                                                                           | owed               | probes PASS on `f0ae06f04`                                                                                                                                                              | **OWNER**                                                 |
+| M19 | A week on signed builds (S5.3-MAC)                                                                                                                                                                             | PASS               | owner, Q3 (2026-12-14): the signed betas used since 2026-12-08 count                                                                                                                    | -                                                         |
+| M20 | Parity list at the candidate (S5.0-FINAL)                                                                                                                                                                      | owed               | last at `a4e219d2a` (draft #2998)                                                                                                                                                       | C6                                                        |
+| M21 | Bridge version above the live GPUI feed                                                                                                                                                                        | owed               | `--bridge-version` checks V' > V only                                                                                                                                                   | B2                                                        |
+| M22 | Release skill, scripts, workflows know a Mac-only bridge, GPUI Linux and Electron Windows (S5.2-RELEASE)                                                                                                       | owed               | `gpui.md` assumes a dark feed; `dist:desktop:release` and `release-build-macos.mjs:69` build without the marker                                                                         | B3, B5, **OWNER** approves workflow changes               |
+| M23 | Web download default to GPUI on macOS                                                                                                                                                                          | owed               | no setting exists                                                                                                                                                                       | B4, **OWNER** merges                                      |
+| M25 | A 404 leaves both apps quiet, re-checking and correctly worded                                                                                                                                                 | owed               | `flow.rs:382-395`, `status.rs:127-135`, `updater.ts:343-353`, `updater-status.ts:102-120`                                                                                               | B7                                                        |
+| M26 | Rollback rehearsal: feed off leaves a bridge and a GPUI install quiet and correct                                                                                                                              | owed               | ad hoc 404 behaviour only                                                                                                                                                               | C3 (after B7)                                             |
+| M27 | MCP clients keep working after the swap                                                                                                                                                                        | owed               | Electron configs name `Contents/Resources/videorc-mcp`; GPUI ships `Contents/MacOS/videorc-mcp`                                                                                         | B9, checked in C4                                         |
+| M28 | The GPUI DMG, its download manifest and `changelog/changelog.json` can be published                                                                                                                            | owed               | no uploader does it (`gpui-release-upload.mjs:10-13`)                                                                                                                                   | B8, **OWNER** publishes                                   |
+| M29 | GPUI release checks cover bundled sign-ins, required binaries (FFmpeg, ffprobe, libsrt, `videorc-mcp`) and a `macos` changelog entry                                                                           | owed               | `--release` leaves those binaries optional (`gpui-macos-bundle.mjs:149, 197, 204`); no OAuth check; `validate-gpui-macos-release.mjs:64` ignores platforms                              | B6                                                        |
 
 ### Linux, before the switch
 
-| #   | Gate                                                          | Status               | Evidence                                                                                              | Closes it                           |
-| --- | ------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| L1  | Screen parity lines                                           | PASS                 | parity.md: 1,417 of 1,417                                                                             | -                                   |
-| L2  | OS integration lines                                          | PASS                 | numbers.mjs: 35 of 35                                                                                 | -                                   |
-| L3  | Plan 257 matrix on GPUI, Wayland and X11 (L-MATRIX)           | PASS                 | checklist L-MATRIX, `evidence/linux-lmatrix-ogre/`                                                    | Repeat on the candidate (C6)        |
-| L4  | Crash survival on Linux (L-CRASH-LIVE, R5)                    | PASS                 | `evidence/linux-crash-live/README.md` (`4b963b1a5`, debug build)                                      | Repeat on the release AppImage (C6) |
-| L5  | Crossover from Electron's data (S5.0-X-LINUX)                 | PASS                 | 31/31 Wayland and X11 with rollback, `380aca6c4` and candidate `a4e219d2a`                            | Repeat on the candidate (C6)        |
-| L6  | Linux gate on a candidate (S5-CANDIDATE-LINUX)                | PASS (old candidate) | `a4e219d2a`, Warchief lab; some rows lab-limited `n/a`                                                | C6 at the new candidate             |
-| L7  | Text and screen reader (S0.5-linux, S0.6-linux)               | PASS                 | queues.md lines 2425-2426                                                                             | -                                   |
-| L8  | GPUI AppImage built in CI (S5.1c)                             | PASS                 | Beta 5 run 49311873371                                                                                | -                                   |
-| L9  | Owner's look at the Wayland chrome (S0.4-linux)               | owed                 | `evidence/s0-4-linux-chrome/`                                                                         | **OWNER**, 5 minutes                |
-| L11 | Linux "update path": AppImage download swap, changelog notice | owed                 | notice code exists; no GPUI Linux entry was ever published; `release-linux-alpha.yml` builds Electron | B6 (Q8), B5                         |
-| L12 | Recordings folder crosses over                                | owed                 | same gap as M13                                                                                       | B1 (another lane)                   |
-| L13 | HTML-banner users on Linux keep a way back                    | owed                 | decided (Q5): the Electron AppImage stays as the previous version, with a note                        | B4                                  |
-| L14 | Nightly runs in place of a week (S5.3-LINUX)                  | owed                 | decided (Q3)                                                                                          | C7                                  |
-| L15 | Memory leak runs on Linux                                     | unknown              | G8jnb runs on the Mac                                                                                 | C2                                  |
-| L16 | Web download default to GPUI on Linux                         | owed                 | Linux manifest key today points at Electron                                                           | B4, **OWNER**                       |
+| #   | Gate                                                                                                                                  | Status               | Evidence                                                                                                             | Closes it                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| L1  | Screen parity lines                                                                                                                   | PASS                 | parity.md: 1,417 of 1,417                                                                                            | -                                   |
+| L2  | OS integration lines                                                                                                                  | PASS                 | numbers.mjs: 35 of 35                                                                                                | -                                   |
+| L3  | Plan 257 matrix on GPUI, Wayland and X11 (L-MATRIX)                                                                                   | PASS                 | checklist L-MATRIX, `evidence/linux-lmatrix-ogre/`                                                                   | Repeat on the candidate (C6)        |
+| L4  | Crash survival on Linux (L-CRASH-LIVE, R5)                                                                                            | PASS                 | `evidence/linux-crash-live/README.md` (`4b963b1a5`, debug build)                                                     | Repeat on the release AppImage (C6) |
+| L5  | Crossover from Electron's data (S5.0-X-LINUX)                                                                                         | PASS                 | 31/31 Wayland and X11 with rollback, `380aca6c4` and candidate `a4e219d2a` (migrated Electron profiles)              | Repeat on the candidate (C6)        |
+| L6  | Linux gate on a candidate (S5-CANDIDATE-LINUX)                                                                                        | PASS (old candidate) | `a4e219d2a`, Warchief lab; some rows lab-limited `n/a`                                                               | C6 at the new candidate             |
+| L7  | Text and screen reader (S0.5-linux, S0.6-linux)                                                                                       | PASS                 | queues.md lines 2425-2426                                                                                            | -                                   |
+| L8  | GPUI AppImage built in CI (S5.1c)                                                                                                     | PASS                 | Beta 5 run 49311873371 (without bundled sign-ins, see L17)                                                           | -                                   |
+| L9  | Owner's look at the Wayland chrome (S0.4-linux)                                                                                       | owed                 | `evidence/s0-4-linux-chrome/`                                                                                        | **OWNER**, 5 minutes                |
+| L11 | Linux candidate path: GPUI AppImage through `release-linux-alpha.yml`, its validator and manifest, plus the published changelog entry | owed                 | the validator is Electron-only (`validate-linux-release-artifact.mjs:31-54`); no GPUI Linux entry was ever published | B6, B8, B5                          |
+| L12 | Recordings folder crosses over, with no bridge on Linux                                                                               | owed                 | same gap as M13                                                                                                      | B1 (another lane)                   |
+| L13 | HTML-banner users on Linux keep a way back                                                                                            | owed                 | decided (Q5): the Electron AppImage stays as the previous version, with a note                                       | B4                                  |
+| L14 | Nightly runs in place of a week (S5.3-LINUX)                                                                                          | owed                 | decided (Q3)                                                                                                         | C7                                  |
+| L15 | Memory leak runs on Linux                                                                                                             | unknown              | G8jnb runs on the Mac                                                                                                | C2                                  |
+| L16 | Web download default to GPUI on Linux                                                                                                 | owed                 | Linux manifest key today points at Electron                                                                          | B4, **OWNER**                       |
+| L17 | Bundled platform sign-ins in the Linux GPUI build                                                                                     | owed                 | `gpui-linux-appimage.yml` passes no `VIDEORC_BUNDLED_*` key                                                          | B6                                  |
+| L18 | Crossover from an unmigrated `0.37.1-alpha.1` profile (pre-S1.4 LevelDB)                                                              | owed                 | not run                                                                                                              | C8                                  |
 
-**Counts before the switch:** macOS 9 PASS, 16 owed (25). Linux 8 PASS,
-6 owed, 1 unknown (15). Together 17 PASS, 22 owed, 1 unknown.
+**Counts before the switch:** macOS 9 PASS, 19 owed (28). Linux 8 PASS,
+8 owed, 1 unknown (17). Together 17 PASS, 27 owed, 1 unknown.
 
 ### After the switch
 
@@ -349,26 +409,30 @@ Not switch gates (owner answers Q4, Q6 and Q7, and R3).
 
 ## Top blockers
 
-1. **Signed bridge proof** (M10, M11, M9, M12): the three hold cases and the
-   clean-account crossover on signed builds. Needs the owner's clean macOS
-   account once.
-2. **The recordings folder does not cross over** (M13, L12): a silent change
-   of where takes go for anyone with a custom folder. B1 is running on
-   another lane.
-3. **One candidate commit through every gate** (M14, M15, M16, M20, L3 to L6):
+1. **Signed bridge proof** (M10, M11, M9, M12): the HTML-banner and late-hold
+   cases and the clean-account crossover on signed builds, with the swapped
+   GPUI app launched. Needs the owner's clean macOS account once.
+2. **What does not cross over** (M13, L12, M27, L18): the recordings folder
+   (B1, another lane), MCP configs on the Mac (B9), and real Linux users'
+   unmigrated settings (C8).
+3. **Nothing can publish the switch yet** (M28, M29, L11, L17): no uploader
+   for the GPUI DMG, its manifest or `changelog.json` (without it the Linux
+   notice never fires), Electron-only Linux validators, and no release check
+   for bundled sign-ins (the Linux betas shipped without them).
+4. **One candidate commit through every gate** (M14, M15, M16, M20, L3 to L6):
    the Mac gate bundle has never passed whole on one build, the Beta 5 smoke
    recorded nothing, and the leak runs are still going.
-4. **Release tooling and web do not know this split yet** (M21 to M23, L11,
-   L16): the order for a live GPUI feed, Mac-only bridges, the GPUI Linux
-   build in `release-linux-alpha.yml` and the download default.
-5. **The D13 bar and the owner's eyes** (M17, M18, L9): VoiceOver over every
-   page, and the owner's verdicts on the preview and the Wayland chrome.
+5. **Release order and rollback tooling** (M21, M22, M25, M26): the bridge
+   above the live feed, Mac Electron releases always bridges, and a 404 path
+   that stops both apps from checking again; plus the D13 bar and the
+   owner's eyes (M17, M18, L9).
 
 ## Slices
 
 Cut in the `cut-it` shape: each slice is one PR or one run, leaves main green,
-and has a check that proves it. Phases A and B can run in parallel; C needs B1
-to B3 merged; D is the owner's; E follows the switch.
+and has a check that proves it. Phases A and B can run in parallel. C needs
+B1, B2, B3, B6, B7 and B9 merged (B7 must also ride in the bridge 0.39.0); D
+needs B4, B5 and B8 as well; E follows the switch.
 
 ### Phase A: paperwork
 
@@ -386,14 +450,20 @@ Risk: low.
 
 ### Phase B: build what is missing
 
-**B1. The recordings folder crosses over. Running on another lane.**
+**B1. The recordings folder crosses over. Running on another lane (G04c8).**
 Electron writes its chosen folder to the backend key `videorc.recordingsFolder`
 on launch and whenever it changes (every Electron build, so the Linux Alpha
-and the Mac bridge both carry it). The GPUI app says so in Output when the
-stored folder is missing, as it already does for a vanished folder.
-_Done when:_ a unit test covers the write; `crossover:proof` and
-`rehearse-gpui-linux-crossover` gain a custom-folder step that passes; a take
-in the GPUI app lands in the folder chosen in Electron.
+and the Mac bridge both carry it), from the stored authority entry
+(`canonicalPath`, `displayName`), not `resolve()`, so a folder on an unplugged
+drive still migrates. The GPUI app treats an Electron-era
+`outputDirectoryHandle` in `videorc.settings` with no
+`videorc.recordingsFolder` as "pick your folder again", never as a silent
+fall back to the default folder: Linux users and Mac users who download the
+GPUI app directly never run a bridge.
+_Done when:_ unit tests cover the write, the unplugged-drive case and the
+GPUI prompt; `crossover:proof` and `rehearse-gpui-linux-crossover` gain a
+custom-folder step that passes; a take in the GPUI app lands in the folder
+chosen in Electron.
 Risk: medium (recording output path). Route: Diagnose/Implementation, fit 9,
 Opus; review by Neon.
 
@@ -405,10 +475,12 @@ _Done when:_ a test with a fake feed at 0.38.4 refuses V=0.38.4 and accepts
 Risk: low. Route: Implementation, fit 8.
 
 **B3. Every macOS Electron release after the switch is a bridge build.**
-The release scripts refuse a macOS Electron release without the marker once a
-flag (the bridge V) is recorded.
-_Done when:_ the macOS release validator fails a build without
-`Contents/Resources/bridge-to-gpui` after V.
+`dist:desktop:release` (`package.json:124`) and
+`scripts/release-build-macos.mjs:69` run `dist:release:bridge` from 0.39.0
+on, and the macOS release validator refuses a build without
+`Contents/Resources/bridge-to-gpui` at or above 0.39.0.
+_Done when:_ the validator test fails a 0.39.0 build without the marker and
+passes one with it; both entry points name the bridge script.
 Risk: low. Route: Implementation, fit 8. **OWNER** approves if a workflow
 changes.
 
@@ -425,31 +497,63 @@ and sets the environment.
 **B5. The release skill and runbook learn the split (S5.2-RELEASE).**
 `gpui.md` "The order" rewritten for a live feed (bridge 0.39.0 first, 0.39.1
 is the switch), a Linux GPUI section (candidate, waiver record, manifest,
-changelog entry), Windows unchanged, S5-CERT moved after the switch; a check
-that Windows Electron's What's New skips entries without `windows`.
-_Done when:_ the docs PR passes `pnpm format:check`; the What's New check has
-a test.
+changelog entry), Windows unchanged, S5-CERT moved after the switch, and the
+B8 publish step in place. Windows What's New filtering already exists
+(`whats-new.ts:143-163`) and needs no work here.
+_Done when:_ the docs PR passes `pnpm format:check`.
 Risk: medium (shipping surface). Route: Release, Opus. **OWNER** approves each
 workflow change.
 
-**B6. `release-linux-alpha.yml` builds the GPUI AppImage (Q8).**
-The candidate workflow builds the GPUI AppImage with `gpui-linux-appimage.yml`'s
-recipe instead of Electron's, and `validate-linux-release-artifact.mjs`,
-`generate-linux-alpha-manifest.mjs` and `upload-linux-alpha-release.mjs` accept
-it, so the owner-waiver path stays one path. A last Electron Linux candidate
-(for the previous-version link, Q5) is the one already public, so the workflow
-does not need to keep building Electron.
-_Done when:_ a dispatch on a branch produces a private GPUI candidate, and a
-`--fake-target` publish of it gives a `release.json` that videorc-web's Linux
-checks accept.
+**B6. Linux GPUI candidates and the GPUI release checks (Q8).**
+`release-linux-alpha.yml` builds the GPUI AppImage with
+`gpui-linux-appimage.yml`'s recipe instead of Electron's, keeping its
+`VIDEORC_BUNDLED_*` secrets and Linux release preflight;
+`validate-linux-release-artifact.mjs` and `generate-linux-alpha-manifest.mjs`
+learn the GPUI AppImage layout (they read Electron's `linux-unpacked/` today).
+The GPUI release checks on both platforms require, under `--release`, the
+bundled sign-in credentials, FFmpeg, ffprobe, libsrt and `videorc-mcp`; and
+`validate-gpui-macos-release.mjs` requires a changelog entry that names
+`macos`. The last Electron Linux build (the previous-version link, Q5) is
+the one already public, so the workflow need not keep building Electron.
+_Done when:_ a dispatch on a branch produces a private GPUI candidate with
+the sign-ins compiled in; a `--fake-target` publish of it gives a
+`release.json` that videorc-web's Linux checks accept; the check tests refuse
+a bundle with a missing binary or credential and a Linux-only entry for the
+Mac.
 Risk: medium (release workflow). Route: Release, Opus, Neon review. **OWNER**
 approves the workflow change before it is written.
 
-**B7. The dark-feed wording.**
-A 404 from the GPUI feed reads as "no update right now", not "This build
-doesn't update itself".
-_Done when:_ `videorc-updater` tests cover the 404 copy.
-Risk: low. Route: Implementation, fit 7.
+**B7. A 404 keeps both apps quiet and checking.**
+GPUI: `MissingFeed` on macOS becomes a reason that keeps the background
+re-check on and reads "No update right now"
+(`crates/videorc-updater/src/flow.rs`, `status.rs`, `about_view.rs`).
+Electron: the same in `apps/desktop/src/main/updater.ts` and
+`updater-status.ts`, so un-swapped bridges recover when the feed comes back.
+It rides in the bridge 0.39.0.
+_Done when:_ tests on both sides cover the 404 status, its words and
+`should_background_recheck` / `shouldBackgroundRecheck`.
+Risk: low to medium (updater). Route: Implementation, fit 8, Neon review.
+
+**B8. Publish the GPUI download, its manifest and the changelog.**
+An owner-run uploader (or a mode of an existing one) that publishes the
+signed GPUI DMG and its manifest for the Mac download (key decided here with
+B4), and merges `changelog/changelog.json` with the `0.39.1-beta.1` (`macos`)
+and `0.39.1-alpha.1` (`linux`) entries, with the same dry-run default,
+origin order and read-back as `release:upload:gpui:macos`. Linux's public
+`release.json` stays the owner-waiver path.
+_Done when:_ a `--fake-target` run writes the DMG, the manifest and a
+changelog that `/api/changelog` logic and the Linux notice
+(`evaluateLinuxChangelog`) read as 0.39.1; it refuses Electron's keys.
+Risk: medium (publication). Route: Release, Opus. **OWNER** runs it for real.
+
+**B9. MCP configs survive the Mac swap.**
+Either the GPUI bundle keeps a `Contents/Resources/videorc-mcp` (a copy or a
+link, signed), or the GPUI app rewrites Electron-era client configs that name
+the old path on launch. Pick the one that keeps the signature and the
+packaged-app check clean.
+_Done when:_ a config written by Electron 0.38.0 starts `videorc-mcp` after
+a simulated swap; `check:gpui-packaged-app --release` passes.
+Risk: low to medium. Route: Implementation, fit 8.
 
 ### Phase C: proofs
 
@@ -467,9 +571,10 @@ Risk: low. Who: G8jnb, then a Linux lane.
 
 **C3. Signed bridge proof and rollback rehearsal (S5.2-BRIDGE).**
 A signed Electron bridge build from main (test version, never uploaded) and a
-signed GPUI build above it, on a loopback feed, in a clean macOS account: the
-three hold cases, then the feed turned to 404 with one bridge not yet swapped
-and one GPUI install.
+signed GPUI build above it, on a loopback feed, in a clean macOS account: a
+profile with an HTML banner before the download stays on Electron (R3); the
+three late-hold cases; then, with B7 in both builds, the feed turned to 404
+with one bridge not yet swapped and one GPUI install, and back.
 _Done when:_ all three cases and both 404 cases behave as written in
 `videorc-bridge-squirrel-late-hold` and this plan's Rollback section. Trouble
 here is what opens E4 (Q4).
@@ -478,11 +583,15 @@ account.
 
 **C4. Clean-account crossover on a real-shaped profile (S5.0-X-MAC).**
 `crossover:proof` with a synthetic long-lived profile (thousands of Library
-rows, a custom recordings folder, scenes, image banners and one HTML banner,
-Videorc Camera activated by Electron, a test account signed in). Never the
-owner's profile.
-_Done when:_ the report says `QUALIFYING RUN`, the camera works without a new
-approval, the folder and the HTML-banner hold behave as B1 and R3 say.
+rows, a custom recordings folder, scenes and image banners but no HTML
+banner, Videorc Camera activated by Electron, an MCP client config written
+by Electron, a test account signed in). Never the owner's profile. The proof
+only starts the backend after the swap, so the run then launches the swapped
+GPUI app itself.
+_Done when:_ the report says `QUALIFYING RUN`; the launched GPUI app keeps
+the Screen Recording and camera grants with no new prompt, Videorc Camera
+works without a new approval, a take lands in the custom folder (B1), and
+the MCP client still starts `videorc-mcp` (B9).
 Risk: high. Route: Release, Opus.
 
 **C5. VoiceOver (M-VOICEOVER).**
@@ -505,16 +614,25 @@ its successors), in the Warchief lab.
 _Done when:_ three nights pass with no new failure.
 Risk: low. Who: Linux lane.
 
+**C8. Linux crossover from an unmigrated profile.**
+`rehearse-gpui-linux-crossover` gains a profile shaped like the public
+`0.37.1-alpha.1` (`3aeaf6516`, before S1.4: settings only in Chromium's
+LevelDB, `localStorageMigrated` false), and the GPUI AppImage must import it.
+_Done when:_ the rehearsal passes on Wayland and X11 with that profile, and
+no setting write is held in memory after the import.
+Risk: medium. Route: Implementation, fit 8, Warchief lab.
+
 ### Phase D: release (OWNER)
 
 **D1.** Version PR: 0.39.0 (bridge) and its changelog entry; later 0.39.1 and
 its entries (B5's rules).
 **D2.** Publish the bridge 0.39.0 on Electron's feed (B2 passes). Wait as long
 as wanted: nothing moves.
-**D3.** Publish GPUI 0.39.1 on `updates/gpui/macos/` and as the Mac download
-(B4's setting): the Mac switch.
+**D3.** Publish GPUI 0.39.1 on `updates/gpui/macos/` and, with B8, as the Mac
+download with its changelog entry (B4's setting): the Mac switch.
 **D4.** Publish the GPUI AppImage 0.39.1 as the Linux download with its
-waiver record and the `-alpha.1` entry: the Linux switch.
+waiver record, and the `-alpha.1` entry in `changelog.json` (B8): the Linux
+switch.
 **D5.** Verify both, write the release records, keep the previous Electron
 downloads for one cycle, then announce.
 
@@ -538,26 +656,27 @@ macOS and the Linux previous-version note.
 
 ### Size
 
-About 13 agent slices left (B2 to B7, C1 to C7; A1 is done and B1 is on
-another lane), roughly 5 to 8 lane-days with two lanes, plus one quiet night
+About 17 agent slices left (B2 to B9, C1 to C8; A1 is done and B1 is on
+another lane), roughly 7 to 10 lane-days with two lanes, plus one quiet night
 and three Linux nights, plus the owner's steps (clean account, verdicts, the
 workflow approvals, D1 to D5). With S5.3 counted from the betas (Q3), the Mac
-switch could be ready in about two weeks; Linux follows the same candidate.
+switch could be ready in about two to three weeks; Linux follows the same
+candidate.
 
 ## Owner answers (2026-12-14)
 
 The owner answered all eight on 2026-12-14 (page `351b32da`).
 
-| #   | Question                                                              | Answer                                                                                                                             |
-| --- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Q1  | Switch Mac and Linux now and keep Windows on Electron?                | **Yes, split.** Plan 260 D18.                                                                                                      |
-| Q2  | Version numbers for the switch?                                       | **Bridge 0.39.0, GPUI 0.39.1.**                                                                                                    |
-| Q3  | Does the week on signed builds count from the betas used since 12-08? | **Yes for Mac; nightly runs for Linux** (C7).                                                                                      |
-| Q4  | Rollback for Mac users already on GPUI?                               | **Feed off and keep the old Electron download**; a reverse bridge only if C3 finds trouble (E4).                                   |
-| Q5  | Linux users with HTML banners?                                        | **Keep the Electron AppImage as the previous version, with a note.** Owner: "noone is using this, it's ok we will build it later". |
-| Q6  | Renew the Developer ID certificate before the bridge?                 | **Later, after the switch** (not the recommendation). S5-CERT leaves the pre-switch gates; E1 is due before 2027-02-01.            |
-| Q7  | Cloud once on Linux?                                                  | **After the switch** (E2).                                                                                                         |
-| Q8  | Linux GPUI candidates: which workflow?                                | **Teach `release-linux-alpha.yml` to build the GPUI AppImage** (B6).                                                               |
+| #   | Question                                                              | Answer                                                                                                                                                    |
+| --- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q1  | Switch Mac and Linux now and keep Windows on Electron?                | **Yes, split.** Plan 260 D18.                                                                                                                             |
+| Q2  | Version numbers for the switch?                                       | **Bridge 0.39.0, GPUI 0.39.1.**                                                                                                                           |
+| Q3  | Does the week on signed builds count from the betas used since 12-08? | **Yes for Mac; nightly runs for Linux** (C7).                                                                                                             |
+| Q4  | Rollback for Mac users already on GPUI?                               | **Feed off and keep the old Electron download**; a reverse bridge only if C3 finds trouble (E4).                                                          |
+| Q5  | Linux users with HTML banners?                                        | **Keep the Electron AppImage as the previous version, with a note.** Owner: "noone is using this, it's ok we will build it later".                        |
+| Q6  | Renew the Developer ID certificate before the bridge?                 | **Later, after the switch** (not the recommendation). S5-CERT leaves the pre-switch gates; E1 is due before 2027-02-01.                                   |
+| Q7  | Cloud once on Linux?                                                  | **After the switch** (E2).                                                                                                                                |
+| Q8  | Linux GPUI candidates: which workflow?                                | **Teach `release-linux-alpha.yml` to build the GPUI AppImage** (B6). It already carries the bundled sign-in secrets that `gpui-linux-appimage.yml` lacks. |
 
 ## STOP conditions
 
@@ -584,6 +703,8 @@ The owner answered all eight on 2026-12-14 (page `351b32da`).
   `scripts/lib/gpui-macos-bundle.mjs`, `scripts/lib/gpui-linux-crossover.mjs`.
 - videorc-web `origin/main` `fcbcb870`: `lib/updates-route.ts`,
   `lib/download.ts`, `lib/new-app-beta.ts`, `docs/downloads.md` (231-263).
+- Review: Neon G1m7q at `05caf5560`,
+  `~/cloud-test/reports/2026-11-23-plan-260/reviews/plan262-neon-G1m7q-05caf5560.md`.
 - Evidence: `~/cloud-test/reports/2026-11-23-plan-260/evidence/`
   (`beta5-88c0777bb`, `candidate-night-a4e219d2a`, `m-crash-live`,
   `linux-crash-live`), `briefs/shift-1203/mac-linux-switch-path-result.md`,
