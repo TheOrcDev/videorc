@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Plan 260 S5.1a: the GPUI equivalent of `check-packaged-app.mjs`. Reads a
 // packaged GPUI Videorc.app (or the one inside a DMG) back and fails unless:
-// - the layout is whole: the app, the backend beside it, the bundled assets;
+// - the layout is whole: the app, the backend beside it, the bundled assets,
+//   and the Electron-era MCP bridge link (`Contents/Resources/videorc-mcp ->
+//   ../MacOS/videorc-mcp`) whenever `videorc-mcp` is present (and required with
+//   `--release`);
 // - Info.plist names the app, its version, the permission words and the
 //   videorc:// scheme;
 // - every code object has one architecture set;
@@ -31,7 +34,7 @@
 // AppDir): `check-gpui-packaged-app-linux.mjs`, plan 260 S5.1c.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -104,7 +107,14 @@ function read(command, args) {
 const plistKeys = (file) => entitlementKeysFromPlistXml(readFileSync(file, 'utf8'))
 
 function check(appPath, options) {
-  const problems = [...gpuiLayoutProblems(appPath, { exists: existsSync })]
+  const problems = [
+    ...gpuiLayoutProblems(appPath, {
+      exists: existsSync,
+      lstat: lstatSync,
+      readlink: readlinkSync,
+      release: options.release
+    })
+  ]
   if (problems.length > 0) return { problems, report: { app: appPath } }
 
   const info = JSON.parse(

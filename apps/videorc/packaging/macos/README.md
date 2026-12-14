@@ -8,8 +8,10 @@ and the release workflows are the owner's and are not here.
   Connect an agent's `videorc-mcp` beside it (where `main.rs` looks).
 - `Contents/Resources`: electron-builder's `extraResources` under the same
   names (`background-assets/bundled`, `buddy-assets/bundled`,
-  `sounds/starter`, `licenses/rnnoise-rs`, `ffmpeg`, `videorc-logo.png`), and
-  Electron's `icon.icns`. `videorc_app_core::bundled` finds them there.
+  `sounds/starter`, `licenses/rnnoise-rs`, `ffmpeg`, `videorc-logo.png`),
+  Electron's `icon.icns`, and a relative symlink `videorc-mcp -> ../MacOS/videorc-mcp`
+  (plan 262) so Electron-era MCP client configs keep working across the Mac swap.
+  `videorc_app_core::bundled` finds the assets there.
 - `Info.plist`: Electron's keys for `dev.theorcdev.videorc` (the same
   permission words), less Electron's own.
 

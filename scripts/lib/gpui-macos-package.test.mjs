@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
   BASE_APP_ENTITLEMENTS_PATH,
-  INHERIT_ENTITLEMENTS_PATH
+  INHERIT_ENTITLEMENTS_PATH,
+  collectNestedCodePaths
 } from './camera-extension-packaging.mjs'
 import { entitlementKeysFromPlistXml } from './camera-extension-identifiers.mjs'
-import { infoPlistValues } from './gpui-macos-bundle.mjs'
+import { createBundleSymlinks, infoPlistValues } from './gpui-macos-bundle.mjs'
+import { symlinkSkipReason } from './test-symlink-support.mjs'
 import {
   GPUI_APP_ENTITLEMENTS_PATH,
   GPUI_INHERIT_ENTITLEMENTS_PATH,
@@ -85,6 +97,140 @@ describe('the GPUI macOS package', () => {
       'Info.plist, the app, the backend and the bundled backgrounds'
     )
   })
+
+  it('requires the Resources/videorc-mcp compat symlink whenever videorc-mcp ships, and requires both in releases', () => {
+    const baseFiles = [
+      inApp('Contents', 'Info.plist'),
+      inApp('Contents', 'MacOS', 'Videorc'),
+      inApp('Contents', 'MacOS', 'videorc-backend'),
+      inApp('Contents', 'Resources', 'background-assets', 'bundled')
+    ]
+    const macosBridge = inApp('Contents', 'MacOS', 'videorc-mcp')
+    const compatBridge = inApp('Contents', 'Resources', 'videorc-mcp')
+    const symlinkStat = { isSymbolicLink: () => true }
+    const fileStat = { isSymbolicLink: () => false }
+
+    // Local bundle without videorc-mcp: allowed when no dangling link is present.
+    const baseOnly = new Set(baseFiles)
+    assert.deepEqual(
+      gpuiLayoutProblems(app, {
+        exists: (file) => baseOnly.has(file),
+        lstat: () => null,
+        readlink: () => null
+      }),
+      []
+    )
+    // Release bundle without videorc-mcp: refused.
+    const missingReleaseBridge = gpuiLayoutProblems(app, {
+      exists: (file) => baseOnly.has(file),
+      lstat: () => null,
+      readlink: () => null,
+      release: true
+    })
+    assert.equal(missingReleaseBridge.length, 1)
+    assert.match(missingReleaseBridge[0], /Contents\/MacOS\/videorc-mcp/)
+
+    // Dangling link or stray file without Contents/MacOS/videorc-mcp: refused.
+    const dangling = gpuiLayoutProblems(app, {
+      exists: (file) => baseOnly.has(file),
+      lstat: (file) => (file === compatBridge ? symlinkStat : null),
+      readlink: () => '../MacOS/videorc-mcp'
+    })
+    assert.equal(dangling.length, 1)
+    assert.match(dangling[0], /dangling link or stray file/)
+
+    // Bundle with videorc-mcp and valid relative symlink: passes local and release.
+    const withBridge = new Set([...baseFiles, macosBridge, compatBridge])
+    for (const release of [false, true]) {
+      assert.deepEqual(
+        gpuiLayoutProblems(app, {
+          exists: (file) => withBridge.has(file),
+          lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
+          readlink: (file) => (file === compatBridge ? '../MacOS/videorc-mcp' : null),
+          release
+        }),
+        []
+      )
+    }
+
+    // Bundle with videorc-mcp but missing Resources/videorc-mcp: refused (with or without lstat).
+    const withMacosOnly = new Set([...baseFiles, macosBridge])
+    assert.match(
+      gpuiLayoutProblems(app, { exists: (file) => withMacosOnly.has(file) })[0],
+      /Contents\/Resources\/videorc-mcp/
+    )
+    assert.match(
+      gpuiLayoutProblems(app, {
+        exists: (file) => withMacosOnly.has(file),
+        lstat: () => null,
+        readlink: () => null
+      })[0],
+      /Contents\/Resources\/videorc-mcp/
+    )
+
+    // Regular file instead of a relative symlink at Resources/videorc-mcp: refused.
+    assert.match(
+      gpuiLayoutProblems(app, {
+        exists: (file) => withBridge.has(file),
+        lstat: () => fileStat,
+        readlink: () => null
+      })[0],
+      /must be a relative symlink/
+    )
+
+    // Wrong symlink target (e.g. absolute path): refused.
+    assert.match(
+      gpuiLayoutProblems(app, {
+        exists: (file) => withBridge.has(file),
+        lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
+        readlink: () => '/Applications/Videorc.app/Contents/MacOS/videorc-mcp'
+      })[0],
+      /expected "\.\.\/MacOS\/videorc-mcp"/
+    )
+  })
+
+  it(
+    'skips the Resources/videorc-mcp symlink when walking nested code so the Mach-O is signed once',
+    { skip: symlinkSkipReason() },
+    () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'videorc-gpui-pkg-link-'))
+      try {
+        const fakeApp = path.join(dir, 'Videorc.app')
+        const contents = path.join(fakeApp, 'Contents')
+        mkdirSync(path.join(contents, 'MacOS'), { recursive: true })
+        mkdirSync(path.join(contents, 'Resources', 'background-assets', 'bundled'), {
+          recursive: true
+        })
+        const machO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0])
+        writeFileSync(path.join(contents, 'Info.plist'), '<plist/>')
+        writeFileSync(path.join(contents, 'MacOS', 'Videorc'), machO)
+        writeFileSync(path.join(contents, 'MacOS', 'videorc-backend'), machO)
+        writeFileSync(path.join(contents, 'MacOS', 'videorc-mcp'), machO)
+
+        createBundleSymlinks(contents)
+
+        assert.deepEqual(
+          gpuiLayoutProblems(fakeApp, {
+            exists: existsSync,
+            lstat: lstatSync,
+            readlink: readlinkSync,
+            release: true
+          }),
+          []
+        )
+        const walked = collectNestedCodePaths(fakeApp)
+        assert.deepEqual(walked, [])
+        const nested = gpuiNestedCodePaths({
+          appPath: fakeApp,
+          walked,
+          helpersPresent: ['videorc-backend', 'videorc-mcp']
+        }).map((entry) => path.relative(fakeApp, entry.path).split(path.sep).join('/'))
+        assert.deepEqual(nested, ['Contents/MacOS/videorc-backend', 'Contents/MacOS/videorc-mcp'])
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  )
 
   it("signs with Electron's entitlements less V8's JIT keys, the app and every helper", () => {
     for (const [gpui, electron] of [

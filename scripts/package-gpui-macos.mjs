@@ -34,6 +34,7 @@ import {
   BRIDGE,
   EXECUTABLE,
   bundleCopies,
+  createBundleSymlinks,
   infoPlistValues,
   matchesFilter,
   plistXml
@@ -171,6 +172,8 @@ function main() {
       )
     }
   }
+
+  createBundleSymlinks(contents)
 
   for (const name of [EXECUTABLE, BACKEND, BRIDGE]) {
     const file = path.join(contents, 'MacOS', name)
