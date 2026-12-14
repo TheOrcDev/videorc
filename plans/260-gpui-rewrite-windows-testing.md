@@ -526,18 +526,18 @@ means"):
       displays with different scales: no blurry text, nothing cut off.
 - [x] Title bar: Windows' own minimise, maximise and close buttons and snap
       layouts; the window frame and saved window positions after restart.
-- [ ] Dark, light and contrast themes follow Windows' setting live.
+- [x] Dark, light and contrast themes follow Windows' setting live.
 - [ ] Text input: Japanese and Chinese IME in the chat composer, Notes and
       every text field; emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z;
       right-click Cut, Copy and Paste.
-- [ ] Narrator: every control named, dialogs announced, lists navigable
+- [x] Narrator: every control named, dialogs announced, lists navigable
       with arrow keys.
-- [ ] Keyboard: Tab order matches the screen; every shortcut shown in the
+- [x] Keyboard: Tab order matches the screen; every shortcut shown in the
       app works; global shortcuts work with another app in front.
 - [x] Hide from stream: Notes, and the Stream Manager when Hide from stream
       is on, are absent from screen shares and from Videorc's own screen
       capture. The floating Preview stays visible (P1548).
-- [ ] `videorc://` links from the browser (sign-in, Stream Deck, remote)
+- [x] `videorc://` links from the browser (sign-in, Stream Deck, remote)
       open the running app, or start it.
 - [x] One instance: a second start focuses the first.
 - [ ] Notifications: Windows notifications for the watchdog and "update
@@ -545,7 +545,7 @@ means"):
 - [x] Files: open and save dialogs, "Show in folder", drag-and-drop of
       images and sounds, deleting to the Recycle Bin.
 - [x] The display stays awake while recording or live.
-- [ ] Install, update and uninstall: the installer, SmartScreen and UAC
+- [x] Install, update and uninstall: the installer, SmartScreen and UAC
       prompts as today, the Start menu entry, the update from Electron, and
       an uninstall that leaves no app files.
 - [x] Performance on your PC: idle and live CPU of the app's process

@@ -28,7 +28,7 @@ use videorc_kit::tokens::text;
 use videorc_protocol::cohost::{CohostAutoChat, CohostTalkMode};
 
 use super::SharedStudio;
-use super::cohost::Cohost;
+use super::cohost::{Cohost, PANE_EVENTS};
 use super::layout::{SidekickStatus, Unseen};
 use super::sidekick_cards::CardsState;
 
@@ -133,12 +133,9 @@ impl SidekickPane {
         cx.spawn(async move |this, cx| {
             loop {
                 match events.recv().await {
-                    // Only the three it reads hop to the UI thread.
+                    // Only the events it reads hop to the UI thread.
                     Ok(BackendEvent::Untyped { event, payload })
-                        if matches!(
-                            event.as_str(),
-                            "cohost.state" | "cohost.settings.changed" | "account.changed"
-                        ) =>
+                        if PANE_EVENTS.contains(&event.as_str()) =>
                     {
                         let alive = this.update(cx, |pane, cx| {
                             match event.as_str() {
@@ -912,6 +909,28 @@ mod tests {
     use videorc_protocol::BackendConnection;
 
     use super::backend_event_triggers_settings_refresh;
+    use crate::screens::stream_manager::cohost::PANE_EVENTS;
+
+    /// The loop's guard hands over what `cohost_event` reads: the avatar's
+    /// bubble, its outputs and the message on stream, not only the pane's
+    /// own three; and still drops what nothing in the pane reads.
+    #[test]
+    fn the_pane_loop_hands_over_every_event_the_pane_reads() {
+        for event in [
+            "cohost.state",
+            "cohost.settings.changed",
+            "account.changed",
+            "cohost.buddy.state",
+            "overlays.layout",
+            "comments.highlight.status",
+        ] {
+            assert!(
+                PANE_EVENTS.contains(&event),
+                "{event} never reaches the pane"
+            );
+        }
+        assert!(!PANE_EVENTS.contains(&"preview.frameReady"));
+    }
 
     #[test]
     fn backend_ready_and_lag_refresh_stream_manager_sidekick_settings() {

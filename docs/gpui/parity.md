@@ -181,23 +181,23 @@ W02 and W06 were checked by hand at the PC, the rest driven by script
   `session.start`, since the remote's `streamStart` is refused by design) reads 0x1 idle, 0x3 3 s into the stream and
   0x1 after Stop, with the same guard lines in the log, and the sink got 106 H.264 frames.
 
-**W04 fails on its contrast part ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light follow Windows live (item 3), but a contrast theme does not: with
-`SPI_SETHIGHCONTRAST` switched on for 4 s (same build as W03), `window-theme-tokens` read the same dark tokens with
-`increaseContrast: false` before, during and after. Nothing in the app sets the kit's `IncreaseContrast` from the OS
-(only the smokes' forced look does), and GPUI's `WindowAppearance` carries no contrast state.
+**W04 failed on its contrast part here ([#2990](https://github.com/TheOrcDev/videorc/issues/2990)).** Dark and light
+followed Windows live (item 3), but a contrast theme did not reach the app: with `SPI_SETHIGHCONTRAST` on for 4 s,
+`window-theme-tokens` read the same dark tokens with `increaseContrast: false` throughout. #3004 made it reach the app,
+and #3072 draws it in the theme's own colours; W04 is ticked in "Windows by hand" below.
 
-Left unticked, with what is missing: W04 (above), W05 (a real IME: the run pasted CJK text), W06 (Win+., Ctrl+C,
+Left unticked, with what is missing: W06 (Win+., Ctrl+C,
 Ctrl+V, Ctrl+A, Ctrl+Z and right-click Cut, Copy and Paste pass by hand in Notes, Library search and the Go Live title,
 in dark and light; it needs the same run in the contrast look), W07 and W08 (Narrator gaps
 and focus order, #2542), W10 (`videorc://` from the browser into a running app passed in
 [item 6](https://github.com/TheOrcDev/videorc/issues/2786#issuecomment-7496969489), and a second start focuses the
 first; a link that starts the app needs the installer), W11 (the watchdog toast and its click pass; "update ready" is
-unchecked), W13 (the installer) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
+unchecked) and P1522 (the dialog only shows below build 22000, and its button reads "OK" rather
 than "Quit").
 
 **No contrast run for these ticks.** A line passes "by eye in dark, light and the platform's high-contrast mode" (How to
-read it). None of the lines above was run in a contrast look, and while #2990 is open no Windows contrast theme reaches
-the app anyway. They stay ticked because each checks behaviour, not how the controls look: scaling, the title bar and
+read it). None of the lines above was run in a contrast look; at the time no Windows contrast theme reached the app
+(#2990, fixed since: W04). They stay ticked because each checks behaviour, not how the controls look: scaling, the title bar and
 snap (W01, W02), window frames (W03), capture exclusion (W09, P1547), one instance and quitting (P1509, P1514, P1553),
 files and display sleep (W12) and CPU (W14). The look of their controls is proven where each control's own line is
 ticked, from window shots in dark, light and the forced Increase Contrast look. W06 is different: it is the text you
@@ -215,8 +215,8 @@ has a `focus` action and is a Tab stop in the injected-key walk, and Shift-Tab r
 macOS, the accessible name is the tree's label, not a Narrator listening test, and behaviour is not part of this proof.
 
 - Window shots are a `PrintWindow` of the client area (`capture-page`, `platform/windows/window_capture.rs`). The
-  contrast look is forced inside the app, as on macOS, so these shots don't depend on Windows' own contrast themes, which
-  the app doesn't follow yet ([#2990](https://github.com/TheOrcDev/videorc/issues/2990), W04).
+  contrast look is forced inside the app, as on macOS, so these shots don't depend on Windows' own contrast themes. A
+  forced look draws the stylesheet's tokens even while a contrast theme is on (W04), so the shots stay comparable.
 - Windows has no app cards in the scene picker, so the picker states (P302, P303, P307, P308, P494, P496, P498) are
   seeded with fixture devices (`studio-screen-privacy-seed`) and pick a display and a window card.
 - Left out because their Windows cell is `n/a`: P305 and P490 (the picker's Apps group), P624 (Follow the app in front)
@@ -296,8 +296,12 @@ Still unticked on Windows (all ticked on macOS and Linux):
 - **Scene canvas** (P516, P518, P534): the dark look passes. In the light look the scene still shows "Test pattern"
   after the state sets the fixture screen (`display:smoke-stage`), so there is no "Select Screen capture" to click.
   Keeping the screen between looks didn't change that; the cause isn't found yet.
-- **P1275**: the avatar's name shows, but the seeded bubble ("Welcome to the stream!") is gone by the time the tree is
-  read.
+- **P1275** (ticked 2026-12-12): the bubble never reached the pane. Since #2883 the Sidekick pane's event loop handed
+  the UI thread only `cohost.state`, `cohost.settings.changed` and `account.changed`, so `cohost.buddy.state` (the
+  avatar's bubble and state), `overlays.layout` (on stream or in the recording) and `comments.highlight.status` (the
+  message on stream) were dropped before the pane read them. The loop now takes every event the pane reads
+  (`PANE_EVENTS`). `scripts/lib/parity-proof-cohost-bubble.mjs` (PASS 2/2) is `cohost-avatar-alive` with the bubble
+  pushed by the backend proxy last.
 - **P1510**: the text context menu has no spelling items on Windows.
 - **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
   P1359's marker cluster menu in a state of its own that never presses Play.
@@ -565,8 +569,9 @@ are never pressed.
 
 - **App change**: the preview's caption and info line, the switch's line (the off hint, or the status detail), and the
   host transcript's note and rows are text nodes.
-- **Left open**: P634 (the livestream blocker needs capture settings that block captions on a stream; no state for it
-  yet).
+- **P634** (ticked 2026-12-12): `scripts/lib/parity-proof-captions-blocker.mjs`, PASS 2/2. A 60 fps recording is the
+  debug `studio-capture-configure`, put back to 30 fps after, and `captions.start` answers Ready. The blocker's reason
+  (and the room's and Linux's alert lines) were bare strings; each is now a text node.
 - **Proof note**: the window's centre is over the pinned preview, which doesn't scroll the controls; a scroll in the
   controls' column wheels over one of its own nodes (`label`, not `name`, in a `scroll` step). The Spoken language select
   takes the wheel itself.
@@ -1519,6 +1524,65 @@ Escape closes it.
 - **Words in the tree**: the section's line ("What Flint says when someone chats…") and the "Write greetings with AI"
   row's On/Off line were bare strings; each is now a text node.
 
+## Windows by hand: links, contrast and right-click (2026-12-12, #2786)
+
+Checked by the owner at the PC on the installed GPUI test build (the `gpui-windows.yml` installer, main `973a385d4`,
+installed over the Electron Alpha).
+
+- **W10** (ticked): with the app closed, `videorc://buddy` typed in the browser started it on the Avatar page. With it
+  running on another page, the same link brought the one window to the front on Avatar. A second start from the Start
+  menu focused the first window. The handler (`HKCU\Software\Classes\videorc`) is the installer's and points at the
+  installed `Videorc.exe`.
+- **W07** (ticked): with Narrator on, Tab through the sidebar, Studio, Output and Destinations read every control it
+  reached by name; the Go Live dialog and Notes were announced by title; ↑/↓ read each row in the Library list and the
+  Ctrl+K palette's results. Ctrl+0 (the zero key) opens Library. One gap, filed as
+  [#3063](https://github.com/TheOrcDev/videorc/issues/3063): Tab moves focus below the fold but the page doesn't scroll
+  to show it, so focus seems to stop at the window's edge. W08 waited on it (ticked since, with #3065).
+- **W04** (ticked 2026-12-13, with [#3072](https://github.com/TheOrcDev/videorc/pull/3072) and
+  [videorc-ui#144](https://github.com/TheOrcDev/videorc-ui/pull/144); merge them first): on 2026-12-12 a Windows
+  contrast theme reached the app live (#3004), but its Increase Contrast look barely differed from dark or light
+  ([#3062](https://github.com/TheOrcDev/videorc/issues/3062)). The owner chose the Electron look: under a contrast theme
+  the app now draws in the theme's own system colours (`GetSysColor`), as Chromium's forced colours did. Checked on the
+  debug build of #3072, in the OS look, by window shots of Settings, Studio, the Ctrl+K palette and Destinations:
+  - Night sky: black grounds, white text and edges, yellow buttons and chips, Go Live in lilac with dark text.
+  - Desert: cream grounds, dark text, brown for the active segment, on switches and Go Live.
+  - Switches read on, off and disabled. The palette's chosen row and the hovered or active sidebar row read on a wash
+    (a third of the highlight over the ground).
+  - Live: with the app open, the theme was applied from its `.theme` file, Night sky → Desert → Night sky. Each shot was
+    in the new theme with no relaunch. Turning the contrast off and on again (`SPI_SETHIGHCONTRAST`) went Night sky →
+    the dark stylesheet → Night sky.
+- **W06** (open, [#3061](https://github.com/TheOrcDev/videorc/issues/3061)): in the contrast look, Win+., Ctrl+A, C, V
+  and Z work everywhere, and right-click shows Cut, Copy and Paste in Library search and the Go Live title. The
+  multi-line boxes (Notes, the Go Live description) have no right-click menu: the kit's `Textarea` has none.
+- **W05** (ticked): the Microsoft Japanese IME works in Notes (a `Textarea`), the Stream
+  Manager's chat composer and Library search: the composition shows underlined, Space converts, Enter commits.
+  Microsoft Pinyin (Simplified Chinese) works in the same three, in the installed 0.38.2: `nihao` and `zhongwen` show
+  their candidates beside the text and commit 你好 and 中文, with no letters left behind (2026-12-13).
+- **W08** (ticked 2026-12-13, with [#3065](https://github.com/TheOrcDev/videorc/pull/3065); merge it first): the page keys (Ctrl+1 to Ctrl+0,
+  Ctrl+,), Ctrl+K, Ctrl+P, Ctrl+Shift+N and Ctrl+Shift+J do what the app shows; with another app in front, Ctrl+Alt+H
+  frosts and shows the screen again and Ctrl+Alt+Shift+1 and 2 switch to the first and second saved scene, and the app
+  in front doesn't react. Tab order follows the screen. On 2026-12-12 focus below the fold wasn't scrolled into view
+  ([#3063](https://github.com/TheOrcDev/videorc/issues/3063)). The Tab walk was rerun with injected keys in an 800 px
+  window: after each press the focused node's bounds were read from the tree.
+  - Main's debug build: on Destinations, 17 of 60 stops were below the window, the first at Tab 24 (YouTube's stream
+    details, y 902). On Settings' Shortcuts tab, 14 of 45 stops were below it.
+  - #3065's build: 0 of 60 and 0 of 45, with the same stops in the same order. Settings' General tab (45 stops) fits
+    the window in both.
+  - #3065's build, Destinations, 40 Tabs then 35 Shift+Tabs: Shift+Tab retraced the stops in reverse and the page
+    scrolled back up, 0 of 75 outside the window.
+- **W13** (ticked): first install (over the Electron Alpha,
+  file from the GitHub CLI): no SmartScreen and no UAC (a per-user install; the file had no downloaded-from-the-internet
+  mark). The installer downloaded through the browser: SmartScreen warned, as expected for an unsigned build, and still
+  no UAC. The uninstaller ran through its pages and removed the app, the Start menu entry, the `videorc://` handler and
+  the uninstall entry, and kept `%APPDATA%\Videorc`. But it left `dxcompiler.dll` and `dxil.dll` in
+  `%LOCALAPPDATA%\Programs\Videorc`: Electron's, never in the installer's leftover list. That non-empty folder then kept
+  Install disabled on the reinstall (`.onVerifyInstDir`), until the two files were deleted; then it installed and
+  started. [#3064](https://github.com/TheOrcDev/videorc/pull/3064) fixes both. Rerun on its installer
+  (`Videorc-0.38.2-win-x64.exe`, GPUI Windows run 49062822544, main 995153c4d), with two stand-in
+  `dxcompiler.dll` and `dxil.dll` put in the install folder first: installing over them removed both, and 0.38.2 showed
+  in Installed apps. With the two put back, Settings' Uninstall removed the whole folder, the uninstall entry and the
+  Start menu entry. The reinstall's Install button was enabled at once, and the app opened (2026-12-13).
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
@@ -2386,7 +2450,7 @@ until the runtime, visual and accessibility checks above can run.
 | P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [x] | [x] |
 | P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [x] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
-| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [ ] | n/a |
+| P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [x] | n/a |
 | P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [x] | [x] |
 | P636 | "Microphone" row → Sources | Shows the mic captions hear | `renderer/components/captions/captions-controls.tsx:301-306` | [x] | [x] | [x] |
 | P637 | "Placement" row → Scene | Shows the bar position, opens Scene | `renderer/components/captions/captions-controls.tsx:307-315` | [x] | [x] | [x] |
@@ -3318,7 +3382,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1272 | Promises "Done" / "Dismiss" | Clears open promises | `renderer/components/cohost-pane.tsx:1056` | [x] | [x] | [x] |
 | P1273 | "Say hi" list "Greeted" | Marks first-timers as greeted | `renderer/components/cohost-pane.tsx:1128` | [x] | [x] | [x] |
 | P1274 | "Welcome back" list actions | Returning viewers | `renderer/components/cohost-pane.tsx:1193` | [x] | [x] | [x] |
-| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [x] | [ ] | [x] |
+| P1275 | Avatar identity (preview + bubble) | Shows the avatar and its current line | `renderer/components/cohost-pane.tsx:640` | [x] | [x] | [x] |
 | P1276 | Off-outputs alert + actions (show on stream / use Suggest) | Explains that the avatar is not visible | `renderer/components/cohost-pane.tsx:761` | [x] | [x] | [x] |
 | P1277 | "Say something on stream" input (Enter talk, ⌘/Ctrl+Enter laugh) | Avatar speaks typed text in its bubble | `renderer/components/cohost-pane.tsx:809` | [x] | [x] | [x] |
 | P1278 | "React on stream" chips (disabled reasons) | Triggers avatar reactions | `renderer/components/cohost-pane.tsx:831` | [x] | [x] | [x] |
@@ -3791,16 +3855,16 @@ a change there is made in both places in one PR.
 | W01 | Scale: 100 %, 125 %, 150 % and 200 %, and moving a window between two displays with different scales: no blurry text, nothing cut off | [x] |
 | W02 | Title bar: Windows' own minimise, maximise and close buttons and snap layouts | [x] |
 | W03 | The window frame and saved window positions after restart | [x] |
-| W04 | Dark, light and contrast themes follow Windows' setting live | [ ] |
-| W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [ ] |
+| W04 | Dark, light and contrast themes follow Windows' setting live | [x] |
+| W05 | Text input: Japanese and Chinese IME in the chat composer, Notes and every text field | [x] |
 | W06 | Text input: emoji with Win+.; Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Z; right-click Cut, Copy and Paste | [ ] |
-| W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [ ] |
-| W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [ ] |
+| W07 | Narrator: every control named, dialogs announced, lists navigable with arrow keys | [x] |
+| W08 | Keyboard: Tab order matches the screen; every shortcut shown in the app works; global shortcuts work with another app in front | [x] |
 | W09 | Notes, and the Stream Manager when Hide from stream is on, are absent from screen shares and from Videorc's own screen capture. The floating Preview stays visible (P1548). | [x] |
-| W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [ ] |
+| W10 | `videorc://` links from the browser (sign-in, Stream Deck, remote) open the running app, or start it; one instance: a second start focuses the first | [x] |
 | W11 | Notifications: Windows notifications for the watchdog and "update ready"; clicking one opens the right page | [ ] |
 | W12 | Files: open and save dialogs, "Show in folder", drag-and-drop of images and sounds, deleting to the Recycle Bin; the display stays awake while recording or live | [x] |
-| W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [ ] |
+| W13 | Install, update and uninstall: the installer, SmartScreen and UAC prompts as today, the Start menu entry, the update from Electron, and an uninstall that leaves no app files | [x] |
 | W14 | Performance on your PC: idle and live CPU of the app's process against the Electron baseline (S0.10), reported, not judged | [x] |
 
 ## How this list was made, and how S5.0 remakes it
