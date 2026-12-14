@@ -106,6 +106,9 @@ pub struct Select {
     disabled: bool,
     /// A search field filters options by label and group (P482).
     searchable: bool,
+    /// The search field's placeholder (`devicePickerCopy(kind).search`,
+    /// P422); "Search…" without one.
+    search_placeholder: Option<SharedString>,
     size: SelectSize,
     width: Option<f32>,
     max_width: Option<f32>,
@@ -131,6 +134,7 @@ impl Select {
             placeholder: SharedString::default(),
             disabled: false,
             searchable: false,
+            search_placeholder: None,
             size: SelectSize::Default,
             width: None,
             max_width: None,
@@ -179,6 +183,14 @@ impl Select {
     /// Show a search field; options are filtered by their label and group.
     pub fn searchable(mut self, searchable: bool) -> Self {
         self.searchable = searchable;
+        self
+    }
+
+    /// The search field's placeholder, its kind's words ("Search screens
+    /// and windows…", P422) instead of "Search…". The field is named
+    /// "Search <accessibility label>", as `device-picker.tsx`'s.
+    pub fn search_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.search_placeholder = Some(placeholder.into());
         self
     }
 
@@ -316,8 +328,12 @@ impl RenderOnce for Select {
         let disabled = self.disabled;
         let searchable = self.searchable;
         let appearance = self.appearance;
+        let search_label: Option<SharedString> = self
+            .accessibility_label
+            .as_ref()
+            .map(|label| format!("Search {label}").into());
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
-            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
             SelectOpen {
                 open: false,
                 highlighted: 0,
@@ -345,6 +361,20 @@ impl RenderOnce for Select {
                 }
             });
             state.update(cx, |s, _| s._search_sub = Some(sub));
+        }
+        // The kind's placeholder (P422); a Select that changes its kind keeps
+        // one field and takes the new words.
+        if searchable {
+            let placeholder = self
+                .search_placeholder
+                .clone()
+                .unwrap_or_else(|| SEARCH_PLACEHOLDER.into());
+            let search = state.read(cx).search.clone();
+            if search.read(cx).presentation().placeholder() != &placeholder {
+                search.update(cx, |search, cx| {
+                    search.set_placeholder(placeholder, window, cx)
+                });
+            }
         }
         if let Some(handle) = self.track_focus.as_ref()
             && state.read(cx).trigger_focus != *handle
@@ -550,6 +580,7 @@ impl RenderOnce for Select {
             popup_list(PopupList {
                 open,
                 searchable,
+                search_label: search_label.clone(),
                 progress,
                 bounds,
                 content_focus: content_focus.clone(),
@@ -631,6 +662,8 @@ type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 struct PopupList<'a> {
     open: bool,
     searchable: bool,
+    /// "Search <the Select's name>" (`device-picker.tsx`).
+    search_label: Option<SharedString>,
     progress: f32,
     bounds: Bounds<Pixels>,
     content_focus: FocusHandle,
@@ -651,6 +684,9 @@ struct PopupList<'a> {
 }
 
 /// The key context of an open Select's list (and its search field).
+/// The search field's placeholder when the caller gives none.
+pub const SEARCH_PLACEHOLDER: &str = "Search…";
+
 pub const SELECT_CONTENT_CONTEXT: &str = "SelectContent";
 
 fn popup_list(p: PopupList<'_>) -> AnyElement {
@@ -660,6 +696,9 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
 
     if p.searchable {
         let mut search_field = Input::new("select-search", &p.search).plain(true);
+        if let Some(label) = p.search_label.clone() {
+            search_field = search_field.accessibility_label(label);
+        }
         if let Some(appearance) = p.appearance {
             search_field = search_field.appearance(appearance);
         }

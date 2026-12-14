@@ -1560,11 +1560,45 @@ Escape closes it.
 - **Words in the tree**: the section's line ("What Flint says when someone chats…") and the "Write greetings with AI"
   row's On/Off line were bare strings; each is now a text node.
 
+## Windows remaining lines (2026-12-14, #2786)
+
+The lines earlier Windows sections left open, run on the Windows box. 17 lines are ticked on Windows: P017, P121, P287,
+P288, P395, P422, P458, P605, P698, P1108, P1120, P1332, P1454, P1462, P1516, P1522 and P1523. P460 and P1457 are n/a
+on Windows and P1453 is deferred (their descriptions say why). Nothing records, imports, streams or plays.
+
+- **P017**: `sb-ctrl-held` in `parity-proof-shell-sidebar.mjs` holds Ctrl on its own (`ui-modifiers`); its shots show
+  every row's chip, and `sb-top`'s show none. The chips stay in the tree either way (opacity only), so the shots are
+  the evidence.
+- **P288, P458**: the Studio's scene cards draw each layout's geometry with its glyphs, never the live program (the
+  screen still is macOS only, P286). **P121, P287, P1462**: the GPUI app loads no chunks, so the Studio's panels and
+  setup draw on their first frame; there is no loading state to hold, as on macOS and Linux.
+- **P1332**: new `scripts/lib/parity-proof-library-poster.mjs` lists the proof profile's own two takes (its seeding
+  records 12 s of the test pattern, `rust-ui-baseline-profile.mjs` "library sessions"), and both rows show their
+  poster. **P698**: a closed destination card's chevron points down, an open one's up.
+- **P1454**: a fresh isolated profile opens setup by itself, a relaunch with setup in progress opens it again, and a
+  relaunch after Skip setup does not (`first-run-state`).
+- **P1108**: `av-key-i` in `parity-proof-avatar-look.mjs` (Windows only) presses I: the Look says "Importing…" and a
+  Videorc folder picker opens with "Import moves" on its OK button. UI Automation closes it (Cancel), so no folder is
+  chosen.
+- **P422, P605**: two kit changes (videorc-ui#148). The picker's search field is named "Search Screen / window" and
+  says "Search screens and windows…" (`Select::search_placeholder`, the app passes `picker_copy(kind).search`), and
+  PowerSlider's readout is a text node (100% → 99% → 100% as Opacity moves). The slider already carried its value, min
+  and max; the tree dump just doesn't print numeric values.
+- **P1120**: the Look's moves are a radio group, "Your moves", with arrow keys (the kit's `ListRadioGroup`,
+  videorc-ui#147). **P395**: the talk-show host (`talk_show_host.rs`) hands the room's media and presentation to the
+  Show stage, Guests and the Library, as the Windows Show stage and cloud-watch proofs use.
+- **P1516**: with the installed app closed, `videorc://buddy` starts it on the Avatar page; the scheme's registry
+  command is the install's `Videorc.exe "%1"`. **P1522**: with the debug-only `VIDEORC_DEBUG_WINDOWS_RELEASE` set
+  to a Windows 10 build, the native "Windows 11 required" box shows with one "Quit", which exits. **P1523**:
+  `smoke:gpui-app-crash-survival` passes on Windows in panic mode.
+- **Still open on Windows**: P141 (the GPUI app has no "Closing preview…" or "Preview is recovering"), P089, P261,
+  P634, P1247 and P1275.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,489 | 1,430 | 1,417 |
+| Controls (P lines) | 1,534 | 1,489 | 1,427 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -1594,7 +1628,7 @@ The page keys come from `assignPageKeys` (shared/sidebar-pages.ts:129). Fixed ke
 | P014 | Row "Sounds" (⇧⌘S) | Opens Sounds page | `shared/sidebar-pages.ts:112` | [x] | [x] | [x] |
 | P015 | Row "Library" (⌘0) | Opens Library; sits in the bottom block | `shared/sidebar-pages.ts:113` | [x] | [x] | [x] |
 | P016 | Row "Settings" (⌘,) | Opens Settings; bottom block | `shared/sidebar-pages.ts:114` | [x] | [x] | [x] |
-| P017 | Row shortcut chips | Key chips appear on rows while ⌘/Ctrl is held | `renderer/components/sidebar.tsx:298` | [x] | [ ] | [x] |
+| P017 | Row shortcut chips | Key chips appear on rows while ⌘/Ctrl is held | `renderer/components/sidebar.tsx:298` | [x] | [x] | [x] |
 | P018 | Page-key routing | Main catches page chords in every window, forwards `shortcut:navigate` | `main/index.ts:3141` | [x] | [x] | [x] |
 | P019 | Sidebar "Search" icon button (⌘K) | Opens command palette | `renderer/components/sidebar.tsx:344` | [x] | [x] | [x] |
 | P020 | Traffic-light gutter (88 px) | Header leaves room for the window buttons *(macOS only (window-frame.tsx:42))* | `renderer/components/window-frame.tsx:36` | [x] | n/a | n/a |
@@ -1736,7 +1770,7 @@ until the runtime, visual and accessibility checks above can run.
 | P118 | "Open Health" (preview alert) | Opens Health page | `renderer/components/tabs/studio-tab.tsx:449` | [x] | [x] | [x] |
 | P119 | Blocked jump "Open Destinations" | Go Live blocked: entitlement or destination not set up | `renderer/components/tabs/studio-tab.tsx:516` | [x] | [x] | [x] |
 | P120 | Blocked jump "Open Health" | Recorder (ffmpeg) unavailable blocks Record | `renderer/components/tabs/studio-tab.tsx:506` | [x] | [x] | [x] |
-| P121 | Loading skeletons | Scenes, Chat, Audio placeholders while chunks load | `renderer/components/tabs/studio-tab.tsx:352` | [x] | [ ] | [x] |
+| P121 | Loading skeletons | Scenes, Chat, Audio placeholders while chunks load | `renderer/components/tabs/studio-tab.tsx:352` | [x] | [x] | [x] |
 | P122 | Show stage swap | Show stage replaces Preview while talk-show room is open | `renderer/components/tabs/studio-tab.tsx:402` | [x] | [x] | [x] |
 | P123 | Talk-show outputs on transport | Room open: Record/Go Live drive cloud recording/live | `renderer/components/tabs/studio-tab.tsx:278` | [x] | [x] | [x] |
 
@@ -1944,13 +1978,13 @@ until the runtime, visual and accessibility checks above can run.
 | P284 | Scene switch status line | Slow switch: what it waits for | `renderer/components/scene/scene-switch-status.tsx:32` | [x] | [x] | [x] |
 | P285 | Gallery reason + "Open Sources" | Why some scenes can't go on | `renderer/components/scene-presets.tsx:248` | [x] | [x] | [x] |
 | P286 | Scene still pictures | Card thumbnails show screen still *(macOS only; not while recording/live)* | `renderer/components/scene-presets.tsx:67` | [x] | n/a | n/a |
-| P287 | Loading fallback | "Scenes" skeleton | `renderer/components/studio/scenes-gallery.tsx:53` | [x] | [ ] | [x] |
+| P287 | Loading fallback | "Scenes" skeleton | `renderer/components/studio/scenes-gallery.tsx:53` | [x] | [x] | [x] |
 
 ### Scene card (scene-card.tsx)
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P288 | Thumbnail (layout diagram + still/glyph) | Layout geometry; never live program | `renderer/components/studio/scenes-gallery.tsx:174` | [x] | [ ] | [x] |
+| P288 | Thumbnail (layout diagram + still/glyph) | Layout geometry; never live program | `renderer/components/studio/scenes-gallery.tsx:174` | [x] | [x] | [x] |
 | P289 | Name row + check | Name truncates; check marks on-stream scene | `renderer/components/studio/scene-card.tsx:160` | [x] | [x] | [x] |
 | P290 | Meta line + key chips | What it shows / reason / "Applying…"; shortcut keys | `renderer/components/studio/scene-card.tsx:191` | [x] | [x] | [x] |
 | P291 | Key conflict text | Shows conflict instead of key | `renderer/components/scene/scene-shortcut-keys.tsx:35` | [x] | [x] | [x] |
@@ -2096,7 +2130,7 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P395 | Room controller (no UI) | Runs room, hands value to cloud context | `renderer/components/studio/talk-show-room-host.tsx:31` | [x] | [ ] | [x] |
+| P395 | Room controller (no UI) | Runs room, hands value to cloud context | `renderer/components/studio/talk-show-room-host.tsx:31` | [x] | [x] | [x] |
 | P396 | Join request chime | Local chime when someone asks to join | `renderer/components/studio/talk-show-room-host.tsx:41` | [x] | [x] | [x] |
 | P397 | Cloud recording watch | Reports stopped cloud recording to Library | `renderer/components/studio/talk-show-room-host.tsx:47` | [x] | [x] | [x] |
 | P398 | Scripted room hook | Smoke-test scripted room *(dev builds only)* | `renderer/components/studio/talk-show-room-host.tsx:55` | dev | dev | dev |
@@ -2138,7 +2172,7 @@ until the runtime, visual and accessibility checks above can run.
 | P419 | Camera format shortfall alert | Camera can't meet requested rate | `renderer/components/sources/video-sources.tsx:207` | [x] | [x] | [x] |
 | P420 | Camera facts line | Camera format facts | `renderer/components/sources/video-sources.tsx:211` | [x] | [x] | [x] |
 | P421 | "Low-light compensation" switch | Brightens picture; may halve fps *(Windows only (crates/videorc-backend/src/camera_low_light.rs:564))* | `renderer/components/sources/video-sources.tsx:214` | n/a | [x] | n/a |
-| P422 | Picker search / finding text | "Search …", "Finding screens and windows…" etc. | `renderer/lib/source-select-state.ts:52` | [x] | [ ] | [x] |
+| P422 | Picker search / finding text | "Search …", "Finding screens and windows…" etc. | `renderer/lib/source-select-state.ts:52` | [x] | [x] | [x] |
 
 ### Source item shell (source-item.tsx)
 
@@ -2191,9 +2225,9 @@ until the runtime, visual and accessibility checks above can run.
 | P455 | Scenes line (description) | Says "Each scene shows its own screen. ⌃⌥1 to ⌃⌥9 switch them…" | `renderer/components/scene/scene-entries.tsx:51-69` | [x] | [x] | [x] |
 | P456 | Scene library error line | Shows a status message when the library fails | `renderer/components/scene/scene-list.tsx:92-96` | [x] | [x] | [x] |
 | P457 | Scene row (name button) | Click puts the scene on stream, or opens Resolve if sources are missing | `renderer/components/scene/scene-list.tsx:186-194; scene-dialogs.tsx:168-171` | [x] | [x] | [x] |
-| P458 | Row thumbnail | Small layout picture with the screen still | `renderer/components/scene/scene-list.tsx:220-249` | [x] | [ ] | [x] |
+| P458 | Row thumbnail | Small layout picture with the screen still | `renderer/components/scene/scene-list.tsx:220-249` | [x] | [x] | [x] |
 | P459 | Row meta text | "Applying…", why it's blocked, "Resolve sources", or what it shows | `renderer/components/scene/scene-entries.tsx:157-165` | [x] | [x] | [x] |
-| P460 | "Follows" badge | Shown when the scene follows its app | `renderer/components/scene/scene-list.tsx:201` | [x] | [ ] | [x] |
+| P460 | "Follows" badge | Shown when the scene follows its app *(Windows: n/a, Follows needs an app scene, and app scenes exist only on macOS (P297))* | `renderer/components/scene/scene-list.tsx:201` | [x] | n/a | [x] |
 | P461 | Shortcut key chips | Show the position key and custom key, or a conflict reason | `renderer/components/scene/scene-shortcut-keys.tsx:10-45` | [x] | [x] | [x] |
 | P462 | On-stream check ("On stream") | Marks the scene that is live | `renderer/components/scene/scene-list.tsx:203` | [x] | [x] | [x] |
 | P463 | Disabled-row tooltip | Explains why a scene can't go on (e.g. app not open) | `renderer/components/scene/scene-list.tsx:185` | [x] | [x] | [x] |
@@ -2383,7 +2417,7 @@ until the runtime, visual and accessibility checks above can run.
 | P602 | "Place" / "Place on the vertical stream": "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right", "Full frame" | Snap the banner | `renderer/components/scene/banner-inspector.tsx:344-360; renderer/lib/banner-place.ts:48-56` | [x] | [x] | [x] |
 | P603 | Size advice lines and warning | Says whether the image is sharp at this size | `renderer/components/scene/banner-inspector.tsx:361-371` | [x] | [x] | [x] |
 | P604 | HTML overlay status line | Page loading, failed or blocked network *(stays open until the HTML banner page host ships (plan 260 D16, R3): the host is what reports a page's loading, failed or blocked state, and the GPUI app has none. Its stand-in is the Quiet note "HTML banners come in a later update." with "Your HTML banners are kept, but this app doesn't draw them yet." in the Scene inspector and on Images. Linux: deferred by R3, HTML banners come after the switch; GPUI has no page host yet. Windows: deferred by R3 too, for the same reason)* | `renderer/components/scene/banner-inspector.tsx:95-125, 372-385` | [ ] | deferred | deferred |
-| P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [ ] | [x] |
+| P605 | "Opacity" slider | Banner opacity; commits on release | `renderer/components/scene/banner-inspector.tsx:387-409` | [x] | [x] | [x] |
 | P606 | "Appears in": "Stream" / "Recording" switches | Which outputs show the banner | `renderer/components/scene/banner-inspector.tsx:410-432` | [x] | [x] | [x] |
 | P607 | "Order": "Bring to front" / "Send to back" | Drawing order, with an already-front/back reason | `renderer/components/scene/banner-inspector.tsx:433-448` | [x] | [x] | [x] |
 | P608 | "Timing" collapsible: "Hide after" (Off, 10 s, 30 s, 1 min, 5 min) | Auto-hide timer | `renderer/components/scene/banner-inspector.tsx:489-541; renderer/lib/banner-timing.ts:13` | [x] | [x] | [x] |
@@ -2529,7 +2563,7 @@ until the runtime, visual and accessibility checks above can run.
 | P695 | "Falling behind" badge + uplink line | Uplink overflowed; viewers skipped seconds | `renderer/components/streaming/destination-card.tsx:424,463` | [x] | [x] | [x] |
 | P696 | Quality tag badge | Names a per-destination quality override | `renderer/components/streaming/destination-card.tsx:429` | [x] | [x] | [x] |
 | P697 | "Enable {label}" switch | Turns destination on/off; held off by cap | `renderer/components/streaming/destination-card.tsx:439` | [x] | [x] | [x] |
-| P698 | Chevron | Shows expanded state | `renderer/components/streaming/destination-card.tsx:447` | [x] | [ ] | [x] |
+| P698 | Chevron | Shows expanded state | `renderer/components/streaming/destination-card.tsx:447` | [x] | [x] | [x] |
 | P699 | Status message / lock reason text | Runtime message or why switch is locked | `renderer/components/streaming/destination-card.tsx:460,467` | [x] | [x] | [x] |
 | P700 | "Stream quality" (with "Use default") | Per-destination quality override | `renderer/components/streaming/destination-card.tsx:472` | [x] | [x] | [x] |
 | P701 | "URL mode" ("Server + key" / "Full URL") | Custom RTMP entry mode | `renderer/components/streaming/destination-card.tsx:481` | [x] | [x] | [x] |
@@ -3142,7 +3176,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1105 | Preview error tooltip | Shows why the preview failed | `renderer/components/buddy-pet-preview.tsx:484` | [x] | [x] | [x] |
 | P1106 | "Play/Pause {name}" button | Pauses the moving preview | `renderer/components/buddy-avatar-section.tsx:289` | [x] | [x] | [x] |
 | P1107 | "Test" button (key T) | Opens the Test dialog | `renderer/components/buddy-avatar-section.tsx:301` | [x] | [x] | [x] |
-| P1108 | Key "I" in the Alive view | Imports moves | `renderer/components/buddy-avatar-section.tsx:212` | [x] | [ ] | [x] |
+| P1108 | Key "I" in the Alive view | Imports moves | `renderer/components/buddy-avatar-section.tsx:212` | [x] | [x] | [x] |
 | P1109 | Test dialog "Test {name}" | Previews each state without going live | `renderer/components/buddy-test-dialog.tsx:144` | [x] | [x] | [x] |
 | P1110 | Test "State" segmented control (Idle 1 / Talking 2 / Laughing 3 / Thinking 4) | Switches the preview state, by click or digit key | `renderer/components/buddy-test-dialog.tsx:218` | [x] | [x] | [x] |
 | P1111 | Test reaction buttons | Plays each of the pack's reactions | `renderer/components/buddy-test-dialog.tsx:252` | [x] | [x] | [x] |
@@ -3154,7 +3188,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1117 | Draft "Delete…" + confirm "Delete the new look?" ("Keep it" / "Delete look") | Throws the draft away | `renderer/components/buddy-look-section.tsx:196` | [x] | [x] | [x] |
 | P1118 | Still: "Make it Alive" | Opens the Alive creator from the idle picture | `renderer/components/buddy-look-section.tsx:227` | [x] | [x] | [x] |
 | P1119 | Alive: create gate alert / "Allow cloud AI" | Explains the creation lock or asks for cloud-AI consent | `renderer/components/buddy-avatar-section.tsx:467` | [x] | [x] | [x] |
-| P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [ ] | [x] |
+| P1120 | Alive: "Moves" radiogroup rows ("Wearing" marker, arrow keys) | Wears a move pack | `renderer/components/buddy-avatar-section.tsx:495` | [x] | [x] | [x] |
 | P1121 | Alive empty state "No moves yet…" | Shown when no packs exist | `renderer/components/buddy-avatar-section.tsx:484` | [x] | [x] | [x] |
 | P1122 | "Create" | Opens the Alive creator | `renderer/components/buddy-avatar-section.tsx:441` | [x] | [x] | [x] |
 | P1123 | "Import moves…" | Imports a page-pet folder | `renderer/components/buddy-avatar-section.tsx:453` | [x] | [x] | [x] |
@@ -3431,7 +3465,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1329 | Empty "No recordings yet" / "No recordings match" + clear button / loading | Empty states | `renderer/components/tabs/library-tab.tsx:635` | [x] | [x] | [x] |
 | P1330 | Grid header "Select all recordings in view" checkbox + Name/Scene/Duration/Size/File/Actions | Table header | `renderer/components/tabs/library-tab.tsx:676` | [x] | [x] | [x] |
 | P1331 | Row checkbox "Select {title}" | Selects one row | `renderer/components/tabs/library-tab.tsx:1011` | [x] | [x] | [x] |
-| P1332 | Row poster | Thumbnail, backfilled lazily | `renderer/components/session-poster.tsx:18` | [x] | [ ] | [x] |
+| P1332 | Row poster | Thumbnail, backfilled lazily | `renderer/components/session-poster.tsx:18` | [x] | [x] | [x] |
 | P1333 | Row badges: clean-cut chip, quality warning, role, "Noise cleaned", status | Row status info with tooltips | `renderer/components/tabs/library-tab.tsx:1030` | [x] | [x] | [x] |
 | P1334 | Row click / ⌘- or Shift-click / double-click plays | Selects rows; double-click opens the file externally | `renderer/components/tabs/library-tab.tsx:999` | [x] | [x] | [x] |
 | P1335 | Keys ↑/↓/Home/End (+Shift), Space, Esc, Enter rename, ⌘/Ctrl+Backspace or Delete delete, ⌘/Ctrl+A select all | Grid keyboard control | `renderer/lib/library-view.ts:299` | [x] | [x] | [x] |
@@ -3604,7 +3638,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1450 | YouTube consent "Connect YouTube to Videorc" ("Cancel" / "Continue to Google") | Policy acceptance before YouTube OAuth | `renderer/components/streaming/destination-card.tsx:858` | [x] | [x] | [x] |
 | P1451 | Lock alert ("Sign in" / "View Premium") | Shared gate alert with an unlock action | `renderer/components/lock-alert.tsx:22` | [x] | [x] | [x] |
 | P1452 | OBS import dialog | Import from OBS (opened from Settings → General) | `renderer/components/obs-import-dialog.tsx:46; renderer/components/settings/general-settings.tsx` | [x] | [x] | [x] |
-| P1453 | Native main-process dialogs | Windows 11 required; window stopped working; HTML banner pick *(see section 3b)* *(a roll-up of P1522, P1523 and P1524, which carry the per-platform cells. On macOS none of the three applies today: Windows 11 is Windows only (#2701), the renderer-crash dialog has no GPUI form (P1523: no renderer process, S4.M2), and the HTML banner pick waits for the page host (plan 260 D16, R3): Import HTML… is off with the reason "HTML banners come in a later update.", so its picker never opens. Linux: "The Videorc window stopped working" is n/a by design, GPUI: there is no renderer process to keep failing; its equivalents are crash survival, S4.M1: the backend outlives an app crash and the relaunch adopts it, and the crash notice, S4.M2, as P1523. The HTML banner pick is deferred by R3)* | `main/index.ts:10801; index.ts:2835; index.ts:17089` | [ ] | [ ] | deferred |
+| P1453 | Native main-process dialogs | Windows 11 required; window stopped working; HTML banner pick *(see section 3b)* *(a roll-up of P1522, P1523 and P1524, which carry the per-platform cells. On macOS none of the three applies today: Windows 11 is Windows only (#2701), the renderer-crash dialog has no GPUI form (P1523: no renderer process, S4.M2), and the HTML banner pick waits for the page host (plan 260 D16, R3): Import HTML… is off with the reason "HTML banners come in a later update.", so its picker never opens. Linux: "The Videorc window stopped working" is n/a by design, GPUI: there is no renderer process to keep failing; its equivalents are crash survival, S4.M1: the backend outlives an app crash and the relaunch adopts it, and the crash notice, S4.M2, as P1523. The HTML banner pick is deferred by R3. Windows: P1522 and P1523 pass, and P1524 is deferred by R3, so the roll-up is deferred)* | `main/index.ts:10801; index.ts:2835; index.ts:17089` | [ ] | deferred | deferred |
 
 
 ## First run
@@ -3613,15 +3647,15 @@ until the runtime, visual and accessibility checks above can run.
 
 | # | Control | What it does | Source | macOS | Windows | Linux |
 | --- | --- | --- | --- | :-: | :-: | :-: |
-| P1454 | Auto-show decision | Shown on a fresh install or to resume; never auto-shown on Linux *(macOS and Windows (first-run.ts:84))* | `renderer/lib/first-run.ts:84` | [x] | [ ] | n/a |
+| P1454 | Auto-show decision | Shown on a fresh install or to resume; never auto-shown on Linux *(macOS and Windows (first-run.ts:84))* | `renderer/lib/first-run.ts:84` | [x] | [x] | n/a |
 | P1455 | Step order: permissions, goal, look, sound, destinations | Linux skips Permissions; "Recordings" skips Destinations *(Permissions step not on Linux (first-run.ts:108))* | `renderer/lib/first-run.ts:7; first-run.ts:105` | [x] | [x] | [x] |
 | P1456 | Welcome backdrop | Moving liquid-chrome backdrop; still with reduced motion or no GPU acceleration | `renderer/components/first-run/welcome-backdrop.tsx:59` | [x] | [x] | [x] |
-| P1457 | Title band | Drag band on the traffic-light line *(Linux: n/a, Linux keeps the native title bar in both apps (window-glass.ts platformChrome), so there are no traffic lights and a drag region in a framed window drags nothing)* | `renderer/components/first-run/first-run-setup.tsx:187` | [x] | [ ] | n/a |
+| P1457 | Title band | Drag band on the traffic-light line *(Linux and Windows: n/a, both keep the native title bar in both apps (window-glass.ts platformChrome: on Windows only the Preview drops it), so there are no traffic lights and a drag region in a framed window drags nothing)* | `renderer/components/first-run/first-run-setup.tsx:187` | [x] | n/a | n/a |
 | P1458 | Step counter + live "Step X of Y, {title}" | Announces the step change | `renderer/components/first-run/setup-step-frame.tsx:89` | [x] | [x] | [x] |
 | P1459 | "Skip setup" | Leaves setup from any step | `renderer/components/first-run/setup-step-frame.tsx:134` | [x] | [x] | [x] |
 | P1460 | "Back" | Previous step | `renderer/components/first-run/setup-step-frame.tsx:161` | [x] | [x] | [x] |
 | P1461 | Primary "Continue" / "Open Studio" / "Done" (replay) | Next step, or leaves on the last one | `renderer/components/first-run/first-run-setup.tsx:111` | [x] | [x] | [x] |
-| P1462 | Placeholder | Solid window shown while the setup chunk loads | `renderer/components/app-shell.tsx:632` | [x] | [ ] | [x] |
+| P1462 | Placeholder | Solid window shown while the setup chunk loads | `renderer/components/app-shell.tsx:632` | [x] | [x] | [x] |
 | P1463 | Permissions "Welcome to Videorc" | App icon, OS description, privacy line *(Linux: n/a, setup has no Permissions step on Linux in either app, and a saved step moves on to the next one (first-run-setup.tsx:83; GPUI first_run/mod.rs:330, open_first_run))* | `renderer/components/first-run/permissions-step.tsx:89` | [x] | [x] | n/a |
 | P1464 | Rows "Screen Recording", "System audio", "Microphone", "Camera" | Status badge and tag ("Needed to record"/"Optional") per row *(none on Linux (system-access.ts:254); Screen Recording optional on Windows (system-access.ts:286))* | `renderer/lib/system-access.ts:282` | [x] | [x] | [x] |
 | P1465 | Row action "Allow…" / "Reopen Videorc" / "Open System Settings…" | OS prompt, relaunch, or OS settings pane *(macOS / Windows)* | `renderer/lib/system-access-view.ts:50` | [x] | [x] | n/a |
@@ -3721,14 +3755,14 @@ To fix before Phase 3 ticks these lines on macOS:
 | P1513 | Dock click / `activate` | Recreates the main window when none is open *(macOS)* | `main/index.ts:20201` | [x] | n/a | n/a |
 | P1514 | Close all windows | Quits the app *(Windows and Linux (macOS stays running))* | `main/index.ts:20208` | n/a | [x] | [x] |
 | P1515 | Close or quit while live | Holds the close and asks End livestream | `main/index.ts:3183` | [x] | [x] | [x] |
-| P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [x] | [ ] | [x] |
+| P1516 | `videorc://` protocol registration | Registers the scheme handler *(all; Linux AppImage writes its own .desktop entry (main/linux-desktop-entry.ts:1))* | `main/index.ts:10811` | [x] | [x] | [x] |
 | P1517 | `videorc://oauth/callback` | Provider OAuth callback (YouTube/Twitch/Kick/X) | `main/index.ts:11058` | [x] | [x] | [x] |
 | P1518 | `videorc://account/callback` | Videorc account sign-in callback | `main/index.ts:11065` | [x] | [x] | [x] |
 | P1519 | `videorc://buddy`, `videorc://buddy/library?alive=<id>` | Opens Sidekick/avatar library; `alive` uses it, then opens creator | `main/buddy-deep-link.ts:20; main/index.ts:11043` | [x] | [x] | [x] |
 | P1520 | `open-url` handler | Receives deep links (queued until ready) *(macOS)* | `main/index.ts:18259` | [x] | n/a | n/a |
 | P1521 | Single instance lock | A second launch quits; first focuses main and takes the URL from argv | `main/index.ts:18227` | [x] | [x] | [x] |
-| P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [ ] | n/a |
-| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [ ] | [x] |
+| P1522 | "Windows 11 required" dialog ("Quit") | Blocks Windows builds below 22000 *(Windows only)* | `main/index.ts:10785` | n/a | [x] | n/a |
+| P1523 | "The Videorc window stopped working" ("Reload" / "Quit Videorc") | Shown after repeated renderer crashes *(GPUI form: S4.M2 crash notice (no renderer process); see the note below the table)* | `main/index.ts:2835` | n/a | [x] | [x] |
 | P1524 | "Import an HTML banner" question | Asks folder or single file *(Windows and Linux (htmlOverlayPickNeedsChoice))* *(Linux: deferred by R3, HTML-banner installs stay on Electron. Windows: deferred by R3 too, the GPUI app has no page host and its Import HTML… is off)* | `main/index.ts:17089` | n/a | deferred | deferred |
 | P1525 | Linux password store | Forces libsecret on desktops Chromium doesn't recognize *(Linux only)* | `main/linux-password-store.ts:1` | n/a | n/a | [x] |
 

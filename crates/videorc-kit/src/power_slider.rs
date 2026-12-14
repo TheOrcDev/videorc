@@ -255,7 +255,13 @@ impl RenderOnce for PowerSlider {
                 .line_height(px(20.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(hsla(t.foreground))
-                .child(format_value(value, step, decimals, &suffix, bipolar))
+                // A text node (P605): Electron's readout is a span a screen
+                // reader reads; GPUI's bare string has no node. Its id is the
+                // slider's, as the words change with the value.
+                .child(static_text_with_id(
+                    SharedString::from(format!("{id}/value")),
+                    format_value(value, step, decimals, &suffix, bipolar),
+                ))
                 .into_any_element()
         });
         let reset_button = (can_reset).then(|| {

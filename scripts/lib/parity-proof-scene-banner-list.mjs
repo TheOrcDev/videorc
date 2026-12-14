@@ -29,8 +29,12 @@ export const SCENARIOS = [
     steps: [
       { click: { name: 'Select banner-lower-third' }, wait: 900 },
       { cmd: ['ui-focus', { label: 'Opacity', role: 'slider' }], wait: 300 },
+      { check: { has: [{ role: 'label', label: '100%' }], timeoutMs: 3000 } },
       { key: 'ArrowLeft', wait: 700 },
-      { key: 'ArrowRight', wait: 700 }
+      // The readout is a text node, so a screen reader hears the value move with the slider.
+      { check: { has: [{ role: 'label', label: '99%' }], timeoutMs: 3000 } },
+      { key: 'ArrowRight', wait: 700 },
+      { check: { has: [{ role: 'label', label: '100%' }], timeoutMs: 3000 } }
     ],
     close: [{ key: 'Escape', wait: 300 }]
   }
@@ -58,5 +62,6 @@ export const ROWS = [
   control('P596', 'A banner row by name', ['sbl-list'], '^banner-lower-third$', 'button'),
   text('P596', 'Its "Showing"', ['sbl-list'], '^Showing$'),
   text('P596', 'Pressed, the banner is selected', ['sbl-list'], '^banner-logo$', 'heading'),
-  control('P605', '"Opacity"', ['sbl-opacity'], '^Opacity$', 'slider')
+  control('P605', '"Opacity"', ['sbl-opacity'], '^Opacity$', 'slider'),
+  text('P605', 'Its readout "100%"', ['sbl-opacity'], '^100%$', 'label')
 ]

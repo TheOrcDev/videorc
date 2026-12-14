@@ -10,7 +10,9 @@
 // Fake data only, answered by the backend proxy (`--mitm`): the account, Premium and the web's allowances, the moves
 // list, the persona's source and worn pack, and a new look's draft or job. Nothing is drawn, created, kept, deleted,
 // removed or imported: the consent dialog, Delete… and Remove are cancelled, Redo, Use as my avatar, Create and the
-// draft's Cancel are never pressed, and neither is Import moves… or its key I (a folder picker). No reaction is
+// draft's Cancel are never pressed, and neither is Import moves…. Its key I is pressed on Windows only (`av-key-i`):
+// the folder picker it opens is found by UI Automation and closed (its window's Close, never a typed key), so
+// no folder is chosen. No reaction is
 // pressed: the Test dialog only changes its state with the digit key 2, and the preview is never clicked. Still and
 // Alive are pressed and pressed back; the proof profile wears its built-in moves again after each.
 
@@ -36,6 +38,61 @@ const TO_STILL = click('Still', 'radio-button', 1500)
 const BACK_TO_ALIVE = [...DOWN, opt('Alive', 'radio-button', 1500)]
 
 // A signed-in Premium account; cloud AI and the web's avatar and moves allowances.
+// Key I's folder picker on Windows: a Videorc-owned `#32770` dialog whose OK button reads "Import moves" (the prompt),
+// found by UI Automation and closed (its window's Close, which is Cancel). It throws when no such dialog shows.
+const CANCEL_IMPORT_PICKER = `
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [Windows.Automation.AutomationElement]
+$root = $A::RootElement
+$ids = @(Get-Process -Name Videorc -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$deadline = (Get-Date).AddSeconds(10)
+$dialog = $null
+while (-not $dialog -and (Get-Date) -lt $deadline) {
+  $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants,
+    (New-Object Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')))
+  foreach ($window in $all) { if ($ids -contains $window.Current.ProcessId) { $dialog = $window; break } }
+  if (-not $dialog) { Start-Sleep -Milliseconds 250 }
+}
+if (-not $dialog) {
+  $seen = ($root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
+    Where-Object { $ids -contains $_.Current.ProcessId } | ForEach-Object { "$($_.Current.ClassName)/$($_.Current.Name)" }) -join '; '
+  throw "no folder picker; Videorc windows: $seen"
+}
+$byId = { param($id) $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,
+  (New-Object Windows.Automation.PropertyCondition($A::AutomationIdProperty, $id))) }
+$ok = & $byId '1'
+"ok=$($ok.Current.Name)"
+# Closing the dialog is its Cancel.
+$dialog.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+`
+const KEY_I_PICKER = {
+  run: async ({ command, sleep }) => {
+    const { execFileSync } = await import('node:child_process')
+    // While the picker is open the button says it is importing.
+    const importing = await command('ui-find', { label: 'Importing…' }).catch(() => null)
+    let answer
+    try {
+      answer = execFileSync(
+        'pwsh',
+        ['-NoProfile', '-NonInteractive', '-Command', CANCEL_IMPORT_PICKER],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe']
+        }
+      )
+    } catch (error) {
+      throw new Error(
+        `the picker: ${String(error.stderr ?? error.message)
+          .replace(/\x1b\[[0-9;]*m/g, '')
+          .trim()}`
+      )
+    }
+    if (!/ok=Import moves/.test(answer)) throw new Error(`the picker's OK button: ${answer.trim()}`)
+    if (!importing) throw new Error('"Importing…" was not shown while the picker was open')
+    await sleep(1200)
+  }
+}
+
 const SIGNED_IN = {
   'account.get': ok({ status: 'signed-in' }),
   'entitlements.get': {
@@ -109,6 +166,15 @@ export const SCENARIOS = [
     [ESC, ...DOWN, opt(`Play ${NAME}`, 'button', 600)],
     []
   ),
+  // P1108: key I opens the moves folder picker (Windows only: its dialog is found and cancelled).
+  {
+    ...scenario(
+      'av-key-i',
+      [...DOWN, click(`Pause ${NAME}`, 'button', 600), { key: 'i', wait: 1500 }, KEY_I_PICKER],
+      [...DOWN, opt(`Play ${NAME}`, 'button', 600)]
+    ),
+    platforms: ['win32']
+  },
   // P1109-P1112: the Test dialog; the digit key 2 picks Talking.
   scenario('av-test', [...DOWN, click('Test', 'button', 1500), { key: '2', wait: 800 }], [ESC], []),
   // P1113: Still, the current look's four poses.
@@ -281,6 +347,16 @@ export const ROWS = [
   control('P1106', `"Pause ${NAME}"`, ALIVE, `^Pause ${NAME}$`, 'button'),
   control('P1107', '"Test"', ALIVE, '^Test$', 'button'),
   text('P1107', 'Key T opens Test', ['av-key-t'], `^Test ${NAME}$`),
+  control(
+    'P1108',
+    'Key I opened the picker; cancelled, nothing imports',
+    ['av-key-i'],
+    '^Import moves…$',
+    'button',
+    {
+      platforms: ['win32']
+    }
+  ),
   text('P1109', `Dialog "Test ${NAME}"`, TEST, `^Test ${NAME}$`),
   text('P1110', '"State"', TEST, '^State$', 'radio-group'),
   control('P1110', '"Idle 1"', TEST, '^Idle 1$', 'radio-button'),
