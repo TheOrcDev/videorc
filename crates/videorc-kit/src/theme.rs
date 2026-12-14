@@ -310,17 +310,20 @@ pub fn is_dark(theme: &Theme) -> bool {
 /// or less where the text on it would read worse than WCAG's 4.5:1 (a user
 /// can edit a contrast theme's colours: a grey `WindowText` under a white
 /// `Highlight`). Its text is `WindowText`, or `ButtonText` on a pressed
-/// metal (`chrome_press`). A palette whose own `Window` misses 4.5:1 keeps
-/// what `Window` gives; with no wash that reads, the plate is `Window`.
+/// metal (`chrome_press`). Each ink is held to its own goal: 4.5:1, or what
+/// it reads on `Window` where an edited palette gives it less there, so one
+/// ink's low contrast never lets the other's fall. With no wash that keeps
+/// both, the plate is `Window`.
 fn wash(c: &SystemColors) -> Color {
-    let reads = |plate: Color| {
-        contrast_ratio(plate, c.window_text).min(contrast_ratio(plate, c.button_text))
-    };
-    let goal = reads(c.window).min(4.5);
+    let inks =
+        [c.window_text, c.button_text].map(|ink| (ink, contrast_ratio(c.window, ink).min(4.5)));
     [1.0 / 3.0, 1.0 / 4.0, 1.0 / 6.0, 1.0 / 8.0, 1.0 / 12.0]
         .into_iter()
         .map(|amount| mix(c.window, c.highlight, amount))
-        .find(|&plate| reads(plate) >= goal)
+        .find(|&plate| {
+            inks.iter()
+                .all(|&(ink, goal)| contrast_ratio(plate, ink) >= goal)
+        })
         .unwrap_or(c.window)
 }
 
@@ -653,6 +656,13 @@ mod tests {
         button_face: 0x000000ff,
         button_text: 0x959595ff,
     };
+    /// The same with black `ButtonText` on a white `ButtonFace`: its inks
+    /// differ, and `ButtonText` reads 1:1 on `Window`.
+    const GREY_ON_BLACK_BLACK_BUTTONS: SystemColors = SystemColors {
+        button_face: 0xffffffff,
+        button_text: 0x000000ff,
+        ..GREY_ON_BLACK
+    };
     /// Another: navy `Highlight` with white `HighlightText` on black.
     const NAVY_SELECTION: SystemColors = SystemColors {
         window: 0x000000ff,
@@ -678,6 +688,12 @@ mod tests {
         let t = forced_theme(&GREY_ON_BLACK);
         assert!(contrast(t.chrome_row_live_top, t.foreground) >= 4.5);
         assert!(contrast(t.chrome_press, t.secondary_foreground) >= 4.5);
+        assert_ne!(t.accent, t.background, "still told from the window");
+        // Each ink to its own goal: `ButtonText` reading 1:1 on `Window`
+        // does not let the rows' `WindowText` fall under 4.5:1.
+        let t = forced_theme(&GREY_ON_BLACK_BLACK_BUTTONS);
+        assert!(contrast(t.chrome_row_live_top, t.foreground) >= 4.5);
+        assert!(contrast(t.accent, t.accent_foreground) >= 4.5);
         assert_ne!(t.accent, t.background, "still told from the window");
     }
 
