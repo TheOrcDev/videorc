@@ -18,7 +18,7 @@
 // are the owner's release steps and are not run here.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -79,7 +79,11 @@ async function main() {
   const appPath = path.resolve(
     options.app ?? path.join(root, 'target/gpui-package/macos/Videorc.app')
   )
-  const layout = gpuiLayoutProblems(appPath, { exists: existsSync })
+  const layout = gpuiLayoutProblems(appPath, {
+    exists: existsSync,
+    lstat: lstatSync,
+    readlink: readlinkSync
+  })
   if (layout.length > 0) throw new Error(`not a GPUI Videorc.app:\n- ${layout.join('\n- ')}`)
 
   const identity = signingIdentity(options.identity)

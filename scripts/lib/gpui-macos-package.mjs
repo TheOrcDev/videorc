@@ -19,6 +19,7 @@ import { orderNestedCodePaths } from './camera-extension-packaging.mjs'
 import {
   BACKEND,
   BRIDGE,
+  BRIDGE_COMPAT_LINK,
   BUNDLE_ID,
   EXECUTABLE,
   URL_SCHEME,
@@ -68,8 +69,29 @@ export function gpuiCodeTargets(appPath, { exists }) {
   return targets
 }
 
-/** Missing required files, in words. `exists` is injected. */
-export function gpuiLayoutProblems(appPath, { exists }) {
+function safeLstat(lstat, file) {
+  try {
+    return lstat(file)
+  } catch {
+    return null
+  }
+}
+
+function safeReadlink(readlink, file) {
+  try {
+    return readlink(file)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Missing required files or broken bridge compatibility link, in words.
+ * `exists`, `lstat`, and `readlink` are injected. When `release` is true,
+ * `Contents/MacOS/videorc-mcp` (and its `Contents/Resources/videorc-mcp`
+ * compatibility symlink for Electron-era MCP configs, plan 262) are required.
+ */
+export function gpuiLayoutProblems(appPath, { exists, lstat, readlink, release = false }) {
   const contents = path.join(appPath, 'Contents')
   const problems = []
   for (const [relative, what] of [
@@ -84,6 +106,45 @@ export function gpuiLayoutProblems(appPath, { exists }) {
     if (!exists(path.join(contents, relative)))
       problems.push(`${what} is missing (Contents/${relative}).`)
   }
+
+  const macosBridge = path.join(contents, ...BRIDGE_COMPAT_LINK.whenPresent.split('/'))
+  const compatBridge = path.join(contents, ...BRIDGE_COMPAT_LINK.at.split('/'))
+  const hasBridge = exists(macosBridge)
+  if (release && !hasBridge) {
+    problems.push(
+      `${BRIDGE} is missing (Contents/${BRIDGE_COMPAT_LINK.whenPresent}): release bundles must ship it.`
+    )
+  }
+  const compatStat = lstat ? safeLstat(lstat, compatBridge) : null
+  if (hasBridge) {
+    if (lstat) {
+      if (!compatStat) {
+        problems.push(
+          `the Electron-era MCP bridge link is missing (Contents/${BRIDGE_COMPAT_LINK.at} -> ${BRIDGE_COMPAT_LINK.target}).`
+        )
+      } else if (!compatStat.isSymbolicLink()) {
+        problems.push(
+          `Contents/${BRIDGE_COMPAT_LINK.at} must be a relative symlink to ${BRIDGE_COMPAT_LINK.target}.`
+        )
+      } else if (readlink) {
+        const target = safeReadlink(readlink, compatBridge)
+        if (target !== BRIDGE_COMPAT_LINK.target) {
+          problems.push(
+            `Contents/${BRIDGE_COMPAT_LINK.at} points to ${JSON.stringify(target)}, expected ${JSON.stringify(BRIDGE_COMPAT_LINK.target)}.`
+          )
+        }
+      }
+    } else if (!exists(compatBridge)) {
+      problems.push(
+        `the Electron-era MCP bridge link is missing (Contents/${BRIDGE_COMPAT_LINK.at} -> ${BRIDGE_COMPAT_LINK.target}).`
+      )
+    }
+  } else if (compatStat) {
+    problems.push(
+      `Contents/${BRIDGE_COMPAT_LINK.at} is present without Contents/${BRIDGE_COMPAT_LINK.whenPresent} (dangling link or stray file).`
+    )
+  }
+
   return problems
 }
 

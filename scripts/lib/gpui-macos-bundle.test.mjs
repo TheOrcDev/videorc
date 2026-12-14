@@ -1,19 +1,24 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  BRIDGE_COMPAT_LINK,
   BUNDLE_ID,
   URL_SCHEME,
   USAGE_DESCRIPTIONS,
   bundleCopies,
+  bundleSymlinks,
+  createBundleSymlinks,
   infoPlistValues,
   isBundleVersion,
   matchesFilter,
   plistXml
 } from './gpui-macos-bundle.mjs'
+import { symlinkSkipReason } from './test-symlink-support.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -161,3 +166,51 @@ test('the bundled names match the app core', () => {
   assert.ok(copy, `LIBSRT_IN_RESOURCES (${libsrt[1]}) is not in the bundle`)
   assert.ok(matchesFilter(libsrt[1].split('/').slice(1).join('/'), copy.files))
 })
+
+test('the MCP bridge compat link matches Electron Resources path', () => {
+  const builder = fs.readFileSync(path.join(root, 'apps/desktop/electron-builder.yml'), 'utf8')
+  const agentBridge = fs.readFileSync(
+    path.join(root, 'apps/desktop/src/main/agent-bridge.ts'),
+    'utf8'
+  )
+  const fileMatch = agentBridge.match(/export const AGENT_BRIDGE_FILE = '([^']+)'/)
+  assert.ok(fileMatch, 'AGENT_BRIDGE_FILE')
+  assert.ok(
+    builder.includes(`to: ${fileMatch[1]}`),
+    'electron-builder ships videorc-mcp in Resources'
+  )
+  assert.deepEqual(bundleSymlinks(), [BRIDGE_COMPAT_LINK])
+  assert.equal(BRIDGE_COMPAT_LINK.at, `Resources/${fileMatch[1]}`)
+  assert.equal(BRIDGE_COMPAT_LINK.target, `../MacOS/${fileMatch[1]}`)
+  assert.equal(BRIDGE_COMPAT_LINK.whenPresent, `MacOS/${fileMatch[1]}`)
+})
+
+test(
+  'createBundleSymlinks links Resources/videorc-mcp to ../MacOS/videorc-mcp only when bundled',
+  { skip: symlinkSkipReason() },
+  () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'videorc-gpui-bundle-link-'))
+    try {
+      const contents = path.join(dir, 'Videorc.app', 'Contents')
+      fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true })
+      fs.mkdirSync(path.join(contents, 'Resources'), { recursive: true })
+
+      // Without Contents/MacOS/videorc-mcp, never leave a dangling link behind.
+      assert.deepEqual(createBundleSymlinks(contents), [])
+      assert.throws(() => fs.lstatSync(path.join(contents, 'Resources', 'videorc-mcp')))
+
+      // With Contents/MacOS/videorc-mcp present, the relative link resolves to it.
+      const macosBridge = path.join(contents, 'MacOS', 'videorc-mcp')
+      const compatLink = path.join(contents, 'Resources', 'videorc-mcp')
+      fs.writeFileSync(macosBridge, 'bridge-bytes')
+      // A stale file at the destination is replaced cleanly.
+      fs.writeFileSync(compatLink, 'stale')
+      assert.deepEqual(createBundleSymlinks(contents), [BRIDGE_COMPAT_LINK])
+      assert.ok(fs.lstatSync(compatLink).isSymbolicLink())
+      assert.equal(fs.readlinkSync(compatLink), '../MacOS/videorc-mcp')
+      assert.equal(fs.readFileSync(compatLink, 'utf8'), 'bridge-bytes')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)

@@ -8,14 +8,17 @@
 // - Contents/Resources: electron-builder's `extraResources` under the same
 //   names (`apps/desktop/electron-builder.yml`), which
 //   `videorc_app_core::bundled::packaged_resources_dir` recognises by
-//   `background-assets/bundled`, and the bundled FFmpeg the backend is
-//   pointed at (`VIDEORC_BUNDLED_FFMPEG_PATH`).
+//   `background-assets/bundled`, the bundled FFmpeg the backend is pointed at
+//   (`VIDEORC_BUNDLED_FFMPEG_PATH`), and a relative symlink
+//   `videorc-mcp -> ../MacOS/videorc-mcp` so Electron-era MCP configs keep
+//   working across the in-place Mac swap (plan 262).
 // - Info.plist: Electron's keys for the same bundle id, without Electron's own
 //   (the asar integrity, its principal class and nib, its malloc setting).
 //
 // Signing is not here: the owner's lane signs, notarises and publishes. The
 // entitlements a signed build gets are `apps/videorc/packaging/macos/`.
 
+import fs from 'node:fs'
 import path from 'node:path'
 
 export const APP_NAME = 'Videorc'
@@ -204,6 +207,47 @@ export function bundleCopies({ root, binaries, bridge, ffmpeg }) {
       required: false
     }
   ]
+}
+
+/**
+ * Plan 262: Electron shipped `videorc-mcp` at `Contents/Resources/videorc-mcp`
+ * and wrote that path into Claude Desktop, Cursor, Codex, VS Code and Claude
+ * Code configs (`apps/desktop/src/main/agent-bridge.ts`). GPUI keeps the Mach-O
+ * beside the backend at `Contents/MacOS/videorc-mcp`; this relative symlink
+ * keeps every Electron-era MCP config working across the in-place Mac swap
+ * without duplicating the binary or rewriting third-party configs.
+ */
+export const BRIDGE_COMPAT_LINK = {
+  at: `Resources/${BRIDGE}`,
+  target: `../MacOS/${BRIDGE}`,
+  whenPresent: `MacOS/${BRIDGE}`
+}
+
+/**
+ * Relative symlinks placed inside `Contents/` after copies. Each entry is only
+ * created when `whenPresent` was actually bundled (never a dangling symlink,
+ * which `codesign` rejects).
+ */
+export function bundleSymlinks() {
+  return [BRIDGE_COMPAT_LINK]
+}
+
+/**
+ * Creates `bundleSymlinks()` inside `contentsDir` for every entry whose
+ * `whenPresent` target exists. Pure filesystem operations are injectable.
+ */
+export function createBundleSymlinks(contentsDir, links = bundleSymlinks(), fsOps = fs) {
+  const created = []
+  for (const link of links) {
+    const targetPresent = path.join(contentsDir, ...link.whenPresent.split('/'))
+    if (!fsOps.existsSync(targetPresent)) continue
+    const linkPath = path.join(contentsDir, ...link.at.split('/'))
+    fsOps.mkdirSync(path.dirname(linkPath), { recursive: true })
+    fsOps.rmSync(linkPath, { force: true })
+    fsOps.symlinkSync(link.target, linkPath)
+    created.push(link)
+  }
+  return created
 }
 
 /**
