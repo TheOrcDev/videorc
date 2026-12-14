@@ -755,12 +755,15 @@ async function uiRun({ args, runDir, results }) {
       const t0 = performance.now()
       await session.rpc('scene.layout.apply_preview', {
         sources: source.sources,
-        // The camera moves corner each time (a camera-only scene has none, so
-        // the fixture's scene is screen + camera with no screen behind it).
-        layout: benchLayout(
-          corners[i % corners.length],
-          source.kind === 'fixture-camera' ? 'screen-camera' : 'screen-only'
-        ),
+        // The fixture's scene is camera-only (no screen exists in a smoke
+        // run): its size and corner move instead.
+        layout: {
+          ...benchLayout(
+            corners[i % corners.length],
+            source.kind === 'fixture-camera' ? 'camera-only' : 'screen-only'
+          ),
+          cameraSize: ['small', 'medium', 'large'][i % 3]
+        },
         video: BENCH_VIDEO
       })
       const ack = performance.now() - t0

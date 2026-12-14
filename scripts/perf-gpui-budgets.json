@@ -1,0 +1,24 @@
+{
+  "$comment": {
+    "stat": "median",
+    "max": 0,
+    "note": "Plan 261 regression budgets for `pnpm perf:gpui:gate` (release build, quiet Mac, load under 10). Each is today's baseline (main f9d27e27c, 2026-12-14) plus about 25 % headroom for run-to-run noise. A slice that lands a win lowers its metric's budget in the same PR, so the gain stays. Never raise a budget without the owner."
+  },
+  "launchBackendConnectedMs": { "stat": "median", "max": 650, "unit": "ms" },
+  "launchWindowMs": { "stat": "median", "max": 550, "unit": "ms" },
+  "launchFirstFrameMs": { "stat": "median", "max": 2700, "unit": "ms" },
+  "launchInteractiveMs": { "stat": "median", "max": 1050, "unit": "ms" },
+  "idleCpuPct": { "stat": "median", "max": 6.7, "unit": "%" },
+  "idleAppCpuPct": { "stat": "median", "max": 3.6, "unit": "%" },
+  "idleRedrawsPerSecond": { "stat": "median", "max": 0.5, "unit": "/s" },
+  "idleEventsPerSecond": { "stat": "median", "max": 42, "unit": "/s" },
+  "memoryAppMb": { "stat": "median", "max": 225, "unit": "MB" },
+  "recordCpuPct": { "stat": "median", "max": 23, "unit": "%" },
+  "recordAppCpuPct": { "stat": "median", "max": 13.7, "unit": "%" },
+  "recordRedrawsPerSecond": { "stat": "median", "max": 14.6, "unit": "/s" },
+  "stopToFileMs": { "stat": "median", "max": 400, "unit": "ms" },
+  "liveCpuPct": { "stat": "median", "max": 24.5, "unit": "%" },
+  "pageSwitchMs": { "stat": "p95", "max": 55, "unit": "ms" },
+  "frameBuildP95Ms": { "stat": "p95", "max": 13.5, "unit": "ms" },
+  "libraryScrollFrameP95Ms": { "stat": "median", "max": 18.5, "unit": "ms" }
+}
