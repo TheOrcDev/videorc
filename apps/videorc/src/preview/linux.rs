@@ -603,13 +603,15 @@ impl Preview {
             self.apply_windows_visibility();
             return;
         }
-        // A failure or a permission wait in the docked slot hides the child
-        // too, so its words show over any buffer it still holds.
         let covered = self
             .native
             .as_ref()
-            .is_some_and(|native| native.cover.is_covered())
-            || (self.mode == WindowMode::Docked && self.words_beat_picture());
+            .is_some_and(|native| native.cover.is_covered());
+        // A failure or a permission wait in the docked slot covers the
+        // child's picture so its words show over any buffer it still holds.
+        // Not a host hide: the watchdog keeps judging, so the Preview can
+        // recover and Retry can rearm it.
+        let words_cover = self.mode == WindowMode::Docked && self.words_beat_picture();
         let visible = child_visible(
             self.closed,
             self.mode == WindowMode::Floating,
@@ -633,6 +635,7 @@ impl Preview {
                 return;
             }
             native.visibility_pending = false;
+            native.element.set_covered(words_cover);
             native.element.set_visible(visible);
             // A closed Preview presents nothing and the backend renders no
             // preview frames (Electron destroys its host on close).

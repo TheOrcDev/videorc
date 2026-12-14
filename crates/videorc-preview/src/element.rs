@@ -630,6 +630,11 @@ pub struct PreviewElement {
     /// The host's visibility decision (S2.3b: a docked preview hides on
     /// purpose behind a dialog; the reason is the host's to report).
     visible: bool,
+    /// The host keeps its own words over the picture (a failure card): the
+    /// layer hides, but unlike `visible` the surface stays visible and the
+    /// watchdog keeps judging (a hidden layer still presents), so recovery
+    /// and Retry go on.
+    covered: bool,
     /// The bounds last handed to the feed (the status reports them).
     last_bounds: Option<PlacedBounds>,
     /// Resend the current bounds after a feed or presenter lifecycle change.
@@ -702,6 +707,7 @@ impl PreviewElement {
             canvas: config.canvas,
             corner_radius: config.corner_radius,
             visible: true,
+            covered: false,
             last_bounds: None,
             bounds_invalidated,
             route,
@@ -908,8 +914,14 @@ impl PreviewElement {
     }
 
     /// The layer's hidden flag: the host's decision and the route's.
+    /// Whether the layer shows: the host shows it, nothing of the host's
+    /// covers it, and the route puts it on screen.
+    fn layer_on_screen(&self) -> bool {
+        self.visible && !self.covered && layer_shown(self.route, self.handover)
+    }
+
     fn apply_layer_hidden(&mut self) {
-        let shown = self.visible && layer_shown(self.route, self.handover);
+        let shown = self.layer_on_screen();
         #[cfg(target_os = "linux")]
         let was_hidden = self.native.is_hidden();
         self.native.set_hidden(!shown);
@@ -968,7 +980,7 @@ impl PreviewElement {
         self.native.on_image = false;
         self.native.image.attached = false;
         let mut presenter = LinuxPresenter::attach_with(window, self.native.stacking)?;
-        presenter.set_hidden(!(self.visible && layer_shown(self.route, self.handover)));
+        presenter.set_hidden(!self.layer_on_screen());
         // A new child: shown until its own probes say otherwise.
         self.occluded.send_replace(false);
         presenter.watch_occlusion(self.occluded.clone());
@@ -1229,6 +1241,18 @@ impl PreviewElement {
 
     pub fn visible(&self) -> bool {
         self.visible
+    }
+
+    /// The host's words cover the picture (a failure or a permission wait):
+    /// the layer hides while the surface, the feed and the watchdog go on,
+    /// so the Preview can still recover and Retry can still rearm it. Not a
+    /// host hide: the watchdog's `hidden_by_host` hold stays as it is.
+    pub fn set_covered(&mut self, covered: bool) {
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        self.apply_layer_hidden();
     }
 
     /// The host says a performance check holds the Preview's last picture
