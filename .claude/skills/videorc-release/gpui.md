@@ -29,28 +29,28 @@ switched on, and how it is rolled back.
 
 ## What exists today, and what does not
 
-| Step                                                                                 | State on main                                                                                                              |
-| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| Unsigned bundle: `pnpm package:gpui:macos`                                           | exists (S5.1a)                                                                                                             |
-| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`     | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
-| DMG: `pnpm dmg:gpui:macos`                                                           | exists; unsigned, not notarised                                                                                            |
-| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`                | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
-| `--bridge-version <V>` on that check                                                 | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
-| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`                 | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
-| The update zip and `latest-mac.yml` for the GPUI app                                 | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
-| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos`    | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
-| The bridge's marker file in the Electron build's resources                           | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
-| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                      | **live**: web #211 merged 2026-12-13, `VIDEORC_GPUI_UPDATE_FEED` on, serving Beta 5 (`0.38.4`) on 2026-12-14               |
-| A 404 on the feed reads "feed unavailable" and both apps keep re-checking            | exists (plan 262 B7, #3094): GPUI `UnsupportedReason::FeedUnavailable`, Electron `reason: 'feed-unavailable'`              |
-| The bridge build picked by version, and the bridge above the live GPUI feed          | exists (plan 262 B2 + B3, #3100): `scripts/dist-desktop-macos-release.mjs`, `release:upload:preflight:macos`               |
-| The GPUI Linux AppImage candidate: `release-linux-alpha.yml -f app=gpui`             | exists (plan 262 B6, #3097); its own candidate prefix and identity, the 7 bundled sign-ins compiled in                     |
-| The web download per platform (`VIDEORC_DOWNLOAD_APP`, `VIDEORC_LINUX_DOWNLOAD_APP`) | videorc-web #218 (plan 262 B4), open: the owner merges it; production serves Electron until the owner flips it             |
-| The crossover proof on signed builds: `pnpm crossover:proof`                         | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                      |
-| Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...`  | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)     |
-| The GPUI release record: `pnpm release:record:gpui:macos`                            | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                  |
-| The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos`  | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload`                     |
-| The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                         |
-| A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                 |
+| Step                                                                                 | State on main                                                                                                                           |
+| ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Unsigned bundle: `pnpm package:gpui:macos`                                           | exists (S5.1a)                                                                                                                          |
+| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`     | exists; ad hoc by default, a Developer ID with `--identity`                                                                             |
+| DMG: `pnpm dmg:gpui:macos`                                                           | exists; unsigned, not notarised                                                                                                         |
+| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`                | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                                     |
+| `--bridge-version <V>` on that check                                                 | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                                        |
+| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`                 | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                                    |
+| The update zip and `latest-mac.yml` for the GPUI app                                 | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)                           |
+| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos`    | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`                   |
+| The bridge's marker file in the Electron build's resources                           | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only              |
+| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                      | **live**: web #211 merged 2026-12-13, `VIDEORC_GPUI_UPDATE_FEED` on, serving Beta 5 (`0.38.4`) on 2026-12-14                            |
+| A 404 on the feed reads "feed unavailable" and both apps keep re-checking            | exists (plan 262 B7, #3094): GPUI `UnsupportedReason::FeedUnavailable`, Electron `reason: 'feed-unavailable'`                           |
+| The bridge build picked by version, and the bridge above the live GPUI feed          | exists (plan 262 B2 + B3, #3100): `scripts/dist-desktop-macos-release.mjs`, `release:upload:preflight:macos`                            |
+| The GPUI Linux AppImage candidate: `release-linux-alpha.yml -f app=gpui`             | exists (plan 262 B6, #3097); its own candidate prefix and identity, the 7 bundled sign-ins compiled in                                  |
+| The web download per platform (`VIDEORC_DOWNLOAD_APP`, `VIDEORC_LINUX_DOWNLOAD_APP`) | videorc-web #218 (plan 262 B4), open: the owner merges it; production serves Electron until the owner flips it                          |
+| The crossover proof on signed builds: `pnpm crossover:proof`                         | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                                   |
+| Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...`  | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)                  |
+| The GPUI release record: `pnpm release:record:gpui:macos`                            | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                               |
+| The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos`  | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload --confirm-release-id <releaseId>` |
+| The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                                      |
+| A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                              |
 
 ## The two versions (review I7)
 
@@ -123,19 +123,25 @@ turned-off feed comes back.
    `changelog/0.39.1-alpha.1.md` (`platforms: [linux]`), through a reviewed PR.
    Record the GPUI source commit (a later commit than the bridge's).
 4. **Build, sign, notarise and check GPUI `0.39.1`** (next section) with
-   `--bridge-version 0.39.0`, and dispatch the Linux candidate from the same
-   commit ([The Linux switch](#the-linux-switch), step 1). An agent may do both.
-   Nothing is public yet.
+   `--bridge-version 0.39.0`, then the feed (`pnpm feed:gpui`) and the record:
+   `pnpm release:record:gpui:macos` with `--app <Videorc.app>`, `--dmg <dmg>`,
+   `--feed-dir <feed dir>`,
+   `--version 0.39.1`, `--bridge-version 0.39.0` and `--bridge-commit <bridge commit>`
+   writes `<feed dir>/gpui-release.json`. An agent may run this local macOS part. The
+   Linux candidate from the same commit is **OWNER ONLY**
+   ([The Linux switch](#the-linux-switch), step 1). Nothing is public yet.
 5. **Publish the GPUI feed files: the Mac switch. OWNER ONLY (D3).**
    `pnpm release:upload:gpui:macos -- --dir <feed dir> --upload --confirm-version 0.39.1`
    (Publishing). The feed is live, so the primary's `latest-mac.yml` write is the
    moment every bridge on `0.39.0` and every GPUI beta sees `0.39.1` and installs
    it at quit. Verify at once (Switching on and verifying).
 6. **Publish the Mac download, its manifest and the changelog. OWNER ONLY (D3,
-   B8).** `pnpm release:publish:gpui:macos` with `--release-id 0.39.1-beta.1`, a
-   dry run first, then `--upload --confirm-release-id 0.39.1-beta.1` (Publishing).
-   After step 5, so the public changelog never names a version the feed does not
-   serve.
+   B8).**
+   `pnpm release:publish:gpui:macos -- --record <feed dir>/gpui-release.json --dmg <Videorc-0.39.1-mac-arm64.dmg> --release-id 0.39.1-beta.1`,
+   a dry run first, then the same with
+   `--upload --confirm-release-id 0.39.1-beta.1` (Publishing). It needs the
+   record from step 4 and the stapled DMG. After step 5, so the public changelog
+   never names a version the feed does not serve.
 7. **Point the Mac download at the GPUI app. OWNER ONLY.** With videorc-web #218
    (B4) merged and deployed: set `VIDEORC_DOWNLOAD_APP=gpui` and
    `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/macos/gpui/latest/release.json`
@@ -335,8 +341,10 @@ Track"); physical acceptance is plan 257's Beta. Plan 262's Linux gates (C6 on
 this AppImage, C7's three nightly runs, C8's unmigrated-profile crossover) come
 first.
 
-1. **The candidate.** From protected `main` at the `0.39.1` commit (an agent may
-   dispatch it):
+1. **The candidate. OWNER ONLY.** The dispatch runs unattended in the
+   `linux-alpha-release` environment and uploads immutable candidate objects to
+   real storage, so an agent dispatches it only when the owner has started this
+   release or says so. From protected `main` at the `0.39.1` commit:
 
    ```sh
    gh workflow run release-linux-alpha.yml --ref main \
@@ -390,8 +398,9 @@ first.
    `https://www.videorc.com/api/changelog?since=0.37.1-alpha.0` lists
    `0.39.1-alpha.1` with `linux`: from then on Electron's About says 0.39.1 is
    available.
-6. Record it in `docs/releases/0.39.1.md` as "owner-waived", never PASS, then
-   send the Linux announcement (`SKILL.md`, section 6).
+6. **Record and announce. OWNER ONLY.** Record it in `docs/releases/0.39.1.md`
+   as "owner-waived", never PASS, then send the Linux announcement (`SKILL.md`,
+   section 6).
 
 ## Rollback
 
