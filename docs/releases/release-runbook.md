@@ -13,6 +13,15 @@ an owner waiver (no physical acceptance yet). Do not rename these artifacts,
 reuse the macOS or Windows storage keys, or treat a CI artifact as a public
 release.
 
+**The GPUI switch on macOS and Linux (plan 262).** macOS and Linux move to the
+GPUI app: the Electron bridge `0.39.0` on Electron's feed, then GPUI `0.39.1` as
+the switch, its download and changelog, and the GPUI AppImage as the Linux
+download. The order, the owner steps, the Linux switch, the rollback and the
+certificate renewal after the switch are in
+[`.claude/skills/videorc-release/gpui.md`](../../.claude/skills/videorc-release/gpui.md).
+After the switch this runbook's macOS build applies only to Electron releases for
+installs held by an HTML banner, each a bridge build. Windows is unchanged.
+
 ## Faster coordinated release
 
 0.13.0 spent about four hours from the version PR to all three platforms
@@ -49,10 +58,10 @@ The release routine ignores these. They fail on `main` independently of a
 version bump. Do not block a release on them, and do not "fix" them as part
 of cutting a release:
 
-| Check | Workflow | Why it is ignored |
-| ----- | -------- | ----------------- |
-| `Rust (test + clippy + fmt)` | `ci.yml` | Hosted macOS Metal goldens have failed since #810. The local signed macOS build and `pnpm release:validate:macos` are the real Mac gate. |
-| `Windows startup incident diagnostics` | `windows.yml` | Fails or times out on every PR. Not a release source or signing gate. |
+| Check                                  | Workflow      | Why it is ignored                                                                                                                        |
+| -------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `Rust (test + clippy + fmt)`           | `ci.yml`      | Hosted macOS Metal goldens have failed since #810. The local signed macOS build and `pnpm release:validate:macos` are the real Mac gate. |
+| `Windows startup incident diagnostics` | `windows.yml` | Fails or times out on every PR. Not a release source or signing gate.                                                                    |
 
 Windows source gates and the Windows installer artifact are real gates for
 **code** PRs. They are intentionally skipped on `version-release` and
@@ -110,6 +119,14 @@ the Linux Discord announcement once that download is public; preview with
 `pnpm release:notify:discord <releaseId>`. Never print
 `VIDEORC_DISCORD_RELEASE_WEBHOOK`. See [../distribution.md](../distribution.md)
 and [../linux-port-plan.md](../linux-port-plan.md).
+
+From `0.39.1-alpha.1` (plan 262) the Linux Alpha is the GPUI AppImage:
+`release-linux-alpha.yml -f app=gpui` stores it under its own candidate prefix
+(`candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/`), the waiver record
+carries `"app": "gpui"` and the `linux:gpui:` identity, and the web serves it
+once the owner sets `VIDEORC_LINUX_DOWNLOAD_APP=gpui` with the manifest key. The
+Electron `0.37.1-alpha.1` AppImage stays the previous version. Steps and order:
+`.claude/skills/videorc-release/gpui.md`, "The Linux switch".
 
 ## Windows Alpha Is A Separate Gated Track
 
@@ -936,3 +953,8 @@ feed always reflects the latest upload.) Videorc Camera (plan 214): a build that
 lacks the app's provisioning profile fails the validator and never ships; a camera
 that misbehaves in a shipped Beta rolls forward the same way, and the next
 activation replaces the installed extension.
+
+The GPUI app's rollback (plan 262, owner Q4) is different: turn
+`VIDEORC_GPUI_UPDATE_FEED` off so the web route answers `404`, and set the macOS
+download app and manifest key back to Electron. Never delete the feed objects.
+The exact steps are in `.claude/skills/videorc-release/gpui.md`, "Rollback".

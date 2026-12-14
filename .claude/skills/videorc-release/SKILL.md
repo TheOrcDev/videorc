@@ -293,6 +293,11 @@ both Tier 1 boxes (plan 257).
    now: on 2026-11-05..07 that shipped 2026-10-10 web code and broke X chat for
    every desktop.
 
+From the switch (`0.39.1-alpha.1`, plan 262) on, Linux releases dispatch
+`-f app=gpui` and publish as `gpui.md`, "The Linux switch", describes. The
+previous-version link is the already public Electron `0.37.1-alpha.1`, so the
+switch needs no new `app=electron` build.
+
 Once the Linux download is public, preview then send its Discord
 announcement (see section 6). Hold that post until then. Never print
 `VIDEORC_DISCORD_RELEASE_WEBHOOK`.
@@ -340,6 +345,9 @@ announcement (see section 6). Hold that post until then. Never print
   `xcodebuild -exportArchive` with method `developer-id`, which creates the
   profile) is in `docs/releases/macos-signing.md`, "Renewal". The hook also
   warns 30 days before the profile's own date and refuses an expired one.
+  Plan 262 (owner Q6): renewed after the macOS switch, before 2027-02-01; on
+  2027-01-15, if it is not done, stop and raise it with the owner before any
+  other release step (`gpui.md`, "Certificate renewal").
 - **Approval:** the user approves the extension in System Settings → General
   → Login Items & Extensions → Camera Extensions (macOS 15 to 26); an update
   replaces it without re-approval or a reboot.
@@ -357,14 +365,40 @@ announcement (see section 6). Hold that post until then. Never print
   removes the hook, the entitlements split and the validator checks together.
   A shipped camera problem rolls forward with a higher version.
 
-## GPUI release
+## GPUI release and the macOS + Linux switch (plan 262)
 
-`gpui.md` in this folder is how the GPUI app (plan 260) is built, signed,
-notarised, published to `updates/gpui/*` and switched on: the bridge-version rule
-(review I7), its order against the Electron bridge release, and every owner-only
-step marked. The owner approved it on 7 December 2026 (Q210). Agents build, sign,
-notarise and staple GPUI candidates; uploads, the feed switch, workflow changes,
-the version bump, the Electron bridge release and announcements stay the owner's.
+`.claude/skills/videorc-release/gpui.md` is how the GPUI app (plan 260) is built,
+signed, notarised, published, switched on and rolled back. Read it in full
+before any GPUI or switch step. The owner approved it on 7 December 2026 (Q210)
+and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
+
+- **macOS:** the Electron bridge `0.39.0` ships first on Electron's feed, above
+  the live GPUI feed (the B2 check in `release:upload:preflight:macos`). GPUI
+  `0.39.1` on `updates/gpui/macos/` is the switch. Then
+  `release:publish:gpui:macos` publishes the Mac download, its manifest and the
+  changelog, and the web app setting serves the GPUI DMG. The signed betas since
+  2026-12-08 count as the week on signed builds (Q3).
+- **Linux:** the GPUI AppImage replaces the Electron one as the download
+  (`release-linux-alpha.yml -f app=gpui`, an owner-waiver record, a create-only
+  `release.json`, the web app setting), and
+  `release:publish:gpui:linux-changelog` then publishes the entry that tells
+  Electron AppImage users. The Electron `0.37.1-alpha.1` AppImage stays the
+  previous version (Q5). Cloud on Linux is checked after the switch (Q7).
+- **Windows:** unchanged. It stays on the Electron Alpha (sections 3 and 4,
+  `docs/releases/windows-alpha-runbook.md`).
+- **Rollback (Q4):** `VIDEORC_GPUI_UPDATE_FEED` off, so the web route itself
+  answers `404`, plus the web app setting and manifest key back to Electron.
+  Never delete feed objects.
+- **Certificate (Q6):** renewed after the switch, before 2027-02-01; stop and
+  raise it with the owner on 2027-01-15 if it is not done.
+
+After the switch a coordinated release is the GPUI app on macOS, the GPUI
+AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha. Sections 1
+and 2 then apply only to Electron Mac releases for installs held by an HTML
+banner, and each is a bridge build (`gpui.md`, "Electron Mac releases after the
+switch"). Agents build, sign, notarise and staple GPUI candidates; uploads, the
+feed switch, web env changes, workflow changes, the version bumps, the Electron
+bridge release and announcements stay the owner's.
 
 ## Hard-won rules
 
@@ -388,3 +422,7 @@ the version bump, the Electron bridge release and announcements stay the owner's
   isolated. A Windows action must never move a macOS pointer.
 - Roll forward installed clients with a higher numeric version. Disable or
   restore web pointers for rollback; never overwrite immutable release bytes.
+- Roll back the GPUI feed by turning `VIDEORC_GPUI_UPDATE_FEED` off (the route
+  answers `404`), never by deleting `updates/gpui/` objects: storage would then
+  answer through the presigned redirect (a `403`), which neither the apps nor the
+  B2 check read as "feed off".
