@@ -1105,7 +1105,11 @@ impl Worker {
             if self.engine.stopped() || self.shared.strong_count() == 0 {
                 return;
             }
-            self.step(job);
+            // Each frame's Metal work (its command buffer is autoreleased)
+            // empties with its own pool: this thread lives as long as the
+            // effect stays on, so without one every frame's command buffer
+            // stayed until the effect was turned off.
+            crate::autorelease_pool::with_autorelease_pool(|| self.step(job));
         }
     }
 

@@ -197,8 +197,13 @@ impl CaptionsPanel {
                 if this.preview_ticket != ticket {
                     return;
                 }
-                this.preview = png
+                let next = png
                     .map(|bytes| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)));
+                // Each look change renders a new preview: the last one leaves
+                // GPUI (a slider drag made dozens, all kept).
+                if let Some(old) = std::mem::replace(&mut this.preview, next) {
+                    crate::screens::chat_media::release_replaced([old], this.preview.iter(), cx);
+                }
                 cx.notify();
             });
         })

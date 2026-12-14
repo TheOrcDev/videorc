@@ -86,6 +86,40 @@ pub struct PresentedStamp {
     pub presented_at: Instant,
 }
 
+/// The presenter's stamps waiting for a stats report: the newest
+/// [`StampLog::CAP`] only. Only a stats report drains them, and the app
+/// never asks for one (`record_stats: false`), so an unbounded list grew by
+/// one stamp per presented frame and layer for as long as a preview or the
+/// Library player ran (about 7 MB an hour at 60 fps).
+#[derive(Debug, Default)]
+pub struct StampLog(std::collections::VecDeque<PresentedStamp>);
+
+impl StampLog {
+    /// About a minute of two layers at 120 Hz: longer than a stats window.
+    pub const CAP: usize = 8192;
+
+    pub fn push(&mut self, stamp: PresentedStamp) {
+        if self.0.len() == Self::CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back(stamp);
+    }
+
+    /// Every stamp held, oldest first; the log is empty after.
+    pub fn take(&mut self) -> Vec<PresentedStamp> {
+        // A fresh deque: the drained one's capacity goes with it.
+        std::mem::take(&mut self.0).into()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Writes the display's stamps into their frames' layer records (the first
 /// stamp per frame and layer counts). Returns how many found no record.
 pub fn attach_stamps(records: &mut [LayerFrameRecord], stamps: &[PresentedStamp]) -> usize {
@@ -582,6 +616,30 @@ impl FeedReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stamp_log_keeps_only_the_newest_stamps() {
+        // A preview that runs for an hour at 60 fps on two layers, with
+        // nobody asking for a stats report: it used to keep every stamp.
+        let mut log = StampLog::default();
+        let at = Instant::now();
+        for frame_id in 0..(60 * 60 * 60) {
+            for layer in 0..2 {
+                log.push(PresentedStamp {
+                    frame_id,
+                    layer,
+                    presented_at: at,
+                });
+            }
+        }
+        assert_eq!(log.len(), StampLog::CAP);
+        let stamps = log.take();
+        assert!(log.is_empty());
+        // The newest stamps, oldest first.
+        assert_eq!(stamps.len(), StampLog::CAP);
+        assert_eq!(stamps.last().unwrap().frame_id, 60 * 60 * 60 - 1);
+        assert!(stamps.windows(2).all(|w| w[0].frame_id <= w[1].frame_id));
+    }
 
     #[test]
     fn import_counters_follow_the_cache_like_electrons() {

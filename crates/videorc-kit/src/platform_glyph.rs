@@ -62,8 +62,8 @@ fn paint_mark(window: &mut Window, bounds: Bounds<gpui::Pixels>, image: Arc<Rend
     let _ = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false);
 }
 
-fn brand_img(svg: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
-    chrome::rasterise_for_kit(svg, w, h)
+fn brand_img(svg: &str, w: u32, h: u32, window: &mut Window) -> Option<Arc<RenderImage>> {
+    chrome::rasterise_for_kit(svg, w, h, window)
 }
 
 fn youtube_svg() -> String {
@@ -129,7 +129,12 @@ impl RenderOnce for PlatformGlyph {
 
         match self.platform {
             ChatPlatform::Youtube => {
-                let raster = brand_img(&youtube_svg(), (YT_W * 2.0) as u32, (YT_H * 2.0) as u32);
+                let raster = brand_img(
+                    &youtube_svg(),
+                    (YT_W * 2.0) as u32,
+                    (YT_H * 2.0) as u32,
+                    window,
+                );
                 let mark = match raster {
                     Some(image) => div()
                         .w(px(YT_W))
@@ -154,7 +159,7 @@ impl RenderOnce for PlatformGlyph {
             }
             ChatPlatform::X => {
                 let dark = is_dark(t);
-                let raster = brand_img(x_lockup_svg(dark), 48, 48);
+                let raster = brand_img(x_lockup_svg(dark), 48, 48, window);
                 let mark = match raster {
                     Some(image) => div()
                         .size(px(TILE))
@@ -277,6 +282,7 @@ impl RenderOnce for PlatformMark {
             &youtube_svg(),
             (w * scale).ceil() as u32,
             (h * scale).ceil() as u32,
+            window,
         );
         let mark = mark.w(px(w)).h(px(h));
         match raster {
@@ -367,7 +373,7 @@ impl RenderOnce for VerifiedCheck {
             .role(gpui::Role::Image)
             .aria_label(label)
             .tooltip(crate::tooltip::tooltip(label));
-        match brand_img(self.kind.svg(), side, side) {
+        match brand_img(self.kind.svg(), side, side, window) {
             // A canvas lays out at 0×0 without `size_full`.
             Some(image) => mark.child(
                 canvas(

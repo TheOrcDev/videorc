@@ -201,6 +201,7 @@ impl SceneDialogs {
         self.picker_search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&self.picker_search, |_, _, cx| cx.notify())
             .detach();
+        drop_picking(&mut self.picking, cx);
         self.picking = Some(Picking {
             mode,
             chosen,
@@ -264,12 +265,20 @@ impl SceneDialogs {
             };
             let _ = this.update(cx, |dialogs, cx| {
                 if let Some(picking) = &mut dialogs.picking {
-                    picking.stills = pictures
-                        .into_iter()
-                        .map(|(key, jpeg)| {
-                            (key, Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
-                        })
-                        .collect();
+                    let old = std::mem::replace(
+                        &mut picking.stills,
+                        pictures
+                            .into_iter()
+                            .map(|(key, jpeg)| {
+                                (key, Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
+                            })
+                            .collect(),
+                    );
+                    crate::screens::chat_media::release_replaced(
+                        old.into_values(),
+                        picking.stills.values(),
+                        cx,
+                    );
                     cx.notify();
                 }
             });
@@ -505,7 +514,7 @@ impl SceneDialogs {
             let _ = this.update_in(cx, |page, window, cx| {
                 if taken {
                     page.succeeded = true;
-                    page.picking = None;
+                    drop_picking(&mut page.picking, cx);
                     page.picker.close(window, cx);
                 } else if let Some(picking) = &mut page.picking {
                     picking.busy = false;
@@ -1083,7 +1092,7 @@ impl SceneDialogs {
                 if !open {
                     after_open_change(&page, window, cx, |page, _, cx| {
                         if !page.picker.is_open() {
-                            page.picking = None;
+                            drop_picking(&mut page.picking, cx);
                             cx.notify();
                         }
                     });
@@ -1095,7 +1104,7 @@ impl SceneDialogs {
                     .label(copy::CANCEL)
                     .variant(ButtonVariant::Ghost)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.picking = None;
+                        drop_picking(&mut this.picking, cx);
                         this.picker.close(window, cx);
                     })),
             )
@@ -1110,5 +1119,13 @@ impl SceneDialogs {
             let result = studio.refresh_sources().await;
             eprintln!("[videorc-app] Scene picker refresh: {result:?}");
         });
+    }
+}
+
+/// Closes the picker: its display stills leave GPUI with it (dropped alone,
+/// each opening's stills stayed decoded and in the atlas).
+fn drop_picking(picking: &mut Option<Picking>, cx: &mut gpui::App) {
+    if let Some(picking) = picking.take() {
+        crate::screens::chat_media::release_images(picking.stills.into_values(), cx);
     }
 }

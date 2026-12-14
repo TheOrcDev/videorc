@@ -490,6 +490,9 @@ fn paint_progress_ring(
         return;
     }
     let d = size.as_f32().round().max(1.0) as u32;
+    // 256 steps (under a device pixel of the ring): each step is a raster
+    // of its own, and a raw float made a new one every frame of a sound.
+    let progress = (progress.clamp(0.0, 1.0) * 256.0).round() / 256.0;
     let r = d as f32 / 2.0 - 1.5;
     let circ = std::f32::consts::TAU * r;
     let track = format!(
@@ -508,7 +511,7 @@ fn paint_progress_ring(
 </svg>"##,
         offset = circ * (1.0 - progress),
     );
-    if let Some(image) = chrome::rasterise_for_kit(&svg, d, d) {
+    if let Some(image) = chrome::rasterise_for_kit(&svg, d, d, window) {
         let _ = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false);
     }
 }

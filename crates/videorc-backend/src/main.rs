@@ -20841,13 +20841,28 @@ async fn export_support_bundle_for_state(
 }
 
 async fn ffmpeg_status(ffmpeg_path: &str) -> ToolStatus {
-    let mut command = Command::new(ffmpeg_path);
+    ffmpeg_status_within(
+        ffmpeg_path,
+        Command::new(ffmpeg_path),
+        Duration::from_secs(4),
+    )
+    .await
+}
+
+async fn ffmpeg_status_within(
+    ffmpeg_path: &str,
+    mut command: Command,
+    limit: Duration,
+) -> ToolStatus {
+    // A hung `-version` is killed when the timed-out future drops; without
+    // `kill_on_drop` each health check could leave one running.
     command
         .arg("-version")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = timeout(Duration::from_secs(4), output_owned_tokio(&mut command)).await;
+    let output = timeout(limit, output_owned_tokio(&mut command)).await;
 
     match output {
         Ok(Ok(output)) if output.status.success() => {
@@ -20883,6 +20898,22 @@ async fn ffmpeg_status(ffmpeg_path: &str) -> ToolStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hung `ffmpeg -version` in a health check is killed at its limit,
+    /// not left running (one per check).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_ffmpeg_version_check_does_not_outlive_the_health_check() {
+        use crate::process_job::hung_child;
+        let (command, pid_file) = hung_child::command("version");
+        let status = ffmpeg_status_within("ffmpeg", command, Duration::from_millis(400)).await;
+        assert!(!status.available);
+        let pid = hung_child::pid(&pid_file);
+        assert!(
+            hung_child::gone_within(pid, Duration::from_secs(3)).await,
+            "the timed-out ffmpeg -version {pid} is still running"
+        );
+    }
 
     mod supervisor_adopt {
         use super::*;

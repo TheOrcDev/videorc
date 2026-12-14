@@ -458,6 +458,30 @@ fn finalization_patches_rows_and_journals_late_pages() {
     assert!(is_finalizing(&later[0]));
 }
 
+#[test]
+fn the_finalization_journal_keeps_only_the_newest_takes() {
+    // One event per take used to stay for the life of the app.
+    let mut journal = FinalizationJournal::default();
+    for take in 0..1000 {
+        journal.record(&finalization(
+            &format!("s{take}"),
+            RecordingFinalizationState::Finalized,
+        ));
+    }
+    assert_eq!(journal.len(), FINALIZATION_JOURNAL_CAP);
+    // A page asked for before the newest take still gets its event.
+    let checkpoint = journal.checkpoint() - 1;
+    let mut done = finalization("s1000", RecordingFinalizationState::Finalized);
+    done.mp4_path = Some("/new.mp4".into());
+    journal.record(&done);
+    let mut late = vec![session(
+        json!({"id": "s1000", "outputPath": "/new.mkv", "finalizationState": "finalizing"}),
+    )];
+    journal.reconcile(&mut late, checkpoint);
+    assert_eq!(late[0].mp4_path.as_deref(), Some("/new.mp4"));
+    assert_eq!(journal.len(), FINALIZATION_JOURNAL_CAP);
+}
+
 fn log(code: &str, message: &str) -> SessionLogEntry {
     serde_json::from_value(json!({
         "id": "l1", "sessionId": "s1", "level": "error", "code": code,
@@ -678,6 +702,25 @@ async fn refresh_reads_the_first_page_the_totals_and_the_refused_rows_logs() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_refused_rows_logs_go_when_the_row_leaves_the_list() {
+    let (library, fake, _) = library();
+    library.refresh().await.unwrap();
+    assert!(library.data().logs.contains_key("s2"));
+    // s2 deleted: the next first page lists s1 only.
+    fake.answer(
+        "sessions.list",
+        json!({"items": [
+            {"id": "s1", "title": "First", "startedAt": "2026-11-01T10:00:00Z", "status": "completed",
+             "mode": "record", "healthEventCount": 0, "sessionLogCount": 0, "aiArtifactCount": 0,
+             "commentCount": 0, "outputPath": "/r/s1.mkv"}
+        ], "nextCursor": null}),
+    );
+    library.refresh().await.unwrap();
+    assert!(library.data().logs.is_empty());
+    assert!(library.lock().logs_asked.is_empty());
 }
 
 #[tokio::test]
