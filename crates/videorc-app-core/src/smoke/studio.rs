@@ -196,6 +196,14 @@ fn session_active(phase: SessionPhase) -> bool {
     !matches!(phase, SessionPhase::Idle | SessionPhase::Failed)
 }
 
+/// Whether the Sources page's test-pattern switch is disabled
+/// (`SyntheticView::disabled`): a recording or livestream, or one pressed and
+/// not yet answered. The Clips ring alone doesn't lock it (#2949), so the
+/// smoke command refuses only when a person couldn't flip it either.
+fn synthetic_switch_locked(snapshot: &StudioSnapshot) -> bool {
+    snapshot.session.is_session_active()
+}
+
 /// `studio-state`'s answer.
 pub fn state_json(snapshot: &StudioSnapshot) -> Value {
     let session = &snapshot.session;
@@ -451,8 +459,7 @@ impl StudioSmoke {
             tokio::time::sleep(settle).await;
             return Ok(json!({ "enabled": true, "alreadyEnabled": true }));
         }
-        // The switch is disabled while a session runs (`SyntheticView`).
-        if session_active(snapshot.session.phase) {
+        if synthetic_switch_locked(&snapshot) {
             return Err("Synthetic source toggle is disabled.".to_string());
         }
         self.studio
@@ -2648,6 +2655,32 @@ mod tests {
         params.insert("timeoutMs".into(), json!(u64::MAX));
         assert_eq!(millis(&params, "timeoutMs", 1), MAX_WAIT_MS);
         assert_eq!(millis(&Map::new(), "settleMs", 600), 600);
+    }
+
+    #[test]
+    fn the_synthetic_switch_locks_for_a_session_but_not_for_the_clips_ring() {
+        use crate::studio::test_support::{ready_snapshot, set_status};
+        use videorc_protocol::{RecordingState, RecordingStatus};
+        let status = |state: RecordingState, replay_only: bool| -> RecordingStatus {
+            let mut value = json!({ "state": state });
+            if replay_only {
+                value["replayOnly"] = json!(true);
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let mut snapshot = ready_snapshot();
+        assert!(!synthetic_switch_locked(&snapshot));
+        for state in [
+            RecordingState::Starting,
+            RecordingState::Recording,
+            RecordingState::Streaming,
+            RecordingState::Stopping,
+        ] {
+            set_status(&mut snapshot, status(state.clone(), true));
+            assert!(!synthetic_switch_locked(&snapshot), "ring {state:?}");
+            set_status(&mut snapshot, status(state.clone(), false));
+            assert!(synthetic_switch_locked(&snapshot), "session {state:?}");
+        }
     }
 
     #[test]
