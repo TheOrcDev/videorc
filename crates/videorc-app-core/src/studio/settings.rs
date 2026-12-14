@@ -67,9 +67,9 @@ pub mod keys {
     pub const STREAM_MANAGER_STATS_BAR: &str = "videorc.streamManager.statsBar";
     pub const SCREEN_TAKEOVER_MUTE_OWNERSHIP: &str = "videorc.screenTakeoverMuteOwnership.v1";
     /// S3.6b (P3-D1): the chosen recordings folder as a plain path the
-    /// backend's store holds, which both apps read (Electron's bridge
-    /// release writes its choice here, S5.4c and S5.4d). Not a moved
-    /// `localStorage` key.
+    /// backend's store holds, which both apps read (Electron's main writes
+    /// its choice here at launch and on every change, plan 262 B1). Not a
+    /// moved `localStorage` key.
     pub const RECORDINGS_FOLDER: &str = "videorc.recordingsFolder";
 
     /// `UI_SETTINGS_MOVED_KEYS` as videorc-rust's S1.4a listed it (the

@@ -122,6 +122,9 @@ export function bridgeAppEnv({ env, constants, feedUrl, marked, synthetic, updat
  * and a key that is put and then deleted, which must stay deleted. Put and delete
  * are separate batches: one batch cannot do both to a key.
  */
+/** The GPUI app's recordings folder key (`keys::RECORDINGS_FOLDER`, plan 262 B1). */
+export const RECORDINGS_FOLDER_KEY = 'videorc.recordingsFolder'
+
 export const PROBE_SETTINGS = Object.freeze({
   put: Object.freeze({
     'crossover.theme': 'midnight',
@@ -132,7 +135,16 @@ export const PROBE_SETTINGS = Object.freeze({
       list: [{ id: 'a', name: 'Café ☕', layers: [1, 2, 3], nested: { deep: ['x', { y: null }] } }]
     },
     'crossover.large': 'x'.repeat(100_000),
-    'crossover.removed': 'this is deleted before the update'
+    'crossover.removed': 'this is deleted before the update',
+    // Plan 262 B1: a custom recordings folder as Electron hands it to the GPUI
+    // app (main's `recordings-folder-handoff.ts`): a plain path under
+    // `videorc.recordingsFolder`, JSON text in a string. The bridge launch in
+    // UPDATE has no folder of its own, so it must leave this one alone, and
+    // the GPUI app must read it back unchanged.
+    [RECORDINGS_FOLDER_KEY]: JSON.stringify({
+      path: '/Users/Shared/Videorc Crossover/Takes',
+      displayName: 'Takes'
+    })
   }),
   delete: Object.freeze(['crossover.removed'])
 })
