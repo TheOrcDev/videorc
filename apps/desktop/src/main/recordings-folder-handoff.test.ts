@@ -28,10 +28,19 @@ function fakeStore(initial: Record<string, UiSettingsValue>) {
   const entries: Record<string, UiSettingsValue> = { ...initial }
   const writes: UiSettingsSetParams[] = []
   const warn = vi.fn()
+  /** The engine is away: writes fail until it is back. */
+  const engine = { away: false, reads: 0, readGate: null as Promise<void> | null }
   const handoff = new RecordingsFolderHandoff({
-    read: async (keys) =>
-      Object.fromEntries(keys.filter((key) => key in entries).map((key) => [key, entries[key]!])),
+    read: async (keys) => {
+      engine.reads += 1
+      const snapshot = Object.fromEntries(
+        keys.filter((key) => key in entries).map((key) => [key, entries[key]!])
+      )
+      if (engine.readGate) await engine.readGate
+      return snapshot
+    },
     write: async (params) => {
+      if (engine.away) throw new Error('Videorc is reconnecting.')
       writes.push(params)
       for (const [key, value] of Object.entries(params.put ?? {})) entries[key] = value
       for (const key of params.delete ?? []) delete entries[key]
@@ -49,7 +58,7 @@ function fakeStore(initial: Record<string, UiSettingsValue>) {
     entries[STUDIO_SETTINGS_KEY] = value
     return handoff.changed({ revision: 1, put: { [STUDIO_SETTINGS_KEY]: value }, delete: [] })
   }
-  return { entries, writes, warn, handoff, save }
+  return { entries, writes, warn, handoff, save, engine }
 }
 
 /** What the GPUI app's `StoredFolder::from_stored` parses. */
@@ -120,6 +129,54 @@ describe('the recordings folder hand-over to the GPUI app (plan 262 B1)', () => 
     expect(store.warn).toHaveBeenCalledWith(expect.stringMatching(/not handed over: .*unknown/))
     await store.save(HANDLE)
     expect(gpuiReads(store.entries[RECORDINGS_FOLDER_KEY])).toEqual(FOLDERS[HANDLE])
+  })
+
+  it('a write that failed is made again at the next reconnect', async () => {
+    const store = fakeStore({ [STUDIO_SETTINGS_KEY]: studioSettings(HANDLE) })
+    await store.handoff.sync()
+
+    // A new folder while the engine is away: the put fails.
+    store.engine.away = true
+    await store.save(OTHER)
+    expect(store.warn).toHaveBeenCalledWith(expect.stringMatching(/hand-over failed/))
+    expect(gpuiReads(store.entries[RECORDINGS_FOLDER_KEY])).toEqual(FOLDERS[HANDLE])
+    store.engine.away = false
+    await store.handoff.sync()
+    expect(gpuiReads(store.entries[RECORDINGS_FOLDER_KEY])).toEqual(FOLDERS[OTHER])
+
+    // Use default while the engine is away: the delete fails, then lands.
+    store.engine.away = true
+    await store.save()
+    expect(store.entries[RECORDINGS_FOLDER_KEY]).toBeDefined()
+    store.engine.away = false
+    await store.handoff.sync()
+    expect(store.entries[RECORDINGS_FOLDER_KEY]).toBeUndefined()
+  })
+
+  it('a Use default main never heard is found by the reconnect', async () => {
+    const store = fakeStore({ [STUDIO_SETTINGS_KEY]: studioSettings(HANDLE) })
+    await store.handoff.sync()
+    // The engine restarted; the renderer saved Use default before main
+    // listened again, so no change reached the hand-over.
+    store.entries[STUDIO_SETTINGS_KEY] = studioSettings()
+    await store.handoff.sync()
+    expect(store.entries[RECORDINGS_FOLDER_KEY]).toBeUndefined()
+    expect(store.writes.at(-1)).toEqual({ delete: [RECORDINGS_FOLDER_KEY] })
+  })
+
+  it('a Use default heard while a sync is reading still removes the key', async () => {
+    const store = fakeStore({ [STUDIO_SETTINGS_KEY]: studioSettings(HANDLE) })
+    let release!: () => void
+    store.engine.readGate = new Promise((resolve) => (release = resolve))
+    // The sync read the store with the folder still chosen; Use default lands
+    // before its answer arrives.
+    const syncing = store.handoff.sync()
+    await vi.waitFor(() => expect(store.engine.reads).toBe(1))
+    const useDefault = store.save()
+    release()
+    await Promise.all([syncing, useDefault])
+    expect(store.entries[RECORDINGS_FOLDER_KEY]).toBeUndefined()
+    expect(store.writes.map((write) => Object.keys(write))).toEqual([['put'], ['delete']])
   })
 
   it('reads the handle from the stored text or a JSON value, and nothing else', () => {

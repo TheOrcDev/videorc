@@ -12001,8 +12001,6 @@ function connectBackendEventSocket(connection: BackendConnection): void {
   socket.onopen = () => {
     if (backendEventSocket === socket) {
       logBackend('info', 'Main process connected to backend events.')
-      // Plan 262 B1: the chosen recordings folder, where the GPUI app reads it.
-      void recordingsFolderHandoffLane().sync()
       // Plan 186: the proof surface draws the showing banners; plan 205 S9:
       // and the Buddy's layer while its switches put it in the program; and
       // the committed scene's background.
@@ -12051,6 +12049,9 @@ function connectBackendEventSocket(connection: BackendConnection): void {
       if ('id' in parsed) {
         if (parsed.id === eventFilterRequestId) {
           if (parsed.ok === true) {
+            // Plan 262 B1: the chosen recordings folder, where the GPUI app
+            // reads it; from here on every change reaches the hand-over too.
+            void recordingsFolderHandoffLane().sync()
             socket.send(
               JSON.stringify({ id: recordingStatusRequestId, method: 'recording.status' })
             )

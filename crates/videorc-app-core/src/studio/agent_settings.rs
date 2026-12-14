@@ -106,7 +106,16 @@ pub fn curated_settings_json(
 ) -> Value {
     let vertical = is_vertical(snapshot);
     let video = &snapshot.settings.capture.video;
-    let folder = snapshot.settings.studio.output_directory().trim();
+    // The folder this app records into, by its name (never a path); a
+    // folder Electron chose that never came over is the default here.
+    let folder = snapshot.recordings_folder.folder.as_ref().map(|folder| {
+        let name = folder.display_name.trim();
+        if name.is_empty() {
+            crate::studio::recordings_folder::copy::CHOSEN_FOLDER.to_string()
+        } else {
+            name.to_string()
+        }
+    });
     let theme = snapshot
         .settings
         .theme
@@ -128,7 +137,7 @@ pub fn curated_settings_json(
         "resolution": resolution_label(video, vertical),
         "frameRate": video.fps,
         "keepOriginalRecording": snapshot.settings.studio.keep_original_recording(),
-        "recordingFolder": if folder.is_empty() { "default" } else { folder },
+        "recordingFolder": folder.as_deref().unwrap_or("default"),
         "separateSourceRecordings": separate_supported && separate_enabled,
         "clips": snapshot.settings.capture.replay_buffer.enabled,
         "captionsLanguage": snapshot.settings.capture.captions.language,

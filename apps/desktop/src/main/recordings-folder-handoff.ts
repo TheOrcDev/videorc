@@ -11,9 +11,10 @@
 // folder is already in place when the GPUI app opens the same profile.
 //
 // Only a known change to "no folder" (Use default, or the agent's
-// `recordingFolder: "default"`) removes the key; a launch without a folder
-// leaves it alone, so a folder chosen in the GPUI app survives a rollback
-// that never touched the setting.
+// `recordingFolder: "default"`, heard as a change or found by a reconnect
+// after this run handed a folder over) removes the key; a launch without a
+// folder leaves it alone, so a folder chosen in the GPUI app survives a
+// rollback (the GPUI app clears Electron's folder whenever it writes its own).
 
 import type { UiSettingsChange, UiSettingsSetParams, UiSettingsValue } from '../shared/backend'
 
@@ -56,19 +57,35 @@ export function handedOverValue(folder: HandedOverFolder): string {
 }
 
 export class RecordingsFolderHandoff {
-  /** The handle last handed over; undefined until the store was read once. */
+  /**
+   * The choice the store is known to hold under the key: a handle handed
+   * over, null once "no folder" was handed over (or found at launch),
+   * undefined until the first read. It changes only after the store took the
+   * write, so a write that failed is made again by the next sync.
+   */
   private handed: string | null | undefined = undefined
+  /** One queue for sync and changes: each reads and writes after the one before. */
   private queue: Promise<void> = Promise.resolve()
 
   constructor(private readonly deps: RecordingsFolderHandoffDeps) {}
 
-  /** A backend connection (launch, engine restart): hand the chosen folder over. */
+  /**
+   * A backend connection (launch, engine restart), once main hears
+   * `ui.settings.changed`: hand the chosen folder over. A Use default that
+   * landed while main was not listening removes the key it handed over.
+   */
   sync(): Promise<void> {
     return this.enqueue(async () => {
       const entries = await this.deps.read([STUDIO_SETTINGS_KEY, RECORDINGS_FOLDER_KEY])
       const handle = chosenFolderHandle(entries[STUDIO_SETTINGS_KEY])
-      this.handed = handle
-      if (handle) await this.put(handle, entries[RECORDINGS_FOLDER_KEY])
+      if (handle) {
+        if (await this.put(handle, entries[RECORDINGS_FOLDER_KEY])) this.handed = handle
+        return
+      }
+      if (this.handed && RECORDINGS_FOLDER_KEY in entries) {
+        await this.deps.write({ delete: [RECORDINGS_FOLDER_KEY] })
+      }
+      this.handed = null
     })
   }
 
@@ -80,16 +97,17 @@ export class RecordingsFolderHandoff {
     return this.enqueue(async () => {
       const previous = this.handed
       if (handle === previous) return
-      this.handed = handle
       if (handle) {
-        await this.put(handle, undefined)
-      } else if (previous) {
-        await this.deps.write({ delete: [RECORDINGS_FOLDER_KEY] })
+        if (await this.put(handle, undefined)) this.handed = handle
+        return
       }
+      if (previous) await this.deps.write({ delete: [RECORDINGS_FOLDER_KEY] })
+      this.handed = null
     })
   }
 
-  private async put(handle: string, current: UiSettingsValue | undefined): Promise<void> {
+  /** True once the store holds the handle's folder. */
+  private async put(handle: string, current: UiSettingsValue | undefined): Promise<boolean> {
     let folder: HandedOverFolder
     try {
       folder = await this.deps.resolve(handle)
@@ -97,11 +115,11 @@ export class RecordingsFolderHandoff {
       this.deps.warn(
         `[recordings-folder] the chosen folder was not handed over: ${error instanceof Error ? error.message : String(error)}`
       )
-      return
+      return false
     }
     const value = handedOverValue(folder)
-    if (current === value) return
-    await this.deps.write({ put: { [RECORDINGS_FOLDER_KEY]: value } })
+    if (current !== value) await this.deps.write({ put: { [RECORDINGS_FOLDER_KEY]: value } })
+    return true
   }
 
   private enqueue(step: () => Promise<void>): Promise<void> {

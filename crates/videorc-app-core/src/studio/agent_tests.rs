@@ -987,6 +987,56 @@ async fn update_settings_default_folder_forgets_the_chosen_folder() {
     );
 }
 
+/// Plan 262 B1: `get_settings` says the folder this app records into, by its
+/// name and never its path; "default" when there is none here, including a
+/// folder Electron chose that never came over.
+#[tokio::test]
+async fn get_settings_names_the_folder_this_app_records_into() {
+    let electron = json!({
+        "outputDirectory": "Old",
+        "outputDirectoryHandle": "directory:11111111-2222-4333-8444-555555555555"
+    })
+    .to_string();
+    let cases = [
+        (
+            Some(json!({"path": "/srv/Media/Takes", "displayName": "Takes"})),
+            electron.clone(),
+            "Takes",
+        ),
+        (
+            Some(json!({"path": "/srv/Media/Takes", "displayName": " "})),
+            "{}".to_string(),
+            crate::studio::recordings_folder::copy::CHOSEN_FOLDER,
+        ),
+        (None, electron, "default"),
+        (None, "{}".to_string(), "default"),
+    ];
+    for (folder, studio_settings, said) in cases {
+        let backend = AgentFakeBackend::new(true);
+        {
+            let mut state = backend.lock();
+            if let Some(folder) = &folder {
+                state.settings.insert(
+                    keys::RECORDINGS_FOLDER.into(),
+                    Value::String(folder.to_string()),
+                );
+            }
+            state
+                .settings
+                .insert(keys::SETTINGS.into(), Value::String(studio_settings));
+        }
+        let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+        studio.handle_event(ready_event()).await;
+        let ack = last_ack(&studio, &backend, "get_settings", json!({})).await;
+        assert!(ack.ok, "{:?}", ack.message);
+        assert_eq!(
+            ack.result.as_ref().map(|result| &result["recordingFolder"]),
+            Some(&json!(said)),
+            "{folder:?}"
+        );
+    }
+}
+
 /// I14: `start_recording` and `go_live` refuse with the start-block rule's
 /// one fix (here the scene shows a camera and Camera is off), as Electron's
 /// `recordStart` answers `recordBlockedReason`, and nothing is sent to the

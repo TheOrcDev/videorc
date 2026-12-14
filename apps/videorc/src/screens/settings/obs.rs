@@ -4,10 +4,7 @@ use serde::Deserialize;
 use std::path::Path;
 use videorc_app_core::StudioBackend;
 use videorc_app_core::settings_page::obs_import::{self as o, copy as c};
-use videorc_app_core::studio::{
-    recordings_folder::StoredFolder,
-    settings::{SettingWrite, keys},
-};
+use videorc_app_core::studio::recordings_folder::StoredFolder;
 use videorc_kit::{
     alert::{Alert, AlertVariant},
     button::{Button, ButtonSize, ButtonVariant},
@@ -308,11 +305,10 @@ impl SettingsScreen {
                     path: directory.path,
                     display_name: directory.display_name,
                 };
+                // Plan 262 B1: as Choose… writes it (JSON text, Electron's
+                // record of a folder cleared in the same batch).
                 studio
-                    .write_settings(vec![SettingWrite::Put {
-                        key: keys::RECORDINGS_FOLDER.into(),
-                        value: serde_json::to_value(folder).map_err(|_| ())?,
-                    }])
+                    .import_recordings_folder(folder)
                     .await
                     .map_err(|_| ())?;
             }

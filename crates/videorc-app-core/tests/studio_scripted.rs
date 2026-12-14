@@ -4907,6 +4907,49 @@ async fn a_folder_electron_never_handed_over_is_used_or_named() {
     assert!(!state.view().custom);
 }
 
+/// Plan 262 B1: a folder chosen here clears Electron's record of one in the
+/// same batch, so a rollback to Electron (whose main hands its own choice
+/// over at launch) can't put an old folder back over it.
+#[tokio::test]
+async fn choosing_a_folder_clears_electrons_folder_in_one_batch() {
+    use videorc_app_core::studio::recordings_folder::StoredFolder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::SETTINGS.to_string(),
+            json!(
+                json!({
+                    "outputDirectory": "Old",
+                    "outputDirectoryHandle": "directory:11111111-2222-4333-8444-555555555555",
+                    "keepOriginalRecording": true
+                })
+                .to_string()
+            ),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let sets = backend.count("ui.settings.set");
+
+    studio
+        .set_recordings_folder(StoredFolder::picked(dir.path().to_path_buf()))
+        .await;
+    assert_eq!(backend.count("ui.settings.set"), sets + 1, "one batch");
+    let script = backend.script.lock().unwrap();
+    let stored: Value =
+        serde_json::from_str(script.settings[keys::SETTINGS].as_str().unwrap()).unwrap();
+    assert_eq!(stored["outputDirectory"], json!(""));
+    assert!(stored.get("outputDirectoryHandle").is_none());
+    assert_eq!(
+        stored["keepOriginalRecording"],
+        json!(true),
+        "the rest stays"
+    );
+    assert!(script.settings.contains_key(keys::RECORDINGS_FOLDER));
+}
+
 // --- S1.6b part 5e: the window rebind, the resolver's app state, the editor's reload ---
 
 const ALPHA_OLD: &str = "window:screencapturekit:40696";
