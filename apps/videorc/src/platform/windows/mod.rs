@@ -7,6 +7,7 @@
 pub mod contrast;
 pub mod front_app;
 mod power;
+pub mod spelling;
 pub mod window_capture;
 
 use gpui::Window;

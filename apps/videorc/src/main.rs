@@ -712,9 +712,15 @@ fn main() -> Result<()> {
         app::tab_focus::init(cx);
         // Tab accepts the selected Stream Manager chat completion when open (#2725).
         screens::stream_manager::chat::init_composer_keys(cx);
-        // P1510: macOS's spelling for every text field's right-click menu.
+        // P1510: the platform's spelling for every text field's right-click menu.
         #[cfg(target_os = "macos")]
         videorc_kit::input::text_menu::set_spelling(Rc::new(platform::macos::spelling::MacSpelling), cx);
+        // P1510 on Windows (#3076): the Windows Spell Checking API.
+        #[cfg(target_os = "windows")]
+        videorc_kit::input::text_menu::set_spelling(
+            Rc::new(platform::windows::spelling::WindowsSpelling::new()),
+            cx,
+        );
         // Classic scroll bars take a gutter, as the native ones do in
         // Electron; overlay ones (the default) don't.
         #[cfg(target_os = "macos")]

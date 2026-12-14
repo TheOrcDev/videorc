@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Live macOS GPUI integration proof for OS Integration Part 1:
-// - macOS Menu Bar & Text Context Menu (P1494-P1503, P1505-P1508, P1510)
+// - macOS Menu Bar (P1494-P1503, P1505-P1508); the Text Context Menu (P1510) on macOS and Windows
 // - Dock, Lifecycle, Deep Links, & Single Instance (P1513, P1515-P1521)
 // - Global Shortcuts (P1526-P1534, P1536, P1537; P1535 is Linux-Wayland-only)
 //
@@ -289,8 +289,65 @@ try {
   backend = await connectBackend(app.connections['backend-ready'], 60_000)
   const rpc = (method, params = {}) => backendRequest(backend, 60_000, method, params)
 
+  // P1510: a text field's right-click menu, with the platform's spelling first (macOS's NSSpellChecker, Windows's
+  // ISpellChecker, #3076), then Cut, Copy, Paste and Select All.
+  const textContextMenu = async (smoke) => {
+    await smoke('open-tab', { tab: 'streaming' })
+    await sleep(350)
+    await smoke('ui-scroll', { dy: 380 })
+    await sleep(250)
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'recieve' })
+    await sleep(250)
+    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
+    await sleep(350)
+    let tree = await smoke('ui-tree', { depth: 40 })
+    let menuItems = collectNodes(tree).filter((n) => n.role === 'menu-item')
+    assert.ok(
+      menuItems.some((n) => /^receive$/i.test(n.label ?? '')),
+      `Expected spelling suggestion for "recieve", got: ${menuItems.map((n) => n.label).join(', ')}`
+    )
+    for (const name of ['Cut', 'Copy', 'Paste', 'Select All']) {
+      assert.ok(
+        menuItems.some((n) => n.label === name),
+        `Missing context menu item: ${name}`
+      )
+    }
+    // Activate the first spelling suggestion ("receive") via keyboard and verify live replacement!
+    await smoke('ui-key', { key: 'ArrowDown' })
+    await sleep(100)
+    await smoke('ui-key', { key: 'Enter' })
+    await sleep(300)
+    const titleAfterFix = collectNodes(await smoke('ui-tree', { depth: 40 })).find(
+      (n) => n.role === 'text-input' && n.label === 'Title'
+    )
+    assert.equal(
+      titleAfterFix?.value,
+      'receive',
+      'Selecting spelling suggestion must replace misspelled word'
+    )
+    // Verify "No Guesses Found" on gibberish
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'zxqvbnmjk' })
+    await sleep(250)
+    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
+    await sleep(350)
+    tree = await smoke('ui-tree', { depth: 40 })
+    assert.ok(
+      collectNodes(tree).some((n) => n.role === 'menu-item' && n.label === 'No Guesses Found'),
+      'Expected disabled "No Guesses Found" menu item'
+    )
+    await smoke('ui-key', { key: 'Escape' })
+    await sleep(200)
+    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: '' })
+    record(
+      'P1510',
+      'Text context menu spelling + Cut/Copy/Paste/Select All',
+      `verified live ${macos ? 'NSSpellChecker' : 'ISpellChecker'} replace + No Guesses Found + edit items`
+    )
+  }
+
   let st = null
-  // Sections 1 to 3 are the macOS menu bar, its text context menu and the Dock.
+  // Sections 1 to 3 are the macOS menu bar, its text context menu and the Dock; Windows runs the text context menu
+  // too (section 2).
   if (macos) {
     // ── 1. macOS Menu Bar Audit & Activation (P1494-P1503, P1505-P1508) ──
     const menuSnap = await smoke('app-menu')
@@ -552,57 +609,7 @@ try {
     )
 
     // ── 2. Text Context Menu live Copy/Paste + Spelling (P1510) ──
-    await smoke('open-tab', { tab: 'streaming' })
-    await sleep(350)
-    await smoke('ui-scroll', { dy: 380 })
-    await sleep(250)
-    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'recieve' })
-    await sleep(250)
-    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
-    await sleep(350)
-    let tree = await smoke('ui-tree', { depth: 40 })
-    let menuItems = collectNodes(tree).filter((n) => n.role === 'menu-item')
-    assert.ok(
-      menuItems.some((n) => /^receive$/i.test(n.label ?? '')),
-      `Expected spelling suggestion for "recieve", got: ${menuItems.map((n) => n.label).join(', ')}`
-    )
-    for (const name of ['Cut', 'Copy', 'Paste', 'Select All']) {
-      assert.ok(
-        menuItems.some((n) => n.label === name),
-        `Missing context menu item: ${name}`
-      )
-    }
-    // Activate the first spelling suggestion ("receive") via keyboard and verify live replacement!
-    await smoke('ui-key', { key: 'ArrowDown' })
-    await sleep(100)
-    await smoke('ui-key', { key: 'Enter' })
-    await sleep(300)
-    const titleAfterFix = collectNodes(await smoke('ui-tree', { depth: 40 })).find(
-      (n) => n.role === 'text-input' && n.label === 'Title'
-    )
-    assert.equal(
-      titleAfterFix?.value,
-      'receive',
-      'Selecting spelling suggestion must replace misspelled word'
-    )
-    // Verify "No Guesses Found" on gibberish
-    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: 'zxqvbnmjk' })
-    await sleep(250)
-    await smoke('ui-click', { role: 'text-input', label: 'Title', button: 'right' })
-    await sleep(350)
-    tree = await smoke('ui-tree', { depth: 40 })
-    assert.ok(
-      collectNodes(tree).some((n) => n.role === 'menu-item' && n.label === 'No Guesses Found'),
-      'Expected disabled "No Guesses Found" menu item'
-    )
-    await smoke('ui-key', { key: 'Escape' })
-    await sleep(200)
-    await smoke('ui-set-value', { role: 'text-input', label: 'Title', value: '' })
-    record(
-      'P1510',
-      'Text context menu spelling + Cut/Copy/Paste/Select All',
-      'verified live NSSpellChecker replace + No Guesses Found + edit items'
-    )
+    await textContextMenu(smoke)
 
     // ── 3. Dock reopen (P1513) & Close/Quit while live (P1515, P1496) ──
     await smoke('open-tab', { tab: 'studio' })
@@ -649,7 +656,12 @@ try {
       'verified both Close and Quit Videorc'
     )
   } else {
-    console.log('SKIP [P1494-P1515] the macOS menu bar, text context menu and Dock')
+    console.log('SKIP [P1494-P1508, P1513, P1515] the macOS menu bar and Dock')
+    if (process.platform === 'win32') {
+      await textContextMenu(smoke)
+    } else {
+      console.log('SKIP [P1510] no spell checker for the text context menu on Linux')
+    }
   }
 
   // ── 4. Deep Links (P1517-P1520) & Single Instance Lock (P1521) ──

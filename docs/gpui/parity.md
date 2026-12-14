@@ -302,8 +302,8 @@ Still unticked on Windows (all ticked on macOS and Linux):
   message on stream) were dropped before the pane read them. The loop now takes every event the pane reads
   (`PANE_EVENTS`). `scripts/lib/parity-proof-cohost-bubble.mjs` (PASS 2/2) is `cohost-avatar-alive` with the bubble
   pushed by the backend proxy last.
-- **P1510**: the text context menu has no spelling items on Windows. Marked n/a for now (2026-12-13); the feature is
-  [#3076](https://github.com/TheOrcDev/videorc/issues/3076).
+- **P1510**: the text context menu had no spelling items on Windows, so it was n/a here (2026-12-13). #3076 added
+  them; it is ticked in "Windows text context menu spelling" below.
 - **Arrow walks**: both ran later (2026-12-11): P1369 in "Library Cloud: the recording menu's arrow walk" below, and
   P1359's marker cluster menu in a state of its own that never presses Play.
 
@@ -1674,11 +1674,25 @@ on Windows and P1453 is deferred (their descriptions say why). Nothing records, 
 - **Still open on Windows**: P141 (the GPUI app has no "Closing preview…" or "Preview is recovering"), P089, P261,
   P634, P1247 and P1275.
 
+## Windows text context menu spelling (2026-12-14, #3076)
+
+P1510 is ticked on Windows. A text field's right-click menu puts the spelling suggestions for the word at the caret
+(or the one selected word) first, or "No Guesses Found", then Cut, Copy, Paste and Select All, as Electron's does. The
+app gives the kit's `text_menu::Spelling` a Windows provider (`platform/windows/spelling.rs`): the Windows Spell
+Checking API (`ISpellCheckerFactory`), the checker Chromium's Windows spellchecker uses, in the user's languages that
+have a Windows dictionary (at most three; a word right in any of them isn't flagged).
+
+- `parity-proof-os-integration-1.mjs`, states `os-text-context-menu-spelling` and `os-text-context-menu-no-guesses`, in
+  dark, light and contrast: "recieve" offers "receive" and a nonsense word "No Guesses Found"; Paste and Select All are
+  there, and Cut and Copy are disabled with nothing selected, as on macOS.
+- `scripts/smoke-os-integration-1-parity.mjs` now runs its text context menu step on Windows too: choosing "receive"
+  from the menu replaces the word (16/16 checks pass). Linux has no spell checker and SKIPs it by name.
+
 ## Counts
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,487 | 1,427 | 1,417 |
+| Controls (P lines) | 1,534 | 1,487 | 1,428 | 1,417 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -3796,7 +3810,7 @@ until the runtime, visual and accessibility checks above can run.
 | P1507 | Window: Minimize, Zoom, Close, Bring All to Front | Standard roles *(macOS only)* | `main/app-menu.ts:134` | [x] | n/a | n/a |
 | P1508 | Help: "Release Notes" | Opens videorc.com/releases/{version} *(macOS only)* | `main/app-menu.ts:144; main/index.ts:18375` | [x] | n/a | n/a |
 | P1509 | No menu bar | Packaged Windows and Linux builds have no menu *(Windows and Linux)* | `main/app-menu.ts:66` | n/a | [x] | [x] |
-| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All *(Windows: n/a for now, the GPUI app has no spell checker on Windows, so the menu has only the edit items; spelling suggestions are [#3076](https://github.com/TheOrcDev/videorc/issues/3076))* | `main/context-menu.ts:25` | [x] | n/a | [x] |
+| P1510 | Text context menu | Spelling suggestions or "No Guesses Found"; Cut, Copy, Paste, Select All *(Windows: the Windows Spell Checking API, as Chromium's, [#3076](https://github.com/TheOrcDev/videorc/issues/3076))* | `main/context-menu.ts:25` | [x] | [x] | [x] |
 
 **Known gaps in the GPUI menu bar** (plan 260 S2.6a part 1, #1857, lane L4).
 To fix before Phase 3 ticks these lines on macOS:
