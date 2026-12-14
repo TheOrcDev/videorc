@@ -396,9 +396,11 @@ fn nudge_number(state: &Entity<InputState>, delta: f64, window: &mut Window, cx:
 }
 
 /// The field's right-click menu: `text_menu::entries` for what the field
-/// holds now, each row acting on the field as its key would.
-fn build_text_menu(
-    state: &Entity<InputState>,
+/// holds now, each row acting on the field as its key would. One builder for
+/// the single-line [`Input`] and the multi-line `Textarea`, which share
+/// gpui-base's editor state.
+pub(crate) fn build_text_menu<M: gpui_base::input::InputModeKind>(
+    state: &Entity<gpui_base::input::InputBaseState<M>>,
     _window: &mut Window,
     cx: &mut App,
 ) -> crate::dropdown_menu::Menu {
