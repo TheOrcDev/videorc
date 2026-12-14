@@ -91,6 +91,10 @@ pub fn status_word_from_value(value: &str) -> String {
 }
 
 /// Dot at 60% to twice the dot, gone (`ping`, eased out).
+///
+/// The reference curve (Tailwind's `animate-ping`, ease-out cubic) the
+/// tests pin; the sprite uses GPUI's nearest easing, `EaseOutQuint`, since
+/// the renderer offers no cubic one.
 pub fn ping(delta: f32) -> (f32, f32) {
     let eased = 1.0 - (1.0 - delta.clamp(0.0, 1.0)).powi(3);
     (DOT * (1.0 + eased), 0.6 * (1.0 - eased))
