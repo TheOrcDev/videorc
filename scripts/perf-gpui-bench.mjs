@@ -50,6 +50,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
+import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import {
   checkBudgets,
   cpuBetween,
@@ -124,6 +125,15 @@ function parseArgs(argv) {
 }
 
 const load1 = () => round(loadavg()[0], 2)
+
+/** What a Ctrl-C must stop: this run's own app, device guard and RTMP listener. */
+const cleanups = new Set()
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    for (const cleanup of [...cleanups]) await Promise.resolve(cleanup()).catch(() => undefined)
+    process.exit(130)
+  })
+}
 
 function log(line) {
   console.log(`perf:gpui: ${line}`)
@@ -248,6 +258,7 @@ async function launch({ args, runDir, label, env = {} }) {
     tree: processTree(psSnapshot(), [appPid, backendPid])
   })
   const stop = async () => {
+    cleanups.delete(stop)
     try {
       ws.close()
     } catch {}
@@ -255,6 +266,7 @@ async function launch({ args, runDir, label, env = {} }) {
     if (guard && guard.exitCode === null) guard.kill('SIGTERM')
     writeFileSync(join(stateDir, 'app-output.log'), lines.join('\n'))
   }
+  cleanups.add(stop)
   return {
     app,
     smoke,
@@ -290,7 +302,6 @@ function launchTimings(session) {
     backendReadyMs: lineMs(session, /backend: Backend ready/),
     backendConnectedMs: lineMs(session, /\] backend\.ready \(generation/),
     smokeServerMs: round(session.app.markerAt['preview-motion-ready'] - session.app.spawnedAt, 0),
-    metalCompositorMs: lineMs(session, /Metal GPU compositor enabled/),
     load1: session.loadAtLaunch
   }
 }
@@ -353,7 +364,6 @@ function eventCounter(ws) {
 async function measureWindow(session, seconds, { events } = {}) {
   await session.command('main-window-focus').catch(() => undefined)
   await sleep(500)
-  const pids = session.pids()
   const loadBefore = load1()
   const statesBefore = await session.command('main-window-state').catch(() => null)
   const before = psSnapshot()
@@ -362,6 +372,13 @@ async function measureWindow(session, seconds, { events } = {}) {
   await sleep(seconds * 1000)
   const after = psSnapshot()
   const wall = (performance.now() - t0) / 1000
+  // The tree as it stands at the end, so a child started inside the window
+  // (an FFmpeg) counts from zero, as cpuBetween says.
+  const pids = {
+    appPid: session.appPid,
+    backendPid: session.backendPid,
+    tree: processTree(after, [session.appPid, session.backendPid])
+  }
   const statesAfter = await session.command('main-window-state').catch(() => null)
   const eventStats = events?.stop(wall) ?? null
   const cpu = cpuBetween(before, after, wall, pids)
@@ -425,7 +442,7 @@ async function enableSource(session, args) {
     return { kind: 'test-pattern', sources: { testPattern: true }, preset: 'screen-only' }
   }
   const devices = (await session.rpc('devices.list', {}, 30000))?.devices ?? []
-  const camera = devices.find((d) => d.kind === 'camera' && /fixture camera/i.test(d.name ?? ''))
+  const camera = devices.find((d) => d.kind === 'camera' && d.id === FIXTURE_CAMERA_ID)
   if (!camera) throw new Error('the fixture camera is not listed (the backend must be a dev build)')
   await session.command('select-camera-device', { cameraId: camera.id, settleMs: 1000 })
   return {
@@ -441,12 +458,23 @@ async function enableSource(session, args) {
 async function quietRun({ args, runDir, results }) {
   const session = await launch({ args, runDir, label: 'quiet' })
   const r = {}
+  // A step that fails is recorded by name (and fails the gate); the run's
+  // other numbers are kept.
+  const step = async (name, fn) => {
+    try {
+      await fn()
+    } catch (error) {
+      results.errors.push({ phase: name, error: error?.stack ?? String(error) })
+      log(`${name} FAILED: ${error?.message ?? error}`)
+    }
+  }
   try {
     r.launch = launchTimings(session)
     const first = await waitFirstPresent(session)
     r.launch.firstPresentMs = first.at ? round(first.at - session.app.spawnedAt, 0) : null
+    if (!first.at) results.errors.push({ phase: 'launch', error: 'no preview frame within 20 s' })
     log(
-      `launch: backend ready ${r.launch.backendReadyMs} ms, connected ${r.launch.backendConnectedMs} ms, window+smoke ${r.launch.smokeServerMs} ms, Metal ${r.launch.metalCompositorMs} ms, first preview frame ${r.launch.firstPresentMs} ms (load ${r.launch.load1})`
+      `launch: backend ready ${r.launch.backendReadyMs} ms, connected ${r.launch.backendConnectedMs} ms, window+smoke ${r.launch.smokeServerMs} ms, first preview frame ${r.launch.firstPresentMs} ms (load ${r.launch.load1})`
     )
     const events = eventCounter(session.ws)
     if (args.phases.includes('idle')) {
@@ -482,43 +510,51 @@ async function quietRun({ args, runDir, results }) {
         )
       }
     }
-    if (args.phases.includes('record')) {
-      const ui = createUiDriver(session.smoke, { app: 'gpui' })
-      const tStart = performance.now()
-      // Selector-less Space: the key goes to the window, no accessibility tree.
-      await ui.press('Space')
-      const started = await waitRecording(session, (s) => s?.state === 'recording', 15000)
-      r.record = { startMs: started ? round(performance.now() - tStart, 0) : null }
-      await sleep(5000)
-      r.record.window = await measureWindow(session, args.recS, { events })
-      const tStop = performance.now()
-      await ui.press('Space')
-      const stopped = await waitRecording(session, (s) => s?.state !== 'recording', 60000)
-      r.record.stopAckMs = stopped ? round(performance.now() - tStop, 0) : null
-      const file = await resolveFinalRecordingPath({
-        started,
-        stopped,
-        timeoutMs: 120000,
-        pollMs: 10
-      }).catch(() => null)
-      r.record.stopToFileMs = file ? round(performance.now() - tStop, 0) : null
-      r.record.file = file
-      r.record.fileMb = file && existsSync(file) ? round(statSync(file).size / 1048576, 1) : null
-      log(
-        `record: start ${r.record.startMs} ms, CPU ${r.record.window.cpu.totalPct} % (${JSON.stringify(r.record.window.cpu.byRolePct)}), redraws ${r.record.window.redrawsPerSecond}/s, stop ack ${r.record.stopAckMs} ms, stop→file ${r.record.stopToFileMs} ms`
-      )
-      await sleep(3000)
-    }
+    if (args.phases.includes('record'))
+      await step('record', async () => {
+        const ui = createUiDriver(session.smoke, { app: 'gpui' })
+        const tStart = performance.now()
+        // Selector-less Space: the key goes to the window, no accessibility tree.
+        await ui.press('Space')
+        const started = await waitRecording(session, (s) => s?.state === 'recording', 15000)
+        r.record = { startMs: started ? round(performance.now() - tStart, 0) : null }
+        if (!started) {
+          // Never measure an idle app as "recording": the phase fails by name.
+          throw new Error('record: Space did not start a recording within 15 s')
+        }
+        await sleep(5000)
+        r.record.window = await measureWindow(session, args.recS, { events })
+        const tStop = performance.now()
+        await ui.press('Space')
+        const stopped = await waitRecording(session, (s) => s?.state !== 'recording', 60000)
+        r.record.stopAckMs = stopped ? round(performance.now() - tStop, 0) : null
+        const file = await resolveFinalRecordingPath({
+          started,
+          stopped,
+          timeoutMs: 120000,
+          pollMs: 10
+        }).catch(() => null)
+        r.record.stopToFileMs = file ? round(performance.now() - tStop, 0) : null
+        if (!file) throw new Error('record: no final file within 120 s of Stop')
+        r.record.file = file
+        r.record.fileMb = file && existsSync(file) ? round(statSync(file).size / 1048576, 1) : null
+        log(
+          `record: start ${r.record.startMs} ms, CPU ${r.record.window.cpu.totalPct} % (${JSON.stringify(r.record.window.cpu.byRolePct)}), redraws ${r.record.window.redrawsPerSecond}/s, stop ack ${r.record.stopAckMs} ms, stop→file ${r.record.stopToFileMs} ms`
+        )
+        await sleep(3000)
+      })
     if (args.phases.includes('live')) {
-      r.live = await liveWindow({ session, args, events, source })
+      await step('live', async () => {
+        r.live = await liveWindow({ session, args, events, source })
+      })
     }
     const logPath = findBackendLog(session.stateDir)
     if (logPath) r.timeline = parseTimelineMarks(readFileSync(logPath, 'utf8'))
     r.guardTripped = session.guardTripped()
   } finally {
     await session.stop()
+    results.quiet.push(r)
   }
-  results.quiet.push(r)
 }
 
 async function liveWindow({ session, args, events, source }) {
@@ -546,6 +582,10 @@ async function liveWindow({ session, args, events, source }) {
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] }
   )
+  const stopListener = () => {
+    if (listener.exitCode === null) listener.kill('SIGTERM')
+  }
+  cleanups.add(stopListener)
   await sleep(1000)
   const out = {}
   try {
@@ -586,8 +626,10 @@ async function liveWindow({ session, args, events, source }) {
   } catch (error) {
     out.error = error?.message ?? String(error)
     log(`live: not measured: ${out.error}`)
+    throw error
   } finally {
-    if (listener.exitCode === null) listener.kill('SIGTERM')
+    cleanups.delete(stopListener)
+    stopListener()
   }
   return out
 }
@@ -904,10 +946,6 @@ function summarizeAll(results) {
       ...pick(q, (r) => r.launch?.backendConnectedMs),
       ...pick(u, (r) => r.launch?.backendConnectedMs)
     ]),
-    launchMetalCompositorMs: summarize([
-      ...pick(q, (r) => r.launch?.metalCompositorMs),
-      ...pick(u, (r) => r.launch?.metalCompositorMs)
-    ]),
     launchWindowMs: summarize([
       ...pick(q, (r) => r.launch?.smokeServerMs),
       ...pick(u, (r) => r.launch?.smokeServerMs)
@@ -1029,13 +1067,21 @@ async function main() {
       await attempt('quiet', quietRun)
     }
     if (args.phases.includes('ui')) await attempt('ui', uiRun)
-    if (args.phases.includes('library') && run === 0) await attempt('library', libraryRun)
+    if (args.phases.includes('library')) await attempt('library', libraryRun)
     writeFileSync(join(args.out, 'raw.json'), JSON.stringify({ meta, results }, null, 2))
   }
   const summary = summarizeAll(results)
-  const loaded = results.quiet.some(
-    (r) => (r.idle?.load1.before ?? 0) > args.maxLoad || (r.launch?.load1 ?? 0) > args.maxLoad
-  )
+  // Loaded when any measured window or launch ran above --max-load.
+  const loads = []
+  const collect = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (node.load1 && typeof node.load1 === 'object')
+      loads.push(node.load1.before, node.load1.after)
+    else if (typeof node.load1 === 'number') loads.push(node.load1)
+    for (const value of Object.values(node)) if (value && typeof value === 'object') collect(value)
+  }
+  collect(results)
+  const loaded = loads.some((value) => typeof value === 'number' && value > args.maxLoad)
   meta.finishedAt = new Date().toISOString()
   meta.loaded = loaded
   let budgets = null
@@ -1054,7 +1100,10 @@ async function main() {
     log(`  ${name.padEnd(30)} median ${s.median ?? 'n/a'}  p95 ${s.p95 ?? 'n/a'}  (n=${s.n})`)
   }
   if (results.errors.length) log(`${results.errors.length} phase(s) failed; see raw.json errors`)
-  if (budgets?.failures.length || results.errors.length) process.exitCode = 1
+  if (budgets?.missing.length)
+    log(`FAIL: budgeted metrics not measured: ${budgets.missing.join(', ')}`)
+  if (budgets?.failures.length || budgets?.missing.length || results.errors.length)
+    process.exitCode = 1
 }
 
 main().catch((error) => {

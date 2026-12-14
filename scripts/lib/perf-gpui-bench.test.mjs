@@ -53,9 +53,11 @@ test('top MEM text becomes MB', () => {
   assert.ok(Number.isNaN(parseTopMem('n/a')))
 })
 
-test('summaries take the nearest-rank median and p95', () => {
+test('summaries take the median (midpoint for an even count) and the nearest-rank p95', () => {
   const values = Array.from({ length: 20 }, (_, i) => i + 1)
-  assert.deepEqual(summarize(values), { n: 20, median: 10, p95: 19, min: 1, max: 20 })
+  assert.deepEqual(summarize(values), { n: 20, median: 10.5, p95: 19, min: 1, max: 20 })
+  assert.equal(summarize([5.81, 5.71]).median, 5.8)
+  assert.equal(summarize([1, 2, 9]).median, 2)
   assert.deepEqual(summarize([null, 3]), { n: 1, median: 3, p95: 3, min: 3, max: 3 })
   assert.equal(summarize([]).median, null)
 })

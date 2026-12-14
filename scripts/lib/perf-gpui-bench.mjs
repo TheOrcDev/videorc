@@ -117,14 +117,21 @@ function percentile(sorted, q) {
   return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))]
 }
 
-/** Median, p95, min, max and count of a list of numbers (nulls dropped). */
+/** The median: the middle value, or the mean of the two middle ones for an even count. */
+function median(sorted) {
+  if (sorted.length === 0) return null
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+/** Median, p95 (nearest rank), min, max and count of a list of numbers (nulls dropped). */
 export function summarize(values, digits = 1) {
   const sorted = values.filter((v) => typeof v === 'number' && Number.isFinite(v))
   sorted.sort((a, b) => a - b)
   if (sorted.length === 0) return { n: 0, median: null, p95: null, min: null, max: null }
   return {
     n: sorted.length,
-    median: round(percentile(sorted, 0.5), digits),
+    median: round(median(sorted), digits),
     p95: round(percentile(sorted, 0.95), digits),
     min: round(sorted[0], digits),
     max: round(sorted[sorted.length - 1], digits)
