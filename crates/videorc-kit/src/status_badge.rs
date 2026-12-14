@@ -97,9 +97,7 @@ impl RenderOnce for StatusBadge {
             .min_w(px(0.0))
             .overflow_hidden()
             .children(self.label.map(|label| {
-                // Scoped by the value, so a label that reads the same as its
-                // value ("Live", "Live") is not a second `text:Live` node.
-                let label_id = SharedString::from(format!("status-label:{label}/{}", self.value));
+                let label_id = label_text_id(&label);
                 div()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(hsla(if emphasis {
@@ -144,5 +142,24 @@ impl RenderOnce for StatusBadge {
             Some(id) => div().id(id).flex_none().child(chip).into_any_element(),
             None => chip.into_any_element(),
         }
+    }
+}
+
+/// The label's words have their own id prefix, so a label that reads the same
+/// as its value ("Live", "Live") is not a second `text:Live` node. It leaves
+/// the value out, so the label keeps one node while the value changes.
+fn label_text_id(label: &str) -> SharedString {
+    SharedString::from(format!("status-label:{label}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_text_id;
+
+    /// A label that reads as its value still gets its own node id.
+    #[test]
+    fn label_id_differs_from_the_value_text() {
+        assert_eq!(label_text_id("Live").as_ref(), "status-label:Live");
+        assert_ne!(label_text_id("Live").as_ref(), "text:Live");
     }
 }
