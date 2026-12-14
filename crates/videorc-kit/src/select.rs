@@ -914,7 +914,6 @@ mod tests {
 
     #[gpui::test]
     fn a_closed_page_frees_its_selects(cx: &mut TestAppContext) {
-        cx.update(crate::init);
         let (page, window) = cx.add_window_view(|_, _| Page { shown: true });
         window.run_until_parked();
         let before = LIVE.load(Ordering::SeqCst);
