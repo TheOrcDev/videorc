@@ -85,76 +85,106 @@ listener's per-event rates.
 Medians and p95 over 3 cold launches (2 at load 7-12, 1 at load 16-33,
 marked); page switch over 330 clicks. Runs 4-7 (the A/B below) agree within 0.5 points.
 
-| #   | Metric                                                                              |                    Median |                                   p95 | Floor (why)                                                                     |                       Target | Slice  |
-| --- | ----------------------------------------------------------------------------------- | ------------------------: | ------------------------------------: | ------------------------------------------------------------------------------- | ---------------------------: | ------ |
-| 1   | Launch → backend ready (READY line)                                                 |                     88 ms |                                117 ms | process spawn + DB open, ~50 ms                                                 |                        60 ms | S5     |
-| 2   | Launch → backend connected (`backend.ready`)                                        |                    523 ms |                                610 ms | WebSocket accept right after READY, ~100 ms                                     |                       150 ms | S5     |
-| 3   | Launch → main window + smoke server                                                 |                    428 ms |                                588 ms | dyld of an 87 MB binary + AppKit window (~140 ms window → frame, plan 260 S0.5) |                       300 ms | S5     |
-| 4   | Launch → interactive Studio (Record drawn)                                          |                    810 ms |                                863 ms | ~300 ms                                                                         |                       400 ms | S5     |
-| 5   | Launch → first preview frame                                                        |                   2118 ms |                               2651 ms | backend connected + one compositor tick + Metal init (~20 ms) ≈ 300-500 ms      |                       500 ms | S5     |
-| 6   | Idle CPU, preview presenting an unchanged picture (app + backend)                   |                    5.35 % |                                6.36 % | ~0: nothing changes                                                             |                        0.3 % | S2     |
-| 6a  | of which app                                                                        |                    2.85 % |                                 3.3 % |                                                                                 |                        0.1 % | S2     |
-| 6b  | of which backend                                                                    |                     2.5 % |                                3.06 % |                                                                                 |                        0.2 % | S2     |
-| 7   | Idle with nothing presenting (test pattern: the release preview refuses it)         |                    2.35 % |                                2.56 % | ~0                                                                              |                        0.3 % | S6     |
-| 8   | Whole-window redraws a second, idle                                                 |                         0 |                                     0 | 0                                                                               |                            0 | guard  |
-| 9   | Whole-window redraws a second, recording                                            |                     11.66 |                                 11.67 | 1 (the clock)                                                                   |             ≤ 1 full redraws | S1     |
-| 10  | CPU while recording 1080p30 (app + backend + FFmpeg)                                |                   18.37 % |                               18.75 % | VideoToolbox encode is on the media engine; compose + mux ≈ 5-6 %               |                          7 % | S1, S2 |
-| 10a | of which app                                                                        |                   10.97 % |                               11.51 % | the 1 s clock                                                                   |                        0.5 % | S1     |
-| 11  | CPU while live to a local RTMP listener                                             |                   19.57 % |                             25.64 %\* | as recording                                                                    |                          7 % | S1, S2 |
-| 11a | of which app                                                                        |                   12.33 % |                              16.9 %\* |                                                                                 |                        0.5 % | S1     |
-| 12  | Memory, idle (phys_footprint)                                                       | app 179 MB, backend 90 MB |                          180 / 102 MB | GPUI atlas + fonts ≈ 80-120 MB                                                  |                   app 140 MB | S8     |
-| 13  | Page switch, click → new page rendered                                              |                   30.6 ms |                               43.4 ms | one 120 Hz frame (8.3 ms) + build                                               |                12 ms / 20 ms | S3     |
-| 14  | Whole-window frame build (layout + prepaint + paint)                                |    2.26 ms (page medians) |            10.8 ms (Destinations p95) | < 1 ms for a frame that changes one element                                     | 0.5 ms for an unchanged page | S1     |
-| 15  | Library, 500 recordings: open                                                       |      33.6 ms (first 50.1) |                               50.1 ms | one frame                                                                       |                        12 ms | S7     |
-| 16  | Library, 500 recordings: scroll frame build                                         |               p50 10.6 ms | p95 14.8 ms (every frame over 8.3 ms) | virtualized list: < 2 ms                                                        |                         2 ms | S7     |
-| 17  | Stop recording → final file on disk (1 min take, 6.3 MB)                            |                    226 ms |                                309 ms | FFmpeg flush ~60 ms; faststart rewrite grows with the file                      |       100 ms, flat in length | S9     |
-| 18  | Record start (Space → recording)                                                    |                    149 ms |                                155 ms | admission + encoder open ≈ 50 ms                                                |                        80 ms | S9     |
-| 19  | Backend events a second at idle (all events, one listener)                          |          33.5 /s, 33 KB/s |                                       | 0 when nothing changes                                                          |                       ≤ 1 /s | S4     |
-| 20  | Smoke command round trip (measurement floor)                                        |                   0.43 ms |                               0.54 ms |                                                                                 |                              |        |
-| 21  | Idle with a moving camera (fixture camera, dev-profile backend, 29.9 fps presented) |                app 3.23 % |                                       | the present itself (~0.5 %)                                                     |                          1 % | S2     |
-| 22  | Idle, source on, Clips ring armed (the default)                                     |                    9.34 % |                                9.40 % | 0 when nothing records                                                          |                   owner call | D1     |
-| 23  | Keystroke → rendered (typed into the open command palette)                          |                   14.1 ms |                                       | one 120 Hz frame + build                                                        |                        10 ms | S1     |
+| #   | Metric                                                                                                            |                    Median |                                   p95 | Floor (why)                                                                     |                       Target | Slice  |
+| --- | ----------------------------------------------------------------------------------------------------------------- | ------------------------: | ------------------------------------: | ------------------------------------------------------------------------------- | ---------------------------: | ------ |
+| 1   | Launch → backend ready (READY line)                                                                               |                     88 ms |                                117 ms | process spawn + DB open, ~50 ms                                                 |                        60 ms | S5     |
+| 2   | Launch → backend connected (`backend.ready`)                                                                      |                    523 ms |                                610 ms | WebSocket accept right after READY, ~100 ms                                     |                       150 ms | S5     |
+| 3   | Launch → main window + smoke server                                                                               |                    428 ms |                                588 ms | dyld of an 87 MB binary + AppKit window (~140 ms window → frame, plan 260 S0.5) |                       300 ms | S5     |
+| 4   | Launch → interactive Studio (Record drawn)                                                                        |                    810 ms |                                863 ms | ~300 ms                                                                         |                       400 ms | S5     |
+| 5   | Launch → first preview frame                                                                                      |                   2118 ms |                               2651 ms | backend connected + one compositor tick + Metal init (~20 ms) ≈ 300-500 ms      |                       500 ms | S5     |
+| 6   | Idle CPU, preview presenting an unchanged picture (app + backend)                                                 |                    5.35 % |                                6.36 % | ~0: nothing changes                                                             |                        0.3 % | S2     |
+| 6a  | of which app                                                                                                      |                    2.85 % |                                 3.3 % |                                                                                 |                        0.1 % | S2     |
+| 6b  | of which backend                                                                                                  |                     2.5 % |                                3.06 % |                                                                                 |                        0.2 % | S2     |
+| 7   | Idle with nothing presenting (test pattern: the release preview refuses it)                                       |                    2.35 % |                                2.56 % | ~0                                                                              |                        0.3 % | S6     |
+| 8   | Whole-window redraws a second, idle                                                                               |                         0 |                                     0 | 0                                                                               |                            0 | guard  |
+| 9   | Whole-window redraws a second, recording                                                                          |                     11.66 |                                 11.67 | 1 (the clock)                                                                   |             ≤ 1 full redraws | S1     |
+| 10  | CPU while recording 1080p30 (app + backend + FFmpeg)                                                              |                   18.37 % |                               18.75 % | VideoToolbox encode is on the media engine; compose + mux ≈ 5-6 %               |                          7 % | S1, S2 |
+| 10a | of which app                                                                                                      |                   10.97 % |                               11.51 % | the 1 s clock                                                                   |                        0.5 % | S1     |
+| 11  | CPU while live to a local RTMP listener                                                                           |                   19.57 % |                             25.64 %\* | as recording                                                                    |                          7 % | S1, S2 |
+| 11a | of which app                                                                                                      |                   12.33 % |                              16.9 %\* |                                                                                 |                        0.5 % | S1     |
+| 12  | Memory, idle (phys_footprint)                                                                                     | app 179 MB, backend 90 MB |                          180 / 102 MB | GPUI atlas + fonts ≈ 80-120 MB                                                  |                   app 140 MB | S8     |
+| 13  | Page switch, click → new page rendered                                                                            |                   30.6 ms |                               43.4 ms | one 120 Hz frame (8.3 ms) + build                                               |                12 ms / 20 ms | S3     |
+| 14  | Whole-window frame build (layout + prepaint + paint)                                                              |    2.26 ms (page medians) |            10.8 ms (Destinations p95) | < 1 ms for a frame that changes one element                                     | 0.5 ms for an unchanged page | S1     |
+| 15  | Library, 500 recordings: open                                                                                     |      33.6 ms (first 50.1) |                               50.1 ms | one frame                                                                       |                        12 ms | S7     |
+| 16  | Library, 500 recordings: scroll frame build                                                                       |               p50 10.6 ms | p95 14.8 ms (every frame over 8.3 ms) | virtualized list: < 2 ms                                                        |                         2 ms | S7     |
+| 17  | Stop recording → final file on disk (1 min take, 6.3 MB)                                                          |                    226 ms |                                309 ms | FFmpeg flush ~60 ms; faststart rewrite grows with the file                      |       100 ms, flat in length | S9     |
+| 18  | Record start (Space → recording)                                                                                  |                    149 ms |                                155 ms | admission + encoder open ≈ 50 ms                                                |                        80 ms | S9     |
+| 19  | Backend events a second at idle (all events, one listener)                                                        |          33.5 /s, 33 KB/s |                                       | 0 when nothing changes                                                          |                       ≤ 1 /s | S4     |
+| 20  | Smoke command round trip (measurement floor)                                                                      |                   0.43 ms |                               0.54 ms |                                                                                 |                              |        |
+| 21  | Idle with a moving camera (fixture camera, dev-profile backend, 29.9 fps presented)                               |                app 3.23 % |                                       | the present itself (~0.5 %)                                                     |                          1 % | S2     |
+| 22  | Idle, source on, Clips ring armed (the default)                                                                   |                    9.34 % |                                9.40 % | 0 when nothing records                                                          |                   owner call | D1     |
+| 23  | Keystroke → rendered (typed into the open command palette; from the base A/B runs, baseline-1 did not measure it) |                   14.3 ms |                                       | one 120 Hz frame + build                                                        |                        10 ms | S1     |
 
 \* run 3 ran at load 16-33 (another project's ffmpeg encode used 7 cores).
 
-### A/B: S1a, the page as a cached view (this PR's second commit)
+### S1 in this PR: the ping as a timed sprite
 
-Release builds, one cold launch each, run alternately base → cached → base →
-cached on 2026-12-14 02:41-03:13 (load 5-8 in the measured windows; the
-cached round 2 launch ran during a spike, its windows at 5-8):
+The StatusDot ping is an SVG disc with a timed transformation (scale
+0.5 → 1, alpha 1 → 0, ease-out, ≤ 30 presents/s): GPUI's renderer moves it
+between presents of the last scene (`scene.rs` `advance_animations`), so a
+step renders no view. Release builds, alternating base → fix → base → fix,
+2026-12-14 06:46-07:18 (`plans/261-evidence/ab2-*.json`; fix round 2's windows
+ran at load 20-37, another lane's build):
 
-| Metric                   | base r1 | base r2 |   cached r1 |   cached r2 |
+| Metric                   | base r1 | base r2 |      fix r1 |    fix r2\* |
 | ------------------------ | ------: | ------: | ----------: | ----------: |
-| Recording: app CPU       | 10.97 % | 10.88 % |  **5.81 %** |  **5.71 %** |
-| Recording: whole app     | 18.47 % | 18.32 % | **13.35 %** | **13.10 %** |
-| Live: app CPU            | 13.42 % | 13.25 % |  **7.24 %** |  **7.56 %** |
-| Live: whole app          | 21.25 % | 21.10 % | **15.25 %** | **15.57 %** |
-| Redraws/s recording      |   11.57 |   11.53 |       12.42 |       12.47 |
-| Idle CPU (preview on)    |  5.71 % |  5.56 % |      5.89 % |      5.68 % |
-| Page switch median       | 31.4 ms | 33.0 ms |     30.8 ms |     32.5 ms |
-| Keystroke → drawn median | 14.8 ms | 13.8 ms |     13.2 ms |     14.1 ms |
+| Redraws/s recording      |   11.67 |   11.46 |    **1.00** |    **1.02** |
+| Recording: app CPU       |  9.94 % | 13.31 % |  **4.81 %** |  **5.38 %** |
+| Recording: whole app     | 16.62 % | 22.09 % | **11.09 %** | **13.10 %** |
+| Redraws/s live           |   14.24 |   14.21 |    **3.81** |    **3.73** |
+| Live: app CPU            | 11.84 % | 15.97 % |  **6.64 %** |  **7.69 %** |
+| Idle CPU (preview on)    |  5.53 % |  6.09 % |      5.11 % |      5.43 % |
+| Page switch median       | 29.8 ms | 31.3 ms |     29.4 ms |     33.0 ms |
+| Keystroke → drawn median | 14.9 ms | 16.6 ms |     15.0 ms |     16.0 ms |
 
-**By-eye check, base vs cached (window shots, same scripts, 2026-12-14):**
-the first check found one difference: after a theme switch while recording,
-base showed the preview's "Starting the preview" card and cached a bare black
-stage. **It was a timing race in both builds, not the cache.** With the test
-pattern a release build never presents, and returning to the Studio flips the
-preview's phase to "presenting" (the last black frame, no words) for ~2.3 s
-until the next 750 ms watchdog tick sets it back to "healing" ("Opening
-preview…"). The first check's exact order, re-run twice per build with the
-phase logged at each shot: round 1 caught "healing" (the card) in both builds,
-round 2 "presenting" (the black stage) in both, base included. A fixed
-13-moment sequence (recording, a no-switch control, dark → light → dark, four
-pages, stop) matches pixel for pixel between the builds apart from the clock
-digits, the live desktop thumbnail and the Library's relative times. No change
-to S1a was needed. (Seen on both builds and not S1a's: the preview card's
-"healing"/"presenting" flicker on a return to the Studio, and the theme
-button's tooltip keeps "Switch to light theme" after the switch while the
-pointer stays on it.)
+Recording now redraws once a second (the session clock) and the app's
+recording cost roughly halves. Live keeps ~3.8 redraws/s from something else
+(S1 step 3 finds it). The ~2 points the app still spends above idle while
+recording are the sprite's presents (30 a second); 15 a second would halve
+that at a slightly coarser pulse. First launches of a freshly copied binary
+(both r1 and fix r2) pay ~2.5-3 s of macOS verification: their launch rows are
+not comparable.
 
-Same redraw rate, each redraw about 45 % cheaper: the app's recording cost
-halves. What is left is the Shell itself (sidebar, toolbar, status bar),
-rebuilt on every ping step: S1's step 2.
+Correctness, on debug builds of S1a and of this fix:
+`smoke:gpui-studio` passes on the fix. The accessibility tree keeps the Studio
+page while recording (132 nodes, "Stop recording" present in 12 of 12 samples,
+0-1 redraws per 250 ms). A Select on Output opens, follows ArrowDown and closes
+on a click outside, with real OS input (cua-driver key and click events).
+
+### Tried and reverted: S1a, each page a cached view
+
+The first version of this PR made each page a cached GPUI view
+(`.cached(size_full)` in `shell.rs` `page_body`). It halved the recording
+cost (app 10.9 % → 5.8 %, live 13.3 % → 7.4 %; A/B in
+`plans/261-evidence/ab-*.json`; its launch rows are first launches of
+a freshly copied binary plus a load spike, not comparable) and passed a by-eye A/B, but Neon's review
+found it is not correct in this GPUI fork, so it is reverted:
+
+- A cache hit replays layout, hitboxes and dispatch but pushes **no
+  accessibility nodes** (`patches/gpui-pre/src/window.rs` `reuse_prepaint`),
+  and `a11y.begin_frame()` clears the tree every frame: with VoiceOver or the
+  ui-driver on, every Shell-only redraw dropped the whole page from the tree.
+- A cached page re-renders only when a rendered _view_ under it notifies
+  (`mark_view_dirty` walks `dispatch_tree.view_node_ids`). Keyed-state
+  entities (`SelectOpen`, `MenuNav`) are not views: a Select's arrow and hover
+  highlight, a click outside, and menu hover and submenus froze on a cached page.
+- Draw-time work inside a page (Linux `note_docked_cover`) and reads it does
+  not observe (`StudioPage::stage_aspect`, permission snapshots) went stale.
+
+Reproduced on a debug S1a build (`plans/261-evidence/` and the scratch
+shots): while recording, `ui-tree` held 39 nodes in 12 of 12 samples, the
+Studio page's nodes ("Stop recording", "Edit scene") missing, 3 Shell-only
+redraws per 250 ms; on the Output page the tree held only the Shell, so the
+probe could not find the Select. The Select freeze (finding 2) did **not**
+reproduce on S1a, with the ui-driver (its hover and click call
+`window.refresh()`, which bypasses the cache) nor with real OS key and click
+events: the highlight followed ArrowDown and a click outside closed it. Menu
+hover and submenus were not checked. Finding 1 alone is reason enough to
+revert.
+
+Page caching comes back only with those fixed in `patches/gpui-pre` (push the
+cached subtree's a11y nodes on reuse; let keyed state dirty its view), as a
+slice of its own (S1b).
 
 ### Clips ring at idle (owner decision D1 of plan 191, now measured)
 
@@ -168,7 +198,7 @@ on pays, 3.7x the rest of the idle app.
 | Metric                                     | Can it get 10-100x better?                          | Why                                                                                                                                                                                                                                        |
 | ------------------------------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Idle CPU (6, 7)                            | **Yes, 10-50x**                                     | Nothing changes, yet the compositor renders 30 fps, publishes `preview.frameReady` 30 /s, the app leases, presents and releases each frame, and `diagnostics.stats` (13.8 KB) goes out 1.5 times a second. A static scene needs one frame. |
-| Redraws while recording/live (9, 10a, 11a) | **Yes, 10-20x for the app**                         | The status dot's 15 fps ping notifies the root view, and GPUI rebuilds and repaints the whole window for it (only one view in the app is cached). A cached page and a dot that repaints alone cut each step to a fraction.                 |
+| Redraws while recording/live (9, 10a, 11a) | **Yes, 10-20x for the app**                         | The status dot's 15 fps ping notifies the root view, and GPUI rebuilds and repaints the whole window for it (no production view is cached). A ping the renderer animates without rendering a view removes the redraws.                     |
 | CPU while recording/live, total (10, 11)   | **About 3x**                                        | Encoding is hardware; compose + mux remain (backend 6 %, FFmpeg 1 %).                                                                                                                                                                      |
 | Launch to first frame (5)                  | **3-5x**                                            | The first preview frame waits for the Studio's whole bootstrap (device list, settings, "its other reads", the source reconcile) before the first scene commit (#2786 order), then for a 750 ms watchdog tick to report.                    |
 | Launch to interactive (4)                  | **About 2x**                                        | Process load + AppKit window + first frame are fixed costs.                                                                                                                                                                                |
@@ -234,15 +264,16 @@ the counters and the A/B windows, not on stacks.
 | Slice | Title                                                                   | Depends on | Win                                                | Effort | Risk        |
 | ----- | ----------------------------------------------------------------------- | ---------- | -------------------------------------------------- | ------ | ----------- |
 | S0    | Measure: `pnpm perf:gpui`, the redraw counter, budgets (this PR)        | none       | the guard                                          | S      | low         |
-| S1    | Cache the page; a ping repaints a dot, not the window                   | S0         | recording/live app CPU 11 % → ≤ 1 %                | S-M    | medium      |
+| S1    | No whole-window redraw for an animation (the ping: this PR)             | S0         | recording/live app CPU 11 % → ≤ 4 %                | S      | low         |
+| S1b   | Cached views that stay correct (GPUI fork)                              | S1         | per-redraw cost of an unchanged page → ~0          | L      | high        |
 | S2    | Present only what changed: a static scene composes and presents nothing | S0         | idle 5.4 % → ≤ 0.5 %                               | M      | medium-high |
-| S3    | Page switch inside two frames                                           | S1         | 31 → 12 ms                                         | S      | low         |
+| S3    | Page switch inside two frames                                           | S0         | 31 → 12 ms                                         | S      | low         |
 | S4    | Event diet: send what a screen reads, when it changes                   | S0         | 33 events/s → ≤ 1; stats parsing off the idle path | M      | medium      |
 | S5    | Launch: first preview frame without waiting for the whole bootstrap     | S0         | first frame 2.1 s → 0.5 s; connected 523 → 150 ms  | M      | medium      |
 | S6    | One housekeeping tick: merge the backend's 1 s/500 ms timers            | S2         | idle backend floor                                 | S      | low         |
-| S7    | Library: a virtualized list                                             | S1         | scroll frame 10.6 → 2 ms at 500 rows               | S      | low         |
+| S7    | Library: a virtualized list                                             | S0         | scroll frame 10.6 → 2 ms at 500 rows               | S      | low         |
 | S8    | Memory: measure the atlas and caches, trim what's unbounded             | S0         | app 179 → 140 MB                                   | S      | low         |
-| S9    | Record start and stop → file flat in take length                        | S0         | stop → file 226 ms, flat for 1 h takes             | M      | medium      |
+| S9    | Record start and stop → file flat in take length                        | S0         | stop → file 226 ms, flat for 1 h takes             | M      | high        |
 | S10   | Perf gate in the loop: nightly `perf:gpui:gate` on main                 | S0         | gains stay                                         | S      | low         |
 
 Every slice's measurement is `pnpm perf:gpui -- --binary <its release build>
@@ -264,41 +295,53 @@ names another phase. "Done when" numbers are medians unless they say p95.
 (it does, `evidence/`).
 **Out of scope:** CI wiring (S10).
 
-## Slice S1 — Cache the page; a ping repaints a dot, not the window
+## Slice S1 — No whole-window redraw for an animation
 
-**Goal:** a redraw the page did not cause reuses the page's last frame.
+**Goal:** an animation that runs for minutes (the recording/live ping, a
+pulsing dot anywhere) never rebuilds the window.
 **Depends on:** S0.
-**Touches:** `apps/videorc/src/app/shell.rs` `page_body` (each page entity
-`.cached(StyleRefinement::default().size_full())`), then the sidebar and
-status bar as small views of their own; `crates/videorc-kit/src/status_dot.rs`.
+**Touches:** `crates/videorc-kit/src/status_dot.rs` (done in this PR: the ping
+is an SVG disc with `with_timed_transformation`); the other endless element
+animations: `skeleton.rs:68`, `spinner.rs:89`, the app's `request_animation_frame`
+loops (session player, go-live, first run, chat, stage draw).
 **Evidence:** recording redraws the window 11.66 times a second
-(`shellRenders`) from `StatusDot`'s `Animation::new(PING).repeat().with_max_fps(15)`
-(`status_dot.rs:158`), which notifies the view that rendered it
-(`patches/gpui-pre/src/elements/animation.rs:436-447`): the root Shell. GPUI then
-rebuilds every child, because only one view in the app is cached
-(`screens/avatar/library.rs:818`). App CPU: idle 2.9 %, recording 11.0 %,
-live 12.3 % (14.4 redraws/s): about 0.7 % of a core per redraw a second, ~7 ms of
-CPU per whole-window redraw. The cached view keeps working state: GPUI re-renders
-it when it notifies or when any entity it read in its last render notifies
-(`patches/gpui-pre/src/view.rs` `ViewElementState::accessed_entities`), and on any
-bounds change.
+(`shellRenders`) from `StatusDot`'s `Animation::new(PING).repeat().with_max_fps(15)`,
+which notifies the view that drew it
+(`patches/gpui-pre/src/elements/animation.rs:436-447`): the root Shell; no
+production view is cached, so the whole tree is rebuilt. App CPU: idle 2.9 %,
+recording 11.0 %, live 12.3 % (14.4 redraws/s): ~0.7 % of a core per redraw a
+second. A timed SVG transformation is moved by the renderer between presents
+of the last scene (`scene.rs` `advance_animations`), with no view rendered.
 **Steps:**
 
-1. Wrap each page entity in `page_body` in `.cached(page_box())`
-   (the experiment in this PR's last commit, measured there).
-2. Move the sidebar and the status bar into views of their own and cache
-   them, so a ping re-renders only the status bar.
-3. By eye, both themes: every page while recording (timer, meters, chat),
-   a theme switch, a window resize, the Library's Load more, the Scene
-   editor drag, dialogs over a page.
-   **Done when:** recording app CPU ≤ 2 % (from 11.0 %) and live ≤ 2 % (from
-   12.3 %), page switch p95 not worse, `pnpm smoke:gpui-studio` and the
-   recording-studio gates in `AGENTS.md` pass, and the by-eye list above shows
-   no stale page.
-   **Risk:** medium: a page that reads state outside an entity (a global, a
-   `watch` borrowed in render) would stop updating. GPUI tracks entity reads, not
-   globals: grep each page's `render` for `cx.global`/`.borrow()` first.
-   **Out of scope:** changing the ping's look or rate.
+1. The ping (this PR). A/B above.
+2. Skeleton and spinner: the same sprite technique where the shape allows
+   (a disc, a bar), else keep them (they run only while loading).
+3. Audit `request_animation_frame` loops that can outlive a user gesture.
+   **Done when:** `recordRedrawsPerSecond` and the live equivalent ≤ 1.5 (the
+   1 s clock), recording app CPU ≤ 4 % (from 11.0 %), `smoke:gpui-studio`
+   passes, and the ping is checked by eye in both themes and with Reduce Motion.
+   **Risk:** low: the sprite only moves pixels; the look must match
+   (`animate-ping`: 60 % → 0 opacity, 1x → 2x, ease-out).
+   **Out of scope:** page caching (S1b).
+
+## Slice S1b — Cached views that stay correct (GPUI fork work)
+
+**Goal:** a redraw a page did not cause reuses its frame, without dropping
+its accessibility nodes or freezing its widgets.
+**Depends on:** S1.
+**Touches:** `patches/gpui-pre/src/window.rs` (`reuse_prepaint` must replay the
+cached range's a11y nodes; `mark_view_dirty` must reach the view that read a
+keyed-state entity), then `apps/videorc/src/app/shell.rs` `page_body`.
+**Steps:** fix the two GPUI gaps with tests (a cached subtree's nodes survive a
+parent-only redraw; a `use_keyed_state` notify re-renders its cached view),
+then re-apply S1a's `.cached(size_full)` and audit each page's reads that it
+does not observe (Neon's table in the #3081 review: `stage_aspect`, permission
+snapshots, Linux `note_docked_cover`).
+**Done when:** ui-tree keeps every page node across 50 Shell-only redraws; a
+Select's arrow, hover and click-outside and a menu's hover and submenu work on
+every page; `frameBuildP95Ms` for an unchanged page ≤ 0.5 ms.
+**Risk:** high (framework change; upstream gpui behaviour).
 
 ## Slice S2 — Present only what changed
 
@@ -328,14 +371,20 @@ app 0.37 %, backend 2.0 %. So presenting an unchanged picture costs the app
    (`native-preview-surface-status.presentFps` ≥ 29.5 with `--camera fixture`),
    and `pnpm probe:preview-lifecycle`, `pnpm smoke:live-background`,
    `pnpm smoke:gpui-studio` pass.
-   **Risk:** medium-high: a layer that animates without changing an input freezes.
-   List every animated layer from `compositor.rs` before writing the check.
+   **Risk:** medium-high (recording and preview path): a layer that animates
+   without changing an input freezes. List every animated layer from
+   `compositor.rs` first, including HTML overlays, live captions, cursor motion,
+   live backgrounds, banners, transitions and the chat overlay. Skipping
+   `preview.frameReady` meets the preview stall watchdog and the first-frame
+   contract, so the gate is `pnpm smoke:recording-studio`
+   (`smoke:preview-overlay-presentation`, `smoke:preview-check-invisible`,
+   `smoke:html-overlay`, `smoke:captions-live`) as well as the probes above.
    **Out of scope:** the encoder legs' cadence.
 
 ## Slice S3 — Page switch inside two frames
 
 **Goal:** click → new page rendered ≤ 12 ms median, ≤ 20 ms p95 (from 30.6 / 43.4 ms).
-**Depends on:** S1 (cached pages make the switch frame build only the new page).
+**Depends on:** S0 (S1b's cached views would make the switch frame build only the new page, but S3 does not wait for it).
 **Touches:** `apps/videorc/src/app/shell.rs` `navigate` (~:2391: `set_active`
 on ~10 pages synchronously in the click), the pages whose first render
 rebuilds from the Studio snapshot.
@@ -344,7 +393,9 @@ Destinations 26-44 ms); whole-window frame build p95 up to 10.8 ms (Destinations
 **Steps:** time `navigate` and the first frame per page with the bench's
 `frameBuild` and a `Instant` around `set_active`; make `set_active` cheap
 (defer rebuilds to the shown page's first render), then re-measure.
-**Done when:** `pageSwitchMs` median ≤ 12, p95 ≤ 20.
+**Done when:** `pageSwitchMs` median ≤ 12, p95 ≤ 20, and leaving a page still
+stops its work at once (`set_active(false)` stays eager: mic meters, the camera
+frame poll, clocks), checked by `idleCpuPct` after visiting every page.
 **Risk:** low.
 
 ## Slice S4 — Event diet: send what a screen reads, when it changes
@@ -365,10 +416,14 @@ the telemetry watchers on the main thread.
 change (ignoring timestamps and counters); include `diagnostics.stats` in the
 app's socket only while Health shows (`EventFilter` update on page enter/leave);
 redact once at emit and check the filter before serializing.
-**Done when:** idle events on the app's socket ≤ 1 /s and ≤ 2 KB/s; recording
-app CPU drops by the parse cost (measure before: `sample` share of
-`BackendSocket::route_text`).
-**Risk:** medium: Health must still fill when opened.
+**Done when:** idle events on the app's socket ≤ 1 /s and ≤ 2 KB/s, recording
+app CPU drops by at least 0.5 points (`recordAppCpuPct`, A/B), and the
+consumers below still update.
+**Risk:** medium (recording/live observability): `studio.telemetry()` drives
+the Session section, the preview notes, Quick settings and the Destinations
+drop readiness, and Health logs background amber/red blips (#2786,
+`screens/health/mod.rs:129-145`). Split a small live-alert event from the full
+stats (or throttle) rather than dropping stats while Health is hidden.
 
 ## Slice S5 — Launch: first preview frame without the whole bootstrap
 
@@ -403,19 +458,23 @@ because the GPUI app sets `VIDEORC_ROOM_HOST=backend`), `html_overlay.rs:1020`
 (500 ms, takes two locks), `main.rs:1316` (500 ms), `live_status.rs:560`,
 `watchdog/mod.rs:655`, `supervisor_watch.rs:38`, `diagnostics.rs:2370` (1 s each).
 **Evidence:** with nothing presenting the backend still uses 2.0 % (test
-pattern window); `sample` shows the timers (evidence).
-**Done when:** idle backend (S2 applied) ≤ 0.2 %; wakeups/s from
-`sample`'s thread list ≤ 5.
+pattern window); the timers are listed from the code, not from stacks
+(`sample` returns no stacks for the smoke-launched backend, see above).
+**Done when:** idle backend (S2 applied) ≤ 0.2 % (`idleBackendCpuPct`), and
+the backend's wakeups a second ≤ 5, counted by a debug-build tick counter (or
+`xctrace` Time Profiler) rather than `sample`.
 **Risk:** low.
 
 ## Slice S7 — Library: a virtualized list
 
 **Goal:** Library scroll frame ≤ 2 ms at 500 rows (from p50 10.6 ms, every frame over 8.3 ms).
-**Depends on:** S1.
+**Depends on:** S0.
 **Touches:** `apps/videorc/src/screens/library/render.rs:765` (plain list with
 Load more), `library/mod.rs:357-376` (`view()` clones `LibraryData` and the
 snapshot every render).
-**Steps:** `uniform_list` for the rows; memoize the view on the data revision.
+**Steps:** `uniform_list` for the rows (it needs one row height: check rows
+with an expanded state, multi-file takes and badges first; else `list` with
+measured heights); memoize the view on the data revision.
 **Done when:** `libraryScrollFrameP95Ms` ≤ 4 and `libraryOpenMs` ≤ 12 at 500 rows,
 and at 5,000 rows (`--library-rows 5000`) the same within 2x.
 **Risk:** low.
@@ -427,8 +486,8 @@ and at 5,000 rows (`--library-rows 5000`) the same within 2x.
 **Steps:** `footprint -v` and `vmmap --summary` of the app at idle and after
 visiting every page; the glyph atlas, image cache (posters, backgrounds) and
 Metal buffers; cap any unbounded cache.
-**Done when:** app idle ≤ 140 MB after visiting every page, and flat over a
-30 min soak (the memory lane's soak harness).
+**Done when:** app idle ≤ 140 MB after visiting every page, and over a 30 min
+soak the footprint grows ≤ 5 MB after the first 5 minutes (≤ 10 MB/h).
 **Risk:** low.
 
 ## Slice S9 — Record start and stop → file
@@ -443,9 +502,13 @@ reads and writes the file once, so a 1 h, 2.7 GB take pays seconds.
 **Steps:** measure with `--rec-s 600`; write the moov up front (reserve
 space) or keep fragmented MP4 so no rewrite runs; open the encoder before the
 start ack where it is safe.
-**Done when:** `stopToFileMs` ≤ 100 for 1 min and ≤ 150 for 10 min takes.
-**Risk:** medium: every player and editor must still open the file
-(`pnpm smoke:recording-matrix`).
+**Done when:** `stopToFileMs` ≤ 100 for 1 min and ≤ 150 for 10 min takes, and
+`recordStartMs` ≤ 80.
+**Risk:** high (recording path): the raw MKV exists for crash safety mid-take;
+fragmented MP4 or a reserved moov changes crash recovery, editor seeking and
+separate-source multi-file takes. Gates: `pnpm smoke:recording-matrix`,
+`pnpm smoke:recording-studio`, `pnpm smoke:separate-source-fixture`,
+`pnpm smoke:record-latency:gate`, and a killed-mid-take recovery check.
 
 ## Slice S10 — Perf gate in the loop
 
@@ -468,7 +531,8 @@ the status bar) turns the gate red on `recordRedrawsPerSecond`.
   25 % for noise; `pnpm perf:gpui:gate` exits 1 on any metric over budget and
   names it, and lists metrics it could not measure instead of passing them.
 - **The ratchet**: a slice that lands a win lowers its metrics' budgets in the
-  same PR (S1: `recordRedrawsPerSecond` to 2, `recordAppCpuPct` to 2.5; S2:
+  same PR (S1 in this PR: `recordRedrawsPerSecond` 1.5, `recordAppCpuPct` 6.5,
+  `liveAppCpuPct` 9, `liveRedrawsPerSecond` 4.8; S2:
   `idleCpuPct` to 0.8 and `idleEventsPerSecond` to 2; and so on).
 - **When to run it**: before marking a perf slice ready (A/B against main's
   build, same hour), and nightly on main once S10 lands.
@@ -477,7 +541,9 @@ the status bar) turns the gate red on `recordRedrawsPerSecond`.
   is load-independent and the first thing to read: a new endless animation or
   a hidden page that notifies shows there before it shows in CPU.
 - **Review rule** (from the 12-03 StatusDot lesson): no `.repeat()` animation
-  and no per-tick `cx.notify()` outside a cached view.
+  and no per-tick `cx.notify()` for something that animates: an endless
+  animation is a timed sprite (`Svg::with_timed_transformation`, as the
+  StatusDot ping and the chrome ring), which renders no view.
 
 ## Not measured, and why
 
