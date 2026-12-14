@@ -14,9 +14,10 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { findChangelogEntryForPackageVersion, loadChangelogEntries } from './lib/changelog.mjs'
+import { loadChangelogEntries } from './lib/changelog.mjs'
 import {
   checkGpuiFeedDir,
+  gpuiMacosChangelogEntry,
   gpuiPackagedAppArgs,
   parseValidateArgs
 } from './lib/gpui-release-validation.mjs'
@@ -39,7 +40,8 @@ async function main() {
 }
 
 // The release being validated is `--version` (V-prime), so its changelog entry is
-// looked up by that version, not by Electron's release manifest. Fail closed;
+// looked up by that version, not by Electron's release manifest, and must list
+// `macos` (a Linux-only `-alpha.1` entry at the same version does not count). Fail closed;
 // VIDEORC_RELEASE_SKIP_CHANGELOG=1 downgrades a missing entry to a warning, as
 // Electron's gate does.
 async function validateChangelogGate(version) {
@@ -61,14 +63,12 @@ async function validateChangelogGate(version) {
   } catch (error) {
     return fail(`changelog entries failed validation: ${error.message}`)
   }
-  const entry = findChangelogEntryForPackageVersion(entries, version)
+  const { entry, problem } = gpuiMacosChangelogEntry(entries, version)
   if (entry) {
-    console.log(`[ok] changelog entry ${entry.version} (${entry.title})`)
+    console.log(`[ok] changelog entry ${entry.version} (${entry.title}) lists macos`)
     return true
   }
-  return fail(
-    `no changelog entry for ${version}: write changelog/<releaseId>.md (see changelog/README.md) or set VIDEORC_RELEASE_SKIP_CHANGELOG=1`
-  )
+  return fail(`${problem}, or set VIDEORC_RELEASE_SKIP_CHANGELOG=1`)
 }
 
 // The app and the DMG are checked by `check-gpui-packaged-app --release --notarized`;
