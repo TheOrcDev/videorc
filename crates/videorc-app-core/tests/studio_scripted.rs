@@ -722,6 +722,7 @@ fn screen_status(reused: bool) -> PreviewScreenStatus {
         } else {
             "Native screen preview started.".to_string()
         }),
+        matched_protected_window_ids: None,
     }
 }
 
@@ -749,6 +750,7 @@ fn devices(ids: &[&str]) -> DeviceList {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                builtin: None,
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
@@ -774,6 +776,7 @@ fn window_device(id: &str, name: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        builtin: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Window,
@@ -2449,6 +2452,58 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
             .protected_overlay_window_ids
             .is_empty()
     );
+}
+
+/// Plan 263 R3 gap 1: with the idle capture running (the Preview's, which
+/// Clips records from), a changed list reaches it in place; with none
+/// running, the list waits as before.
+#[tokio::test]
+async fn an_idle_screen_capture_takes_a_changed_list_in_place() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(
+        backend.count("preview.screen.start"),
+        0,
+        "no capture runs: nothing to change"
+    );
+
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({
+                "state": "live",
+                "sourceId": "screen:screencapturekit:1",
+                "sourceKind": "screen",
+            }),
+        })
+        .await;
+    studio.set_protected_overlay_window_ids(vec![40, 977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    {
+        let script = backend.script.lock().unwrap();
+        let sent = &script.screen_starts[0];
+        assert_eq!(sent.protected_overlay_window_ids, vec![40, 977]);
+        assert_eq!(
+            sent.sources.screen_id.as_deref(),
+            Some("screen:screencapturekit:1")
+        );
+    }
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "idle");
+
+    // The same list again: the capture already holds it.
+    studio.set_protected_overlay_window_ids(vec![977, 40]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // The ring light goes off: its id leaves the running capture too.
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(backend.count("preview.screen.start"), 2);
 }
 
 #[tokio::test]

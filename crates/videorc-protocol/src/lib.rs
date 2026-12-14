@@ -323,6 +323,12 @@ pub struct Device {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Plan 263 R3: cameras only, whether this is the computer's built-in
+    /// camera (macOS's built-in wide-angle camera, never an iPhone), so the
+    /// ring light lights the built-in display for it. Absent for every other
+    /// device and from older backends; never parsed out of `detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Deserialize)]
@@ -5251,6 +5257,13 @@ pub struct PreviewScreenStatus {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Plan 263 R3: the protected window ids the running display capture's
+    /// ScreenCaptureKit filter really holds (matched against its window
+    /// list at start and at every in-place update), never an echo of the
+    /// requested list. Absent for a capture with no such filter (a window
+    /// source, another platform) and from older backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_protected_window_ids: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -8318,5 +8331,48 @@ mod vertical_camera_framing_tests {
             "the same bytes"
         );
         assert!(!bytes.contains("verticalCameraFraming"));
+    }
+}
+
+#[cfg(test)]
+mod ring_light_capture_fixture {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../protocol-fixtures/ring-light-capture.json");
+
+    fn fixture(key: &str) -> serde_json::Value {
+        let all: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        all[key].clone()
+    }
+
+    /// Plan 263 R3: the matched ids round-trip, and a status without them
+    /// (an older backend, a window source) reads as absent and writes none.
+    #[test]
+    fn ring_light_capture_fixture_screen_status() {
+        let with = fixture("screenStatusWithMatched");
+        let status: PreviewScreenStatus = serde_json::from_value(with.clone()).unwrap();
+        assert_eq!(status.matched_protected_window_ids, Some(vec![412, 977]));
+        assert_eq!(serde_json::to_value(&status).unwrap(), with);
+
+        let without = fixture("screenStatusWithout");
+        let status: PreviewScreenStatus = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(status.matched_protected_window_ids, None);
+        let written = serde_json::to_value(&status).unwrap();
+        assert_eq!(written, without);
+        assert!(written.get("matchedProtectedWindowIds").is_none());
+    }
+
+    /// Plan 263 R3: `builtin` is a camera's, and absent everywhere else.
+    #[test]
+    fn ring_light_capture_fixture_device_builtin() {
+        let camera = fixture("builtinCamera");
+        let device: Device = serde_json::from_value(camera.clone()).unwrap();
+        assert_eq!(device.builtin, Some(true));
+        assert_eq!(serde_json::to_value(&device).unwrap(), camera);
+
+        let screen = fixture("screenDevice");
+        let device: Device = serde_json::from_value(screen.clone()).unwrap();
+        assert_eq!(device.builtin, None);
+        assert_eq!(serde_json::to_value(&device).unwrap(), screen);
     }
 }

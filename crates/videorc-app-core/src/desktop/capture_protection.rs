@@ -39,9 +39,14 @@ pub enum WindowRole {
     Notes,
     Captions,
     ProofSurface,
+    /// Plan 263: the ring light's native panel (not a GPUI window, never
+    /// Electron's). Always in Videorc's own capture filter on macOS.
+    RingLight,
 }
 
 impl WindowRole {
+    /// Electron's `VideorcWindowRole`s. [`WindowRole::RingLight`] is the
+    /// GPUI app's own and is not among them.
     pub const ALL: [WindowRole; 6] = [
         WindowRole::Main,
         WindowRole::Preview,
@@ -62,6 +67,7 @@ impl WindowRole {
             WindowRole::Notes => "#c41e3a",
             WindowRole::Captions => "#d2691e",
             WindowRole::ProofSurface => "#1e90a8",
+            WindowRole::RingLight => "#e0b020",
         }
     }
 }
@@ -131,7 +137,7 @@ pub fn window_in_capture_filter(
         return false;
     }
     match role {
-        WindowRole::Notes => true,
+        WindowRole::Notes | WindowRole::RingLight => true,
         WindowRole::Comments => hidden_from_stream,
         _ => false,
     }
@@ -428,6 +434,41 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         }));
+    }
+
+    /// Plan 263 R3: the ring light is always in the filter on macOS, and
+    /// never in it elsewhere; it never asks for content protection (its
+    /// panel sets `sharingType` itself, which helps legacy capturers only).
+    /// Notes' and the Stream Manager's rules are unchanged.
+    #[test]
+    fn the_ring_light_is_always_in_the_macos_filter_and_nowhere_else() {
+        for hidden in [false, true] {
+            assert!(window_in_capture_filter(
+                WindowRole::RingLight,
+                "darwin",
+                hidden
+            ));
+            for other in ["win32", "linux"] {
+                assert!(!window_in_capture_filter(
+                    WindowRole::RingLight,
+                    other,
+                    hidden
+                ));
+            }
+            for platform in PLATFORMS {
+                assert!(!window_requires_capture_protection(
+                    WindowRole::RingLight,
+                    platform,
+                    hidden
+                ));
+            }
+        }
+        assert!(!WindowRole::ALL.contains(&WindowRole::RingLight));
+        assert!(
+            !WindowRole::ALL
+                .iter()
+                .any(|role| role.smoke_marker() == WindowRole::RingLight.smoke_marker())
+        );
     }
 
     /// The rules and words are still Electron's.

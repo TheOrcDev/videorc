@@ -597,6 +597,7 @@ impl StudioSmoke {
             app: None,
             window_title: None,
             display_uuid: None,
+            builtin: None,
             id: id.to_string(),
             name: name.to_string(),
             kind,

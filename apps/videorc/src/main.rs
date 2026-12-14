@@ -791,7 +791,8 @@ fn main() -> Result<()> {
 
         // Ring light (plan 263): off until the streamer turns it on, and only
         // while the main window is open (`ExitGuard::close_main`, quit).
-        ring_light::install(paths.user_data_dir.clone(), cx);
+        let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
+        ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(

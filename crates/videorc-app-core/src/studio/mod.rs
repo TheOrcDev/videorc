@@ -549,8 +549,9 @@ pub struct CaptureExclusionAnswer {
     pub ids: Vec<u32>,
     /// Why it was sent: `"session-start"` (the capture a session is about to
     /// use starts with the list), `"in-session"` (a running capture takes
-    /// the new list in place) or `"screen-pick"` (an idle Screen pick moved
-    /// the capture to the picked screen or window).
+    /// the new list in place), `"screen-pick"` (an idle Screen pick moved
+    /// the capture to the picked screen or window) or `"idle"` (the idle
+    /// capture takes a changed list in place, plan 263 R3).
     pub reason: &'static str,
     /// The capture's state after it, or `None` when the request failed.
     pub screen_state: Option<PreviewScreenState>,
@@ -3152,6 +3153,10 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        // Plan 263 R3 gap 1: an idle screen capture (the Preview's, which
+        // Clips records from) takes a changed list too, never only a
+        // session's. Read before the Studio's lock.
+        let idle_capture_running = screen_capture_running(&self.telemetry.borrow());
         let request = {
             let inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
@@ -3161,22 +3166,31 @@ impl<B: StudioBackend> Studio<B> {
                 inner.session.phase(),
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
-            let Some((sources, video)) = inner.exclusion.session_capture.clone() else {
+            let (params, reason) = if capturing {
+                let Some((sources, video)) = inner.exclusion.session_capture.clone() else {
+                    return;
+                };
+                let params = PreviewScreenStartParams {
+                    sources,
+                    video,
+                    protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+                    ffmpeg_path: None,
+                };
+                (params, "in-session")
+            } else if inner.session.phase() == SessionPhase::Stopping || !idle_capture_running {
                 return;
+            } else {
+                let Some(params) = idle_screen_params(&inner) else {
+                    return;
+                };
+                (params, "idle")
             };
-            if !capturing || inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
+            if inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
                 return;
             }
-            let params = PreviewScreenStartParams {
-                sources,
-                video,
-                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
-                ffmpeg_path: None,
-            };
-            (pid, params)
+            (pid, params, reason)
         };
-        self.send_exclusion(request.0, request.1, "in-session")
-            .await;
+        self.send_exclusion(request.0, request.1, request.2).await;
     }
 
     /// Before `session.start`: the renderer's screen preview start
@@ -3225,19 +3239,8 @@ impl<B: StudioBackend> Studio<B> {
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let doc = &inner.capture.config;
-            let config = &inner.capture.view.config;
-            if doc["sources"]["captureOff"] == Value::Bool(true)
-                || !captures_screen(&config.sources)
-                || !crate::scenes::v2::layout_shows_screen(&doc["layout"])
-            {
+            let Some(params) = idle_screen_params(&inner) else {
                 return;
-            }
-            let params = PreviewScreenStartParams {
-                sources: config.sources.clone(),
-                video: config.video.clone(),
-                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
-                ffmpeg_path: None,
             };
             (pid, params)
         };
@@ -4278,6 +4281,36 @@ fn session_context(session: &SessionState) -> SessionContext<'_> {
         activity: session.activity(),
         failure_notice: session.runtime_notice().is_some(),
     }
+}
+
+/// The idle capture's `preview.screen.start` (the picked screen or window,
+/// with the list), or `None` for Off, a source that is no screen and a
+/// layout that draws none.
+fn idle_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
+    let doc = &inner.capture.config;
+    let config = &inner.capture.view.config;
+    if doc["sources"]["captureOff"] == Value::Bool(true)
+        || !captures_screen(&config.sources)
+        || !crate::scenes::v2::layout_shows_screen(&doc["layout"])
+    {
+        return None;
+    }
+    Some(PreviewScreenStartParams {
+        sources: config.sources.clone(),
+        video: config.video.clone(),
+        protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+        ffmpeg_path: None,
+    })
+}
+
+/// Whether `preview.screen.status` says a screen or window capture runs.
+fn screen_capture_running(telemetry: &health::HealthTelemetry) -> bool {
+    telemetry
+        .preview_screen
+        .as_ref()
+        .and_then(|status| status.get("state"))
+        .and_then(Value::as_str)
+        .is_some_and(|state| matches!(state, "live" | "starting"))
 }
 
 /// The backend's normalisation (`normalized_protected_overlay_window_ids`):

@@ -94,6 +94,8 @@ fn display_uuid(display: u32) -> Option<String> {
 struct MacScreen {
     info: ScreenInfo,
     frame: NSRect,
+    /// Its `CGDirectDisplayID`, as Videorc's screen capture names it.
+    display: u32,
 }
 
 /// `NSScreen.screens`, the first one the main display.
@@ -133,6 +135,7 @@ fn read_screens() -> Vec<MacScreen> {
                         scale: if scale > 0.0 { scale } else { 1.0 },
                     },
                     frame,
+                    display,
                 })
             })
             .collect()
@@ -506,6 +509,13 @@ impl Presenter for MacPresenter {
                 _ => "read-write",
             },
         })
+    }
+
+    fn capture_source_id(&self, display: &DisplayId) -> Option<String> {
+        self.screens
+            .iter()
+            .find(|screen| &screen.info.id == display)
+            .map(|screen| format!("screen:screencapturekit:{}", screen.display))
     }
 
     fn set_capturable(&mut self, capturable: bool) {

@@ -19,10 +19,14 @@
 pub mod macos;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, Global, Task};
 use serde_json::{Map, Value, json};
+use videorc_app_core::BackendClient;
+use videorc_app_core::Studio;
+use videorc_app_core::desktop::capture_protection::WindowRole;
 use videorc_app_core::ring_light::settings::UI_LOCAL_KEY;
 use videorc_app_core::ring_light::{
     DisplayId, Edge, Edges, Exclusion, FADE, Look, RingLight, RingLightSettings, RingLightState,
@@ -32,6 +36,79 @@ use videorc_app_core::studio::ui_local::UiLocal;
 
 /// The control's disabled reason where no presenter exists yet.
 pub const UNAVAILABLE_ELSEWHERE: &str = "The ring light isn't available on this system yet.";
+
+type AppStudio = Studio<BackendClient>;
+
+/// The capture filter's key for the light's panel
+/// (`HideFromStream::register_native`).
+pub const FILTER_KEY: &str = "ring-light";
+
+/// Q5's line, when Videorc's capture can't be shown to leave it out.
+pub const SHOWS_IN_CAPTURE: &str = "The ring light shows in your screen capture.";
+
+/// What Videorc's own running capture means for the light (plan 263 R3).
+/// `status` is the last `preview.screen.status`; `light_source` the capture
+/// source id of the light's screen (`screen:screencapturekit:<n>` on
+/// macOS), `None` when it can't be named; `window` the panel's number.
+///
+/// - No capture, a window source, or another screen: nothing to leave out.
+/// - A capture of the light's screen (or one that can't be told apart):
+///   confirmed only when the filter's matched ids hold the panel's number,
+///   never from the request.
+pub fn exclusion_from_capture(
+    status: Option<&Value>,
+    light_source: Option<&str>,
+    window: Option<u32>,
+) -> Exclusion {
+    let Some(status) = status else {
+        return Exclusion::NotNeeded;
+    };
+    let running = status
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|state| matches!(state, "live" | "starting"));
+    let screen = status.get("sourceKind").and_then(Value::as_str) == Some("screen");
+    if !running || !screen {
+        return Exclusion::NotNeeded;
+    }
+    let source = status.get("sourceId").and_then(Value::as_str);
+    if let (Some(light), Some(source)) = (light_source, source)
+        && light != source
+    {
+        return Exclusion::NotNeeded;
+    }
+    let matched = status
+        .get("matchedProtectedWindowIds")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| {
+            window.is_some_and(|window| ids.iter().any(|id| id.as_u64() == Some(u64::from(window))))
+        });
+    if matched {
+        Exclusion::Confirmed
+    } else {
+        Exclusion::Unconfirmed
+    }
+}
+
+/// The ring light's smoke marker (`WindowRole::RingLight.smoke_marker()`)
+/// as sRGB channels.
+fn marker_rgb() -> [f32; 3] {
+    let hex = WindowRole::RingLight.smoke_marker().trim_start_matches('#');
+    let channel = |at: usize| {
+        f32::from(u8::from_str_radix(hex.get(at..at + 2).unwrap_or("00"), 16).unwrap_or(0)) / 255.0
+    };
+    [channel(0), channel(2), channel(4)]
+}
+
+/// Debug builds: the negative control of `smoke:ring-light-capture`. With
+/// this in the launch env the panel stays out of Videorc's capture filter,
+/// so the same run must find the light in its capture (or the check proves
+/// nothing).
+pub const NO_EXCLUSION_ENV: &str = "VIDEORC_RING_LIGHT_NO_EXCLUSION";
+
+fn exclusion_withheld() -> bool {
+    cfg!(debug_assertions) && std::env::var(NO_EXCLUSION_ENV).is_ok_and(|value| value == "1")
+}
 
 /// The launch env that makes a smoke run draw the light (attended only).
 pub const VISIBLE_ENV: &str = "VIDEORC_RING_LIGHT_VISIBLE";
@@ -110,6 +187,11 @@ pub trait Presenter {
     /// Debug smokes: lets the OS's own window capture see the panel, so an
     /// attended check can take its picture.
     fn set_capturable(&mut self, _capturable: bool) {}
+    /// The id Videorc's screen capture gives `display`'s screen, to tell
+    /// whether the running capture shows it; `None` when unknown.
+    fn capture_source_id(&self, _display: &DisplayId) -> Option<String> {
+        None
+    }
 }
 
 /// A platform without a presenter: the control is disabled with a reason.
@@ -173,6 +255,11 @@ pub struct Core {
     presentation: Presentation,
     /// The last presenter error, for the smoke read-back and the log.
     last_error: Option<String>,
+    /// The last `preview.screen.status` (plan 263 R3).
+    capture: Option<Value>,
+    /// Debug smokes (`smoke:ring-light-capture`): the light in the ring
+    /// light's marker colour, so a capture can be searched for it.
+    marker: bool,
 }
 
 impl Core {
@@ -189,6 +276,8 @@ impl Core {
             camera_builtin: None,
             presentation: Presentation::Visible,
             last_error: None,
+            capture: None,
+            marker: false,
         }
     }
 
@@ -285,6 +374,35 @@ impl Core {
         }
     }
 
+    pub fn set_marker(&mut self, marker: bool) {
+        self.marker = marker;
+    }
+
+    /// A new `preview.screen.status`.
+    pub fn set_capture_status(&mut self, status: Option<Value>) {
+        self.capture = status;
+    }
+
+    /// What the running capture means for the light now, applied: a
+    /// confirmation or "no capture shows it" settles `Arming`; a capture that
+    /// stopped holding it puts the line back. Answers whether the state
+    /// changed.
+    pub fn settle_exclusion(&mut self) -> bool {
+        let Some(display) = self.light.state().display().cloned() else {
+            return false;
+        };
+        if !self.light.state().panel_shown() {
+            return false;
+        }
+        let source = self.presenter.capture_source_id(&display);
+        let exclusion = exclusion_from_capture(
+            self.capture.as_ref(),
+            source.as_deref(),
+            self.presenter.window_number(),
+        );
+        self.exclusion(exclusion)
+    }
+
     /// The screens changed: read them again and apply the display rules.
     pub fn screens_changed(&mut self, now: Instant) -> bool {
         self.presenter.refresh_screens();
@@ -303,7 +421,12 @@ impl Core {
         let state = self.light.state().clone();
         if let (true, Some(display)) = (state.panel_shown(), state.display()) {
             let lit = state.lit() && !self.invisible();
-            match self.presenter.show(display, &Look::of(&self.settings), lit) {
+            let mut look = Look::of(&self.settings);
+            if self.marker {
+                look.rgb = marker_rgb();
+                look.brightness = 1.0;
+            }
+            match self.presenter.show(display, &look, lit) {
                 Ok(()) => self.last_error = None,
                 Err(error) => self.last_error = Some(error),
             }
@@ -392,6 +515,11 @@ impl Core {
             "showsInCapture": state.shows_in_capture(),
             "unavailableReason": reason,
             "presentation": self.presentation.id(),
+            "marker": self.marker,
+            "capture": self.capture,
+            "captureSourceId": state
+                .display()
+                .and_then(|display| self.presenter.capture_source_id(display)),
             "cameraBuiltin": self.camera_builtin,
             "settings": serde_json::from_str::<Value>(&self.settings.to_stored())
                 .unwrap_or(Value::Null),
@@ -534,7 +662,44 @@ impl RingLightController {
         self.changed(cx);
     }
 
-    /// After any change: the arming timer, the presenter, the views.
+    /// A new `preview.screen.status` or camera from the Studio.
+    pub fn studio_changed(
+        &mut self,
+        capture: Option<Value>,
+        camera_builtin: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.set_camera_builtin(camera_builtin);
+        self.core.set_capture_status(capture);
+        if self.core.settle_exclusion() {
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The panel's number in Videorc's capture filter while it exists, out
+    /// of it once it is gone (plan 263 R3).
+    fn sync_filter(&self, cx: &mut App) {
+        if exclusion_withheld() {
+            crate::app::hide::HideFromStream::unregister_native(FILTER_KEY, cx);
+            return;
+        }
+        match self.core.window_number() {
+            Some(number) => {
+                crate::app::hide::HideFromStream::register_native(
+                    FILTER_KEY,
+                    number,
+                    WindowRole::RingLight,
+                    cx,
+                );
+            }
+            None => crate::app::hide::HideFromStream::unregister_native(FILTER_KEY, cx),
+        }
+    }
+
+    /// After any change: the arming timer, the presenter, the filter, the
+    /// views.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.arming = self.core.deadline().map(|deadline| {
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -552,8 +717,17 @@ impl RingLightController {
                 cx.background_executor()
                     .timer(FADE + Duration::from_millis(20))
                     .await;
-                let _ = this.update(cx, |this, _| this.core.finish_hide());
+                let _ = this.update(cx, |this, cx| {
+                    this.core.finish_hide();
+                    this.sync_filter(cx);
+                });
             }));
+        }
+        self.sync_filter(cx);
+        // A capture that doesn't show this screen settles arming at once.
+        if self.core.settle_exclusion() {
+            self.core.sync();
+            self.arming = None;
         }
         cx.notify();
     }
@@ -584,8 +758,83 @@ pub fn main_window_closed(cx: &mut App) {
 /// The app quits: the panel goes at once, with no fade.
 pub fn quit(cx: &mut App) {
     if let Some(controller) = controller(cx) {
-        controller.update(cx, |this, _| this.core.close_now());
+        controller.update(cx, |this, cx| {
+            this.core.close_now();
+            this.sync_filter(cx);
+        });
     }
+}
+
+/// What the light reads from the Studio: the running screen capture's
+/// status (only the fields it decides by, so a frame count never wakes it)
+/// and whether the Studio's camera is built in.
+fn studio_view(
+    telemetry: &videorc_app_core::studio::health::HealthTelemetry,
+    snapshot: &videorc_app_core::StudioSnapshot,
+) -> (Option<Value>, Option<bool>) {
+    let capture = telemetry.preview_screen.as_ref().map(|status| {
+        json!({
+            "state": status.get("state"),
+            "sourceKind": status.get("sourceKind"),
+            "sourceId": status.get("sourceId"),
+            "matchedProtectedWindowIds": status.get("matchedProtectedWindowIds"),
+        })
+    });
+    let camera = snapshot.settings.capture.sources.camera_id.as_deref();
+    let builtin = camera.and_then(|id| {
+        snapshot
+            .sources
+            .devices
+            .devices
+            .iter()
+            .find(|device| device.id == id)
+            .and_then(|device| device.builtin)
+    });
+    (capture, builtin)
+}
+
+/// Follows the Studio (on the core's runtime) and hands each change to the
+/// controller (on GPUI's).
+pub fn follow_studio(
+    controller: &Entity<RingLightController>,
+    studio: Arc<AppStudio>,
+    runtime: &tokio::runtime::Handle,
+    cx: &mut App,
+) {
+    let (send, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    runtime.spawn(async move {
+        let mut telemetry = studio.telemetry();
+        let mut snapshots = studio.watch();
+        let mut last = None;
+        loop {
+            let view = studio_view(
+                &telemetry.borrow_and_update(),
+                &snapshots.borrow_and_update(),
+            );
+            if last.as_ref() != Some(&view) {
+                last = Some(view.clone());
+                if send.send(view).is_err() {
+                    break;
+                }
+            }
+            tokio::select! {
+                changed = telemetry.changed() => if changed.is_err() { break },
+                changed = snapshots.changed() => if changed.is_err() { break },
+            }
+        }
+    });
+    let controller = controller.downgrade();
+    cx.spawn(async move |cx| {
+        while let Some((capture, builtin)) = changes.recv().await {
+            if controller
+                .update(cx, |this, cx| this.studio_changed(capture, builtin, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// `ring-light-state`.
@@ -597,6 +846,7 @@ pub fn smoke_state(cx: &App) -> Result<Value, String> {
 /// The keys `ring-light-set` takes.
 const SET_KEYS: &[&str] = &[
     "on",
+    "marker",
     "capturable",
     "display",
     "brightness",
@@ -633,6 +883,10 @@ pub fn smoke_set(params: &Map<String, Value>, cx: &mut App) -> Result<Value, Str
     };
     let on = bool_param("on")?;
     let capturable = bool_param("capturable")?;
+    let marker = bool_param("marker")?;
+    if marker == Some(true) && !cfg!(debug_assertions) {
+        return Err("ring-light-set: marker is a debug build's.".into());
+    }
     let auto_on = bool_param("autoOnSession")?;
     let brightness = number_param("brightness")?;
     let width = number_param("width")?;
@@ -690,6 +944,10 @@ pub fn smoke_set(params: &Map<String, Value>, cx: &mut App) -> Result<Value, Str
         );
         if let Some(capturable) = capturable {
             this.core.set_capturable(capturable);
+        }
+        if let Some(marker) = marker {
+            this.core.set_marker(marker);
+            this.changed(cx);
         }
         if let Some(on) = on {
             this.set_on(on, cx);
@@ -914,6 +1172,108 @@ mod tests {
                 assert_eq!(Presentation::from_env(true, smoke_run, visible), Visible);
             }
         }
+    }
+
+    fn screen_status(source: &str, matched: Option<Vec<u32>>) -> Value {
+        let mut status = json!({
+            "state": "live",
+            "sourceId": source,
+            "sourceKind": if source.starts_with("window:") { "window" } else { "screen" },
+        });
+        if let Some(matched) = matched {
+            status["matchedProtectedWindowIds"] = json!(matched);
+        }
+        status
+    }
+
+    #[test]
+    fn the_capture_confirms_only_with_the_panel_in_its_matched_ids() {
+        let light = Some("screen:screencapturekit:2");
+        let ours = screen_status("screen:screencapturekit:2", Some(vec![5, 977]));
+        assert_eq!(
+            exclusion_from_capture(Some(&ours), light, Some(977)),
+            Exclusion::Confirmed
+        );
+        let missed = screen_status("screen:screencapturekit:2", Some(vec![5]));
+        assert_eq!(
+            exclusion_from_capture(Some(&missed), light, Some(977)),
+            Exclusion::Unconfirmed
+        );
+        let older_backend = screen_status("screen:screencapturekit:2", None);
+        assert_eq!(
+            exclusion_from_capture(Some(&older_backend), light, Some(977)),
+            Exclusion::Unconfirmed,
+            "a status without matched ids never confirms"
+        );
+        assert_eq!(
+            exclusion_from_capture(Some(&ours), None, Some(977)),
+            Exclusion::Confirmed,
+            "an unnamed screen still needs the match"
+        );
+        assert_eq!(
+            exclusion_from_capture(Some(&missed), None, Some(977)),
+            Exclusion::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn no_capture_of_the_lights_screen_needs_nothing() {
+        let light = Some("screen:screencapturekit:2");
+        assert_eq!(
+            exclusion_from_capture(None, light, Some(1)),
+            Exclusion::NotNeeded
+        );
+        let other = screen_status("screen:screencapturekit:1", Some(vec![]));
+        assert_eq!(
+            exclusion_from_capture(Some(&other), light, Some(1)),
+            Exclusion::NotNeeded
+        );
+        let window = screen_status("window:screencapturekit:88", None);
+        assert_eq!(
+            exclusion_from_capture(Some(&window), light, Some(1)),
+            Exclusion::NotNeeded
+        );
+        let stopped = json!({ "state": "source-missing", "sourceKind": "screen" });
+        assert_eq!(
+            exclusion_from_capture(Some(&stopped), light, Some(1)),
+            Exclusion::NotNeeded
+        );
+    }
+
+    #[test]
+    fn a_capture_that_stops_holding_the_panel_puts_the_line_back() {
+        let (mut core, _, _) = core_with(
+            vec![screen("laptop", true, true)],
+            RingLightSettings::default(),
+        );
+        let now = Instant::now();
+        core.set_on(true, now);
+        core.sync();
+        // The fake presenter names no capture source: any screen capture
+        // must match its number (42).
+        core.set_capture_status(Some(screen_status(
+            "screen:screencapturekit:1",
+            Some(vec![42]),
+        )));
+        assert!(core.settle_exclusion());
+        assert_eq!(core.snapshot()["exclusion"], json!("confirmed"));
+        core.set_capture_status(Some(screen_status(
+            "screen:screencapturekit:1",
+            Some(vec![]),
+        )));
+        assert!(core.settle_exclusion());
+        assert_eq!(core.snapshot()["showsInCapture"], json!(true));
+        core.set_capture_status(None);
+        assert!(core.settle_exclusion());
+        assert_eq!(core.snapshot()["exclusion"], json!("not-needed"));
+    }
+
+    #[test]
+    fn the_marker_is_the_ring_lights_smoke_colour() {
+        let [red, green, blue] = marker_rgb();
+        assert!((red - 224.0 / 255.0).abs() < 1e-6);
+        assert!((green - 176.0 / 255.0).abs() < 1e-6);
+        assert!((blue - 32.0 / 255.0).abs() < 1e-6);
     }
 
     #[test]

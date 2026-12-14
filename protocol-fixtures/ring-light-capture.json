@@ -1,0 +1,39 @@
+{
+  "$comment": "Ring light (plan 263 R3) wire shapes. Absent fields are omitted, never null. Rust: cargo test -p videorc-protocol ring_light_capture_fixture.",
+  "screenStatusWithMatched": {
+    "state": "live",
+    "sourceId": "screen:screencapturekit:1",
+    "sourceKind": "screen",
+    "targetFps": 30,
+    "framesCaptured": 12,
+    "droppedFrames": 0,
+    "includeCursor": true,
+    "excludeCurrentProcessWindows": false,
+    "updatedAt": "2026-12-14T22:00:00+00:00",
+    "matchedProtectedWindowIds": [412, 977]
+  },
+  "screenStatusWithout": {
+    "state": "live",
+    "sourceId": "window:screencapturekit:88",
+    "sourceKind": "window",
+    "targetFps": 30,
+    "framesCaptured": 12,
+    "droppedFrames": 0,
+    "includeCursor": true,
+    "excludeCurrentProcessWindows": false,
+    "updatedAt": "2026-12-14T22:00:00+00:00"
+  },
+  "builtinCamera": {
+    "id": "camera:avfoundation:builtin",
+    "name": "MacBook Pro Camera",
+    "kind": "camera",
+    "status": "available",
+    "builtin": true
+  },
+  "screenDevice": {
+    "id": "screen:screencapturekit:1",
+    "name": "Studio Display",
+    "kind": "screen",
+    "status": "available"
+  }
+}
