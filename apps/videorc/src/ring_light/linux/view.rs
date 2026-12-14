@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, Hsla, IntoElement, ParentElement, Pixels, Render, RenderImage, Rgba, Styled,
-    Window, canvas, div, fill, linear_color_stop, linear_gradient, point, px, size,
+    Bounds, Context, Hsla, IntoElement, ParentElement, Pixels, Render, RenderImage, Styled, Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use videorc_app_core::ring_light::geometry::FADE_START;
 use videorc_app_core::ring_light::{
@@ -178,15 +178,17 @@ impl LightView {
     }
 }
 
+/// sRGB channels and an alpha (0 to 1) as `0xRRGGBBAA`, the form the kit
+/// paints a colour from (`hsla(token)`). The light's colour is the warmth's,
+/// never a theme token, so it is packed here rather than named.
+fn packed(rgb: [f32; 3], alpha: f32) -> u32 {
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (byte(rgb[0]) << 24) | (byte(rgb[1]) << 16) | (byte(rgb[2]) << 8) | byte(alpha)
+}
+
 /// The colour at full strength with `alpha`.
 fn colour(look: &Look, alpha: f32) -> Hsla {
-    Rgba {
-        r: look.rgb[0],
-        g: look.rgb[1],
-        b: look.rgb[2],
-        a: alpha,
-    }
-    .into()
+    videorc_kit::theme::hsla(packed(look.rgb, alpha))
 }
 
 /// The gradient's direction for an edge: from the screen edge inwards
@@ -317,15 +319,7 @@ fn paint(
             // No compositor: nothing is blended, so the strip is the colour
             // at its brightness over black, opaque.
             let rgb = look.rgb.map(|channel| channel * look.brightness * opacity);
-            window.paint_quad(fill(
-                bounds,
-                Hsla::from(Rgba {
-                    r: rgb[0],
-                    g: rgb[1],
-                    b: rgb[2],
-                    a: 1.0,
-                }),
-            ));
+            window.paint_quad(fill(bounds, videorc_kit::theme::hsla(packed(rgb, 1.0))));
         }
         Part::Whole => {
             let Some(layout) = layout else {
