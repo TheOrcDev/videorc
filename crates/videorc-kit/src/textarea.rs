@@ -10,6 +10,10 @@
 //!
 //! Notes and other full-bleed surfaces call [`Textarea::plain`] to drop the
 //! fill, rim and ring (Electron's `bg-transparent border-0 focus-visible:ring-0`).
+//!
+//! A right-click opens the same menu as [`Input`](crate::input::Input)'s
+//! (`text_menu`): spelling suggestions, then Cut, Copy, Paste and Select All,
+//! as the browser's native menu did on Electron's `<textarea>`.
 
 use gpui::{
     App, ElementId, Entity, Focusable, IntoElement, Pixels, SharedString, Window, prelude::*, px,
@@ -159,6 +163,7 @@ impl RenderOnce for Textarea {
         } else {
             hsla(fade(with_alpha(t.input, 0.5)))
         };
+        let menu_id = SharedString::from(format!("{}/text-menu", self.id));
         let mut frame = gpui_base::InputBase::new(self.id)
             .semantic_owner(self.state.entity_id())
             .focused(focused)
@@ -197,6 +202,142 @@ impl RenderOnce for Textarea {
         if let Some(label) = self.accessibility_label {
             frame = frame.accessibility_label(label);
         }
+        // The field's right-click menu (`text_menu`), as `Input`'s: a
+        // right-click focuses the field first, so the menu's rows act on it
+        // and focus comes back to it. A disabled field offers none.
+        if !disabled {
+            let focus = self.state.read(cx).focus_handle(cx);
+            frame = frame.on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
+                focus.focus(window, cx);
+            });
+            let state = self.state.clone();
+            frame = crate::context_menu::attach(
+                frame,
+                menu_id,
+                move |window, cx| crate::input::build_text_menu(&state, window, cx),
+                window,
+                cx,
+            );
+        }
         frame.child(self.state.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext, Context, Entity, Focusable, IntoElement, Modifiers, MouseButton, ParentElement,
+        Render, Styled, TestAppContext, Window, div, point, px,
+    };
+
+    use super::{Textarea, TextareaState};
+
+    struct Host {
+        state: Entity<TextareaState>,
+        disabled: bool,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(Textarea::new("notes", &self.state).disabled(self.disabled))
+        }
+    }
+
+    fn mount<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+        disabled: bool,
+    ) -> (Entity<Host>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            gpui_base::LayoutDirection::Ltr.set_global(cx);
+            gpui_base::init(cx);
+        });
+        let text = text.to_string();
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
+            Host { state, disabled }
+        });
+        window.run_until_parked();
+        (view, window)
+    }
+
+    #[gpui::test]
+    fn right_click_opens_text_menu_and_select_all_acts_on_textarea(cx: &mut TestAppContext) {
+        let text = "hello\nworld";
+        let (view, window) = mount(cx, text, false);
+        let state = view.read_with(window, |host, _| host.state.clone());
+        let field_focus = state.read_with(window, |state, cx| state.focus_handle(cx));
+
+        // Right-clicking focuses the field first, then opens the context menu
+        // (moving focus onto the menu panel).
+        let pos = point(px(20.0), px(20.0));
+        window.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(
+                window.focused(cx).is_some(),
+                "context menu should hold focus after right-click"
+            );
+            assert!(
+                !field_focus.is_focused(window),
+                "menu panel should take focus from the textarea while open"
+            );
+        });
+
+        // Escape closes the menu and returns focus to the textarea.
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        window.update(|window, _| {
+            assert!(
+                field_focus.is_focused(window),
+                "closing the menu should return focus to the textarea"
+            );
+        });
+
+        // Re-open the menu and choose Select All (the last row) via keyboard.
+        window.update(|window, cx| window.blur(cx));
+        window.run_until_parked();
+        window.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+        window.run_until_parked();
+        window.simulate_keystrokes("end");
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+
+        state.read_with(window, |state, _| {
+            assert_eq!(state.selected_range(), 0..text.len());
+        });
+    }
+
+    #[gpui::test]
+    fn disabled_textarea_offers_no_right_click_menu(cx: &mut TestAppContext) {
+        let (view, window) = mount(cx, "locked", true);
+        let state = view.read_with(window, |host, _| host.state.clone());
+        let field_focus = state.read_with(window, |state, cx| state.focus_handle(cx));
+
+        window.simulate_mouse_down(
+            point(px(20.0), px(20.0)),
+            MouseButton::Right,
+            Modifiers::none(),
+        );
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(
+                window.focused(cx).is_none() || field_focus.is_focused(window),
+                "disabled textarea must not open a context menu on right-click"
+            );
+        });
+        window.simulate_keystrokes("end");
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        state.read_with(window, |state, _| {
+            assert!(
+                state.selected_range().is_empty(),
+                "disabled textarea has no menu to run Select All"
+            );
+        });
     }
 }
