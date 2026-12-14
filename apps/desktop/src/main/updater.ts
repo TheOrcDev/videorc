@@ -30,6 +30,7 @@ import { createWindowsSignatureVerifier } from './updater-signature'
 import {
   BACKGROUND_RECHECK_INTERVAL_MS,
   isMissingUpdateFeedError,
+  missingFeedStatusEvent,
   settleStatusAfterCheck,
   shouldAutoDownload,
   shouldBackgroundRecheck,
@@ -337,16 +338,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-// A caught updater failure becomes the benign 'unsupported' state when it is
-// just an unpublished feed (no channel for this platform yet); otherwise it is
-// a real, user-facing error.
+// A caught updater failure becomes a benign, rechecked state when it is just a
+// missing feed (none published for Windows yet, or turned off for a rollback);
+// otherwise it is a real, user-facing error.
 function setStatusFromUpdaterError(message: string): void {
   setStatus(
     updateStatusFromEvent(
       isMissingUpdateFeedError(message)
-        ? process.platform === 'win32'
-          ? { type: 'unsupported', reason: 'windows-feed-unpublished' }
-          : { type: 'unsupported' }
+        ? missingFeedStatusEvent(process.platform)
         : { type: 'error', message }
     )
   )

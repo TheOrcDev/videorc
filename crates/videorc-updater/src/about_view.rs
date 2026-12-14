@@ -21,6 +21,11 @@ use crate::status::{UnsupportedReason, UpdateStatus};
 pub const UPDATE_INSTALL_BLOCKED: &str =
     "Finish your recording or stream first. Installing restarts Videorc.";
 
+/// What the row says while the feed is turned off (plan 262 Q4: a rollback
+/// turns the feed off). Electron's `about-update-view.ts` says the same.
+pub const FEED_UNAVAILABLE: &str =
+    "No update is available right now. Videorc will check again later.";
+
 /// The row's one control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateRowControl {
@@ -137,6 +142,16 @@ pub fn update_row_view(status: &UpdateStatus, capture_active: bool) -> UpdateRow
             Some(UpdateRowControl::Link {
                 label: "Open account page",
                 page: "account",
+            }),
+        ),
+        // The feed is turned off for now (a rollback): this build still
+        // updates itself, so it never says it doesn't, and Check again stays.
+        UpdateStatus::Unsupported {
+            reason: Some(UnsupportedReason::FeedUnavailable),
+        } => row(
+            FEED_UNAVAILABLE,
+            Some(UpdateRowControl::Check {
+                label: "Check again",
             }),
         ),
         UpdateStatus::Unsupported { reason: None } => row(
@@ -361,6 +376,37 @@ mod tests {
                 control: Some(UpdateRowControl::Check {
                     label: "Check again"
                 }),
+            }
+        );
+    }
+
+    #[test]
+    fn keeps_check_again_and_never_says_doesnt_update_itself_while_the_feed_is_off() {
+        let off = update_row_view(
+            &UpdateStatus::Unsupported {
+                reason: Some(UnsupportedReason::FeedUnavailable),
+            },
+            false,
+        );
+        assert_eq!(
+            off,
+            UpdateRowView::Row {
+                description: "No update is available right now. Videorc will check again later."
+                    .to_string(),
+                control: Some(UpdateRowControl::Check {
+                    label: "Check again"
+                }),
+            }
+        );
+        assert!(!description(&off).contains("doesn't update itself"));
+        // A build that really can't update itself keeps its own row.
+        assert_eq!(
+            update_row_view(&UpdateStatus::Unsupported { reason: None }, false),
+            UpdateRowView::Row {
+                description:
+                    "This build doesn't update itself. Download new versions from videorc.com."
+                        .to_string(),
+                control: Some(DOWNLOADS_PAGE),
             }
         );
     }

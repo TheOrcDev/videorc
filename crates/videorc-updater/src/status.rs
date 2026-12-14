@@ -13,6 +13,11 @@ pub enum UnsupportedReason {
     /// The Linux version check could not tell (offline, or videorc.com lists
     /// no Linux release for this line yet). Rechecked.
     LinuxVersionUnknown,
+    /// A macOS build that updates itself found its feed turned off (a 404 on
+    /// the feed file): a rollback darkens the feed until a fixed release is
+    /// published. The build still updates itself, so it keeps checking and
+    /// About keeps "Check again". Rechecked.
+    FeedUnavailable,
 }
 
 /// The auto-update status. `Unsupported` is what a build that cannot update
@@ -111,10 +116,11 @@ pub const BACKGROUND_RECHECK_INTERVAL_MS: u64 = 30 * 60 * 1000;
 
 /// Check again only from settled states: never while a check or a download
 /// is in flight, never once an update is staged (it applies on the next
-/// quit), and never when updates are unsupported. Two exceptions to the
+/// quit), and never when updates are unsupported. Three exceptions to the
 /// last: a Windows build whose feed is not published yet, since an update
-/// can be published at any time; and Linux, whose notice check keeps watching
-/// for the next release. `Available` with no download running
+/// can be published at any time; a macOS feed turned off for a rollback,
+/// which comes back on with the fixed release; and Linux, whose notice check
+/// keeps watching for the next release. `Available` with no download running
 /// means the background download failed, and checking again retries it.
 pub fn should_background_recheck(status: &UpdateStatus) -> bool {
     match status {
@@ -129,7 +135,9 @@ pub fn should_background_recheck(status: &UpdateStatus) -> bool {
         UpdateStatus::Unsupported { reason } => matches!(
             reason,
             Some(
-                UnsupportedReason::WindowsFeedUnpublished | UnsupportedReason::LinuxVersionUnknown
+                UnsupportedReason::WindowsFeedUnpublished
+                    | UnsupportedReason::LinuxVersionUnknown
+                    | UnsupportedReason::FeedUnavailable
             )
         ),
     }
@@ -280,6 +288,11 @@ mod tests {
         // the release after the one it already announces.
         assert!(should_background_recheck(&UpdateStatus::Unsupported {
             reason: Some(UnsupportedReason::LinuxVersionUnknown)
+        }));
+        // A macOS feed turned off for a rollback (plan 262 Q4) keeps checking:
+        // it comes back on with the fixed release.
+        assert!(should_background_recheck(&UpdateStatus::Unsupported {
+            reason: Some(UnsupportedReason::FeedUnavailable)
         }));
         assert!(should_background_recheck(
             &UpdateStatus::DownloadAvailable {

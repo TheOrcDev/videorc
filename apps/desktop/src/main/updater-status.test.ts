@@ -4,6 +4,7 @@ import {
   BACKGROUND_RECHECK_INTERVAL_MS,
   clampPercent,
   isMissingUpdateFeedError,
+  missingFeedStatusEvent,
   settleStatusAfterCheck,
   shouldAutoDownload,
   shouldBackgroundRecheck,
@@ -29,6 +30,24 @@ describe('isMissingUpdateFeedError', () => {
     expect(isMissingUpdateFeedError('sha512 checksum mismatch')).toBe(false)
     // A 404 mid-download of a package is a real failure, not a missing manifest.
     expect(isMissingUpdateFeedError('HttpError: 404 Videorc-0.9.25-win-x64.exe')).toBe(false)
+  })
+})
+
+// Plan 262 Q4: a rollback turns the feed off, and the feed answers 404. On
+// macOS that used to settle as plain 'unsupported', which stopped every
+// background re-check and told the streamer the build doesn't update itself.
+describe('missingFeedStatusEvent', () => {
+  it('reads a macOS 404 on latest-mac.yml as a feed turned off, and keeps checking', () => {
+    expect(isMissingUpdateFeedError('HttpError: 404 latest-mac.yml')).toBe(true)
+    const status = updateStatusFromEvent(missingFeedStatusEvent('darwin'))
+    expect(status).toEqual({ phase: 'unsupported', reason: 'feed-unavailable' })
+    expect(shouldBackgroundRecheck(status)).toBe(true)
+  })
+
+  it('keeps a Windows build on its unpublished-feed state', () => {
+    const status = updateStatusFromEvent(missingFeedStatusEvent('win32'))
+    expect(status).toEqual({ phase: 'unsupported', reason: 'windows-feed-unpublished' })
+    expect(shouldBackgroundRecheck(status)).toBe(true)
   })
 })
 
@@ -82,7 +101,10 @@ describe('updater status mapping', () => {
     expect(shouldBackgroundRecheck({ phase: 'checking' })).toBe(false)
     expect(shouldBackgroundRecheck({ phase: 'downloading', percent: 40 })).toBe(false)
     expect(shouldBackgroundRecheck({ phase: 'downloaded', version: '1.2.3' })).toBe(false)
+    // A build that really can't update itself (dev, unpackaged, no feed
+    // config) never checks in the background.
     expect(shouldBackgroundRecheck({ phase: 'unsupported' })).toBe(false)
+    expect(shouldBackgroundRecheck({ phase: 'unsupported', reason: 'feed-unavailable' })).toBe(true)
     // A Windows build with no feed yet keeps checking: signing in or a public
     // Alpha can open one while the app stays open.
     expect(

@@ -1660,6 +1660,9 @@ impl Shell {
                                 Some("linux-version-unknown") => Some(
                                     videorc_app_core::updater::UnsupportedReason::LinuxVersionUnknown,
                                 ),
+                                Some("feed-unavailable") => Some(
+                                    videorc_app_core::updater::UnsupportedReason::FeedUnavailable,
+                                ),
                                 Some(other) => {
                                     return Err(format!("unknown updaterStatus.reason {other:?}"));
                                 }

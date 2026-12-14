@@ -5877,7 +5877,13 @@ export type UpdateStatus =
   // it (no public Alpha feed, and no signed-in pilot access). Rechecked.
   // `linux-version-unknown`: the Linux version check could not tell (offline,
   // or videorc.com lists no Linux release for this line yet). Rechecked.
-  | { phase: 'unsupported'; reason?: 'windows-feed-unpublished' | 'linux-version-unknown' }
+  // `feed-unavailable`: a macOS build that updates itself found its feed
+  // turned off (a 404 on latest-mac.yml; a rollback turns the feed off, plan
+  // 262 Q4). It still updates itself. Rechecked.
+  | {
+      phase: 'unsupported'
+      reason?: 'windows-feed-unpublished' | 'linux-version-unknown' | 'feed-unavailable'
+    }
 
 export type AccountCallbackEnvelope = {
   id: string
