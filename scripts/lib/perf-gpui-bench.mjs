@@ -189,3 +189,121 @@ export function parseTimelineMarks(log) {
   }
   return marks
 }
+
+/**
+ * The bench's summary: every metric's median, p95, min, max and count over
+ * the runs. A phase that failed part-way (a recording that never started, a
+ * stream that never came up) leaves its metrics with n = 0, never a throw.
+ */
+export function summarizeAll(results) {
+  const q = results.quiet
+  const u = results.ui
+  const l = results.library
+  const pick = (list, fn) => list.map(fn).filter((v) => typeof v === 'number')
+  const pageAll = u.flatMap((run) => Object.values(run.pages).flat())
+  const frameP95 = u.flatMap((run) =>
+    Object.values(run.frameBuild).map((f) => (typeof f?.p95 === 'number' ? f.p95 : null))
+  )
+  const frameMedian = u.flatMap((run) =>
+    Object.values(run.frameBuild).map((f) => (typeof f?.p50 === 'number' ? f.p50 : null))
+  )
+  return {
+    launchBackendReadyMs: summarize([
+      ...pick(q, (r) => r.launch?.backendReadyMs),
+      ...pick(u, (r) => r.launch?.backendReadyMs)
+    ]),
+    launchBackendConnectedMs: summarize([
+      ...pick(q, (r) => r.launch?.backendConnectedMs),
+      ...pick(u, (r) => r.launch?.backendConnectedMs)
+    ]),
+    launchWindowMs: summarize([
+      ...pick(q, (r) => r.launch?.smokeServerMs),
+      ...pick(u, (r) => r.launch?.smokeServerMs)
+    ]),
+    launchFirstFrameMs: summarize(pick(q, (r) => r.launch?.firstPresentMs)),
+    launchInteractiveMs: summarize(pick(u, (r) => r.launch?.interactiveMs)),
+    idleCpuPct: summarize(
+      pick(q, (r) => r.idle?.cpu.totalPct),
+      2
+    ),
+    idleAppCpuPct: summarize(
+      pick(q, (r) => r.idle?.cpu.byRolePct.app),
+      2
+    ),
+    idleBackendCpuPct: summarize(
+      pick(q, (r) => r.idle?.cpu.byRolePct.backend),
+      2
+    ),
+    idleRedrawsPerSecond: summarize(
+      pick(q, (r) => r.idle?.redrawsPerSecond),
+      2
+    ),
+    idleEventsPerSecond: summarize(
+      pick(q, (r) => r.idle?.events?.perSecond),
+      2
+    ),
+    idleEventKbPerSecond: summarize(
+      pick(q, (r) => r.idle?.events?.kbPerSecond),
+      2
+    ),
+    idlePatternCpuPct: summarize(
+      pick(q, (r) => r.idlePattern?.cpu.totalPct),
+      2
+    ),
+    idlePatternRedrawsPerSecond: summarize(
+      pick(q, (r) => r.idlePattern?.redrawsPerSecond),
+      2
+    ),
+    idleClipsCpuPct: summarize(
+      pick(q, (r) => r.idleClips?.cpu.totalPct),
+      2
+    ),
+    idleClipsFfmpegCpuPct: summarize(
+      pick(q, (r) => r.idleClips?.cpu.byRolePct.ffmpeg),
+      2
+    ),
+    memoryAppMb: summarize(pick(q, (r) => r.idle?.memoryMb.app)),
+    memoryBackendMb: summarize(pick(q, (r) => r.idle?.memoryMb.backend)),
+    recordCpuPct: summarize(
+      pick(q, (r) => r.record?.window?.cpu.totalPct),
+      2
+    ),
+    recordAppCpuPct: summarize(
+      pick(q, (r) => r.record?.window?.cpu.byRolePct.app),
+      2
+    ),
+    recordRedrawsPerSecond: summarize(
+      pick(q, (r) => r.record?.window?.redrawsPerSecond),
+      2
+    ),
+    recordStartMs: summarize(pick(q, (r) => r.record?.startMs)),
+    stopToFileMs: summarize(pick(q, (r) => r.record?.stopToFileMs)),
+    liveCpuPct: summarize(
+      pick(q, (r) => r.live?.window?.cpu.totalPct),
+      2
+    ),
+    liveAppCpuPct: summarize(
+      pick(q, (r) => r.live?.window?.cpu.byRolePct.app),
+      2
+    ),
+    liveRedrawsPerSecond: summarize(
+      pick(q, (r) => r.live?.window?.redrawsPerSecond),
+      2
+    ),
+    pageSwitchMs: summarize(pageAll),
+    frameBuildMedianMs: summarize(frameMedian, 2),
+    frameBuildP95Ms: summarize(frameP95, 2),
+    keystrokeMs: summarize(u.flatMap((r) => r.keystroke)),
+    sceneSwitchPresentedMs: summarize(u.flatMap((r) => r.sceneSwitch.map((s) => s.presentedMs))),
+    smokeRttMs: summarize(
+      u.map((r) => r.smokeRttMs?.median),
+      2
+    ),
+    libraryOpenMs: summarize(l.flatMap((r) => r.open)),
+    libraryFirstOpenMs: summarize(l.map((r) => r.open[0])),
+    libraryScrollFrameP95Ms: summarize(
+      pick(l, (r) => r.scrollFrameMs?.p95),
+      2
+    )
+  }
+}

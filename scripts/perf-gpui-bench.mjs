@@ -53,6 +53,7 @@ import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import {
   checkBudgets,
+  summarizeAll,
   cpuBetween,
   parsePsRows,
   parseTimelineMarks,
@@ -128,6 +129,8 @@ const load1 = () => round(loadavg()[0], 2)
 
 /** What a Ctrl-C must stop: this run's own app, device guard and RTMP listener. */
 const cleanups = new Set()
+/** Device-guard trips across every launch of the run; any trip fails the run. */
+const guardBreaches = []
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     for (const cleanup of [...cleanups]) await Promise.resolve(cleanup()).catch(() => undefined)
@@ -228,7 +231,25 @@ async function launch({ args, runDir, label, env = {} }) {
   })
   const smoke = app.connections['preview-motion-ready']
   const backend = app.connections['backend-ready']
-  const ws = await connectBackend(backend, 15000)
+  // The app is up: from here a Ctrl-C or a failed connect stops it.
+  let ws = null
+  let guard = null
+  const stop = async () => {
+    cleanups.delete(stop)
+    try {
+      ws?.close()
+    } catch {}
+    await app.stop()
+    if (guard && guard.exitCode === null) guard.kill('SIGTERM')
+    writeFileSync(join(stateDir, 'app-output.log'), lines.join('\n'))
+  }
+  cleanups.add(stop)
+  try {
+    ws = await connectBackend(backend, 15000)
+  } catch (error) {
+    await stop()
+    throw error
+  }
   const rpc = (method, params = {}, timeoutMs = 15000) => request(ws, timeoutMs, method, params)
   const command = (name, params = {}, timeoutMs = 15000) =>
     requestSmokeCommand(smoke, name, params, { timeoutMs })
@@ -236,7 +257,6 @@ async function launch({ args, runDir, label, env = {} }) {
   const backendPid = Number(backend.pid)
   // A covered GPUI window stops drawing: keep ours in front for every window.
   await requestSmokeCommand(smoke, 'main-window-focus', {}).catch(() => undefined)
-  let guard = null
   if (args.devguard) {
     const groups = new Set([appPid])
     try {
@@ -249,7 +269,11 @@ async function launch({ args, runDir, label, env = {} }) {
     guard.stdout.setEncoding('utf8')
     guard.stdout.on('data', (text) => {
       lines.push(`[devguard] ${text.trim()}`)
-      if (/BREACH/.test(text)) log(`DEVICE GUARD TRIPPED: ${text.trim()}`)
+      if (/BREACH/.test(text)) {
+        // A camera or microphone turned on: the run fails, whatever it measured.
+        guardBreaches.push({ label, text: text.trim() })
+        log(`DEVICE GUARD TRIPPED: ${text.trim()}`)
+      }
     })
   }
   const pids = () => ({
@@ -257,16 +281,6 @@ async function launch({ args, runDir, label, env = {} }) {
     backendPid,
     tree: processTree(psSnapshot(), [appPid, backendPid])
   })
-  const stop = async () => {
-    cleanups.delete(stop)
-    try {
-      ws.close()
-    } catch {}
-    await app.stop()
-    if (guard && guard.exitCode === null) guard.kill('SIGTERM')
-    writeFileSync(join(stateDir, 'app-output.log'), lines.join('\n'))
-  }
-  cleanups.add(stop)
   return {
     app,
     smoke,
@@ -846,18 +860,27 @@ async function libraryRun({ args, runDir, results }) {
     const ui = createUiDriver(seedSession.smoke, { app: 'gpui' })
     await ui.press('Space')
     const started = await waitRecording(seedSession, (s) => s?.state === 'recording', 15000)
+    // Never measure an empty Library: no seed take is a named error.
+    if (!started) throw new Error('library: the seed take never started')
     await sleep(3000)
     await ui.press('Space')
     const stopped = await waitRecording(seedSession, (s) => s?.state !== 'recording', 60000)
-    await resolveFinalRecordingPath({ started, stopped, timeoutMs: 120000, pollMs: 50 }).catch(
-      () => null
-    )
+    const file = await resolveFinalRecordingPath({
+      started,
+      stopped,
+      timeoutMs: 120000,
+      pollMs: 50
+    }).catch(() => null)
+    if (!file) throw new Error('library: the seed take left no final file')
     await sleep(3000)
   } finally {
     await seedSession.stop()
   }
   const cloned = cloneSessions(dbPath, args.libraryRows)
   log(`library: ${cloned} recordings in ${dbPath}`)
+  if (cloned < args.libraryRows) {
+    throw new Error(`library: ${cloned} rows seeded, ${args.libraryRows} asked for`)
+  }
   const r = { rows: cloned, open: [] }
   // The same profile, relaunched: copy its database into the new launch's dir.
   const session = await launch({
@@ -899,7 +922,7 @@ async function libraryRun({ args, runDir, results }) {
   results.library.push(r)
 }
 
-/** Copies the newest recording's row N-1 times, with new ids (node:sqlite). */
+/** Copies the newest recording's row N-1 times, with new ids (a python3 -I sqlite3 script). */
 function cloneSessions(dbPath, n) {
   const script = `
 import sqlite3, sys, uuid
@@ -921,121 +944,6 @@ print(db.execute("select count(*) from sessions").fetchone()[0])
   })
   if (result.status !== 0) throw new Error(`library seed failed: ${result.stderr}`)
   return Number(result.stdout.trim())
-}
-
-// ---------------------------------------------------------------- summary
-
-function summarizeAll(results) {
-  const q = results.quiet
-  const u = results.ui
-  const l = results.library
-  const pick = (list, fn) => list.map(fn).filter((v) => typeof v === 'number')
-  const pageAll = u.flatMap((run) => Object.values(run.pages).flat())
-  const frameP95 = u.flatMap((run) =>
-    Object.values(run.frameBuild).map((f) => (typeof f?.p95 === 'number' ? f.p95 : null))
-  )
-  const frameMedian = u.flatMap((run) =>
-    Object.values(run.frameBuild).map((f) => (typeof f?.p50 === 'number' ? f.p50 : null))
-  )
-  return {
-    launchBackendReadyMs: summarize([
-      ...pick(q, (r) => r.launch?.backendReadyMs),
-      ...pick(u, (r) => r.launch?.backendReadyMs)
-    ]),
-    launchBackendConnectedMs: summarize([
-      ...pick(q, (r) => r.launch?.backendConnectedMs),
-      ...pick(u, (r) => r.launch?.backendConnectedMs)
-    ]),
-    launchWindowMs: summarize([
-      ...pick(q, (r) => r.launch?.smokeServerMs),
-      ...pick(u, (r) => r.launch?.smokeServerMs)
-    ]),
-    launchFirstFrameMs: summarize(pick(q, (r) => r.launch?.firstPresentMs)),
-    launchInteractiveMs: summarize(pick(u, (r) => r.launch?.interactiveMs)),
-    idleCpuPct: summarize(
-      pick(q, (r) => r.idle?.cpu.totalPct),
-      2
-    ),
-    idleAppCpuPct: summarize(
-      pick(q, (r) => r.idle?.cpu.byRolePct.app),
-      2
-    ),
-    idleBackendCpuPct: summarize(
-      pick(q, (r) => r.idle?.cpu.byRolePct.backend),
-      2
-    ),
-    idleRedrawsPerSecond: summarize(
-      pick(q, (r) => r.idle?.redrawsPerSecond),
-      2
-    ),
-    idleEventsPerSecond: summarize(
-      pick(q, (r) => r.idle?.events?.perSecond),
-      2
-    ),
-    idleEventKbPerSecond: summarize(
-      pick(q, (r) => r.idle?.events?.kbPerSecond),
-      2
-    ),
-    idlePatternCpuPct: summarize(
-      pick(q, (r) => r.idlePattern?.cpu.totalPct),
-      2
-    ),
-    idlePatternRedrawsPerSecond: summarize(
-      pick(q, (r) => r.idlePattern?.redrawsPerSecond),
-      2
-    ),
-    idleClipsCpuPct: summarize(
-      pick(q, (r) => r.idleClips?.cpu.totalPct),
-      2
-    ),
-    idleClipsFfmpegCpuPct: summarize(
-      pick(q, (r) => r.idleClips?.cpu.byRolePct.ffmpeg),
-      2
-    ),
-    memoryAppMb: summarize(pick(q, (r) => r.idle?.memoryMb.app)),
-    memoryBackendMb: summarize(pick(q, (r) => r.idle?.memoryMb.backend)),
-    recordCpuPct: summarize(
-      pick(q, (r) => r.record?.window.cpu.totalPct),
-      2
-    ),
-    recordAppCpuPct: summarize(
-      pick(q, (r) => r.record?.window.cpu.byRolePct.app),
-      2
-    ),
-    recordRedrawsPerSecond: summarize(
-      pick(q, (r) => r.record?.window.redrawsPerSecond),
-      2
-    ),
-    recordStartMs: summarize(pick(q, (r) => r.record?.startMs)),
-    stopToFileMs: summarize(pick(q, (r) => r.record?.stopToFileMs)),
-    liveCpuPct: summarize(
-      pick(q, (r) => r.live?.window?.cpu.totalPct),
-      2
-    ),
-    liveAppCpuPct: summarize(
-      pick(q, (r) => r.live?.window?.cpu.byRolePct.app),
-      2
-    ),
-    liveRedrawsPerSecond: summarize(
-      pick(q, (r) => r.live?.window?.redrawsPerSecond),
-      2
-    ),
-    pageSwitchMs: summarize(pageAll),
-    frameBuildMedianMs: summarize(frameMedian, 2),
-    frameBuildP95Ms: summarize(frameP95, 2),
-    keystrokeMs: summarize(u.flatMap((r) => r.keystroke)),
-    sceneSwitchPresentedMs: summarize(u.flatMap((r) => r.sceneSwitch.map((s) => s.presentedMs))),
-    smokeRttMs: summarize(
-      u.map((r) => r.smokeRttMs?.median),
-      2
-    ),
-    libraryOpenMs: summarize(l.flatMap((r) => r.open)),
-    libraryFirstOpenMs: summarize(l.map((r) => r.open[0])),
-    libraryScrollFrameP95Ms: summarize(
-      pick(l, (r) => r.scrollFrameMs?.p95),
-      2
-    )
-  }
 }
 
 async function main() {
@@ -1088,6 +996,7 @@ async function main() {
   const loaded = loads.some((value) => typeof value === 'number' && value > args.maxLoad)
   meta.finishedAt = new Date().toISOString()
   meta.loaded = loaded
+  meta.guardBreaches = guardBreaches
   let budgets = null
   if (args.budgets) {
     budgets = checkBudgets(summary, JSON.parse(readFileSync(args.budgets, 'utf8')))
@@ -1104,9 +1013,16 @@ async function main() {
     log(`  ${name.padEnd(30)} median ${s.median ?? 'n/a'}  p95 ${s.p95 ?? 'n/a'}  (n=${s.n})`)
   }
   if (results.errors.length) log(`${results.errors.length} phase(s) failed; see raw.json errors`)
+  for (const breach of guardBreaches)
+    log(`FAIL: device guard tripped in ${breach.label}: ${breach.text}`)
   if (budgets?.missing.length)
     log(`FAIL: budgeted metrics not measured: ${budgets.missing.join(', ')}`)
-  if (budgets?.failures.length || budgets?.missing.length || results.errors.length)
+  if (
+    budgets?.failures.length ||
+    budgets?.missing.length ||
+    results.errors.length ||
+    guardBreaches.length
+  )
     process.exitCode = 1
 }
 

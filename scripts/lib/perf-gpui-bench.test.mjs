@@ -9,7 +9,8 @@ import {
   parseTimelineMarks,
   parseTopMem,
   processTree,
-  summarize
+  summarize,
+  summarizeAll
 } from './perf-gpui-bench.mjs'
 
 test('ps cputime parses the macOS and the POSIX forms', () => {
@@ -92,4 +93,32 @@ test('the backend log gives the stop path its phases', () => {
     { kind: 'stop', session: '"abc"', phase: 'captions-drained', atMs: 120, deltaMs: 20 },
     { kind: 'start', session: '"abc"', phase: 'bridge-first-frame', atMs: 300, deltaMs: 300 }
   ])
+})
+
+test('a recording that never started leaves its metrics empty, not a crash', () => {
+  const window = (pct) => ({
+    cpu: { totalPct: pct, byRolePct: { app: pct / 2, backend: pct / 2 } },
+    redrawsPerSecond: 1,
+    memoryMb: { app: 170, backend: 90 },
+    events: { perSecond: 30, kbPerSecond: 30 },
+    load1: { before: 5, after: 5 }
+  })
+  const summary = summarizeAll({
+    quiet: [
+      { launch: { backendReadyMs: 90 }, idle: window(5), record: { startMs: null }, live: {} },
+      {
+        launch: { backendReadyMs: 80 },
+        idle: window(6),
+        record: { startMs: 120, window: window(10) }
+      }
+    ],
+    ui: [],
+    library: [],
+    errors: []
+  })
+  assert.equal(summary.recordCpuPct.n, 1)
+  assert.equal(summary.recordCpuPct.median, 10)
+  assert.equal(summary.recordRedrawsPerSecond.n, 1)
+  assert.equal(summary.liveCpuPct.n, 0)
+  assert.equal(summary.idleCpuPct.median, 5.5)
 })
