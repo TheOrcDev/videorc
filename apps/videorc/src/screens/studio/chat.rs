@@ -477,7 +477,19 @@ impl ChatSection {
                     )
                 })
                 .collect();
-            Rc::make_mut(&mut self.avatars).retain(|url, _| keep.contains(url));
+            // Evicted pictures leave GPUI's image cache too: dropped from
+            // the map alone, each stayed decoded for the life of the app.
+            let avatars = Rc::make_mut(&mut self.avatars);
+            let evicted: Vec<String> = avatars
+                .keys()
+                .filter(|url| !keep.contains(*url))
+                .cloned()
+                .collect();
+            for url in evicted {
+                if let Some(picture) = avatars.remove(&url) {
+                    picture.release(cx);
+                }
+            }
         }
         self.notice = notice;
         self.body = body;

@@ -7,7 +7,7 @@ use gpui::{
 };
 use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
 use videorc_kit::{
-    button::Button,
+    button::{Button, ButtonSize},
     command::{CommandInput, InputState},
     field::Field,
     kbd::{Kbd, kbd_group},
@@ -1048,4 +1048,76 @@ fn the_controls_2542_found_unnamed_have_names(cx: &mut TestAppContext) {
         ],
         "the stepper's buttons changed: if they are named or gone now, empty this list"
     );
+}
+
+/// The sidebar's theme button as the shell builds it: its tooltip says what
+/// a press does, so a press changes the words.
+struct ThemeToggle {
+    dark: bool,
+}
+
+impl ThemeToggle {
+    fn flip(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        cx.notify();
+    }
+}
+
+impl Render for ThemeToggle {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let words = if self.dark {
+            "Switch to light theme"
+        } else {
+            "Switch to dark theme"
+        };
+        div().size_full().child(
+            Button::new("theme-toggle")
+                .size(ButtonSize::Icon)
+                .accessibility_label("Toggle color theme")
+                .tooltip(words)
+                .child("T")
+                .on_click(cx.listener(|this, _, _, cx| this.flip(cx))),
+        )
+    }
+}
+
+/// 2026-12-14: after a press on the theme button its tooltip still said
+/// "Switch to light theme" while the pointer stayed on it. GPUI keeps the
+/// tooltip it built (or is about to build, from a pointer that came in
+/// before the press) until the pointer leaves; the tooltip now reads the
+/// button's words as they are.
+#[gpui::test]
+fn a_tooltip_says_what_the_next_press_does(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let (view, window) = cx.add_window_view(|_, _| ThemeToggle { dark: true });
+    window.update(|window, _| window.activate_a11y_in_process());
+    let snapshot = tree(window);
+    let bounds = UiSelector::label("Toggle color theme")
+        .find(&snapshot)
+        .and_then(|node| node.bounds)
+        .expect("the theme button has bounds");
+    let center = point(
+        px((bounds.x + bounds.width / 2.0) as f32),
+        px((bounds.y + bounds.height / 2.0) as f32),
+    );
+    let says = |window: &mut VisualTestContext, words: &str| {
+        UiSelector::label(words).find(&tree(window)).is_some()
+    };
+
+    // The pointer comes in and presses before the hover delay is up: the
+    // tooltip that then shows names the press after this one.
+    window.simulate_mouse_move(center, None, Modifiers::none());
+    window.simulate_click(center, Modifiers::none());
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    window.run_until_parked();
+    assert!(says(window, "Switch to dark theme"), "the tooltip shows");
+    assert!(!says(window, "Switch to light theme"), "not the old words");
+
+    // A tooltip on screen follows a change with the pointer still (the D
+    // key flips the theme too).
+    view.update(window, |this, cx| this.flip(cx));
+    assert!(says(window, "Switch to light theme"));
+    assert!(!says(window, "Switch to dark theme"));
 }

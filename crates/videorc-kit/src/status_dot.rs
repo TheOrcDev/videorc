@@ -36,8 +36,9 @@ use crate::{
 /// One ping.
 pub const PING: Duration = Duration::from_secs(1);
 /// The ping's presents a second (see the module header). Each is a present
-/// of the window's last scene, not a redraw.
-pub const PING_FPS: f32 = 30.0;
+/// of the window's last scene, not a redraw; 15 a second matches the shipped
+/// pulse rate while keeping whole-window Metal presents low.
+pub const PING_FPS: f32 = 15.0;
 const DOT: f32 = 6.0;
 /// The ring at its largest, twice the dot: the sprite's size.
 const RING: f32 = DOT * 2.0;

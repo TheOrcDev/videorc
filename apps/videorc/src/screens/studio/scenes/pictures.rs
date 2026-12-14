@@ -132,16 +132,27 @@ impl ScenesSection {
                         PicturesAnswer::Keep => {}
                         PicturesAnswer::Unsupported => {
                             stills.unsupported = true;
-                            stills.images.clear();
+                            let old = std::mem::take(&mut stills.images);
+                            crate::screens::chat_media::release_images(old.into_values(), cx);
                             cx.notify();
                         }
                         PicturesAnswer::Pictures(pictures) => {
-                            stills.images = pictures
-                                .into_iter()
-                                .map(|(key, jpeg)| {
-                                    (key, Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
-                                })
-                                .collect();
+                            // The last stills leave GPUI with their answer:
+                            // live grabs, so each refresh is new images.
+                            let old = std::mem::replace(
+                                &mut stills.images,
+                                pictures
+                                    .into_iter()
+                                    .map(|(key, jpeg)| {
+                                        (key, Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
+                                    })
+                                    .collect(),
+                            );
+                            crate::screens::chat_media::release_replaced(
+                                old.into_values(),
+                                stills.images.values(),
+                                cx,
+                            );
                             cx.notify();
                         }
                     }

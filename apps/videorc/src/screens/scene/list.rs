@@ -792,18 +792,27 @@ impl ScenePage {
                 return;
             };
             let _ = this.update(cx, |page, cx| {
-                page.row_stills = pictures
-                    .into_iter()
-                    .map(|(key, jpeg)| {
-                        (
-                            key,
-                            std::sync::Arc::new(gpui::Image::from_bytes(
-                                gpui::ImageFormat::Jpeg,
-                                jpeg,
-                            )),
-                        )
-                    })
-                    .collect();
+                // Each opening asks again: the last stills leave GPUI.
+                let old = std::mem::replace(
+                    &mut page.row_stills,
+                    pictures
+                        .into_iter()
+                        .map(|(key, jpeg)| {
+                            (
+                                key,
+                                std::sync::Arc::new(gpui::Image::from_bytes(
+                                    gpui::ImageFormat::Jpeg,
+                                    jpeg,
+                                )),
+                            )
+                        })
+                        .collect(),
+                );
+                crate::screens::chat_media::release_replaced(
+                    old.into_values(),
+                    page.row_stills.values(),
+                    cx,
+                );
                 cx.notify();
             });
         })

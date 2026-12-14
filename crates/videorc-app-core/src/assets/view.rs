@@ -1,6 +1,8 @@
 //! Pure Images-page helpers (`lib/banners.ts`, `lib/live-backgrounds.ts`,
 //! `tabs/assets-tab.tsx` status badges).
 
+use serde_json::Value;
+
 use crate::scenes::background::LIVE_BACKGROUND_IDS;
 
 use super::copy;
@@ -266,6 +268,19 @@ pub fn live_background_still_for(
         .then(|| live_background_still_line(status.reason))
 }
 
+/// Whether the Images page asks the compositor how it draws the live
+/// background: only while the scene's background is a live one, the only
+/// one a still line can be about. The app's socket doesn't hear
+/// `compositor.status` (main.rs `backend_events` leaves it out), so the page
+/// asks (`compositor.status` by RPC) while it shows and this holds.
+pub fn wants_live_background_status(working_background: Option<&Value>) -> bool {
+    working_background
+        .and_then(|background| background.get("live"))
+        .and_then(|live| live.get("id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+}
+
 /// The ten live backgrounds the Images page offers, in catalogue order.
 pub fn live_backgrounds_offered() -> &'static [&'static str] {
     &LIVE_BACKGROUND_IDS
@@ -455,6 +470,33 @@ mod tests {
         };
         assert_eq!(live_background_still_for(Some(&moving), "side-rays"), None);
         assert_eq!(live_background_still_for(None, "side-rays"), None);
+    }
+
+    /// The Images page hears no `compositor.status` events, so it asks for
+    /// the live background's status, but only while the scene shows a live
+    /// background (2026-12-13: the still line never showed, the page waited
+    /// for an event the app's socket leaves out).
+    #[test]
+    fn the_live_background_status_is_asked_for_only_with_a_live_background() {
+        use serde_json::json;
+        let live = json!({"assetId": "live-silk", "live": {"id": "silk", "look": "satin"}});
+        assert!(wants_live_background_status(Some(&live)));
+        assert!(wants_live_background_status(Some(
+            &json!({"live": {"id": "side-rays"}})
+        )));
+        for background in [
+            json!({"assetId": "bundled-dusk"}),
+            json!({"assetId": "x", "live": null}),
+            json!({"live": {"id": ""}}),
+            json!({"live": {"look": "satin"}}),
+            Value::Null,
+        ] {
+            assert!(
+                !wants_live_background_status(Some(&background)),
+                "{background}"
+            );
+        }
+        assert!(!wants_live_background_status(None));
     }
 
     #[test]

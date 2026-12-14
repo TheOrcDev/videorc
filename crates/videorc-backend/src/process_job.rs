@@ -25,7 +25,13 @@ pub fn spawn_owned_std(command: &mut StdCommand) -> io::Result<StdChild> {
     Ok(child)
 }
 
+/// The child's whole output. The child dies with this future: a caller's
+/// timeout or a dropped request kills it instead of leaving it running (the
+/// audio meter once kept the microphone open that way). Spawned children
+/// that must outlive their caller (MP4 exports) use [`spawn_owned_tokio`] or
+/// [`status_owned_tokio`], which leave `kill_on_drop` to the caller.
 pub async fn output_owned_tokio(command: &mut TokioCommand) -> io::Result<ProcessOutput> {
+    command.kill_on_drop(true);
     spawn_owned_tokio(command)?.wait_with_output().await
 }
 
@@ -481,5 +487,83 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "inherited pipe drain must remain bounded with the child process tree"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod output_tests {
+    use std::time::Duration;
+
+    use super::{hung_child, output_owned_tokio};
+
+    /// A timed-out `output_owned_tokio` kills its child, whatever the
+    /// caller set on the command.
+    #[tokio::test]
+    async fn a_timed_out_output_kills_its_child() {
+        let (mut command, pid_file) = hung_child::command("output");
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(400), output_owned_tokio(&mut command))
+                .await;
+        assert!(timed_out.is_err());
+        let pid = hung_child::pid(&pid_file);
+        assert!(
+            hung_child::gone_within(pid, Duration::from_secs(3)).await,
+            "the timed-out child {pid} is still running"
+        );
+    }
+}
+
+/// A child that hangs past any limit and says its pid, for tests that
+/// prove a timed-out child is gone afterwards (not left running).
+#[cfg(all(test, unix))]
+pub(crate) mod hung_child {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use tokio::process::Command;
+
+    /// `sh` that writes its pid to the returned file, then becomes
+    /// `sleep 30` (same pid).
+    pub(crate) fn command(name: &str) -> (Command, PathBuf) {
+        let pid_file = std::env::temp_dir().join(format!(
+            "videorc-hung-child-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", pid_file.display()));
+        (command, pid_file)
+    }
+
+    /// The pid the child wrote.
+    pub(crate) fn pid(pid_file: &PathBuf) -> u32 {
+        let text = std::fs::read_to_string(pid_file).expect("the child wrote its pid");
+        let _ = std::fs::remove_file(pid_file);
+        text.trim().parse().expect("a pid")
+    }
+
+    /// Whether `pid` is still running (a zombie is not), within `limit`.
+    pub(crate) async fn gone_within(pid: u32, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return true;
+            }
+            if Instant::now() >= until {
+                // Don't leave it behind after a failing test.
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

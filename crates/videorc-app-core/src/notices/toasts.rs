@@ -1988,9 +1988,43 @@ pub struct SessionNotices {
     /// `streamTargetStatesRef`.
     stream_targets: BTreeMap<String, StreamTargetState>,
     /// `announcedFinalizationsRef`.
-    announced_finalizations: HashSet<String>,
+    announced_finalizations: RecentKeys,
     /// S3.5e: `xPlaybackToastsRef`: one toast per broadcast and status.
-    x_playback_shown: HashSet<String>,
+    x_playback_shown: RecentKeys,
+}
+
+/// A dedupe set that remembers the newest [`RecentKeys::CAP`] keys only.
+/// The toasts dedupe per take and per broadcast; a plain set kept one key
+/// per take for the life of the app.
+#[derive(Debug, Default)]
+pub struct RecentKeys(std::collections::VecDeque<String>);
+
+impl RecentKeys {
+    pub const CAP: usize = 64;
+
+    /// `true` when `key` is new (as `HashSet::insert`).
+    pub fn insert(&mut self, key: String) -> bool {
+        if self.0.contains(&key) {
+            return false;
+        }
+        if self.0.len() == Self::CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back(key);
+        true
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.0.retain(|kept| kept != key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// S3.5e: `XPlaybackEvent` (`streamTargets.x.playback`): the backend's

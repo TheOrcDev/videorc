@@ -498,7 +498,7 @@ impl AvatarScreen {
         #[cfg(debug_assertions)]
         if self.smoke_avatar_seed.is_some() {
             self.look_ui.look.draft = None;
-            self.look_ui.draft_pictures.clear();
+            self.drop_draft_pictures(cx);
             self.look_ui.draft_key = None;
             cx.notify();
             return;
@@ -803,7 +803,7 @@ impl AvatarScreen {
         }
         if cfg.get("draft").and_then(Value::as_bool) == Some(true) {
             let mut images = std::collections::BTreeMap::new();
-            self.look_ui.draft_pictures.clear();
+            self.drop_draft_pictures(cx);
             for state in STATES {
                 images.insert(state.to_string(), format!("{state}.webp"));
                 if let Some(img) = pictures::default_state(state) {
@@ -849,21 +849,21 @@ impl AvatarScreen {
         } else if let Some(code) = cfg.get("failureCode").and_then(Value::as_str) {
             self.look_ui.look.draft = None;
             self.look_ui.look.running = None;
-            self.look_ui.draft_pictures.clear();
+            self.drop_draft_pictures(cx);
             self.look_ui.draft_key = None;
             self.look_ui.look.problem = Some((code.to_string(), "Failed".into()));
         } else if cfg.get("clearDraft").and_then(Value::as_bool) == Some(true) {
             self.look_ui.look.draft = None;
             self.look_ui.look.running = None;
             self.look_ui.look.problem = None;
-            self.look_ui.draft_pictures.clear();
+            self.drop_draft_pictures(cx);
             self.look_ui.draft_key = None;
         }
         cx.notify();
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn clear_onboarding_for_smoke(&mut self) {
+    pub(super) fn clear_onboarding_for_smoke(&mut self, cx: &mut gpui::App) {
         if let Some(onboarding) = self.onboarding.as_mut() {
             onboarding.want_open = false;
             onboarding.delete.want_open = false;
@@ -877,7 +877,7 @@ impl AvatarScreen {
         self.look_ui.look.draft = None;
         self.look_ui.look.running = None;
         self.look_ui.look.problem = None;
-        self.look_ui.draft_pictures.clear();
+        self.drop_draft_pictures(cx);
         self.look_ui.draft_key = None;
     }
 }

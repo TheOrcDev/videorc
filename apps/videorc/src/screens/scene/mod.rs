@@ -437,8 +437,8 @@ impl ScenePage {
 
     /// The compositor's camera frame size, for the Lens's landscape-camera
     /// hint (portrait camera plan, Slice 3). The app's socket doesn't hear
-    /// `compositor.status` (main.rs `backend_events` leaves it out, so the
-    /// Health and Images screens don't wake on one every second), so while
+    /// `compositor.status` (main.rs `backend_events` leaves it out: one every
+    /// 2 s, ~2.3 KB each, to every page), so while
     /// the page shows it asks once a second, and only in the vertical
     /// camera-only scene with the backend there (`camera_frame_wanted`).
     /// Redraws only when the size changes; the size is forgotten while not
@@ -701,15 +701,17 @@ impl ScenePage {
 #[cfg(test)]
 mod camera_frame_tests {
     /// The landscape-camera hint asks for `compositor.status` while the Scene
-    /// page shows (`start_camera_frame_poll`). The event stays out of the
-    /// app's socket on purpose: the Health and Images screens listen for it
-    /// too and would wake on one every second (2026-12-13, #3070's hint never
-    /// showed because the page waited for this event).
+    /// page shows (`start_camera_frame_poll`), and so do Health (its frame
+    /// pipeline) and Images (the live background's still line) while they
+    /// show. The event stays out of the app's socket on purpose: one every
+    /// 2 s, ~2.3 KB each, to every page (2026-12-13, #3070's hint never
+    /// showed because the page waited for this event; Health's counters
+    /// froze and Images' still line never showed the same way).
     #[test]
     fn compositor_status_stays_out_of_the_app_event_list() {
         assert!(
             !crate::backend_events().contains(&"compositor.status"),
-            "compositor.status joined the app's event list: the Scene page polls it instead, and Health and Images would start reacting to it"
+            "compositor.status joined the app's event list: the Scene, Health and Images pages poll it while they show instead"
         );
     }
 }

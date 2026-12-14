@@ -410,6 +410,268 @@ mod tests {
         }
     }
 
+    /// #3063: Tab and Shift-Tab scroll the newly focused control into view,
+    /// as a browser does on a focus move (GPUI's `Window::focus_reveal`,
+    /// patched in `patches/gpui-pre`), so focus never disappears below the
+    /// fold of a long page.
+    mod reveal {
+        use gpui::{
+            Context, FocusHandle, IntoElement, Render, ScrollHandle, Subscription, TestAppContext,
+            Window, div, point, prelude::*, px, red,
+        };
+
+        use crate::app::tab_focus::{self, TabRoot as _};
+
+        /// What the 100 by 50 px page holds.
+        #[derive(Clone, Copy)]
+        enum Layout {
+            /// Ten 20 px stops, scrolling down.
+            Plain,
+            /// The same inside a 2 px opaque border: what it shows (its
+            /// `Style::overflow_mask`) is the 46 px inside, on both axes.
+            Bordered,
+            /// Ten stops 150 px in from the left, past a 300 px wide row, so
+            /// the content is wider than the page; `both` scrolls it
+            /// sideways too.
+            FarRight { both: bool },
+            /// A 40 px list that scrolls between two 100 px blocks, its three
+            /// stops below a 20 px top margin (GPUI measures a scroll range
+            /// from the first child, so this list's ends 20 px short).
+            Nested,
+            /// One stop under a 100 px block.
+            Lone,
+        }
+
+        struct Page {
+            scroll: ScrollHandle,
+            inner: ScrollHandle,
+            stops: Vec<FocusHandle>,
+            layout: Layout,
+            _tab_focus: Subscription,
+        }
+
+        impl Page {
+            fn stop(&self, index: usize) -> gpui::Stateful<gpui::Div> {
+                div()
+                    .id(index)
+                    .flex_none()
+                    .h(px(20.))
+                    .w_full()
+                    .track_focus(&self.stops[index])
+            }
+
+            fn block(height: f32) -> gpui::Div {
+                div().flex_none().h(px(height)).w_full()
+            }
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let page = div()
+                    .id("page")
+                    .flex()
+                    .flex_col()
+                    .h(px(50.))
+                    .w(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll);
+                let stops = 0..self.stops.len();
+                let page = match self.layout {
+                    Layout::Plain => page.children(stops.map(|index| self.stop(index))),
+                    Layout::Bordered => page
+                        .border_2()
+                        .border_color(red())
+                        .children(stops.map(|index| self.stop(index))),
+                    Layout::FarRight { both } => page
+                        .when(both, |page| page.overflow_scroll())
+                        .child(div().flex_none().h(px(0.)).w(px(300.)))
+                        .children(stops.map(|index| self.stop(index).ml(px(150.)).w(px(20.)))),
+                    Layout::Nested => page
+                        .child(Page::block(100.))
+                        .child(
+                            div()
+                                .id("list")
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .h(px(40.))
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.inner)
+                                .children(stops.map(|index| {
+                                    self.stop(index).when(index == 0, |stop| stop.mt(px(20.)))
+                                })),
+                        )
+                        .child(Page::block(100.)),
+                    Layout::Lone => page
+                        .child(Page::block(100.))
+                        .children(stops.map(|index| self.stop(index))),
+                };
+                div().size_full().tab_root(cx).child(page)
+            }
+        }
+
+        type Opened<'a> = (
+            ScrollHandle,
+            ScrollHandle,
+            gpui::Entity<Page>,
+            &'a mut gpui::VisualTestContext,
+        );
+
+        fn open_page(layout: Layout, cx: &mut TestAppContext) -> Opened<'_> {
+            cx.update(|cx| {
+                videorc_kit::init(cx);
+                tab_focus::init(cx);
+            });
+            let count = match layout {
+                Layout::Nested => 3,
+                Layout::Lone => 1,
+                _ => 10,
+            };
+            let scroll = ScrollHandle::new();
+            let inner = ScrollHandle::new();
+            let (view, window) = cx.add_window_view({
+                let (scroll, inner) = (scroll.clone(), inner.clone());
+                move |window, cx| Page {
+                    scroll,
+                    inner,
+                    stops: (0..count)
+                        .map(|_| cx.focus_handle().tab_stop(true))
+                        .collect(),
+                    layout,
+                    _tab_focus: tab_focus::install(window, cx),
+                }
+            });
+            window.run_until_parked();
+            (scroll, inner, view, window)
+        }
+
+        fn press(window: &mut gpui::VisualTestContext, keys: &str) {
+            window.simulate_keystrokes(keys);
+            window.run_until_parked();
+        }
+
+        fn focused(
+            view: &gpui::Entity<Page>,
+            window: &mut gpui::VisualTestContext,
+            index: usize,
+        ) -> bool {
+            window.update(|window, cx| view.read(cx).stops[index].is_focused(window))
+        }
+
+        #[gpui::test]
+        fn tab_scrolls_the_focused_control_into_view(cx: &mut TestAppContext) {
+            let (scroll, _, view, window) = open_page(Layout::Plain, cx);
+
+            // Five Tabs: the fifth stop (80 to 100 px) in the 50 px page. Its
+            // bottom edge comes up to the page's.
+            press(window, "tab tab tab tab tab");
+            assert!(focused(&view, window, 4));
+            assert_eq!(scroll.offset().y, px(-50.));
+
+            // One Shift-Tab: the fourth is in view already, nothing moves.
+            press(window, "shift-tab");
+            assert!(focused(&view, window, 3));
+            assert_eq!(scroll.offset().y, px(-50.));
+
+            // Back to the first: the page is at its top again.
+            press(window, "shift-tab shift-tab shift-tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!(scroll.offset().y, px(0.));
+
+            // Focus that didn't come from Tab (a click, a page's own focus)
+            // leaves the scroll alone, as before.
+            window.update(|window, cx| {
+                let last = view.read(cx).stops[9].clone();
+                window.focus(&last, cx);
+            });
+            window.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.));
+        }
+
+        #[gpui::test]
+        fn tab_reveals_a_control_inside_the_page_border(cx: &mut TestAppContext) {
+            let (scroll, _, view, window) = open_page(Layout::Bordered, cx);
+            // The fifth stop sits at 82 to 102 px (inside the 2 px border);
+            // the page shows 2 to 48 px, so its bottom comes up to 48, not to
+            // the border's outer edge at 50, though the page scrolls only
+            // down.
+            press(window, "tab tab tab tab tab");
+            assert!(focused(&view, window, 4));
+            assert_eq!(scroll.offset().y, px(-54.));
+
+            // The last one (182 to 202 px) too: the range counts the border,
+            // so it reaches -154 px and nothing of the stop stays under it.
+            press(window, "tab tab tab tab tab");
+            assert!(focused(&view, window, 9));
+            assert_eq!(scroll.offset().y, px(-154.));
+            assert_eq!(scroll.max_offset().y, px(154.));
+        }
+
+        #[gpui::test]
+        fn tab_leaves_an_axis_the_page_does_not_scroll(cx: &mut TestAppContext) {
+            // The stop is out of view to the right, but the page scrolls
+            // only down: Tab must not slide the content sideways, where no
+            // wheel or scrollbar could bring it back.
+            let (scroll, _, view, window) = open_page(Layout::FarRight { both: false }, cx);
+            press(window, "tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!(scroll.offset(), point(px(0.), px(0.)));
+        }
+
+        #[gpui::test]
+        fn tab_reveals_sideways_in_a_page_that_scrolls_both_ways(cx: &mut TestAppContext) {
+            // The same stop, in a page that scrolls both ways: it comes in
+            // from the right.
+            let (scroll, _, view, window) = open_page(Layout::FarRight { both: true }, cx);
+            press(window, "tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!(scroll.offset(), point(px(-70.), px(0.)));
+        }
+
+        #[gpui::test]
+        fn tab_scrolls_the_page_by_where_an_inner_list_moved_the_control(cx: &mut TestAppContext) {
+            let (scroll, inner, view, window) = open_page(Layout::Nested, cx);
+            // The first stop: the list shows it, the page scrolls the list's
+            // bottom (140 px) up to its own (50 px).
+            press(window, "tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!((inner.offset().y, scroll.offset().y), (px(0.), px(-90.)));
+
+            // The second: the list scrolls it in, the page stays.
+            press(window, "tab");
+            assert!(focused(&view, window, 1));
+            assert_eq!((inner.offset().y, scroll.offset().y), (px(-20.), px(-90.)));
+
+            // The third: the list is at the end of its range and can't move
+            // it, so the page reveals it where it is (50 to 70 px), not
+            // where the list was asked to put it (30 to 50 px, which would
+            // move the page nothing).
+            press(window, "tab");
+            assert!(focused(&view, window, 2));
+            assert_eq!((inner.offset().y, scroll.offset().y), (px(-20.), px(-110.)));
+        }
+
+        #[gpui::test]
+        fn a_tab_back_to_the_same_control_reveals_it_at_once(cx: &mut TestAppContext) {
+            let (scroll, _, view, window) = open_page(Layout::Lone, cx);
+            press(window, "tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!(scroll.offset().y, px(-70.));
+
+            // Scrolled back to the top, the one stop still focused: Tab wraps
+            // to it, which moves no focus, and still brings it into view in
+            // the same frame, not on some later input.
+            scroll.set_offset(point(px(0.), px(0.)));
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.));
+            press(window, "tab");
+            assert!(focused(&view, window, 0));
+            assert_eq!(scroll.offset().y, px(-70.));
+        }
+    }
+
     #[test]
     fn tab_still_moves_the_focus_outside_a_text_input() {
         let keymap = keymap_with_input_indent();

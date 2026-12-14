@@ -58,6 +58,14 @@ const FOCUS_TEXT = {
   wait: 200
 }
 const CLOSE = [FOCUS_TEXT, ESC]
+const FOCUS_FIELD = {
+  cmd: ['ui-focus', { label: '{name}  Display name', role: 'button' }],
+  wait: 200
+}
+// After the Tab walk the page may be scrolled and the box off screen, so a state closes by toggling the row (by id).
+// Its `finally` (run after the close too) keeps the focus-and-Escape close, which can't reopen a closed editor.
+const CLOSED = { check: { lacks: ['Raid greeting text'], timeoutMs: 4000 } }
+const TOGGLE_CLOSE = [OPEN_RAID, CLOSED]
 
 const state = (id, steps, close = [], fin = close) => ({
   id,
@@ -74,6 +82,7 @@ export const SCENARIOS = [
   state(
     'gr-editor',
     [OPEN_RAID, { check: { has: ['Raid greeting text'], timeoutMs: 4000 } }],
+    TOGGLE_CLOSE,
     CLOSE
   ),
   // P1155: Escape closes the editor; the row stays.
@@ -81,12 +90,15 @@ export const SCENARIOS = [
     OPEN_RAID,
     { check: { has: ['Raid greeting text'], timeoutMs: 4000 } },
     ...CLOSE,
-    { check: { lacks: ['Raid greeting text'], timeoutMs: 4000 } }
+    CLOSED
   ]),
   // P1158: Fields opens the list of template fields.
   state(
     'gr-fields',
     [OPEN_RAID, { click: { name: 'Fields', role: 'button' }, wait: 600 }],
+    // After the walk the focus is outside the open field list, which covers the Raid row's centre: focus a field so
+    // Escape closes the list, then toggle the row.
+    [FOCUS_FIELD, ESC, ...TOGGLE_CLOSE],
     [ESC, ...CLOSE]
   ),
   // P1161: a field name the kind doesn't know shows its note. The blur save goes to the proxy.
@@ -97,6 +109,7 @@ export const SCENARIOS = [
       { type: { selector: RAID_TEXT, text: ' {nope}' }, wait: 800 },
       { check: { has: ["{nope} isn't a field and stays as written."], timeoutMs: 4000 } }
     ],
+    TOGGLE_CLOSE,
     CLOSE
   ),
   // P1154: Add a greeting lists the kinds with their platforms.
