@@ -2757,6 +2757,9 @@ mod tests {
                 .h(px(240.))
                 .flex()
                 .flex_col()
+                // Each child hugs its content, so a press at the "block"
+                // wrapper's center lands on the Button.
+                .items_start()
                 .gap(px(40.))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2793,30 +2796,39 @@ mod tests {
     /// itself and prevented the default), so Space or Enter right after it
     /// still reaches the Button.
     #[gpui::test]
-    fn a_transcript_press_focuses_the_review_unless_a_button_took_focus(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_transcript_press_focuses_the_review_unless_a_button_took_focus(cx: &mut TestAppContext) {
         cx.update(videorc_kit::init);
         let (view, window) = cx.add_window_view(|_, cx| Transcript {
             review: cx.focus_handle(),
             block: cx.focus_handle(),
         });
         window.run_until_parked();
-        let (review, block) = view.read_with(window, |view, _| {
-            (view.review.clone(), view.block.clone())
-        });
+        let (review, block) =
+            view.read_with(window, |view, _| (view.review.clone(), view.block.clone()));
         let focused = |window: &mut VisualTestContext| {
             window.update(|window, _| (review.is_focused(window), block.is_focused(window)))
         };
 
         press(window, "word");
-        assert_eq!(focused(window), (true, false), "a word press focuses the review");
+        assert_eq!(
+            focused(window),
+            (true, false),
+            "a word press focuses the review"
+        );
 
         press(window, "block");
-        assert_eq!(focused(window), (false, true), "the Button keeps its own focus");
+        assert_eq!(
+            focused(window),
+            (false, true),
+            "the Button keeps its own focus"
+        );
 
         press(window, "word");
-        assert_eq!(focused(window), (true, false), "a word press takes the keys back");
+        assert_eq!(
+            focused(window),
+            (true, false),
+            "a word press takes the keys back"
+        );
     }
 
     #[gpui::test]
