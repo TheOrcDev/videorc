@@ -1839,15 +1839,35 @@ fn ready_body(
                         // Electron's review on a press in it: after a
                         // button (Mute, a chip), "click a word to jump
                         // there" then Space plays from it.
-                        if let Some(review) = screen.review() {
-                            review.focus.focus(window, cx);
-                        }
+                        focus_review_on_transcript_press(
+                            screen.review().map(|review| &review.focus),
+                            window,
+                            cx,
+                        );
                         screen.review_tap_transcript(cx)
                     }),
                 )
                 .child(transcript(review, cx)),
         )
         .into_any_element()
+}
+
+/// A press in the transcript gives the keys to the review, unless a focusable
+/// control inside it (a Condensed block row's keep/cut Button) already took
+/// focus for this press. GPUI runs that button's focus listener first, and it
+/// calls `prevent_default` so a parent leaves the focus alone: the same rule
+/// GPUI's own focusable div follows. No review open: nothing is focused.
+fn focus_review_on_transcript_press(
+    review: Option<&FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window.default_prevented() {
+        return;
+    }
+    if let Some(review) = review {
+        review.focus(window, cx);
+    }
 }
 
 fn player_placeholder(label: &'static str, t: &Theme) -> AnyElement {
@@ -2626,16 +2646,20 @@ fn leave_dialog(review: &ReviewState, cx: &mut Context<SidekickScreen>) -> AnyEl
 mod tests {
     use std::collections::HashMap;
 
-    use gpui::{Context, IntoElement, Render, TestAppContext, WeakEntity, Window, div, prelude::*};
+    use gpui::{
+        Context, FocusHandle, IntoElement, Modifiers, MouseButton, MouseDownEvent, Render,
+        TestAppContext, VisualTestContext, WeakEntity, Window, div, prelude::*, px,
+    };
     use videorc_app_core::buddy::clean_cut_review::{Paragraph, Token};
     use videorc_app_core::smoke::{
         gpui_tree::parse_gpui_tree,
         ui_tree::{UiNode, UiSelector},
     };
+    use videorc_kit::button::{Button, ButtonSize};
     use videorc_kit::theme;
     use videorc_protocol::{CleanCutRemoval, CleanCutRemovalKind};
 
-    use super::{RowContext, paragraph_row};
+    use super::{RowContext, focus_review_on_transcript_press, paragraph_row};
 
     fn word(index: usize, text: &str, removal: Option<&str>) -> Token {
         Token::Word {
@@ -2716,6 +2740,92 @@ mod tests {
         collect(deletions[0], "label", &mut inside);
         let words: Vec<&str> = inside.iter().map(|node| node.label.as_str()).collect();
         assert_eq!(words, ["um"]);
+    }
+
+    /// The transcript area as `ready_body` builds it: a block row's keep/cut
+    /// Button and a plain word inside the press-to-focus area.
+    struct Transcript {
+        review: FocusHandle,
+        block: FocusHandle,
+    }
+
+    impl Render for Transcript {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("clean-cut-transcript")
+                .w(px(600.))
+                .h(px(240.))
+                .flex()
+                .flex_col()
+                .gap(px(40.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        focus_review_on_transcript_press(Some(&this.review), window, cx);
+                    }),
+                )
+                .child(
+                    div().flex().debug_selector(|| "block".into()).child(
+                        Button::new("clean-cut-block-k0")
+                            .size(ButtonSize::Xs)
+                            .label("Cut")
+                            .track_focus(&self.block),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(200.))
+                        .h(px(20.))
+                        .debug_selector(|| "word".into())
+                        .child("take"),
+                )
+        }
+    }
+
+    fn press(window: &mut VisualTestContext, selector: &'static str) {
+        let bounds = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(bounds.center(), Modifiers::default());
+        window.run_until_parked();
+    }
+
+    /// P1247 + review: a press on a word gives the keys to the review, but a
+    /// press on a block row's Button keeps them on that Button (it focused
+    /// itself and prevented the default), so Space or Enter right after it
+    /// still reaches the Button.
+    #[gpui::test]
+    fn a_transcript_press_focuses_the_review_unless_a_button_took_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|_, cx| Transcript {
+            review: cx.focus_handle(),
+            block: cx.focus_handle(),
+        });
+        window.run_until_parked();
+        let (review, block) = view.read_with(window, |view, _| {
+            (view.review.clone(), view.block.clone())
+        });
+        let focused = |window: &mut VisualTestContext| {
+            window.update(|window, _| (review.is_focused(window), block.is_focused(window)))
+        };
+
+        press(window, "word");
+        assert_eq!(focused(window), (true, false), "a word press focuses the review");
+
+        press(window, "block");
+        assert_eq!(focused(window), (false, true), "the Button keeps its own focus");
+
+        press(window, "word");
+        assert_eq!(focused(window), (true, false), "a word press takes the keys back");
+    }
+
+    #[gpui::test]
+    fn a_transcript_press_with_no_review_open_focuses_nothing(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            focus_review_on_transcript_press(None, window, cx);
+            assert!(window.focused(cx).is_none());
+        });
     }
 
     fn collect<'a>(node: &'a UiNode, role: &str, out: &mut Vec<&'a UiNode>) {
