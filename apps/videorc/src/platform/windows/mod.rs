@@ -125,7 +125,7 @@ pub fn enforce_windows_floor() -> bool {
     use videorc_app_core::desktop::windows_floor::{
         ALLOW_UNSUPPORTED_ENV, DIALOG_MESSAGE, DIALOG_TITLE, WindowsFloor, dialog_detail, verdict,
     };
-    let release = os_release();
+    let release = debug_release_override().or_else(os_release);
     let allow = std::env::var(ALLOW_UNSUPPORTED_ENV).ok();
     match verdict(release.as_deref(), allow.as_deref()) {
         WindowsFloor::Supported => false,
@@ -161,6 +161,19 @@ pub fn enforce_windows_floor() -> bool {
             true
         }
     }
+}
+
+/// A debug build's stand-in for the Windows version
+/// (`VIDEORC_DEBUG_WINDOWS_RELEASE`, `major.minor.build`), so the parity proof
+/// can show the Windows 11 dialog on a Windows 11 machine (P1522). A release
+/// build never reads it.
+fn debug_release_override() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("VIDEORC_DEBUG_WINDOWS_RELEASE")
+        .ok()
+        .filter(|release| !release.trim().is_empty())
 }
 
 /// The Windows 11 dialog's CBT hook on this thread ([`floor_button_hook`]),

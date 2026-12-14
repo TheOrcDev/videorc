@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 use videorc_app_core::protocol::{DeviceKind, DeviceStatus};
 use videorc_app_core::scenes::model::{SavedScene, normalize_scene_visual, scene_source_problems};
 use videorc_app_core::studio::scene_switch::ApplyOptions;
+use videorc_app_core::studio::source_selection::{SourceKind, picker_copy};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogSize};
 use videorc_kit::label::{static_text, static_text_with_id};
@@ -325,6 +326,7 @@ impl SceneDialogs {
             .placeholder(copy::CHOOSE_SCREEN)
             .width(280.)
             .searchable(true)
+            .search_placeholder(picker_copy(SourceKind::Capture).search)
             .value(Some(
                 text_of("windowId")
                     .or_else(|| text_of("screenId"))

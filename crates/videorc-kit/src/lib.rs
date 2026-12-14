@@ -106,7 +106,7 @@ pub use kebab_context_menu::KebabContextMenu;
 pub use kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal, kebab_menu_groups};
 pub use label::Label;
 pub use lcd_screen::{LCD_PITCH, LcdGlassColors, LcdScreen};
-pub use list_row::{GroupedList, GroupedRow, ListRow};
+pub use list_row::{GroupedList, GroupedRow, ListRadioGroup, ListRow};
 pub use live_waveform::LiveWaveform;
 pub use media_card::MediaCard;
 pub use navigable_row::NavigableRow;
@@ -158,4 +158,5 @@ pub fn init(cx: &mut gpui::App) {
     gpui_base::LayoutDirection::Ltr.set_global(cx);
     gpui_base::init(cx);
     segmented_control::init(cx);
+    list_row::init(cx);
 }

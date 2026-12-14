@@ -36,7 +36,7 @@ use videorc_kit::empty::Empty;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kbd::Kbd;
 use videorc_kit::label::static_text_with_id;
-use videorc_kit::list_row::{GroupedList, ListRow};
+use videorc_kit::list_row::{ListRadioGroup, ListRow};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::skeleton::Skeleton;
@@ -1484,7 +1484,11 @@ fn alive_panel(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>)
             ),
         );
     } else {
-        let mut list = GroupedList::new().label(words::MOVES_GROUP);
+        // Electron's `role="radiogroup"` "Your moves" around the grouped
+        // list: each row a radio checked while worn, one Tab stop, and the
+        // arrows move focus (Enter, Space or a click wears).
+        let mut list =
+            ListRadioGroup::new("avatar-packs", words::MOVES_RADIOGROUP).label(words::MOVES_GROUP);
         for pack in &screen.pack_rows {
             let worn_here = worn.as_deref() == Some(pack.pack_id.as_str());
             let wear = entity.clone();
@@ -1494,8 +1498,8 @@ fn alive_panel(screen: &AvatarScreen, t: &Theme, cx: &mut Context<AvatarScreen>)
                 pack.name.clone(),
             )
             .context(format!("{} · {}", pack.poses_label(), pack.source_label()))
+            .radio(worn_here)
             .selected(worn_here)
-            .interactive(true)
             .on_click(move |_, _, cx| {
                 let id = id.clone();
                 wear.update(cx, |screen, cx| screen.wear(id, cx))

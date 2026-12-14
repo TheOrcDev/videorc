@@ -33,7 +33,9 @@ use videorc_app_core::studio::audio_section::{
 use videorc_app_core::studio::health::HealthTelemetry;
 use videorc_app_core::studio::health_page::OPEN_HEALTH_LABEL;
 use videorc_app_core::studio::screen_views::talk_show_room;
-use videorc_app_core::studio::source_selection::{PICKER_NONE_VALUE, PickerView, SourceKind};
+use videorc_app_core::studio::source_selection::{
+    PICKER_NONE_VALUE, PickerView, SourceKind, picker_copy,
+};
 use videorc_app_core::studio::sources;
 use videorc_app_core::studio::sources_audio::{
     SOUNDS_VOLUME_DEFAULT, SOUNDS_VOLUME_RANGE, SoundsBoard, SourcesAudioInputs, SourcesAudioView,
@@ -452,14 +454,14 @@ fn picker_accessibility_label(kind: SourceKind) -> &'static str {
 }
 
 /// `DevicePicker`: its options under their group headings (`groupByKind`:
-/// Screens, then Windows), with a search field when `searchable` (the
-/// Screen / window picker, as Electron's is).
+/// Screens, then Windows), with a search field and its kind's placeholder
+/// when `search` is given (the Screen / window picker, as Electron's is).
 fn fill_select(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     picker: &PickerView,
     disabled: bool,
-    searchable: bool,
+    search: Option<&'static str>,
 ) -> Select {
     let selected = picker
         .items
@@ -476,8 +478,11 @@ fn fill_select(
         .disabled(disabled)
         // The device picker's `w-full min-w-0`: it fills its column.
         .full_width(true)
-        .searchable(searchable)
+        .searchable(search.is_some())
         .value(selected.map(SharedString::from));
+    if let Some(placeholder) = search {
+        select = select.search_placeholder(placeholder);
+    }
     // A heading item starts a group; the options after it are under it.
     let mut group: Option<&str> = None;
     for item in &picker.items {
@@ -1393,7 +1398,7 @@ impl SourcesPanel {
                 picker_accessibility_label(kind),
                 picker,
                 disabled,
-                kind == SourceKind::Capture,
+                (kind == SourceKind::Capture).then(|| picker_copy(kind).search),
             )
             .on_change(move |value, _, cx| {
                 entity.update(cx, |panel, cx| {

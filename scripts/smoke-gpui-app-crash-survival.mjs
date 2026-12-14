@@ -168,9 +168,18 @@ function startReceiverLoop() {
     loop.stopped = true
     const child = loop.child
     if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGTERM')
+      // Windows answers EINVAL (or ESRCH) for a receiver that exited between the check and the kill: it is gone,
+      // which is what stop wants.
+      const kill = (signal) => {
+        try {
+          child.kill(signal)
+        } catch (error) {
+          if (!['EINVAL', 'ESRCH'].includes(error?.code)) throw error
+        }
+      }
+      kill('SIGTERM')
       await Promise.race([new Promise((done) => child.once('exit', done)), sleep(3_000)])
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      if (child.exitCode === null && child.signalCode === null) kill('SIGKILL')
     }
   }
   return loop

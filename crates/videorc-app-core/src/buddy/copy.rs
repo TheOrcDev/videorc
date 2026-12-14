@@ -391,6 +391,8 @@ pub const MAKE_IT_ALIVE_HINT: &str = "The same character, moving: it looks aroun
 
 pub const MOVES_LABEL: &str = "Your moves";
 pub const MOVES_GROUP: &str = "Moves";
+/// The Moves rows' radio group's name (Electron's `aria-label`).
+pub const MOVES_RADIOGROUP: &str = "Your moves";
 pub const MOVES_LOADING: &str = "Loading your moves…";
 pub const MOVES_LIST_FAILED: &str = "Couldn't list your moves";
 pub const MOVES_EMPTY: &str =

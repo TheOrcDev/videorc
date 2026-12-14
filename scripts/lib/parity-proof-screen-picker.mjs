@@ -1,5 +1,6 @@
-// Windows parity proof for the Sources Screen / window picker (docs/gpui/parity.md P413): searchable, with "None"
-// when a scene may have no screen.
+// Windows parity proof for the Sources Screen / window picker (docs/gpui/parity.md P413, P422): searchable, with
+// "None" when a scene may have no screen; the search field is named "Search Screen / window" and its placeholder is
+// "Search screens and windows…" (the shots), as Electron's `device-picker.tsx`.
 //
 //   node scripts/parity-proof.mjs --build target/debug --area screen-picker \
 //     --scenarios scripts/lib/parity-proof-screen-picker.mjs \
@@ -55,6 +56,14 @@ export const ROWS = [
     states: ['picker-open'],
     label: '^None$',
     role: 'list-box-option'
+  },
+  {
+    row: 'P422',
+    title: 'The search field is "Search Screen / window"',
+    kind: 'control',
+    states: ['picker-open'],
+    label: '^Search Screen / window$',
+    role: 'text-input'
   },
   {
     row: 'P413',

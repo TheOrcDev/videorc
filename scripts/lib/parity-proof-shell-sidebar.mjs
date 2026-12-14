@@ -27,6 +27,7 @@ const UPDATE = (kind, extra = {}) =>
 const UNSEED_OS = [OS({ clear: true }), OS2({ clear: true })]
 const ROOM = { cmd: ['gallery-seed-show-stage', { kind: 'open' }], wait: 2000 }
 const UNROOM = { cmd: ['gallery-seed-show-stage', { kind: 'none' }], wait: 800 }
+const HOLD = (held) => ({ cmd: ['ui-modifiers', { held }], wait: 600 })
 const SEARCH = (text) => [...text].map((char) => ({ key: char === ' ' ? 'Space' : char, wait: 40 }))
 const state = (id, steps, close = [], fin = [], open = STUDIO) => ({
   id,
@@ -74,6 +75,9 @@ export const SCENARIOS = [
     [],
     UNSEED_OS
   ),
+  // P017: Ctrl held on its own (the debug `ui-modifiers`) fades the rows' key chips in; the shot is compared with
+  // sb-top's, where they are clear. Let go in close and finally.
+  state('sb-ctrl-held', [{ key: 'Tab', wait: 300 }, HOLD(['control'])], [HOLD([])], [HOLD([])]),
   // P023: Health has no row; ⌘K reaches it.
   state('sb-health', [...KEY('k'), ...SEARCH('Health'), { key: 'Enter', wait: 1800 }], [], [ESC])
 ]
@@ -123,6 +127,7 @@ export const ROWS = [
   ...page('P014', 'Sounds', 'sb-key-sounds'),
   ...page('P015', 'Library', 'sb-key-library'),
   ...page('P016', 'Settings', 'sb-key-settings'),
+  text('P017', 'A chip while Ctrl is held', ['sb-ctrl-held'], '^Ctrl\\+2$'),
   text('P018', 'Ctrl+2 routes to Sources', ['sb-key-sources'], '^Sources$', 'heading'),
   control('P019', '"Search"', TOP, '^Search$', 'button'),
   text('P019', 'The palette opens', ['sb-search'], '.', 'dialog'),

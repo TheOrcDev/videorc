@@ -1144,6 +1144,8 @@ pub fn scene_source_off_blocked_reason(screen: bool, camera: bool) -> Option<&'s
 pub struct PickerCopy {
     pub finding: &'static str,
     pub empty: &'static str,
+    /// The search field's placeholder (P422).
+    pub search: &'static str,
     pub saved: &'static str,
     pub select: &'static str,
 }
@@ -1154,18 +1156,21 @@ pub fn picker_copy(kind: SourceKind) -> PickerCopy {
         SourceKind::Camera => PickerCopy {
             finding: "Finding cameras…",
             empty: "No cameras found",
+            search: "Search cameras…",
             saved: "Saved camera",
             select: "Choose a camera",
         },
         SourceKind::Capture => PickerCopy {
             finding: "Finding screens and windows…",
             empty: "No screens or windows found",
+            search: "Search screens and windows…",
             saved: "Saved screen or window",
             select: "Choose a screen or window",
         },
         SourceKind::Microphone => PickerCopy {
             finding: "Finding microphones…",
             empty: "No microphones found",
+            search: "Search microphones…",
             saved: "Saved microphone",
             select: "Choose a microphone",
         },
