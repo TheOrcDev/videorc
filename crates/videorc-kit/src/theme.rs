@@ -213,7 +213,8 @@ pub fn forced_theme(c: &SystemColors) -> Theme {
         chrome_bead_ink_drop: clear,
         // Record off: `ButtonFace` is `Window` in every contrast theme, so
         // its `Window` ink would vanish. It is the inverted plate instead,
-        // `WindowText` with `Window` ink; lit, `Highlight` with the same.
+        // `WindowText` with `Window` ink; lit, `Highlight` with
+        // `HighlightText` ink (`button::record_ink`).
         chrome_led_off_stops: flat(c.window_text),
         chrome_led_off_flat: c.window_text,
         chrome_led_stops: flat(c.highlight),
@@ -783,7 +784,8 @@ mod tests {
             let t = forced_theme(&colors);
             for (ground, ink, what) in [
                 (t.chrome_led_off_flat, t.live_foreground, "Record"),
-                (t.chrome_led_flat, t.live_foreground, "Record lit"),
+                // Lit, Record draws `primary_foreground` (`button::record_ink`).
+                (t.chrome_led_flat, t.primary_foreground, "Record lit"),
                 (t.chrome_row_live_top, t.foreground, "a live chat row"),
                 (t.chrome_row_member_top, t.foreground, "a member chat row"),
                 (
