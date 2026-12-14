@@ -2,14 +2,13 @@
 
 - 2026-12-14: [Plan 263](263-screen-edge-light-ring.md), the owner's ask:
   a "light ring", a frame of light along the edges of a chosen monitor to
-  light the streamer's face, that can stay on. PLANNED, not started: the
-  Ring light popover on the Studio's Camera row, a status bar chip while on,
-  a macOS menu bar icon while kept on after closing; one click-through
-  GPUI window per lit monitor; out of Videorc's own capture on macOS through
-  the SCK filter (not `sharingType`, which macOS 15+ ignores), with three
-  gaps to close first (idle updates, a confirmation, on-screen-only ids).
-  macOS slices R1-R5, Linux R6, later R7-R8; nine owner questions with
-  recommendations.
+  light the streamer's face. DECIDED 2026-12-14 (Q1-Q9), not started: Ring
+  light, a toggle and popover under the Preview, a status bar chip while on,
+  on only while the main window is open, one screen at a time; a native
+  click-through NSPanel on macOS, GPUI layer shell or X11 on Linux; out of
+  Videorc's own capture on macOS through the SCK filter (not `sharingType`,
+  which macOS 15+ ignores), with five gaps to close first. Neon's review
+  folded in. macOS slices R1-R5, Linux R6, later R7-R8.
 - 2026-12-14: [Plan 261](261-make-the-app-100x-faster.md), the owner's ask:
   make the app 100 times faster. MEASURED 2026-12-14 on the release GPUI
   app (`pnpm perf:gpui`, new): idle 5.4 % of a core for an unchanged
