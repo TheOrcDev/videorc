@@ -88,6 +88,24 @@ describe('updateRowView (plan 174 I-20)', () => {
     expect(unknown.kind === 'row' && unknown.description).not.toMatch(/latest/)
   })
 
+  // Plan 262 Q4: a rollback turns the feed off (a 404). The build still
+  // updates itself, so the row keeps Check again and never says it doesn't.
+  it('keeps Check again while the feed is turned off, never "doesn\'t update itself"', () => {
+    const off = updateRowView({ phase: 'unsupported', reason: 'feed-unavailable' }, false)
+    expect(off).toEqual({
+      kind: 'row',
+      description: 'No update is available right now. Videorc will check again later.',
+      control: { kind: 'check', label: 'Check again' }
+    })
+    expect(off.kind === 'row' && off.description).not.toMatch(/update itself/)
+    // A build that really can't update itself keeps its own row.
+    expect(updateRowView({ phase: 'unsupported' }, false)).toEqual({
+      kind: 'row',
+      description: "This build doesn't update itself. Download new versions from videorc.com.",
+      control: { kind: 'link', label: 'Open downloads page', link: 'download' }
+    })
+  })
+
   it('offers Check again once up to date', () => {
     expect(updateRowView({ phase: 'not-available', currentVersion: '1.1.0' }, false)).toEqual({
       kind: 'row',

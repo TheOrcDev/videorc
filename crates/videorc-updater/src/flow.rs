@@ -376,17 +376,19 @@ impl<T: Transport> UpdateFlow<T> {
         parse_update_info(&text).map_err(|_| UpdateFailure::Feed)
     }
 
-    /// A failure becomes the benign "unsupported" state when it is only an
-    /// unpublished feed (no channel for this platform yet); otherwise it is
-    /// a real error the streamer reads.
+    /// A failure becomes a benign, rechecked state when it is only a missing
+    /// feed: on Windows no channel is published for this build yet, and on
+    /// macOS the feed is turned off for now (a rollback, plan 262 Q4). The
+    /// build still updates itself either way. Any other failure is a real
+    /// error the streamer reads.
     fn fail(&mut self, failure: UpdateFailure, on_status: &mut dyn FnMut(&UpdateStatus)) {
         let event = match (failure, self.platform) {
             (UpdateFailure::MissingFeed, UpdatePlatform::Windows) => UpdaterEvent::Unsupported {
                 reason: Some(UnsupportedReason::WindowsFeedUnpublished),
             },
-            (UpdateFailure::MissingFeed, UpdatePlatform::MacOs) => {
-                UpdaterEvent::Unsupported { reason: None }
-            }
+            (UpdateFailure::MissingFeed, UpdatePlatform::MacOs) => UpdaterEvent::Unsupported {
+                reason: Some(UnsupportedReason::FeedUnavailable),
+            },
             _ => UpdaterEvent::Error {
                 message: failure_message(failure),
             },
@@ -716,8 +718,19 @@ mod tests {
             check(&mut flow),
             vec![
                 UpdateStatus::Checking,
-                UpdateStatus::Unsupported { reason: None }
+                UpdateStatus::Unsupported {
+                    reason: Some(UnsupportedReason::FeedUnavailable)
+                }
             ]
+        );
+        // A macOS feed turned off for a rollback (plan 262 Q4) never freezes
+        // updates: the background re-check keeps asking, and the feed coming
+        // back on is picked up with no relaunch.
+        assert!(crate::status::should_background_recheck(flow.status()));
+        flow.transport.primary_feed = Some(Ok(feed("0.26.0")));
+        assert_eq!(
+            check(&mut flow),
+            vec![UpdateStatus::Checking, available("0.26.0")]
         );
 
         let mut windows = windows(Scripted {

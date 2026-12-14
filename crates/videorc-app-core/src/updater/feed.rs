@@ -576,8 +576,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unpublished_feed_says_this_build_does_not_update_itself() {
-        // What the GPUI app reads until S5.2d's web route exists: a 404.
+    fn a_feed_turned_off_says_no_update_right_now_and_keeps_checking() {
+        // A 404 on the feed file: the feed turned off for a rollback (plan
+        // 262 Q4). This build still updates itself, so it keeps checking.
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (updater, _) = updater(
             Fixture {
@@ -589,7 +590,13 @@ mod tests {
             Arc::new(Platform::default()),
         );
         updater.check();
-        assert_eq!(updater.status(), UpdateStatus::Unsupported { reason: None });
+        assert_eq!(
+            updater.status(),
+            UpdateStatus::Unsupported {
+                reason: Some(UnsupportedReason::FeedUnavailable)
+            }
+        );
+        assert!(should_background_recheck(&updater.status()));
         // A missing file is not the road: the mirror is not asked.
         assert_eq!(
             *asked.lock().unwrap(),

@@ -9,8 +9,9 @@
 //! The web's routes for it are S5.2d's (`videorc-web`, merged by the
 //! owner). Until they exist, videorc.com answers both addresses below with
 //! a 404, which the flow reads as "no update is published for this build"
-//! ([`crate::mirror::UpdateFailure::MissingFeed`]): a quiet "this build
-//! doesn't update itself", never an error, and nothing is downloaded.
+//! ([`crate::mirror::UpdateFailure::MissingFeed`]): a quiet "no update is
+//! available right now" that keeps checking, never an error, and nothing is
+//! downloaded. A rollback turns the feed off the same way (plan 262 Q4).
 //!
 //! A rehearsal points a build at a feed on this computer with
 //! [`UPDATE_FEED_URL_ENV`]. Only a loopback address is taken, so no build

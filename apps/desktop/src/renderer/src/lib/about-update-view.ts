@@ -10,6 +10,10 @@ import type { VideorcWebLink } from '@/lib/videorc-web-links'
 export const UPDATE_INSTALL_BLOCKED =
   'Finish your recording or stream first. Installing restarts Videorc.'
 
+/** The row while the feed is turned off (plan 262 Q4: a rollback turns it off). */
+export const UPDATE_FEED_UNAVAILABLE =
+  'No update is available right now. Videorc will check again later.'
+
 export type UpdateRowControl =
   | { kind: 'check'; label: 'Check for updates' | 'Check again' }
   | { kind: 'checking' }
@@ -91,6 +95,15 @@ export function updateRowView(status: UpdateStatus, captureActive: boolean): Upd
         control: { kind: 'link', label: 'Open downloads page', link: 'download' }
       }
     case 'unsupported':
+      // The feed is turned off for now: this build still updates itself, so it
+      // never says it doesn't, and Check again stays.
+      if (status.reason === 'feed-unavailable') {
+        return {
+          kind: 'row',
+          description: UPDATE_FEED_UNAVAILABLE,
+          control: { kind: 'check', label: 'Check again' }
+        }
+      }
       if (status.reason === 'linux-version-unknown') {
         return {
           kind: 'row',

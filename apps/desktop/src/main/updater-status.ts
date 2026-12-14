@@ -13,16 +13,19 @@ export type UpdaterEvent =
   | { type: 'downloaded'; version: string }
   | { type: 'error'; message: string }
   | { type: 'download-available'; version: string }
-  | { type: 'unsupported'; reason?: 'windows-feed-unpublished' | 'linux-version-unknown' }
+  | {
+      type: 'unsupported'
+      reason?: 'windows-feed-unpublished' | 'linux-version-unknown' | 'feed-unavailable'
+    }
 
 // electron-updater surfaces an unpublished feed — no `latest*.yml` for this
 // build's platform/channel — as a 404 / "Cannot find channel" error. That is
 // not a failure the user can act on: it means no update channel is published
 // for this build yet (e.g. a Windows build before its release feed goes live).
-// Classify it so the updater can degrade to the benign 'unsupported' state
-// instead of showing an alarming "Couldn't check for updates: … 404" message.
-// Once the feed publishes, the same check resolves to available/not-available
-// with no code change.
+// Classify it so the updater can degrade to a benign, rechecked state instead
+// of showing an alarming "Couldn't check for updates: … 404" message. Once the
+// feed publishes (or comes back on after a rollback), the same check resolves
+// to available/not-available with no code change.
 export function isMissingUpdateFeedError(message: string): boolean {
   const normalized = message.toLowerCase()
   if (normalized.includes('cannot find channel')) {
@@ -41,6 +44,16 @@ export function isMissingUpdateFeedError(message: string): boolean {
 
 // electron-updater can report a percent slightly outside 0–100 (or NaN before the
 // first chunk); normalise it so the progress bar never overflows.
+// The benign state a missing update feed settles in: on
+// Windows no update is published for this build yet; anywhere else the feed is
+// turned off for now (a rollback, plan 262 Q4). Both keep checking. Linux never
+// reaches it: it runs no electron-updater.
+export function missingFeedStatusEvent(platform: NodeJS.Platform): UpdaterEvent {
+  return platform === 'win32'
+    ? { type: 'unsupported', reason: 'windows-feed-unpublished' }
+    : { type: 'unsupported', reason: 'feed-unavailable' }
+}
+
 export function clampPercent(percent: number): number {
   if (!Number.isFinite(percent)) {
     return 0
@@ -95,8 +108,10 @@ export const BACKGROUND_RECHECK_INTERVAL_MS = 30 * 60 * 1000
 // flight, never once an update is staged (it applies on the next quit), and
 // never when updates are unsupported — except a Windows build whose feed is not
 // published yet: signing in or a public Alpha can open one at any time, and the
-// check is one small yml fetch — and Linux, whose notice check keeps watching
-// for the next release (or for videorc.com to answer at all). 'available' with
+// check is one small yml fetch — a macOS feed turned off for a rollback (plan
+// 262 Q4), which comes back on with the fixed release — and Linux, whose notice
+// check keeps watching for the next release (or for videorc.com to answer at
+// all). 'available' with
 // no download running means the background download failed — re-checking
 // retries it.
 export function shouldBackgroundRecheck(status: UpdateStatus): boolean {
@@ -114,7 +129,9 @@ export function shouldBackgroundRecheck(status: UpdateStatus): boolean {
       return false
     case 'unsupported':
       return (
-        status.reason === 'windows-feed-unpublished' || status.reason === 'linux-version-unknown'
+        status.reason === 'windows-feed-unpublished' ||
+        status.reason === 'linux-version-unknown' ||
+        status.reason === 'feed-unavailable'
       )
   }
 }
