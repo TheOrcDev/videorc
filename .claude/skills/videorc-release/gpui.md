@@ -1,8 +1,8 @@
 # The GPUI release
 
-> **Status: approved by the owner (Q210, 7 December 2026).** This changes no
-> workflow. The skill's other sections (Electron on macOS, Windows, Linux) are
-> unchanged.
+> **Status: approved by the owner (Q210, 7 December 2026); rewritten for the
+> macOS and Linux switch by plan 262 B5 (owner answers Q1 to Q8, 14 December
+> 2026).** This changes no workflow.
 >
 > **How to read it.** **OWNER ONLY** marks a step an agent prepares and stops at:
 > any upload, any Vercel, feed or workflow change, the version bump, the Electron
@@ -10,37 +10,47 @@
 > changes, announcements. Agents build, sign, notarise and staple GPUI release
 > candidates themselves (owner, 3 and 7 December 2026). Every other step is a
 > command or a check an agent may run on a candidate that is not being published.
-> "(missing)" marks something this release needs that no maintained script does
-> yet.
 
 Plan 260 (`plans/260-gpui-rewrite.md`) replaces the Electron app with the GPUI
-app. The switch is one release (S5.5): the **bridge build**, an Electron build,
-hands every install over to the GPUI app through a second feed that only the
-bridge build and the GPUI app read. This file is how that GPUI release is built,
-checked, signed, published and switched on, on macOS. Windows (WC-4.2, the NSIS
-installer signed by our workflow, S5.1b) and Linux (S5.1c) have their own steps in
-plan 260 and are not covered here.
+app. Plan 262 (`plans/262-gpui-final-switch-mac-linux.md`, owner D18) switches
+**macOS and Linux now** and leaves Windows for later:
+
+- **macOS:** the Electron **bridge build** (0.39.0) hands every install over to
+  the GPUI app (0.39.1) through a second feed that only the bridge build and the
+  GPUI app read. New downloads become the GPUI DMG.
+- **Linux:** there is no bridge and no self-update. The switch is a download
+  swap (the GPUI AppImage) plus a published changelog entry, which is what the
+  Electron AppImage's About notice reads.
+- **Windows:** unchanged. It stays on the Electron Alpha
+  (`docs/releases/windows-alpha-runbook.md`) until its own switch under plan 260.
+
+This file is how the GPUI release is built, checked, signed, published and
+switched on, and how it is rolled back.
 
 ## What exists today, and what does not
 
-| Step                                                                                | State on main                                                                                                              |
-| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Unsigned bundle: `pnpm package:gpui:macos`                                          | exists (S5.1a)                                                                                                             |
-| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`    | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
-| DMG: `pnpm dmg:gpui:macos`                                                          | exists; unsigned, not notarised                                                                                            |
-| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`               | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
-| `--bridge-version <V>` on that check                                                | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
-| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`                | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
-| The update zip and `latest-mac.yml` for the GPUI app                                | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
-| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos`   | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
-| The bridge's marker file in the Electron build's resources                          | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
-| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                     | web PR #211 (still open: the owner merges it), behind `VIDEORC_GPUI_UPDATE_FEED`, off                                      |
-| The crossover proof on signed builds: `pnpm crossover:proof`                        | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                      |
-| Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...` | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)     |
-| The GPUI release record: `pnpm release:record:gpui:macos`                           | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                  |
-| The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos` | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload`                     |
-| The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`              | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                         |
-| Release workflows                                                                   | know only Electron (owner only; there is no GPUI workflow)                                                                 |
+| Step                                                                                 | State on main                                                                                                              |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| Unsigned bundle: `pnpm package:gpui:macos`                                           | exists (S5.1a)                                                                                                             |
+| Sign inside out with an identity: `pnpm sign:gpui:macos:local -- --identity ...`     | exists; ad hoc by default, a Developer ID with `--identity`                                                                |
+| DMG: `pnpm dmg:gpui:macos`                                                           | exists; unsigned, not notarised                                                                                            |
+| Read it back: `pnpm check:gpui-packaged-app -- --release --notarized`                | exists (`--release` refuses ad hoc, another team and `--allow-unsigned`, review I8)                                        |
+| `--bridge-version <V>` on that check                                                 | exists (review I7, #2614: `scripts/lib/gpui-bridge-version.mjs`)                                                           |
+| Notarise and staple the GPUI app and DMG: `pnpm notarize:gpui:macos`                 | exists (`scripts/notarize-gpui-macos.mjs`); `--dmg` also makes, signs, notarises and staples the DMG                       |
+| The update zip and `latest-mac.yml` for the GPUI app                                 | exists: `pnpm feed:gpui` (#2661; the rehearsal feed uses the same writer, `scripts/lib/gpui-update-feed.mjs`)              |
+| Upload to `updates/gpui/macos/` on every origin: `pnpm release:upload:gpui:macos`    | exists (`scripts/upload-gpui-macos-release.mjs`); a dry run unless the owner passes `--upload --confirm-version <V'>`      |
+| The bridge's marker file in the Electron build's resources                           | exists: `dist:release:bridge` (`apps/desktop/electron-builder.bridge.cjs`); `updater-bridge.test.ts` allows that file only |
+| The web feed: `/api/updates/gpui/`, `/api/updates/mirror/gpui/`                      | **live**: web #211 merged 2026-12-13, `VIDEORC_GPUI_UPDATE_FEED` on, serving Beta 5 (`0.38.4`) on 2026-12-14               |
+| A 404 on the feed reads "feed unavailable" and both apps keep re-checking            | exists (plan 262 B7, #3094): GPUI `UnsupportedReason::FeedUnavailable`, Electron `reason: 'feed-unavailable'`              |
+| The bridge build picked by version, and the bridge above the live GPUI feed          | exists (plan 262 B2 + B3, #3100): `scripts/dist-desktop-macos-release.mjs`, `release:upload:preflight:macos`               |
+| The GPUI Linux AppImage candidate: `release-linux-alpha.yml -f app=gpui`             | exists (plan 262 B6, #3097); its own candidate prefix and identity, the 7 bundled sign-ins compiled in                     |
+| The web download per platform (`VIDEORC_DOWNLOAD_APP`, `VIDEORC_LINUX_DOWNLOAD_APP`) | videorc-web #218 (plan 262 B4), open: the owner merges it; production serves Electron until the owner flips it             |
+| The crossover proof on signed builds: `pnpm crossover:proof`                         | exists (#2641, merged); `--owner-steps` lists what the owner provides                                                      |
+| Validate a GPUI candidate: `pnpm release:validate:gpui:macos -- --version <V'> ...`  | exists (`scripts/validate-gpui-macos-release.mjs`; `pnpm release:validate:macos -- --app gpui` dispatches to the same)     |
+| The GPUI release record: `pnpm release:record:gpui:macos`                            | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                  |
+| The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos`  | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload`                     |
+| The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                         |
+| A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                 |
 
 ## The two versions (review I7)
 
@@ -67,41 +77,91 @@ The packaged-app check enforces it:
 at or below `V` (`scripts/lib/gpui-bridge-version.mjs`, tested against
 electron-updater's own comparison).
 
-## The order
+**The switch numbers (owner Q2, 14 December 2026):** the bridge `V` is
+**`0.39.0`** and the GPUI app `V'` is **`0.39.1`**. Nothing else may take either
+number first: a Windows Alpha cut before the switch takes `0.38.5` or a number
+above `0.39.1`. After the switch Windows Alphas and GPUI releases share
+`apps/desktop/package.json` and each takes the next number (for example GPUI
+`0.39.1`, Windows `0.39.2-alpha.1`, GPUI `0.39.3`); each feed only compares within
+itself.
 
-The feed stays **dark** until the very last step (a switch, off by default), so
-every earlier step can be done, checked and undone without a streamer seeing it. An
-Electron build that reads a dark GPUI feed gets a 404, which it reads as "no update
-for this build": it stays on Electron and shows no error.
+## The order (the GPUI feed is live)
 
-1. **Bridge release at `V`.** The existing sections of this skill, 1 to 6, with the
-   bridge's marker in the build's resources: `pnpm --filter @videorc/desktop
-dist:release:bridge` in place of `dist:release` (S5.5). Electron's feed
-   moves to `V`; the GPUI feed is still dark, so installs get the bridge code and
-   nothing else changes for them. Condition from plan 260 (D15, R3): an install
-   that uses an HTML banner stays on Electron's feed until the banner page host
-   ships, so the bridge build must leave such an install where it is.
-2. **Bump to `V'`** through a reviewed PR (a higher plain `x.y.z`, its own
-   `changelog/` entry), and merge to protected `main`. Record the GPUI source
-   commit.
-3. **Build, sign, notarise and check the GPUI app at `V'`** (next section). Nothing
-   is published.
-4. **The crossover proof on the signed pair:** the bridge build from step 1,
-   installed, updates into the GPUI app from step 3 in a clean macOS user account
-   (never the owner's profile), with every setting, grant and sign-in kept.
-   `pnpm crossover:proof` prepares it; its report must say `QUALIFYING RUN`.
-   **OWNER ONLY** (the clean account, the grants, the test account).
-5. **Publish the GPUI files** under `updates/gpui/macos/` on every origin
-   (publishing section). The feed is still dark.
-6. **Switch the feed on. OWNER ONLY.** Set `VIDEORC_GPUI_UPDATE_FEED=1` in Vercel
-   (web #211 merged and deployed first), redeploy, verify (verification
-   section).
-7. Announce from the changelog entry only after step 6 verified. **OWNER ONLY.**
+The GPUI feed is **not dark**: since web #211 (2026-12-13)
+`VIDEORC_GPUI_UPDATE_FEED` is on and `/api/updates/gpui/latest-mac.yml` serves the
+newest beta (`0.38.4` on 2026-12-14). A bridge build reads that feed the moment it
+is installed. So the bridge is published **above** what the GPUI feed serves:
+every bridge then sees an older GPUI version and stays on Electron, and
+publishing `V'` on the GPUI feed is the switch moment. Every step is the owner's
+(plan 262 Phase D) unless it says an agent may.
 
-Why bridge first: a bridge that finds a dark feed does nothing, so the base moves
-to the bridge ahead of any GPUI byte being public, and rollback is a switch, not a
-release. If the owner prefers the two on one day, the order inside the day is the
-same, and no step may be skipped.
+**Before step 1:** plan 262's switch gates are PASS or carry an owner waiver
+(Readiness), in particular C3 (the signed bridge cases and the rollback
+rehearsal) and C4 (`pnpm crossover:proof` reporting `QUALIFYING RUN` in a clean
+macOS account, never the owner's profile, then the swapped GPUI app launched).
+B7 (#3094) must be in the bridge source, so an un-swapped bridge recovers when a
+turned-off feed comes back.
+
+1. **Bridge version PR. OWNER ONLY (D1).** `apps/desktop/package.json` to `0.39.0`
+   and `changelog/0.39.0-beta.1.md` (`channel: beta`, `platforms: [macos]`, saying
+   the next update brings the new app), through a reviewed PR to protected `main`.
+   Record the bridge source commit.
+2. **Publish the bridge `0.39.0` on Electron's feed. OWNER ONLY (D2).** Sections 1
+   and 2 of `SKILL.md` (macOS only). From `0.39.0` on,
+   `node scripts/dist-desktop-macos-release.mjs` builds `dist:release:bridge`
+   (B3), `release:validate:macos` requires `Contents/Resources/bridge-to-gpui`,
+   and `release:upload:preflight:macos` reads the live GPUI `latest-mac.yml` and
+   refuses a bridge at or below it (B2). It must pass against `0.38.4`; a refusal
+   is a STOP, never a bypass. Every Electron Mac install then updates to `0.39.0`
+   and stays on Electron. Installs with an HTML banner (D17 R3) keep reading
+   Electron's feed. Beta users already on the GPUI app see nothing. Verify that
+   `/api/updates/latest-mac.yml` says `0.39.0` and `/api/updates/gpui/latest-mac.yml`
+   still says the beta. This step may sit for days: a soak of the bridge with no
+   change a streamer sees.
+3. **Switch version PR. OWNER ONLY (D1).** `apps/desktop/package.json` to `0.39.1`
+   with `changelog/0.39.1-beta.1.md` (`platforms: [macos]`) and
+   `changelog/0.39.1-alpha.1.md` (`platforms: [linux]`), through a reviewed PR.
+   Record the GPUI source commit (a later commit than the bridge's).
+4. **Build, sign, notarise and check GPUI `0.39.1`** (next section) with
+   `--bridge-version 0.39.0`, and dispatch the Linux candidate from the same
+   commit ([The Linux switch](#the-linux-switch), step 1). An agent may do both.
+   Nothing is public yet.
+5. **Publish the GPUI feed files: the Mac switch. OWNER ONLY (D3).**
+   `pnpm release:upload:gpui:macos -- --dir <feed dir> --upload --confirm-version 0.39.1`
+   (Publishing). The feed is live, so the primary's `latest-mac.yml` write is the
+   moment every bridge on `0.39.0` and every GPUI beta sees `0.39.1` and installs
+   it at quit. Verify at once (Switching on and verifying).
+6. **Publish the Mac download, its manifest and the changelog. OWNER ONLY (D3,
+   B8).** `pnpm release:publish:gpui:macos` with `--release-id 0.39.1-beta.1`, a
+   dry run first, then `--upload --confirm-release-id 0.39.1-beta.1` (Publishing).
+   After step 5, so the public changelog never names a version the feed does not
+   serve.
+7. **Point the Mac download at the GPUI app. OWNER ONLY.** With videorc-web #218
+   (B4) merged and deployed: set `VIDEORC_DOWNLOAD_APP=gpui` and
+   `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/macos/gpui/latest/release.json`
+   together (an explicit key always wins over the app setting), leave the previous
+   key at its default (Electron's `releases/macos/latest/release.json`, which the
+   GPUI publisher never writes), then `pnpm release:web:redeploy` and
+   `pnpm release:web:check` (`web-production: PASS`). The settings, their defaults
+   and the previous-version route are videorc-web's
+   [`docs/downloads.md`](https://github.com/TheOrcDev/videorc-web/blob/main/docs/downloads.md),
+   "The app each platform serves (plan 262 B4)".
+8. **Linux (D4):** [The Linux switch](#the-linux-switch), the same day or later.
+9. **Record and announce. OWNER ONLY (D5).** Write `docs/releases/0.39.0.md`
+   (bridge) and `docs/releases/0.39.1.md` (GPUI macOS and Linux, both source
+   commits), keep the previous Electron downloads for one cycle, then announce
+   each platform from its changelog entry once it is live.
+
+### Electron Mac releases after the switch
+
+Electron's Mac feed stays at `0.39.0` and is never edited by a GPUI step. It still
+serves installs held by an HTML banner (R3) and any Electron install that had not
+updated yet. A later Electron Mac release (a fix for held installs) is always a
+bridge build (B3 builds it by version) and must pass B2, so its version `W` is
+above the live GPUI version. A not-yet-updated Electron install that takes `W`
+then reads the GPUI feed and stays on Electron until the GPUI feed serves a
+version above `W`. Publish such a release only with the owner's go, and follow it
+with a GPUI release above `W`.
 
 ## Build, sign, notarise, check (macOS arm64)
 
@@ -191,9 +251,12 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
   pointed at the GPUI files. `--fake-target <dir>` publishes into a local folder
   through the same code (rehearsals, loopback feeds), and `--verify` reads every
   object back without writing.
-- While the switch is off the route answers 404, so check the objects with
-  `pnpm release:upload:gpui:macos -- --dir <feed dir> --verify` on each origin,
-  not through videorc.com.
+- The feed is live, so an upload is public as soon as the primary's
+  `latest-mac.yml` is written ([The order](#the-order-the-gpui-feed-is-live),
+  step 5). The dry run and `--fake-target` are how a candidate is checked before
+  that; `pnpm release:upload:gpui:macos -- --dir <feed dir> --verify` reads every
+  object back on each origin without going through videorc.com (the way to check
+  them while the feed is turned off for a rollback).
 - **The download and the changelog** (plan 262 B8) are a second, separate
   command, so the feed uploader keeps refusing everything outside
   `updates/gpui/macos/`:
@@ -222,23 +285,26 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
   origin, mirrors first and the primary last, every object read back. A re-run
   reuses the immutable objects and leaves an unchanged changelog alone.
 - The Mac download page serves the GPUI DMG only once videorc-web reads
-  `releases/macos/gpui/latest/release.json` (B4: `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY`,
-  applied with `pnpm release:web:redeploy`). Rollback is pointing it back at
-  `releases/macos/latest/release.json`.
+  `releases/macos/gpui/latest/release.json`: `VIDEORC_DOWNLOAD_APP=gpui` and
+  `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY` set together (B4, videorc-web #218),
+  applied with `pnpm release:web:redeploy` ([The order](#the-order-the-gpui-feed-is-live),
+  step 7). Going back is in [Rollback](#rollback).
 - **Linux:** `pnpm release:publish:gpui:linux-changelog -- --release-id <V'>-alpha.1`
   publishes only the `changelog/changelog.json` entry (it must list `linux`), with
   the same modes. That entry is what Electron's Linux notice and the GPUI
   AppImage's notice read; the AppImage's `release.json` stays the owner-waiver
-  path in the release runbook.
+  path ([The Linux switch](#the-linux-switch)).
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
   second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").
 
 ## Switching on and verifying (OWNER ONLY)
 
-1. With web #211 deployed, set `VIDEORC_GPUI_UPDATE_FEED=1` in Vercel and
-   redeploy (`pnpm release:web:redeploy`, as in section 6 above; the web repo's own
-   gates apply).
+1. The feed switch is already on (web #211, 2026-12-13). It only needs turning on
+   again after a rollback: set `VIDEORC_GPUI_UPDATE_FEED=1` in Vercel production,
+   then `pnpm release:web:redeploy` and `pnpm release:web:check` (an env change
+   takes effect only in a new deployment). Bridges and GPUI installs pick it up
+   on their next background check, with no relaunch (B7).
 2. Follow every redirect to the final storage response (a `302` alone is not
    proof), primary and mirror:
    ```sh
@@ -251,19 +317,156 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
    it must still say Electron's `V`. Electron's feed is never edited by this release.
 3. On a clean macOS account: an installed bridge build checks, downloads `V'`, and
    after a quit the app is the GPUI app, signed in with its settings and grants.
-4. Update `docs/releases/<V'>.md` with the evidence and the rollback status
+4. After step 7 of the order: the signed-in Mac download serves the GPUI DMG with
+   its SHA-256, and `/api/downloads/macos/previous` serves Electron's last DMG.
+5. Update `docs/releases/<V'>.md` with the evidence and the rollback status
    (the release record knows only Electron today: a hand-written entry).
+
+## The Linux switch
+
+Linux has no bridge and no updater. The Electron AppImage (public Alpha
+`0.37.1-alpha.1`) and the GPUI AppImage both read the public changelog and say a
+newer version is out for the newest entry whose `platforms` list `linux`
+(`apps/desktop/src/main/linux-update-notice.ts`), linking to the download page. So
+the switch is the download plus that entry, in this order: the download first,
+the entry last, so the notice never sends a streamer to the old app. Linux stays
+an owner-waived Alpha (runbook, "Linux Alpha Is A Separate, Owner-Waived Public
+Track"); physical acceptance is plan 257's Beta. Plan 262's Linux gates (C6 on
+this AppImage, C7's three nightly runs, C8's unmigrated-profile crossover) come
+first.
+
+1. **The candidate.** From protected `main` at the `0.39.1` commit (an agent may
+   dispatch it):
+
+   ```sh
+   gh workflow run release-linux-alpha.yml --ref main \
+     -f release_id=0.39.1-alpha.1 -f app=gpui
+   ```
+
+   `app` is required and has no default. The GPUI run builds the AppImage with
+   the 7 `VIDEORC_BUNDLED_*` sign-ins compiled in, checks it with
+   `release:validate:linux -- --app gpui` and
+   `check:gpui-packaged-app --release`, and stores it privately under its own
+   prefix, `candidates/linux-alpha/0.39.1-alpha.1/<sourceCommit>/gpui/`, with
+   the identity `linux:gpui:0.39.1-alpha.1:<sourceCommit>:sha256:<appImageSha256>`
+   (`scripts/lib/linux-release-candidate.mjs`), so it never collides with an
+   Electron candidate at the same release and commit. Record the run URL, the
+   AppImage SHA-256 and size, and the prefix. The candidate is private: never
+   call it shipped.
+
+2. **The waiver record. OWNER decides.** A docs-record PR adds
+   `docs/acceptance/linux-alpha/0.39.1-alpha.1.json` in the shape of
+   `0.37.1-alpha.1.json` (`kind: videorc-linux-alpha-owner-waiver`,
+   `status: OWNER_WAIVED`, `physicalAcceptance.performed: false`), plus
+   `"app": "gpui"` and the `linux:gpui:` identity above. Without `"app": "gpui"`
+   the identity check in `scripts/lib/linux-acceptance-record.mjs` fails. Use
+   the commit-pinned URL of that record from here on.
+3. **The public `release.json`. OWNER ONLY.** Create-only
+   `releases/linux-alpha/0.39.1-alpha.1/release.json` with the AppImage beside it
+   (`stage: release`, `acceptanceStatus: waived`, the commit-pinned waiver URL,
+   `app: gpui`), read back exactly, as for every Linux Alpha (runbook, Linux
+   Alpha).
+4. **The download. OWNER ONLY.** With videorc-web #218 (B4) deployed, set
+   together in Vercel production:
+   - `VIDEORC_LINUX_DOWNLOAD_APP=gpui`;
+   - `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/linux-alpha/0.39.1-alpha.1/release.json`;
+   - `VIDEORC_LINUX_DOWNLOAD_PREVIOUS_MANIFEST_OBJECT_KEY=releases/linux-alpha/0.37.1-alpha.1/release.json`,
+     the last Electron AppImage (owner Q5). Linux has no stable pointer, so this
+     key must be explicit; the account card then shows "previous version" with
+     the note that scenes with HTML banners need it until the new app draws
+     them.
+
+   Then `pnpm release:web:redeploy` and `pnpm release:web:check`. Verify the
+   signed-in Linux download returns the GPUI AppImage with the recorded SHA-256,
+   and `/api/downloads/linux/previous` returns `Videorc-0.37.1-linux-x64.AppImage`
+   (SHA-256 `9911db6d…1801`). Settings and routes: videorc-web
+   [`docs/downloads.md`](https://github.com/TheOrcDev/videorc-web/blob/main/docs/downloads.md),
+   "The app each platform serves (plan 262 B4)".
+
+5. **The changelog entry. OWNER ONLY.**
+   `pnpm release:publish:gpui:linux-changelog -- --release-id 0.39.1-alpha.1`
+   (a dry run), then the same with
+   `--upload --confirm-release-id 0.39.1-alpha.1`. Verify
+   `https://www.videorc.com/api/changelog?since=0.37.1-alpha.0` lists
+   `0.39.1-alpha.1` with `linux`: from then on Electron's About says 0.39.1 is
+   available.
+6. Record it in `docs/releases/0.39.1.md` as "owner-waived", never PASS, then
+   send the Linux announcement (`SKILL.md`, section 6).
 
 ## Rollback
 
-- **Before step 6:** nothing was offered. Remove or fix the files; the feed is dark.
-- **After step 6:** set `VIDEORC_GPUI_UPDATE_FEED` off (unset or `0`) and redeploy:
-  every GPUI route answers 404 again and bridge builds and GPUI apps go quiet.
-  Installs already on the GPUI app stay there; fix them forward with a higher
-  plain `x.y.z` than `V'`, never by overwriting `V'`'s bytes.
-- The last Electron build stays downloadable for one release cycle (plan 260),
-  and the backend's schema is never changed by the UI, so a manual downgrade reads
-  the same data.
+Owner answer Q4: the feed off plus the previous Electron download. A reverse
+bridge (plan 262 E4) only if C3 finds trouble. Every step here is **OWNER ONLY**.
+
+- **After step 2, before step 5 of the order:** nothing has moved. Bridges on
+  `0.39.0` sit on Electron. Remove or fix the unpublished GPUI files. A broken
+  bridge rolls forward with a higher Electron version, which moves `V'` up too
+  (`V'` must stay above it): renumber the pair with the owner first.
+- **After step 5 (macOS), in this order:**
+  1. **Feed off.** In Vercel production set `VIDEORC_GPUI_UPDATE_FEED=0` (or
+     remove it), then `pnpm release:web:redeploy` and `pnpm release:web:check`.
+     The switch is videorc-web `lib/updates-route.ts`: `isGpuiUpdateFeedOn`
+     (`:187-193`) accepts only `1`, `true`, `yes` or `on`, and
+     `handleGpuiUpdateFeed` returns
+     `jsonError("not_found", "Unknown update feed file.", 404)` before storage is
+     read when it is off (`:204-206`). Both routes call it:
+     `app/api/updates/gpui/[...path]/route.ts:15` and
+     `app/api/updates/mirror/gpui/[...path]/route.ts:16-19`.
+  2. **Check the 404 on the route itself** (no `-L`: an off feed has no redirect;
+     a `302` means it is still on). Allow a minute for the 60-second cache of
+     earlier redirects (`lib/updates-route.ts:481`, `:526`):
+     ```sh
+     curl -s -o /dev/null -w '%{http_code}\n' https://www.videorc.com/api/updates/gpui/latest-mac.yml
+     curl -s -o /dev/null -w '%{http_code}\n' https://www.videorc.com/api/updates/mirror/gpui/latest-mac.yml
+     ```
+     Both print `404`.
+  3. **The download back to Electron.** Set `VIDEORC_DOWNLOAD_APP=electron` and
+     `VIDEORC_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/macos/latest/release.json`
+     together, redeploy and check as above. That manifest is the bridge `0.39.0`
+     DMG (the GPUI publisher never writes it).
+- **Never delete, rename or overwrite an `updates/gpui/macos/` object (R2, Neon
+  or any origin) to roll back.** With the feed on, the route does not look at
+  storage: it presigns the key and answers `302` (`lib/updates-route.ts:519-523`),
+  so a missing object is answered by storage, through the presigned URL (a `403`
+  on an S3 store without list rights), not by the route. Neither app nor the B2
+  check reads that as "feed off": the GPUI updater files a storage `403` as a
+  transport failure and tries the mirror (`crates/videorc-updater/src/mirror.rs:63-67`),
+  Electron's quiet "feed unavailable" state needs a `404` on `latest-mac.yml`
+  (`apps/desktop/src/main/updater-status.ts:36-41`), and B2 passes only on a
+  `404` and fails closed on any other answer
+  (`scripts/lib/gpui-bridge-version.mjs:145-168`), which would block the next
+  Electron fix. Release bytes are immutable in any case.
+- **Where installs are after a macOS rollback:** bridges that have not swapped
+  stay on Electron `0.39.0`; installs already on the GPUI app (the betas and
+  everyone who swapped) stay on it. Both say "No update is available right now"
+  and keep checking (B7). GPUI installs are fixed forward with a plain `x.y.z`
+  above `0.39.1` and the feed turned back on, never by overwriting `0.39.1`'s
+  bytes. A streamer may go back by hand with the Electron DMG; the UI never
+  changes the backend schema, so Electron reads the same data. That DMG is the
+  bridge, so it moves to the GPUI app again once the feed is back on with a
+  higher version.
+- **Linux:** set `VIDEORC_LINUX_DOWNLOAD_APP=electron` and
+  `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/linux-alpha/0.37.1-alpha.1/release.json`
+  together, then redeploy and check. Streamers run the old AppImage again; the
+  data folder is shared. The published `0.39.1-alpha.1` entry stays (published
+  entries are not retracted; a wrong one is a content incident, `SKILL.md`
+  section 3), so the Electron notice keeps pointing at the download page until
+  a fixed GPUI AppImage replaces it.
+
+## Certificate renewal (S5-CERT, plan 262 E1)
+
+Owner answer Q6: the Developer ID certificate and the Videorc Camera profile are
+renewed **after** the switch, not before it, and before **2027-02-01**, when the
+certificate expires. After that date no signed build ships, so neither a GPUI
+hotfix nor an Electron fix for held installs. **STOP:** if it is 2027-01-15 and
+the renewal is not done, raise it with the owner before any other release step.
+
+- **OWNER ONLY:** the renewal, the keychain identity, `CSC_LINK`, and the new
+  `VIDEORC_MACOS_PROFILE_APP` (`docs/releases/macos-signing.md`, "Renewal";
+  `SKILL.md`, "Videorc Camera").
+- Then an agent proves a signed GPUI build with the new certificate passes
+  `pnpm check:gpui-packaged-app -- --release --notarized` and updates over the
+  feed, and records the profile's new date.
 
 ## Rules
 
@@ -276,5 +479,10 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
   2026). Never run an upload, Vercel, feed or workflow step on an agent's own
   initiative: the owner runs them, and the owner approves each change to a release,
   sign or promote workflow before it is written.
-- The signed crossover run (step 4) is what makes the bridge release safe; a dry
-  run with ad hoc builds proves the harness, not the hand-over.
+- The signed bridge and crossover runs (plan 262 C3 and C4, before step 1 of the
+  order) are what make the bridge release safe; a dry run with ad hoc builds
+  proves the harness, not the hand-over.
+- Roll back the GPUI feed with `VIDEORC_GPUI_UPDATE_FEED` (the route answers
+  `404`), never by deleting feed objects ([Rollback](#rollback)).
+- Windows is not part of this switch: no GPUI step touches `updates/windows/`,
+  the Windows pilot route or the Windows web state.

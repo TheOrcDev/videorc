@@ -79,17 +79,17 @@ as soon as the version PR is on `main`. It is not required for
 coordinated-release completion. Do not block a
 platform-only request on the other platform's credentials.
 
-| Checkpoint              | AI action                                                               | Required result / human boundary                                                                                     |
-| ----------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Checkpoint              | AI action                                                               | Required result / human boundary                                                                                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Prepare                 | Select version, write accurate changelog, validate, open release PR     | Reviewed changes on protected `main`; exact source SHA recorded. For a version-only PR wait for JS + review, not Windows/Linux/macOS-Rust heavy gates. Do not bypass protection. |
-| macOS build (§2)        | Run the local keychain build and artifact validation                    | Signed, notarized, stapled app plus validated download and updater artifacts.                                        |
-| macOS acceptance (§2)   | Run applicable release, installed-app, device, and provider gates       | Recorded PASS. Human supplies physical access and OS permission grants; synthetic checks do not replace them.        |
-| macOS publish (§2)      | Preflight storage, upload, follow download/update redirects             | Exact version/checksums verified in production; mirror result recorded.                                              |
-| Windows candidate (§3)  | Dispatch the protected-main candidate workflow and monitor both jobs    | Exact immutable signed candidate identity. Wait for protected-environment approval.                                  |
-| Windows acceptance (§4) | Coordinate physical acceptance, pilot update, and committed PASS record | Exact-candidate evidence, or the separately defined owner-written waiver route. Never fabricate either.              |
-| Windows publish (§4)    | Dispatch public promotion of the same bytes, then production checks     | Verified installer/feed/blockmap and visible acceptance status before enabling public web state.                     |
-| Linux candidate (§5)    | Dispatch the private Linux Alpha candidate workflow                     | Stored candidate identity only. Public download is still owed; never describe a private AppImage as shipped.         |
-| Finish (§6)             | Record outcomes and announce each publicly live platform                | Production evidence, remaining blockers, and next action; never describe a private candidate as shipped.             |
+| macOS build (§2)        | Run the local keychain build and artifact validation                    | Signed, notarized, stapled app plus validated download and updater artifacts.                                                                                                    |
+| macOS acceptance (§2)   | Run applicable release, installed-app, device, and provider gates       | Recorded PASS. Human supplies physical access and OS permission grants; synthetic checks do not replace them.                                                                    |
+| macOS publish (§2)      | Preflight storage, upload, follow download/update redirects             | Exact version/checksums verified in production; mirror result recorded.                                                                                                          |
+| Windows candidate (§3)  | Dispatch the protected-main candidate workflow and monitor both jobs    | Exact immutable signed candidate identity. Wait for protected-environment approval.                                                                                              |
+| Windows acceptance (§4) | Coordinate physical acceptance, pilot update, and committed PASS record | Exact-candidate evidence, or the separately defined owner-written waiver route. Never fabricate either.                                                                          |
+| Windows publish (§4)    | Dispatch public promotion of the same bytes, then production checks     | Verified installer/feed/blockmap and visible acceptance status before enabling public web state.                                                                                 |
+| Linux candidate (§5)    | Dispatch the private Linux Alpha candidate workflow                     | Stored candidate identity only. Public download is still owed; never describe a private AppImage as shipped.                                                                     |
+| Finish (§6)             | Record outcomes and announce each publicly live platform                | Production evidence, remaining blockers, and next action; never describe a private candidate as shipped.                                                                         |
 
 For macOS, distinguish ordinary Beta publication from the one-time D3 exact
 promotion using the runbook's "Publication policy" section and current D3 state.
@@ -434,6 +434,11 @@ owed; never treat a private candidate as shipped.
 3. Record the workflow URL, AppImage SHA-256, candidate prefix, and any
    owner waiver. Keep the candidate private.
 
+From the switch (`0.39.1-alpha.1`, plan 262) on, Linux releases dispatch
+`-f app=gpui` and publish as `gpui.md`, "The Linux switch", describes. The
+previous-version link is the already public Electron `0.37.1-alpha.1`, so the
+switch needs no new `app=electron` build.
+
 When the Linux download is actually public, preview then send its Discord
 announcement (see section 6). Hold that post until then. Never print
 `VIDEORC_DISCORD_RELEASE_WEBHOOK`.
@@ -478,6 +483,9 @@ announcement (see section 6). Hold that post until then. Never print
   `xcodebuild -exportArchive` with method `developer-id`, which creates the
   profile) is in `docs/releases/macos-signing.md`, "Renewal". The hook also
   warns 30 days before the profile's own date and refuses an expired one.
+  Plan 262 (owner Q6): renewed after the macOS switch, before 2027-02-01; on
+  2027-01-15, if it is not done, stop and raise it with the owner before any
+  other release step (`gpui.md`, "Certificate renewal").
 - **Approval:** the user approves the extension in System Settings → General
   → Login Items & Extensions → Camera Extensions (macOS 15 to 26); an update
   replaces it without re-approval or a reboot.
@@ -494,6 +502,41 @@ announcement (see section 6). Hold that post until then. Never print
   unset the secret to ship without the camera; that is a reviewed PR that
   removes the hook, the entitlements split and the validator checks together.
   A shipped camera problem rolls forward with a higher version.
+
+## GPUI release and the macOS + Linux switch (plan 262)
+
+`.claude/skills/videorc-release/gpui.md` is how the GPUI app (plan 260) is built,
+signed, notarised, published, switched on and rolled back. Read it in full
+before any GPUI or switch step. The owner approved it on 7 December 2026 (Q210)
+and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
+
+- **macOS:** the Electron bridge `0.39.0` ships first on Electron's feed, above
+  the live GPUI feed (the B2 check in `release:upload:preflight:macos`). GPUI
+  `0.39.1` on `updates/gpui/macos/` is the switch. Then
+  `release:publish:gpui:macos` publishes the Mac download, its manifest and the
+  changelog, and the web app setting serves the GPUI DMG. The signed betas since
+  2026-12-08 count as the week on signed builds (Q3).
+- **Linux:** the GPUI AppImage replaces the Electron one as the download
+  (`release-linux-alpha.yml -f app=gpui`, an owner-waiver record, a create-only
+  `release.json`, the web app setting), and
+  `release:publish:gpui:linux-changelog` then publishes the entry that tells
+  Electron AppImage users. The Electron `0.37.1-alpha.1` AppImage stays the
+  previous version (Q5). Cloud on Linux is checked after the switch (Q7).
+- **Windows:** unchanged. It stays on the Electron Alpha (sections 3 and 4,
+  `docs/releases/windows-alpha-runbook.md`).
+- **Rollback (Q4):** `VIDEORC_GPUI_UPDATE_FEED` off, so the web route itself
+  answers `404`, plus the web app setting and manifest key back to Electron.
+  Never delete feed objects.
+- **Certificate (Q6):** renewed after the switch, before 2027-02-01; stop and
+  raise it with the owner on 2027-01-15 if it is not done.
+
+After the switch a coordinated release is the GPUI app on macOS, the GPUI
+AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha. Sections 1
+and 2 then apply only to Electron Mac releases for installs held by an HTML
+banner, and each is a bridge build (`gpui.md`, "Electron Mac releases after the
+switch"). Agents build, sign, notarise and staple GPUI candidates; uploads, the
+feed switch, web env changes, workflow changes, the version bumps, the Electron
+bridge release and announcements stay the owner's.
 
 ## Hard-won rules
 
@@ -517,3 +560,7 @@ announcement (see section 6). Hold that post until then. Never print
   isolated. A Windows action must never move a macOS pointer.
 - Roll forward installed clients with a higher numeric version. Disable or
   restore web pointers for rollback; never overwrite immutable release bytes.
+- Roll back the GPUI feed by turning `VIDEORC_GPUI_UPDATE_FEED` off (the route
+  answers `404`), never by deleting `updates/gpui/` objects: storage would then
+  answer through the presigned redirect (a `403`), which neither the apps nor the
+  B2 check read as "feed off".
