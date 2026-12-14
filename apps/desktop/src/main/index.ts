@@ -343,6 +343,7 @@ import {
   outputDirectoryUnavailableMessage,
   PersistentDirectoryAuthority
 } from './persistent-directory-authority'
+import { RecordingsFolderHandoff } from './recordings-folder-handoff'
 import {
   buildAllowsPackagedTestHooks,
   ignoreInspectorSignal,
@@ -1253,6 +1254,7 @@ let accountSignInTransactions: AccountSignInTransactions | null = null
 let providerOAuthCallbacks: ProviderOAuthCallbacks | null = null
 let oauthPersistenceCodec: SecurePersistenceCodec | null = null
 let persistentDirectoryAuthority: PersistentDirectoryAuthority | null = null
+let recordingsFolderHandoff: RecordingsFolderHandoff | null = null
 const OAUTH_CALLBACK_PROTOCOL = 'videorc'
 const OAUTH_APP_PROTOCOL_REDIRECT_URI = 'videorc://oauth/callback'
 // v1 default: the native preview surface is always on; the env var is a developer
@@ -1846,6 +1848,7 @@ function relayUiSettingsChange(parse: () => UiSettingsChange): void {
     return
   }
   sendToWindows('ui-settings:changed', change)
+  void recordingsFolderHandoffLane().changed(change)
 }
 
 /** `virtualCamera.changed`: the switch turning on at runtime activates the extension. */
@@ -10914,6 +10917,33 @@ async function resolveOutputDirectoryHandle(directoryHandleId: unknown): Promise
   }
 }
 
+// Plan 262 B1: the folder chosen here, as a plain path in the backend's UI
+// settings store (`videorc.recordingsFolder`), where the GPUI app reads it.
+function recordingsFolderHandoffLane(): RecordingsFolderHandoff {
+  if (!recordingsFolderHandoff) {
+    recordingsFolderHandoff = new RecordingsFolderHandoff({
+      read: async (keys) =>
+        (await requestBackendAdmin<UiSettingsSnapshot>('ui.settings.get', { keys })).entries,
+      write: (params) => requestBackendAdmin<UiSettingsChange>('ui.settings.set', { ...params }),
+      resolve: async (handleId) => {
+        if (handleId.startsWith('backend-directory:')) {
+          const result = await requestBackendAdmin<{ path: string; displayName: string }>(
+            'resource.admin.resolve_output_directory',
+            { directoryHandleId: handleId }
+          )
+          if (!result || typeof result.path !== 'string' || result.path.length === 0) {
+            throw new Error('Directory handle is unknown.')
+          }
+          return { path: result.path, displayName: result.displayName || basename(result.path) }
+        }
+        return outputDirectoryAuthority().remembered(handleId)
+      },
+      warn: (message) => logBackend('warn', message)
+    })
+  }
+  return recordingsFolderHandoff
+}
+
 function outputDirectoryAuthority(): PersistentDirectoryAuthority {
   if (!persistentDirectoryAuthority) {
     persistentDirectoryAuthority = new PersistentDirectoryAuthority(
@@ -11971,6 +12001,8 @@ function connectBackendEventSocket(connection: BackendConnection): void {
   socket.onopen = () => {
     if (backendEventSocket === socket) {
       logBackend('info', 'Main process connected to backend events.')
+      // Plan 262 B1: the chosen recordings folder, where the GPUI app reads it.
+      void recordingsFolderHandoffLane().sync()
       // Plan 186: the proof surface draws the showing banners; plan 205 S9:
       // and the Buddy's layer while its switches put it in the program; and
       // the committed scene's background.

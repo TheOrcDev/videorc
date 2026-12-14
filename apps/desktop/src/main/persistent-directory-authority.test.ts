@@ -42,6 +42,24 @@ describe('persistent directory authority', () => {
     expect(restarted.resolve(handle.directoryHandleId)).toBe(realpathSync(selected))
   })
 
+  it('tells the remembered folder for the GPUI hand-over even after the folder is gone (plan 262 B1)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'videorc-directory-authority-'))
+    const store = join(root, 'authority.json')
+    const selected = join(root, 'Takes')
+    mkdirSync(selected)
+    const authority = new PersistentDirectoryAuthority(store, identityCodec, readText)
+    const handle = authority.remember(selected)
+    rmSync(selected, { recursive: true })
+
+    expect(authority.remembered(handle.directoryHandleId)).toEqual({
+      path: join(realpathSync(root), 'Takes'),
+      displayName: 'Takes'
+    })
+    expect(() => authority.remembered('directory:00000000-0000-4000-8000-000000000000')).toThrow(
+      /unknown/
+    )
+  })
+
   it('fails closed for forged and unavailable handles', () => {
     const root = mkdtempSync(join(tmpdir(), 'videorc-directory-authority-'))
     const authority = new PersistentDirectoryAuthority(

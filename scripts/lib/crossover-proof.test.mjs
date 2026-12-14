@@ -22,6 +22,7 @@ import {
   parseCodesign,
   PROBE_RECORDING,
   PROBE_SETTINGS,
+  RECORDINGS_FOLDER_KEY,
   qualification,
   same,
   seedFailures,
@@ -107,6 +108,21 @@ test('each kind of loss is its own failed item', () => {
       .items.filter((item) => !item.same)
       .map((item) => item.name),
     ['crossover.theme']
+  )
+
+  const lostFolder = goodState()
+  delete lostFolder.settings.entries[RECORDINGS_FOLDER_KEY]
+  assert.deepEqual(
+    compareStates(goodState(), lostFolder)
+      .items.filter((item) => !item.same)
+      .map((item) => item.name),
+    [RECORDINGS_FOLDER_KEY],
+    'a custom recordings folder the update lost (plan 262 B1)'
+  )
+  assert.ok(
+    seedFailures(lostFolder).includes(
+      `the setting ${RECORDINGS_FOLDER_KEY} did not read back as it was set`
+    )
   )
 
   const signedOut = goodState()

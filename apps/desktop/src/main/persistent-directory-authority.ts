@@ -113,6 +113,19 @@ export class PersistentDirectoryAuthority {
     return resolved.canonicalPath
   }
 
+  /**
+   * The folder a handle remembers, as it was chosen, without checking that it
+   * is still there (plan 262 B1: the GPUI app gets the choice and says itself
+   * when the folder is gone).
+   */
+  remembered(handleId: string): { path: string; displayName: string } {
+    const entry = this.readDocument().entries.find((candidate) => candidate.id === handleId)
+    if (!entry) {
+      throw new Error('Directory handle is unknown. Choose the folder again.')
+    }
+    return { path: entry.canonicalPath, displayName: entry.displayName }
+  }
+
   private readDocument(): DirectoryAuthorityDocument {
     const sealed = this.readFile(this.filePath)
     if (!sealed) {

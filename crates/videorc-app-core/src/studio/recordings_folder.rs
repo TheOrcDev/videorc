@@ -10,10 +10,21 @@
 //! **Where the folder lives (P3-D1).** Electron keeps the chosen folder in
 //! `output-directory-authority.json` under `safeStorage`, which this app
 //! can't read faithfully. The folder is a plain path in the backend's store,
-//! which both apps read ([`keys::RECORDINGS_FOLDER`]); Electron's bridge
-//! release (S5.4c, S5.4d) hands its own choice over to the same key. Until
-//! then a folder chosen only in Electron is not seen here, and this app
-//! records into the backend's default folder.
+//! which both apps read ([`keys::RECORDINGS_FOLDER`]). Electron hands its
+//! own choice over to the same key (plan 262 B1: main's
+//! `recordings-folder-handoff.ts`, at launch and on every change), so a
+//! profile any Electron build with the hand-over opened arrives with it.
+//!
+//! **A profile Electron never handed over (plan 262 B1).** A Linux Alpha
+//! user who goes from an Electron build without the hand-over straight to
+//! this app (or a Mac user who installs it by hand) has no
+//! `videorc.recordingsFolder`, but Electron's own settings
+//! (`videorc.settings`) still say a folder was chosen. Then: an absolute
+//! path in `outputDirectory` (profiles from before folder handles) is the
+//! folder, checked like any chosen one; a handle with only the folder's
+//! name (today's Electron) can't be followed here, so Output says the
+//! folder didn't come over ([`copy::LEFT_BEHIND`]) instead of quietly
+//! recording into the default folder.
 //!
 //! **Before every start** the stored folder is authorized by the app's
 //! issuer (`Resources::authorize_output_directory`) and the capability
@@ -41,6 +52,9 @@ pub mod copy {
         "Videorc lost access to this folder. Choose it again, or use the default.";
     pub const NOT_WRITABLE: &str =
         "Videorc can't save to this folder, so recordings would fail. Choose another folder.";
+    /// Plan 262 B1: Electron's settings say a folder was chosen, but its path
+    /// never reached this app, so recordings go to the default folder.
+    pub const LEFT_BEHIND: &str = "The recordings folder you chose before this update didn’t come over, so recordings go to the default folder. Choose it again, or use the default.";
     /// `startSession`'s refusal for a chosen folder that can't be authorized.
     pub const FOLDER_UNAVAILABLE: &str = "The recordings folder you chose isn’t available. Choose it again in Output → Where recordings go.";
 
@@ -99,9 +113,15 @@ impl StoredFolder {
         folder.path.is_absolute().then_some(folder)
     }
 
-    /// The folder the store holds now.
+    /// The folder the store holds now: this app's key, else a path
+    /// Electron's own settings still hold ([`ElectronChoice`]).
     pub fn read(settings: &UiSettingsCache) -> Option<Self> {
-        Self::from_stored(settings.get_item(keys::RECORDINGS_FOLDER).as_deref())
+        Self::from_stored(settings.get_item(keys::RECORDINGS_FOLDER).as_deref()).or_else(|| {
+            match ElectronChoice::read(settings) {
+                ElectronChoice::Path(folder) => Some(folder),
+                _ => None,
+            }
+        })
     }
 
     /// A picked folder, named by its last component (`basename(path) || path`).
@@ -122,6 +142,45 @@ impl StoredFolder {
         } else {
             name.to_string()
         }
+    }
+}
+
+/// What Electron's own settings (`videorc.settings`) say about the folder,
+/// for a profile that never got [`keys::RECORDINGS_FOLDER`] (plan 262 B1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElectronChoice {
+    /// The default folder (no handle, no path).
+    Default,
+    /// `outputDirectory` is an absolute path: the folder itself.
+    Path(StoredFolder),
+    /// A handle whose path lives only in Electron's protected file; the
+    /// name is all this app can see.
+    Unreadable { name: String },
+}
+
+impl ElectronChoice {
+    pub fn read(settings: &UiSettingsCache) -> Self {
+        let studio = super::settings::StudioSettings::load(settings.get(keys::SETTINGS));
+        let text = |key: &str| {
+            studio
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let directory = text("outputDirectory");
+        if let Some(path) = directory.as_deref().map(PathBuf::from)
+            && path.is_absolute()
+        {
+            return Self::Path(StoredFolder::picked(path));
+        }
+        if text("outputDirectoryHandle").is_some() {
+            return Self::Unreadable {
+                name: directory.unwrap_or_default(),
+            };
+        }
+        Self::Default
     }
 }
 
@@ -330,6 +389,9 @@ pub fn recordings_folder_view(
 pub struct RecordingsFolderState {
     pub folder: Option<StoredFolder>,
     pub facts: Option<DirectoryFacts>,
+    /// Plan 262 B1: no folder here, but Electron's settings say one was
+    /// chosen (its name, possibly empty).
+    pub left_behind: Option<String>,
 }
 
 impl RecordingsFolderState {
@@ -340,12 +402,30 @@ impl RecordingsFolderState {
             (Some(folder), Some((path, facts))) if *path == folder.path => Some(*facts),
             _ => None,
         };
-        Self { folder, facts }
+        let left_behind = match (&folder, ElectronChoice::read(settings)) {
+            (None, ElectronChoice::Unreadable { name }) => Some(name),
+            _ => None,
+        };
+        Self {
+            folder,
+            facts,
+            left_behind,
+        }
     }
 
     /// Output → Where recordings go, on this computer.
     pub fn view(&self) -> RecordingsFolderView {
-        recordings_folder_view(self.folder.as_ref(), self.facts, platform_name())
+        let view = recordings_folder_view(self.folder.as_ref(), self.facts, platform_name());
+        if self.folder.is_none() && self.left_behind.is_some() {
+            // Use default applies: it is how the streamer says the default
+            // is fine, and it clears Electron's old choice.
+            return RecordingsFolderView {
+                custom: true,
+                problem: Some(copy::LEFT_BEHIND),
+                ..view
+            };
+        }
+        view
     }
 }
 
@@ -475,6 +555,114 @@ mod tests {
             directory_facts(&dir.path().join("gone")),
             DirectoryFacts::default()
         );
+    }
+
+    /// Electron's `videorc.settings` as the renderer stores it (its JSON text).
+    fn electron_settings(fields: serde_json::Value) -> UiSettingsCache {
+        let mut settings = UiSettingsCache::new();
+        settings.put_local(
+            keys::SETTINGS,
+            serde_json::Value::String(fields.to_string()),
+        );
+        settings
+    }
+
+    const HANDLE: &str = "directory:11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn electron_settings_say_what_was_chosen_there() {
+        let path = std::env::temp_dir().join("Takes");
+        assert_eq!(
+            ElectronChoice::read(&electron_settings(json!({"outputDirectory": path}))),
+            ElectronChoice::Path(StoredFolder::picked(path.clone())),
+            "a path from before folder handles is the folder"
+        );
+        assert_eq!(
+            ElectronChoice::read(&electron_settings(
+                json!({"outputDirectory": "Takes", "outputDirectoryHandle": HANDLE})
+            )),
+            ElectronChoice::Unreadable {
+                name: "Takes".to_string()
+            },
+            "today's Electron: a handle and the folder's name"
+        );
+        assert_eq!(
+            ElectronChoice::read(&electron_settings(json!({"outputDirectoryHandle": HANDLE}))),
+            ElectronChoice::Unreadable {
+                name: String::new()
+            }
+        );
+        for nothing in [
+            json!({"outputDirectory": ""}),
+            json!({"outputDirectory": "Takes"}),
+            json!({"outputDirectory": "", "outputDirectoryHandle": ""}),
+            json!({}),
+        ] {
+            assert_eq!(
+                ElectronChoice::read(&electron_settings(nothing.clone())),
+                ElectronChoice::Default,
+                "{nothing}"
+            );
+        }
+        assert_eq!(
+            ElectronChoice::read(&UiSettingsCache::new()),
+            ElectronChoice::Default
+        );
+    }
+
+    #[test]
+    fn a_folder_electron_never_handed_over_is_not_silently_the_default() {
+        // A usable path in Electron's settings is the folder.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let settings = electron_settings(json!({"outputDirectory": path}));
+        assert_eq!(
+            StoredFolder::read(&settings),
+            Some(StoredFolder::picked(path.clone()))
+        );
+        let facts = directory_facts(&path);
+        let state = RecordingsFolderState::of(&settings, Some(&(path.clone(), facts)));
+        assert_eq!(state.left_behind, None);
+        let view = state.view();
+        assert!(view.custom && view.can_reveal && view.problem.is_none());
+
+        // That path gone: the chosen folder's own words, never the default.
+        let gone = dir.path().join("gone");
+        let settings = electron_settings(json!({"outputDirectory": gone}));
+        let state =
+            RecordingsFolderState::of(&settings, Some(&(gone.clone(), directory_facts(&gone))));
+        assert_eq!(state.view().problem, Some(copy::EXPIRED));
+        assert!(folder_missing(&gone), "a start refuses it by name");
+
+        // Only a name: Output says the folder didn't come over.
+        let settings =
+            electron_settings(json!({"outputDirectory": "Takes", "outputDirectoryHandle": HANDLE}));
+        assert_eq!(StoredFolder::read(&settings), None);
+        let state = RecordingsFolderState::of(&settings, None);
+        assert_eq!(state.left_behind.as_deref(), Some("Takes"));
+        let view = state.view();
+        assert_eq!(view.problem, Some(copy::LEFT_BEHIND));
+        assert_eq!(view.path, copy::default_path(platform_name()));
+        assert!(view.custom, "Use default applies");
+        assert!(!view.can_reveal);
+    }
+
+    #[test]
+    fn the_handed_over_folder_wins_over_electrons_settings() {
+        let handed = std::env::temp_dir().join("Handed");
+        let mut settings =
+            electron_settings(json!({"outputDirectory": "Takes", "outputDirectoryHandle": HANDLE}));
+        settings.put_local(
+            keys::RECORDINGS_FOLDER,
+            serde_json::Value::String(json!({"path": handed, "displayName": "Handed"}).to_string()),
+        );
+        assert_eq!(
+            StoredFolder::read(&settings).map(|folder| folder.path),
+            Some(handed)
+        );
+        let state = RecordingsFolderState::of(&settings, None);
+        assert_eq!(state.left_behind, None);
+        assert_eq!(state.view().problem, None);
     }
 
     #[test]

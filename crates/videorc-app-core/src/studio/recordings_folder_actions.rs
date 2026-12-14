@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::Studio;
 use super::backend::StudioBackend;
 use super::recordings_folder::{
-    DirectoryFacts, StoredFolder, copy, directory_facts, folder_missing,
+    DirectoryFacts, ElectronChoice, StoredFolder, copy, directory_facts, folder_missing,
 };
 use super::settings::{SettingWrite, keys};
 
@@ -52,11 +52,30 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// Use default: recordings go to the backend's default folder again.
+    /// Electron's own record of a folder goes too (plan 262 B1), as its Use
+    /// default clears it, so neither app falls back to it.
     pub async fn use_default_recordings_folder(&self) {
         self.write_folder(SettingWrite::Delete {
             key: keys::RECORDINGS_FOLDER.to_string(),
         })
         .await;
+        let electron_choice = !matches!(
+            ElectronChoice::read(&self.lock().settings),
+            ElectronChoice::Default
+        );
+        if electron_choice
+            && let Err(error) = self
+                .update_studio_settings(|settings| {
+                    settings.set("outputDirectory", serde_json::json!(""));
+                    settings.remove("outputDirectoryHandle");
+                })
+                .await
+        {
+            self.config.logger.warn(format!(
+                "Studio: Electron's recordings folder was not cleared: {}",
+                error.message
+            ));
+        }
     }
 
     async fn write_folder(&self, write: SettingWrite) {

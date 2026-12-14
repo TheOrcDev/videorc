@@ -4821,6 +4821,92 @@ async fn a_chosen_folder_rides_each_start_as_a_capability() {
     );
 }
 
+/// Plan 262 B1: a profile Electron never handed its folder over to. A path
+/// in Electron's own settings rides the start (and is refused by name once
+/// gone); a folder known only by name says so in Output, and Use default
+/// clears Electron's record of it.
+#[tokio::test]
+async fn a_folder_electron_never_handed_over_is_used_or_named() {
+    use std::path::PathBuf;
+    use videorc_app_core::studio::OutputAuthorizer;
+    use videorc_app_core::studio::recordings_folder::{StoredFolder, copy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let takes = dir.path().join("Takes");
+    std::fs::create_dir(&takes).unwrap();
+
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::SETTINGS.to_string(),
+            json!(json!({"outputDirectory": takes, "keepOriginalRecording": false}).to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let asked: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let authorize: OutputAuthorizer = {
+        let asked = asked.clone();
+        Arc::new(move |path: PathBuf| {
+            asked.lock().unwrap().push(path);
+            Box::pin(async { Ok("resource:folder-1".to_string()) })
+        })
+    };
+    studio.set_output_authorizer(authorize);
+
+    assert_eq!(
+        studio.recordings_folder(),
+        Some(StoredFolder::picked(takes.clone()))
+    );
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&takes));
+    stop_to_idle(&studio).await;
+
+    std::fs::remove_dir(&takes).unwrap();
+    assert_eq!(
+        studio.start_recording().await,
+        StartOutcome::Refused {
+            message: copy::folder_missing("Takes")
+        },
+        "never quietly the default folder"
+    );
+
+    // Today's Electron: a handle and a name, no path this app can follow.
+    studio
+        .update_studio_settings(|settings| {
+            settings.set("outputDirectory", json!("Takes"));
+            settings.set(
+                "outputDirectoryHandle",
+                json!("directory:11111111-2222-4333-8444-555555555555"),
+            );
+        })
+        .await
+        .unwrap();
+    assert_eq!(studio.recordings_folder(), None);
+    let state = studio.snapshot().recordings_folder;
+    assert_eq!(state.left_behind.as_deref(), Some("Takes"));
+    assert_eq!(state.view().problem, Some(copy::LEFT_BEHIND));
+
+    // Use default: Electron's record goes too, and the row is quiet.
+    studio.use_default_recordings_folder().await;
+    let stored = backend
+        .script
+        .lock()
+        .unwrap()
+        .settings
+        .get(keys::SETTINGS)
+        .cloned();
+    let stored: Value =
+        serde_json::from_str(stored.as_ref().and_then(Value::as_str).unwrap()).unwrap();
+    assert_eq!(stored["outputDirectory"], json!(""));
+    assert!(stored.get("outputDirectoryHandle").is_none());
+    let state = studio.snapshot().recordings_folder;
+    assert_eq!(state.left_behind, None);
+    assert_eq!(state.view().problem, None);
+    assert!(!state.view().custom);
+}
+
 // --- S1.6b part 5e: the window rebind, the resolver's app state, the editor's reload ---
 
 const ALPHA_OLD: &str = "window:screencapturekit:40696";
