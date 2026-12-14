@@ -47,6 +47,8 @@ use preview_frame_lease::presented_frame_store_unguarded;
 mod scene_switch_tests;
 #[path = "compositor_source_iso_batch.rs"]
 pub(crate) mod source_iso_batch;
+#[path = "compositor_unchanged_tick.rs"]
+mod unchanged_tick;
 use crate::diagnostics::{
     CompositorCpuFrameCounts, CompositorLiveSourceFetchStats, CompositorOutsideRenderTimingStats,
     CompositorSourceImportStats, apply_active_scene_revision, apply_capture_health,
@@ -1508,6 +1510,9 @@ struct CompositorLiveSources {
     pending_screen_change: Option<CompositorScreenSourceChange>,
     /// Plan 255: the last tick drew a camera on the main, simulcast or ISO scene.
     draws_camera: bool,
+    /// Plan 261 S2: the last published picture's inputs, to hold it while
+    /// they do not change.
+    unchanged: unchanged_tick::UnchangedTicks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1597,6 +1602,10 @@ struct CompositorRenderCache {
     /// The run is leased by a buffer-only session (plan 181): drafts apply
     /// to it whatever its frame consumer, the ring being a buffer only.
     drafts_follow_capture: bool,
+    /// Plan 261 S2: a recording, stream, Clips ring or replay holds the run;
+    /// their encoders read it at their own cadence, so it never holds a
+    /// picture.
+    capture_leased: bool,
     /// Plan 212 S2: `snapshot` is the benchmark scene of a performance
     /// check: the primary leg composes it for the encoder, the program leg
     /// is off, no scene motion, no draft, no live background, and no
@@ -1695,6 +1704,7 @@ impl CompositorRenderCache {
                     .capture_lease
                     .as_ref()
                     .is_some_and(|lease| lease.replay_only),
+            capture_leased: compositor.buffer_only_run || compositor.capture_lease.is_some(),
             benchmark,
             active_image_source,
             background_image_source,
@@ -7041,6 +7051,8 @@ async fn run_synthetic_compositor_loop(
     // the state every liveness-only watchdog ignores.
     let mut capture_health = CaptureHealthMonitor::new();
     let mut live_sources = CompositorLiveSources::refresh(&state).await;
+    // Plan 261 S2: this run may hold an unchanged picture.
+    live_sources.unchanged = unchanged_tick::UnchangedTicks::for_run();
     if let Some(initial_camera_adoption) = live_sources.initial_camera_adoption()
         && acknowledge_compositor_camera_source_change_if_current(
             &state,
@@ -7097,6 +7109,7 @@ async fn run_synthetic_compositor_loop(
     let mut compositor_status_lock_contentions = 0_u64;
     let mut preview_surface_active = false;
     let mut latest_surface_status: Option<PreviewSurfaceStatus> = None;
+    let mut observed_surface_identity: Option<(Option<String>, PreviewSurfaceState)> = None;
     let mut latest_source_statuses: Vec<CompositorSourceStatus> = Vec::new();
     let mut cpu_frame_counts = CompositorCpuFrameCounts::default();
     let mut source_import_stats = CompositorSourceImportStats::default();
@@ -7336,6 +7349,12 @@ async fn run_synthetic_compositor_loop(
                 let fallback_frame_age_ms = published.fallback_frame_age_ms;
                 if published.primary_published {
                     latest_published_sequence = frames_rendered;
+                }
+                // Plan 261 S2: a held tick keeps the cadence (its picture is
+                // the last one, unchanged), so the rate-collapse watchdog
+                // never reads a quiet Preview as a collapsed pipeline. It is
+                // counted as a repeated frame below, as before.
+                if published.primary_published || published.held_unchanged {
                     frames_in_window = frames_in_window.saturating_add(1);
                 }
                 if published.primary_published {
@@ -7352,42 +7371,45 @@ async fn run_synthetic_compositor_loop(
                 previous_fingerprint = Some(fingerprint);
                 let render_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
                 last_render_ms = Some(render_ms);
-                frame_times_ms.push(render_ms);
-                source_fetch_times_ms.push(published.timings.source_fetch_ms);
-                scene_snapshot_times_ms.push(published.timings.scene_snapshot_ms);
-                camera_frame_fetch_times_ms.push(published.timings.camera_frame_fetch_ms);
-                screen_frame_fetch_times_ms.push(published.timings.screen_frame_fetch_ms);
-                gpu_prepare_times_ms.push(published.timings.gpu_prepare_ms);
-                gpu_source_texture_times_ms.push(published.timings.gpu_source_texture_ms);
-                source_import_times_ms.push(published.timings.source_import_stats.import_time_ms);
-                source_import_stats.merge(published.timings.source_import_stats);
-                frame_pipeline.gpu_readbacks = frame_pipeline
-                    .gpu_readbacks
-                    .saturating_add(published.timings.gpu_readbacks);
-                frame_pipeline.bgra_bytes_copied = frame_pipeline
-                    .bgra_bytes_copied
-                    .saturating_add(published.timings.bgra_bytes_copied);
-                frame_pipeline.yuv_frames_converted = frame_pipeline
-                    .yuv_frames_converted
-                    .saturating_add(published.timings.yuv_frames_converted);
-                frame_pipeline.immutable_texture_uploads = frame_pipeline
-                    .immutable_texture_uploads
-                    .saturating_add(published.timings.immutable_texture_uploads);
-                frame_pipeline.immutable_texture_reuses = frame_pipeline
-                    .immutable_texture_reuses
-                    .saturating_add(published.timings.immutable_texture_reuses);
-                gpu_command_wait_times_ms.push(published.timings.gpu_command_wait_ms);
-                gpu_total_times_ms.push(published.timings.gpu_total_ms);
-                frame_store_publish_times_ms.push(published.timings.frame_store_publish_ms);
-                // Plan 205 S6: what the Preview shows this tick, and what its
-                // own picture cost on the ticks the program leg composed it
-                // (a parked leg, or one behind the stream leg's frame, costs
-                // nothing and is counted in the leg cost line instead).
-                frame_pipeline.preview_program_leg = published.program_leg_published;
-                if published.program_leg_source == ProgramLegSource::OwnPass {
-                    program_leg_times_ms.push(published.timings.program_leg_ms);
+                // A held tick composed nothing: it is not a render time.
+                if !published.held_unchanged {
+                    frame_times_ms.push(render_ms);
+                    source_fetch_times_ms.push(published.timings.source_fetch_ms);
+                    scene_snapshot_times_ms.push(published.timings.scene_snapshot_ms);
+                    camera_frame_fetch_times_ms.push(published.timings.camera_frame_fetch_ms);
+                    screen_frame_fetch_times_ms.push(published.timings.screen_frame_fetch_ms);
+                    gpu_prepare_times_ms.push(published.timings.gpu_prepare_ms);
+                    gpu_source_texture_times_ms.push(published.timings.gpu_source_texture_ms);
+                    source_import_times_ms.push(published.timings.source_import_stats.import_time_ms);
+                    source_import_stats.merge(published.timings.source_import_stats);
+                    frame_pipeline.gpu_readbacks = frame_pipeline
+                        .gpu_readbacks
+                        .saturating_add(published.timings.gpu_readbacks);
+                    frame_pipeline.bgra_bytes_copied = frame_pipeline
+                        .bgra_bytes_copied
+                        .saturating_add(published.timings.bgra_bytes_copied);
+                    frame_pipeline.yuv_frames_converted = frame_pipeline
+                        .yuv_frames_converted
+                        .saturating_add(published.timings.yuv_frames_converted);
+                    frame_pipeline.immutable_texture_uploads = frame_pipeline
+                        .immutable_texture_uploads
+                        .saturating_add(published.timings.immutable_texture_uploads);
+                    frame_pipeline.immutable_texture_reuses = frame_pipeline
+                        .immutable_texture_reuses
+                        .saturating_add(published.timings.immutable_texture_reuses);
+                    gpu_command_wait_times_ms.push(published.timings.gpu_command_wait_ms);
+                    gpu_total_times_ms.push(published.timings.gpu_total_ms);
+                    frame_store_publish_times_ms.push(published.timings.frame_store_publish_ms);
+                    // Plan 205 S6: what the Preview shows this tick, and what its
+                    // own picture cost on the ticks the program leg composed it
+                    // (a parked leg, or one behind the stream leg's frame, costs
+                    // nothing and is counted in the leg cost line instead).
+                    frame_pipeline.preview_program_leg = published.program_leg_published;
+                    if published.program_leg_source == ProgramLegSource::OwnPass {
+                        program_leg_times_ms.push(published.timings.program_leg_ms);
+                    }
+                    leg_cost_window.record(&published.timings.legs, render_ms);
                 }
-                leg_cost_window.record(&published.timings.legs, render_ms);
 
                 let surface_progress_started_at = Instant::now();
                 let surface_sequence = if published.primary_published { frames_rendered } else {
@@ -7412,6 +7434,16 @@ async fn run_synthetic_compositor_loop(
                 };
                 preview_surface_progress_times_ms
                     .push(surface_progress_started_at.elapsed().as_secs_f64() * 1000.0);
+                // Plan 261 S2: a Preview surface made again (or one that
+                // changed state) gets a freshly composed picture on the next
+                // tick, never a wait for the heartbeat.
+                let surface_identity = latest_surface_status
+                    .as_ref()
+                    .map(|status| (status.started_at.clone(), status.state.clone()));
+                if surface_identity != observed_surface_identity {
+                    live_sources.unchanged.forget();
+                    observed_surface_identity = surface_identity;
+                }
 
                 // Plan 212 S4: a benchmark tick (the primary composed a
                 // performance check's scene) and a tick under the Preview
@@ -7737,6 +7769,12 @@ async fn run_synthetic_compositor_loop(
                             "Compositor leg cost"
                         );
                     }
+                    // Plan 261 S2: how many ticks held an unchanged picture.
+                    tracing::debug!(
+                        held_unchanged_ticks = live_sources.unchanged.held_ticks(),
+                        frames_rendered,
+                        "Compositor unchanged picture holds"
+                    );
                     let (_, source_fetch_p95, _) = frame_time_percentiles(&source_fetch_times_ms);
                     let (_, scene_snapshot_p95, _) =
                         frame_time_percentiles(&scene_snapshot_times_ms);
@@ -7952,6 +7990,9 @@ impl SourceFrameFingerprint {
 /// the fingerprint of the real source frames that fed it.
 struct CompositorPublishResult {
     primary_published: bool,
+    /// Plan 261 S2: the tick held the last published picture (its inputs
+    /// did not change): nothing composed, nothing published.
+    held_unchanged: bool,
     fallback_frame_age_ms: u64,
     fingerprint: SourceFrameFingerprint,
     compositor_backend: CompositorBackend,
@@ -10570,6 +10611,77 @@ fn caption_overlay_for_output(
     }
 }
 
+/// Plan 261 S2: what one tick of the Preview draws, for
+/// [`unchanged_tick::UnchangedTickKey`].
+struct UnchangedTickInputs<'a> {
+    canvas: (u32, u32),
+    snapshot: Option<&'a CompositorSceneSnapshot>,
+    camera: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    screen: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
+    active_image: Option<&'a CompositorImageSource>,
+    background_image: Option<&'a CompositorImageSource>,
+    primary: LegOverlayDraws<'a>,
+    program: Option<LegOverlayDraws<'a>>,
+    program_leg_planned: bool,
+    presenting: bool,
+}
+
+fn unchanged_tick_key(inputs: UnchangedTickInputs<'_>) -> unchanged_tick::UnchangedTickKey {
+    use unchanged_tick::{
+        BannerIdentity, ImageIdentity, OverlayIdentity, SourceFrameIdentity, UnchangedTickKey,
+    };
+    let mut overlays = Vec::new();
+    let mut banners = Vec::new();
+    let legs = [
+        ("primary", Some(inputs.primary)),
+        ("program", inputs.program),
+    ];
+    for (leg, draws) in legs {
+        let Some(draws) = draws else { continue };
+        for (slot, overlay) in [
+            ("caption", draws.caption),
+            ("highlight", draws.highlight),
+            ("chat", draws.chat),
+            ("bubble", draws.bubble),
+        ] {
+            if let Some(overlay) = overlay {
+                let slot = match (leg, slot) {
+                    ("primary", slot) => slot,
+                    (_, "caption") => "program-caption",
+                    (_, "highlight") => "program-highlight",
+                    (_, "chat") => "program-chat",
+                    _ => "program-bubble",
+                };
+                overlays.push(OverlayIdentity::of(slot, overlay));
+            }
+        }
+        // One list per leg: a banner moving from one leg to the other is a
+        // change.
+        banners.push(draws.banners.iter().map(BannerIdentity::of).collect());
+    }
+    UnchangedTickKey {
+        canvas: inputs.canvas,
+        snapshot: inputs.snapshot.cloned(),
+        camera: inputs.camera.map(|frame| SourceFrameIdentity {
+            sequence: frame.sequence,
+            captured_at: frame.captured_at,
+            stale: source_frame_is_too_stale(frame.captured_at),
+        }),
+        // A screen frame draws at any age (`evidence_fingerprint`).
+        screen: inputs.screen.map(|frame| SourceFrameIdentity {
+            sequence: frame.sequence,
+            captured_at: frame.captured_at,
+            stale: false,
+        }),
+        active_image: inputs.active_image.map(ImageIdentity::of),
+        background_image: inputs.background_image.map(ImageIdentity::of),
+        overlays,
+        banners,
+        program_leg_planned: inputs.program_leg_planned,
+        presenting: inputs.presenting,
+    }
+}
+
 // Internal render-loop plumbing; the parameters are the loop's working set, not an API.
 #[allow(clippy::too_many_arguments)]
 fn publish_compositor_frame(
@@ -11012,6 +11124,82 @@ fn publish_compositor_frame(
             banners,
         }
     });
+    // Plan 261 S2: hold the last published picture while nothing it is drawn
+    // from changed (`compositor_unchanged_tick.rs`): no compose, no publish,
+    // no `preview.frameReady`, with a heartbeat a second.
+    #[cfg(target_os = "macos")]
+    let program_buddy = program_draws
+        .as_ref()
+        .is_some_and(|draws| draws.buddy.is_some());
+    #[cfg(not(target_os = "macos"))]
+    let program_buddy = false;
+    let hold_key = live_sources
+        .unchanged
+        .enabled
+        .then(|| {
+            unchanged_tick::tick_key(
+                unchanged_tick::HoldEligibility {
+                    native_preview_only: frame_consumer == CompositorFrameConsumer::NativePreview
+                        && stream_output.is_none()
+                        && source_iso_output.is_none(),
+                    capture_leased: render_cache.capture_leased,
+                    benchmark: render_cache.benchmark,
+                    pixel_demanded: render_cache.pixel_demand.load(Ordering::Acquire) > 0,
+                    picture_waiters: !render_cache
+                        .program_picture_waiters
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_empty(),
+                },
+                unchanged_tick::TickMotion {
+                    live_background: render_cache.live_background.is_some(),
+                    transition_in_flight: render_cache.transition.as_ref().is_some_and(
+                        |transition| scene_transition_progress(transition, published_at) < 1.0,
+                    ),
+                    editor_draft: editor_draft.is_some() || !editor_chrome.is_empty(),
+                    buddy: primary_buddy.is_some() || program_buddy,
+                    test_pattern: scene_shows_test_pattern_source(snapshot.as_ref()),
+                    leg_waiting_on_capture: live_sources
+                        .leg_screen_holds
+                        .primary
+                        .waiting_since
+                        .is_some(),
+                },
+                || {
+                    #[cfg(target_os = "macos")]
+                    let program = program_draws.as_ref().map(ProgramLegDraws::draws);
+                    #[cfg(not(target_os = "macos"))]
+                    let program: Option<LegOverlayDraws<'_>> = None;
+                    unchanged_tick_key(UnchangedTickInputs {
+                        canvas: (width, height),
+                        snapshot: snapshot.as_ref(),
+                        camera: primary_camera_frame,
+                        screen: primary_screen_frame,
+                        active_image: active_image_source.as_ref(),
+                        background_image: background_image_source.as_ref(),
+                        primary: primary_draws,
+                        program,
+                        program_leg_planned,
+                        presenting: program_leg.presenting,
+                    })
+                },
+            )
+        })
+        .flatten();
+    if let Some(echo) = live_sources.unchanged.hold(hold_key.as_ref(), published_at) {
+        return CompositorPublishResult {
+            primary_published: false,
+            held_unchanged: true,
+            fallback_frame_age_ms: captured_at.elapsed().as_millis() as u64,
+            fingerprint,
+            compositor_backend: echo.compositor_backend,
+            compositor_fallback_reason: echo.compositor_fallback_reason,
+            metal_target_handoff: echo.metal_target_handoff,
+            program_leg_published: echo.program_leg_published,
+            program_leg_source: echo.program_leg_source,
+            timings,
+        };
+    }
     // PH-01: set by the split stream leg below when what it draws this tick
     // is the program's picture, on the primary's canvas; otherwise why not.
     #[cfg(target_os = "macos")]
@@ -11825,8 +12013,24 @@ fn publish_compositor_frame(
     } else {
         (captured_at.elapsed().as_millis() as u64, fingerprint)
     };
+    if primary_published && !retain_previous_native_frame {
+        live_sources.unchanged.published(
+            hold_key,
+            published_at,
+            unchanged_tick::PublishedEcho {
+                compositor_backend,
+                compositor_fallback_reason: compositor_fallback_reason.clone(),
+                metal_target_handoff,
+                program_leg_published,
+                program_leg_source,
+            },
+        );
+    } else {
+        live_sources.unchanged.forget();
+    }
     CompositorPublishResult {
         primary_published,
+        held_unchanged: false,
         fallback_frame_age_ms,
         fingerprint,
         compositor_backend,
@@ -16488,6 +16692,7 @@ mod tests {
             };
             let mut cache = CompositorRenderCache {
                 drafts_follow_capture: false,
+                capture_leased: false,
                 benchmark: false,
                 frame_store: stores.screen.clone(),
                 stream_frame_store: None,
@@ -30708,6 +30913,164 @@ mod program_leg_tests {
                 presenting: tick.presenting,
             },
         )
+    }
+
+    /// Plan 261 S2: one Preview tick through the real publish path, with the
+    /// run's own memory of what it published (`live_sources`).
+    #[cfg(target_os = "macos")]
+    async fn preview_tick(
+        state: &AppState,
+        sequence: u64,
+        live_sources: &mut CompositorLiveSources,
+        gpu: &mut GpuCompositor,
+        program: &mut ProgramLegState,
+    ) -> CompositorPublishResult {
+        let mut render_cache = CompositorRenderCache::refresh_initial(state).await;
+        publish_compositor_frame(
+            state,
+            "test-run",
+            sequence,
+            WIDTH,
+            HEIGHT,
+            live_sources,
+            &mut render_cache,
+            Some(gpu),
+            CompositorFrameConsumer::NativePreview,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            ChatOverlayLegs::OFF,
+            LiveBackgroundLeg::unmeasured(&mut None),
+            ProgramLeg {
+                state: program,
+                highlight_on_program: false,
+                buddy_on_program: false,
+                chat_on_program: false,
+                presenting: true,
+            },
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn latest_sequence(state: &AppState) -> Option<u64> {
+        state
+            .compositor
+            .try_lock()
+            .expect("unlocked")
+            .frame_store
+            .lock()
+            .unwrap()
+            .latest()
+            .map(|frame| frame.sequence)
+    }
+
+    /// Plan 261 S2: an empty scene that does not change is composed and
+    /// published once; the ticks after it hold that picture until an input
+    /// changes. A test pattern (it moves every frame) and a capture lease
+    /// (an encoder reads every frame) never hold.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_unchanged_preview_holds_its_picture_until_an_input_changes() {
+        let Some(mut gpu) = new_gpu_compositor(true) else {
+            eprintln!("skipping: Metal compositor unavailable");
+            return;
+        };
+        let state = state_with_scene();
+        {
+            // An empty scene: no source, no test pattern.
+            let mut compositor = state.compositor.try_lock().expect("unlocked");
+            let snapshot = compositor.scene.as_mut().expect("scene");
+            snapshot
+                .scene
+                .as_mut()
+                .expect("scene")
+                .sources
+                .retain(|source| source.kind != SceneSourceKind::TestPattern);
+        }
+        let mut live_sources = CompositorLiveSources {
+            unchanged: unchanged_tick::UnchangedTicks::enabled_for_test(),
+            ..CompositorLiveSources::default()
+        };
+        let mut program = ProgramLegState::default();
+
+        let first = preview_tick(&state, 1, &mut live_sources, &mut gpu, &mut program).await;
+        assert!(first.primary_published && !first.held_unchanged);
+        assert_eq!(latest_sequence(&state), Some(1));
+        for sequence in 2..6 {
+            let held =
+                preview_tick(&state, sequence, &mut live_sources, &mut gpu, &mut program).await;
+            assert!(!held.primary_published, "tick {sequence} composed again");
+            assert!(held.held_unchanged, "tick {sequence}");
+            assert_eq!(held.compositor_backend, CompositorBackend::Metal);
+            assert_eq!(
+                held.metal_target_handoff, first.metal_target_handoff,
+                "a held tick names the picture the Preview shows"
+            );
+        }
+        assert_eq!(latest_sequence(&state), Some(1), "nothing was published");
+
+        // A scene commit is a change.
+        state
+            .compositor
+            .try_lock()
+            .expect("unlocked")
+            .scene
+            .as_mut()
+            .expect("scene")
+            .revision = 2;
+        let committed = preview_tick(&state, 6, &mut live_sources, &mut gpu, &mut program).await;
+        assert!(committed.primary_published && !committed.held_unchanged);
+        assert_eq!(latest_sequence(&state), Some(6));
+        assert!(
+            preview_tick(&state, 7, &mut live_sources, &mut gpu, &mut program)
+                .await
+                .held_unchanged
+        );
+
+        // A capture lease: every tick publishes.
+        state.compositor.try_lock().expect("unlocked").capture_lease =
+            Some(CompositorCaptureLease {
+                session_id: "clips".to_string(),
+                run_id: "test-run".to_string(),
+                kind: CompositorLeaseKind::Capture,
+                replay_only: true,
+                benchmark: false,
+                render_dimensions: Arc::new(AtomicU64::new(pack_render_dimensions(WIDTH, HEIGHT))),
+                preview_config: idle_config(),
+            });
+        for sequence in 8..11 {
+            let leased =
+                preview_tick(&state, sequence, &mut live_sources, &mut gpu, &mut program).await;
+            assert!(leased.primary_published, "tick {sequence} under a lease");
+        }
+        state.compositor.try_lock().expect("unlocked").capture_lease = None;
+
+        // A test pattern moves with the frame sequence: never held.
+        let pattern = state_with_scene();
+        let mut live_sources = CompositorLiveSources {
+            unchanged: unchanged_tick::UnchangedTicks::enabled_for_test(),
+            ..CompositorLiveSources::default()
+        };
+        let mut program = ProgramLegState::default();
+        for sequence in 1..5 {
+            let moving = preview_tick(
+                &pattern,
+                sequence,
+                &mut live_sources,
+                &mut gpu,
+                &mut program,
+            )
+            .await;
+            assert!(moving.primary_published, "test pattern tick {sequence}");
+        }
     }
 
     fn program_store_is_empty(state: &AppState) -> bool {
