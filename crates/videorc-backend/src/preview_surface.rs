@@ -11,7 +11,7 @@ use crate::compositor::{
 use crate::diagnostics::{apply_preview_surface_resize, apply_runtime_diagnostics_snapshot};
 use crate::native_preview_host::{
     NativePreviewHostActivation, NativePreviewHostBounds, NativePreviewHostCommand,
-    NativePreviewHostLifecycle, NativePreviewHostLifecycleUpdate,
+    NativePreviewHostCommandKind, NativePreviewHostLifecycle, NativePreviewHostLifecycleUpdate,
 };
 use crate::protocol::{
     CompositorSceneSourceKind, CompositorSceneSourceStatus, CompositorState, DiagnosticBottleneck,
@@ -2034,22 +2034,46 @@ async fn sync_preview_surface_source_from_compositor(state: &AppState) {
     state.emit_event("preview.surface.status", status);
 }
 
-/// How many native host commands wait for a taker. Electron takes them as
-/// they come; the GPUI app places its own layer and never takes them, so an
-/// unbounded queue kept one command per surface create, bounds change and
-/// destroy for the life of the backend.
+/// How many native host commands wait for a taker. Electron takes them on
+/// every surface mutation; the GPUI feed takes them only at some lifecycle
+/// points, so between takes every bounds change queued one more command.
 const MAX_PENDING_HOST_COMMANDS: usize = 64;
 
-/// Queues `command`, dropping the oldest past [`MAX_PENDING_HOST_COMMANDS`].
+/// Queues `command` so the queue stays bounded without losing what a taker
+/// needs to rebuild the surface:
+/// - a bounds change replaces a bounds change queued right before it (the
+///   taker only ever applies the latest bounds);
+/// - past [`MAX_PENDING_HOST_COMMANDS`], the oldest whole Create..Destroy
+///   cycles go (a surface created and destroyed again is nothing to
+///   replay); a Create on its own is never dropped.
 fn push_host_command(
     pending: &mut Vec<NativePreviewHostCommand>,
     command: NativePreviewHostCommand,
 ) {
-    if pending.len() >= MAX_PENDING_HOST_COMMANDS {
-        let excess = pending.len() + 1 - MAX_PENDING_HOST_COMMANDS;
-        pending.drain(..excess);
+    if command.kind == NativePreviewHostCommandKind::UpdateBounds
+        && pending
+            .last()
+            .is_some_and(|last| last.kind == NativePreviewHostCommandKind::UpdateBounds)
+    {
+        pending.pop();
     }
     pending.push(command);
+    while pending.len() > MAX_PENDING_HOST_COMMANDS {
+        let Some(create) = pending
+            .iter()
+            .position(|queued| queued.kind == NativePreviewHostCommandKind::Create)
+        else {
+            break;
+        };
+        let Some(destroy) = pending[create..]
+            .iter()
+            .position(|queued| queued.kind == NativePreviewHostCommandKind::Destroy)
+            .map(|offset| create + offset)
+        else {
+            break;
+        };
+        pending.drain(create..=destroy);
+    }
 }
 
 fn apply_native_host_update(
@@ -4801,43 +4825,65 @@ mod tests {
 
     #[tokio::test]
     async fn untaken_native_host_commands_stay_bounded() {
-        // The GPUI app never takes them: a long session of bounds changes
-        // used to queue one command each, forever.
+        // Between takes every bounds change queued one more command, for as
+        // long as nothing took them.
         let state = test_state();
-        create_preview_surface(
-            state.clone(),
-            PreviewSurfaceCreateParams {
-                bounds: bounds(800.0, 450.0),
-                target_fps: 60,
-                source: PreviewSurfaceSource::Synthetic,
-            },
-        )
-        .await
-        .expect("preview surface lifecycle available");
-        for step in 0..500 {
-            update_preview_surface_bounds(
-                &state,
-                PreviewSurfaceBoundsParams {
-                    bounds: bounds(640.0 + (step % 50) as f64, 360.0),
+        for cycle in 0..40 {
+            create_preview_surface(
+                state.clone(),
+                PreviewSurfaceCreateParams {
+                    bounds: bounds(800.0, 450.0),
+                    target_fps: 60,
+                    source: PreviewSurfaceSource::Synthetic,
                 },
             )
             .await
             .expect("preview surface lifecycle available");
+            for step in 0..50 {
+                update_preview_surface_bounds(
+                    &state,
+                    PreviewSurfaceBoundsParams {
+                        bounds: bounds(640.0 + (step + cycle) as f64, 360.0),
+                    },
+                )
+                .await
+                .expect("preview surface lifecycle available");
+            }
+            if cycle < 39 {
+                destroy_preview_surface(&state)
+                    .await
+                    .expect("preview surface lifecycle available");
+            }
         }
-        let destroyed = destroy_preview_surface(&state)
-            .await
-            .expect("preview surface lifecycle available");
-        assert_eq!(
-            destroyed.pending_host_command_count,
-            MAX_PENDING_HOST_COMMANDS as u64
-        );
+        let status = preview_surface_status(&state).await;
+        assert!(status.pending_host_command_count <= MAX_PENDING_HOST_COMMANDS as u64);
         let commands = take_native_preview_host_commands(&state).await;
-        assert_eq!(commands.len(), MAX_PENDING_HOST_COMMANDS);
-        // The newest survive: the last is the destroy.
+        let kinds: Vec<_> = commands.iter().map(|command| command.kind).collect();
+        // Whole cycles only: the queue starts with a Create, and the live
+        // surface's Create and its latest bounds are last.
+        assert_eq!(kinds.first(), Some(&NativePreviewHostCommandKind::Create));
         assert_eq!(
-            commands.last().map(|command| command.kind),
-            Some(NativePreviewHostCommandKind::Destroy)
+            kinds[kinds.len() - 2..],
+            [
+                NativePreviewHostCommandKind::Create,
+                NativePreviewHostCommandKind::UpdateBounds
+            ]
         );
+        // Each Destroy follows its own Create.
+        let mut open = false;
+        for kind in &kinds {
+            match kind {
+                NativePreviewHostCommandKind::Create => {
+                    assert!(!open);
+                    open = true;
+                }
+                NativePreviewHostCommandKind::Destroy => {
+                    assert!(open);
+                    open = false;
+                }
+                NativePreviewHostCommandKind::UpdateBounds => assert!(open),
+            }
+        }
     }
 
     #[tokio::test]
