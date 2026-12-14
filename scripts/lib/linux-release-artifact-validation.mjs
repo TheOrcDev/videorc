@@ -187,6 +187,11 @@ export function validateLinuxReleaseFacts({
   }
 
   requireCheck(
+    'app-contract',
+    (manifest.app ?? 'electron') === app,
+    `release.json app is ${JSON.stringify(manifest.app ?? 'electron')}, expected ${JSON.stringify(app)}.`
+  )
+  requireCheck(
     'source-commit-contract',
     /^[a-f0-9]{40}$/i.test(expectedSourceCommit ?? '') &&
       manifest.sourceCommit === expectedSourceCommit,

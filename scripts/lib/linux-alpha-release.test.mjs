@@ -48,6 +48,7 @@ describe('Linux alpha release manifest', () => {
       {
         acceptanceRecordUrl: null,
         acceptanceStatus: 'pending',
+        app: 'electron',
         architecture: 'x64',
         bundleVersion: '0.10.0',
         channel: 'alpha',
@@ -67,6 +68,36 @@ describe('Linux alpha release manifest', () => {
         sourceCommit,
         stage: 'candidate'
       }
+    )
+  })
+
+  it('records app=gpui in release.json and rejects invalid apps', () => {
+    const manifest = buildLinuxAlphaReleaseManifest({
+      app: 'gpui',
+      artifactPath: '/tmp/Videorc-0.10.0-linux-x64.AppImage',
+      env: {},
+      packageVersion: '0.10.0',
+      sha256,
+      sizeBytes: 180_000_000,
+      sourceCommit
+    })
+    assert.equal(manifest.app, 'gpui')
+    assert.throws(
+      () =>
+        buildLinuxAlphaReleaseManifest({
+          app: 'tauri',
+          artifactPath: '/tmp/Videorc-0.10.0-linux-x64.AppImage',
+          env: {},
+          packageVersion: '0.10.0',
+          sha256,
+          sizeBytes: 180_000_000,
+          sourceCommit
+        }),
+      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-app'
+    )
+    assert.throws(
+      () => assertLinuxAlphaReleaseManifest({ ...manifest, app: 'unknown' }),
+      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-app'
     )
   })
 
@@ -243,13 +274,21 @@ describe('Linux AppImage and updater names', () => {
     assert.doesNotMatch(clippy.run, /pnpm test:scripts/)
     assert.doesNotMatch(unit.run, /pnpm test:scripts/)
 
-    // Plan 262 B6 (Q8): app=gpui path builds the GPUI AppImage while keeping Electron intact.
-    assert.deepEqual(workflow.on.workflow_dispatch.inputs.app.options, ['gpui', 'electron'])
-    assert.equal(workflow.on.workflow_dispatch.inputs.app.default, 'gpui')
+    // Plan 262 B6 (Q8): app input is required with no default so routine
+    // `-f release_id=...` dispatches never silently switch apps.
+    assert.deepEqual(workflow.on.workflow_dispatch.inputs.app.options, ['electron', 'gpui'])
+    assert.equal(workflow.on.workflow_dispatch.inputs.app.required, true)
+    assert.equal(workflow.on.workflow_dispatch.inputs.app.default, undefined)
     assert.ok(steps.includes('Free runner disk space'))
     assert.ok(steps.includes('Install GPUI Linux packaging dependencies'))
     assert.ok(steps.includes('Install clang 21 for libwebrtc'))
     assert.ok(steps.includes('Build unsigned GPUI Linux AppImage'))
+    const verifySource = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Verify current protected-main source'
+    )
+    const clangStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Install clang 21 for libwebrtc'
+    )
     const gpuiBuild = workflow.jobs.candidate.steps.find(
       (step) => step.name === 'Build unsigned GPUI Linux AppImage'
     )
@@ -262,8 +301,11 @@ describe('Linux AppImage and updater names', () => {
     const uploadStep = workflow.jobs.candidate.steps.find(
       (step) => step.name === 'Store immutable private Linux Alpha candidate'
     )
-    assert.match(gpuiBuild.if, /== 'gpui'/)
-    assert.match(electronBuild.if, /== 'electron'/)
+    assert.match(verifySource.run, /inputs\.app must be explicitly set to electron or gpui/)
+    assert.match(clangStep.run, /gpg --batch --export "\$expected_fpr"/)
+    assert.match(clangStep.run, /\/etc\/apt\/keyrings\/apt\.llvm\.org\.gpg/)
+    assert.equal(gpuiBuild.if, "${{ inputs.app == 'gpui' }}")
+    assert.equal(electronBuild.if, "${{ inputs.app == 'electron' }}")
     assert.equal(gpuiBuild.env.CARGO_BUILD_JOBS, '1')
     assert.match(
       gpuiBuild.run,

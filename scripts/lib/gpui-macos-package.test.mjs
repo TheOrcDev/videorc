@@ -527,6 +527,8 @@ describe('the GPUI macOS package', () => {
     for (const step of steps.filter((step) => step.includes('-p videorc-backend'))) {
       assert.ok(!step.includes('--no-default-features'), step)
     }
+    assert.ok(steps.includes('pnpm ffmpeg:build:macos'))
+    assert.ok(steps.includes('pnpm libsrt:build:macos'))
     assert.ok(steps.includes('pnpm build:camera-extension'))
   })
 

@@ -5,6 +5,7 @@ import {
   assertIsolatedLinuxObjectKey,
   assertLinuxAlphaReleaseManifest,
   LINUX_ALPHA_UPDATE_FEED_NAME,
+  normalizeLinuxAlphaApp,
   sha256File,
   sha512File,
   updateFeedArtifactNameFromYml,
@@ -62,14 +63,25 @@ export function assertLinuxCandidateCoordinates({ releaseId, sourceCommit, appIm
   return { appImageSha256, releaseId, sourceCommit }
 }
 
-export function linuxCandidatePrefix({ releaseId, sourceCommit }) {
+export function linuxCandidatePrefix({ app = 'electron', releaseId, sourceCommit }) {
   assertLinuxCandidateCoordinates({ releaseId, sourceCommit })
-  return `${CANDIDATE_ROOT}/${releaseId}/${sourceCommit}`
+  const resolvedApp = normalizeLinuxAlphaApp(app)
+  return resolvedApp === 'gpui'
+    ? `${CANDIDATE_ROOT}/${releaseId}/${sourceCommit}/gpui`
+    : `${CANDIDATE_ROOT}/${releaseId}/${sourceCommit}`
 }
 
-export function linuxCandidateIdentity({ releaseId, sourceCommit, appImageSha256 }) {
+export function linuxCandidateIdentity({
+  app = 'electron',
+  releaseId,
+  sourceCommit,
+  appImageSha256
+}) {
   assertLinuxCandidateCoordinates({ releaseId, sourceCommit, appImageSha256 })
-  return `linux:${releaseId}:${sourceCommit}:sha256:${appImageSha256}`
+  const resolvedApp = normalizeLinuxAlphaApp(app)
+  return resolvedApp === 'gpui'
+    ? `linux:gpui:${releaseId}:${sourceCommit}:sha256:${appImageSha256}`
+    : `linux:${releaseId}:${sourceCommit}:sha256:${appImageSha256}`
 }
 
 export function assertPrivateLinuxCandidateS3Config(config) {
@@ -212,8 +224,10 @@ export async function buildLinuxCandidateStoragePlan({
   })
 
   return {
+    app: manifest.app ?? 'electron',
     artifacts,
     candidateIdentity: linuxCandidateIdentity({
+      app: manifest.app ?? 'electron',
       appImageSha256: manifest.sha256,
       releaseId: manifest.releaseId,
       sourceCommit: manifest.sourceCommit

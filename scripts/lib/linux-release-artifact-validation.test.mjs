@@ -206,6 +206,7 @@ describe('Linux release artifact validation', () => {
           ffprobe: true,
           unpackedApp: true
         },
+        manifest: manifest({ app: 'gpui' }),
         ...overrides
       })
 
@@ -249,6 +250,16 @@ describe('Linux release artifact validation', () => {
         ),
       (error) => error instanceof LinuxReleaseValidationError && error.code === 'bundled-oauth'
     )
+
+    // Refuses cross-app manifest mismatches in both directions.
+    assert.throws(
+      () => validateLinuxReleaseFacts(gpuiFacts({ manifest: manifest({ app: 'electron' }) })),
+      (error) => error instanceof LinuxReleaseValidationError && error.code === 'app-contract'
+    )
+    assert.throws(
+      () => validateLinuxReleaseFacts(facts({ manifest: manifest({ app: 'gpui' }) })),
+      (error) => error instanceof LinuxReleaseValidationError && error.code === 'app-contract'
+    )
   })
 
   it('generates valid GPUI Linux manifests from a GPUI release dir with and without latest-linux.yml', async () => {
@@ -275,6 +286,7 @@ describe('Linux release artifact validation', () => {
       assert.equal(withFeed.status, 0, withFeed.stderr)
       const generated = JSON.parse(await readFile(path.join(dir, 'release.json'), 'utf8'))
       assert.doesNotThrow(() => assertLinuxAlphaReleaseManifest(generated))
+      assert.equal(generated.app, 'gpui')
       assert.equal(generated.filename, appImageName)
       assert.equal(generated.sourceCommit, sourceCommit)
       assert.equal(existsSync(path.join(dir, `${appImageName}.sha256`)), true)

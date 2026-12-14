@@ -104,18 +104,23 @@ same, and no step may be skipped.
 ## Build, sign, notarise, check (macOS arm64)
 
 Prerequisites, all provided and renewed by the owner: the macOS prerequisites of
-this skill (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` from `~/.videorc-release.env`;
+this skill (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and the seven
+`VIDEORC_BUNDLED_*` OAuth sign-in variables from `~/.videorc-release.env`;
 the Developer ID identity `Uros Miric (C2PA37RB58)` in the keychain; the one
 provisioning profile `VIDEORC_MACOS_PROFILE_APP` for the Videorc Camera extension),
 plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 `runtime_shaders`, a development build that `--release` refuses.
 
-1. Release-profile binaries on the release Mac: `pnpm build:gpui:macos:release`
-   (#2817) builds `Videorc` (the GPUI app), `videorc-backend` and `videorc-mcp` into
-   one folder (default `target/release`) and the Videorc Camera extension. It
-   waits while Videorc is streaming live (`wait-until-not-live.mjs`); never bypass
-   that wait unless the owner asks. The extension is embedded and signed from the
-   same profile as Electron's.
+1. Release-profile binaries on the release Mac: load every `VIDEORC_BUNDLED_*`
+   entry from `~/.videorc-release.env` into the same shell (the way the
+   per-release sign script does, never printing values), then run
+   `pnpm build:gpui:macos:release` (#2817). It builds `Videorc` (the GPUI app),
+   `videorc-backend` (with the 7 bundled sign-ins compiled in via `option_env!`),
+   `videorc-mcp`, the bundled LGPL FFmpeg (`pnpm ffmpeg:build:macos`),
+   `libsrt.dylib` (`pnpm libsrt:build:macos`), and the Videorc Camera extension.
+   It waits while Videorc is streaming live (`wait-until-not-live.mjs`); never
+   bypass that wait unless the owner asks. The extension is embedded and signed
+   from the same profile as Electron's.
 2. `pnpm package:gpui:macos -- --binaries target/release --out <dir> --version <V'>`
    builds `Videorc.app` **unsigned**.
 3. **Sign** (an agent may, owner 3 December 2026):
@@ -138,12 +143,17 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
    An app that already carries a ticket is not sent again without `--force`.
 5. Staple before the zip in step 8, or the zip carries an unstapled app:
    `notarize:gpui:macos` comes first.
-6. Read it back, on the app and on the DMG:
+6. Read it back, on the app and on the DMG, in the same shell with the
+   `VIDEORC_BUNDLED_*` entries from `~/.videorc-release.env` loaded:
    `pnpm check:gpui-packaged-app -- --app <Videorc.app|.dmg> --version <V'> --release --notarized --bridge-version <V>`.
    It must pass with no problem: every code object signed by the Developer ID of
-   team `C2PA37RB58`, the layout whole, entitlements exact, Gatekeeper accepting it
-   as notarised, each staple valid, and `V'` above `V`. `--allow-unsigned` and an
-   ad hoc signature fail `--release`.
+   team `C2PA37RB58`, the layout whole (including `videorc-mcp` and its
+   `Contents/Resources/videorc-mcp` symlink, `ffmpeg`, `ffprobe`, and
+   `libsrt.dylib`), all 7 bundled OAuth credentials compiled into
+   `Contents/MacOS/videorc-backend` (presence and byte length only, stripped
+   from child tools), entitlements exact, Gatekeeper accepting it as notarised,
+   each staple valid, and `V'` above `V`. `--allow-unsigned` and an ad hoc
+   signature fail `--release`.
 7. Also on the signed build: `pnpm smoke:virtual-camera`, and the Screen Recording
    prompt appearing once with a single entry. Real-screen, camera and microphone
    gates need the owner's OK and a quiet Mac.

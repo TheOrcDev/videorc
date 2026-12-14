@@ -39,6 +39,7 @@ async function main() {
   const info = await stat(artifactPath)
   const sha256 = await sha256File(artifactPath)
   const manifest = buildLinuxAlphaReleaseManifest({
+    app: options.app,
     artifactPath,
     packageVersion,
     sha256,

@@ -102,6 +102,26 @@ describe('Linux Alpha candidate storage', () => {
     }
   })
 
+  it('isolates GPUI candidate prefix and identity from Electron at the same releaseId and commit', async () => {
+    const seeded = await seed()
+    const electronPlan = await buildLinuxCandidateStoragePlan(seeded)
+    const gpuiManifest = { ...seeded.manifest, app: 'gpui' }
+    await writeFile(seeded.manifestPath, `${JSON.stringify(gpuiManifest)}\n`)
+    const gpuiPlan = await buildLinuxCandidateStoragePlan({ ...seeded, manifest: gpuiManifest })
+
+    assert.equal(electronPlan.prefix, `candidates/linux-alpha/0.10.0-alpha.1/${sourceCommit}`)
+    assert.equal(gpuiPlan.prefix, `candidates/linux-alpha/0.10.0-alpha.1/${sourceCommit}/gpui`)
+    assert.notEqual(gpuiPlan.prefix, electronPlan.prefix)
+    assert.equal(
+      gpuiPlan.candidateIdentity,
+      `linux:gpui:0.10.0-alpha.1:${sourceCommit}:sha256:${seeded.manifest.sha256}`
+    )
+    assert.notEqual(gpuiPlan.candidateIdentity, electronPlan.candidateIdentity)
+    assert.ok(
+      gpuiPlan.artifacts.every((artifact) => artifact.objectKey.startsWith(`${gpuiPlan.prefix}/`))
+    )
+  })
+
   it('rejects a public or accepted candidate manifest', () => {
     const pending = {
       acceptanceRecordUrl: null,

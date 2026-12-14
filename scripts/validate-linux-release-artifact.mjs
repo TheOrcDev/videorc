@@ -15,7 +15,7 @@ import {
   parseLinuxReleaseCliArgs,
   validateLinuxReleaseFacts
 } from './lib/linux-release-artifact-validation.mjs'
-import { inspectBundledOauthBinary } from './lib/release-bundled-oauth.mjs'
+import { inspectBundledOauthBinary, stripBundledOauthEnv } from './lib/release-bundled-oauth.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -92,19 +92,23 @@ function probeBundledFfmpeg(executable) {
   if (!existsSync(executable)) {
     return { ok: false, problems: [`missing bundled ffmpeg at ${executable}`] }
   }
+  const childEnv = stripBundledOauthEnv(process.env)
   const versionOutput = execFileSync(executable, ['-version'], {
     encoding: 'utf8',
+    env: childEnv,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe']
   })
   const encodersOutput = execFileSync(executable, ['-hide_banner', '-encoders'], {
     encoding: 'utf8',
+    env: childEnv,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe']
   })
   const listing = (flag) =>
     execFileSync(executable, ['-hide_banner', flag], {
       encoding: 'utf8',
+      env: childEnv,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe']
     })
@@ -123,7 +127,8 @@ function probeBundledFfmpeg(executable) {
 function currentCommit() {
   const result = spawnSync('git', ['rev-parse', 'HEAD'], {
     cwd: repoRoot,
-    encoding: 'utf8'
+    encoding: 'utf8',
+    env: stripBundledOauthEnv(process.env)
   })
   if (result.status !== 0 || !/^[a-f0-9]{40}$/i.test(result.stdout?.trim() ?? '')) {
     throw new Error('Unable to resolve the exact checked-out source commit.')

@@ -70,7 +70,7 @@ import {
   signatureProblems
 } from './lib/gpui-macos-package.mjs'
 import { findEmbeddedProfiles } from './lib/macos-release-artifact-validation.mjs'
-import { inspectBundledOauthBinary } from './lib/release-bundled-oauth.mjs'
+import { inspectBundledOauthBinary, stripBundledOauthEnv } from './lib/release-bundled-oauth.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -97,7 +97,11 @@ function parseArgs(argv) {
 }
 
 function read(command, args) {
-  const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const result = spawnSync(command, args, {
+    encoding: 'utf8',
+    env: stripBundledOauthEnv(process.env),
+    maxBuffer: 64 * 1024 * 1024
+  })
   return {
     status: result.status ?? 1,
     text: `${result.stdout ?? ''}\n${result.stderr ?? ''}`,

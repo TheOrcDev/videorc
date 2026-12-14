@@ -111,3 +111,20 @@ export function inspectBundledOauthBinary({
 export function bundledOauthBinaryProblems(args) {
   return inspectBundledOauthBinary(args).problems
 }
+
+const BUNDLED_OAUTH_ENV_SET = new Set([...RELEASE_BUNDLED_OAUTH_ENV, 'VIDEORC_BUNDLED_X_CLIENT_ID'])
+
+/**
+ * Returns a copy of `env` without any bundled OAuth credential variables so
+ * helper child processes (AppImage extraction runtime, ffmpeg probes, signing
+ * tools) never inherit release OAuth secrets.
+ */
+export function stripBundledOauthEnv(env = process.env) {
+  const sanitized = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (!BUNDLED_OAUTH_ENV_SET.has(key)) {
+      sanitized[key] = value
+    }
+  }
+  return sanitized
+}

@@ -8,13 +8,12 @@ on:
         required: true
         type: string
       app:
-        description: Linux desktop shell to package (gpui or electron; Q5 keeps electron as previous version)
-        required: false
+        description: Linux desktop shell to package (electron or gpui; required so dispatches never silently switch apps)
+        required: true
         type: choice
-        default: gpui
         options:
-          - gpui
           - electron
+          - gpui
 
 concurrency:
   group: linux-alpha-candidate
@@ -45,8 +44,13 @@ jobs:
       - name: Verify current protected-main source
         env:
           EXPECTED_SOURCE_COMMIT: ${{ github.sha }}
+          LINUX_RELEASE_APP: ${{ inputs.app }}
         run: |
           set -euo pipefail
+          if [ "${LINUX_RELEASE_APP}" != "electron" ] && [ "${LINUX_RELEASE_APP}" != "gpui" ]; then
+            echo "inputs.app must be explicitly set to electron or gpui."
+            exit 1
+          fi
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "Linux candidate builds must be dispatched from the protected main branch."
             exit 1
@@ -64,7 +68,7 @@ jobs:
           fi
 
       - name: Free runner disk space
-        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        if: ${{ inputs.app == 'gpui' }}
         # The GPUI candidate builds both videorc-backend and videorc-app in
         # release mode, packs the AppImage, extracts it for --release checks,
         # and caches target/. Drop unused preinstalled toolchains for headroom.
@@ -99,7 +103,7 @@ jobs:
         # from a cold target/ (~15-21 min of the 20-30 min job).
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
         with:
-          shared-key: ${{ (inputs.app || 'gpui') == 'gpui' && 'release-linux-gpui-package-v1' || 'release-linux-package-v1' }}
+          shared-key: ${{ inputs.app == 'gpui' && 'release-linux-gpui-package-v1' || 'release-linux-package-v1' }}
           cache-workspace-crates: true
           cache-on-failure: false
 
@@ -123,7 +127,7 @@ jobs:
             libglib2.0-dev
 
       - name: Install GPUI Linux packaging dependencies
-        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        if: ${{ inputs.app == 'gpui' }}
         # Matches gpui-linux-appimage.yml for the GPUI shell headers and
         # desktop-file-utils fallback on Ubuntu 24.04 (glibc 2.39 floor).
         run: |
@@ -148,18 +152,27 @@ jobs:
             desktop-file-utils
 
       - name: Install clang 21 for libwebrtc
-        # webrtc-sys (LiveKit libwebrtc, compiled into videorc-backend on Linux)
-        # refuses clang older than 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101).
-        # ubuntu-24.04 ships clang 18, and this job stays on 24.04 for the glibc
-        # 2.39 floor, so clang 21 comes from apt.llvm.org after verifying its
-        # published GPG fingerprint.
+        # webrtc-sys 0.3.55 (LiveKit libwebrtc, compiled into videorc-backend on
+        # Linux since #1838 for both Electron and GPUI) refuses clang older than
+        # 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101). ubuntu-24.04 ships
+        # clang 18, and this job stays on 24.04 for the glibc 2.39 floor, so
+        # clang 21 comes from apt.llvm.org. Import into a throwaway keyring,
+        # verify the published fingerprint, and export ONLY that fingerprint so
+        # no extra key in the downloaded bundle can ever be trusted by apt.
         run: |
           set -euo pipefail
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/apt.llvm.org.asc"
-          fingerprint="$(gpg --show-keys --with-colons "$RUNNER_TEMP/apt.llvm.org.asc" | awk -F: '/^fpr:/ { print $10; exit }')"
-          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          sudo install -D -m 0644 "$RUNNER_TEMP/apt.llvm.org.asc" /etc/apt/keyrings/apt.llvm.org.asc
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+          expected_fpr="6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          gnupg_home="$(mktemp -d "$RUNNER_TEMP/llvm-gpg.XXXXXX")"
+          chmod 700 "$gnupg_home"
+          trap 'rm -rf "$gnupg_home"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$gnupg_home/apt.llvm.org.asc"
+          GNUPGHOME="$gnupg_home" gpg --batch --import "$gnupg_home/apt.llvm.org.asc"
+          actual_fpr="$(GNUPGHOME="$gnupg_home" gpg --batch --with-colons --fingerprint "$expected_fpr" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test "$actual_fpr" = "$expected_fpr"
+          GNUPGHOME="$gnupg_home" gpg --batch --export "$expected_fpr" > "$gnupg_home/apt.llvm.org.gpg"
+          test -s "$gnupg_home/apt.llvm.org.gpg"
+          sudo install -D -m 0644 "$gnupg_home/apt.llvm.org.gpg" /etc/apt/keyrings/apt.llvm.org.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-21
@@ -245,9 +258,9 @@ jobs:
       - name: Preflight Linux Alpha candidate
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
-          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app }}
           VIDEORC_LINUX_RELEASE_STAGE: candidate
-          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
+          VIDEORC_RELEASE_DIR: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
           # Checked here (fail closed) and compiled into the backend below.
@@ -261,7 +274,7 @@ jobs:
         run: pnpm release:preflight:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
 
       - name: Build unsigned GPUI Linux AppImage
-        if: ${{ (inputs.app || 'gpui') == 'gpui' }}
+        if: ${{ inputs.app == 'gpui' }}
         # Plan 262 B6 (Q8): builds the GPUI AppImage with the same bundled OAuth
         # secrets as Electron. Separate cargo invocations keep the backend's
         # tokio stack and GPUI's async-io free of feature unification, and one
@@ -288,7 +301,7 @@ jobs:
           pnpm package:gpui:linux -- --appimage
 
       - name: Build unsigned Linux AppImage
-        if: ${{ (inputs.app || 'gpui') == 'electron' }}
+        if: ${{ inputs.app == 'electron' }}
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
           VIDEORC_LINUX_RELEASE_STAGE: candidate
@@ -308,20 +321,20 @@ jobs:
       - name: Generate isolated Linux Alpha manifests
         env:
           VIDEORC_LINUX_ACCEPTANCE_STATUS: pending
-          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app }}
           VIDEORC_LINUX_RELEASE_STAGE: candidate
-          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
+          VIDEORC_RELEASE_DIR: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_ID: ${{ inputs.release_id }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
         run: pnpm release:manifest:linux -- --app "${VIDEORC_LINUX_RELEASE_APP}"
 
       - name: Validate AppImage, sha256, feed, and bundled LGPL FFmpeg
         env:
-          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app || 'gpui' }}
-          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
+          VIDEORC_LINUX_RELEASE_APP: ${{ inputs.app }}
+          VIDEORC_RELEASE_DIR: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
           VIDEORC_RELEASE_SOURCE_COMMIT: ${{ github.sha }}
           # Presence/length verification that bundled sign-ins are compiled into
-          # videorc-backend (never printed).
+          # videorc-backend (never printed; stripped from child processes).
           VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}
           VIDEORC_BUNDLED_KICK_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_ID }}
           VIDEORC_BUNDLED_KICK_CLIENT_SECRET: ${{ secrets.VIDEORC_BUNDLED_KICK_CLIENT_SECRET }}
@@ -358,9 +371,9 @@ jobs:
 
       - name: Store immutable private Linux Alpha candidate
         env:
-          VIDEORC_RELEASE_DIR: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
-          VIDEORC_LINUX_FFMPEG_LICENSE_PATH: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/LICENSE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/LICENSE.txt' }}
-          VIDEORC_LINUX_FFMPEG_SOURCE_PATH: ${{ (inputs.app || 'gpui') == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/SOURCE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/SOURCE.txt' }}
+          VIDEORC_RELEASE_DIR: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux' || 'apps/desktop/release' }}
+          VIDEORC_LINUX_FFMPEG_LICENSE_PATH: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/LICENSE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/LICENSE.txt' }}
+          VIDEORC_LINUX_FFMPEG_SOURCE_PATH: ${{ inputs.app == 'gpui' && 'target/gpui-package/linux/Videorc/resources/ffmpeg/SOURCE.txt' || 'apps/desktop/release/linux-unpacked/resources/ffmpeg/SOURCE.txt' }}
           VIDEORC_DOWNLOAD_STORAGE_PRIMARY: ${{ vars.VIDEORC_DOWNLOAD_STORAGE_PRIMARY || 'neon' }}
           VIDEORC_RELEASE_UPLOAD_NEON_S3_ACCESS_KEY_ID: ${{ secrets.VIDEORC_RELEASE_UPLOAD_NEON_S3_ACCESS_KEY_ID }}
           VIDEORC_RELEASE_UPLOAD_NEON_S3_SECRET_ACCESS_KEY: ${{ secrets.VIDEORC_RELEASE_UPLOAD_NEON_S3_SECRET_ACCESS_KEY }}

@@ -6,7 +6,8 @@ import {
   RELEASE_BUNDLED_OAUTH_ENV,
   bundledOauthBinaryProblems,
   inspectBundledOauthBinary,
-  releaseBundledOauthChecks
+  releaseBundledOauthChecks,
+  stripBundledOauthEnv
 } from './release-bundled-oauth.mjs'
 
 const completeBundledOauthEnv = Object.fromEntries(
@@ -148,5 +149,23 @@ describe('release bundled OAuth credentials', () => {
     assert.equal(noBinary.ok, false)
     assert.equal(noBinary.problems.length, 1)
     assert.match(noBinary.problems[0], /could not be read/)
+  })
+
+  it('strips bundled OAuth env vars before spawning helper child processes', () => {
+    const cleaned = stripBundledOauthEnv({
+      PATH: '/usr/bin',
+      HOME: '/home/tester',
+      VIDEORC_BUNDLED_X_CLIENT_ID: 'x-client',
+      ...completeBundledOauthEnv
+    })
+    assert.deepEqual(cleaned, { PATH: '/usr/bin', HOME: '/home/tester' })
+    for (const script of [
+      '../check-gpui-packaged-app.mjs',
+      '../check-gpui-packaged-app-linux.mjs',
+      '../validate-linux-release-artifact.mjs'
+    ]) {
+      const source = readFileSync(new URL(script, import.meta.url), 'utf8')
+      assert.match(source, /stripBundledOauthEnv\(/, `${script} must strip OAuth env from children`)
+    }
   })
 })

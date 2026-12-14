@@ -143,15 +143,17 @@ export function assertLinuxAcceptanceRecord(record, expectations) {
 }
 
 // The record must agree with itself before it is compared with the candidate:
-// candidateIdentity is exactly linux:<releaseId>:<sourceCommit>:sha256:<artifact.sha256>.
-// 0.15.0-alpha.1 and 0.16.0-alpha.1 were once committed with a corrupted
-// identity (repaired in #1645); this check keeps that from coming back.
+// candidateIdentity is linux:<releaseId>:<sourceCommit>:sha256:<artifact.sha256>
+// for Electron (legacy default) or linux:gpui:<releaseId>:<sourceCommit>:sha256:<artifact.sha256>
+// for GPUI. 0.15.0-alpha.1 and 0.16.0-alpha.1 were once committed with a
+// corrupted identity (repaired in #1645); this check keeps that from coming back.
 function assertSelfConsistentCandidateIdentity(record) {
-  const expected = `linux:${record.releaseId}:${record.sourceCommit}:sha256:${record.artifact?.sha256}`
+  const appPrefix = record.app === 'gpui' ? 'linux:gpui' : 'linux'
+  const expected = `${appPrefix}:${record.releaseId}:${record.sourceCommit}:sha256:${record.artifact?.sha256}`
   if (record.candidateIdentity !== expected) {
     throw new LinuxAcceptanceRecordError(
       'candidate-identity-mismatch',
-      'candidateIdentity must equal linux:<releaseId>:<sourceCommit>:sha256:<artifact.sha256>.'
+      `candidateIdentity must equal ${appPrefix}:<releaseId>:<sourceCommit>:sha256:<artifact.sha256>.`
     )
   }
 }
@@ -172,9 +174,13 @@ function assertLinuxAlphaOwnerWaiver(record, expectations) {
       'basis',
       'physicalAcceptance'
     ],
-    ['candidateStoragePrefix'],
+    ['app', 'candidateStoragePrefix'],
     'record'
   )
+  const expectedApp = expectations.app ?? 'electron'
+  if ('app' in record) {
+    requireEqual(record.app, expectedApp, 'app')
+  }
   requireEqual(record.schemaVersion, 1, 'schemaVersion')
   requireEqual(record.kind, LINUX_ALPHA_OWNER_WAIVER_KIND, 'kind')
   requireEqual(record.status, 'OWNER_WAIVED', 'status')
@@ -183,6 +189,7 @@ function assertLinuxAlphaOwnerWaiver(record, expectations) {
   requireEqual(
     record.candidateIdentity,
     linuxCandidateIdentity({
+      app: expectedApp,
       appImageSha256: expectations.appImageSha256,
       releaseId: expectations.releaseId,
       sourceCommit: expectations.sourceCommit
@@ -192,7 +199,7 @@ function assertLinuxAlphaOwnerWaiver(record, expectations) {
   if ('candidateStoragePrefix' in record) {
     requireEqual(
       record.candidateStoragePrefix,
-      linuxCandidatePrefix(expectations),
+      linuxCandidatePrefix({ ...expectations, app: expectedApp }),
       'candidateStoragePrefix'
     )
   }
@@ -375,6 +382,7 @@ export async function loadValidatedLinuxAlphaAcceptanceHistory(directory) {
       )
     }
     assertLinuxAcceptanceRecord(record, {
+      ...(record?.app !== undefined ? { app: record.app } : {}),
       appImageSha256: record?.artifact?.sha256,
       filename: record?.artifact?.filename,
       releaseId,

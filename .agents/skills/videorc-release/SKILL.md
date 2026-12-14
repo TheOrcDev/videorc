@@ -415,11 +415,13 @@ owed; never treat a private candidate as shipped.
 1. Reuse the prepared `<version>-alpha.1` changelog entry (include `linux`
    in `platforms`) rather than bumping the numeric version again.
 2. From current protected `main`, dispatch immediately after the version PR
-   merges (in parallel with the macOS build and the Windows candidate):
+   merges (in parallel with the macOS build and the Windows candidate; pass
+   `-f app=electron` or `-f app=gpui` explicitly because `app` is required):
 
    ```sh
    gh workflow run release-linux-alpha.yml --ref main \
-     -f release_id=<version>-alpha.1
+     -f release_id=<version>-alpha.1 \
+     -f app=<electron|gpui>
    ```
 
 3. Record the workflow URL, AppImage SHA-256, candidate prefix, and any

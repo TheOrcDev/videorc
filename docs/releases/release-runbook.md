@@ -29,7 +29,7 @@ or notarization. Use this sequence:
    parallel. Do not wait for macOS upload before dispatching Windows or Linux:
    - local macOS build / notarize / validate / upload
    - `gh workflow run release-windows-alpha.yml --ref main -f release_id=…`
-   - `gh workflow run release-linux-alpha.yml --ref main -f release_id=…`
+   - `gh workflow run release-linux-alpha.yml --ref main -f release_id=… -f app=<electron|gpui>`
 3. Watch with `gh run watch <id>` (or `gh run view --json status,conclusion`
    every couple of minutes). Do not idle ten minutes between steps.
 4. As soon as a candidate identity exists, open its owner-waiver or

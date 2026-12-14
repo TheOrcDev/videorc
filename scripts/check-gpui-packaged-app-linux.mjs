@@ -70,6 +70,7 @@ import {
   PACKAGE_DIR,
   appImageFileName
 } from './lib/gpui-linux-package.mjs'
+import { stripBundledOauthEnv } from './lib/release-bundled-oauth.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const TAG = 'check:gpui-packaged-app'
@@ -160,8 +161,9 @@ function defaultApp() {
 function extract(appImage) {
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'videorc-gpui-check-linux-'))
   process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }))
-  // The runtime reads APPIMAGE_EXTRACT_AND_RUN as set whatever its value.
-  const env = { ...process.env }
+  // The runtime reads APPIMAGE_EXTRACT_AND_RUN as set whatever its value, and
+  // must never inherit release OAuth secrets from the check process.
+  const env = stripBundledOauthEnv(process.env)
   delete env.APPIMAGE_EXTRACT_AND_RUN
   const result = spawnSync(appImage, ['--appimage-extract'], {
     cwd: dir,
