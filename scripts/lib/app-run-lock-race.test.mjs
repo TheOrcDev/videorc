@@ -109,3 +109,189 @@ test('a waiter whose wait ends inside the race names who holds the lock now', as
     s.done()
   }
 })
+
+const eperm = (path) =>
+  Object.assign(new Error(`EPERM: operation not permitted, mkdir '${path}'`), { code: 'EPERM' })
+
+// #3073 review (Windows): another process removes the stale lock while a
+// handle is still open on it, so it sits in STATUS_DELETE_PENDING. The
+// waiter's clear finds it "gone" and goes straight back to mkdir, which fails
+// with EPERM until the last handle closes. That is a lock still held: the
+// waiter sleeps a poll and takes it, instead of throwing.
+test('on Windows a lock still being removed (EPERM) is waited for a poll, then taken', async () => {
+  const s = scratch()
+  try {
+    const DEAD = 999_999
+    mkdirSync(s.lockPath)
+    writeFileSync(join(s.lockPath, 'owner'), formatOwner({ lane: 'old run', pid: DEAD }))
+    let removed = false
+    let pending = false
+    const sleeps = []
+    const lock = await acquireAppRunLock({
+      lockPath: s.lockPath,
+      lane: 'crash smoke',
+      pid: 1234,
+      timeoutMs: 1_000,
+      pollMs: 5,
+      platform: 'win32',
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        // The last handle closes: the removal completes.
+        pending = false
+      },
+      makeDir: (path) => {
+        if (pending) throw eperm(path)
+        mkdirSync(path)
+      },
+      ancestors: () => [],
+      alive: (pid) => {
+        if (pid === DEAD && !removed) {
+          // Another waiter removes the stale lock inside this one's
+          // check-then-clear window, and it stays delete-pending.
+          removed = true
+          rmSync(s.lockPath, { recursive: true, force: true })
+          pending = true
+        }
+        return false
+      }
+    })
+    assert.equal(lock.held, 'taken')
+    assert.deepEqual(sleeps, [5], 'one poll while the removal finished')
+    assert.match(readFileSync(join(s.lockPath, 'owner'), 'utf8'), /^crash smoke pid 1234 /)
+    lock.release()
+  } finally {
+    s.done()
+  }
+})
+
+test('on Windows a lock that stays delete-pending past the wait throws, naming it', async () => {
+  const s = scratch()
+  try {
+    let clock = 1_000
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 50,
+        pollMs: 5,
+        platform: 'win32',
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms
+        },
+        makeDir: (path) => {
+          throw eperm(path)
+        },
+        ancestors: () => []
+      }),
+      /is still being removed or access denied \(EPERM\)/
+    )
+  } finally {
+    s.done()
+  }
+})
+
+test('off Windows EPERM from mkdir is a real permission error and throws at once', async () => {
+  const s = scratch()
+  try {
+    const sleeps = []
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 1_000,
+        pollMs: 5,
+        platform: 'darwin',
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        },
+        makeDir: (path) => {
+          throw eperm(path)
+        },
+        ancestors: () => []
+      }),
+      { code: 'EPERM' }
+    )
+    assert.deepEqual(sleeps, [])
+  } finally {
+    s.done()
+  }
+})
+
+// #3085 review: a Windows permission denial is EPERM too. Consecutive EPERM
+// from mkdir is retried only for a short grace (not the 30-minute wait), the
+// wait is reported through onWait, and the error says it may be either.
+test('on Windows EPERM that never clears gives up after the short grace, not the full wait', async () => {
+  const s = scratch()
+  try {
+    let clock = 1_000
+    const waits = []
+    const error = await acquireAppRunLock({
+      lockPath: s.lockPath,
+      lane: 'crash smoke',
+      pid: 1234,
+      timeoutMs: 30 * 60 * 1000,
+      pollMs: 2_000,
+      platform: 'win32',
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      onWait: (owner) => waits.push(owner),
+      makeDir: (path) => {
+        throw eperm(path)
+      },
+      ancestors: () => []
+    }).then(
+      () => assert.fail('took a lock it was denied'),
+      (caught) => caught
+    )
+    assert.match(error.message, /is still being removed or access denied \(EPERM\); retried 10 s/)
+    assert.equal(error.cause?.code, 'EPERM')
+    assert.equal(clock - 1_000, 10_000, 'stopped at the 10 s grace, not the 30-minute wait')
+    assert.deepEqual(waits, [null], 'the wait was reported once')
+  } finally {
+    s.done()
+  }
+})
+
+// #3085 review: only the take (mkdir) can meet a delete-pending lock. EPERM
+// from the owner write is a real error: thrown at once, never retried into an
+// ownerless lock directory and a 10 s EEXIST stall.
+test('on Windows EPERM from the owner write throws at once', async () => {
+  const s = scratch()
+  try {
+    const sleeps = []
+    let made = 0
+    await assert.rejects(
+      acquireAppRunLock({
+        lockPath: s.lockPath,
+        lane: 'crash smoke',
+        pid: 1234,
+        timeoutMs: 1_000,
+        pollMs: 5,
+        platform: 'win32',
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        },
+        makeDir: (path) => {
+          made += 1
+          mkdirSync(path)
+        },
+        writeFile: (path) => {
+          throw Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
+            code: 'EPERM'
+          })
+        },
+        ancestors: () => []
+      }),
+      { code: 'EPERM', message: /^EPERM: operation not permitted, open / }
+    )
+    assert.equal(made, 1, 'one take, no retry')
+    assert.deepEqual(sleeps, [])
+  } finally {
+    s.done()
+  }
+})

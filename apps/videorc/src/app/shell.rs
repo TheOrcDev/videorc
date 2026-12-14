@@ -48,6 +48,12 @@ use crate::screens::sidekick::{OpenLibrarySession, SidekickScreen};
 use crate::screens::sources::SourcesPanel;
 use crate::screens::studio::{StudioPage, transport::OpenPage};
 
+/// Whole-window renders since launch: the Shell is the main window's root
+/// view, so it renders once per window draw. `main-window-state` reports it
+/// (`shellRenders`) and the perf bench (`pnpm perf:gpui`, plan 261) turns it
+/// into whole-window redraws a second, the cost every wasted notify pays.
+static SHELL_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The status bar's line: the supervisor's words, and whether the typed
 /// client has the backend's `backend.ready`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1224,6 +1230,7 @@ impl Shell {
             "livestreamOnAir": crate::app::exit::ExitGuard::livestream_on_air(cx),
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
+            "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -3015,6 +3022,7 @@ use super::tab_focus::TabRoot as _;
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        SHELL_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = theme::current(window, cx).theme();
         window.set_window_title(&nav::window_title(self.page));
         let root_error = self.errors.read(cx).is_root();

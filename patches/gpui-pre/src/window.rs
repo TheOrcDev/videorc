@@ -1314,6 +1314,15 @@ pub struct Window {
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// The handle Tab or Shift+Tab just focused: the next frame scrolls the
+    /// scroll containers around it just enough to show it, as a browser's
+    /// `scrollIntoView({block: 'nearest'})` does on a focus move.
+    pub(crate) focus_reveal: Option<FocusId>,
+    /// The scroll containers around the element being laid out (innermost
+    /// last).
+    pub(crate) scroll_viewports: Vec<ScrollViewport>,
+    /// A reveal moved a scroll offset this frame: draw once more.
+    focus_revealed: bool,
     /// Incremented every time focus moves. Used to invalidate a
     /// pending keyboard activation state when focus changes.
     pub(crate) focus_generation: u64,
@@ -2504,6 +2513,9 @@ impl Window {
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            focus_reveal: None,
+            scroll_viewports: Vec::new(),
+            focus_revealed: false,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -2809,7 +2821,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.reveal_on_next_frame(&handle, cx);
         }
     }
 
@@ -2820,8 +2832,41 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.reveal_on_next_frame(&handle, cx);
         }
+    }
+
+    /// Focuses `handle` and asks the next frame to reveal it. A Tab that
+    /// wraps back to the focused handle changes no focus, so `focus` draws
+    /// nothing: refresh here, or the reveal would wait for unrelated input.
+    fn reveal_on_next_frame(&mut self, handle: &FocusHandle, cx: &mut App) {
+        self.focus_reveal = Some(handle.id);
+        self.focus(handle, cx);
+        self.refresh();
+    }
+
+    /// Scrolls the scroll containers around `bounds` (window coordinates,
+    /// this frame's offsets applied) just enough to show it: the nearest
+    /// edge, innermost container first, as `scrollIntoView({block:
+    /// 'nearest', inline: 'nearest'})`. An element larger than a container
+    /// on an axis leaves that axis alone, and so does a container on an
+    /// axis it doesn't scroll. Each offset stays in its container's range,
+    /// and the next container out reveals the element where the inner ones
+    /// actually moved it, not where they were asked to.
+    pub(crate) fn reveal_in_scroll_viewports(&mut self, bounds: Bounds<Pixels>) {
+        let mut target = bounds;
+        let mut moved = false;
+        for viewport in self.scroll_viewports.iter().rev() {
+            let mut offset = viewport.offset.borrow_mut();
+            let next = revealed_offset(viewport, *offset, target);
+            let moved_by = next - *offset;
+            if moved_by != Point::default() {
+                *offset = next;
+                target.origin += moved_by;
+                moved = true;
+            }
+        }
+        self.focus_revealed |= moved;
     }
 
     /// Accessor for the text system.
@@ -3980,6 +4025,13 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
+            self.refresh();
+        }
+        // A reveal is asked for one frame: a focused element that wasn't laid
+        // out this frame (or sits in no scroll container) isn't revealed later.
+        self.focus_reveal = None;
+        self.scroll_viewports.clear();
+        if mem::take(&mut self.focus_revealed) {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -8501,6 +8553,65 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
+}
+
+/// A scroll container around the element being laid out, for
+/// `Window::reveal_in_scroll_viewports`.
+pub(crate) struct ScrollViewport {
+    /// The part of its content it shows, in window coordinates (its clip:
+    /// inside a painted border).
+    pub(crate) bounds: Bounds<Pixels>,
+    /// The axes it scrolls (`Overflow::Scroll`); a reveal leaves the others
+    /// alone.
+    pub(crate) scrolls: Point<bool>,
+    /// Its scroll range this frame: each offset runs from `-max` to zero.
+    pub(crate) max: Point<Pixels>,
+    /// Its scroll offset.
+    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
+}
+
+/// The offset `viewport` takes to show `target` (window coordinates, its
+/// current `offset` applied): `reveal_delta` on the axes it scrolls, kept
+/// in its range.
+pub(crate) fn revealed_offset(
+    viewport: &ScrollViewport,
+    offset: Point<Pixels>,
+    target: Bounds<Pixels>,
+) -> Point<Pixels> {
+    fn axis(scrolls: bool, offset: Pixels, delta: Pixels, max: Pixels) -> Pixels {
+        if scrolls && delta != px(0.) {
+            (offset + delta).clamp(-max.max(px(0.)), px(0.))
+        } else {
+            offset
+        }
+    }
+    let delta = reveal_delta(viewport.bounds, target);
+    point(
+        axis(viewport.scrolls.x, offset.x, delta.x, viewport.max.x),
+        axis(viewport.scrolls.y, offset.y, delta.y, viewport.max.y),
+    )
+}
+
+/// How far a scroll container's content moves (added to its offset) to
+/// show `target` in `viewport`, both in window coordinates: none when it
+/// shows already, else to the nearest edge. The leading edge wins when the
+/// two disagree, and an axis the target is larger than is left alone.
+pub(crate) fn reveal_delta(viewport: Bounds<Pixels>, target: Bounds<Pixels>) -> Point<Pixels> {
+    fn axis(view_start: Pixels, view_end: Pixels, start: Pixels, end: Pixels) -> Pixels {
+        if end - start > view_end - view_start {
+            px(0.)
+        } else if start < view_start {
+            view_start - start
+        } else if end > view_end {
+            view_end - end
+        } else {
+            px(0.)
+        }
+    }
+    point(
+        axis(viewport.left(), viewport.right(), target.left(), target.right()),
+        axis(viewport.top(), viewport.bottom(), target.top(), target.bottom()),
+    )
 }
 
 #[cfg(test)]

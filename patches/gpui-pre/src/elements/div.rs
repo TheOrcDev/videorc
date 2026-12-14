@@ -25,6 +25,7 @@ use crate::{
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
     TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    window::ScrollViewport,
 };
 use collections::HashMap;
 use gpui_util::ResultExt;
@@ -2469,6 +2470,12 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            // Tab or Shift+Tab just focused this element: bring it into view in
+            // the scroll containers around it (see `Window::focus_reveal`).
+            if window.focus_reveal == Some(focus_handle.id) && focus_handle.is_focused(window) {
+                window.focus_reveal = None;
+                window.reveal_in_scroll_viewports(bounds);
+            }
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -2546,11 +2553,34 @@ impl Interactivity {
                                 None
                             };
 
-                            let scroll_offset =
+                            let (scroll_offset, scroll_max) =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
+                            // A scroll container: its children may ask it to
+                            // reveal a newly focused element, into the part
+                            // it shows (inside its border; ancestors' clips
+                            // are their own viewports), on the axes it
+                            // scrolls and within its range.
+                            let pushed = if let Some(offset) = self.scroll_offset.clone() {
+                                window.scroll_viewports.push(ScrollViewport {
+                                    bounds: style
+                                        .overflow_mask(bounds, window.rem_size())
+                                        .map_or(bounds, |mask| mask.bounds),
+                                    scrolls: style
+                                        .overflow
+                                        .map(|overflow| overflow == Overflow::Scroll),
+                                    max: scroll_max,
+                                    offset,
+                                });
+                                true
+                            } else {
+                                false
+                            };
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            if pushed {
+                                window.scroll_viewports.pop();
+                            }
                             (result, element_state)
                         },
                     )
@@ -2593,7 +2623,7 @@ impl Interactivity {
         style: &Style,
         window: &mut Window,
         _cx: &mut App,
-    ) -> Point<Pixels> {
+    ) -> (Point<Pixels>, Point<Pixels>) {
         fn round_to_two_decimals(pixels: Pixels) -> Pixels {
             const ROUNDING_FACTOR: f32 = 100.0;
             (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
@@ -2628,13 +2658,21 @@ impl Interactivity {
                 .to_pixels(bounds.size.into(), rem_size)
                 .map(|edge| window.pixel_snap(*edge));
             let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+            // The border takes room inside `bounds` too (snapped as Taffy
+            // snaps it, `border_widths_to_taffy`): without it the range ends
+            // a border-width short and the last child stays under the border.
+            let scale_factor = window.scale_factor();
+            let border = style.border_widths.to_pixels(rem_size).map(|edge| {
+                px(crate::util::round_stroke_to_device_pixel(edge.0, scale_factor) / scale_factor)
+            });
+            let border_size = size(border.left + border.right, border.top + border.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
             // 0.00000x pixels. As we generally don't benefit from a precision that
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
-            let padded_content_size = self.content_size + padding_size;
+            let padded_content_size = self.content_size + padding_size + border_size;
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
@@ -2654,9 +2692,9 @@ impl Interactivity {
                 scroll_handle_state.bounds = bounds;
             }
 
-            *scroll_offset
+            (*scroll_offset, scroll_max)
         } else {
-            Point::default()
+            Default::default()
         }
     }
 

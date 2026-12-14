@@ -1,0 +1,585 @@
+{
+ "meta": {
+  "git": "4cc6541f7dc937971d308908a681da47b9527662",
+  "startedAt": "2026-12-14T02:13:04.890Z",
+  "args": {
+   "runs": 1,
+   "idleS": 60,
+   "recS": 60,
+   "settleS": 15,
+   "phases": [
+    "launch",
+    "idle",
+    "record",
+    "ui"
+   ],
+   "seed": null,
+   "budgets": null,
+   "maxLoad": 10,
+   "libraryRows": 500,
+   "pageRepeats": 5,
+   "waitMin": 60,
+   "camera": "fixture"
+  },
+  "loadAtStart": [
+   6.37646484375,
+   8.1982421875,
+   8.52978515625
+  ],
+  "host": "Apple M4",
+  "finishedAt": "2026-12-14T02:21:18.198Z",
+  "loaded": false
+ },
+ "summary": {
+  "launchBackendReadyMs": {
+   "n": 1,
+   "median": 3250,
+   "p95": 3250,
+   "min": 3250,
+   "max": 3250
+  },
+  "launchBackendConnectedMs": {
+   "n": 1,
+   "median": 3565,
+   "p95": 3565,
+   "min": 3565,
+   "max": 3565
+  },
+  "launchMetalCompositorMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "launchWindowMs": {
+   "n": 1,
+   "median": 1777,
+   "p95": 1777,
+   "min": 1777,
+   "max": 1777
+  },
+  "launchFirstFrameMs": {
+   "n": 1,
+   "median": 4426,
+   "p95": 4426,
+   "min": 4426,
+   "max": 4426
+  },
+  "launchInteractiveMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "idleCpuPct": {
+   "n": 1,
+   "median": 5.83,
+   "p95": 5.83,
+   "min": 5.83,
+   "max": 5.83
+  },
+  "idleAppCpuPct": {
+   "n": 1,
+   "median": 2.96,
+   "p95": 2.96,
+   "min": 2.96,
+   "max": 2.96
+  },
+  "idleBackendCpuPct": {
+   "n": 1,
+   "median": 2.86,
+   "p95": 2.86,
+   "min": 2.86,
+   "max": 2.86
+  },
+  "idleRedrawsPerSecond": {
+   "n": 1,
+   "median": 0,
+   "p95": 0,
+   "min": 0,
+   "max": 0
+  },
+  "idleEventsPerSecond": {
+   "n": 1,
+   "median": 33.49,
+   "p95": 33.49,
+   "min": 33.49,
+   "max": 33.49
+  },
+  "idleEventKbPerSecond": {
+   "n": 1,
+   "median": 33.01,
+   "p95": 33.01,
+   "min": 33.01,
+   "max": 33.01
+  },
+  "idlePatternCpuPct": {
+   "n": 1,
+   "median": 14.64,
+   "p95": 14.64,
+   "min": 14.64,
+   "max": 14.64
+  },
+  "idlePatternRedrawsPerSecond": {
+   "n": 1,
+   "median": 0,
+   "p95": 0,
+   "min": 0,
+   "max": 0
+  },
+  "idleClipsCpuPct": {
+   "n": 1,
+   "median": 14.59,
+   "p95": 14.59,
+   "min": 14.59,
+   "max": 14.59
+  },
+  "idleClipsFfmpegCpuPct": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "memoryAppMb": {
+   "n": 1,
+   "median": 179,
+   "p95": 179,
+   "min": 179,
+   "max": 179
+  },
+  "memoryBackendMb": {
+   "n": 1,
+   "median": 97,
+   "p95": 97,
+   "min": 97,
+   "max": 97
+  },
+  "recordCpuPct": {
+   "n": 1,
+   "median": 14.91,
+   "p95": 14.91,
+   "min": 14.91,
+   "max": 14.91
+  },
+  "recordAppCpuPct": {
+   "n": 1,
+   "median": 3.5,
+   "p95": 3.5,
+   "min": 3.5,
+   "max": 3.5
+  },
+  "recordRedrawsPerSecond": {
+   "n": 1,
+   "median": 0,
+   "p95": 0,
+   "min": 0,
+   "max": 0
+  },
+  "recordStartMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "stopToFileMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "liveCpuPct": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "liveAppCpuPct": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "pageSwitchMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "frameBuildMedianMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "frameBuildP95Ms": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "keystrokeMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "sceneSwitchPresentedMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "smokeRttMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "libraryOpenMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "libraryFirstOpenMs": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  },
+  "libraryScrollFrameP95Ms": {
+   "n": 0,
+   "median": null,
+   "p95": null,
+   "min": null,
+   "max": null
+  }
+ },
+ "budgets": null,
+ "runs": {
+  "quiet": [
+   {
+    "launch": {
+     "backendReadyMs": 3250,
+     "backendConnectedMs": 3565,
+     "smokeServerMs": 1777,
+     "metalCompositorMs": null,
+     "load1": 6.38,
+     "firstPresentMs": 4426
+    },
+    "idle": {
+     "seconds": 60.1,
+     "cpu": {
+      "totalPct": 5.83,
+      "byRolePct": {
+       "app": 2.96,
+       "backend": 2.86
+      }
+     },
+     "redrawsPerSecond": 0,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 179,
+      "backend": 97
+     },
+     "events": {
+      "perSecond": 33.49,
+      "kbPerSecond": 33.01,
+      "events": [
+       {
+        "name": "preview.frameReady",
+        "perSecond": 29.97,
+        "bytesEach": 356
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 1.5,
+        "bytesEach": 13761
+       },
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.5,
+        "bytesEach": 1050
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.5,
+        "bytesEach": 1895
+       },
+       {
+        "name": "log",
+        "perSecond": 0.02,
+        "bytesEach": 151
+       }
+      ]
+     },
+     "load1": {
+      "before": 6.79,
+      "after": 6.06
+     }
+    },
+    "previewRuntime": {
+     "mode": "docked",
+     "nativeOwnsPlacement": true,
+     "phase": "presenting",
+     "nativeReady": true,
+     "dockedShown": true,
+     "canFloat": true,
+     "floatingOpen": false,
+     "closed": false,
+     "sceneHostsDocked": true,
+     "words": null,
+     "open": true,
+     "visible": true,
+     "contentBounds": null,
+     "videoBounds": null
+    },
+    "source": "fixture-camera",
+    "idlePattern": {
+     "seconds": 60,
+     "cpu": {
+      "totalPct": 14.64,
+      "byRolePct": {
+       "app": 3.23,
+       "backend": 11.41
+      }
+     },
+     "redrawsPerSecond": 0,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 182,
+      "backend": 138
+     },
+     "events": {
+      "perSecond": 37.41,
+      "kbPerSecond": 36.07,
+      "events": [
+       {
+        "name": "preview.frameReady",
+        "perSecond": 29.93,
+        "bytesEach": 357
+       },
+       {
+        "name": "preview.camera.status",
+        "perSecond": 4,
+        "bytesEach": 637
+       },
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.5,
+        "bytesEach": 1057
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 1.48,
+        "bytesEach": 14055
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.5,
+        "bytesEach": 2574
+       }
+      ]
+     },
+     "load1": {
+      "before": 5.97,
+      "after": 6.24
+     }
+    },
+    "previewPattern": {
+     "transport": "native-surface",
+     "backing": "cametal-layer",
+     "state": "live",
+     "phase": "presenting",
+     "bounds": {
+      "x": 224,
+      "y": 56,
+      "width": 619,
+      "height": 348,
+      "screenX": 390,
+      "screenY": 140,
+      "scaleFactor": 2,
+      "visible": true
+     },
+     "presentedFrameId": 4599,
+     "presented": 4599,
+     "framesRendered": 4599,
+     "frameWidth": 1238,
+     "frameHeight": 696,
+     "presentedSceneRevision": 1797214466132,
+     "presentFps": 29.880951912108994,
+     "intervalP95Ms": 36.860917,
+     "intervalP99Ms": 40.247833,
+     "skipped": 0,
+     "refused": 0,
+     "dropped": 0,
+     "lastBounds": {
+      "screenX": 390,
+      "screenY": 140,
+      "width": 619,
+      "height": 348,
+      "scaleFactor": 2,
+      "screenHeight": 982,
+      "visible": true,
+      "cornerRadius": 12,
+      "hostX": 0,
+      "hostY": 0,
+      "hostHeight": 781
+     },
+     "message": "Native preview surface is waiting for its first presented compositor frame.",
+     "layerFrame": {
+      "x": 0,
+      "y": 0,
+      "width": 619,
+      "height": 348
+     },
+     "displayedFrame": {
+      "x": 0,
+      "y": 0,
+      "width": 619,
+      "height": 348
+     },
+     "slot": {
+      "x": 224,
+      "y": 56,
+      "width": 619,
+      "height": 348
+     }
+    },
+    "idleClips": {
+     "seconds": 60.1,
+     "cpu": {
+      "totalPct": 14.59,
+      "byRolePct": {
+       "app": 3.28,
+       "backend": 11.31
+      }
+     },
+     "redrawsPerSecond": 0,
+     "windowVisible": true,
+     "memoryMb": {
+      "app": 182,
+      "backend": 138
+     },
+     "events": {
+      "perSecond": 37.35,
+      "kbPerSecond": 36.01,
+      "events": [
+       {
+        "name": "preview.frameReady",
+        "perSecond": 29.89,
+        "bytesEach": 357
+       },
+       {
+        "name": "preview.camera.status",
+        "perSecond": 4.01,
+        "bytesEach": 637
+       },
+       {
+        "name": "diagnostics.stats",
+        "perSecond": 1.48,
+        "bytesEach": 14065
+       },
+       {
+        "name": "preview.surface.status",
+        "perSecond": 1.48,
+        "bytesEach": 1056
+       },
+       {
+        "name": "compositor.status",
+        "perSecond": 0.48,
+        "bytesEach": 2576
+       }
+      ]
+     },
+     "load1": {
+      "before": 6.07,
+      "after": 6.43
+     }
+    },
+    "record": {
+     "startMs": null,
+     "window": {
+      "seconds": 60.1,
+      "cpu": {
+       "totalPct": 14.91,
+       "byRolePct": {
+        "app": 3.5,
+        "backend": 11.42
+       }
+      },
+      "redrawsPerSecond": 0,
+      "windowVisible": true,
+      "memoryMb": {
+       "app": 186,
+       "backend": 140
+      },
+      "events": {
+       "perSecond": 37.42,
+       "kbPerSecond": 37.01,
+       "events": [
+        {
+         "name": "preview.frameReady",
+         "perSecond": 29.93,
+         "bytesEach": 357
+        },
+        {
+         "name": "preview.camera.status",
+         "perSecond": 3.99,
+         "bytesEach": 637
+        },
+        {
+         "name": "preview.surface.status",
+         "perSecond": 1.5,
+         "bytesEach": 1056
+        },
+        {
+         "name": "diagnostics.stats",
+         "perSecond": 1.5,
+         "bytesEach": 14554
+        },
+        {
+         "name": "compositor.status",
+         "perSecond": 0.5,
+         "bytesEach": 2577
+        }
+       ]
+      },
+      "load1": {
+       "before": 6.12,
+       "after": 6.22
+      }
+     },
+     "stopAckMs": 1,
+     "stopToFileMs": null,
+     "fileMb": null
+    },
+    "guardTripped": false
+   }
+  ],
+  "ui": [],
+  "library": [],
+  "errors": [
+   {
+    "run": 1,
+    "phase": "ui",
+    "error": "Error: Layout preset ScreenCamera needs a screen or window, but none is selected. Pick one, then switch."
+   }
+  ]
+ }
+}
