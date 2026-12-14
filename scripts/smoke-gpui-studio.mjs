@@ -8,7 +8,8 @@
 // checks, in order:
 //
 // 1. Isolation: the backend's database, secrets and recordings live in the
-//    smoke's own directory.
+//    smoke's own directory. Then the main window's accessibility tree must
+//    carry element ids (a debug build): a release build fails here by name.
 // 2. Preview: the compositor renders the committed scene
 //    (`sceneRevision == frameSceneRevision`) and its frames advance; the
 //    preview element is docked and presenting, and on macOS its own window
@@ -29,10 +30,15 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 
-import { launchDevApp } from './lib/app-launcher.mjs'
+import { gpuiAppBinaryPath, launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
-import { nodeWords, previewConverged } from './lib/gpui-studio-smoke.mjs'
+import {
+  elementIdSupport,
+  missingElementIdsMessage,
+  nodeWords,
+  previewConverged
+} from './lib/gpui-studio-smoke.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -73,6 +79,20 @@ async function main() {
       )
     }
     console.log('gpui-studio: isolated profile ✓')
+
+    // 1b. Element ids: the selectors below match GPUI element ids, which
+    // gpui-pre puts in the accessibility tree only in a debug build. A
+    // release build would pass the preview and then time out at Record, so
+    // stop here with the cause. A tree that never shows content is left to
+    // the Record wait below.
+    const idsDeadline = Date.now() + 15000
+    let ids = 'not-ready'
+    while (ids === 'not-ready' && Date.now() < idsDeadline) {
+      ids = elementIdSupport(await ui.tree().catch(() => null))
+      if (ids === 'not-ready') await new Promise((done) => setTimeout(done, 250))
+    }
+    if (ids === 'no-ids') throw new Error(missingElementIdsMessage(gpuiAppBinaryPath()))
+    if (ids === 'ids') console.log('gpui-studio: accessibility tree has element ids ✓')
 
     // 2. Preview.
     const first = await rpc('compositor.status')
