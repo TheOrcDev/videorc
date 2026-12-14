@@ -63,7 +63,7 @@ use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::theme::{self, Appearance, TypeScale, hsla};
-use videorc_kit::tokens::{radius, size, text};
+use videorc_kit::tokens::{Color, Theme, radius, size, text};
 use videorc_kit::{Button, ButtonVariant, Progress, Spinner};
 use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
@@ -800,11 +800,12 @@ impl StudioPage {
                     // The shortcut opens the remembered mode, so its keys
                     // ride on that button (`preview-stage.tsx:616-637`).
                     .when(spec.shortcut, |button| {
-                        button.child(
-                            div()
-                                .ml(px(4.))
-                                .child(ShortcutKeys::for_action(&TogglePreview)),
-                        )
+                        let keys = ShortcutKeys::for_action(&TogglePreview);
+                        let keys = match stage_shortcut_ink(spec.look, theme) {
+                            Some(ink) => keys.on_filled(ink),
+                            None => keys,
+                        };
+                        button.child(div().ml(px(4.)).child(keys))
                     })
                     .on_click(move |_, _, cx| {
                         preview.update(cx, |preview, cx| run_stage_action(preview, action, cx))
@@ -1452,6 +1453,42 @@ fn stage_corner_ground(
         video_ground
     } else {
         page_ground
+    }
+}
+
+/// The ink of a stage button's shortcut chip. Inside the filled Default
+/// (chrome primary) button the chip takes the fill's own ink
+/// ([`ShortcutKeys::on_filled`]): the grey keycap's `muted_foreground`
+/// reads at about 1.6:1 on the dark look's silver fill (#3078).
+/// Secondary and Outline keep the keycap.
+fn stage_shortcut_ink(look: ButtonLook, theme: &Theme) -> Option<Color> {
+    match look {
+        ButtonLook::Primary => Some(theme.chrome_fill_ink),
+        ButtonLook::Secondary | ButtonLook::Outline => None,
+    }
+}
+
+#[cfg(test)]
+mod stage_shortcut_tests {
+    use super::stage_shortcut_ink;
+    use videorc_app_core::studio::screen_views::ButtonLook;
+    use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+
+    #[test]
+    fn the_filled_button_chip_takes_the_chrome_fill_ink_in_every_look() {
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            assert_eq!(
+                stage_shortcut_ink(ButtonLook::Primary, theme),
+                Some(theme.chrome_fill_ink)
+            );
+            assert_eq!(stage_shortcut_ink(ButtonLook::Secondary, theme), None);
+            assert_eq!(stage_shortcut_ink(ButtonLook::Outline, theme), None);
+        }
     }
 }
 
