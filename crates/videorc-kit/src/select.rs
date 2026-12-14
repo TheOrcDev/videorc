@@ -284,6 +284,8 @@ struct SelectOpen {
     search: Entity<InputState>,
     query: SharedString,
     _search_sub: Option<Subscription>,
+    #[cfg(test)]
+    _live: tests::Live,
 }
 
 impl SelectOpen {
@@ -328,16 +330,21 @@ impl RenderOnce for Select {
                 search,
                 query: SharedString::default(),
                 _search_sub: None,
+                #[cfg(test)]
+                _live: tests::Live::new(),
             }
         });
         // Live filter: InputState Change notifies this keyed state so the
-        // parent view redraws with a fresh option list.
+        // parent view redraws with a fresh option list. The callback holds
+        // the state weakly: the state owns the subscription, and a strong
+        // handle made a cycle that kept every Select's state and search
+        // field alive after its page closed.
         if state.read(cx)._search_sub.is_none() {
-            let listen = state.clone();
+            let listen = state.downgrade();
             let search = state.read(cx).search.clone();
             let sub = window.subscribe(&search, cx, move |_, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    listen.update(cx, |s, cx| {
+                    let _ = listen.update(cx, |s, cx| {
                         s.query = s.search.read(cx).value();
                         s.highlighted = 0;
                         cx.notify();
@@ -858,4 +865,84 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
     )
     .with_priority(POPUP_PRIORITY)
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div};
+
+    use super::Select;
+
+    /// How many `SelectOpen` states are alive (test builds only).
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn new() -> Self {
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Live
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A page that shows three Selects or nothing, as the shell renders
+    /// only the page that is open.
+    struct Page {
+        shown: bool,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.shown.then(|| {
+                div().children((0..3_usize).map(|i| {
+                    Select::new(("leak-select", i))
+                        .option("a", "A")
+                        .option("b", "B")
+                        .value(Some("a".into()))
+                }))
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_closed_page_frees_its_selects(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (page, window) = cx.add_window_view(|_, _| Page { shown: true });
+        window.run_until_parked();
+        let before = LIVE.load(Ordering::SeqCst);
+        assert!(before >= 3, "the Selects made their state: {before}");
+        // Leave the page and come back, many times.
+        for _ in 0..5 {
+            page.update(window, |page, cx| {
+                page.shown = false;
+                cx.notify();
+            });
+            window.run_until_parked();
+            page.update(window, |page, cx| {
+                page.shown = true;
+                cx.notify();
+            });
+            window.run_until_parked();
+        }
+        page.update(window, |page, cx| {
+            page.shown = false;
+            cx.notify();
+        });
+        window.run_until_parked();
+        // Element state nobody read is dropped a frame later (GPUI keeps
+        // the last frame's): one more frame.
+        page.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+        // A strong handle in the search field's callback kept each visit's
+        // state (and its search field) alive: 3 more per visit.
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    }
 }
