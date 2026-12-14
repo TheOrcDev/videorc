@@ -59,7 +59,17 @@ fi
 mkdir -p "${SOURCE_DIR}"
 if [[ ! -f "${TARBALL}" ]]; then
   log "Downloading ${SOURCE_URL}"
-  curl -fL "${SOURCE_URL}" -o "${TARBALL}" >&2
+  # Into a .part file, moved into place only once it matches the pinned
+  # checksum, so an interrupted download never leaves a truncated tarball.
+  rm -f "${TARBALL}.part"
+  curl -fL "${SOURCE_URL}" -o "${TARBALL}.part" >&2
+  PART_SHA256="$(shasum -a 256 "${TARBALL}.part" | awk '{print $1}')"
+  if [[ "${PART_SHA256}" != "${OPENSSL_SOURCE_SHA256}" ]]; then
+    echo "OpenSSL download does not match its checksum (expected ${OPENSSL_SOURCE_SHA256}, got ${PART_SHA256})." >&2
+    rm -f "${TARBALL}.part"
+    exit 1
+  fi
+  mv "${TARBALL}.part" "${TARBALL}"
 fi
 ACTUAL_SHA256="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
 if [[ "${ACTUAL_SHA256}" != "${OPENSSL_SOURCE_SHA256}" ]]; then

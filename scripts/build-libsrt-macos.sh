@@ -71,7 +71,17 @@ fi
 mkdir -p "${SOURCE_DIR}"
 if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading ${SOURCE_URL}"
-  curl -fL "${SOURCE_URL}" -o "${TARBALL}"
+  # Into a .part file, moved into place only once it matches the pinned
+  # checksum, so an interrupted download never leaves a truncated tarball.
+  rm -f "${TARBALL}.part"
+  curl -fL "${SOURCE_URL}" -o "${TARBALL}.part"
+  PART_SHA256="$(shasum -a 256 "${TARBALL}.part" | awk '{print $1}')"
+  if [[ "${PART_SHA256}" != "${SRT_SOURCE_SHA256}" ]]; then
+    echo "libsrt download does not match its checksum (expected ${SRT_SOURCE_SHA256}, got ${PART_SHA256})." >&2
+    rm -f "${TARBALL}.part"
+    exit 1
+  fi
+  mv "${TARBALL}.part" "${TARBALL}"
 fi
 ACTUAL_SHA256="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
 if [[ "${ACTUAL_SHA256}" != "${SRT_SOURCE_SHA256}" ]]; then

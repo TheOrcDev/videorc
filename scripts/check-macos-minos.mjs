@@ -26,7 +26,9 @@ import {
 function run(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
   if (result.status !== 0) {
-    throw new Error(`${command} ${args.join(' ')} failed: ${(result.stderr ?? '').trim()}`)
+    // A spawn failure (no otool, say) has a null status and only `error`.
+    const why = [result.error?.message, (result.stderr ?? '').trim()].filter(Boolean).join('; ')
+    throw new Error(`${command} ${args.join(' ')} failed: ${why || `exit ${result.status}`}`)
   }
   return result.stdout
 }

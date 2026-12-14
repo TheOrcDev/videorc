@@ -162,7 +162,9 @@ export function isMachOHeader(bytes) {
 export function owningInfoPlist(file, bundleRoot, { exists }) {
   const stop = path.resolve(bundleRoot)
   let dir = path.dirname(path.resolve(file))
-  while (dir.startsWith(stop)) {
+  // Inside the bundle only: a sibling such as `Videorc.app.partial` shares the
+  // prefix but is not under it.
+  while (dir === stop || dir.startsWith(stop + path.sep)) {
     if (path.basename(dir) === 'Contents') {
       const plist = path.join(dir, 'Info.plist')
       if (exists(plist)) return plist

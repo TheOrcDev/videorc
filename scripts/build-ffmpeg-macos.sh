@@ -30,6 +30,8 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOS_TARGET}"
 if [[ -x "${CURRENT_DIR}/bin/ffmpeg" && -x "${CURRENT_DIR}/bin/ffprobe" && "${FFMPEG_REBUILD:-0}" != "1" ]]; then
   if ! node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${CURRENT_DIR}/bin/ffmpeg" "${CURRENT_DIR}/bin/ffprobe" >/dev/null 2>&1; then
     echo "Rebuilding FFmpeg: the current bundle needs a newer macOS than ${MACOS_TARGET}." >&2
+  elif [[ ! -f "${CURRENT_DIR}/licenses/LICENSE-OpenSSL-Apache-2.0.txt" ]]; then
+    echo "Rebuilding FFmpeg: the current bundle lacks OpenSSL's licence." >&2
   elif node "${REPO_ROOT}/scripts/ffmpeg-capture-clock.mjs" "${CURRENT_DIR}"; then
     "${CURRENT_DIR}/bin/ffmpeg" -version | head -1
     echo "Using existing bundled FFmpeg at ${CURRENT_DIR}/bin/ffmpeg"
@@ -56,7 +58,19 @@ mkdir -p "${SOURCE_DIR}" "${BUILD_DIR}"
 
 if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading ${SOURCE_URL}"
-  curl -fL "${SOURCE_URL}" -o "${TARBALL}"
+  # Into a .part file, moved into place only once whole (and matching the
+  # pinned checksum when one is set), so an interrupted download never leaves
+  # a truncated tarball behind for the next run.
+  rm -f "${TARBALL}.part"
+  curl -fL "${SOURCE_URL}" -o "${TARBALL}.part"
+  PART_SHA256="$(shasum -a 256 "${TARBALL}.part" | awk '{print $1}')"
+  if [[ -n "${FFMPEG_SOURCE_SHA256:-}" && "${PART_SHA256}" != "${FFMPEG_SOURCE_SHA256}" ]] ||
+    ! tar -tJf "${TARBALL}.part" >/dev/null; then
+    echo "FFmpeg download is incomplete or does not match FFMPEG_SOURCE_SHA256 (${PART_SHA256})." >&2
+    rm -f "${TARBALL}.part"
+    exit 1
+  fi
+  mv "${TARBALL}.part" "${TARBALL}"
 fi
 
 SOURCE_SHA256="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
@@ -103,6 +117,11 @@ CONFIGURE_FLAGS=(
 
 (
   cd "${BUILD_DIR}"
+  # configure asks pkg-config for openssl before it tries the flags above; a
+  # host PKG_CONFIG_PATH naming Homebrew's openssl@3 would win and pull its
+  # headers and 26.0 archives back in. Only the source build's .pc files exist.
+  export PKG_CONFIG_LIBDIR="${OPENSSL_PREFIX}/lib/pkgconfig"
+  export PKG_CONFIG_PATH=""
   "${EXTRACTED_DIR}/configure" "${CONFIGURE_FLAGS[@]}"
   make -j "${JOBS}"
   make install
@@ -129,11 +148,13 @@ if ! "${INSTALL_DIR}/bin/ffmpeg" -hide_banner -protocols 2>/dev/null | grep -qw 
 fi
 # Fail closed on the 0.38.4 class: both tools must start on MACOS_TARGET.
 node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
-if otool -L "${INSTALL_DIR}/bin/ffmpeg" | grep -Eq '/(opt/homebrew|usr/local)/'; then
-  echo "Refusing to stage FFmpeg build linked against Homebrew/local dylibs:" >&2
-  otool -L "${INSTALL_DIR}/bin/ffmpeg" >&2
-  exit 1
-fi
+for tool in ffmpeg ffprobe; do
+  if otool -L "${INSTALL_DIR}/bin/${tool}" | grep -Eq '/(opt/homebrew|usr/local)/'; then
+    echo "Refusing to stage FFmpeg build: ${tool} is linked against Homebrew/local dylibs:" >&2
+    otool -L "${INSTALL_DIR}/bin/${tool}" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "${INSTALL_DIR}/licenses"
 cp "${EXTRACTED_DIR}/COPYING.LGPLv2.1" "${INSTALL_DIR}/licenses/"
