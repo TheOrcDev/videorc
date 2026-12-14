@@ -720,8 +720,15 @@ impl ListRadioGroup {
         self
     }
 
-    /// One option: a [`ListRow::radio`] row.
+    /// One option: a [`ListRow::radio`] row. A row given without
+    /// `.radio(..)` becomes an unchecked radio, so every row the group counts
+    /// and focuses is mounted as one.
     pub fn row(mut self, row: ListRow) -> Self {
+        let row = if row.radio.is_some() {
+            row
+        } else {
+            row.radio(false)
+        };
         self.rows.push(row);
         self
     }
@@ -740,9 +747,13 @@ impl RenderOnce for ListRadioGroup {
         let enabled: Vec<bool> = self.rows.iter().map(|row| !row.disabled).collect();
         let checked = self.rows.iter().position(|row| row.radio == Some(true));
         let stop = radio_tab_stop(&enabled, checked);
-        let handles: Vec<FocusHandle> = (0..size)
-            .map(|index| {
-                let key = SharedString::from(format!("{}/focus/{index}", self.id));
+        // Keyed by the row's id, not its place, so a row inserted or removed
+        // above the focused one leaves the focus on the same row.
+        let handles: Vec<FocusHandle> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let key = SharedString::from(format!("{}/focus/{}", self.id, row.id));
                 window
                     .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
                     .read(cx)

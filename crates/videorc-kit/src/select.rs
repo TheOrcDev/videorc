@@ -683,10 +683,10 @@ struct PopupList<'a> {
     t: &'static Theme,
 }
 
-/// The key context of an open Select's list (and its search field).
 /// The search field's placeholder when the caller gives none.
 pub const SEARCH_PLACEHOLDER: &str = "Search…";
 
+/// The key context of an open Select's list (and its search field).
 pub const SELECT_CONTENT_CONTEXT: &str = "SelectContent";
 
 fn popup_list(p: PopupList<'_>) -> AnyElement {
