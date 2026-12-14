@@ -7,10 +7,19 @@
 //     --rows scripts/lib/parity-proof-clean-cut.mjs --out <records dir>
 //
 // Fake data only, answered by the backend proxy (`--mitm`): a signed-in Premium account with cloud AI, the recordings
-// (their files don't exist, so the review's player has nothing to play: no sound), the cut jobs, the cut list and the
+// (their files don't exist, so the review's player has nothing to play, except in P1247's two states below), the cut jobs, the cut list and the
 // transcript. Nothing is cut, rendered, saved, discarded, revealed or opened: the consent dialog and Leave without
 // saving are cancelled, and Show in Explorer and Open in Library are never pressed. The kinds-of-cut chip pressed in
 // the review changes only the unsaved draft, which Leave without saving keeps.
+//
+// P1247's play and seek keys need a player with something to play, so two states (`cc-review-play-key`,
+// `cc-review-seek-keys`) give "Building a Rust CLI" the newest of the seeding launch's own takes: its id and file, read
+// from the proof profile's database, stand in for rec-1 in the same fake answers, and the real backend plays it. That
+// take is the seed's 12 s test pattern. Before Space plays it the player is muted, and the state checks the button reads
+// Unmute, so nothing is heard; it pauses at once. ← → seek it paused. Ask the owner before running the Space state anyway.
+
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 
 const CLEAN_CUT = { tab: 'ai', subTab: 'clean-cut' }
 const ok = (payload) => ({ ok: true, payload })
@@ -152,9 +161,11 @@ const REPORT = {
   ]
 }
 
+// The app reads a signed-in account only with a username (`Account::from_snapshot`); a fake one, never a real login.
+const PROOF_ACCOUNT = { status: 'signed-in', username: 'proof', displayName: 'Proof' }
 // A signed-in Premium account with cloud AI; consent and the auto switch as each state needs.
 const base = ({ consent = true, auto = false } = {}) => ({
-  'account.get': ok({ status: 'signed-in' }),
+  'account.get': ok(PROOF_ACCOUNT),
   'entitlements.get': {
     patch: {
       tier: 'premium',
@@ -186,8 +197,14 @@ const base = ({ consent = true, auto = false } = {}) => ({
   'cleanCut.transcript': ok(TRANSCRIPT),
   'cohost.report.get': ok(REPORT)
 })
-// Sidekick reads the account as it starts; the account's change has it read the account and the open tab again.
-const RELOAD = { event: 'account.changed', payload: {}, wait: 2500 }
+// Sidekick reads the account as it starts; the account's change has it read the open tab again. The app's account store
+// (which Sidekick follows since W187) takes the account from the event itself, so the event carries the account the
+// state's `account.get` answers: signed out where it answers none (a cleared proxy, the real backend's own).
+const reload = (overrides) => {
+  const account = overrides?.['account.get']?.payload ?? { status: 'signed-out' }
+  const reason = account.status === 'signed-in' ? 'signed-in' : 'signed-out'
+  return { event: 'account.changed', payload: { account, reason }, wait: 2500 }
+}
 // The card keeps its own choices across a reload (the open recording, the kind of cut, Show all), so each state starts
 // from the newest recording, Clean and the short list.
 const RESET = [
@@ -200,14 +217,58 @@ const RESET = [
   { click: { name: 'Building a Rust CLI', role: 'button' }, opt: true, wait: 500 },
   { click: { name: 'Clean', role: 'radio-button' }, opt: true, wait: 500 }
 ]
-const answer = (overrides) => [{ mitm: overrides, wait: 100 }, RELOAD, ...RESET]
-const CLEAR = [{ mitmClear: true, wait: 100 }, RELOAD]
+const answer = (overrides) => [{ mitm: overrides, wait: 100 }, reload(overrides), ...RESET]
+const CLEAR = [{ mitmClear: true, wait: 100 }, reload(null)]
 const CANCEL = [
   { click: { name: 'Not now', role: 'button' }, opt: true, wait: 400 },
   { click: { name: 'Cancel', role: 'button' }, opt: true, wait: 400 },
   { key: 'Escape', wait: 300 }
 ]
 const REVIEW = { click: { name: 'Review', role: 'button' }, wait: 2500 }
+// P1247: the newest seeded take stands in for rec-1 (its id, and its file where the fakes name rec-1's), so the review's
+// player opens a real recording. Every exact 'rec-1' and rec-1 path in the fake answers is swapped; nothing else is.
+const swapped = (value, swaps) =>
+  typeof value === 'string'
+    ? (swaps.get(value) ?? value)
+    : Array.isArray(value)
+      ? value.map((item) => swapped(item, swaps))
+      : value && typeof value === 'object'
+        ? Object.fromEntries(
+            Object.entries(value).map(([key, item]) => [key, swapped(item, swaps)])
+          )
+        : value
+const REAL_TAKE = {
+  run: async ({ mitm, sleep, profileDir }) => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(join(profileDir, 'videorc.sqlite3'), { readOnly: true })
+    let take
+    try {
+      take = db
+        .prepare(
+          "SELECT id, mp4_path AS path FROM sessions WHERE status = 'completed' AND mp4_path <> '' ORDER BY started_at DESC LIMIT 1"
+        )
+        .get()
+    } finally {
+      db.close()
+    }
+    if (!take?.path || !existsSync(take.path))
+      throw new Error(
+        'No seeded take with a file in the proof profile: the review has nothing to play.'
+      )
+    const swaps = new Map([
+      ['rec-1', take.id],
+      ['C:/nonexistent/rec-1.mp4', take.path]
+    ])
+    const overrides = swapped(base(), swaps)
+    const { event, payload, wait } = reload(overrides)
+    await mitm.set(overrides)
+    await mitm.push(event, payload)
+    await sleep(wait)
+  }
+}
+const realReview = () => [REAL_TAKE, ...RESET, REVIEW]
+// The player has opened the take: its Play button takes a press.
+const PLAYER_READY = { check: { enabled: ['Play'], timeoutMs: 15_000 } }
 // A drag from the second "we" to "tiny" selects four words for Cut selection.
 const SELECT_WORDS = { drag: { from: { name: 'we', index: 1 }, to: { name: 'tiny' } }, wait: 600 }
 // Out of the review; an unsaved draft asks first and keeps editing, then the change is left unsaved in the draft.
@@ -322,11 +383,43 @@ export const SCENARIOS = [
     [...answer(base()), REVIEW, SELECT_WORDS, { key: 'Backspace', wait: 700 }],
     LEAVE_REVIEW
   ),
-  // P1247: from the review's body, ↓ selects the first cut and Enter keeps it (the draft changes: Undo comes on). Space
-  // (play) is never pressed, and ← → seek a player with nothing to play.
+  // P1247: from the review's body, ↓ selects the first cut and Enter keeps it (the draft changes: Undo comes on).
   scenario(
     'cc-review-step-enter',
     [...answer(base()), REVIEW, { key: 'ArrowDown', wait: 500 }, { key: 'Enter', wait: 700 }],
+    LEAVE_REVIEW
+  ),
+  // P1247: on a real take, Space plays (the player's button reads Pause) and Space again pauses (Play).
+  scenario(
+    'cc-review-play-key',
+    [
+      ...realReview(),
+      PLAYER_READY,
+      // Muted first, and proved muted, so Space plays nothing a person hears.
+      { click: { name: 'Mute', role: 'button' }, opt: true, wait: 400 },
+      { check: { has: ['Unmute'], lacks: ['Mute'], timeoutMs: 3000 } },
+      // The press on Mute took the keys; a click on the first word ("So", 0:00) gives them back to the review.
+      { click: { name: 'So' }, wait: 500 },
+      { key: 'Space', wait: 0 },
+      { check: { has: ['Pause'], timeoutMs: 5000 }, wait: 0 },
+      { key: 'Space', wait: 0 },
+      { check: { has: ['Play'], lacks: ['Pause'], timeoutMs: 5000 } }
+    ],
+    LEAVE_REVIEW
+  ),
+  // P1247: on a real take, → → seek 5 s each (0:10) and ← seeks back (0:05). A seek may land a frame early.
+  scenario(
+    'cc-review-seek-keys',
+    [
+      ...realReview(),
+      PLAYER_READY,
+      { key: 'ArrowRight', wait: 0 },
+      { check: { has: [/^0:0[45]$/], timeoutMs: 5000 }, wait: 0 },
+      { key: 'ArrowRight', wait: 0 },
+      { check: { has: [/^0:(09|10)$/], timeoutMs: 5000 }, wait: 0 },
+      { key: 'ArrowLeft', wait: 0 },
+      { check: { has: [/^0:0[45]$/], lacks: [/^0:(09|10)$/], timeoutMs: 5000 } }
+    ],
     LEAVE_REVIEW
   ),
   // P1252: a failed cut's review offers Retry.
@@ -492,6 +585,19 @@ export const ROWS = [
     ['cc-review-step-enter'],
     '^Undo$',
     'button'
+  ),
+  control(
+    'P1247',
+    'Space plays (Pause showed), Space again pauses',
+    ['cc-review-play-key'],
+    '^Play$',
+    'button'
+  ),
+  text(
+    'P1247',
+    '→ → then ← seek ±5 s (the playhead reads 0:05)',
+    ['cc-review-seek-keys'],
+    '^0:0[45]$'
   ),
   control('P1245', '"Undo"', ['cc-review-edited'], '^Undo$', 'button'),
   control('P1245', '"Redo"', ['cc-review-undone'], '^Redo$', 'button'),
