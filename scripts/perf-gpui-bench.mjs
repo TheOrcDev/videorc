@@ -1016,6 +1016,10 @@ function summarizeAll(results) {
       pick(q, (r) => r.live?.window?.cpu.byRolePct.app),
       2
     ),
+    liveRedrawsPerSecond: summarize(
+      pick(q, (r) => r.live?.window?.redrawsPerSecond),
+      2
+    ),
     pageSwitchMs: summarize(pageAll),
     frameBuildMedianMs: summarize(frameMedian, 2),
     frameBuildP95Ms: summarize(frameP95, 2),
