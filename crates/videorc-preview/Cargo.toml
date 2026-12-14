@@ -18,6 +18,10 @@ videorc-protocol = { workspace = true }
 # Only for `wgpu::TextureFormat`, which the import crate's API speaks.
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "metal"] }
 
+[dev-dependencies]
+# Paused clocks for the watchdog's tick-by-tick tests.
+tokio = { version = "1.48", features = ["test-util"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Plan 220 S4.2c: the Linux presenter (`linux.rs`): a `wl_subsurface` fed by
 # a `wl_shm` pool over the ring on winit's own display (the spike's route,
