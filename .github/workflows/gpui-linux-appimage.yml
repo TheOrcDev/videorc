@@ -4,6 +4,13 @@ name: GPUI Linux AppImage
 # as Electron's is (a build on a newer distro needs a newer glibc than
 # Ubuntu 24.04 has), read back by `check:gpui-packaged-app`, and kept as a
 # short-lived workflow artifact. Unsigned; nothing is published.
+#
+# Test/layout build only (plan 262 B6 / Q8): this workflow accepts dispatches
+# from any branch without a protected-main gate or release environment, so it
+# deliberately carries NO `VIDEORC_BUNDLED_*` OAuth secrets and is NOT a
+# shippable release (its artifact fails `check:gpui-packaged-app --release`).
+# Shippable Linux GPUI candidates with bundled platform sign-ins are built by
+# `.github/workflows/release-linux-alpha.yml` (`app=gpui`) from protected main.
 on:
   workflow_dispatch:
 
@@ -87,16 +94,23 @@ jobs:
         # webrtc-sys (LiveKit libwebrtc, the room host since #1838) refuses a
         # clang older than 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101).
         # ubuntu-24.04 ships clang 18, and this job stays on 24.04 for the
-        # glibc 2.39 floor, so clang 21 comes from apt.llvm.org. The signing
-        # key is checked against its published fingerprint before apt trusts
-        # it, and only clang-21 is installed from that source.
+        # glibc 2.39 floor, so clang 21 comes from apt.llvm.org. Import into a
+        # throwaway keyring, verify the published fingerprint, and export ONLY
+        # that fingerprint so no extra key in the bundle is trusted by apt.
         run: |
           set -euo pipefail
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/apt.llvm.org.asc"
-          fingerprint="$(gpg --show-keys --with-colons "$RUNNER_TEMP/apt.llvm.org.asc" | awk -F: '/^fpr:/ { print $10; exit }')"
-          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-          sudo install -D -m 0644 "$RUNNER_TEMP/apt.llvm.org.asc" /etc/apt/keyrings/apt.llvm.org.asc
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+          expected_fpr="6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          gnupg_home="$(mktemp -d "$RUNNER_TEMP/llvm-gpg.XXXXXX")"
+          chmod 700 "$gnupg_home"
+          trap 'rm -rf "$gnupg_home"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$gnupg_home/apt.llvm.org.asc"
+          GNUPGHOME="$gnupg_home" gpg --batch --import "$gnupg_home/apt.llvm.org.asc"
+          actual_fpr="$(GNUPGHOME="$gnupg_home" gpg --batch --with-colons --fingerprint "$expected_fpr" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test "$actual_fpr" = "$expected_fpr"
+          GNUPGHOME="$gnupg_home" gpg --batch --export "$expected_fpr" > "$gnupg_home/apt.llvm.org.gpg"
+          test -s "$gnupg_home/apt.llvm.org.gpg"
+          sudo install -D -m 0644 "$gnupg_home/apt.llvm.org.gpg" /etc/apt/keyrings/apt.llvm.org.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-21
@@ -115,7 +129,9 @@ jobs:
 
       - name: Build release app, backend and MCP bridge
         # Separate invocations, as gpui-compile.yml (no feature unification
-        # between the backend's tokio stack and GPUI's async-io).
+        # between the backend's tokio stack and GPUI's async-io). Intentionally
+        # omits VIDEORC_BUNDLED_* OAuth secrets: use release-linux-alpha.yml
+        # (app=gpui) from protected main for shippable builds with sign-ins.
         run: |
           cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp
           cargo build --locked --release -p videorc-app --bin Videorc

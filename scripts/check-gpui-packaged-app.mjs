@@ -53,7 +53,7 @@ import {
   restrictedCameraEntitlementKeys
 } from './lib/camera-extension-identifiers.mjs'
 import { bridgeHandoffProblems } from './lib/gpui-bridge-version.mjs'
-import { APP_NAME, EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
+import { APP_NAME, BACKEND, EXECUTABLE } from './lib/gpui-macos-bundle.mjs'
 import {
   GPUI_APP_ENTITLEMENTS_PATH,
   GPUI_INHERIT_ENTITLEMENTS_PATH,
@@ -70,6 +70,7 @@ import {
   signatureProblems
 } from './lib/gpui-macos-package.mjs'
 import { findEmbeddedProfiles } from './lib/macos-release-artifact-validation.mjs'
+import { inspectBundledOauthBinary, stripBundledOauthEnv } from './lib/release-bundled-oauth.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -96,7 +97,11 @@ function parseArgs(argv) {
 }
 
 function read(command, args) {
-  const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const result = spawnSync(command, args, {
+    encoding: 'utf8',
+    env: stripBundledOauthEnv(process.env),
+    maxBuffer: 64 * 1024 * 1024
+  })
   return {
     status: result.status ?? 1,
     text: `${result.stdout ?? ''}\n${result.stderr ?? ''}`,
@@ -107,6 +112,11 @@ function read(command, args) {
 const plistKeys = (file) => entitlementKeysFromPlistXml(readFileSync(file, 'utf8'))
 
 function check(appPath, options) {
+  const baseLayout = gpuiLayoutProblems(appPath, {
+    exists: existsSync,
+    lstat: lstatSync,
+    readlink: readlinkSync
+  })
   const problems = [
     ...gpuiLayoutProblems(appPath, {
       exists: existsSync,
@@ -115,7 +125,7 @@ function check(appPath, options) {
       release: options.release
     })
   ]
-  if (problems.length > 0) return { problems, report: { app: appPath } }
+  if (baseLayout.length > 0) return { problems, report: { app: appPath } }
 
   const info = JSON.parse(
     read('/usr/bin/plutil', [
@@ -266,6 +276,19 @@ function check(appPath, options) {
     ]).stdout.trim() !== '0'
   problems.push(...runtimeShaderProblems({ carriesShaderSource, release: options.release }))
 
+  let bundledOauth = null
+  if (options.release) {
+    const backendPath = path.join(appPath, 'Contents/MacOS', BACKEND)
+    const oauth = inspectBundledOauthBinary({
+      binary: existsSync(backendPath) ? readFileSync(backendPath) : null,
+      binaryLabel: `Contents/MacOS/${BACKEND}`,
+      env: process.env
+    })
+    problems.push(...oauth.problems)
+    bundledOauth = oauth.summary
+  }
+
+  const executableSigned = signed.filter((entry) => entry.role !== 'library')
   return {
     problems,
     report: {
@@ -279,10 +302,12 @@ function check(appPath, options) {
             ? 'ad hoc'
             : signed[0].signature.authority,
       teamId: signed[0]?.signature.teamId ?? null,
-      hardenedRuntime: signed.length > 0 && signed.every((entry) => entry.signature.runtime),
+      hardenedRuntime:
+        executableSigned.length > 0 && executableSigned.every((entry) => entry.signature.runtime),
       codeObjects: targets.map((target) => target.label),
       cameraExtension: describeCameraExtensionLayout(layout, appSignature, identifiers),
-      build: carriesShaderSource ? 'development (runtime_shaders)' : 'precompiled shaders'
+      build: carriesShaderSource ? 'development (runtime_shaders)' : 'precompiled shaders',
+      ...(bundledOauth ? { bundledOauth } : {})
     }
   }
 }

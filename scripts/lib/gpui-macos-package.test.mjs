@@ -24,6 +24,8 @@ import { symlinkSkipReason } from './test-symlink-support.mjs'
 import {
   GPUI_APP_ENTITLEMENTS_PATH,
   GPUI_INHERIT_ENTITLEMENTS_PATH,
+  LIBSRT_LIBRARY,
+  RELEASE_REQUIRED_FILES,
   dmgCreateArgs,
   dmgFileName,
   entitlementProblems,
@@ -105,6 +107,11 @@ describe('the GPUI macOS package', () => {
       inApp('Contents', 'MacOS', 'videorc-backend'),
       inApp('Contents', 'Resources', 'background-assets', 'bundled')
     ]
+    const releaseToolFiles = [
+      inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffmpeg'),
+      inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffprobe'),
+      inApp('Contents', 'Resources', 'libsrt', 'lib', 'libsrt.dylib')
+    ]
     const macosBridge = inApp('Contents', 'MacOS', 'videorc-mcp')
     const compatBridge = inApp('Contents', 'Resources', 'videorc-mcp')
     const symlinkStat = { isSymbolicLink: () => true }
@@ -120,9 +127,10 @@ describe('the GPUI macOS package', () => {
       }),
       []
     )
-    // Release bundle without videorc-mcp: refused.
+    // Release bundle without videorc-mcp (other release tools present): refused once (no duplicate).
+    const releaseWithoutBridge = new Set([...baseFiles, ...releaseToolFiles])
     const missingReleaseBridge = gpuiLayoutProblems(app, {
-      exists: (file) => baseOnly.has(file),
+      exists: (file) => releaseWithoutBridge.has(file),
       lstat: () => null,
       readlink: () => null,
       release: true
@@ -140,18 +148,26 @@ describe('the GPUI macOS package', () => {
     assert.match(dangling[0], /dangling link or stray file/)
 
     // Bundle with videorc-mcp and valid relative symlink: passes local and release.
-    const withBridge = new Set([...baseFiles, macosBridge, compatBridge])
-    for (const release of [false, true]) {
-      assert.deepEqual(
-        gpuiLayoutProblems(app, {
-          exists: (file) => withBridge.has(file),
-          lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
-          readlink: (file) => (file === compatBridge ? '../MacOS/videorc-mcp' : null),
-          release
-        }),
-        []
-      )
-    }
+    const withBridgeLocal = new Set([...baseFiles, macosBridge, compatBridge])
+    assert.deepEqual(
+      gpuiLayoutProblems(app, {
+        exists: (file) => withBridgeLocal.has(file),
+        lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
+        readlink: (file) => (file === compatBridge ? '../MacOS/videorc-mcp' : null),
+        release: false
+      }),
+      []
+    )
+    const withBridgeRelease = new Set([...withBridgeLocal, ...releaseToolFiles])
+    assert.deepEqual(
+      gpuiLayoutProblems(app, {
+        exists: (file) => withBridgeRelease.has(file),
+        lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
+        readlink: (file) => (file === compatBridge ? '../MacOS/videorc-mcp' : null),
+        release: true
+      }),
+      []
+    )
 
     // Bundle with videorc-mcp but missing Resources/videorc-mcp: refused (with or without lstat).
     const withMacosOnly = new Set([...baseFiles, macosBridge])
@@ -171,7 +187,7 @@ describe('the GPUI macOS package', () => {
     // Regular file instead of a relative symlink at Resources/videorc-mcp: refused.
     assert.match(
       gpuiLayoutProblems(app, {
-        exists: (file) => withBridge.has(file),
+        exists: (file) => withBridgeLocal.has(file),
         lstat: () => fileStat,
         readlink: () => null
       })[0],
@@ -181,7 +197,7 @@ describe('the GPUI macOS package', () => {
     // Wrong symlink target (e.g. absolute path): refused.
     assert.match(
       gpuiLayoutProblems(app, {
-        exists: (file) => withBridge.has(file),
+        exists: (file) => withBridgeLocal.has(file),
         lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
         readlink: () => '/Applications/Videorc.app/Contents/MacOS/videorc-mcp'
       })[0],
@@ -213,11 +229,20 @@ describe('the GPUI macOS package', () => {
           gpuiLayoutProblems(fakeApp, {
             exists: existsSync,
             lstat: lstatSync,
-            readlink: readlinkSync,
-            release: true
+            readlink: readlinkSync
           }),
           []
         )
+        // Under --release, the bridge and its symlink pass; only the unseeded FFmpeg/libsrt tools are flagged.
+        const releaseProblems = gpuiLayoutProblems(fakeApp, {
+          exists: existsSync,
+          lstat: lstatSync,
+          readlink: readlinkSync,
+          release: true
+        })
+        assert.equal(releaseProblems.length, RELEASE_REQUIRED_FILES.length)
+        assert.ok(releaseProblems.every((line) => !line.includes('videorc-mcp')))
+
         const walked = collectNestedCodePaths(fakeApp)
         assert.deepEqual(walked, [])
         const nested = gpuiNestedCodePaths({
@@ -232,6 +257,125 @@ describe('the GPUI macOS package', () => {
     }
   )
 
+  it('requires videorc-mcp, ffmpeg, ffprobe and libsrt under --release (plan 262 B6)', () => {
+    const baseFiles = [
+      inApp('Contents', 'Info.plist'),
+      inApp('Contents', 'MacOS', 'Videorc'),
+      inApp('Contents', 'MacOS', 'videorc-backend'),
+      inApp('Contents', 'Resources', 'background-assets', 'bundled')
+    ]
+    const macosBridge = inApp('Contents', 'MacOS', 'videorc-mcp')
+    const compatBridge = inApp('Contents', 'Resources', 'videorc-mcp')
+    const releaseToolFiles = [
+      inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffmpeg'),
+      inApp('Contents', 'Resources', 'ffmpeg', 'bin', 'ffprobe'),
+      inApp('Contents', 'Resources', 'libsrt', 'lib', 'libsrt.dylib')
+    ]
+    const symlinkStat = { isSymbolicLink: () => true }
+    const fileStat = { isSymbolicLink: () => false }
+    assert.equal(RELEASE_REQUIRED_FILES.length, 3)
+
+    // Local dev check still allows ffmpeg, ffprobe, libsrt and videorc-mcp to be absent.
+    assert.deepEqual(
+      gpuiLayoutProblems(app, {
+        exists: (file) => baseFiles.includes(file),
+        lstat: () => null,
+        readlink: () => null,
+        release: false
+      }),
+      []
+    )
+    // Under --release, every missing release binary is reported exactly once.
+    const allPresent = new Set([...baseFiles, macosBridge, compatBridge, ...releaseToolFiles])
+    assert.deepEqual(
+      gpuiLayoutProblems(app, {
+        exists: (file) => allPresent.has(file),
+        lstat: (file) => (file === compatBridge ? symlinkStat : fileStat),
+        readlink: (file) => (file === compatBridge ? '../MacOS/videorc-mcp' : null),
+        release: true
+      }),
+      []
+    )
+    for (const missingFile of [macosBridge, ...releaseToolFiles]) {
+      const drop = missingFile === macosBridge ? [macosBridge, compatBridge] : [missingFile]
+      const present = new Set([...allPresent].filter((file) => !drop.includes(file)))
+      const problems = gpuiLayoutProblems(app, {
+        exists: (file) => present.has(file),
+        lstat: (file) =>
+          present.has(file) ? (file === compatBridge ? symlinkStat : fileStat) : null,
+        readlink: (file) =>
+          present.has(file) && file === compatBridge ? '../MacOS/videorc-mcp' : null,
+        release: true
+      })
+      assert.equal(
+        problems.length,
+        1,
+        `expected missing ${missingFile}, got: ${problems.join('; ')}`
+      )
+      assert.ok(problems[0].includes(path.basename(missingFile)), problems[0])
+    }
+
+    // libsrt.dylib is included as a library code target when present, verified
+    // for signing/team without demanding executable-only runtime or entitlements.
+    const targets = gpuiCodeTargets(app, { exists: (file) => allPresent.has(file) })
+    assert.deepEqual(
+      targets.find((target) => target.label === `Contents/Resources/${LIBSRT_LIBRARY}`),
+      {
+        label: `Contents/Resources/${LIBSRT_LIBRARY}`,
+        path: inApp('Contents', 'Resources', 'libsrt', 'lib', 'libsrt.dylib'),
+        role: 'library'
+      }
+    )
+    const devId = {
+      signed: true,
+      adhoc: false,
+      runtime: true,
+      authority: 'Developer ID Application: X (C2PA37RB58)',
+      teamId: 'C2PA37RB58'
+    }
+    assert.deepEqual(
+      signatureProblems({
+        signatures: [
+          { label: 'app', role: 'app', signature: devId },
+          { label: 'libsrt', role: 'library', signature: { ...devId, runtime: false } }
+        ],
+        verifyOk: true
+      }),
+      []
+    )
+    assert.equal(
+      releaseSignatureProblems({
+        signatures: [
+          { label: 'libsrt', role: 'library', signature: { ...devId, teamId: 'OTHER00000' } }
+        ],
+        expectedTeamId: 'C2PA37RB58'
+      }).length,
+      1
+    )
+    assert.deepEqual(
+      entitlementProblems({
+        entries: [
+          { label: 'libsrt', role: 'library', keys: [] },
+          { label: 'libsrt2', role: 'library', keys: BASE }
+        ],
+        appKeys: BASE,
+        inheritKeys: BASE,
+        restrictedKeys: RESTRICTED,
+        profileEmbedded: false
+      }),
+      []
+    )
+    assert.equal(
+      entitlementProblems({
+        entries: [{ label: 'libsrt', role: 'library', keys: [RESTRICTED[0]] }],
+        appKeys: BASE,
+        inheritKeys: BASE,
+        restrictedKeys: RESTRICTED,
+        profileEmbedded: false
+      }).length,
+      2
+    )
+  })
   it("signs with Electron's entitlements less V8's JIT keys, the app and every helper", () => {
     for (const [gpui, electron] of [
       [GPUI_APP_ENTITLEMENTS_PATH, BASE_APP_ENTITLEMENTS_PATH],
@@ -383,6 +527,8 @@ describe('the GPUI macOS package', () => {
     for (const step of steps.filter((step) => step.includes('-p videorc-backend'))) {
       assert.ok(!step.includes('--no-default-features'), step)
     }
+    assert.ok(steps.includes('pnpm ffmpeg:build:macos'))
+    assert.ok(steps.includes('pnpm libsrt:build:macos'))
     assert.ok(steps.includes('pnpm build:camera-extension'))
   })
 

@@ -48,6 +48,7 @@ describe('Linux alpha release manifest', () => {
       {
         acceptanceRecordUrl: null,
         acceptanceStatus: 'pending',
+        app: 'electron',
         architecture: 'x64',
         bundleVersion: '0.10.0',
         channel: 'alpha',
@@ -67,6 +68,36 @@ describe('Linux alpha release manifest', () => {
         sourceCommit,
         stage: 'candidate'
       }
+    )
+  })
+
+  it('records app=gpui in release.json and rejects invalid apps', () => {
+    const manifest = buildLinuxAlphaReleaseManifest({
+      app: 'gpui',
+      artifactPath: '/tmp/Videorc-0.10.0-linux-x64.AppImage',
+      env: {},
+      packageVersion: '0.10.0',
+      sha256,
+      sizeBytes: 180_000_000,
+      sourceCommit
+    })
+    assert.equal(manifest.app, 'gpui')
+    assert.throws(
+      () =>
+        buildLinuxAlphaReleaseManifest({
+          app: 'tauri',
+          artifactPath: '/tmp/Videorc-0.10.0-linux-x64.AppImage',
+          env: {},
+          packageVersion: '0.10.0',
+          sha256,
+          sizeBytes: 180_000_000,
+          sourceCommit
+        }),
+      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-app'
+    )
+    assert.throws(
+      () => assertLinuxAlphaReleaseManifest({ ...manifest, app: 'unknown' }),
+      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-app'
     )
   })
 
@@ -225,7 +256,9 @@ describe('Linux AppImage and updater names', () => {
     assert.ok(steps.includes('Build unsigned Linux AppImage'))
     assert.ok(steps.includes('Validate AppImage, sha256, feed, and bundled LGPL FFmpeg'))
     assert.ok(steps.includes('Store immutable private Linux Alpha candidate'))
-    const clippy = workflow.jobs.candidate.steps.find((step) => step.name === 'Run Linux clippy gate')
+    const clippy = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Run Linux clippy gate'
+    )
     const unit = workflow.jobs.candidate.steps.find((step) => step.name === 'Run Linux unit gate')
     assert.equal(clippy.if, "${{ steps.reuse.outputs.reused != 'true' }}")
     assert.equal(unit.if, "${{ steps.reuse.outputs.reused != 'true' }}")
@@ -240,6 +273,54 @@ describe('Linux AppImage and updater names', () => {
     assert.match(unit.run, /143/)
     assert.doesNotMatch(clippy.run, /pnpm test:scripts/)
     assert.doesNotMatch(unit.run, /pnpm test:scripts/)
+
+    // Plan 262 B6 (Q8): app input is required with no default so routine
+    // `-f release_id=...` dispatches never silently switch apps.
+    assert.deepEqual(workflow.on.workflow_dispatch.inputs.app.options, ['electron', 'gpui'])
+    assert.equal(workflow.on.workflow_dispatch.inputs.app.required, true)
+    assert.equal(workflow.on.workflow_dispatch.inputs.app.default, undefined)
+    assert.ok(steps.includes('Free runner disk space'))
+    assert.ok(steps.includes('Install GPUI Linux packaging dependencies'))
+    assert.ok(steps.includes('Install clang 21 for libwebrtc'))
+    assert.ok(steps.includes('Build unsigned GPUI Linux AppImage'))
+    const verifySource = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Verify current protected-main source'
+    )
+    const clangStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Install clang 21 for libwebrtc'
+    )
+    const gpuiBuild = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Build unsigned GPUI Linux AppImage'
+    )
+    const electronBuild = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Build unsigned Linux AppImage'
+    )
+    const validateStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Validate AppImage, sha256, feed, and bundled LGPL FFmpeg'
+    )
+    const uploadStep = workflow.jobs.candidate.steps.find(
+      (step) => step.name === 'Store immutable private Linux Alpha candidate'
+    )
+    assert.match(verifySource.run, /inputs\.app must be explicitly set to electron or gpui/)
+    assert.match(clangStep.run, /gpg --batch --export "\$expected_fpr"/)
+    assert.match(clangStep.run, /\/etc\/apt\/keyrings\/apt\.llvm\.org\.gpg/)
+    assert.equal(gpuiBuild.if, "${{ inputs.app == 'gpui' }}")
+    assert.equal(electronBuild.if, "${{ inputs.app == 'electron' }}")
+    assert.equal(gpuiBuild.env.CARGO_BUILD_JOBS, '1')
+    assert.match(
+      gpuiBuild.run,
+      /cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp/
+    )
+    assert.match(gpuiBuild.run, /cargo build --locked --release -p videorc-app --bin Videorc/)
+    assert.match(gpuiBuild.run, /pnpm package:gpui:linux -- --appimage/)
+    assert.match(validateStep.run, /pnpm release:validate:linux -- --app/)
+    assert.match(validateStep.run, /pnpm check:gpui-packaged-app --/)
+    assert.match(validateStep.run, /--release/)
+    assert.match(uploadStep.env.VIDEORC_RELEASE_DIR, /target\/gpui-package\/linux/)
+    assert.match(
+      uploadStep.env.VIDEORC_LINUX_FFMPEG_LICENSE_PATH,
+      /target\/gpui-package\/linux\/Videorc\/resources\/ffmpeg\/LICENSE\.txt/
+    )
   })
 
   it('rejects object keys that would mutate another platform lane', () => {

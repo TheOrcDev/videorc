@@ -12,6 +12,18 @@ const RELEASE_ID = /^(\d+\.\d+\.\d+)-alpha\.(\d+)$/
 
 export const LINUX_ALPHA_PUBLIC_PREFIX = 'releases/linux-alpha'
 export const LINUX_ALPHA_UPDATE_FEED_NAME = 'latest-linux.yml'
+export const LINUX_ALPHA_APPS = Object.freeze(['electron', 'gpui'])
+
+export function normalizeLinuxAlphaApp(value, { defaultApp = 'electron' } = {}) {
+  const normalized = nonEmpty(value)?.toLowerCase() ?? defaultApp
+  if (!LINUX_ALPHA_APPS.includes(normalized)) {
+    throw new LinuxAlphaReleaseError(
+      'invalid-app',
+      `Linux Alpha app must be electron or gpui, got ${JSON.stringify(value)}.`
+    )
+  }
+  return normalized
+}
 
 export function linuxAlphaAppImageFilename(bundleVersion) {
   return `Videorc-${bundleVersion}-linux-x64.AppImage`
@@ -112,6 +124,7 @@ export function formatSha256File({ sha256, filename }) {
 }
 
 export function buildLinuxAlphaReleaseManifest({
+  app,
   artifactPath,
   packageVersion,
   sha256,
@@ -120,6 +133,7 @@ export function buildLinuxAlphaReleaseManifest({
   releasedAt = new Date().toISOString(),
   env = process.env
 }) {
+  const resolvedApp = normalizeLinuxAlphaApp(app ?? env.VIDEORC_LINUX_RELEASE_APP)
   const filename = assertLinuxAppImageFilename(artifactPath)
   const releaseId = nonEmpty(env.VIDEORC_RELEASE_ID) ?? `${packageVersion}-alpha.1`
   const parsed = parseLinuxAlphaReleaseId(releaseId)
@@ -136,6 +150,7 @@ export function buildLinuxAlphaReleaseManifest({
 
   const manifest = {
     product: 'Videorc',
+    app: resolvedApp,
     channel: 'alpha',
     releaseId,
     displayVersion,
@@ -167,6 +182,10 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
   const releaseId = requireString(manifest, 'releaseId')
   const filename = assertLinuxAppImageFilename(requireString(manifest, 'filename'))
   const parsed = parseLinuxAlphaReleaseId(releaseId)
+
+  if (manifest?.app !== undefined) {
+    normalizeLinuxAlphaApp(manifest.app)
+  }
 
   for (const [field, expected] of [
     ['product', 'Videorc'],

@@ -43,3 +43,88 @@ export function releaseBundledOauthChecks(env = process.env) {
     }
   })
 }
+
+/**
+ * Verifies every required release OAuth credential is present in `env` (not
+ * empty or template text) and compiled into `videorc-backend` (`option_env!` in
+ * `oauth.rs` / `x_live.rs`). Reports presence and byte length only; never
+ * prints or returns any credential value.
+ */
+export function inspectBundledOauthBinary({
+  binary,
+  binaryLabel = 'videorc-backend',
+  env = process.env
+}) {
+  const buffer =
+    binary === null || binary === undefined
+      ? null
+      : Buffer.isBuffer(binary)
+        ? binary
+        : binary instanceof Uint8Array
+          ? Buffer.from(binary)
+          : Buffer.from(String(binary), 'utf8')
+  const problems = []
+  const summary = {}
+  let reportedMissingBinary = false
+
+  for (const name of RELEASE_BUNDLED_OAUTH_ENV) {
+    const value = typeof env[name] === 'string' ? env[name].trim() : ''
+    const envLength = Buffer.byteLength(value, 'utf8')
+    const placeholder = isPlaceholderCredential(value)
+    if (value.length === 0) {
+      summary[name] = { envPresent: false, envLength: 0, compiledIn: false }
+      problems.push(
+        `${name} is missing from the release environment (required to verify ${binaryLabel} carries bundled sign-in credentials).`
+      )
+      continue
+    }
+    if (placeholder) {
+      summary[name] = {
+        envPresent: false,
+        envLength,
+        placeholder: true,
+        compiledIn: false
+      }
+      problems.push(`${name} in the release environment is template text, not a real credential.`)
+      continue
+    }
+    if (!buffer) {
+      summary[name] = { envPresent: true, envLength, compiledIn: false }
+      if (!reportedMissingBinary) {
+        problems.push(
+          `${binaryLabel} could not be read to verify compiled-in bundled sign-in credentials.`
+        )
+        reportedMissingBinary = true
+      }
+      continue
+    }
+    const compiledIn = buffer.includes(Buffer.from(value, 'utf8'))
+    summary[name] = { envPresent: true, envLength, compiledIn }
+    if (!compiledIn) {
+      problems.push(`${binaryLabel} does not contain compiled-in ${name} (${envLength} bytes).`)
+    }
+  }
+
+  return { ok: problems.length === 0, problems, summary }
+}
+
+export function bundledOauthBinaryProblems(args) {
+  return inspectBundledOauthBinary(args).problems
+}
+
+const BUNDLED_OAUTH_ENV_SET = new Set([...RELEASE_BUNDLED_OAUTH_ENV, 'VIDEORC_BUNDLED_X_CLIENT_ID'])
+
+/**
+ * Returns a copy of `env` without any bundled OAuth credential variables so
+ * helper child processes (AppImage extraction runtime, ffmpeg probes, signing
+ * tools) never inherit release OAuth secrets.
+ */
+export function stripBundledOauthEnv(env = process.env) {
+  const sanitized = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (!BUNDLED_OAUTH_ENV_SET.has(key)) {
+      sanitized[key] = value
+    }
+  }
+  return sanitized
+}

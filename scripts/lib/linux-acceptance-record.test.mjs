@@ -317,6 +317,27 @@ describe('Linux Alpha owner waiver', () => {
     assert.ok(assertLinuxAcceptanceRecord(older, alphaExpectations))
   })
 
+  it('accepts a GPUI Alpha owner waiver with app=gpui identity and prefix, and rejects cross-app mismatches', () => {
+    const gpuiExpectations = { ...alphaExpectations, app: 'gpui' }
+    const gpuiWaiver = validAlphaWaiver({
+      app: 'gpui',
+      candidateIdentity: linuxCandidateIdentity({
+        app: 'gpui',
+        appImageSha256,
+        releaseId: alphaReleaseId,
+        sourceCommit
+      }),
+      candidateStoragePrefix: linuxCandidatePrefix({
+        app: 'gpui',
+        releaseId: alphaReleaseId,
+        sourceCommit
+      })
+    })
+    assert.ok(assertLinuxAcceptanceRecord(gpuiWaiver, gpuiExpectations))
+    rejects(gpuiWaiver, alphaExpectations, 'acceptance-app-mismatch')
+    rejects(validAlphaWaiver(), gpuiExpectations, 'acceptance-candidateIdentity-mismatch')
+  })
+
   it('may not claim the physical test it replaces, a gate, or an unknown basis', () => {
     rejects(validAlphaWaiver({ physicalAcceptance: { performed: true } }), alphaExpectations)
     rejects(
