@@ -20,7 +20,8 @@
   while Videorc's main window is open** (no keep-on after closing, so no menu
   bar icon).
 - **Reviewed** 2026-12-14 by Neon (second read, PR #3111 comment
-  `7715525482`, at `743e784ca`). Every finding was checked against the code;
+  `7715525482`, at `743e784ca`) and re-checked (comment `7715817931`, at
+  `a6393b030`, five small fixes). Every finding was checked against the code;
   what changed and what was rejected is under
   [Review (Neon, 2026-12-14)](#review-neon-2026-12-14).
 - **State:** planned, not started. No "ring light" exists in the code on
@@ -138,7 +139,11 @@ place at the **start of a stage foot row** that always renders under the
 stage: the Ring light control at the start, then whatever `dock_row` (or
 `stage_buttons`) renders, pushed to the end. With the closed card, or with
 the Show stage, the foot row holds the Ring light control alone. This keeps
-the control in one place in every Preview state.
+the control in one place in every Preview state. With the Show stage the
+stage column drops its gutter (`.when(!preview_replaced, |column|
+column.p(px(size::GUTTER)))`, `studio/mod.rs:1232`), so in that state the
+foot row carries its own horizontal and bottom `size::GUTTER` padding and
+never sits flush against the pane edge.
 
 The control is two kit parts side by side:
 
@@ -151,7 +156,15 @@ The control is two kit parts side by side:
    "Ring light settings", which opens the **popover** (kit `Popover`, the
    controlled recipe of the camera Background popover,
    `apps/videorc/src/screens/studio/quick_settings.rs:586-611`), 320 px,
-   anchored above the button so the Preview stays in view:
+   **opening below the button** (`Anchor::TopLeft`, the kit's default,
+   `crates/videorc-kit/src/popover.rs:52`, as the Stream Manager's stats
+   card does, `apps/videorc/src/screens/stream_manager/stats.rs:505`), so
+   the Preview above stays in view while dragging. Opening above
+   (`Anchor::BottomLeft`, the status bar bell's way) would cover the Preview.
+   GPUI's `anchored` flips above only when there is no room below
+   (`AnchoredFitMode::SwitchAnchor`, its default,
+   `patches/gpui-pre/src/elements/anchored.rs:43`, `:232`); R4 confirms the
+   `gpui_base` popover keeps that default. It holds:
    - header: "Ring light" and the same on/off `Switch`;
    - **Screen**: a `Select` of monitors by name; under it, "Your camera is on
      this screen." for the camera's screen;
@@ -308,10 +321,31 @@ The ring light needs app-side objc2 code on macOS anyway, so it is a native
 | Displays                        | `NSApplicationDidChangeScreenParametersNotification`, observed by the presenter itself, re-reads `NSScreen.screens` and the display uuid; see [Displays](#displays-coming-and-going).                                                                                   |
 | Built-in display                | `CGDisplayIsBuiltin(displayID)`.                                                                                                                                                                                                                                        |
 
-Dependencies (`apps/videorc/Cargo.toml:101-112`): `objc2-quartz-core` gains
-`CAGradientLayer`; `objc2-core-graphics` gains `CGDirectDisplay` (today only
-`CGWindow`). `NSScreen` keeps the dynamic `AnyClass` route the app already
-uses (`platform/macos/mod.rs:143`, `:176`). No GPUI patch: the macOS window
+Dependencies (`apps/videorc/Cargo.toml:101-112`):
+
+- `objc2-app-kit` gains `NSColor` (`NSColor::clearColor()` for the panel's
+  background). Add `NSApplication` too if the presenter uses the typed
+  `NSApplicationDidChangeScreenParametersNotification` symbol; otherwise it
+  names the notification with a plain `NSString`, as the app already reaches
+  `NSApplication` through `msg_send!` (`platform/macos/mod.rs:248`, `:278`).
+- `objc2-quartz-core` gains `CAGradientLayer`.
+- `objc2-core-graphics` gains `CGColor` and `CGColorSpace` (the gradient
+  layers' `setColors` takes `CGColor`s) and `CGDirectDisplay`
+  (`CGDisplayIsBuiltin`); today it has only `CGWindow`.
+- `NSScreen` keeps the dynamic `AnyClass` route the app already uses
+  (`platform/macos/mod.rs:143`, `:176`).
+
+**Smoke presentation.** The light must never light the owner's screen in an
+unattended run (STOP). Every launch through the smoke launcher carries
+`VIDEORC_SMOKE_RUN=1` (`AGENTS.md`, Shared host); in such a run the
+presenter builds and shows the panel with every flag, level, collection
+behaviour and frame exactly as in production, on screen at `alphaValue` 1.0,
+but holds the gradient layers at opacity 0, so nothing is drawn. Only a run
+that passes `VIDEORC_RING_LIGHT_VISIBLE=1` in its launch env draws the light
+(the pattern of `VIDEORC_SMOKE_ALLOW_REAL_DEVICES=1`: a value exported in the
+shell does not reach the app), and such a run is _attended_.
+`ring-light-state` reports which presentation is in force. Release builds
+ignore both variables. No GPUI patch: the macOS window
 code is the unpatched registry crate, and a fourth GPUI patch is a STOP
 (`Cargo.toml:52-53`).
 
@@ -430,6 +464,18 @@ Screen file or Preview.
   in the filter on macOS (`window_in_capture_filter`, `:125-138`). Its id is
   the native panel's `windowNumber`. The panel also gets
   `sharingType = .none`, which helps legacy capturers only.
+- **`HideFromStream` gains a native entry point.** Today it takes only a
+  GPUI window (`HideFromStream::apply(window: &Window, ...)`,
+  `apps/videorc/src/app/hide.rs:88-118`) and forgets an id only when GPUI
+  reports a window closed (`cx.on_window_closed`, `:71-79`); the native panel
+  is neither. R3 adds `register_native(key, window_number, role)` and
+  `unregister_native(key)`, feeding the same `filter_ids` watch channel. The
+  `filtered` map is keyed by GPUI window id (a `u64`) today, so native
+  entries get their own key space (a separate map merged in `publish()`, or
+  an enum key), never a number that could collide with a GPUI window id. The
+  controller unregisters when the light turns off, when the panel closes and
+  when the main window closes. Notes and the Stream Manager keep the GPUI
+  route unchanged.
 
 ### Gaps to close (slice R3)
 
@@ -531,21 +577,26 @@ On macOS the light is Core Animation layers in a static panel: no app
 redraw, no Metal. On Linux it is a GPUI window drawn once per size. Proof:
 R2 adds a ring-light switch to `pnpm perf:gpui`
 (`scripts/perf-gpui-bench.mjs`, phases `idle` and `record`, `:70`; it has no
-such hook today) and the light must add less than 0.5 % of a core to the app
-in both phases.
+such hook today), and the light must add less than 0.5 % of a core to the
+app in both phases. The bench is a smoke launch, so by default it runs the
+invisible presentation ([Smoke presentation](#macos-a-native-panel)): that
+unattended run measures the panel, its layers and the controller. The
+visible light's compositing cost is measured once in an _attended_ run with
+`VIDEORC_RING_LIGHT_VISIBLE=1`, which adds the WindowServer process to the
+bench's sample.
 
 ## Risks
 
-| Risk                                                 | Mitigation                                                                                                                                                                                      |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The light blocks clicks                              | `ignoresMouseEvents` / empty input region, read back by a smoke command (R2, R6); four-strip fallback on X11 without a compositor.                                                              |
-| The light leaks into the stream                      | The filter with matched ids reported (R3), a real ScreenCaptureKit smoke with a negative control, and honest copy where exclusion is impossible.                                                |
-| A rebuilt capture drops the exclusion (scene switch) | R3 gap 2, with a test.                                                                                                                                                                          |
-| Flashing light                                       | 100 ms fades, at most three on/off changes a second, no fill mode (Q8).                                                                                                                         |
-| Camera exposure and white balance fight the light    | Expected: the camera adjusts, and the Preview right above the control shows the result.                                                                                                         |
-| Native panel code outside GPUI                       | Small, one presenter behind a trait, macOS only, the same recipe as `native_preview_host.rs`.                                                                                                   |
-| GNOME Wayland can't have it                          | Said in the popover with the reason.                                                                                                                                                            |
-| Smokes would light or capture the owner's screen     | There is one Mac (no second Mac). Every check that draws the light or captures the screen is attended and needs the owner's go in that session (STOP); unattended gates read state, not pixels. |
+| Risk                                                 | Mitigation                                                                                                                                                                                             |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The light blocks clicks                              | `ignoresMouseEvents` / empty input region, read back by a smoke command (R2, R6); four-strip fallback on X11 without a compositor.                                                                     |
+| The light leaks into the stream                      | The filter with matched ids reported (R3), a real ScreenCaptureKit smoke with a negative control, and honest copy where exclusion is impossible.                                                       |
+| A rebuilt capture drops the exclusion (scene switch) | R3 gap 2, with a test.                                                                                                                                                                                 |
+| Flashing light                                       | 100 ms fades, at most three on/off changes a second, no fill mode (Q8).                                                                                                                                |
+| Camera exposure and white balance fight the light    | Expected: the camera adjusts, and the Preview right above the control shows the result.                                                                                                                |
+| Native panel code outside GPUI                       | Small, one presenter behind a trait, macOS only, the same recipe as `native_preview_host.rs`.                                                                                                          |
+| GNOME Wayland can't have it                          | Said in the popover with the reason.                                                                                                                                                                   |
+| Smokes would light or capture the owner's screen     | There is one Mac (no second Mac). Smoke runs use the invisible presentation by default; only a run with `VIDEORC_RING_LIGHT_VISIBLE=1` draws the light, and it is attended with the owner's go (STOP). |
 
 ## Slices
 
@@ -558,10 +609,13 @@ crates' tests on a build slot after the coordinator's GO (backend tests as
 `--bin videorc-backend -j 1`). Backend slices add both clippy shapes from
 `AGENTS.md`. UI slices add `pnpm test:scripts` (the GPUI design guards).
 
-**Attended checks** (marked _attended_) draw the light on, or capture, the
-owner's screen. They run only with the owner's go in that session, keep the
-light on for under 10 s, and their screenshots are `screencapture -l` of
-Videorc's own windows or of the light panel itself, never the full screen.
+**Unattended checks** run the invisible smoke presentation (the panel built,
+configured and on screen, its layers at opacity 0), so they light nothing.
+**Attended checks** (marked _attended_) pass `VIDEORC_RING_LIGHT_VISIBLE=1`
+and so draw the light on, or capture, the owner's screen. They run only with
+the owner's go in that session, keep the light on for under 10 s, and their
+screenshots are `screencapture -l` of Videorc's own windows or of the light
+panel itself, never the full screen.
 
 ### R1. The model (app-core, no UI). Size S.
 
@@ -584,12 +638,14 @@ The native presenter ([macOS](#macos-a-native-panel)), the controller and
 its tie to the main window, the display observer, a debug-only smoke command
 pair (`ring-light-set` with settings, `ring-light-state` answering the
 panel's level, style mask, `ignoresMouseEvents`, `hasShadow`,
-`hidesOnDeactivate`, collection behaviour, frame, screen frame, alpha and
-window number), and the `perf:gpui` ring-light switch.
+`hidesOnDeactivate`, collection behaviour, frame, screen frame, alpha,
+layer opacity, presentation and window number), the invisible smoke
+presentation, and the `perf:gpui` ring-light switch.
 _Done when:_
 
-- an unattended smoke on a debug build turns the light on through
-  `ring-light-set` and `ring-light-state` reads back: level 101; mask
+- an unattended smoke on a debug build (invisible presentation) turns the
+  light on through `ring-light-set` and `ring-light-state` reads back:
+  presentation `invisible`, layer opacity 0, `alphaValue` 1.0; level 101; mask
   `Borderless | NonactivatingPanel`; `ignoresMouseEvents` true; no shadow;
   `hidesOnDeactivate` false; the four collection flags; frame equal to the
   chosen screen's frame; the app's key window unchanged (the light never
@@ -598,21 +654,32 @@ _Done when:_
   panel";
 - a unit test feeds the presenter a screen list without the lit display and
   gets `Lost`, then with it again and gets `Arming`;
-- `pnpm perf:gpui --phases idle,record` with and without the light shows
-  under 0.5 % of a core added;
+- a unit test: smoke presentation is invisible unless the launch env has
+  `VIDEORC_RING_LIGHT_VISIBLE=1`, and a release build ignores both;
+- `pnpm perf:gpui --phases idle,record` with and without the light
+  (invisible presentation, unattended) shows under 0.5 % of a core added;
+- _attended_: the same bench with `VIDEORC_RING_LIGHT_VISIBLE=1` shows
+  under 0.5 % of a core added to the app and WindowServer together;
 - _attended_: the owner sees the light on a chosen screen over a full-screen
   app and the menu bar, clicks a menu and a window through the band, and a
   `screencapture -l` of the panel window shows the frame.
-  Route: Implementation, fit 9, Opus; review by Neon.
+
+Route: Implementation, fit 9, Opus; review by Neon.
 
 ### R3. Out of Videorc's capture (backend + app-core). Size M.
 
 The five [gaps](#gaps-to-close-slice-r3) (idle sends, scene-switch list,
 matched ids on `PreviewScreenStatus`, the fallback reason, arming on
-screen), `WindowRole::RingLight`, the 1 s rule (Q5) and its copy, the
-room-share and legacy-path lines, `Device.builtin`, the `hide.rs:6-8`
+screen), `WindowRole::RingLight`, `HideFromStream`'s native
+`register_native` / `unregister_native`, the 1 s rule (Q5) and its copy,
+the room-share and legacy-path lines, `Device.builtin`, the `hide.rs:6-8`
 comment.
 _Done when:_
+
+- app tests on `HideFromStream`: a registered native id appears in the
+  published list beside a GPUI window's id, unregistering removes only it,
+  a native key never collides with a GPUI window id, and Notes' entry is
+  unchanged through both;
 
 - backend unit tests: matched ids exclude an id absent from the window list
   (a pure helper over id lists, no ScreenCaptureKit), and the status carries
@@ -625,14 +692,16 @@ _Done when:_
   synthetic frames without ScreenCaptureKit, `preview_screen.rs:4526-4648`):
   `pnpm smoke:ring-light-capture` (new, macOS, needs the dev app's Screen
   Recording grant and SKIPs naming it) captures the real display through
-  ScreenCaptureKit with the light in a marker colour, then records, streams
+  ScreenCaptureKit with the light visible (`VIDEORC_RING_LIGHT_VISIBLE=1`)
+  in a marker colour, then records, streams
   to a local RTMP sink and saves a Clip, and finds no marker pixels in the
   recording, the sink, the Clip or a `preview.debug.sample`; the same run
   with a debug-only `VIDEORC_RING_LIGHT_NO_EXCLUSION=1` finds them (the check
   can fail);
 - `pnpm smoke:recording-studio` passes (capture selection is touched).
-  Route: Diagnose/Implementation, fit 9, Opus; review by Neon. High rigour:
-  the capture path and Notes' promise.
+
+Route: Diagnose/Implementation, fit 9, Opus; review by Neon. High rigour:
+the capture path and Notes' promise.
 
 ### R4. The control under the Preview. Size M.
 
@@ -644,16 +713,20 @@ _Done when:_
 
 - GPUI view tests (or the smoke command server's UI driver) show the
   control in every Preview state: docked, floating, closed card, failed, and
-  with the Show stage; the toggle's pressed state follows the light; the chip
-  shows only while on;
+  with the Show stage (with its own gutter there); the toggle's pressed
+  state follows the light; the chip shows only while on;
+- the popover opens below the settings button (its laid-out bounds sit under
+  the foot row and do not overlap the Preview's bounds), and flips above only
+  in a window too short for it below;
 - each popover control changes the settings the controller reads
-  (`ring-light-state` reflects it);
+  (`ring-light-state` reflects it), in the invisible presentation;
 - `pnpm test:scripts` (design guards) and `pnpm ui:check` pass;
 - `screencapture -l` of the Studio window in dark, light and both Increase
   Contrast looks, with the popover open and with the disabled reason (a
   debug override forces `Unavailable`);
 - copy checked against `docs/ui-copy.md`.
-  Route: UI/Product Design, fit 9, Opus; review by Neon.
+
+Route: UI/Product Design, fit 9, Opus; review by Neon.
 
 ### R5. Shortcut and auto-on. Size S.
 
@@ -664,7 +737,8 @@ _Done when:_ `hotkeys.rs` unit tests cover the action; the smoke command
 `global-shortcuts-fire` with `ring-light-toggle`
 (`apps/videorc/src/smoke/mod.rs:785-789`, the route
 `scripts/smoke-os-integration-1-parity.mjs:826` uses) turns the light on and
-off, and a fourth fire in one second changes nothing (`ring-light-state`);
+off in the invisible presentation, and a fourth fire in one second changes
+nothing (`ring-light-state`);
 unit tests for auto-on: on at Recording, Streaming and a cloud room live, off
 at the end only when auto-on turned it on.
 Route: Implementation, fit 8, Opus; review by Neon.
@@ -677,12 +751,20 @@ override-redirect with `ConfigureWindow` stacking and placement, XShape,
 the compositor check and the four-strip fallback, RandR monitors and events;
 the Linux copy.
 _Done when:_ on the ogre lab (fail closed, never the owner's `:0`; the
-in-lab X11 recipe), a smoke reads back through `ring-light-state`: under Sway
-a layer surface on the chosen output with exclusive zone -1 and an empty
-input region, its size equal to the output's, and again after an output
-mode change; under X11 with a compositor one ARGB window at the monitor's
-exact rectangle, stacked above a test window, with an empty input shape;
-under X11 without a compositor four strips; GNOME (or a compositor without
+in-lab X11 recipe), a smoke reads back through `ring-light-state`. Under
+Sway, `zwlr_layer_shell_v1` has no getters, so the read-back is what the app
+configured (layer `Overlay`, the four anchors, exclusive zone -1, keyboard
+`None`, an empty input region, the target output) plus the size the
+compositor sent in its last `configure` event, equal to the output's mode
+from `swaymsg -t get_outputs`, and again after an output mode change. The
+click-through is proven behaviourally: a lab test window under the band
+receives a click the lab Sway sends with `swaymsg seat - cursor set <x> <y>`
+and `cursor press button1` / `release button1`, both in the band and in the
+middle. Under X11 the server answers directly: with a compositor one ARGB
+window at the monitor's
+exact rectangle (`get_geometry`), stacked above a test window
+(`query_tree` order), with an empty input shape (`shape::get_rectangles`);
+without a compositor four strips; GNOME (or a compositor without
 layer shell) gives `Unavailable`; the `Linux` CI job is green.
 Route: Implementation, fit 8, Neon; review by Opus.
 
@@ -759,6 +841,26 @@ at `7b16b89fd` and the pinned GPUI crates.
   separate risk: narrowed. GPUI's commit at `:894` has no buffer (the
   layer-shell handshake), so calling it in `build_root_view` is already
   before the first painted frame; the plan says so.
+
+**Re-check (comment `7715817931`, at `a6393b030`), all five taken:**
+
+1. Unattended smokes and `perf:gpui` turned the light on against STOP:
+   true. Smoke runs now use an invisible presentation (panel configured and
+   on screen, layers at opacity 0); `VIDEORC_RING_LIGHT_VISIBLE=1` makes a
+   run visible and _attended_; the visible perf number is attended.
+2. The popover opened above the button, over the Preview: true (the Preview
+   sits above the foot row, `studio/mod.rs:1235-1240`). It now opens below
+   (`Anchor::TopLeft`), and the foot row carries its own gutter with the Show
+   stage (`:1232`).
+3. `HideFromStream` takes only GPUI windows (`hide.rs:71-79`, `:88-118`):
+   true; R3 adds `register_native` / `unregister_native` with their own key
+   space.
+4. Missing features: true; `NSColor` (and `NSApplication` only for the typed
+   symbol), `CGColor`, `CGColorSpace` added beside `CGDirectDisplay` and
+   `CAGradientLayer`.
+5. Layer shell has no getters: true; R6 reads back the configured options
+   and the configured size, checks the size against `swaymsg -t get_outputs`,
+   and proves click-through with clicks the lab Sway sends.
 
 ## STOP conditions
 
