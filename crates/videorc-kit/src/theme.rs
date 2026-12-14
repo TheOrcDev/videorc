@@ -115,13 +115,13 @@ pub fn is_forced(theme: &Theme) -> bool {
 /// the page told a state by its fill alone (a selected segment or row, a
 /// primary action, the focus ring) it is `Highlight` with `HighlightText`,
 /// which forced colours would have flattened. A hovered or chosen row keeps
-/// its text and is told by a wash, a third of `Highlight` over `Canvas`: rows
-/// set their own inks, and `CanvasText` on a pale `Highlight` (Night sky's
-/// lilac) would not read. Gradients are one flat colour, and there are no
-/// shadows, glows or glints.
+/// its text and is told by a wash of `Highlight` over `Canvas` ([`wash`]):
+/// rows set their own inks, and `CanvasText` on a pale `Highlight` (Night
+/// sky's lilac) would not read. Gradients are one flat colour, and there are
+/// no shadows, glows or glints.
 pub fn forced_theme(c: &SystemColors) -> Theme {
     let clear = c.window & 0xffff_ff00;
-    let wash = mix(c.window, c.highlight, 1.0 / 3.0);
+    let wash = wash(c);
     let flat = |color: Color| -> &'static [Stop] {
         Box::leak(Box::new([Stop { color, at: 0.0 }, Stop { color, at: 1.0 }]))
     };
@@ -304,6 +304,30 @@ pub fn resolve(given: Option<Appearance>, window: &Window, cx: &App) -> &'static
 /// dark when it is (Night sky, Aquatic, Dusk).
 pub fn is_dark(theme: &Theme) -> bool {
     luminance(theme.background) < 0.5
+}
+
+/// A hovered or chosen row's plate: a third of `Highlight` over `Window`,
+/// or less where the text on it would read worse than WCAG's 4.5:1 (a user
+/// can edit a contrast theme's colours: a grey `WindowText` under a white
+/// `Highlight`). Its text is `WindowText`, or `ButtonText` on a pressed
+/// metal (`chrome_press`). A palette whose own `Window` misses 4.5:1 keeps
+/// what `Window` gives; with no wash that reads, the plate is `Window`.
+fn wash(c: &SystemColors) -> Color {
+    let reads = |plate: Color| {
+        contrast_ratio(plate, c.window_text).min(contrast_ratio(plate, c.button_text))
+    };
+    let goal = reads(c.window).min(4.5);
+    [1.0 / 3.0, 1.0 / 4.0, 1.0 / 6.0, 1.0 / 8.0, 1.0 / 12.0]
+        .into_iter()
+        .map(|amount| mix(c.window, c.highlight, amount))
+        .find(|&plate| reads(plate) >= goal)
+        .unwrap_or(c.window)
+}
+
+/// WCAG's contrast ratio of two colours, 1 to 21; alpha ignored.
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+    a.max(b) / a.min(b)
 }
 
 /// `from` moved `amount` of the way to `to`, channel by channel; opaque.
@@ -615,8 +639,60 @@ mod tests {
     const PALETTES: [SystemColors; 4] = [NIGHT_SKY, DESERT, AQUATIC, DUSK];
 
     fn contrast(a: Color, b: Color) -> f32 {
-        let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
-        a.max(b) / a.min(b)
+        contrast_ratio(a, b)
+    }
+
+    /// A user's edit of a contrast theme: grey text, a white `Highlight` and
+    /// a black ground (CodeRabbit's case on TheOrcDev/videorc#3072).
+    const GREY_ON_BLACK: SystemColors = SystemColors {
+        window: 0x000000ff,
+        window_text: 0x959595ff,
+        highlight: 0xffffffff,
+        highlight_text: 0x000000ff,
+        hotlight: 0x75e9fcff,
+        button_face: 0x000000ff,
+        button_text: 0x959595ff,
+    };
+    /// Another: navy `Highlight` with white `HighlightText` on black.
+    const NAVY_SELECTION: SystemColors = SystemColors {
+        window: 0x000000ff,
+        window_text: 0xffffffff,
+        highlight: 0x000080ff,
+        highlight_text: 0xffffffff,
+        hotlight: 0x75e9fcff,
+        button_face: 0x000000ff,
+        button_text: 0xffffffff,
+    };
+
+    /// The wash keeps a third of `Highlight` where its text reads, and
+    /// takes less where an edited palette's would not.
+    #[test]
+    fn the_wash_gives_way_where_its_text_would_not_read() {
+        for colors in PALETTES {
+            assert_eq!(
+                forced_theme(&colors).accent,
+                mix(colors.window, colors.highlight, 1.0 / 3.0),
+                "a stock theme keeps a third"
+            );
+        }
+        let t = forced_theme(&GREY_ON_BLACK);
+        assert!(contrast(t.chrome_row_live_top, t.foreground) >= 4.5);
+        assert!(contrast(t.chrome_press, t.secondary_foreground) >= 4.5);
+        assert_ne!(t.accent, t.background, "still told from the window");
+    }
+
+    /// Record's ink in a forced palette: `Window` on its idle `WindowText`
+    /// plate, `HighlightText` on its lit `Highlight`.
+    #[test]
+    fn a_lit_record_takes_the_selection_ink() {
+        for colors in PALETTES.into_iter().chain([NAVY_SELECTION, GREY_ON_BLACK]) {
+            let t = forced_theme(&colors);
+            assert!(contrast(t.chrome_led_off_flat, t.live_foreground) >= 4.5);
+            assert_eq!(
+                (t.chrome_led_flat, t.primary_foreground),
+                (colors.highlight, colors.highlight_text)
+            );
+        }
     }
 
     #[test]

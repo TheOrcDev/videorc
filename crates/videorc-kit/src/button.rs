@@ -290,7 +290,7 @@ fn metal_of(t: &Theme, variant: ButtonVariant, lit: bool) -> Option<Metal> {
             } else {
                 t.chrome_led_off_flat
             },
-            ink: t.live_foreground,
+            ink: record_ink(t, lit),
             lift: t.chrome_led_lift,
             shadow: t.chrome_led_shadow,
         }),
@@ -302,6 +302,18 @@ fn metal_of(t: &Theme, variant: ButtonVariant, lit: bool) -> Option<Metal> {
             shadow: t.chrome_copper_shadow,
         }),
         _ => None,
+    }
+}
+
+/// Record's ink, for its words and for a glyph or keycap a caller lays on it:
+/// `live_foreground`, except lit under a contrast theme, where the plate is
+/// `Highlight` and its ink `HighlightText` (`primary_foreground`), the pair
+/// Windows keeps readable in any palette a user edits.
+pub fn record_ink(t: &Theme, lit: bool) -> Color {
+    if lit && is_forced(t) {
+        t.primary_foreground
+    } else {
+        t.live_foreground
     }
 }
 
