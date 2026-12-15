@@ -360,6 +360,17 @@ fn screens_changed(cx: &mut App) {
     }
 }
 
+/// The light's windows didn't open: the controller turns it off.
+fn failed_to_show(cx: &mut App) {
+    if let Some(controller) = super::controller(cx) {
+        controller.update(cx, |this, cx| {
+            if this.core.light.failed_to_show() {
+                this.changed(cx);
+            }
+        });
+    }
+}
+
 /// Wayland: the outputs probed again and GPUI's displays read.
 fn refresh_wayland(shared: &Rc<RefCell<Shared>>, cx: &App) {
     let probe = match probe_wayland() {
@@ -512,6 +523,9 @@ fn reconcile(shared: &Rc<RefCell<Shared>>, cx: &mut App) {
         }
         Err(error) => {
             shared.borrow_mut().last_error = Some(error);
+            // Nothing is drawn, so it is not on (the controller's rule for
+            // a show that fails); the window work is asynchronous here.
+            failed_to_show(cx);
         }
     }
 }
@@ -792,13 +806,14 @@ impl Presenter for LinuxPresenter {
                 lit,
             });
             state.fading = false;
+            // An error from earlier window work (a screen gone while it was
+            // lost) is not this show's: the windows open after the
+            // controller's update, and a failure then reaches it through
+            // `failed_to_show`.
+            state.last_error = None;
         }
         schedule(&self.shared);
-        let error = self.shared.borrow().last_error.clone();
-        match error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn fade_out(&mut self) {
@@ -999,5 +1014,61 @@ mod tests {
                 height: 1200
             })
         );
+    }
+
+    #[gpui::test]
+    fn a_show_after_the_screen_came_back_drops_the_stale_not_connected_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let id = display_id_of("HEADLESS-2");
+        let screen = LinuxScreen {
+            info: ScreenInfo {
+                id: id.clone(),
+                name: "HEADLESS-2".into(),
+                builtin: false,
+                main: true,
+                size: (1920.0, 1080.0),
+                scale: 1.0,
+            },
+            connector: "HEADLESS-2".into(),
+            gpui: None,
+            pixels: None,
+        };
+        let look = Look::of(&videorc_app_core::ring_light::settings::RingLightSettings::default());
+        let mut presenter = cx.update(|cx| LinuxPresenter {
+            shared: Rc::new(RefCell::new(Shared {
+                cx: cx.to_async(),
+                server: Server::Wayland {
+                    probe: wayland::Probe {
+                        layer_shell: true,
+                        outputs: Vec::new(),
+                    },
+                },
+                screens: Vec::new(),
+                want: None,
+                fading: false,
+                shown: None,
+                scheduled: false,
+                last_error: None,
+                opens: 0,
+                restack: None,
+            })),
+            _displays: None,
+        });
+
+        // The screen is gone: this show's own check fails.
+        let gone = presenter.show(&id, &look, true);
+        assert_eq!(gone, Err(format!("The screen {id} is not connected.")));
+
+        // Window work while it was lost left that error behind; the screen
+        // is back, so the next show is fine and the old error goes.
+        {
+            let mut state = presenter.shared.borrow_mut();
+            state.last_error = Some(format!("The screen {id} is not connected."));
+            state.screens = vec![screen];
+        }
+        assert_eq!(presenter.show(&id, &look, true), Ok(()));
+        assert_eq!(presenter.shared.borrow().last_error, None);
+        assert!(presenter.shared.borrow().want.is_some());
     }
 }
