@@ -1487,7 +1487,7 @@ fn head_edge_matte(width: u32, height: u32, alpha: &[f32]) -> HeadEdgeMatte {
 fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
     in_own_rayon_pool(|| {
         // Short side 1620: the 2-texel matte cell of a 4K camera drawn 1:1.
-        let (w, h) = (1024u32, 1620u32);
+        let (w, h) = (1620u32, 1620u32);
         assert_eq!(crate::scene_geometry::chroma_key_matte_cell(w, h, 1), 2);
         let spec = default_key_spec();
         let truth: Vec<f32> = (0..h)
