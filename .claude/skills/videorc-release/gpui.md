@@ -109,7 +109,7 @@ turned-off feed comes back.
 2. **Publish the bridge `0.39.0` on Electron's feed. OWNER ONLY (D2).** Sections 1
    and 2 of `SKILL.md` (macOS only). From `0.39.0` on,
    `node scripts/dist-desktop-macos-release.mjs` builds `dist:release:bridge`
-   (B3), `release:validate:macos` requires `Contents/Resources/bridge-to-gpui`,
+   (B3), `release:validate:macos` requires the bridge's marker file in the app's Resources,
    and `release:upload:preflight:macos` reads the live GPUI `latest-mac.yml` and
    refuses a bridge at or below it (B2). It must pass against `0.38.4`; a refusal
    is a STOP, never a bypass. Every Electron Mac install then updates to `0.39.0`

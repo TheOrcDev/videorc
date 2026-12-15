@@ -3,9 +3,9 @@
 // this reason on such a host instead of failing; any other error is left to
 // the test so a real fault still shows.
 
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 
 /** `false` when this host can create file symlinks, else the skip reason. */
 export function symlinkSkipReason() {
@@ -20,4 +20,15 @@ export function symlinkSkipReason() {
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+}
+
+/**
+ * A link's target with `/` separators. Windows stores a relative target such as
+ * `../MacOS/videorc-mcp` as `..\\MacOS\\videorc-mcp` (Node writes it with the
+ * platform's separator), so a test proving a macOS bundle's link reads it back
+ * the way macOS would. Elsewhere it is `readlinkSync` unchanged.
+ */
+export function readLinkPosix(file) {
+  const target = readlinkSync(file)
+  return sep === '/' ? target : target.split(sep).join('/')
 }

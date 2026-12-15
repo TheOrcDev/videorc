@@ -18,7 +18,7 @@ import {
   matchesFilter,
   plistXml
 } from './gpui-macos-bundle.mjs'
-import { symlinkSkipReason } from './test-symlink-support.mjs'
+import { readLinkPosix, symlinkSkipReason } from './test-symlink-support.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -207,7 +207,7 @@ test(
       fs.writeFileSync(compatLink, 'stale')
       assert.deepEqual(createBundleSymlinks(contents), [BRIDGE_COMPAT_LINK])
       assert.ok(fs.lstatSync(compatLink).isSymbolicLink())
-      assert.equal(fs.readlinkSync(compatLink), '../MacOS/videorc-mcp')
+      assert.equal(readLinkPosix(compatLink), '../MacOS/videorc-mcp')
       assert.equal(fs.readFileSync(compatLink, 'utf8'), 'bridge-bytes')
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
