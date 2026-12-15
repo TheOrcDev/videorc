@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, eight Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, nine Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1), and its disabled and read-only states (#2704).
@@ -42,6 +42,10 @@
 #    border on both axes (a bordered overflow_y_scroll clipped under its top
 #    and bottom border), and its scroll range counts the border, so its last
 #    child can come out from under it.
+# 9. Test support only (`test-support`): TestAppContext::cursor_style reads
+#    the cursor the window last asked the platform for, so an app test can
+#    prove which pointer shows over an element (the Notes text keeps the
+#    arrow, #3124). TestPlatform::cursor_style was gpui's own `cfg(test)`.
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -1104,4 +1108,29 @@
 +                })
              }
          }
+     }
+--- a/src/app/test_context.rs
++++ b/src/app/test_context.rs
+@@ -247,6 +247,11 @@
+         self.test_platform.set_idle_sleep_prevention_fails(fails);
+     }
+ 
++    /// The mouse cursor the window last asked the platform to show.
++    pub fn cursor_style(&self) -> crate::CursorStyle {
++        self.test_platform.cursor_style()
++    }
++
+     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
+     pub fn new_app(&self) -> TestAppContext {
+         Self::build(self.dispatcher.clone(), self.fn_name)
+--- a/src/platform/test/platform.rs
++++ b/src/platform/test/platform.rs
+@@ -124,7 +124,7 @@
+ }
+ 
+ impl TestPlatform {
+-    #[cfg(test)]
++    #[cfg(any(test, feature = "test-support"))]
+     pub(crate) fn cursor_style(&self) -> CursorStyle {
+         *self.active_cursor.lock()
      }
