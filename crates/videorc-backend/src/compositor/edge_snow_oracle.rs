@@ -1320,10 +1320,34 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
             .zip(&plane2.texels)
             .filter(|&(a, b)| (a[3] - b[3]).abs() > 0.5)
             .count();
-        eprintln!("[shadowed-left-head] raw flips={raw_flips}, CPU refined flips={cpu_flips}");
+        // Flips more than 3 texels from the true edge: #2781's jagged
+        // protrusions and pinholes, as opposed to the edge itself moving.
+        let far_flips = |a: &dyn Fn(usize) -> f32, b: &dyn Fn(usize) -> f32| -> usize {
+            (0..(w * h) as usize)
+                .filter(|&i| {
+                    let (x, y) = ((i as u32 % w) as f32, i as u32 / w);
+                    let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
+                    (x - edge).abs() > 3.0 && (a(i) - b(i)).abs() > 0.5
+                })
+                .count()
+        };
+        let raw_far = far_flips(&|i| raw1[i], &|i| raw2[i]);
+        let cpu_far = far_flips(&|i| plane1.texels[i][3], &|i| plane2.texels[i][3]);
+        eprintln!(
+            "[shadowed-left-head] raw flips={raw_flips} (far {raw_far}), CPU refined flips={cpu_flips} (far {cpu_far})"
+        );
+        // The matte's clip (scene_geometry::CHROMA_KEY_MATTE_CLIP, the owner's
+        // 2026-12-15 halo) gives the edge its optical width back, so the
+        // edge's own sub-texel wobble now crosses 0.5 where the unclipped,
+        // twice-as-wide ramp hid it as the grey boiling band: 45 -> 200 flips,
+        // all of them at the edge. Away from it the cut stays >= 95 %.
         assert!(
-            cpu_flips * 20 <= raw_flips,
-            "CPU guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, cpu={cpu_flips}"
+            cpu_flips * 5 <= raw_flips,
+            "CPU guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, cpu={cpu_flips}"
+        );
+        assert!(
+            cpu_far * 20 <= raw_far,
+            "CPU guided matte must cut flips away from the edge by >=95%: raw={raw_far}, cpu={cpu_far}"
         );
 
         // Also check Metal 1:1 full-frame parity when a Metal device is present.
@@ -1393,14 +1417,219 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
                     "[shadowed-left-head] Metal refined flips={gpu_flips}, CPU/Metal alpha apart (>0.05)={parity_apart} of {}",
                     w * h
                 );
+                let gpu_far = far_flips(&|i| gpu1[i], &|i| gpu2[i]);
+                eprintln!("[shadowed-left-head] Metal far-from-edge flips={gpu_far}");
                 assert!(
-                    gpu_flips * 20 <= raw_flips,
-                    "Metal guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, metal={gpu_flips}"
+                    gpu_flips * 5 <= raw_flips,
+                    "Metal guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, metal={gpu_flips}"
+                );
+                assert!(
+                    gpu_far * 20 <= raw_far,
+                    "Metal guided matte must cut flips away from the edge by >=95%: raw={raw_far}, metal={gpu_far}"
                 );
                 assert!(
                     parity_apart * 1000 <= (w * h) as usize,
                     "CPU and Metal guided matte must agree within 0.05 on >=99.9% of pixels, apart={parity_apart}"
                 );
+            }
+        }
+    });
+}
+
+/// The owner's 4K green-screen recording of 2026-12-15 (GPUI Beta 6): the
+/// whole head edge "has that noise", a soft dark band about 33 output pixels
+/// wide (p90 47) whose lumps changed shape every frame, after #2781's guided
+/// matte. A camera's compressed chroma errs per 8×8 block, so on the
+/// shadowed side whole blocks of screen and hair swing across the key at
+/// once, more than the guided fit's window can average away. The fit then
+/// ramps over its whole window: a faint halo outside the head and
+/// see-through texels inside it.
+///
+/// [`shadowed_left_head_noisy_frame`] with an 8×8 block chroma error
+/// (σ 4 CbCr units) on top, at a size whose short side gives the 4K
+/// camera's 2-texel matte cell.
+fn shadowed_left_head_block_chroma_frame(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    const BLOCK: usize = 8;
+    let mut rgba = shadowed_left_head_noisy_frame(width, height, seed);
+    let (w, h) = (width as usize, height as usize);
+    let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
+    let mut rng = Rng::new(seed ^ 0x8b10_c4c4);
+    let cb: Vec<f32> = (0..bw * bh).map(|_| rng.normal(4.0)).collect();
+    let cr: Vec<f32> = (0..bw * bh).map(|_| rng.normal(4.0)).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let block = (y / BLOCK) * bw + x / BLOCK;
+            let (ncb, ncr) = (cb[block], cr[block]);
+            let o = (y * w + x) * 4;
+            let shift = [1.402 * ncr, -0.344 * ncb - 0.714 * ncr, 1.772 * ncb];
+            for c in 0..3 {
+                rgba[o + c] = (f32::from(rgba[o + c]) + shift[c])
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    rgba
+}
+
+/// The true optical coverage of [`shadowed_left_head_noisy_frame`]'s hair.
+fn shadowed_left_head_coverage(width: u32, x: u32, y: u32) -> f32 {
+    let edge = (width as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
+    1.0 / (1.0 + (-(x as f32 - edge) / 1.5).exp())
+}
+
+/// Halo (alpha > 0.05 on screen the hair does not cover) and holes (alpha
+/// < 0.95 inside the hair) per row, and the median row's 10-90 % ramp width
+/// in texels, of a full-frame alpha against the true coverage.
+struct HeadEdgeMatte {
+    halo_per_row: f64,
+    holes_per_row: f64,
+    median_ramp: f64,
+}
+
+fn head_edge_matte(width: u32, height: u32, alpha: &[f32]) -> HeadEdgeMatte {
+    let (mut halo, mut holes) = (0usize, 0usize);
+    let mut ramps = Vec::with_capacity(height as usize);
+    for y in 0..height {
+        let row = &alpha[(y * width) as usize..((y + 1) * width) as usize];
+        for (x, &a) in row.iter().enumerate() {
+            let coverage = shadowed_left_head_coverage(width, x as u32, y);
+            if coverage < 0.01 && a > 0.05 {
+                halo += 1;
+            }
+            if coverage > 0.99 && a < 0.95 {
+                holes += 1;
+            }
+        }
+        let low = row.iter().position(|&a| a > 0.1).unwrap_or(0);
+        let high = row.iter().position(|&a| a > 0.9).unwrap_or(0);
+        ramps.push(high.saturating_sub(low));
+    }
+    ramps.sort_unstable();
+    HeadEdgeMatte {
+        halo_per_row: halo as f64 / f64::from(height),
+        holes_per_row: holes as f64 / f64::from(height),
+        median_ramp: ramps[ramps.len() / 2] as f64,
+    }
+}
+
+#[test]
+fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
+    in_own_rayon_pool(|| {
+        // Short side 1620: the 2-texel matte cell of a 4K camera drawn 1:1.
+        let (w, h) = (1620u32, 1620u32);
+        assert_eq!(crate::scene_geometry::chroma_key_matte_cell(w, h, 1), 2);
+        let spec = default_key_spec();
+        let truth: Vec<f32> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| shadowed_left_head_coverage(w, x, y)))
+            .collect();
+        let optical = head_edge_matte(w, h, &truth);
+        // The thresholds: the optical edge's own ramp, doubled; under one
+        // halo texel per row; and a few holes per row (the camera's block
+        // errors inside the spill-lit hair).
+        let check = |path: &str, frame: u64, matte: &HeadEdgeMatte| {
+            eprintln!(
+                "[head-edge block chroma] {path} frame {frame}: halo/row={:.2} holes/row={:.2} median 10-90 ramp={} texels (optical {})",
+                matte.halo_per_row, matte.holes_per_row, matte.median_ramp, optical.median_ramp
+            );
+            assert!(
+                matte.halo_per_row <= 1.0,
+                "{path}: a faint halo outside the head ({:.2} texels per row)",
+                matte.halo_per_row
+            );
+            assert!(
+                matte.holes_per_row <= 8.0,
+                "{path}: see-through texels inside the hair ({:.2} per row)",
+                matte.holes_per_row
+            );
+            assert!(
+                matte.median_ramp <= 2.0 * optical.median_ramp,
+                "{path}: the edge ramps over {} texels, the optical edge over {}",
+                matte.median_ramp,
+                optical.median_ramp
+            );
+        };
+        let frames: Vec<Vec<u8>> = (0..2)
+            .map(|seed| shadowed_left_head_block_chroma_frame(w, h, 201 + seed))
+            .collect();
+        let mut cpu_alphas = Vec::new();
+        for (index, bytes) in frames.iter().enumerate() {
+            let source = RgbaSource {
+                bytes,
+                width: w,
+                height: h,
+                format: SourcePixelFormat::Rgba,
+            };
+            let plane =
+                KeyedLevelPlane::build(&source, &spec, crate::protocol::CameraLook::default(), 0);
+            let alpha: Vec<f32> = plane.texels.iter().map(|texel| texel[3]).collect();
+            check("CPU", index as u64, &head_edge_matte(w, h, &alpha));
+            cpu_alphas.push(alpha);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use crate::metal_compositor::{
+                GpuSource, GpuSourceContentKey, GpuSourceKind, GpuSourceSampler,
+                MetalSceneCompositor, SourceMask,
+            };
+            if let Some(mut gpu) = MetalSceneCompositor::new() {
+                for (index, bytes) in frames.iter().enumerate() {
+                    let bgra: Vec<u8> = bytes
+                        .chunks_exact(4)
+                        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                        .collect();
+                    let mut compose = |bg: f64| -> Vec<u8> {
+                        let source = GpuSource {
+                            kind: GpuSourceKind::Camera,
+                            bgra: &bgra,
+                            content_key: Some(GpuSourceContentKey {
+                                namespace: CAMERA_CAPTURE_STORAGE_CONTENT_NAMESPACE,
+                                revision: 300 + index as u64,
+                                variant: 0,
+                            }),
+                            iosurface: None,
+                            pixel_buffer: None,
+                            texture: None,
+                            width: w as usize,
+                            height: h as usize,
+                            dest: [0.0, 0.0, 1.0, 1.0],
+                            crop: [0.0; 4],
+                            mirror: false,
+                            mask: SourceMask::None,
+                            blend: true,
+                            chroma_key: scene_chroma_key_into_metal(&spec),
+                            camera_look: None,
+                            corners: None,
+                            sampler: GpuSourceSampler::Scene,
+                            opacity: 1.0,
+                        };
+                        gpu.compose_bgra(w as usize, h as usize, [bg, bg, bg, 1.0], &[source])
+                            .expect("metal compose")
+                    };
+                    let black = compose(0.0);
+                    let white = compose(1.0);
+                    let alpha: Vec<f32> = (0..(w * h) as usize)
+                        .map(|i| {
+                            let diff = f32::from(white[i * 4 + 1]) - f32::from(black[i * 4 + 1]);
+                            (1.0 - diff / 255.0).clamp(0.0, 1.0)
+                        })
+                        .collect();
+                    check("Metal", index as u64, &head_edge_matte(w, h, &alpha));
+                    let apart = cpu_alphas[index]
+                        .iter()
+                        .zip(&alpha)
+                        .filter(|&(&c, &g)| (c - g).abs() > 0.05)
+                        .count();
+                    eprintln!(
+                        "[head-edge block chroma] CPU/Metal alpha apart (>0.05) frame {index}: {apart} of {}",
+                        w * h
+                    );
+                    assert!(
+                        apart * 1000 <= (w * h) as usize,
+                        "CPU and Metal refined mattes must agree within 0.05 on >=99.9% of texels, apart={apart}"
+                    );
+                }
             }
         }
     });

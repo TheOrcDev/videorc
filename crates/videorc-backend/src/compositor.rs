@@ -19410,6 +19410,10 @@ mod tests {
                     crate::scene_geometry::CHROMA_KEY_MATTE_EPSILON as f32,
                 ]
             );
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_MATTE_CLIP,
+                crate::scene_geometry::CHROMA_KEY_MATTE_CLIP as f32
+            );
             for (width, height) in [
                 (3840, 2160),
                 (1920, 1080),
