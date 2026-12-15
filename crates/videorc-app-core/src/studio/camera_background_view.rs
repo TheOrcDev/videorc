@@ -260,6 +260,79 @@ pub fn use_as_camera_background_reason(
         .then_some(ALREADY_CAMERA_BACKGROUND)
 }
 
+/// Plan 264 C2: the line a Remove or Replace confirmation adds when some
+/// camera uses the picture as its Background.
+pub const CAMERA_PICTURE_TURNS_OFF: &str = "Your camera uses this picture as its background. Its background turns off, so viewers see the room behind you.";
+/// Plan 264 C2: the Replace image… confirmation's title, before the name.
+pub const REPLACE_CAMERA_PICTURE_TITLE_PREFIX: &str = "Replace ";
+/// Plan 264 C2: its confirm button: the next step picks the new image.
+pub const REPLACE_CAMERA_PICTURE_CONFIRM: &str = "Choose image…";
+
+/// Plan 264 C2: the pictures (asset ids) any camera's Background shows:
+/// every camera's, not only the selected one, since each keeps its own.
+pub fn camera_pictures_in_use(backgrounds: Option<&Value>) -> std::collections::BTreeSet<String> {
+    backgrounds
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|cameras| cameras.values())
+        .filter(|background| mode(background) == "image")
+        .filter_map(|background| string(background.get("assetId")))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Plan 264 C2: the assets some slot of `before` holds and no slot of
+/// `after` does (a Remove, a Replace image…, a Replace which background?,
+/// an OBS import into a full slot). The file stays on disk and registers
+/// again at the next launch, so a camera still naming one would keep
+/// showing a picture the library no longer has.
+pub fn pictures_leaving_library(
+    before: &crate::assets::BackgroundAssetRegistry,
+    after: &crate::assets::BackgroundAssetRegistry,
+) -> std::collections::BTreeSet<String> {
+    let kept: std::collections::BTreeSet<&str> = after
+        .slots
+        .iter()
+        .filter_map(|slot| slot.asset_id.as_deref())
+        .collect();
+    before
+        .slots
+        .iter()
+        .filter_map(|slot| slot.asset_id.as_deref())
+        .filter(|id| !kept.contains(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Plan 264 C2: the cameras' Backgrounds with every picture in `gone`
+/// turned Off (each keeps the rest of its setting, as the Off tile does),
+/// or none when no camera shows one of them.
+pub fn backgrounds_without_pictures(
+    backgrounds: Option<&Value>,
+    gone: &std::collections::BTreeSet<String>,
+) -> Option<Value> {
+    let cameras = backgrounds?.as_object()?;
+    let mut changed = false;
+    let next: serde_json::Map<String, Value> = cameras
+        .iter()
+        .map(|(camera, background)| {
+            let uses_gone = mode(background) == "image"
+                && string(background.get("assetId")).is_some_and(|id| gone.contains(id));
+            if uses_gone {
+                changed = true;
+                (
+                    camera.clone(),
+                    background_for_choice(background, &ChoiceId::Off),
+                )
+            } else {
+                (camera.clone(), background.clone())
+            }
+        })
+        .collect();
+    changed.then_some(Value::Object(next))
+}
+
 /// `CameraBackgroundChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {

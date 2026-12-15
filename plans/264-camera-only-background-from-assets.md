@@ -12,8 +12,9 @@
   recording. We have a feature request where a user wants to be like he is in
   the office, with the background in the corner or wherever his camera is,
   but the screen recording to stay without the background."
-- **State:** C1 built in draft PR (branch
-  `feat/camera-only-background-from-assets`). C2 and C3 not started.
+- **State:** C1 and C2 built in draft PR 3131 (branch
+  `feat/camera-only-background-from-assets`); the owner gave it a freeze
+  exception for the next beta on 2026-12-15. C3 not started.
 - **Base:** `origin/main` `84c71cfab` (2026-12-15).
 - **Route:** Orchestrator, then Implementation with UI/Product Design, fit 8,
   Claude Hub Opus.
@@ -157,9 +158,9 @@ All plan 258 invariants hold untouched, because the treatment rule
   the camera keeps showing it, across relaunches, while the picture is gone
   from Images and from every picker (the Camera row reads "Picture"). That
   is not a leak of the room, but the user can no longer see or undo the
-  pick where they expect. **C2 must land before this ships**: Remove and
-  Replace image… on a picture a camera uses say so and set that camera to
-  Off.
+  pick where they expect. **C2 (built in the same PR) closes it**: Remove
+  and Replace image… on a picture a camera uses say so and set that camera
+  to Off.
 
 ## Recordings and streams
 
@@ -193,12 +194,43 @@ different source and never passes the stage.
   devices-Off profile with the fixture camera shows an imported picture
   behind the fixture person and the screen untouched (window-only shots).
 
-### C2: Removing a picture the camera uses (must land before C1 ships)
+### C2: Removing a picture the camera uses (built in the same PR)
 
-Remove and Replace image… on a slot whose asset is some camera's background
-say so in the confirmation ("Your camera uses this picture. Its background
-turns off."), and set those cameras to Off. Test: the confirmation copy and
-the settings write.
+The owner asked for PR 3131 to ship in the next beta, so C2 is built in it.
+
+- **Rule (Studio):** whenever a write to the Images library drops a picture
+  from every slot (Remove, Replace image…, "Replace which background?", an
+  OBS import into a full slot), every camera whose Background shows that
+  picture turns Off, in the stored settings (`turn_off_camera_pictures`,
+  from `pictures_leaving_library` and `backgrounds_without_pictures`). The
+  selected camera's commit carries it to the live stage at once; a camera
+  that is not selected takes it when it renders. The file stays on disk and
+  registers again at launch, but no camera names it any more, so a relaunch
+  never brings the gone picture back. A rename or a style change drops
+  nothing and writes nothing.
+- **Warning (Images), no toast:** the camera line, "Your camera uses this
+  picture as its background. Its background turns off, so viewers see the
+  room behind you.", is said before anything happens:
+  - Remove on a picture any camera shows always asks (even a slot that
+    would otherwise remove at once), with the line after the usual
+    description.
+  - Replace image… on such a picture asks first ("Replace {name}?", the
+    line, Cancel and "Choose image…", the chrome primary since a replace
+    destroys nothing), then opens the file picker.
+  - "Replace which background?" adds the line when the slot picked holds
+    such a picture.
+  - The OBS import has no Images dialog; the rule still turns the camera
+    Off there.
+- **Privacy:** Off is what the user confirmed after reading that viewers
+  will see the room; nothing turns a camera Off without that warning except
+  the OBS import. While the picture is still registered (until the next
+  launch) the stage keeps its picture until the Off commit lands, so there
+  is no moment with a missing picture.
+- **Tests:** `a_picture_leaving_the_library_turns_off_the_cameras_that_show_it`
+  (app-core, the pure rules) and
+  `removing_or_replacing_a_camera_picture_turns_those_cameras_off` (Studio,
+  through the settings store and a reload); the camera line in the replace
+  copy test.
 
 ### C3: Proof in a recording
 

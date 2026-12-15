@@ -650,3 +650,65 @@ fn use_as_camera_background_waits_for_a_camera_the_platform_and_the_room() {
     let blur = background_for_choice(&off(), &ChoiceId::StrongBlur);
     assert_eq!(reason(&blur, true, false, "darwin"), None);
 }
+
+/// Plan 264 C2: a picture leaving the library turns off every camera that
+/// shows it, and only those.
+#[test]
+fn a_picture_leaving_the_library_turns_off_the_cameras_that_show_it() {
+    use crate::assets::{
+        create_default_registry, create_imported_asset, import_into_slot, remove_slot_asset,
+    };
+    let office = create_imported_asset(
+        "office-1",
+        "My office",
+        "videorc-asset://background/office-1.jpg",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    let library = import_into_slot(&create_default_registry(), "bg-03", office);
+
+    // Remove: the import leaves; Replace: the built-in it replaced leaves.
+    let removed = remove_slot_asset(&library, "bg-03");
+    assert_eq!(
+        pictures_leaving_library(&library, &removed),
+        ["office-1".to_string()].into_iter().collect()
+    );
+    assert_eq!(
+        pictures_leaving_library(&create_default_registry(), &library),
+        ["builtin-bg-03".to_string()].into_iter().collect()
+    );
+    // A rename or a style change keeps every picture.
+    assert!(pictures_leaving_library(&library, &library).is_empty());
+
+    let office_pick = background_for_choice(&off(), &ChoiceId::Image("office-1".into()));
+    let backgrounds = json!({
+        "cam-a": office_pick,
+        "cam-b": office_pick,
+        "cam-c": background_for_choice(&off(), &ChoiceId::Image("builtin-bg-06".into())),
+        "cam-d": background_for_choice(&off(), &ChoiceId::StrongBlur),
+    });
+    assert_eq!(
+        camera_pictures_in_use(Some(&backgrounds)),
+        ["builtin-bg-06".to_string(), "office-1".to_string()]
+            .into_iter()
+            .collect()
+    );
+    let gone = pictures_leaving_library(&library, &removed);
+    let next = backgrounds_without_pictures(Some(&backgrounds), &gone).unwrap();
+    assert_eq!(next["cam-a"]["mode"], "off");
+    assert_eq!(next["cam-b"]["mode"], "off");
+    assert_eq!(next["cam-c"], backgrounds["cam-c"]);
+    assert_eq!(next["cam-d"], backgrounds["cam-d"]);
+    assert_eq!(choice_id(&next["cam-a"]), Some(ChoiceId::Off));
+    assert!(!camera_pictures_in_use(Some(&next)).contains("office-1"));
+
+    // No camera shows a leaving picture: nothing to write.
+    let other: std::collections::BTreeSet<String> = ["builtin-bg-01".to_string()].into();
+    assert_eq!(
+        backgrounds_without_pictures(Some(&backgrounds), &other),
+        None
+    );
+    assert_eq!(backgrounds_without_pictures(None, &gone), None);
+    // A camera that is Off with an old asset id kept is not "in use".
+    assert_eq!(camera_pictures_in_use(Some(&next)).len(), 1);
+}

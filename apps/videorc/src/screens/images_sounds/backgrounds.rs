@@ -1,6 +1,7 @@
 //! Background-slot gallery tiles, Adjust-style popover, and "Replace which
 //! background?" dialog (issue #2681; parity P588, P1293, P1294).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{
@@ -18,8 +19,8 @@ use videorc_app_core::assets::{
     slot_display_status, slot_name,
 };
 use videorc_app_core::studio::camera_background_view::{
-    ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE, USE_AS_CAMERA_BACKGROUND, choice_id,
-    picture_file, use_as_camera_background_reason,
+    CAMERA_PICTURE_TURNS_OFF, ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE,
+    USE_AS_CAMERA_BACKGROUND, choice_id, picture_file, use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -57,9 +58,17 @@ pub(super) struct CameraDoor {
     pub background: Value,
     pub room_open: bool,
     pub platform: &'static str,
+    /// Plan 264 C2: the pictures any camera shows (not only the selected
+    /// one), so Remove and Replace can warn before turning them off.
+    pub pictures_in_use: BTreeSet<String>,
 }
 
 impl CameraDoor {
+    /// Plan 264 C2: some camera shows this picture as its Background.
+    pub fn in_use(&self, asset_id: &str) -> bool {
+        self.pictures_in_use.contains(asset_id)
+    }
+
     /// The selected camera's Background is this picture.
     pub fn on_camera(&self, asset_id: &str) -> bool {
         self.camera_selected
@@ -124,6 +133,16 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
 /// (`background-replace-dialog.tsx:108-111`).
 pub(super) fn replace_dialog_description(asset_name: &str) -> String {
     format!("All ten slots are in use, so \"{asset_name}\" takes the place of the one you pick.")
+}
+
+/// Plan 264 C2: `description`, with the camera line after it when a camera
+/// shows the picture that goes.
+pub(super) fn replace_with_camera_line(description: String, camera: bool) -> String {
+    if camera {
+        format!("{description} {CAMERA_PICTURE_TURNS_OFF}")
+    } else {
+        description
+    }
 }
 
 /// Exact Electron confirm button label (`background-replace-dialog.tsx:163`).
@@ -794,7 +813,7 @@ pub(super) fn background_slot_tile(
             move |window, cx| {
                 let slot_id = slot_id.clone();
                 panel.update(cx, |panel, cx| {
-                    panel.import_background(Some(slot_id), window, cx);
+                    panel.request_replace_background_image(slot_id, window, cx);
                 });
             }
         })
@@ -961,8 +980,14 @@ pub(super) fn replace_background_dialog(
     let pending = panel.pending_replace.as_ref();
     let chosen_slot = pending.and_then(|pending| panel.registry.slot(&pending.chosen_slot_id));
     let chosen_name = chosen_slot.map(|slot| slot_name(slot, &panel.registry));
+    // Plan 264 C2: the slot picked holds a picture a camera shows.
+    let camera_line = chosen_slot
+        .and_then(|slot| slot.asset_id.as_deref())
+        .is_some_and(|asset_id| panel.camera_door.in_use(asset_id));
     let description = pending
-        .map(|pending| replace_dialog_description(&pending.asset.name))
+        .map(|pending| {
+            replace_with_camera_line(replace_dialog_description(&pending.asset.name), camera_line)
+        })
         .unwrap_or_default();
 
     let fade = linear_gradient(
@@ -1175,6 +1200,15 @@ mod tests {
             "All ten slots are in use, so \"Studio Wall\" takes the place of the one you pick."
         );
         assert_eq!(replace_confirm_label(Some("Focus")), "Replace Focus");
+        // Plan 264 C2: the camera line rides after the description.
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), true),
+            format!("Pick one. {CAMERA_PICTURE_TURNS_OFF}")
+        );
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), false),
+            "Pick one."
+        );
         assert_eq!(replace_confirm_label(None), "Replace background");
     }
 }

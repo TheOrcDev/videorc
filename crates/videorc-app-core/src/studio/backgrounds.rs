@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 
 use crate::client::RpcError;
 
-use super::scene_switch::SwitchRefusal;
-use super::settings::{SettingWrite, keys};
+use super::camera_background_view::{backgrounds_without_pictures, pictures_leaving_library};
+use super::js_value::string;
+use super::scene_switch::{SwitchRefusal, TransactionOptions};
+use super::settings::{SettingWrite, StudioSettings, keys};
 use super::{Inner, Studio, StudioBackend};
 use crate::assets::background_registry::{
     BackgroundAsset, BackgroundAssetRegistry, BackgroundStylePatch, LiveBackgroundSettingsPatch,
@@ -124,7 +126,7 @@ impl<B: StudioBackend> Studio<B> {
         self: &Arc<Self>,
         slot_id: &str,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, clear_scene) = {
+        let (current, next, clear_scene) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let removed_asset_id = current.slot(slot_id).and_then(|slot| slot.asset_id.clone());
@@ -139,13 +141,77 @@ impl<B: StudioBackend> Studio<B> {
             let clear_scene = current.active_slot_id.as_deref() == Some(slot_id)
                 || (removed_asset_id.is_some() && removed_asset_id == scene_asset_id);
             let next = remove_slot_asset(&current, slot_id);
-            (next, clear_scene)
+            (current, next, clear_scene)
         };
         self.persist_background_registry(&next).await?;
+        self.turn_off_camera_pictures(&current, &next).await;
         if clear_scene {
             let _ = self.apply_working_background(None).await;
         }
         Ok(next)
+    }
+
+    /// Plan 264 C2: every camera whose Background is a picture that just left
+    /// the library (`before` to `after`) turns Off. The managed file stays on
+    /// disk and registers again at the next launch, so without this the
+    /// camera would keep showing a picture that is gone from Images and from
+    /// every picker, across relaunches. The selected camera's commit carries
+    /// it to the live stage at once, as a pick does (no toast: Images'
+    /// confirmation said so first). Any camera that is not selected is
+    /// written only and takes it when it renders.
+    async fn turn_off_camera_pictures(
+        self: &Arc<Self>,
+        before: &BackgroundAssetRegistry,
+        after: &BackgroundAssetRegistry,
+    ) {
+        let gone = pictures_leaving_library(before, after);
+        if gone.is_empty() {
+            return;
+        }
+        let layout = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            let Some(next) = backgrounds_without_pictures(settings.get("cameraBackgrounds"), &gone)
+            else {
+                return;
+            };
+            settings.set("cameraBackgrounds", next);
+            let write = SettingWrite::Put {
+                key: keys::SETTINGS.to_string(),
+                value: settings.stored(),
+            };
+            if let Err(error) = inner.stage_writes(&[write], &self.config.logger) {
+                self.config.logger.warn(format!(
+                    "[backgrounds] a camera's background was not turned off: {}",
+                    error.message
+                ));
+                return;
+            }
+            string(inner.capture.config["sources"].get("cameraId"))
+                .filter(|id| !id.is_empty())
+                .map(|camera| {
+                    super::camera_background::camera_output_layout(
+                        &inner.capture.config["layout"],
+                        Some(camera),
+                        &settings,
+                    )
+                })
+        };
+        self.publish();
+        let _ = self.flush_settings().await;
+        if let Some(layout) = layout {
+            let _ = self
+                .request_layout_transaction(
+                    layout,
+                    TransactionOptions {
+                        quiet: true,
+                        ..TransactionOptions::default()
+                    },
+                )
+                .await;
+        }
     }
 
     /// Restores an empty slot's curated built-in picture (`restoreSlotDefault`).
@@ -168,7 +234,7 @@ impl<B: StudioBackend> Studio<B> {
         slot_id: &str,
         asset: BackgroundAsset,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, reapply) = {
+        let (current, next, reapply) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let was_active = current.active_slot_id.as_deref() == Some(slot_id);
@@ -176,9 +242,10 @@ impl<B: StudioBackend> Studio<B> {
             let reapply = was_active
                 .then(|| saved_background_for_slot(&next, slot_id))
                 .flatten();
-            (next, reapply)
+            (current, next, reapply)
         };
         self.persist_background_registry(&next).await?;
+        self.turn_off_camera_pictures(&current, &next).await;
         if let Some(saved) = reapply {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -193,11 +260,13 @@ impl<B: StudioBackend> Studio<B> {
         picture: &ManagedBackground,
         now: &str,
     ) -> Result<bool, RpcError> {
-        let mut next = self.background_registry();
+        let current = self.background_registry();
+        let mut next = current.clone();
         if !BackgroundLibrary::import_and_apply(&mut next, slot_id, picture, now) {
             return Ok(false);
         }
         self.persist_background_registry(&next).await?;
+        self.turn_off_camera_pictures(&current, &next).await;
         if let Some(saved) = saved_background_for_slot(&next, slot_id) {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -637,5 +706,84 @@ mod tests {
         assert_eq!(asset.name, "Warm Brick");
         assert_eq!(asset.style_defaults.fit, BackgroundFit::Fit);
         assert_eq!(asset.style_defaults.blur_px, 8.0);
+    }
+
+    /// Plan 264 C2: Replace image… and Remove on a picture cameras show
+    /// turn those cameras' backgrounds Off in the stored settings (so no
+    /// relaunch brings the gone picture back), and leave the rest alone.
+    #[tokio::test]
+    async fn removing_or_replacing_a_camera_picture_turns_those_cameras_off() {
+        let pick = |asset: &str| json!({"mode": "image", "blurPct": 70, "edges": "balanced", "assetId": asset});
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(
+                json!({
+                    "cameraBackgrounds": {
+                        "cam-a": pick("custom-office"),
+                        "cam-b": pick("custom-office"),
+                        "cam-c": pick("builtin-bg-03"),
+                        "cam-d": pick("builtin-bg-06"),
+                        "cam-e": {"mode": "blur", "blurPct": 70, "edges": "balanced"}
+                    }
+                })
+                .to_string(),
+            ),
+        );
+        let backend = Arc::new(StoreBackend::with_entries(initial));
+        let studio = hydrated_studio(backend.clone()).await;
+        let stored_cameras = |backend: &StoreBackend| {
+            let raw = backend.stored_value(keys::SETTINGS).unwrap();
+            let text = raw.as_str().map_or_else(|| raw.to_string(), str::to_string);
+            serde_json::from_str::<Value>(&text).unwrap()["cameraBackgrounds"].clone()
+        };
+
+        // Replace image… on bg-03: its built-in leaves, so cam-c goes Off.
+        let office = create_imported_asset(
+            "custom-office",
+            "My office",
+            "videorc-asset://background/custom-office.jpg",
+            None,
+            "2026-12-15T00:00:00Z",
+        );
+        studio
+            .import_background_into_slot("bg-03", office)
+            .await
+            .unwrap();
+        let cameras = stored_cameras(&backend);
+        assert_eq!(cameras["cam-c"]["mode"], "off");
+        assert_eq!(cameras["cam-a"]["mode"], "image");
+        assert_eq!(cameras["cam-d"]["mode"], "image");
+
+        // Importing into an empty slot drops nothing: no write.
+        let before = backend.stored_value(keys::SETTINGS);
+        studio.remove_background_slot("bg-10").await.unwrap();
+        let wall = create_imported_asset(
+            "custom-wall",
+            "Wall",
+            "videorc-asset://background/custom-wall.jpg",
+            None,
+            "2026-12-15T00:00:00Z",
+        );
+        studio
+            .import_background_into_slot("bg-10", wall)
+            .await
+            .unwrap();
+        assert_eq!(backend.stored_value(keys::SETTINGS), before);
+
+        // Remove the office: both cameras that show it go Off.
+        studio.remove_background_slot("bg-03").await.unwrap();
+        let cameras = stored_cameras(&backend);
+        assert_eq!(cameras["cam-a"]["mode"], "off");
+        assert_eq!(cameras["cam-b"]["mode"], "off");
+        assert_eq!(cameras["cam-d"], pick("builtin-bg-06"));
+        assert_eq!(cameras["cam-e"]["mode"], "blur");
+
+        // A fresh Studio (a relaunch) reads them Off.
+        let studio2 = hydrated_studio(backend.clone()).await;
+        let settings = studio2.snapshot().settings.studio;
+        let reloaded = settings.get("cameraBackgrounds").unwrap();
+        assert_eq!(reloaded["cam-a"]["mode"], "off");
+        assert_eq!(reloaded["cam-c"]["mode"], "off");
     }
 }

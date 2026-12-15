@@ -60,7 +60,7 @@ use videorc_kit::tokens::{Theme, radius, size, text};
 use super::backgrounds::{
     BackgroundStyleSliders, CameraDoor, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
     background_slot_tile, background_style_popover, live_background_style_popover,
-    remove_background_confirm_copy, replace_background_dialog,
+    remove_background_confirm_copy, replace_background_dialog, replace_with_camera_line,
 };
 use crate::app::shell::Shell;
 
@@ -137,6 +137,14 @@ enum PendingDelete {
         slot_id: String,
         name: String,
         applied: bool,
+        /// Plan 264 C2: a camera shows this picture; it turns off.
+        camera: bool,
+    },
+    /// Plan 264 C2: Replace image… on a picture a camera shows asks first,
+    /// then picks the new image.
+    ReplaceCameraPicture {
+        slot_id: String,
+        name: String,
     },
 }
 
@@ -176,7 +184,7 @@ pub struct ImagesPanel {
     pub(super) registry: BackgroundAssetRegistry,
     /// Plan 264 C1: the selected camera as Images' camera door sees it,
     /// kept so a camera or Background change repaints the tiles.
-    camera_door: CameraDoor,
+    pub(super) camera_door: CameraDoor,
     load_epoch: u64,
     rename: DialogHandle,
     rename_kind: RenameKind,
@@ -839,6 +847,11 @@ impl ImagesPanel {
                 self.delete.close(window, cx);
                 self.remove_background_slot(slot_id, cx);
             }
+            PendingDelete::ReplaceCameraPicture { slot_id, .. } => {
+                self.pending_delete = None;
+                self.delete.close(window, cx);
+                self.import_background(Some(slot_id), window, cx);
+            }
         }
     }
 
@@ -1065,6 +1078,7 @@ impl ImagesPanel {
             )
             .open,
             platform: crate::app::hotkeys::node_platform(),
+            pictures_in_use: camera_background_view::camera_pictures_in_use(backgrounds.as_ref()),
         }
     }
 
@@ -1190,7 +1204,13 @@ impl ImagesPanel {
             .as_ref()
             .and_then(|bg| bg.get("assetId"))
             .and_then(Value::as_str);
-        if !remove_slot_needs_confirm(&self.registry, &slot_id, scene_asset_id) {
+        // Plan 264 C2: a picture a camera shows always asks, and says so.
+        let camera = self
+            .registry
+            .slot(&slot_id)
+            .and_then(|slot| slot.asset_id.as_deref())
+            .is_some_and(|asset_id| self.camera_door.in_use(asset_id));
+        if !camera && !remove_slot_needs_confirm(&self.registry, &slot_id, scene_asset_id) {
             self.remove_background_slot(slot_id, cx);
             return;
         }
@@ -1204,7 +1224,33 @@ impl ImagesPanel {
             slot_id,
             name,
             applied,
+            camera,
         });
+        self.delete.open(window, cx);
+    }
+
+    /// A picture tile's Replace image…: straight to the file picker, unless
+    /// a camera shows the picture (plan 264 C2), when it asks first, since
+    /// that camera's background turns off.
+    pub(super) fn request_replace_background_image(
+        &mut self,
+        slot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.registry.slot(&slot_id) else {
+            return;
+        };
+        let camera = slot
+            .asset_id
+            .as_deref()
+            .is_some_and(|asset_id| self.camera_door.in_use(asset_id));
+        if !camera {
+            self.import_background(Some(slot_id), window, cx);
+            return;
+        }
+        let name = slot_name(slot, &self.registry).to_string();
+        self.pending_delete = Some(PendingDelete::ReplaceCameraPicture { slot_id, name });
         self.delete.open(window, cx);
     }
 
@@ -2595,18 +2641,44 @@ impl Render for ImagesPanel {
                     assets::DELETE_TAKEOVER_PREFIX,
                     assets::DELETE_TAKEOVER_SUFFIX
                 ),
-                Some(assets::DELETE_TAKEOVER_DESCRIPTION),
+                Some(assets::DELETE_TAKEOVER_DESCRIPTION.to_string()),
                 assets::DELETE_TAKEOVER,
             ),
-            Some(PendingDelete::BackgroundSlot { name, applied, .. }) => {
+            Some(PendingDelete::BackgroundSlot {
+                name,
+                applied,
+                camera,
+                ..
+            }) => {
                 let (title, desc) = remove_background_confirm_copy(*applied, name);
-                (title, Some(desc), assets::REMOVE_BACKGROUND)
+                (
+                    title,
+                    Some(replace_with_camera_line(desc.to_string(), *camera)),
+                    assets::REMOVE_BACKGROUND,
+                )
             }
+            Some(PendingDelete::ReplaceCameraPicture { name, .. }) => (
+                format!(
+                    "{}{name}?",
+                    camera_background_view::REPLACE_CAMERA_PICTURE_TITLE_PREFIX
+                ),
+                Some(camera_background_view::CAMERA_PICTURE_TURNS_OFF.to_string()),
+                camera_background_view::REPLACE_CAMERA_PICTURE_CONFIRM,
+            ),
             None => (
                 assets::DELETE_BANNER_TITLE.to_string(),
                 None,
                 assets::DELETE_BANNER,
             ),
+        };
+        // A replace destroys nothing: the chrome primary, not Delete's red.
+        let delete_confirm_variant = if matches!(
+            self.pending_delete,
+            Some(PendingDelete::ReplaceCameraPicture { .. })
+        ) {
+            ButtonVariant::Default
+        } else {
+            ButtonVariant::Destructive
         };
         let weak_delete_close = entity.downgrade();
         let mut delete_dialog = Dialog::new("images-delete", &self.delete, delete_title)
@@ -2651,7 +2723,7 @@ impl Render for ImagesPanel {
             .footer(
                 Button::new("images-delete-confirm")
                     .label(delete_confirm_label)
-                    .variant(ButtonVariant::Destructive)
+                    .variant(delete_confirm_variant)
                     .disabled(self.deleting_banner)
                     .on_click({
                         let entity = entity.clone();
