@@ -247,6 +247,11 @@ impl TestAppContext {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
     }
 
+    /// The mouse cursor the window last asked the platform to show.
+    pub fn cursor_style(&self) -> crate::CursorStyle {
+        self.test_platform.cursor_style()
+    }
+
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
     pub fn new_app(&self) -> TestAppContext {
         Self::build(self.dispatcher.clone(), self.fn_name)
