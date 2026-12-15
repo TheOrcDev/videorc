@@ -168,6 +168,7 @@ enum Range {
     Tagged {
         create: ColourWithHeadroom,
         high: NonNull<NSString>,
+        standard: NonNull<NSString>,
     },
 }
 
@@ -178,20 +179,30 @@ impl Range {
             unsafe { msg_send![objc2::class!(CALayer), instancesRespondToSelector: selector] }
         };
         if responds(sel!(setPreferredDynamicRange:))
-            && let (Some(create), Some(high)) = (
+            && let (Some(create), Some(high), Some(standard)) = (
                 symbol(c"CGColorCreateWithContentHeadroom"),
                 symbol(c"CADynamicRangeHigh"),
+                symbol(c"CADynamicRangeStandard"),
             )
         {
             // SAFETY: the symbol is CoreGraphics' function of this
             // signature (CGColor.h, macOS 26).
             let create =
                 unsafe { std::mem::transmute::<*mut c_void, ColourWithHeadroom>(create.as_ptr()) };
-            // SAFETY: the symbol is QuartzCore's `CADynamicRange const`, an
-            // `NSString *` that lives as long as the framework.
-            let high = unsafe { *high.as_ptr().cast::<*mut NSString>() };
-            if let Some(high) = NonNull::new(high) {
-                return Range::Tagged { create, high };
+            // SAFETY: the symbols are QuartzCore's `CADynamicRange const`s,
+            // `NSString *`s that live as long as the framework.
+            let (high, standard) = unsafe {
+                (
+                    *high.as_ptr().cast::<*mut NSString>(),
+                    *standard.as_ptr().cast::<*mut NSString>(),
+                )
+            };
+            if let (Some(high), Some(standard)) = (NonNull::new(high), NonNull::new(standard)) {
+                return Range::Tagged {
+                    create,
+                    high,
+                    standard,
+                };
             }
         }
         if responds(sel!(setWantsExtendedDynamicRangeContent:)) {
@@ -206,6 +217,18 @@ impl Range {
             Range::Standard => "standard",
             Range::Extended => "extended",
             Range::Tagged { .. } => "tagged",
+        }
+    }
+
+    /// The headroom the light may use on a screen whose potential is
+    /// `potential`: none where this macOS can't draw past standard white
+    /// (macOS 12 and 13 still report the screen's potential; Neon review of
+    /// #3133), so the slider keeps its plain ramp and the popover its
+    /// "turn up your screen's brightness" line there.
+    fn usable_headroom(self, potential: f64) -> f64 {
+        match self {
+            Range::Standard => 1.0,
+            Range::Extended | Range::Tagged { .. } => headroom(potential),
         }
     }
 
@@ -253,38 +276,24 @@ impl Range {
         made.unwrap_or_else(|| srgb(look, alpha as f32))
     }
 
-    /// Lets `layer` show `output` past standard white.
+    /// Lets `layer` show `output` past standard white, or sets it back to
+    /// standard (the light layer outlives each rebuild).
     fn apply(self, layer: &CALayer, output: Output) {
-        if !matches!(output, Output::Extended { .. }) {
-            return;
-        }
+        let extended = matches!(output, Output::Extended { .. });
         match self {
-            Range::Tagged { high, .. } => {
+            Range::Tagged { high, standard, .. } => {
+                let range = if extended { high } else { standard };
                 // SAFETY: macOS 26's setter (checked in `of_system`) with
                 // QuartzCore's own constant.
                 unsafe {
-                    let _: () = msg_send![layer, setPreferredDynamicRange: high.as_ref()];
+                    let _: () = msg_send![layer, setPreferredDynamicRange: range.as_ref()];
                 }
                 // Also macOS 14's request, deprecated but still answered on
                 // 26: the tagged range alone left the screen's headroom at
                 // 1.0 in the 12-15 check.
-                // SAFETY: NSObject's respondsToSelector:, then the setter.
-                unsafe {
-                    let responds: bool = msg_send![
-                        layer,
-                        respondsToSelector: sel!(setWantsExtendedDynamicRangeContent:)
-                    ];
-                    if responds {
-                        let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: true];
-                    }
-                }
+                wants_extended(layer, extended);
             }
-            Range::Extended => {
-                // SAFETY: macOS 14's setter (checked in `of_system`).
-                unsafe {
-                    let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: true];
-                }
-            }
+            Range::Extended => wants_extended(layer, extended),
             Range::Standard => {}
         }
     }
@@ -315,6 +324,20 @@ impl Range {
                 json!(wants)
             }
             Range::Standard => Value::Null,
+        }
+    }
+}
+
+/// `wantsExtendedDynamicRangeContent` on `layer`, where it has it.
+fn wants_extended(layer: &CALayer, wants: bool) {
+    // SAFETY: NSObject's respondsToSelector:, then macOS 14's setter.
+    unsafe {
+        let responds: bool = msg_send![
+            layer,
+            respondsToSelector: sel!(setWantsExtendedDynamicRangeContent:)
+        ];
+        if responds {
+            let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: wants];
         }
     }
 }
@@ -669,6 +692,10 @@ impl Panel {
             Output::Standard { alpha } => f64::from(alpha),
             Output::Extended { .. } => 1.0,
         };
+        // The light layer too: the pointer's recede mask draws it through
+        // an offscreen pass, which must keep the extended range (Neon
+        // review of #3133).
+        range.apply(&self.light, output);
         let solid = range.colour(look, output, alpha);
         let clear = range.colour(look, output, 0.0);
         let height = size.1;
@@ -827,6 +854,9 @@ impl Presenter for MacPresenter {
 
     fn refresh_screens(&mut self) {
         self.screens = read_screens();
+        for screen in &mut self.screens {
+            screen.info.headroom = self.range.usable_headroom(screen.info.headroom);
+        }
     }
 
     fn screens(&self) -> Vec<ScreenInfo> {
@@ -927,6 +957,7 @@ impl Presenter for MacPresenter {
             "system": self.range.id(),
             "output": panel.built.map(|(.., output)| output.json()),
             "layer": panel.bands.first().map(|band| self.range.read_back(band)),
+            "lightLayer": self.range.read_back(&panel.light),
             "headroomNow": live.as_ref().map(|screen| screen.headroom_now),
             "headroomPotential": live.as_ref().map(|screen| screen.info.headroom),
         });
@@ -981,5 +1012,74 @@ impl Presenter for MacPresenter {
                 NSWindowSharingType::None
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videorc_app_core::ring_light::RingLightSettings;
+
+    fn screen(potential: f64, now: f64) -> MacScreen {
+        MacScreen {
+            info: ScreenInfo {
+                id: DisplayId::new("built-in"),
+                name: "Built-in Retina Display".into(),
+                builtin: true,
+                main: true,
+                size: (1512.0, 982.0),
+                scale: 2.0,
+                headroom: potential,
+            },
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 982.0)),
+            display: 1,
+            headroom_now: now,
+        }
+    }
+
+    fn at(brightness: f32) -> Look {
+        Look::of(&RingLightSettings {
+            brightness,
+            ..RingLightSettings::default()
+        })
+    }
+
+    /// Neon review of #3133: macOS 12 and 13 report a screen's potential
+    /// headroom but can't draw past standard white, so the light uses none
+    /// there: the 80 to 100 % ramp stays a plain opacity ramp and the
+    /// popover keeps its "turn up your screen's brightness" line.
+    #[test]
+    fn a_macos_without_extended_range_uses_no_headroom() {
+        assert_eq!(Range::Standard.usable_headroom(16.0), 1.0);
+        assert_eq!(Range::Extended.usable_headroom(16.0), 16.0);
+        assert_eq!(Range::Extended.usable_headroom(f64::NAN), 1.0);
+        let usable = Range::Standard.usable_headroom(16.0);
+        let plain = screen(usable, 1.0);
+        assert_eq!(
+            Range::Standard.output(&at(0.9), &plain, true),
+            Output::Standard { alpha: 0.9 }
+        );
+        assert_eq!(
+            super::super::ui::brightness_line(Some(usable)),
+            super::super::ui::MORE_LIGHT_LINE
+        );
+    }
+
+    #[test]
+    fn macos_14_follows_the_screens_current_headroom() {
+        let xdr = screen(Range::Extended.usable_headroom(5.0), 2.0);
+        assert_eq!(
+            Range::Extended.output(&at(1.0), &xdr, true),
+            Output::Extended { gain: 2.0 }
+        );
+        assert_eq!(
+            Range::Extended.output(&at(0.8), &xdr, true),
+            Output::Standard { alpha: 0.8 }
+        );
+        assert_eq!(
+            Range::Extended.output(&at(1.0), &xdr, false),
+            Output::Standard { alpha: 1.0 },
+            "arming and the invisible smoke never ask for EDR"
+        );
     }
 }

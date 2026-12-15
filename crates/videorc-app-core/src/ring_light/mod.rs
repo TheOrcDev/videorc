@@ -22,7 +22,7 @@ pub use color::{Warmth, kelvin_to_srgb, srgb_to_linear, warmth_word};
 pub use displays::{DisplayId, ScreenInfo, Target, target_display};
 pub use flash::FlashLimiter;
 pub use geometry::{
-    BandLayout, Corner, CornerPiece, Edge, EdgeRect, Rect, band_coverage, band_layout,
+    BandLayout, Corner, CornerPiece, Edge, EdgeRect, Rect, band_coverage, band_layout, band_pixels,
     coverage_strips, strips,
 };
 pub use settings::{Edges, RingLightSettings};
@@ -80,9 +80,14 @@ impl Look {
     /// At most 1.0 a presenter draws the colour at this opacity; above it,
     /// opaque in extended range.
     pub fn intensity(&self, headroom: f64) -> f32 {
-        let brightness = self
-            .brightness
-            .clamp(settings::MIN_BRIGHTNESS, settings::MAX_BRIGHTNESS);
+        // `NaN.clamp` is NaN, which would pass every test below and reach
+        // the presenter as an extended gain (Neon review of #3133).
+        let brightness = if self.brightness.is_finite() {
+            self.brightness
+                .clamp(settings::MIN_BRIGHTNESS, settings::MAX_BRIGHTNESS)
+        } else {
+            settings::DEFAULT_BRIGHTNESS
+        };
         let headroom = if headroom.is_finite() {
             headroom.max(1.0) as f32
         } else {
@@ -151,6 +156,17 @@ mod tests {
             let intensity = at(step as f32 / 100.0).intensity(3.2);
             assert!(intensity >= last, "{step}: {intensity} < {last}");
             last = intensity;
+        }
+    }
+
+    #[test]
+    fn a_brightness_that_is_not_a_number_reads_as_the_default() {
+        for brightness in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let look = Look {
+                brightness,
+                ..at(1.0)
+            };
+            assert_eq!(look.intensity(5.0), settings::DEFAULT_BRIGHTNESS);
         }
     }
 

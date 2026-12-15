@@ -133,8 +133,28 @@ pub struct BandLayout {
     pub corners: Vec<CornerPiece>,
 }
 
-/// The band in points: `width` of the short side, at least one pixel,
-/// snapped to the pixel grid at `scale`.
+/// The band in whole pixels for a short side of `short` pixels: `width` of
+/// it, at least one pixel, and at most a quarter of it, so the two bands
+/// and two rounded corners across the short side never overlap (at the
+/// widest, 25 %, rounding up on a 2234 px side would otherwise ask for
+/// 4 x 559 = 2236 px; Neon review of #3133).
+pub fn band_pixels(short: f64, width: f32) -> u32 {
+    let short = if short.is_finite() {
+        short.max(0.0)
+    } else {
+        0.0
+    };
+    let width = if width.is_finite() {
+        f64::from(width).max(0.0)
+    } else {
+        0.0
+    };
+    let most = (short / 4.0).floor().max(1.0);
+    (short * width).round().clamp(1.0, most) as u32
+}
+
+/// The band in points: [`band_pixels`] of the short side at `scale`,
+/// snapped to the pixel grid.
 fn band_points(size: (f64, f64), scale: f64, width: f32) -> (f64, u32) {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
@@ -142,8 +162,14 @@ fn band_points(size: (f64, f64), scale: f64, width: f32) -> (f64, u32) {
         1.0
     };
     let short = size.0.min(size.1).max(0.0);
-    let pixels = (short * f64::from(width) * scale).round().max(1.0);
-    (pixels / scale, pixels as u32)
+    let pixels = band_pixels(short * scale, width);
+    (f64::from(pixels) / scale, pixels)
+}
+
+/// Whether a piece covers any area (a strip squeezed out between two
+/// rounded corners at the widest band covers none, and is left out).
+fn has_area(rect: &Rect) -> bool {
+    rect.width > 0.0 && rect.height > 0.0
 }
 
 /// The layout for a screen of `size` points at `scale`, a band `width` of
@@ -199,7 +225,9 @@ pub fn band_layout(size: (f64, f64), scale: f64, width: f32, edges: Edges) -> Ba
                 Rect::new(x, start, band, end - start)
             }
         };
-        rects.push(EdgeRect { edge, rect });
+        if has_area(&rect) {
+            rects.push(EdgeRect { edge, rect });
+        }
     }
 
     let corners = Corner::ALL
@@ -255,6 +283,7 @@ pub fn strips(size: (f64, f64), scale: f64, width: f32, edges: Edges) -> Vec<Edg
             };
             EdgeRect { edge, rect }
         })
+        .filter(|strip| has_area(&strip.rect))
         .collect()
 }
 
@@ -352,12 +381,17 @@ pub fn coverage_strips(size: (f64, f64), band: f64, edges: Edges) -> Vec<EdgeRec
             };
             EdgeRect { edge, rect }
         })
+        // At the widest band the side strips can be squeezed out between
+        // the top and bottom ones: none is made (Windows would otherwise
+        // keep an old window for it on screen; Neon review of #3133).
+        .filter(|strip| has_area(&strip.rect))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ring_light::settings::MAX_WIDTH;
 
     const SCREEN: (f64, f64) = (1512.0, 982.0);
 
@@ -593,6 +627,107 @@ mod tests {
             coverage_strips((200.0, 120.0), 20.0, top_only)[0].rect,
             Rect::new(0.0, 0.0, 200.0, 20.0)
         );
+    }
+
+    fn overlaps(a: &Rect, b: &Rect) -> bool {
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+    }
+
+    /// Neon review of #3133: at the widest band, panels whose short side in
+    /// pixels is 2 or 3 past a multiple of four rounded the band up past a
+    /// quarter of it, giving strips a negative size and corners that
+    /// overlapped. 16" MacBook Pro, 15" MacBook Air, 14" MacBook Pro at
+    /// More Space (all 2x), and a 1x panel.
+    #[test]
+    fn the_widest_band_fits_four_times_across_every_panel() {
+        let panels = [
+            ((1728.0, 1117.0), 2.0),
+            ((1710.0, 1107.0), 2.0),
+            ((1800.0, 1169.0), 2.0),
+            ((1512.0, 982.0), 1.0),
+            ((1117.0, 1728.0), 2.0),
+        ];
+        let sets = [
+            Edges::ALL,
+            Edges {
+                top: true,
+                left: true,
+                right: true,
+                bottom: false,
+            },
+        ];
+        for (size, scale) in panels {
+            for edges in sets {
+                let layout = band_layout(size, scale, MAX_WIDTH, edges);
+                let short_pixels = (size.0.min(size.1) * scale) as u32;
+                assert!(
+                    4 * layout.band_pixels <= short_pixels,
+                    "{size:?}@{scale}: band {} px",
+                    layout.band_pixels
+                );
+                let mut pieces: Vec<Rect> = layout.edges.iter().map(|strip| strip.rect).collect();
+                pieces.extend(layout.corners.iter().map(|piece| piece.rect));
+                for (index, piece) in pieces.iter().enumerate() {
+                    assert!(
+                        piece.width > 0.0 && piece.height > 0.0,
+                        "{size:?}@{scale} {edges:?}: {piece:?}"
+                    );
+                    for other in &pieces[index + 1..] {
+                        assert!(
+                            !overlaps(piece, other),
+                            "{size:?}@{scale} {edges:?}: {piece:?} overlaps {other:?}"
+                        );
+                    }
+                }
+                for bar in strips(size, scale, MAX_WIDTH, edges) {
+                    assert!(bar.rect.width > 0.0 && bar.rect.height > 0.0, "{bar:?}");
+                }
+            }
+        }
+    }
+
+    /// Neon review of #3133: on a 1080 px Windows screen at the widest band
+    /// the side strips are squeezed out, so none is made (an empty one kept
+    /// an old window on screen), and no two strips overlap.
+    #[test]
+    fn the_widest_coverage_strips_leave_out_squeezed_sides() {
+        let size = (1920.0, 1080.0);
+        let band = f64::from(band_layout(size, 1.0, MAX_WIDTH, Edges::ALL).band_pixels);
+        assert_eq!(band, 270.0);
+        let all = coverage_strips(size, band, Edges::ALL);
+        assert_eq!(
+            all.iter().map(|strip| strip.edge).collect::<Vec<_>>(),
+            vec![Edge::Top, Edge::Bottom]
+        );
+        for panel in [(2234.0, 3456.0), (2214.0, 3420.0), (2338.0, 3600.0)] {
+            let size = (panel.1, panel.0);
+            let band = f64::from(band_layout(size, 1.0, MAX_WIDTH, Edges::ALL).band_pixels);
+            let strips = coverage_strips(size, band, Edges::ALL);
+            for (index, strip) in strips.iter().enumerate() {
+                assert!(
+                    strip.rect.width > 0.0 && strip.rect.height > 0.0,
+                    "{strip:?}"
+                );
+                for other in &strips[index + 1..] {
+                    assert!(!overlaps(&strip.rect, &other.rect), "{strip:?} {other:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_band_in_pixels_is_at_least_one_and_at_most_a_quarter() {
+        assert_eq!(band_pixels(2234.0, 0.25), 558);
+        assert_eq!(band_pixels(2236.0, 0.25), 559);
+        assert_eq!(band_pixels(982.0, 0.06), 59);
+        assert_eq!(band_pixels(10.0, 0.02), 1);
+        assert_eq!(
+            band_pixels(2.0, 0.25),
+            1,
+            "a tiny side still gets one pixel"
+        );
+        assert_eq!(band_pixels(f64::NAN, 0.25), 1);
+        assert_eq!(band_pixels(1000.0, f32::NAN), 1);
     }
 
     #[test]

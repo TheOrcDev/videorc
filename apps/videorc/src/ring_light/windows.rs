@@ -251,6 +251,10 @@ impl Strip {
         let width = self.rect.right - self.rect.left;
         let height = self.rect.bottom - self.rect.top;
         if width <= 0 || height <= 0 {
+            // Never reached ([`strip_rects`] leaves empty strips out), but a
+            // strip with nothing to draw must not keep its old picture.
+            // SAFETY: a window this strip created and owns.
+            unsafe { ShowWindow(self.window, SW_HIDE) };
             return Ok(());
         }
         let size = (
@@ -372,7 +376,9 @@ impl Strip {
 
 /// The strips for a screen, in physical pixels: the core's
 /// [`coverage_strips`] (every lit pixel inside one, the rounded corners'
-/// fade included), placed on the monitor.
+/// fade included), placed on the monitor. A strip with no pixels is left
+/// out, so `show` drops its window rather than leaving the old picture on
+/// screen (Neon review of #3133: the side strips at the widest band).
 fn strip_rects(screen: RECT, band: f64, look: &Look) -> Vec<RECT> {
     let size = (
         f64::from(screen.right - screen.left),
@@ -389,6 +395,7 @@ fn strip_rects(screen: RECT, band: f64, look: &Look) -> Vec<RECT> {
                 bottom: screen.top + (rect.y + rect.height).round() as i32,
             }
         })
+        .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
         .collect()
 }
 

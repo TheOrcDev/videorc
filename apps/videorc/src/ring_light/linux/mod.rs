@@ -466,9 +466,9 @@ fn frame_for(state: &Shared, want: &Want) -> Result<Frame, String> {
             let band = if compositor {
                 None
             } else {
-                let short = pixels.width.min(pixels.height) as f32;
+                let short = f64::from(pixels.width.min(pixels.height));
                 Some((
-                    (short * want.look.width).round().max(1.0) as u32,
+                    videorc_app_core::ring_light::band_pixels(short, want.look.width),
                     want.look.edges,
                 ))
             };

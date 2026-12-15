@@ -217,8 +217,17 @@ impl RingLightSettings {
     /// These settings with every value inside its range (after a setter
     /// took a value straight from a slider).
     pub fn clamped(mut self) -> Self {
-        self.brightness = self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
-        self.width = self.width.clamp(MIN_WIDTH, MAX_WIDTH);
+        // `NaN.clamp` is NaN: a value that is not a number takes its default.
+        self.brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+        } else {
+            DEFAULT_BRIGHTNESS
+        };
+        self.width = if self.width.is_finite() {
+            self.width.clamp(MIN_WIDTH, MAX_WIDTH)
+        } else {
+            DEFAULT_WIDTH
+        };
         self.warmth_kelvin = self.warmth_kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
         if self.edges.is_empty() {
             self.edges = Edges::ALL;
@@ -392,5 +401,14 @@ mod tests {
         assert_eq!(settings.width, MIN_WIDTH);
         assert_eq!(settings.warmth_kelvin, MIN_KELVIN);
         assert_eq!(settings.edges, Edges::ALL);
+
+        let not_numbers = RingLightSettings {
+            brightness: f32::NAN,
+            width: f32::INFINITY,
+            ..RingLightSettings::default()
+        }
+        .clamped();
+        assert_eq!(not_numbers.brightness, DEFAULT_BRIGHTNESS);
+        assert_eq!(not_numbers.width, DEFAULT_WIDTH);
     }
 }

@@ -84,6 +84,10 @@ pub fn kelvin_to_srgb(kelvin: u32) -> [f32; 3] {
 /// One sRGB channel (0 to 1) in linear light, as extended-range colour
 /// spaces take it (the macOS presenter's EDR colour).
 pub fn srgb_to_linear(channel: f32) -> f32 {
+    // `NaN.clamp` is NaN: a channel that is not a number is black.
+    if !channel.is_finite() {
+        return 0.0;
+    }
     let channel = channel.clamp(0.0, 1.0);
     if channel <= 0.040_45 {
         channel / 12.92
@@ -103,6 +107,8 @@ mod tests {
     #[test]
     fn linear_light_keeps_black_and_white_and_darkens_the_middle() {
         assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert_eq!(srgb_to_linear(f32::NAN), 0.0);
+        assert_eq!(srgb_to_linear(f32::INFINITY), 0.0);
         assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-6);
         assert!(close(srgb_to_linear(0.5), 0.214), "{}", srgb_to_linear(0.5));
         assert!(close(srgb_to_linear(0.02), 0.02 / 12.92));
