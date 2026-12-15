@@ -24,6 +24,8 @@ export interface RemoteState {
   systemAudioAvailable?: boolean
   /** Buddy Live is on; absent from apps that predate the Buddy key. */
   buddyLive?: boolean
+  /** Plan 263 R7: the ring light is on; absent from apps without it. */
+  ringLight?: boolean
   savedScenes?: Array<{ id: string; name: string }>
   activeSavedSceneId?: string | null
   layoutPreset?: string

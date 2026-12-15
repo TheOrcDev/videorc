@@ -84,6 +84,18 @@ pub enum AppRemoteAction {
     StreamManagerFrontOrClose,
     /// The Screen key tapped; revalidated against live displays by the app.
     StreamManagerScreenSwap { presenting: String, monitor: String },
+    /// Plan 263 R7: `ringLightOn`, `ringLightOff`, `ringLightToggle`. The
+    /// light lives in the app's main window; the app answers accepted, or
+    /// the reason it can't (unavailable, or pressed too fast).
+    RingLight(RingLightVerb),
+}
+
+/// Plan 263 R7: the ring light key's three forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingLightVerb {
+    On,
+    Off,
+    Toggle,
 }
 
 /// One key for the app, and where its answer goes. Answer it with
@@ -217,6 +229,11 @@ impl<B: StudioBackend> Studio<B> {
     /// Brings an app window to the front (shared with `agent_tools::open_window`).
     pub(super) async fn ask_app_window(&self, window: RemoteWindow) -> IntentOutcome {
         self.ask_app(AppRemoteAction::WindowFront(window)).await
+    }
+
+    /// Plan 263 R7: the ring light key, run by the app.
+    pub(super) async fn remote_ring_light(&self, verb: RingLightVerb) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLight(verb)).await
     }
 
     /// `streamManagerFrontOrClose`: the Screen key held.

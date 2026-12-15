@@ -4381,6 +4381,7 @@ mod tests {
                 exclude_current_process_windows: true,
                 updated_at: "2026-06-08T00:00:00Z".to_string(),
                 message: Some("screen stream started".to_string()),
+                matched_protected_window_ids: None,
             },
         );
 
@@ -4498,6 +4499,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "2026-11-04T00:00:00Z".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         }
     }
 

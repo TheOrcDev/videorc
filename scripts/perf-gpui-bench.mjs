@@ -6,6 +6,9 @@
 //                     [--devguard <bin>] [--seed <sqlite>] [--budgets scripts/perf-gpui-budgets.json]
 //                     [--wait-min N]  (wait for another lane's Videorc to quit first)
 //                     [--camera fixture]  (dev backend beside the app: the fixture camera moves)
+//                     [--ring-light on|visible]  (plan 263: the ring light on for every window;
+//                      `on` is the smoke's invisible presentation, `visible` draws it and is
+//                      attended only: it needs --attended)
 //
 // What it measures (each run is a cold launch on a fresh isolated profile;
 // medians and p95 over the runs or the repeats inside them):
@@ -86,7 +89,9 @@ function parseArgs(argv) {
     libraryRows: 500,
     pageRepeats: 5,
     waitMin: 0,
-    camera: 'none'
+    camera: 'none',
+    ringLight: 'off',
+    attended: false
   }
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i]
@@ -112,11 +117,21 @@ function parseArgs(argv) {
     else if (key === '--page-repeats') args.pageRepeats = Number(take())
     else if (key === '--wait-min') args.waitMin = Number(take())
     else if (key === '--camera') args.camera = take()
+    else if (key === '--ring-light') args.ringLight = take()
+    else if (key === '--attended') args.attended = true
     else throw new Error(`perf:gpui: unknown argument ${key}`)
   }
   if (!args.binary) throw new Error('perf:gpui: --binary <release Videorc> is required')
   if (!['none', 'fixture'].includes(args.camera))
     throw new Error('perf:gpui: --camera is none or fixture')
+  if (!['off', 'on', 'visible'].includes(args.ringLight))
+    throw new Error('perf:gpui: --ring-light is off, on or visible')
+  // Plan 263 STOP: a visible ring light lights the owner's screen, so only
+  // an attended run with the owner's go draws it.
+  if (args.ringLight === 'visible' && !args.attended)
+    throw new Error(
+      'perf:gpui: --ring-light visible draws on the screen; pass --attended (owner go only)'
+    )
   args.binary = resolve(args.binary)
   if (!existsSync(args.binary)) throw new Error(`perf:gpui: ${args.binary} does not exist`)
   // A release binary outside cargo's `target/<profile>/` runs as a packaged
@@ -237,6 +252,8 @@ async function launch({ args, runDir, label, env = {} }) {
       // committed fixture camera (a dev backend only: a release backend
       // refuses it, and refuses test-pattern frames to the Preview).
       VIDEORC_FIXTURE_CAMERA: args.camera === 'fixture' ? SMOKE_FIXTURE_CAMERA_DIR : '',
+      // The smoke run's ring light is invisible unless this asks (plan 263).
+      ...(args.ringLight === 'visible' ? { VIDEORC_RING_LIGHT_VISIBLE: '1' } : {}),
       ...env
     },
     timeoutMs: 120000,
@@ -505,6 +522,18 @@ async function quietRun({ args, runDir, results }) {
       `launch: backend ready ${r.launch.backendReadyMs} ms, connected ${r.launch.backendConnectedMs} ms, window+smoke ${r.launch.smokeServerMs} ms, first preview frame ${r.launch.firstPresentMs} ms (load ${r.launch.load1})`
     )
     const events = eventCounter(session.ws)
+    if (args.ringLight !== 'off') {
+      // On through the toggle's own path; past arming before any window.
+      await session.command('ring-light-set', { on: true })
+      await sleep(1500)
+      r.ringLight = await session.command('ring-light-state')
+      const want = args.ringLight === 'visible' ? 'visible' : 'invisible'
+      if (r.ringLight?.state !== 'on' || r.ringLight?.presentation !== want)
+        throw new Error(
+          `ring light: expected on (${want}), got ${r.ringLight?.state} (${r.ringLight?.presentation})`
+        )
+      log(`ring light: on, ${r.ringLight.presentation}, ${r.ringLight.panel?.bands} bands`)
+    }
     if (args.phases.includes('idle')) {
       await sleep(args.settleS * 1000)
       r.idle = await measureWindow(session, args.idleS, { events })

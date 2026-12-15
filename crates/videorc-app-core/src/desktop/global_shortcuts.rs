@@ -48,6 +48,13 @@ pub const FIXED_ACTIONS: [&str; 9] = [
     "layout-previous",
 ];
 
+/// The GPUI app's own actions, after Electron's (plan 263 R5: the ring
+/// light has no Electron twin). Unset by default.
+pub const GPUI_ACTIONS: [&str; 1] = [RING_LIGHT_TOGGLE];
+
+/// Plan 263 R5: turns the ring light on or off.
+pub const RING_LIGHT_TOGGLE: &str = "ring-light-toggle";
+
 /// `SCENE_SLOT_ACTIONS`: the nine scene positions (plan 231 D5).
 pub const SCENE_SLOT_ACTIONS: [&str; 9] = [
     "scene-slot-1",
@@ -95,6 +102,9 @@ pub struct GlobalShortcutsConfig {
     pub clip_mark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_mark_long: Option<String>,
+    /// Plan 263 R5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_light_toggle: Option<String>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -120,6 +130,7 @@ impl GlobalShortcutsConfig {
             "clip-mark-long" => &mut self.clip_mark_long,
             "layout-next" => &mut self.layout_next,
             "layout-previous" => &mut self.layout_previous,
+            RING_LIGHT_TOGGLE => &mut self.ring_light_toggle,
             _ => return None,
         })
     }
@@ -135,6 +146,7 @@ impl GlobalShortcutsConfig {
             "clip-mark-long" => self.clip_mark_long.clone(),
             "layout-next" => self.layout_next.clone(),
             "layout-previous" => self.layout_previous.clone(),
+            RING_LIGHT_TOGGLE => self.ring_light_toggle.clone(),
             _ => None,
         }
     }
@@ -230,7 +242,10 @@ pub fn scene_slot_accelerator(
 /// `isGlobalShortcutAction`: a fixed action, a scene position, or
 /// `scene:<id>` with a non-blank id of at most 128 characters.
 pub fn is_global_shortcut_action(action: &str) -> bool {
-    if FIXED_ACTIONS.contains(&action) || SCENE_SLOT_ACTIONS.contains(&action) {
+    if FIXED_ACTIONS.contains(&action)
+        || GPUI_ACTIONS.contains(&action)
+        || SCENE_SLOT_ACTIONS.contains(&action)
+    {
         return true;
     }
     match action.strip_prefix("scene:") {
@@ -269,6 +284,9 @@ pub fn global_shortcut_entries(
             action.to_string(),
             Some(scene_slot_accelerator(config, position, platform)),
         ));
+    }
+    for action in GPUI_ACTIONS {
+        entries.push((action.to_string(), config.fixed_value(action)));
     }
     entries
 }
@@ -491,6 +509,7 @@ pub fn global_shortcut_label(action: &str) -> String {
         "clip-mark-long" => "Save a 1-minute clip",
         "layout-next" => "Next scene",
         "layout-previous" => "Previous scene",
+        RING_LIGHT_TOGGLE => "Turn the ring light on or off",
         other => other,
     }
     .to_string()
@@ -661,6 +680,7 @@ pub fn global_shortcut_rows(
         .filter(|action| {
             *action != "system-audio-toggle" || system_audio_available || system_audio_bound
         })
+        .chain(GPUI_ACTIONS)
         .collect()
 }
 

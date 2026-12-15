@@ -59,6 +59,7 @@ mod platform;
 /// the About page, the update check and the release notes all read it.
 pub const APP_VERSION: &str = env!("VIDEORC_APP_VERSION");
 mod preview;
+mod ring_light;
 mod screens;
 // Plan 260 S2.5 (L6): the smoke command server and the UI driver, started
 // once the main window is up when a smoke asks for it. Some of the driver's
@@ -514,6 +515,8 @@ fn main() -> Result<()> {
     // core from the command line, the Apple Event and a second launch.
     let capture_state = capture::follow(runtime.handle(), capture_events);
     let sleep_guard = sleep::follow(runtime.handle(), capture_state.clone(), logger.clone());
+    // Plan 263 R5: the ring light's auto-on follows the session too.
+    let ring_light_capture = capture_state.clone();
     let permissions = Permissions::install(
         runtime.handle(),
         supervisor.restarter(),
@@ -794,6 +797,12 @@ fn main() -> Result<()> {
             });
         }
 
+        // Ring light (plan 263): off until the streamer turns it on, and only
+        // while the main window is open (`ExitGuard::close_main`, quit).
+        let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
+        ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
+        ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
+
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
             cx,
@@ -816,6 +825,8 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // The ring light's panel goes at once, before anything slower.
+            ring_light::quit(cx);
             // The preview releases its lease and destroys its surface while
             // the backend still answers.
             app::remote_keys::stop_taken_preview(&quit_preview, |preview| {
@@ -1522,6 +1533,9 @@ fn main() -> Result<()> {
             ExitGuard::watch_main_window(window, cx);
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
+                    // A hidden main window brought back by any route (the
+                    // Dock, a page key, a link): the ring light may turn on.
+                    ring_light::main_window_shown(cx);
                     focus_permissions.recheck();
                     settings.update(cx, |settings, cx| settings.refresh(cx));
                 } else {

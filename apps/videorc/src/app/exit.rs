@@ -149,6 +149,9 @@ impl ExitGuard {
     /// the others going first, an open Stream Manager or Notes kept the app
     /// running with no Studio (review I19).
     fn close_main(main: AnyWindowHandle, cx: &mut App) {
+        // The ring light lives only while the main window is open (plan
+        // 263, Q2); on macOS the window hides here rather than closing.
+        crate::ring_light::main_window_closed(cx);
         Self::close_others(main, cx);
         #[cfg(target_os = "macos")]
         let _ = main.update(cx, |_, window, _| {
@@ -156,6 +159,19 @@ impl ExitGuard {
         });
         #[cfg(not(target_os = "macos"))]
         let _ = main.update(cx, |_, window, _| window.remove_window());
+    }
+
+    /// Debug smokes (`main-window-close`, plan 263): the main window goes
+    /// the way its close button takes it, without the live question (a
+    /// smoke never runs live here). A smoke-launched app may have no active
+    /// window, so Close Window from the menu can't stand in for this.
+    #[cfg(debug_assertions)]
+    pub fn smoke_close_main(cx: &mut App) -> bool {
+        let Some(main) = Self::main_window(cx) else {
+            return false;
+        };
+        Self::close_main(main, cx);
+        true
     }
 
     /// Electron's `watchdogLive`: the session streams, or this computer's
@@ -183,6 +199,8 @@ impl ExitGuard {
                 let _ = crate::platform::current().show_window(window, true);
             });
             cx.activate(true);
+            // The ring light may be turned on again (plan 263, Q2).
+            crate::ring_light::main_window_shown(cx);
         }
     }
 

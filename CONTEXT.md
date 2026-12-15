@@ -111,6 +111,13 @@ The 9:16 twin of a livestream that goes out beside the horizontal one. It
 shows the scene on stream in that scene's 9:16 layout (plan 231 D4).
 _Avoid_: vertical leg, simulcast leg
 
+**Ring light**:
+The frame of light Videorc draws along the edges of one monitor to light the
+streamer's face, while Videorc's window is open. It is never in Videorc's own
+capture on macOS (plan 263).
+_Avoid_: light ring, edge light, fill light, ring (the Clips ring is a
+different thing)
+
 ### Scenes and sources
 
 **Scene**:

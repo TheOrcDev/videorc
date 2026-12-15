@@ -63,6 +63,15 @@ export function buddyKeyIntent(): Record<string, unknown> {
   return { kind: 'buddyLiveToggle' }
 }
 
+/** Plan 263 R7: the Ring light key, lit while the light is on. */
+export function ringLightKeyLit(state: State): boolean {
+  return state?.ringLight === true
+}
+
+export function ringLightKeyIntent(): Record<string, unknown> {
+  return { kind: 'ringLightToggle' }
+}
+
 /** The Stream Manager Screen key's settings (plan 230): two display ids. */
 export interface StreamManagerScreenKeySettings {
   presentingScreen?: string

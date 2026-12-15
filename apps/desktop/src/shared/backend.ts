@@ -470,6 +470,8 @@ export interface Device {
   detail?: string
   width?: number
   height?: number
+  /** Plan 263 R3: cameras only, the computer's built-in camera. */
+  builtin?: boolean
 }
 
 export interface DeviceList {
@@ -3493,6 +3495,11 @@ export interface PreviewScreenStatus {
   excludeCurrentProcessWindows: boolean
   updatedAt: string
   message?: string
+  /**
+   * Plan 263 R3: the protected window ids the display capture's filter
+   * really holds; absent for a capture with no such filter.
+   */
+  matchedProtectedWindowIds?: number[]
 }
 
 export interface PreviewLiveParams {

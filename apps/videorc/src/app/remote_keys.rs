@@ -69,6 +69,10 @@ pub fn install(
     })
     .detach();
     cx.observe_displays(|_, cx| report(cx)).detach();
+    // Plan 263 R7: the Ring light key's lit state.
+    if let Some(ring_light) = crate::ring_light::controller(cx) {
+        cx.observe(&ring_light, |_, cx| report(cx)).detach();
+    }
     studio.set_remote_app_listener(Some(listener));
     report(cx);
 }
@@ -80,13 +84,17 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
             presenting,
             monitor,
         } => stream_manager::window::screen_swap(presenting, monitor, cx),
+        // Plan 263 R7: the ring light key answers with its own reason.
+        AppRemoteAction::RingLight(verb) => crate::ring_light::remote(*verb, cx),
         action => {
             let done = match action {
                 AppRemoteAction::WindowFront(window) => window_front(*window, cx),
                 AppRemoteAction::StreamManagerFrontOrClose => {
                     stream_manager::window::front_or_close(cx)
                 }
-                AppRemoteAction::StreamManagerScreenSwap { .. } => unreachable!(),
+                AppRemoteAction::StreamManagerScreenSwap { .. } | AppRemoteAction::RingLight(_) => {
+                    unreachable!()
+                }
             };
             if done {
                 accepted()
@@ -153,6 +161,7 @@ fn facts(keys: &RemoteKeys, cx: &App) -> RemoteAppFacts {
             &super::frames::remote_displays(cx),
         ),
         screen_moves: screen_moves(),
+        ring_light: crate::ring_light::palette_state() == crate::ring_light::PaletteState::On,
     }
 }
 

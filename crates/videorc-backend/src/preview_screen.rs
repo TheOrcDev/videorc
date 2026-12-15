@@ -1115,6 +1115,12 @@ pub struct PreviewScreenShared {
     show_pending_since: Option<Instant>,
     /// Live frames held back while hidden.
     privacy_held_frames: u64,
+    /// Plan 263 R3: the protected ids the running ScreenCaptureKit display
+    /// filter actually holds (matched against its window list), set at start
+    /// and at every in-place filter update; `None` for a capture that builds
+    /// no such filter (a window source, another platform).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    matched_protected_window_ids: Option<Vec<u32>>,
     /// Plan 210 S3: the capture generation stamped on the next publish (a
     /// swap in place bumps it without replacing the store), and the
     /// generation of the frame now in `frame_store`. The compositor draws
@@ -2008,6 +2014,7 @@ async fn start_preview_screen_with_restart_signal(
         exclude_current_process_windows,
         updated_at: Utc::now().to_rfc3339(),
         message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
+        matched_protected_window_ids: None,
     };
     let start_lease =
         match begin_screen_start(&state, start_key.clone(), starting, layout_intent_id).await {
@@ -2475,6 +2482,8 @@ async fn execute_registered_preview_screen(
                 exclude_current_process_windows,
                 updated_at: Utc::now().to_rfc3339(),
                 message,
+                // Neon review 2: what the new filter matched, from the start.
+                matched_protected_window_ids: matched_protected_window_ids_of(&shared),
             };
             status.frames_captured = initial_frame.0;
             status.dropped_frames = initial_frame.1;
@@ -2589,6 +2598,7 @@ async fn execute_registered_preview_screen(
                 exclude_current_process_windows,
                 updated_at: Utc::now().to_rfc3339(),
                 message: Some(message),
+                matched_protected_window_ids: None,
             };
             if set_screen_status_for_start(
                 state,
@@ -3142,6 +3152,8 @@ async fn swap_screen_in_place(
         exclude_current_process_windows: plan.exclude_current_process_windows,
         updated_at: Utc::now().to_rfc3339(),
         message: outcome.message.clone(),
+        // Neon review 2: what the swapped filter matched, from the start.
+        matched_protected_window_ids: matched_protected_window_ids_of(&shared),
     };
     let installed = {
         let mut slot = state.preview_screen.lock().await;
@@ -3910,6 +3922,7 @@ async fn begin_forced_screen_restart(
             message: Some(
                 "Restarting native screen capture after verified degradation.".to_string(),
             ),
+            matched_protected_window_ids: None,
         };
         slot.status = starting.clone();
         slot.run_id = None;
@@ -4028,6 +4041,7 @@ async fn begin_failed_screen_recovery_retry(
             exclude_current_process_windows: config.exclude_current_process_windows,
             updated_at: Utc::now().to_rfc3339(),
             message: Some("Retrying the failed native screen recovery generation.".to_string()),
+            matched_protected_window_ids: None,
         };
         slot.status = starting.clone();
         slot.run_id = None;
@@ -4729,6 +4743,7 @@ pub(crate) async fn test_install_starting_screen_generation(
         exclude_current_process_windows: false,
         updated_at: Utc::now().to_rfc3339(),
         message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
+        matched_protected_window_ids: None,
     };
     PreviewScreenStartingIdentity {
         source_key,
@@ -5185,6 +5200,25 @@ fn normalized_protected_overlay_window_ids(mut window_ids: Vec<u32>) -> Vec<u32>
     window_ids.sort_unstable();
     window_ids.dedup();
     window_ids
+}
+
+/// Plan 263 R3 gap 3: the protected ids ScreenCaptureKit's window list
+/// actually had, so the filter holds them: never an echo of the request. An
+/// id absent from the list (a window not on screen, the panel not yet shown,
+/// the `CurrentProcessContent` fallback that lists only this process) is
+/// left out, and the status says so by its absence.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn matched_protected_overlay_window_ids(
+    listed: impl IntoIterator<Item = u32>,
+    protected_ids: &[u32],
+) -> Vec<u32> {
+    let mut matched: Vec<u32> = listed
+        .into_iter()
+        .filter(|window_id| should_exclude_protected_overlay_window(*window_id, protected_ids))
+        .collect();
+    matched.sort_unstable();
+    matched.dedup();
+    matched
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -5900,6 +5934,16 @@ async fn apply_reused_screen_exclusion(
                 active.protected_overlay_window_ids == protected_overlay_window_ids
             });
             if still_current && slot.status.state == PreviewScreenState::Live {
+                // Plan 263 R3: what the updated filter matched, at once.
+                let matched = slot.active.as_ref().and_then(|active| {
+                    active
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .matched_protected_window_ids
+                        .clone()
+                });
+                slot.status.matched_protected_window_ids = matched;
                 slot.status.message =
                     Some(SCREEN_PREVIEW_REUSED_EXCLUSION_APPLIED_MESSAGE.to_string());
                 slot.status.updated_at = Utc::now().to_rfc3339();
@@ -6022,6 +6066,7 @@ fn screen_shared_snapshot(shared: &Arc<StdMutex<PreviewScreenShared>>) -> Screen
         frame_store_stats: guard.frame_store.stats(),
         last_error: guard.last_error.clone(),
         capture_timings: guard.capture_timings.snapshot(),
+        matched_protected_window_ids: guard.matched_protected_window_ids.clone(),
     }
 }
 
@@ -6039,6 +6084,19 @@ fn latest_d3d11_frame(
     }
 }
 
+/// Plan 263 R3: the protected ids the capture's filter holds now (set by
+/// the native start, swap and in-place update), for a status built outside
+/// the metrics poll.
+fn matched_protected_window_ids_of(
+    shared: &Arc<StdMutex<PreviewScreenShared>>,
+) -> Option<Vec<u32>> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .matched_protected_window_ids
+        .clone()
+}
+
 fn apply_screen_snapshot_to_status(
     status: &mut PreviewScreenStatus,
     snapshot: &ScreenSharedSnapshot,
@@ -6047,6 +6105,8 @@ fn apply_screen_snapshot_to_status(
     status.frames_captured = snapshot.frames_captured;
     status.dropped_frames = snapshot.dropped_frames;
     status.source_fps = snapshot.source_fps.or(Some(f64::from(target_fps)));
+    // Plan 263 R3: what the filter holds now, never the request.
+    status.matched_protected_window_ids = snapshot.matched_protected_window_ids.clone();
     if let Some(frame) = snapshot.latest_frame.as_ref() {
         status.state = PreviewScreenState::Live;
         status.width = Some(frame.width);
@@ -6257,6 +6317,7 @@ struct ScreenSharedSnapshot {
     frame_store_stats: FrameStoreStats,
     last_error: Option<String>,
     capture_timings: PreviewScreenCaptureTimingStats,
+    matched_protected_window_ids: Option<Vec<u32>>,
 }
 
 fn idle_status(message: Option<String>) -> PreviewScreenStatus {
@@ -6284,6 +6345,7 @@ fn idle_status(message: Option<String>) -> PreviewScreenStatus {
         exclude_current_process_windows: true,
         updated_at: Utc::now().to_rfc3339(),
         message,
+        matched_protected_window_ids: None,
     }
 }
 
@@ -6316,6 +6378,7 @@ fn status_for_missing_source(
         exclude_current_process_windows: true,
         updated_at: Utc::now().to_rfc3339(),
         message: Some(message.to_string()),
+        matched_protected_window_ids: None,
     }
 }
 
@@ -6351,6 +6414,7 @@ fn failed_status(
         exclude_current_process_windows,
         updated_at: Utc::now().to_rfc3339(),
         message: Some(message),
+        matched_protected_window_ids: None,
     }
 }
 
@@ -7883,6 +7947,8 @@ mod macos {
     }
 
     struct ScreenSession {
+        /// Plan 263 R3: where the filter's matched ids are kept.
+        shared: Arc<StdMutex<PreviewScreenShared>>,
         stream: Retained<SCStream>,
         delegate: Retained<ScreenPreviewDelegate>,
         _filter: Retained<SCContentFilter>,
@@ -7972,7 +8038,12 @@ mod macos {
             selected_fps,
         ));
 
+        shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
         Ok(ScreenSession {
+            shared: Arc::clone(&shared),
             stream,
             delegate,
             _filter: selected.filter,
@@ -7997,6 +8068,9 @@ mod macos {
         source_height: u32,
         /// The target's rectangle in screen points (plan 210 S3).
         screen_rect: Option<ScreenRect>,
+        /// Plan 263 R3: the protected ids the display filter matched;
+        /// `None` for a window source (its filter is that one window).
+        matched_protected_window_ids: Option<Vec<u32>>,
     }
 
     fn screen_rect_of(frame: &CGRect) -> ScreenRect {
@@ -8031,11 +8105,18 @@ mod macos {
                 } else {
                     NSArray::<SCWindow>::new()
                 };
-                let excluded = protected_overlay_windows(
+                let (excluded, matched) = protected_overlay_windows(
                     content,
                     &config.protected_overlay_window_ids,
                     broad_excluded,
                 );
+                if matched.len() < config.protected_overlay_window_ids.len() {
+                    tracing::info!(
+                        "[videorc-capture-exclusion] matched {:?} of {:?}: the rest are not in ScreenCaptureKit's on-screen window list",
+                        matched,
+                        config.protected_overlay_window_ids
+                    );
+                }
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
                         SCContentFilter::alloc(),
@@ -8053,6 +8134,7 @@ mod macos {
                     source_height,
                     filter,
                     screen_rect: Some(screen_rect_of(&display_frame)),
+                    matched_protected_window_ids: Some(matched),
                 })
             }
             PreviewScreenSourceKind::Window => {
@@ -8116,6 +8198,7 @@ mod macos {
                     source_height: points_to_pixels(frame.size.height, scale),
                     filter,
                     screen_rect: Some(screen_rect_of(&frame)),
+                    matched_protected_window_ids: None,
                 })
             }
         }
@@ -8164,6 +8247,13 @@ mod macos {
                 && let Ok(content) =
                     load_shareable_content_once(ShareableContentQuery::CurrentProcessContent)
             {
+                // Plan 263 R3 gap 4: this list holds only the backend's own
+                // windows, never the app's, so no protected window (Notes,
+                // the Stream Manager, the ring light) can be matched: the
+                // status reports none matched and the app says so.
+                tracing::warn!(
+                    "[videorc-capture-exclusion] ScreenCaptureKit discovery timed out; the display capture runs on this process's content alone, so the app's protected windows are not in its filter"
+                );
                 return Ok(content);
             }
             return Err(NativeScreenStartup::Failed(format!(
@@ -8471,6 +8561,11 @@ mod macos {
         session.screen_rect = selected.screen_rect;
         let selected_fps = f64::from(capture_request.requested_fps);
         let message = session_message(&config.source_kind, &capture_request, selected_fps);
+        session
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
         session._filter = selected.filter;
         session._configuration = stream_config;
         session.native_width = capture_request.native_width;
@@ -8543,6 +8638,11 @@ mod macos {
             update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT,
             "content filter",
         )?;
+        session
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .matched_protected_window_ids = selected.matched_protected_window_ids.clone();
         session._filter = selected.filter;
         Ok(started_at.elapsed().as_millis() as u64)
     }
@@ -8966,23 +9066,31 @@ mod macos {
         excluded
     }
 
+    /// The windows to leave out, and the protected ids among them: the ids
+    /// ScreenCaptureKit listed, so the filter really holds them (plan 263
+    /// R3 gap 3; an id it did not list is never reported as excluded).
     fn protected_overlay_windows(
         content: &SCShareableContent,
         protected_ids: &[u32],
         mut excluded: Retained<NSArray<SCWindow>>,
-    ) -> Retained<NSArray<SCWindow>> {
+    ) -> (Retained<NSArray<SCWindow>>, Vec<u32>) {
         if protected_ids.is_empty() {
-            return excluded;
+            return (excluded, Vec::new());
         }
         let windows = unsafe { content.windows() };
+        let mut listed = Vec::new();
         for index in 0..windows.count() {
             let window = windows.objectAtIndex(index);
             let window_id = unsafe { window.windowID() };
             if should_exclude_protected_overlay_window(window_id, protected_ids) {
                 excluded = excluded.arrayByAddingObject(&window);
+                listed.push(window_id);
             }
         }
-        excluded
+        (
+            excluded,
+            matched_protected_overlay_window_ids(listed, protected_ids),
+        )
     }
 
     fn is_videorc_window(window: &SCWindow) -> bool {
@@ -9805,6 +9913,54 @@ mod tests {
         assert!(latest_frame_of_generation(&shared, 1).is_some());
     }
 
+    /// Plan 263 R3 gap 3: the matched ids are the listed ones only, never
+    /// the request: an id ScreenCaptureKit did not list is left out.
+    #[test]
+    fn matched_ids_exclude_an_id_absent_from_the_window_list() {
+        let protected = normalized_protected_overlay_window_ids(vec![977, 412, 5]);
+        assert_eq!(
+            matched_protected_overlay_window_ids([3, 412, 88, 977, 412], &protected),
+            vec![412, 977],
+            "5 was requested but not listed"
+        );
+        assert!(matched_protected_overlay_window_ids([1, 2, 3], &protected).is_empty());
+        assert!(matched_protected_overlay_window_ids([412], &[]).is_empty());
+    }
+
+    /// Plan 263 R3: the status carries what the filter holds now (set at
+    /// start and at each in-place update in the shared state), and none for
+    /// a capture that built no display filter.
+    /// Neon review 2: a status built at a fresh start or a swap reads the
+    /// filter's matched ids too, never an absent field.
+    #[test]
+    fn a_status_built_at_start_reads_the_matched_ids() {
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared {
+            matched_protected_window_ids: Some(vec![977]),
+            ..Default::default()
+        }));
+        assert_eq!(matched_protected_window_ids_of(&shared), Some(vec![977]));
+        shared.lock().unwrap().matched_protected_window_ids = None;
+        assert_eq!(matched_protected_window_ids_of(&shared), None);
+    }
+
+    #[test]
+    fn the_status_carries_the_filters_matched_ids() {
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared {
+            matched_protected_window_ids: Some(vec![412, 977]),
+            ..Default::default()
+        }));
+        let mut status = idle_status(None);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!(status.matched_protected_window_ids, Some(vec![412, 977]));
+        // An in-place update that no longer finds the panel.
+        shared.lock().unwrap().matched_protected_window_ids = Some(vec![412]);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!(status.matched_protected_window_ids, Some(vec![412]));
+        shared.lock().unwrap().matched_protected_window_ids = None;
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!(status.matched_protected_window_ids, None);
+    }
+
     /// Plan 210 S3: a frame's screen rectangle attributes it to a target
     /// while a swap is in flight, whichever side of the completion it lands.
     #[test]
@@ -10052,6 +10208,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                builtin: None,
                 id: "screen:screencapturekit:5".to_string(),
                 name: "LG ULTRAWIDE".to_string(),
                 kind: DeviceKind::Screen,
@@ -10497,6 +10654,7 @@ mod tests {
             exclude_current_process_windows: false,
             updated_at: Utc::now().to_rfc3339(),
             message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
+            matched_protected_window_ids: None,
         }
     }
 
@@ -10797,6 +10955,7 @@ mod tests {
             exclude_current_process_windows: false,
             updated_at: Utc::now().to_rfc3339(),
             message: Some("Live".to_string()),
+            matched_protected_window_ids: None,
         };
         slot.active = Some(NativeScreenPreviewThread {
             shared: Arc::clone(&shared),
@@ -13097,6 +13256,7 @@ mod tests {
             exclude_current_process_windows: false,
             updated_at: Utc::now().to_rfc3339(),
             message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
+            matched_protected_window_ids: None,
         };
 
         assert!(matches!(
@@ -13140,6 +13300,7 @@ mod tests {
             exclude_current_process_windows: false,
             updated_at: Utc::now().to_rfc3339(),
             message: Some(SCREEN_PREVIEW_REUSED_MESSAGE.to_string()),
+            matched_protected_window_ids: None,
         };
         set_screen_status(&state, live.clone()).await;
 
@@ -13186,6 +13347,7 @@ mod tests {
             exclude_current_process_windows: false,
             updated_at: Utc::now().to_rfc3339(),
             message: Some(SCREEN_PREVIEW_STARTING_MESSAGE.to_string()),
+            matched_protected_window_ids: None,
         };
 
         let lease = match begin_screen_start(&state, start_key, starting, None).await {
@@ -13331,6 +13493,7 @@ mod tests {
                 exclude_current_process_windows: true,
                 updated_at: Utc::now().to_rfc3339(),
                 message: Some("Live".to_string()),
+                matched_protected_window_ids: None,
             };
             slot.start_generation = 1;
             slot.active_generation = Some(1);
@@ -13411,6 +13574,7 @@ mod tests {
                 exclude_current_process_windows: false,
                 updated_at: Utc::now().to_rfc3339(),
                 message: Some("Live".to_string()),
+                matched_protected_window_ids: None,
             };
             slot.start_generation = 1;
             slot.active_generation = Some(1);
@@ -13612,5 +13776,125 @@ mod tests {
                 .map(|active| active.protected_overlay_window_ids.clone()),
             Some(vec![7, 42])
         );
+    }
+
+    /// Plan 263 fix 1: the ring light's panel joining and leaving the set
+    /// while a screen capture runs is taken in place, never by a restart (the
+    /// trade-off: no stop, the same run and generation), and the status
+    /// carries what the updated filter matched at once, which is what the
+    /// ring light confirms its exclusion from. The fake capture thread writes
+    /// the matched ids as `update_filter` does after `updateContentFilter`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_ring_light_panel_joins_a_running_capture_in_place_and_is_matched() {
+        const NOTES: u32 = 42;
+        const RING_LIGHT: u32 = 977;
+        let state = test_state();
+        let video = test_video();
+        let source_key = SourceKey::screen("screen:screencapturekit:5");
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::default()));
+        let (command_tx, command_rx) = std_mpsc::channel::<NativeScreenCommand>();
+        let observed = Arc::new(StdMutex::new(Vec::<Vec<u32>>::new()));
+        let stop_seen = Arc::new(AtomicBool::new(false));
+        let thread_shared = Arc::clone(&shared);
+        let thread_observed = Arc::clone(&observed);
+        let thread_stop_seen = Arc::clone(&stop_seen);
+        let join_handle = thread::Builder::new()
+            .name("videorc-test-fake-ring-light-filter".to_string())
+            .spawn(move || {
+                loop {
+                    match command_rx.recv() {
+                        Ok(NativeScreenCommand::UpdateFilter(request)) => {
+                            let ids = request.protected_overlay_window_ids.clone();
+                            thread_observed.lock().unwrap().push(ids.clone());
+                            // Every protected window is on screen here.
+                            thread_shared.lock().unwrap().matched_protected_window_ids =
+                                Some(matched_protected_overlay_window_ids(ids.clone(), &ids));
+                            let _ = request.reply.send(Ok(2));
+                        }
+                        Ok(NativeScreenCommand::Swap(request)) => {
+                            let _ = request.reply.send(Err("unexpected swap".to_string()));
+                        }
+                        Ok(NativeScreenCommand::Resize(request)) => {
+                            let _ = request.reply.send(Err("unexpected resize".to_string()));
+                        }
+                        Ok(NativeScreenCommand::Stop) => {
+                            thread_stop_seen.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn fake screen native thread");
+        shared.lock().unwrap().matched_protected_window_ids = Some(vec![NOTES]);
+        {
+            let mut slot = state.preview_screen.lock().await;
+            slot.source_key = Some(source_key.clone());
+            slot.run_id = Some("run-1".to_string());
+            let mut status = starting_screen_status(&source_key, &video);
+            status.state = PreviewScreenState::Live;
+            status.message = Some("Live".to_string());
+            status.matched_protected_window_ids = Some(vec![NOTES]);
+            slot.status = status;
+            slot.start_generation = 1;
+            slot.active_generation = Some(1);
+            slot.active = Some(NativeScreenPreviewThread {
+                shared: Arc::clone(&shared),
+                source: SelectedScreenSource {
+                    source_id: source_key.id.clone(),
+                    source_kind: PreviewScreenSourceKind::Screen,
+                    callback_cadence: ScreenCaptureCallbackCadence::Authoritative,
+                    display_id: Some(5),
+                    window_id: None,
+                },
+                ffmpeg_path: resolve_ffmpeg_path(None),
+                video: video.clone(),
+                include_cursor: true,
+                exclude_current_process_windows: false,
+                protected_overlay_window_ids: vec![NOTES],
+            });
+            slot.native_supervisor.lock().await.active = Some(OwnedNativeScreenPreviewThread {
+                stop_tx: command_tx,
+                join_handle: Some(join_handle),
+            });
+        }
+
+        // The ring light arms: its panel joins Notes in the set.
+        let mut params = screen_params(Some("screen:screencapturekit:5"), None);
+        params.protected_overlay_window_ids = vec![NOTES, RING_LIGHT];
+        let status = start_preview_screen(state.clone(), params).await;
+        assert_eq!(status.state, PreviewScreenState::Live);
+        assert_eq!(
+            status.message.as_deref(),
+            Some(SCREEN_PREVIEW_REUSED_EXCLUSION_APPLIED_MESSAGE)
+        );
+        assert_eq!(
+            status.matched_protected_window_ids,
+            Some(vec![NOTES, RING_LIGHT]),
+            "the ring light confirms from the matched ids at once"
+        );
+
+        // The light goes off: the panel leaves the set the same way.
+        let mut params = screen_params(Some("screen:screencapturekit:5"), None);
+        params.protected_overlay_window_ids = vec![NOTES];
+        let status = start_preview_screen(state.clone(), params).await;
+        assert_eq!(
+            status.message.as_deref(),
+            Some(SCREEN_PREVIEW_REUSED_EXCLUSION_APPLIED_MESSAGE)
+        );
+        assert_eq!(status.matched_protected_window_ids, Some(vec![NOTES]));
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![vec![NOTES, RING_LIGHT], vec![NOTES]]
+        );
+        assert!(
+            !stop_seen.load(Ordering::SeqCst),
+            "the ring light must never stop the capture"
+        );
+        let slot = state.preview_screen.lock().await;
+        assert_eq!(slot.run_id.as_deref(), Some("run-1"), "the same run");
+        assert_eq!(slot.active_generation, Some(1), "the same generation");
     }
 }
