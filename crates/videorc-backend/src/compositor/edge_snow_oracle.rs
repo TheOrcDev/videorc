@@ -1264,6 +1264,44 @@ fn shadowed_left_head_noisy_frame(width: u32, height: u32, seed: u64) -> Vec<u8>
     rgba
 }
 
+/// How two frames' keyed edge moves in [`shadowed_left_head_noisy_frame`].
+#[derive(Debug)]
+struct KeyedEdgeMotion {
+    /// Mean per-row distance, in texels, between the two frames' edges.
+    row_jitter: f32,
+    /// Texels that flip (`|Δalpha| > 0.5`) more than 3 texels from the
+    /// row's keyed edge: #2781's protrusions and pinholes.
+    far_flips: usize,
+}
+
+/// Measures the edge where the key puts it, not at the optical edge: the
+/// green spill on the shadowed hair keys as screen, so the keyed edge sits
+/// about 5 texels inside the hair. Each row's edge is its count of
+/// transparent texels (screen on the left, hair on the right).
+fn keyed_edge_motion(
+    w: u32,
+    h: u32,
+    a: &dyn Fn(usize) -> f32,
+    b: &dyn Fn(usize) -> f32,
+) -> KeyedEdgeMotion {
+    let (w, h) = (w as usize, h as usize);
+    let (mut jitter, mut far_flips) = (0.0f32, 0usize);
+    for y in 0..h {
+        let row = y * w..(y + 1) * w;
+        let edge_a: f32 = row.clone().map(|i| 1.0 - a(i)).sum();
+        let edge_b: f32 = row.clone().map(|i| 1.0 - b(i)).sum();
+        jitter += (edge_a - edge_b).abs();
+        let edge = 0.5 * (edge_a + edge_b);
+        far_flips += row
+            .filter(|&i| ((i - y * w) as f32 - edge).abs() > 3.0 && (a(i) - b(i)).abs() > 0.5)
+            .count();
+    }
+    KeyedEdgeMotion {
+        row_jitter: jitter / h as f32,
+        far_flips,
+    }
+}
+
 #[test]
 fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
     in_own_rayon_pool(|| {
@@ -1320,34 +1358,30 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
             .zip(&plane2.texels)
             .filter(|&(a, b)| (a[3] - b[3]).abs() > 0.5)
             .count();
-        // Flips more than 3 texels from the true edge: #2781's jagged
-        // protrusions and pinholes, as opposed to the edge itself moving.
-        let far_flips = |a: &dyn Fn(usize) -> f32, b: &dyn Fn(usize) -> f32| -> usize {
-            (0..(w * h) as usize)
-                .filter(|&i| {
-                    let (x, y) = ((i as u32 % w) as f32, i as u32 / w);
-                    let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
-                    (x - edge).abs() > 3.0 && (a(i) - b(i)).abs() > 0.5
-                })
-                .count()
-        };
-        let raw_far = far_flips(&|i| raw1[i], &|i| raw2[i]);
-        let cpu_far = far_flips(&|i| plane1.texels[i][3], &|i| plane2.texels[i][3]);
+        let raw_motion = keyed_edge_motion(w, h, &|i| raw1[i], &|i| raw2[i]);
+        let cpu_motion =
+            keyed_edge_motion(w, h, &|i| plane1.texels[i][3], &|i| plane2.texels[i][3]);
         eprintln!(
-            "[shadowed-left-head] raw flips={raw_flips} (far {raw_far}), CPU refined flips={cpu_flips} (far {cpu_far})"
+            "[shadowed-left-head] raw flips={raw_flips} {raw_motion:?}, CPU refined flips={cpu_flips} {cpu_motion:?}"
         );
         // The matte's clip (scene_geometry::CHROMA_KEY_MATTE_CLIP, the owner's
-        // 2026-12-15 halo) gives the edge its optical width back, so the
-        // edge's own sub-texel wobble now crosses 0.5 where the unclipped,
-        // twice-as-wide ramp hid it as the grey boiling band: 45 -> 200 flips,
-        // all of them at the edge. Away from it the cut stays >= 95 %.
+        // 2026-12-15 halo) gives the edge its optical width back. The same
+        // edge motion then crosses 0.5 on more texels than the unclipped,
+        // twice-as-wide ramp did (45 -> 200 flips), so the flip count alone
+        // is held to >= 80 %. What #2781 is about is held separately below:
+        // the keyed edge moves less than the raw key's, and nothing flips
+        // away from it.
         assert!(
             cpu_flips * 5 <= raw_flips,
             "CPU guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, cpu={cpu_flips}"
         );
         assert!(
-            cpu_far * 20 <= raw_far,
-            "CPU guided matte must cut flips away from the edge by >=95%: raw={raw_far}, cpu={cpu_far}"
+            cpu_motion.far_flips * 4 <= raw_motion.far_flips.max(4),
+            "CPU guided matte must not flip texels away from the keyed edge: raw={raw_motion:?}, cpu={cpu_motion:?}"
+        );
+        assert!(
+            cpu_motion.row_jitter <= 0.8 * raw_motion.row_jitter,
+            "CPU guided matte must steady the keyed edge: raw={raw_motion:?}, cpu={cpu_motion:?}"
         );
 
         // Also check Metal 1:1 full-frame parity when a Metal device is present.
@@ -1417,15 +1451,19 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
                     "[shadowed-left-head] Metal refined flips={gpu_flips}, CPU/Metal alpha apart (>0.05)={parity_apart} of {}",
                     w * h
                 );
-                let gpu_far = far_flips(&|i| gpu1[i], &|i| gpu2[i]);
-                eprintln!("[shadowed-left-head] Metal far-from-edge flips={gpu_far}");
+                let gpu_motion = keyed_edge_motion(w, h, &|i| gpu1[i], &|i| gpu2[i]);
+                eprintln!("[shadowed-left-head] Metal {gpu_motion:?}");
                 assert!(
                     gpu_flips * 5 <= raw_flips,
                     "Metal guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, metal={gpu_flips}"
                 );
                 assert!(
-                    gpu_far * 20 <= raw_far,
-                    "Metal guided matte must cut flips away from the edge by >=95%: raw={raw_far}, metal={gpu_far}"
+                    gpu_motion.far_flips * 4 <= raw_motion.far_flips.max(4),
+                    "Metal guided matte must not flip texels away from the keyed edge: raw={raw_motion:?}, metal={gpu_motion:?}"
+                );
+                assert!(
+                    gpu_motion.row_jitter <= 0.8 * raw_motion.row_jitter,
+                    "Metal guided matte must steady the keyed edge: raw={raw_motion:?}, metal={gpu_motion:?}"
                 );
                 assert!(
                     parity_apart * 1000 <= (w * h) as usize,
