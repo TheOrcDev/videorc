@@ -150,6 +150,10 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.62", features = [
   "Devices_Enumeration",
   "Foundation",
+  # The text menu's spelling (`ISpellChecker`, `platform::windows::spelling`, #3076),
+  # in the user's Preferred languages (`GlobalizationPreferences`).
+  "System_UserProfile",
+  "Win32_Globalization",
   # The Library's Recycle Bin (`IFileOperation`, `screens/library/files.rs`).
   "Win32_System_Com",
   "Win32_UI_Shell",
