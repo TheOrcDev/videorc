@@ -188,21 +188,12 @@ pub(crate) fn apply_camera_background_to_shared(
     shared: &Arc<StdMutex<PreviewCameraShared>>,
     layout: &LayoutSettings,
 ) {
-    let setting = layout.camera_background.as_ref();
-    let image_path = setting
-        .filter(|setting| setting.mode == crate::protocol::CameraBackgroundMode::Image)
-        .and_then(|setting| setting.asset_id.as_deref())
-        .and_then(|asset_id| {
-            state
-                .resource_authority
-                .resolve_managed_background(asset_id)
-                .map_err(|error| {
-                    tracing::warn!("Camera background picture {asset_id}: {error:#}");
-                })
-                .ok()
-        });
-    let look = effect_stage::EffectLook::from_setting(setting, image_path, layout.camera_mirror);
-    effect_stage::apply_look(shared, setting, look);
+    effect_stage::arm_camera_background(
+        &state.resource_authority,
+        shared,
+        layout.camera_background.as_ref(),
+        layout.camera_mirror,
+    );
 }
 
 /// Plan 258 S3: a committed layout's camera background reaches the live

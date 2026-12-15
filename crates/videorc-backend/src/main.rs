@@ -11771,6 +11771,8 @@ async fn handle_text_message_with_role(
                 .resource_authority
                 .register_managed_background(asset_id, path)
             {
+                // Plan 264 C1: registering also hands the picture to a camera
+                // that armed without it (`resolve_managed_background_or_wait`).
                 Ok(()) => ServerResponse::ok(
                     command.id,
                     serde_json::json!({ "registered": true, "assetId": asset_id }),

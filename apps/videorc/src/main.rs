@@ -567,8 +567,14 @@ fn main() -> Result<()> {
             }
         });
     }
-    // The bundled pictures, registered with the backend at every READY.
-    app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
+    // The bundled and imported pictures, registered with the backend at
+    // every READY (plan 264 C1: imports too, for the camera background).
+    app::bundled_backgrounds::install(
+        runtime.handle(),
+        supervisor.state(),
+        logger.clone(),
+        &paths.user_data_dir,
+    );
     // Videorc Camera's extension: activated when the backend's switch is on.
     let camera_controller = camera::Camera::install(
         runtime.handle(),

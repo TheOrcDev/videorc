@@ -147,6 +147,208 @@ pub fn bundled_images(root: &std::path::Path) -> Vec<Image> {
         .collect()
 }
 
+/// The picture types an import may be (`SUPPORTED_BACKGROUND_EXTENSIONS`),
+/// the ones the app registers with the backend.
+pub const PICTURE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Plan 264 C1: the picture's own file on disk, the one the backend
+/// registers for the camera (never its thumbnail), or none when it is not
+/// there. A built-in is its bundled file; an import is the managed copy in
+/// `imported_dir`, a regular file (a symlink is refused, as the app's
+/// registration refuses it) of a supported type named after the asset's id
+/// (a valid asset id), since the app registers an import under its file's
+/// stem with exactly these rules.
+pub fn picture_file(
+    asset: &crate::assets::BackgroundAsset,
+    bundled_dir: &std::path::Path,
+    imported_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use crate::assets::{BackgroundAssetKind, managed_file_name_from_path};
+    if asset.kind == BackgroundAssetKind::Builtin {
+        let (_, file) = crate::scenes::background::BUNDLED_BACKGROUNDS
+            .iter()
+            .find(|(id, _)| *id == asset.id)?;
+        let path = bundled_dir.join(file);
+        return path.is_file().then_some(path);
+    }
+    let file = managed_file_name_from_path(asset.asset_path.as_deref()?)?;
+    let (stem, extension) = file.rsplit_once('.')?;
+    let valid_id = !stem.is_empty()
+        && stem.len() <= 128
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let supported = PICTURE_EXTENSIONS
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext));
+    if stem != asset.id || !valid_id || !supported {
+        return None;
+    }
+    let path = imported_dir.join(&file);
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(path)
+}
+
+/// Plan 264 C1 (`useCameraBackgroundImages`): the Images library's pictures
+/// the camera can use, in slot order under each slot's own name: the ten
+/// slots' built-ins on a fresh profile, and the streamer's imports in the
+/// slots they replaced. Empty, missing and unsupported slots drop out, so
+/// does a picture whose own file ([`picture_file`]) is not on disk, and a
+/// second slot naming the same asset. The tile shows the thumbnail when
+/// there is one.
+pub fn library_images(
+    registry: &crate::assets::BackgroundAssetRegistry,
+    bundled_dir: &std::path::Path,
+    imported_dir: &std::path::Path,
+) -> Vec<Image> {
+    use crate::assets::{can_apply_slot, resolve_asset_disk_path, slot_asset};
+    let mut seen = std::collections::HashSet::new();
+    registry
+        .slots
+        .iter()
+        .filter(|slot| can_apply_slot(slot))
+        .filter_map(|slot| {
+            let asset = slot_asset(slot, registry)?;
+            let file = picture_file(asset, bundled_dir, imported_dir)?;
+            if !seen.insert(asset.id.clone()) {
+                return None;
+            }
+            let picture = resolve_asset_disk_path(asset, bundled_dir, imported_dir)
+                .filter(|path| path.is_file())
+                .unwrap_or(file);
+            Some(Image {
+                asset_id: asset.id.clone(),
+                name: asset.name.clone(),
+                picture: Some(picture.to_string_lossy().into_owned()),
+            })
+        })
+        .collect()
+}
+
+/// Plan 264 C1: Images' "Use as camera background" (a picture tile's ⋯).
+pub const USE_AS_CAMERA_BACKGROUND: &str = "Use as camera background";
+/// The badge on the tile the selected camera uses.
+pub const ON_CAMERA_BADGE: &str = "On camera";
+/// Why "Use as camera background" waits: the picture already is.
+pub const ALREADY_CAMERA_BACKGROUND: &str = "This is your camera background.";
+/// Why it waits on a slot whose file is missing or unsupported (its ⋯ has
+/// Replace image… for that).
+pub const PICTURE_UNAVAILABLE: &str = "Replace this picture first.";
+
+/// Why Images' "Use as camera background" can't run for `asset_id` now, or
+/// none when it can. The same rules as the picture tiles in the camera's
+/// Background section: a camera first, then the platform's stage, then a
+/// closed room; a picture that already is the pick says so.
+pub fn use_as_camera_background_reason(
+    background: &Value,
+    asset_id: &str,
+    camera_selected: bool,
+    room_open: bool,
+    platform: Option<&str>,
+) -> Option<&'static str> {
+    if !camera_selected {
+        return Some(NO_CAMERA);
+    }
+    if let Some(reason) = platform_reason(platform) {
+        return Some(reason);
+    }
+    if room_open {
+        return Some(ROOM_BACKGROUND_UNAVAILABLE);
+    }
+    (choice_id(background) == Some(ChoiceId::Image(asset_id.to_string())))
+        .then_some(ALREADY_CAMERA_BACKGROUND)
+}
+
+/// Plan 264 C2: the line a Remove or Replace confirmation adds when some
+/// camera uses the picture as its Background.
+pub const CAMERA_PICTURE_TURNS_OFF: &str = "Your camera uses this picture as its background. Its background turns off, so viewers see the room behind you.";
+/// Plan 264 C2: the Replace image… confirmation's title, before the name.
+pub const REPLACE_CAMERA_PICTURE_TITLE_PREFIX: &str = "Replace ";
+/// Plan 264 C2: its confirm button: the next step picks the new image.
+pub const REPLACE_CAMERA_PICTURE_CONFIRM: &str = "Choose image…";
+
+/// Plan 264 C2: the pictures (asset ids) any camera's Background shows:
+/// every camera's, not only the selected one, since each keeps its own.
+pub fn camera_pictures_in_use(backgrounds: Option<&Value>) -> std::collections::BTreeSet<String> {
+    backgrounds
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|cameras| cameras.values())
+        .filter(|background| mode(background) == "image")
+        .filter_map(|background| string(background.get("assetId")))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Plan 264 C2: the picture `slot_id` holds when no other slot holds it
+/// too, so emptying or replacing this slot takes it out of the library
+/// (what [`pictures_leaving_library`] will find). Images warns about a
+/// camera only then.
+pub fn picture_leaving_with_slot<'a>(
+    registry: &'a crate::assets::BackgroundAssetRegistry,
+    slot_id: &str,
+) -> Option<&'a str> {
+    let asset_id = registry.slot(slot_id)?.asset_id.as_deref()?;
+    let elsewhere = registry
+        .slots
+        .iter()
+        .any(|slot| slot.id != slot_id && slot.asset_id.as_deref() == Some(asset_id));
+    (!elsewhere).then_some(asset_id)
+}
+
+/// Plan 264 C2: the assets some slot of `before` holds and no slot of
+/// `after` does (a Remove, a Replace image…, a Replace which background?,
+/// an OBS import into a full slot). The file stays on disk and registers
+/// again at the next launch, so a camera still naming one would keep
+/// showing a picture the library no longer has.
+pub fn pictures_leaving_library(
+    before: &crate::assets::BackgroundAssetRegistry,
+    after: &crate::assets::BackgroundAssetRegistry,
+) -> std::collections::BTreeSet<String> {
+    let kept: std::collections::BTreeSet<&str> = after
+        .slots
+        .iter()
+        .filter_map(|slot| slot.asset_id.as_deref())
+        .collect();
+    before
+        .slots
+        .iter()
+        .filter_map(|slot| slot.asset_id.as_deref())
+        .filter(|id| !kept.contains(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Plan 264 C2: the cameras' Backgrounds with every picture in `gone`
+/// turned Off (each keeps the rest of its setting, as the Off tile does),
+/// or none when no camera shows one of them.
+pub fn backgrounds_without_pictures(
+    backgrounds: Option<&Value>,
+    gone: &std::collections::BTreeSet<String>,
+) -> Option<Value> {
+    let cameras = backgrounds?.as_object()?;
+    let mut changed = false;
+    let next: serde_json::Map<String, Value> = cameras
+        .iter()
+        .map(|(camera, background)| {
+            let uses_gone = mode(background) == "image"
+                && string(background.get("assetId")).is_some_and(|id| gone.contains(id));
+            if uses_gone {
+                changed = true;
+                (
+                    camera.clone(),
+                    background_for_choice(background, &ChoiceId::Off),
+                )
+            } else {
+                (camera.clone(), background.clone())
+            }
+        })
+        .collect();
+    changed.then_some(Value::Object(next))
+}
+
 /// `CameraBackgroundChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {

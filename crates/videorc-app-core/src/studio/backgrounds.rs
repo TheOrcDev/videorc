@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 
 use crate::client::RpcError;
 
-use super::scene_switch::SwitchRefusal;
-use super::settings::{SettingWrite, keys};
+use super::camera_background_view::{backgrounds_without_pictures, pictures_leaving_library};
+use super::js_value::string;
+use super::scene_switch::{SwitchRefusal, TransactionOptions};
+use super::settings::{SettingWrite, StudioSettings, keys};
 use super::{Inner, Studio, StudioBackend};
 use crate::assets::background_registry::{
     BackgroundAsset, BackgroundAssetRegistry, BackgroundStylePatch, LiveBackgroundSettingsPatch,
@@ -49,6 +51,56 @@ impl Inner {
         };
         let write = SettingWrite::json(keys::BACKGROUND_ASSETS, &next.to_json());
         let _ = self.stage_quietly(&[write]);
+    }
+
+    /// Plan 264 C2: stages the library going from `before` to `after` and,
+    /// in the same batch, every camera whose Background is a picture that
+    /// left the library turned Off. The managed file stays on disk and
+    /// registers again at the next launch, so a camera still naming it would
+    /// keep showing a picture gone from Images and every picker. One
+    /// `stage_writes` journals both keys together, so a failed flush retries
+    /// them together and a quit can't land one without the other. Returns
+    /// the selected camera's layout when its own Background changed, for
+    /// the commit that carries it to the live stage; none otherwise.
+    fn stage_library_change(
+        &mut self,
+        before: &BackgroundAssetRegistry,
+        after: &BackgroundAssetRegistry,
+        logger: &crate::log::Logger,
+    ) -> Result<Option<Value>, RpcError> {
+        let mut writes = vec![SettingWrite::json(
+            keys::BACKGROUND_ASSETS,
+            &after.to_json(),
+        )];
+        let mut live = None;
+        let gone = pictures_leaving_library(before, after);
+        if !gone.is_empty() {
+            self.capture.sync(self.settings.get(keys::CAPTURE_CONFIG));
+            let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+            let cameras = settings.get("cameraBackgrounds").cloned();
+            if let Some(next) = backgrounds_without_pictures(cameras.as_ref(), &gone) {
+                let selected = string(self.capture.config["sources"].get("cameraId"))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let selected_changed = selected.as_deref().is_some_and(|camera| {
+                    cameras.as_ref().and_then(|all| all.get(camera)) != next.get(camera)
+                });
+                settings.set("cameraBackgrounds", next);
+                writes.push(SettingWrite::Put {
+                    key: keys::SETTINGS.to_string(),
+                    value: settings.stored(),
+                });
+                if selected_changed {
+                    live = Some(super::camera_background::camera_output_layout(
+                        &self.capture.config["layout"],
+                        selected.as_deref(),
+                        &settings,
+                    ));
+                }
+            }
+        }
+        self.stage_writes(&writes, logger)?;
+        Ok(live)
     }
 }
 
@@ -124,7 +176,7 @@ impl<B: StudioBackend> Studio<B> {
         self: &Arc<Self>,
         slot_id: &str,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, clear_scene) = {
+        let (next, live, clear_scene) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let removed_asset_id = current.slot(slot_id).and_then(|slot| slot.asset_id.clone());
@@ -139,13 +191,37 @@ impl<B: StudioBackend> Studio<B> {
             let clear_scene = current.active_slot_id.as_deref() == Some(slot_id)
                 || (removed_asset_id.is_some() && removed_asset_id == scene_asset_id);
             let next = remove_slot_asset(&current, slot_id);
-            (next, clear_scene)
+            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, live, clear_scene)
         };
-        self.persist_background_registry(&next).await?;
+        self.land_library_change(live).await?;
         if clear_scene {
             let _ = self.apply_working_background(None).await;
         }
         Ok(next)
+    }
+
+    /// Plan 264 C2: sends a library change [`Inner::stage_library_change`]
+    /// staged: one publish, one flush of the one batch, then the selected
+    /// camera's commit when its Background turned Off (as a pick does; no
+    /// toast, Images' confirmation said so first). The commit goes even when
+    /// the flush failed, since the cache already reads Off and the journal
+    /// keeps both keys for the retry; the flush's error is still returned.
+    async fn land_library_change(self: &Arc<Self>, live: Option<Value>) -> Result<(), RpcError> {
+        self.publish();
+        let flushed = self.flush_settings().await;
+        if let Some(layout) = live {
+            let _ = self
+                .request_layout_transaction(
+                    layout,
+                    TransactionOptions {
+                        quiet: true,
+                        ..TransactionOptions::default()
+                    },
+                )
+                .await;
+        }
+        flushed
     }
 
     /// Restores an empty slot's curated built-in picture (`restoreSlotDefault`).
@@ -168,7 +244,7 @@ impl<B: StudioBackend> Studio<B> {
         slot_id: &str,
         asset: BackgroundAsset,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, reapply) = {
+        let (next, live, reapply) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let was_active = current.active_slot_id.as_deref() == Some(slot_id);
@@ -176,9 +252,10 @@ impl<B: StudioBackend> Studio<B> {
             let reapply = was_active
                 .then(|| saved_background_for_slot(&next, slot_id))
                 .flatten();
-            (next, reapply)
+            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, live, reapply)
         };
-        self.persist_background_registry(&next).await?;
+        self.land_library_change(live).await?;
         if let Some(saved) = reapply {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -193,11 +270,17 @@ impl<B: StudioBackend> Studio<B> {
         picture: &ManagedBackground,
         now: &str,
     ) -> Result<bool, RpcError> {
-        let mut next = self.background_registry();
-        if !BackgroundLibrary::import_and_apply(&mut next, slot_id, picture, now) {
-            return Ok(false);
-        }
-        self.persist_background_registry(&next).await?;
+        let (next, live) = {
+            let mut guard = self.lock();
+            let current = guard.background_registry();
+            let mut next = current.clone();
+            if !BackgroundLibrary::import_and_apply(&mut next, slot_id, picture, now) {
+                return Ok(false);
+            }
+            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, live)
+        };
+        self.land_library_change(live).await?;
         if let Some(saved) = saved_background_for_slot(&next, slot_id) {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -414,6 +497,10 @@ mod tests {
     struct StoreBackend {
         entries: Mutex<BTreeMap<String, Value>>,
         revision: Mutex<u64>,
+        /// Plan 264 C2: the scene requests a layout commit made.
+        scene_requests: Mutex<Vec<String>>,
+        /// Plan 264 C2: this many `settings_set` calls fail first.
+        failing_sets: Mutex<u32>,
     }
 
     impl StoreBackend {
@@ -421,6 +508,8 @@ mod tests {
             Self {
                 entries: Mutex::new(entries),
                 revision: Mutex::new(1),
+                scene_requests: Mutex::new(Vec::new()),
+                failing_sets: Mutex::new(0),
             }
         }
 
@@ -461,6 +550,13 @@ mod tests {
             &self,
             params: UiSettingsSetParams,
         ) -> Result<UiSettingsChange, RpcError> {
+            {
+                let mut failing = self.failing_sets.lock().unwrap();
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(RpcError::not_connected("ui.settings.set"));
+                }
+            }
             let mut entries = self.entries.lock().unwrap();
             for (key, value) in &params.put {
                 entries.insert(key.clone(), value.clone());
@@ -512,6 +608,15 @@ mod tests {
             _params: PreviewScreenStartParams,
         ) -> Result<PreviewScreenStatus, RpcError> {
             Err(RpcError::not_connected("preview.screen.start"))
+        }
+
+        async fn scene_request(
+            &self,
+            method: &'static str,
+            _params: Value,
+        ) -> Result<Value, RpcError> {
+            self.scene_requests.lock().unwrap().push(method.to_string());
+            Err(RpcError::not_connected(method))
         }
     }
 
@@ -637,5 +742,243 @@ mod tests {
         assert_eq!(asset.name, "Warm Brick");
         assert_eq!(asset.style_defaults.fit, BackgroundFit::Fit);
         assert_eq!(asset.style_defaults.blur_px, 8.0);
+    }
+
+    /// Plan 264 C2: Replace image… and Remove on a picture cameras show
+    /// turn those cameras' backgrounds Off in the stored settings (so no
+    /// relaunch brings the gone picture back), and leave the rest alone.
+    #[tokio::test]
+    async fn removing_or_replacing_a_camera_picture_turns_those_cameras_off() {
+        let pick = |asset: &str| json!({"mode": "image", "blurPct": 70, "edges": "balanced", "assetId": asset});
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(
+                json!({
+                    "cameraBackgrounds": {
+                        "cam-a": pick("custom-office"),
+                        "cam-b": pick("custom-office"),
+                        "cam-c": pick("builtin-bg-03"),
+                        "cam-d": pick("builtin-bg-06"),
+                        "cam-e": {"mode": "blur", "blurPct": 70, "edges": "balanced"}
+                    }
+                })
+                .to_string(),
+            ),
+        );
+        let backend = Arc::new(StoreBackend::with_entries(initial));
+        let studio = hydrated_studio(backend.clone()).await;
+        let stored_cameras = |backend: &StoreBackend| {
+            let raw = backend.stored_value(keys::SETTINGS).unwrap();
+            let text = raw.as_str().map_or_else(|| raw.to_string(), str::to_string);
+            serde_json::from_str::<Value>(&text).unwrap()["cameraBackgrounds"].clone()
+        };
+
+        // Replace image… on bg-03: its built-in leaves, so cam-c goes Off.
+        let office = create_imported_asset(
+            "custom-office",
+            "My office",
+            "videorc-asset://background/custom-office.jpg",
+            None,
+            "2026-12-15T00:00:00Z",
+        );
+        studio
+            .import_background_into_slot("bg-03", office)
+            .await
+            .unwrap();
+        let cameras = stored_cameras(&backend);
+        assert_eq!(cameras["cam-c"]["mode"], "off");
+        assert_eq!(cameras["cam-a"]["mode"], "image");
+        assert_eq!(cameras["cam-d"]["mode"], "image");
+
+        // Importing into an empty slot drops nothing: no write.
+        let before = backend.stored_value(keys::SETTINGS);
+        studio.remove_background_slot("bg-10").await.unwrap();
+        let wall = create_imported_asset(
+            "custom-wall",
+            "Wall",
+            "videorc-asset://background/custom-wall.jpg",
+            None,
+            "2026-12-15T00:00:00Z",
+        );
+        studio
+            .import_background_into_slot("bg-10", wall)
+            .await
+            .unwrap();
+        assert_eq!(backend.stored_value(keys::SETTINGS), before);
+
+        // Remove the office: both cameras that show it go Off.
+        studio.remove_background_slot("bg-03").await.unwrap();
+        let cameras = stored_cameras(&backend);
+        assert_eq!(cameras["cam-a"]["mode"], "off");
+        assert_eq!(cameras["cam-b"]["mode"], "off");
+        assert_eq!(cameras["cam-d"], pick("builtin-bg-06"));
+        assert_eq!(cameras["cam-e"]["mode"], "blur");
+
+        // A fresh Studio (a relaunch) reads them Off.
+        let studio2 = hydrated_studio(backend.clone()).await;
+        let settings = studio2.snapshot().settings.studio;
+        let reloaded = settings.get("cameraBackgrounds").unwrap();
+        assert_eq!(reloaded["cam-a"]["mode"], "off");
+        assert_eq!(reloaded["cam-c"]["mode"], "off");
+    }
+
+    fn camera_pick(asset: &str) -> Value {
+        json!({"mode": "image", "blurPct": 70, "edges": "balanced", "assetId": asset})
+    }
+
+    /// The stored settings' `cameraBackgrounds` (stored as JSON text).
+    fn stored_camera_backgrounds(backend: &StoreBackend) -> Value {
+        let raw = backend.stored_value(keys::SETTINGS).unwrap();
+        let text = raw.as_str().map_or_else(|| raw.to_string(), str::to_string);
+        serde_json::from_str::<Value>(&text).unwrap()["cameraBackgrounds"].clone()
+    }
+
+    fn stored_slot_asset(backend: &StoreBackend, slot_id: &str) -> Option<String> {
+        let raw = backend.stored_value(keys::BACKGROUND_ASSETS)?;
+        let registry = load_background_registry(Some(&raw));
+        registry
+            .slot(slot_id)
+            .and_then(|slot| slot.asset_id.clone())
+    }
+
+    fn store_with(cameras: Value, capture: Option<Value>) -> BTreeMap<String, Value> {
+        let mut initial = BTreeMap::new();
+        initial.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(json!({ "cameraBackgrounds": cameras }).to_string()),
+        );
+        if let Some(capture) = capture {
+            initial.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(capture.to_string()),
+            );
+        }
+        initial
+    }
+
+    /// Plan 264 C2: a picture another slot still holds stays in the library,
+    /// so the camera showing it stays on and nothing is written for it.
+    #[tokio::test]
+    async fn a_picture_still_in_another_slot_keeps_the_camera_on() {
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            json!({ "cam-a": camera_pick("builtin-bg-06") }),
+            None,
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+        // Two slots hold the same picture (a damaged profile, or a later
+        // duplicate): one goes, the other keeps it.
+        {
+            let mut registry = studio.background_registry();
+            registry.slots[1].asset_id = Some("builtin-bg-06".to_string());
+            let mut guard = studio.lock();
+            let write = SettingWrite::json(keys::BACKGROUND_ASSETS, &registry.to_json());
+            guard.stage_writes(&[write], &studio.config.logger).unwrap();
+        }
+        studio.flush_settings().await.unwrap();
+        let settings_before = backend.stored_value(keys::SETTINGS);
+        studio.remove_background_slot("bg-06").await.unwrap();
+        assert_eq!(stored_slot_asset(&backend, "bg-06"), None);
+        assert_eq!(
+            stored_slot_asset(&backend, "bg-02").as_deref(),
+            Some("builtin-bg-06")
+        );
+        assert_eq!(backend.stored_value(keys::SETTINGS), settings_before);
+        assert_eq!(
+            stored_camera_backgrounds(&backend)["cam-a"],
+            camera_pick("builtin-bg-06")
+        );
+    }
+
+    /// Plan 264 C2: the selected camera's Background turning Off is carried
+    /// to the live stage by a layout commit; a camera that is not selected
+    /// is only written, with no commit.
+    #[tokio::test]
+    async fn the_selected_camera_turning_off_commits_its_layout_and_another_does_not() {
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            json!({
+                "cam-a": camera_pick("builtin-bg-05"),
+                "cam-b": camera_pick("builtin-bg-06"),
+            }),
+            Some(json!({ "sources": { "cameraId": "cam-a" } })),
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+
+        // cam-b is not selected: written Off, no commit.
+        studio.remove_background_slot("bg-06").await.unwrap();
+        assert_eq!(stored_camera_backgrounds(&backend)["cam-b"]["mode"], "off");
+        assert!(backend.scene_requests.lock().unwrap().is_empty());
+
+        // cam-a is selected: written Off, and its layout commit starts.
+        studio.remove_background_slot("bg-05").await.unwrap();
+        assert_eq!(stored_camera_backgrounds(&backend)["cam-a"]["mode"], "off");
+        assert!(!backend.scene_requests.lock().unwrap().is_empty());
+    }
+
+    /// Plan 264 C2: an OBS import over a full slot drops its picture from
+    /// the library too.
+    #[tokio::test]
+    async fn an_obs_import_over_a_camera_picture_turns_the_camera_off() {
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            json!({
+                "cam-a": camera_pick("builtin-bg-04"),
+                "cam-b": camera_pick("builtin-bg-07"),
+            }),
+            None,
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+        let picture = ManagedBackground {
+            id: "obs-office".to_string(),
+            name: "OBS office".to_string(),
+            asset_path: "videorc-asset://background/obs-office.png".to_string(),
+            thumbnail_path: "videorc-asset://background/obs-office.png".to_string(),
+        };
+        assert!(
+            studio
+                .import_and_apply_background_slot("bg-04", &picture, "2026-12-15T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            stored_slot_asset(&backend, "bg-04").as_deref(),
+            Some("obs-office")
+        );
+        let cameras = stored_camera_backgrounds(&backend);
+        assert_eq!(cameras["cam-a"]["mode"], "off");
+        assert_eq!(cameras["cam-b"], camera_pick("builtin-bg-07"));
+    }
+
+    /// Plan 264 C2: the library change and the camera Off are one batch. A
+    /// failed write keeps both pending; the retry lands both, so the slot
+    /// can never be gone while the camera still names its picture.
+    #[tokio::test]
+    async fn a_failed_write_retries_the_slot_and_the_camera_off_together() {
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            json!({ "cam-a": camera_pick("builtin-bg-06") }),
+            None,
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+        *backend.failing_sets.lock().unwrap() = 1;
+        assert!(studio.remove_background_slot("bg-06").await.is_err());
+        // Nothing landed: neither key moved.
+        assert_eq!(backend.stored_value(keys::BACKGROUND_ASSETS), None);
+        assert_eq!(
+            stored_camera_backgrounds(&backend)["cam-a"],
+            camera_pick("builtin-bg-06")
+        );
+        // The cache already reads both.
+        assert_eq!(
+            studio
+                .snapshot()
+                .settings
+                .studio
+                .get("cameraBackgrounds")
+                .unwrap()["cam-a"]["mode"],
+            "off"
+        );
+        // The retry sends the one batch: both land.
+        studio.flush_settings().await.unwrap();
+        assert_eq!(stored_slot_asset(&backend, "bg-06"), None);
+        assert_eq!(stored_camera_backgrounds(&backend)["cam-a"]["mode"], "off");
     }
 }
