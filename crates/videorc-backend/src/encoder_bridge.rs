@@ -4404,6 +4404,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             diagnostics_tx,
             diagnostics_context,
             video_epoch,
+            accounts_session_frames,
         });
         return;
     }
@@ -8333,6 +8334,56 @@ struct WindowsD3d11RecordingWriterParams {
     diagnostics_tx: watch::Sender<Option<EncoderBridgeWriterEvent>>,
     diagnostics_context: EncoderBridgeDiagnosticsContext,
     video_epoch: Arc<OnceLock<Instant>>,
+    /// #3116: the recording (or shared) leg feeds the session's
+    /// [`crate::diagnostics::RECORDING_FRAME_ACCOUNTING`], as the CPU
+    /// writer does; a dedicated stream writer must not count twice.
+    accounts_session_frames: bool,
+}
+
+/// #3116: the D3D11 writer's counts for the whole session. Its diagnostics
+/// window resets every [`ENCODER_BRIDGE_DIAGNOSTIC_WINDOW`], but every reader
+/// of the bridge's frame counters (the frame-accounting line at Stop, the
+/// stream and acceptance gates) reads them as session totals, as the CPU
+/// writer reports them. A 225 s take once read "25 encoded frames": the last
+/// window's.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WindowsD3d11WriterTotals {
+    submitted_frames: u64,
+    output_frames: u64,
+    output_bytes: u64,
+    pressure_skips: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsD3d11WriterTotals {
+    /// These totals with an open window's counts added.
+    const fn with_window(
+        self,
+        submitted_frames: u64,
+        output_frames: u64,
+        output_bytes: u64,
+        pressure_skips: u64,
+    ) -> Self {
+        Self {
+            submitted_frames: self.submitted_frames.saturating_add(submitted_frames),
+            output_frames: self.output_frames.saturating_add(output_frames),
+            output_bytes: self.output_bytes.saturating_add(output_bytes),
+            pressure_skips: self.pressure_skips.saturating_add(pressure_skips),
+        }
+    }
+
+    /// The bridge's session counters from these totals; the window's rates
+    /// and percentiles are the caller's.
+    fn runtime_stats(self) -> EncoderBridgeRuntimeStats {
+        EncoderBridgeRuntimeStats {
+            output_queue_capacity_pressure_events: self.pressure_skips,
+            zero_copy_frames: self.submitted_frames,
+            video_toolbox_output_frames: self.output_frames,
+            video_toolbox_output_bytes: self.output_bytes,
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -8348,6 +8399,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
         diagnostics_tx,
         diagnostics_context,
         video_epoch,
+        accounts_session_frames,
     } = params;
     let target_fps = target_fps.max(1);
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
@@ -8364,6 +8416,8 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
     let mut fifo_write_times_ms = Vec::with_capacity(128);
     let mut ts_writer = MpegTsH264Writer::new();
     let mut pressure_skips = 0_u64;
+    // Closed windows; the open one is added when a snapshot is sent.
+    let mut totals = WindowsD3d11WriterTotals::default();
     let mut max_source_age_ms = None;
     let mut source_age_times_ms = Vec::with_capacity(128);
     let mut terminal_error = None;
@@ -8576,6 +8630,14 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                         }
                         last_submitted_sequence = Some(sequence);
                         input_frames = input_frames.saturating_add(1);
+                        if accounts_session_frames {
+                            // Every submission is a frame the encoder has not
+                            // had: the writer never re-feeds a sequence.
+                            crate::diagnostics::RECORDING_FRAME_ACCOUNTING
+                                .record_bridge_input(crate::diagnostics::BridgeInputKind::Fresh);
+                            crate::diagnostics::RECORDING_FRAME_ACCOUNTING
+                                .record_mf_submitted_frame();
+                        }
                         queue_depth = progress.status.pending_frame_count as u64;
                         if let Err(error) = write_windows_d3d11_encoder_progress(
                             progress,
@@ -8707,25 +8769,23 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
             break;
         }
         if window_started_at.elapsed() >= ENCODER_BRIDGE_DIAGNOSTIC_WINDOW {
+            let window_pressure_skips = pressure_skips;
+            totals = totals.with_window(input_frames, output_frames, output_bytes, pressure_skips);
             emit_encoder_bridge_diagnostics_from_thread(
                 &diagnostics_tx,
                 session_id.clone(),
                 target_fps,
                 EncoderBridgeRuntimeStats {
                     queue_depth,
-                    output_queue_capacity_pressure_events: pressure_skips,
                     input_fps: measured_input_fps(input_frames, window_started_at),
                     source_to_encode_age_ms: max_source_age_ms,
                     source_to_encode_age_p95_ms: p95_ms(&source_age_times_ms),
-                    zero_copy_frames: output_frames,
-                    video_toolbox_output_frames: output_frames,
-                    video_toolbox_output_bytes: output_bytes,
                     video_toolbox_fifo_write_p95_ms: p95_ms(&fifo_write_times_ms),
                     writer_active_p95_ms: p95_ms(&writer_active_times_ms),
                     deadline_lag_p95_ms: p95_ms(&deadline_lag_times_ms),
                     deadline_lag_max_ms: slot_loss.lag_max_ms,
                     late_deadline_ticks: slot_loss.late_ticks,
-                    ..Default::default()
+                    ..totals.runtime_stats()
                 },
                 diagnostics_context,
                 None,
@@ -8740,7 +8800,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                         overwritten = slot_loss.overwritten,
                         empty_slots = slot_loss.empty_slots,
                         empty_slots_filled = slot_loss.empty_slots_filled,
-                        backpressure = pressure_skips,
+                        backpressure = window_pressure_skips,
                         backpressure_recovered = slot_loss.backpressure_recovered,
                         late_ticks = slot_loss.late_ticks,
                         lag_max_ms = slot_loss.lag_max_ms.unwrap_or(0.0),
@@ -8751,7 +8811,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                     )
                 };
             }
-            if slot_loss.lost_or_rescued_a_slot(pressure_skips) {
+            if slot_loss.lost_or_rescued_a_slot(window_pressure_skips) {
                 log_writer_window!(info);
             } else {
                 log_writer_window!(debug);
@@ -8809,6 +8869,23 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
             "Flushing {:?} D3D11 Media Foundation FIFO failed: {error}",
             current_input.role
         ));
+    }
+    if terminal_error.is_none() {
+        // #3116: the last window and the drained frames, so the snapshot the
+        // stop path reads counts the whole take.
+        emit_encoder_bridge_diagnostics_from_thread(
+            &diagnostics_tx,
+            session_id.clone(),
+            target_fps,
+            EncoderBridgeRuntimeStats {
+                input_fps: measured_input_fps(input_frames, window_started_at),
+                ..totals
+                    .with_window(input_frames, output_frames, output_bytes, pressure_skips)
+                    .runtime_stats()
+            },
+            diagnostics_context,
+            None,
+        );
     }
     if let Some(error) = terminal_error {
         if io_error_message_is_downstream_closed(&error) && stop.load(Ordering::Relaxed) {
@@ -10638,6 +10715,33 @@ mod tests {
     use crate::diagnostics::idle_diagnostics;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// #3116: the D3D11 writer's two-second windows add up to session
+    /// totals, which is how the frame accounting and the gates read them.
+    #[test]
+    fn windows_d3d11_writer_reports_session_totals_not_the_last_window() {
+        let mut totals = WindowsD3d11WriterTotals::default();
+        for _ in 0..112 {
+            // A 225 s take at about 13 fps: two-second windows of 26 frames.
+            totals = totals.with_window(26, 26, 337_000, 1);
+        }
+        // The last, open window and the frames drained at Stop.
+        let session = totals.with_window(25, 27, 300_000, 0);
+        assert_eq!(
+            session,
+            WindowsD3d11WriterTotals {
+                submitted_frames: 2_937,
+                output_frames: 2_939,
+                output_bytes: 38_044_000,
+                pressure_skips: 112,
+            }
+        );
+        let stats = session.runtime_stats();
+        assert_eq!(stats.zero_copy_frames, 2_937);
+        assert_eq!(stats.video_toolbox_output_frames, 2_939);
+        assert_eq!(stats.video_toolbox_output_bytes, 38_044_000);
+        assert_eq!(stats.output_queue_capacity_pressure_events, 112);
+    }
 
     #[test]
     fn only_combined_feeds_session_frame_accounting_during_an_iso_take() {

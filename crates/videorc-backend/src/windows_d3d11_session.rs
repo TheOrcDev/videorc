@@ -3407,6 +3407,10 @@ mod runtime {
             let composition = match client.compose_scene(scene, sources, consumers) {
                 Ok(composition) => composition,
                 Err(error) if is_transient_pressure(&error) => {
+                    // #3116: the session's frame accounting sees the interval
+                    // this loop gave up.
+                    crate::diagnostics::RECORDING_FRAME_ACCOUNTING
+                        .record_compositor_skipped_interval();
                     update_snapshot(&snapshot, |current| {
                         current.pressure_skips = current.pressure_skips.saturating_add(1);
                         current.render_compose_stage_max_us =
@@ -3534,6 +3538,9 @@ mod runtime {
                     plan.auxiliary.is_none() || auxiliary_sequence.is_some(),
                 );
             }
+            // #3116: this loop is the session's compositor on the D3D11 path,
+            // so it feeds the frame accounting the CPU compositor feeds.
+            crate::diagnostics::RECORDING_FRAME_ACCOUNTING.record_compositor_tick(0);
             update_snapshot(&snapshot, |current| {
                 current.composed_frames = current.composed_frames.saturating_add(1);
                 if tick.repeated_source {

@@ -247,6 +247,13 @@ impl RecordingFrameAccounting {
         }
     }
 
+    /// #3116: a frame interval the Windows D3D11 render loop gave up (pool
+    /// exhaustion or a full media queue) without composing.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn record_compositor_skipped_interval(&self) {
+        self.compositor_tick_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_bridge_input(&self, kind: BridgeInputKind) {
         let counter = match kind {
             BridgeInputKind::Fresh => &self.bridge_fresh_frames,
@@ -522,6 +529,9 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             stats.encoder_bridge_encoded_output_errors
         ),
     ];
+    if let Some(d3d11) = format_windows_d3d11_media_accounting(&stats.windows_d3d11_media) {
+        parts.push(d3d11);
+    }
     if stats.encoder_bridge_mf_submitted_frames > 0
         || stats.encoder_bridge_mf_input_credit_timeouts > 0
         || stats.encoder_bridge_mf_input_credit_wait_p95_ms.is_some()
@@ -533,6 +543,32 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
         ));
     }
     format!("Frame accounting: {}.", parts.join("; "))
+}
+
+/// #3116: a take on the Windows D3D11 media path composes, pools and
+/// encodes on the GPU, so the CPU compositor's and capture's counts above
+/// read zero there. This names the path and where its frames went: composed
+/// frames, render-loop ticks given up to pressure, empty NV12 (encoder input)
+/// and BGRA pools, how long the encoder held its NV12 textures, and the
+/// frames the encoder took on the GPU. `None` when the session never ran on
+/// that path.
+fn format_windows_d3d11_media_accounting(
+    media: &crate::protocol::WindowsD3d11MediaDiagnostics,
+) -> Option<String> {
+    media.generation?;
+    let pressure = media.texture_pool_pressure.as_ref();
+    let record_hold = pressure.map(|pressure| &pressure.holds.record);
+    Some(format!(
+        "D3D11 media: {} composed, {} pressure skips (NV12 pool empty {}, BGRA pool empty {}), record NV12 hold mean {} / max {} over {} releases, {} encoder GPU samples",
+        media.texture_import_frames,
+        pressure.map_or(0, |pressure| pressure.render_pressure_skips),
+        pressure.map_or(0, |pressure| pressure.nv12_exhaustions),
+        pressure.map_or(0, |pressure| pressure.bgra_exhaustions),
+        format_optional_ms(record_hold.and_then(|hold| hold.mean_ms)),
+        format_optional_ms(record_hold.and_then(|hold| hold.max_ms)),
+        record_hold.map_or(0, |hold| hold.releases),
+        media.encoder_gpu_samples
+    ))
 }
 
 pub fn idle_diagnostics() -> DiagnosticStats {
@@ -4179,6 +4215,83 @@ mod tests {
             message.starts_with("Frame accounting: duration 0.0s @ target 30.0 fps (~n/a frames);")
         );
         assert!(!message.contains("mf input credit"));
+        assert!(!message.contains("D3D11 media"));
+    }
+
+    /// #3116: the Iris Xe tester's 1080p30 take on the Windows D3D11 path
+    /// (225 s at about 13 fps). Its compositor and writer now feed the line,
+    /// and the D3D11 segment says where the frames went.
+    #[test]
+    fn recording_frame_accounting_names_the_windows_d3d11_path() {
+        use crate::protocol::{
+            WindowsD3d11MediaDiagnostics, WindowsD3d11MediaState,
+            WindowsD3d11TexturePoolPressureDiagnostics, WindowsD3d11TexturePoolRoleHolds,
+            WindowsD3d11TextureRoleHold,
+        };
+        let accounting = RecordingFrameAccounting::new();
+        for _ in 0..4_946 {
+            accounting.record_compositor_tick(0);
+        }
+        for _ in 0..1_026 {
+            accounting.record_compositor_skipped_interval();
+        }
+        for _ in 0..2_990 {
+            accounting.record_bridge_input(BridgeInputKind::Fresh);
+            accounting.record_mf_submitted_frame();
+        }
+        let mut stats = apply_recording_frame_accounting(
+            starting_diagnostics("session-d3d11", 30, "record"),
+            accounting.snapshot(),
+        );
+        stats.encoder_bridge_input_fps = Some(13.3);
+        stats.encoder_bridge_zero_copy_frames = 2_990;
+        stats.encoder_bridge_encoded_output_frames = 2_990;
+        stats.encoder_bridge_encoded_output_bytes = 37_942_000;
+        stats.windows_d3d11_media = WindowsD3d11MediaDiagnostics {
+            state: WindowsD3d11MediaState::Live,
+            generation: Some(1),
+            texture_import_frames: 4_946,
+            encoder_gpu_samples: 3_958,
+            texture_pool_pressure: Some(WindowsD3d11TexturePoolPressureDiagnostics {
+                nv12_exhaustions: 1_024,
+                render_pressure_skips: 1_026,
+                holds: WindowsD3d11TexturePoolRoleHolds {
+                    record: WindowsD3d11TextureRoleHold {
+                        releases: 3_958,
+                        mean_ms: Some(266.0),
+                        max_ms: Some(412.5),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let message = format_recording_frame_accounting(&stats, 225_000);
+        assert!(
+            message.contains("duration 225.0s @ target 30.0 fps (~6750 frames)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("compositor: 4946 ticks, 1026 intervals skipped"),
+            "{message}"
+        );
+        assert!(
+            message.contains("bridge input: 2990 (2990 fresh, 0 repeat, 0 synthetic) at 13.3 fps"),
+            "{message}"
+        );
+        assert!(message.contains("submitted: 2990 (mf 2990)"), "{message}");
+        assert!(
+            message.contains("encoded output: 2990 frames (37942000 bytes, 0 errors)"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "D3D11 media: 4946 composed, 1026 pressure skips (NV12 pool empty 1024, BGRA pool empty 0), record NV12 hold mean 266.0ms / max 412.5ms over 3958 releases, 3958 encoder GPU samples"
+            ),
+            "{message}"
+        );
     }
 
     #[test]
