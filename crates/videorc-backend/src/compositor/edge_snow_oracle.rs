@@ -1320,10 +1320,34 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
             .zip(&plane2.texels)
             .filter(|&(a, b)| (a[3] - b[3]).abs() > 0.5)
             .count();
-        eprintln!("[shadowed-left-head] raw flips={raw_flips}, CPU refined flips={cpu_flips}");
+        // Flips more than 3 texels from the true edge: #2781's jagged
+        // protrusions and pinholes, as opposed to the edge itself moving.
+        let far_flips = |a: &dyn Fn(usize) -> f32, b: &dyn Fn(usize) -> f32| -> usize {
+            (0..(w * h) as usize)
+                .filter(|&i| {
+                    let (x, y) = ((i as u32 % w) as f32, i as u32 / w);
+                    let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
+                    (x - edge).abs() > 3.0 && (a(i) - b(i)).abs() > 0.5
+                })
+                .count()
+        };
+        let raw_far = far_flips(&|i| raw1[i], &|i| raw2[i]);
+        let cpu_far = far_flips(&|i| plane1.texels[i][3], &|i| plane2.texels[i][3]);
+        eprintln!(
+            "[shadowed-left-head] raw flips={raw_flips} (far {raw_far}), CPU refined flips={cpu_flips} (far {cpu_far})"
+        );
+        // The matte's clip (scene_geometry::CHROMA_KEY_MATTE_CLIP, the owner's
+        // 2026-12-15 halo) gives the edge its optical width back, so the
+        // edge's own sub-texel wobble now crosses 0.5 where the unclipped,
+        // twice-as-wide ramp hid it as the grey boiling band: 45 -> 200 flips,
+        // all of them at the edge. Away from it the cut stays >= 95 %.
         assert!(
-            cpu_flips * 20 <= raw_flips,
-            "CPU guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, cpu={cpu_flips}"
+            cpu_flips * 5 <= raw_flips,
+            "CPU guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, cpu={cpu_flips}"
+        );
+        assert!(
+            cpu_far * 20 <= raw_far,
+            "CPU guided matte must cut flips away from the edge by >=95%: raw={raw_far}, cpu={cpu_far}"
         );
 
         // Also check Metal 1:1 full-frame parity when a Metal device is present.
@@ -1393,9 +1417,15 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
                     "[shadowed-left-head] Metal refined flips={gpu_flips}, CPU/Metal alpha apart (>0.05)={parity_apart} of {}",
                     w * h
                 );
+                let gpu_far = far_flips(&|i| gpu1[i], &|i| gpu2[i]);
+                eprintln!("[shadowed-left-head] Metal far-from-edge flips={gpu_far}");
                 assert!(
-                    gpu_flips * 20 <= raw_flips,
-                    "Metal guided matte must cut shadow-edge flips by >=95%: raw={raw_flips}, metal={gpu_flips}"
+                    gpu_flips * 5 <= raw_flips,
+                    "Metal guided matte must cut shadow-edge flips by >=80%: raw={raw_flips}, metal={gpu_flips}"
+                );
+                assert!(
+                    gpu_far * 20 <= raw_far,
+                    "Metal guided matte must cut flips away from the edge by >=95%: raw={raw_far}, metal={gpu_far}"
                 );
                 assert!(
                     parity_apart * 1000 <= (w * h) as usize,
