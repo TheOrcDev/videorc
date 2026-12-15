@@ -1315,6 +1315,30 @@ pub const CHROMA_KEY_MATTE_EPSILON: f64 = 2.0e-3;
 /// deeply reduced slots (`block >= 4` on 4K, `raw = 0.5`) already average
 /// 16 camera texels per keyed texel, and tiny fixtures stay pixel-exact.
 pub const CHROMA_KEY_MATTE_MIN_RAW_CELL: f64 = 0.6;
+/// Clip black (and `1 - ` it, clip white) of the refined matte: the guided
+/// fit `a * I + b` is rescaled so `CLIP` maps to 0 and `1 - CLIP` to 1.
+///
+/// The owner's 4K green-screen recording of 2026-12-15 (GPUI Beta 6) still
+/// showed a noisy edge all around the head: a soft dark band about 33 output
+/// pixels wide (p90 47) whose lumps changed shape every frame. Where the raw
+/// key is uncertain (shadowed screen, dark hair, camera compression blocks
+/// in the chroma), the windows straddling the edge fit a shallow `a`, so the
+/// refined matte ramps over the whole `(2R + 1)` cell window and twice that
+/// after the `(a, b)` average: a faint, boiling halo outside the subject
+/// and see-through texels inside it. On a clean optical edge the same fit
+/// doubles the edge's width (12.2 texels against 6.6 at a 2-texel cell).
+/// Clipping the fit at 0.2 / 0.8 brings that ramp back to the optical width
+/// (6.0) and drops the faint tails on both sides, so flat screen and
+/// subject stay exact and the halo goes. Mirrored by the Metal key pass
+/// (`metal_compositor::CHROMA_KEY_MATTE_CLIP`, `f_key_finish`).
+pub const CHROMA_KEY_MATTE_CLIP: f64 = 0.2;
+
+/// The refined matte's clip levels on the fitted alpha `q` (`0..=1` out).
+#[inline]
+pub fn chroma_key_matte_clip(q: f32) -> f32 {
+    let black = CHROMA_KEY_MATTE_CLIP as f32;
+    ((q - black) / (1.0 - 2.0 * black)).clamp(0.0, 1.0)
+}
 
 /// Guided matte cell side in keyed texels for a `source_width` ×
 /// `source_height` camera keyed at `block` × `block` reduction, or `0` when
@@ -1427,7 +1451,7 @@ impl ChromaKeyMatte {
         let top_b = tl[1] * (1.0 - wx) + tr[1] * wx;
         let bot_b = bl[1] * (1.0 - wx) + br[1] * wx;
         let mean_b = top_b * (1.0 - wy) + bot_b * wy;
-        (mean_a * luma + mean_b).clamp(0.0, 1.0)
+        chroma_key_matte_clip(mean_a * luma + mean_b)
     }
 }
 

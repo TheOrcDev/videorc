@@ -100,7 +100,7 @@ struct KeyParams {
     float4 speck;
     // Guided luma matte refinement, mirroring scene_geometry's
     // CHROMA_KEY_MATTE_*: (cell in keyed texels or 0 when skipped, radius in
-    // cells, epsilon, reserved).
+    // cells, epsilon, clip black; clip white is 1 - clip black).
     float4 matte;
 };
 vertex VOut v_main(uint vid [[vertex_id]], const device float4* verts [[buffer(0)]]) {
@@ -538,7 +538,8 @@ fragment float4 f_key_finish(VOut in [[stage_in]],
         float2 mbot = mix(matte.read(uint2(mfirst.x, msecond.y)).rg, matte.read(msecond).rg, mw.x);
         float2 ab = mix(mtop, mbot, mw.y);
         float luma = guide.read(pos).r;
-        alpha = clamp(ab.x * luma + ab.y, 0.0, 1.0);
+        // Clip black / clip white (scene_geometry::chroma_key_matte_clip).
+        alpha = clamp((ab.x * luma + ab.y - p.matte.w) / (1.0 - 2.0 * p.matte.w), 0.0, 1.0);
     }
     if (alpha <= 0.0) {
         return float4(0.0);
@@ -639,7 +640,7 @@ struct KeyParams {
     /// reserved).
     speck: [f32; 4],
     /// Guided luma matte refinement: (cell in keyed texels or 0 when skipped,
-    /// radius in cells, epsilon, reserved).
+    /// radius in cells, epsilon, clip black).
     matte: [f32; 4],
 }
 
@@ -713,7 +714,7 @@ impl GpuChromaKey {
                 matte_cell as f32,
                 CHROMA_KEY_MATTE_PARAMS[0],
                 CHROMA_KEY_MATTE_PARAMS[1],
-                0.0,
+                CHROMA_KEY_MATTE_CLIP,
             ],
         }
     }
@@ -723,6 +724,10 @@ impl GpuChromaKey {
 /// CHROMA_KEY_MATTE_EPSILON as `(radius_cells, epsilon)`. Pinned equal by the
 /// compositor test.
 pub(crate) const CHROMA_KEY_MATTE_PARAMS: [f32; 2] = [3.0, 2.0e-3];
+
+/// Mirrors scene_geometry's CHROMA_KEY_MATTE_CLIP (the refined matte's clip
+/// black; clip white is `1 - ` it). Pinned equal by the compositor test.
+pub(crate) const CHROMA_KEY_MATTE_CLIP: f32 = 0.2;
 
 /// Mirrors `scene_geometry::chroma_key_matte_cell`: the guided matte cell in
 /// keyed texels (`1/1080` of the camera's short side over the block), or `0`
