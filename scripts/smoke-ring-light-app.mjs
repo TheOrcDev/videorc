@@ -15,8 +15,8 @@
 //   the main window's focus unchanged.
 // - R5: `global-shortcuts-fire ring-light-toggle` four times inside one
 //   second changes the light three times; the fourth is dropped.
-// - R2: closing the main window (Window → Close Window) takes the light off
-//   and the panel away.
+// - R2: closing the main window (the debug `main-window-close` command, the
+//   close button's own path) takes the light off and the panel away.
 //
 // Optional: VIDEORC_SMOKE_PROFILE_DIR runs on a seeded profile (devices
 // Off) and VIDEORC_SMOKE_DEVGUARD names a device guard binary that takes the
@@ -63,28 +63,6 @@ async function main() {
       // Never VIDEORC_RING_LIGHT_VISIBLE here: unattended runs light nothing.
     }
   })
-  // An OS-level device guard on the app's process group when the run names
-  // one: any camera or microphone turning on fails the run.
-  let guard = null
-  const breaches = []
-  if (process.env.VIDEORC_SMOKE_DEVGUARD) {
-    const pgid = Number(
-      execFileSync('ps', ['-o', 'pgid=', '-p', String(app.process.pid)], {
-        encoding: 'utf8'
-      }).trim()
-    )
-    guard = spawn(process.env.VIDEORC_SMOKE_DEVGUARD, [String(pgid)], {
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    const record = (data) => {
-      const text = String(data)
-      appendFileSync(join(outputDirectory, 'devguard.log'), text)
-      if (/BREACH/.test(text)) breaches.push(text.trim())
-    }
-    guard.stdout.on('data', record)
-    guard.stderr.on('data', record)
-    console.log(`devguard on pgid ${pgid} (pid ${guard.pid})`)
-  }
   const smoke = app.connections['preview-motion-ready']
   const command = (name, params = {}) =>
     requestSmokeCommand(smoke, name, params, { timeoutMs: 20000 })
@@ -94,7 +72,32 @@ async function main() {
     passed.push(name)
     console.log(`PASS ${name}`)
   }
+  // An OS-level device guard on the app's process group when the run names
+  // one: any camera or microphone turning on fails the run. Inside the try,
+  // so a bad guard path still stops the app.
+  let guard = null
+  const breaches = []
   try {
+    if (process.env.VIDEORC_SMOKE_DEVGUARD) {
+      const pgid = Number(
+        execFileSync('ps', ['-o', 'pgid=', '-p', String(app.process.pid)], {
+          encoding: 'utf8'
+        }).trim()
+      )
+      guard = spawn(process.env.VIDEORC_SMOKE_DEVGUARD, [String(pgid)], {
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      const record = (data) => {
+        const text = String(data)
+        appendFileSync(join(outputDirectory, 'devguard.log'), text)
+        if (/BREACH/.test(text)) breaches.push(text.trim())
+      }
+      guard.stdout.on('data', record)
+      guard.stderr.on('data', record)
+      // A guard that cannot start fails the run rather than watching nothing.
+      guard.on('error', (error) => breaches.push(`device guard did not start: ${error.message}`))
+      console.log(`devguard on pgid ${pgid} (pid ${guard.pid})`)
+    }
     const initial = await command('ring-light-state')
     check('starts off, invisible presentation', () => {
       assert.equal(initial.state, 'off')
