@@ -148,6 +148,12 @@ struct Shared {
     /// Light windows opened in this run (a reopen on resize shows here).
     opens: u32,
     restack: Option<Task<()>>,
+    /// Tests: GPUI's test platform opens every window, so a failed open is
+    /// made here; every attempt is counted.
+    #[cfg(test)]
+    refuse_opens: Option<String>,
+    #[cfg(test)]
+    open_attempts: u32,
 }
 
 pub struct LinuxPresenter {
@@ -309,6 +315,10 @@ impl LinuxPresenter {
             last_error: None,
             opens: 0,
             restack: None,
+            #[cfg(test)]
+            refuse_opens: None,
+            #[cfg(test)]
+            open_attempts: 0,
         }));
 
         // Displays coming and going (plan 263): the screens are read again
@@ -360,15 +370,37 @@ fn screens_changed(cx: &mut App) {
     }
 }
 
-/// The light's windows didn't open: the controller turns it off.
-fn failed_to_show(cx: &mut App) {
+/// The light's windows didn't open, or its screen can't be framed: nothing
+/// is wanted any more, and the controller turns it off with the error (as
+/// its own `Core::sync` does for a show that fails at once). `want` goes
+/// first, so the controller sees no panel left to fade out.
+fn failed_to_show(shared: &Rc<RefCell<Shared>>, error: String, cx: &mut App) {
+    {
+        let mut state = shared.borrow_mut();
+        state.want = None;
+        state.fading = false;
+        state.last_error = Some(error.clone());
+    }
     if let Some(controller) = super::controller(cx) {
         controller.update(cx, |this, cx| {
+            this.core.last_error = Some(error);
             if this.core.light.failed_to_show() {
                 this.changed(cx);
+            } else {
+                cx.notify();
             }
         });
     }
+}
+
+/// A fade with nothing open to draw it on: the light is simply gone. The
+/// controller is already off or lost, so it hears nothing (an error here
+/// is not a show's).
+fn nothing_to_fade(shared: &Rc<RefCell<Shared>>, cx: &mut App) {
+    close_all(shared, cx);
+    let mut state = shared.borrow_mut();
+    state.want = None;
+    state.fading = false;
 }
 
 /// Wayland: the outputs probed again and GPUI's displays read.
@@ -482,9 +514,12 @@ fn reconcile(shared: &Rc<RefCell<Shared>>, cx: &mut App) {
     let frame = frame_for(&shared.borrow(), &want);
     let frame = match frame {
         Ok(frame) => frame,
+        Err(_) if fading => return nothing_to_fade(shared, cx),
         Err(error) => {
-            shared.borrow_mut().last_error = Some(error);
+            // The screen changed after the controller's show: nothing can be
+            // drawn, so it is not on.
             close_all(shared, cx);
+            failed_to_show(shared, error, cx);
             return;
         }
     };
@@ -507,6 +542,10 @@ fn reconcile(shared: &Rc<RefCell<Shared>>, cx: &mut App) {
         // A window went (the compositor closed its layer surface): open
         // them again.
     }
+    // A fade never opens windows: a light that is going needs none.
+    if fading {
+        return nothing_to_fade(shared, cx);
+    }
 
     close_all(shared, cx);
     match open_windows(shared, &frame, &want.look, lit, cx) {
@@ -521,12 +560,9 @@ fn reconcile(shared: &Rc<RefCell<Shared>>, cx: &mut App) {
                 start_restack(shared, cx);
             }
         }
-        Err(error) => {
-            shared.borrow_mut().last_error = Some(error);
-            // Nothing is drawn, so it is not on (the controller's rule for
-            // a show that fails); the window work is asynchronous here.
-            failed_to_show(cx);
-        }
+        // Nothing is drawn, so it is not on (the controller's rule for a
+        // show that fails); the window work is asynchronous here.
+        Err(error) => failed_to_show(shared, error, cx),
     }
 }
 
@@ -574,6 +610,14 @@ fn open_windows(
     lit: bool,
     cx: &mut App,
 ) -> Result<Shown, String> {
+    #[cfg(test)]
+    {
+        let mut state = shared.borrow_mut();
+        state.open_attempts += 1;
+        if let Some(error) = state.refuse_opens.clone() {
+            return Err(error);
+        }
+    }
     if let Some(bounds) = frame.bounds {
         let layer = LayerShellOptions {
             namespace: NAMESPACE.into(),
@@ -790,21 +834,16 @@ impl Presenter for LinuxPresenter {
     fn show(&mut self, display: &DisplayId, look: &Look, lit: bool) -> Result<(), String> {
         {
             let mut state = self.shared.borrow_mut();
-            if let Server::Missing { reason } = &state.server {
-                return Err(reason.clone());
-            }
-            if !state
-                .screens
-                .iter()
-                .any(|screen| &screen.info.id == display)
-            {
-                return Err(format!("The screen {display} is not connected."));
-            }
-            state.want = Some(Want {
+            let want = Want {
                 display: display.clone(),
                 look: *look,
                 lit,
-            });
+            };
+            // What the window work would refuse is refused now, through the
+            // controller's own path (no display server, the screen gone, no
+            // layer shell, a screen GPUI or RandR doesn't know).
+            frame_for(&state, &want)?;
+            state.want = Some(want);
             state.fading = false;
             // An error from earlier window work (a screen gone while it was
             // lost) is not this show's: the windows open after the
@@ -1016,27 +1055,33 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn a_show_after_the_screen_came_back_drops_the_stale_not_connected_error(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let id = display_id_of("HEADLESS-2");
-        let screen = LinuxScreen {
+    /// A Wayland output GPUI knows, 1920x1080 at 1x.
+    fn wayland_screen(connector: &str) -> LinuxScreen {
+        LinuxScreen {
             info: ScreenInfo {
-                id: id.clone(),
-                name: "HEADLESS-2".into(),
+                id: display_id_of(connector),
+                name: connector.into(),
                 builtin: false,
                 main: true,
                 size: (1920.0, 1080.0),
                 scale: 1.0,
             },
-            connector: "HEADLESS-2".into(),
-            gpui: None,
+            connector: connector.into(),
+            gpui: Some((
+                gpui::DisplayId::new(1),
+                Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+            )),
             pixels: None,
-        };
-        let look = Look::of(&videorc_app_core::ring_light::settings::RingLightSettings::default());
-        let mut presenter = cx.update(|cx| LinuxPresenter {
-            shared: Rc::new(RefCell::new(Shared {
+        }
+    }
+
+    /// The presenter's state on a Wayland compositor with layer shell.
+    fn wayland_shared(
+        screens: Vec<LinuxScreen>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Rc<RefCell<Shared>> {
+        cx.update(|cx| {
+            Rc::new(RefCell::new(Shared {
                 cx: cx.to_async(),
                 server: Server::Wayland {
                     probe: wayland::Probe {
@@ -1044,7 +1089,7 @@ mod tests {
                         outputs: Vec::new(),
                     },
                 },
-                screens: Vec::new(),
+                screens,
                 want: None,
                 fading: false,
                 shown: None,
@@ -1052,9 +1097,184 @@ mod tests {
                 last_error: None,
                 opens: 0,
                 restack: None,
-            })),
+                refuse_opens: None,
+                open_attempts: 0,
+            }))
+        })
+    }
+
+    /// The app's controller over this presenter, installed the way
+    /// `ring_light::install` does, so `failed_to_show` finds it.
+    fn install_over(
+        shared: &Rc<RefCell<Shared>>,
+        cx: &mut gpui::TestAppContext,
+    ) -> gpui::Entity<super::super::RingLightController> {
+        cx.update(|cx| {
+            let presenter = Box::new(LinuxPresenter {
+                shared: shared.clone(),
+                _displays: None,
+            });
+            // Never created: the settings are only read (missing is empty).
+            let dir = std::env::temp_dir().join("videorc-ring-light-linux-test-unused");
+            let controller =
+                cx.new(|cx| super::super::RingLightController::new(dir, presenter, cx));
+            let panels = super::super::ui::Panels::new(&controller, cx);
+            cx.set_global(super::super::RingLightGlobal {
+                controller: controller.clone(),
+                panels,
+            });
+            controller
+        })
+    }
+
+    /// Turns the light on through the controller; it is on before any
+    /// window work runs.
+    fn turn_on(
+        controller: &gpui::Entity<super::super::RingLightController>,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        controller.update(cx, |this, cx| this.set_on(true, cx));
+        assert!(controller.read_with(cx, |this, _| this.state().is_on()));
+    }
+
+    /// The controller's rule: not on with nothing drawn, no panel left, and
+    /// the error where `ring-light-state` reads it.
+    fn assert_turned_off_with(
+        controller: &gpui::Entity<super::super::RingLightController>,
+        shared: &Rc<RefCell<Shared>>,
+        error: &str,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let snapshot = controller.read_with(cx, |this, _| this.core().snapshot());
+        assert_eq!(snapshot["state"], "off", "{snapshot}");
+        assert_eq!(snapshot["lastError"], error, "{snapshot}");
+        assert_eq!(snapshot["panel"], Value::Null, "{snapshot}");
+        let state = shared.borrow();
+        assert!(state.want.is_none() && !state.fading && state.shown.is_none());
+        assert_eq!(state.last_error.as_deref(), Some(error));
+    }
+
+    #[gpui::test]
+    fn a_window_that_does_not_open_turns_the_light_off_once(cx: &mut gpui::TestAppContext) {
+        let refused = "The ring light's window didn't open: refused";
+        let shared = wayland_shared(vec![wayland_screen("HEADLESS-1")], cx);
+        shared.borrow_mut().refuse_opens = Some(refused.into());
+        let controller = install_over(&shared, cx);
+
+        turn_on(&controller, cx);
+        cx.run_until_parked();
+
+        assert_turned_off_with(&controller, &shared, refused, cx);
+        // Off, not faded out: no second open for a light already off.
+        assert_eq!(shared.borrow().open_attempts, 1);
+    }
+
+    #[gpui::test]
+    fn a_screen_that_cannot_be_framed_by_the_window_work_turns_the_light_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        type Break = fn(&mut Shared);
+        let cases: [(&str, Break, String); 3] = [
+            (
+                "GPUI lost the output",
+                |state| state.screens[0].gpui = None,
+                "GPUI does not know this screen.".into(),
+            ),
+            (
+                "the compositor lost layer shell",
+                |state| {
+                    state.server = Server::Wayland {
+                        probe: wayland::Probe {
+                            layer_shell: false,
+                            outputs: Vec::new(),
+                        },
+                    }
+                },
+                NO_LAYER_SHELL.into(),
+            ),
+            (
+                "the screen went",
+                |state| state.screens.clear(),
+                format!(
+                    "The screen {} is not connected.",
+                    display_id_of("HEADLESS-1")
+                ),
+            ),
+        ];
+        for (case, break_it, error) in cases {
+            let shared = wayland_shared(vec![wayland_screen("HEADLESS-1")], cx);
+            let controller = install_over(&shared, cx);
+
+            turn_on(&controller, cx);
+            // Between the controller's show and the window work.
+            break_it(&mut shared.borrow_mut());
+            cx.run_until_parked();
+
+            assert!(shared.borrow().open_attempts == 0, "{case}");
+            assert_turned_off_with(&controller, &shared, &error, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_light_lost_with_its_screen_stays_lost_without_an_error(cx: &mut gpui::TestAppContext) {
+        let shared = wayland_shared(vec![wayland_screen("HEADLESS-1")], cx);
+        let controller = install_over(&shared, cx);
+        turn_on(&controller, cx);
+        cx.run_until_parked();
+        assert_eq!(shared.borrow().opens, 1, "the light's window opened");
+        assert!(shared.borrow().shown.is_some());
+
+        // The output goes; the display observer reads the screens, then
+        // the controller applies the display rules.
+        shared.borrow_mut().screens.clear();
+        controller.update(cx, |this, cx| this.screens_changed(cx));
+        cx.run_until_parked();
+
+        let snapshot = controller.read_with(cx, |this, _| this.core().snapshot());
+        assert_eq!(snapshot["state"], "lost", "{snapshot}");
+        assert_eq!(snapshot["lastError"], Value::Null, "{snapshot}");
+        let state = shared.borrow();
+        assert!(state.want.is_none() && !state.fading && state.shown.is_none());
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.open_attempts, 1, "nothing opened to fade");
+    }
+
+    #[gpui::test]
+    fn a_show_the_window_work_would_refuse_is_refused_at_once(cx: &mut gpui::TestAppContext) {
+        let mut unknown = wayland_screen("HEADLESS-1");
+        unknown.gpui = None;
+        let id = unknown.info.id.clone();
+        let mut presenter = LinuxPresenter {
+            shared: wayland_shared(vec![unknown], cx),
             _displays: None,
-        });
+        };
+        let look = Look::of(&videorc_app_core::ring_light::settings::RingLightSettings::default());
+        assert_eq!(
+            presenter.show(&id, &look, true),
+            Err("GPUI does not know this screen.".into())
+        );
+        presenter.shared.borrow_mut().screens[0].gpui = wayland_screen("HEADLESS-1").gpui;
+        presenter.shared.borrow_mut().server = Server::Wayland {
+            probe: wayland::Probe {
+                layer_shell: false,
+                outputs: Vec::new(),
+            },
+        };
+        assert_eq!(presenter.show(&id, &look, true), Err(NO_LAYER_SHELL.into()));
+        assert!(!presenter.has_panel(), "nothing is wanted");
+    }
+
+    #[gpui::test]
+    fn a_show_after_the_screen_came_back_drops_the_stale_not_connected_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let screen = wayland_screen("HEADLESS-2");
+        let id = screen.info.id.clone();
+        let look = Look::of(&videorc_app_core::ring_light::settings::RingLightSettings::default());
+        let mut presenter = LinuxPresenter {
+            shared: wayland_shared(Vec::new(), cx),
+            _displays: None,
+        };
 
         // The screen is gone: this show's own check fails.
         let gone = presenter.show(&id, &look, true);
