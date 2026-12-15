@@ -30,7 +30,8 @@ use super::capture_config;
 use super::families;
 use super::inspector::format_video_quality;
 use super::session::session_is_replay_only;
-use super::{Studio, StudioBackend, keys};
+use super::{Inner, Studio, StudioBackend, keys};
+use crate::client::RpcError;
 
 pub const GET_METHOD: &str = "performance.check.get";
 pub const RUN_METHOD: &str = "performance.check.run";
@@ -456,37 +457,50 @@ impl<B: StudioBackend> Studio<B> {
     /// Before the UI settings are in, the output counts as chosen
     /// ([`families::output_chosen_by_user`]), so nothing moves.
     async fn follow_performance_check(&self) {
-        let preset = {
+        let staged = {
             let mut guard = self.lock();
-            let inner = &mut *guard;
-            let Some(state) = inner.performance.state.as_ref() else {
-                return;
-            };
-            if state.running || state.stale || families::output_chosen_by_user(&inner.settings) {
-                return;
+            match self.stage_performance_follow(&mut guard) {
+                Some(staged) => staged,
+                None => return,
             }
-            let Some(preset) = state.result.as_ref().and_then(auto_apply_preset) else {
-                return;
-            };
-            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            if followed_output(&inner.capture.config, &preset).is_none() {
-                return;
-            }
-            preset
         };
-        let applied = self
-            .update_capture_config(|config| {
-                if let Some(video) = followed_output(config, &preset) {
-                    capture_config::set_path(config, &["video"], Some(video));
-                }
-            })
-            .await;
+        let applied = match staged {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = applied {
             self.config.logger.warn(format!(
                 "[performance-check] couldn't follow the check's output: {}",
                 error.message
             ));
         }
+    }
+
+    /// [`Self::follow_performance_check`]'s half under the lock: it reads
+    /// the user-chosen flag and stages the followed output in one hold, so a
+    /// pick made in between (`choose_output_video`, which marks the flag and
+    /// then sets the same shipped default's value) is never written over
+    /// (review of #3118). `None` when there is nothing to follow; else the
+    /// staging's result, the write waiting in the journal.
+    fn stage_performance_follow(&self, inner: &mut Inner) -> Option<Result<(), RpcError>> {
+        let state = inner.performance.state.as_ref()?;
+        if state.running || state.stale || families::output_chosen_by_user(&inner.settings) {
+            return None;
+        }
+        let preset = state.result.as_ref().and_then(auto_apply_preset)?;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        let video = followed_output(&inner.capture.config, &preset)?;
+        let staged = self.stage_capture_config(inner, move |config| {
+            capture_config::set_path(config, &["video"], Some(video));
+        });
+        if staged.is_ok() {
+            // As `update_capture_config`: a running session hears it.
+            self.stage_live_audio_and_kick(inner);
+        }
+        Some(staged)
     }
 
     /// The check's two events. True when the event was one of them.
@@ -1020,5 +1034,42 @@ mod tests {
             .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
             .await;
         assert_eq!(output(&studio), (1920, 1080, 30));
+    }
+
+    /// Review of #3118: the follower used to read the flag under one hold
+    /// and write under a second. A pick of the shipped default's own value
+    /// landing between them (marked chosen, video still 1080p30) was then
+    /// written over with 720p30. The flag is now read where the write is
+    /// staged, so the follower resuming after the pick moves nothing.
+    #[tokio::test]
+    async fn a_pick_between_the_check_and_its_write_is_never_written_over() {
+        let studio = studio_with(json!({})).await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+
+        // The pick lands after the check finished, before its write.
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // The follower resumes: the same hold sees the flag, stages nothing.
+        assert!(
+            studio
+                .stage_performance_follow(&mut studio.lock())
+                .is_none()
+        );
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // Untouched, the same staging moves the output.
+        let studio = studio_with(json!({})).await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        let staged = studio.stage_performance_follow(&mut studio.lock());
+        assert!(matches!(staged, Some(Ok(()))));
+        studio.publish();
+        assert_eq!(output(&studio), (1280, 720, 30));
     }
 }
