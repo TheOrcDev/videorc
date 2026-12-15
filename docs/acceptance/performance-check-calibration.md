@@ -139,6 +139,21 @@ The whole three-rung check took 48 s with both paths (about 6 s per D3D11
 rung). The drain reads 0 ms because the encoder had nothing left to drain:
 every accepted input was already encoded.
 
+### 2026-12-14 — HP EliteBook 840 G6 (UHD 620), packaged GPUI release build (#3117)
+
+Unsigned release build of this branch, the owner's own profile, no test seam.
+The display is 1080p, so the ladder starts at 1080p30 and that was the only
+rung.
+
+| Rung | Path | Delivered / encoded fps | Skipped | Compose call p95 | Writer active p95 | Drain | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1920x1080@30 | CPU | 29.82 | 0 | — | 6.5 ms | 146 ms | passed |
+| 1920x1080@30 | D3D11 | 30.00 | 0 | 0.81 ms | — | 103 ms | passed |
+
+Recommended 1080p30, which matches this laptop's earlier 1080p screen takes on
+the D3D11 path (no drops). The run took 13 s. It does not show the D3D11 rung
+failing a weak GPU.
+
 ### Reference failure — Intel Iris Xe, Windows, GPUI 0.38.4 (#3117)
 
 Not a check run: a 1080p30 take on the D3D11 path, scored by the unit test
@@ -156,7 +171,9 @@ skipped-slot budgets are the ones expected to fail the rung.
 
 ## Still to calibrate
 
-- The D3D11 rung on the Iris Xe tester's laptop and on a UHD 620 class PC.
+- The D3D11 rung on the Iris Xe tester's laptop. The rung uploads noise at the
+  output size and captures no screen, so a failure that comes from capturing a
+  larger display (or a second one) would not show in it.
 
 - A real run on the UHD 600 tester's machine (expected: 720p30 or 1080p30).
 - The Windows CI runner and one mid-range Windows laptop (D3D11 + Media
