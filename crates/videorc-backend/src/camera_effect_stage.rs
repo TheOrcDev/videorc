@@ -729,43 +729,95 @@ fn lock_shared(
 /// At launch the camera can start before the app has registered the
 /// streamer's imported pictures, so its picture look arms with no file and
 /// the cover shows the neutral ground. When `asset_id` is registered later,
-/// the armed look that names it and has no file takes `path` (a look change,
-/// so the held frame is invalidated as for any new picture). True when the
-/// look changed; a stage that is off, on another pick, or already has its
-/// file is left alone.
+/// the armed look that names it and has no file takes `path`: a look change
+/// like any new picture (the revision moves and the held frame goes). The
+/// check and the change happen under one lock, so a newer pick (Off, a blur,
+/// another picture) that landed first is never overwritten. True when the
+/// look changed.
 pub(crate) fn adopt_registered_picture(
     shared: &Arc<StdMutex<PreviewCameraShared>>,
     asset_id: &str,
     path: PathBuf,
 ) -> bool {
-    let (setting, look) = {
-        let guard = lock_shared(shared);
-        let Some(look) = guard.effect.look.as_ref() else {
-            return false;
-        };
-        let EffectKind::Image {
-            asset_id: wanted,
-            path: None,
-            mirror,
-        } = &look.kind
-        else {
-            return false;
-        };
-        if wanted != asset_id {
-            return false;
-        }
-        let next = EffectLook {
-            mode: look.mode,
-            kind: EffectKind::Image {
-                asset_id: wanted.clone(),
-                path: Some(path),
-                mirror: *mirror,
+    let mut guard = lock_shared(shared);
+    let effect = &mut guard.effect;
+    if !effect.is_armed() {
+        return false;
+    }
+    let Some(EffectLook {
+        kind:
+            EffectKind::Image {
+                asset_id: wanted,
+                path: file @ None,
+                ..
             },
-        };
-        (guard.effect.setting.clone(), next)
+        ..
+    }) = effect.look.as_mut()
+    else {
+        return false;
     };
-    apply_look(shared, setting.as_ref(), Some(look));
+    if wanted.as_str() != asset_id {
+        return false;
+    }
+    *file = Some(path);
+    effect.look_revision = effect.look_revision.wrapping_add(1);
+    effect.invalidate_held_frame();
     true
+}
+
+/// Plan 258 S3 with plan 264 C1: arm `setting` on a camera's stage. A
+/// picture resolves through the managed background registry; one that is
+/// not registered yet still arms (its cover shows the neutral ground) and
+/// waits for its registration, which hands the file to this stage
+/// ([`adopt_registered_picture`]) whenever it lands: before the camera's
+/// hardware is open, after, or while it starts. The look is armed before
+/// the wait is queued, so a registration can never arrive with nothing to
+/// adopt it.
+pub(crate) fn arm_camera_background(
+    authority: &crate::resource_authority::ResourceAuthority,
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    setting: Option<&CameraBackground>,
+    mirror: bool,
+) {
+    let picture = setting
+        .filter(|setting| setting.mode == CameraBackgroundMode::Image)
+        .and_then(|setting| setting.asset_id.as_deref());
+    let image_path = picture.and_then(|asset_id| {
+        authority
+            .resolve_managed_background(asset_id)
+            .map_err(|error| {
+                tracing::warn!("Camera background picture {asset_id}: {error:#}");
+            })
+            .ok()
+    });
+    let waiting = picture.filter(|_| image_path.is_none());
+    apply_look(
+        shared,
+        setting,
+        EffectLook::from_setting(setting, image_path, mirror),
+    );
+    let Some(asset_id) = waiting else {
+        return;
+    };
+    let weak = Arc::downgrade(shared);
+    let owned_id = asset_id.to_string();
+    let waiter: crate::resource_authority::BackgroundWaiter = Box::new(move |path| {
+        if let Some(shared) = weak.upgrade()
+            && adopt_registered_picture(&shared, &owned_id, path.to_path_buf())
+        {
+            tracing::info!("Camera background picture {owned_id} resolved once registered.");
+        }
+    });
+    match authority.resolve_managed_background_or_wait(asset_id, waiter) {
+        // Registered between the first look-up and the wait.
+        Ok(Some(path)) => {
+            adopt_registered_picture(shared, asset_id, path);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!("Camera background picture {asset_id}: {error:#}");
+        }
+    }
 }
 
 /// Set the camera's background on its stage. Turning an effect on swaps the
@@ -1846,6 +1898,89 @@ mod tests {
             assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
             assert_eq!(harness.status().cover_frames, covers_before);
         }
+    }
+
+    /// Plan 264 C1, the launch race: the camera arms its picture before the
+    /// app has registered it (here no camera slot exists at all, as while
+    /// the hardware opens). Registration hands the file to the stage
+    /// whenever it lands; a picture already registered resolves at once; a
+    /// newer pick made before a late registration is never overwritten.
+    #[test]
+    fn a_camera_armed_before_its_picture_registers_takes_it_when_it_lands() {
+        let authority = crate::resource_authority::ResourceAuthority::default();
+        let root = crate::test_temp_dir::TestTempDir::new("camera-picture");
+        let office_file = root.join("office-2.jpg");
+        std::fs::write(&office_file, b"fixture").unwrap();
+        let late_file = root.join("office-3.jpg");
+        std::fs::write(&late_file, b"fixture").unwrap();
+        let look_path = |harness: &Harness| {
+            let guard = harness.shared.lock().unwrap();
+            match guard.effect.look.as_ref().map(|look| &look.kind) {
+                Some(EffectKind::Image { path, .. }) => Some(path.clone()),
+                _ => None,
+            }
+        };
+
+        let mut harness = Harness::new();
+        let mut office = setting(CameraBackgroundMode::Image);
+        office.asset_id = Some("office-2".to_string());
+        arm_camera_background(&authority, &harness.shared, Some(&office), true);
+        harness.restart_worker();
+        assert_eq!(look_path(&harness), Some(None));
+        harness.capture();
+        assert_eq!(harness.latest_tag(), Some(COVER));
+
+        // The registration lands later: the armed stage takes the file.
+        authority
+            .register_managed_background("office-2", &office_file.display().to_string())
+            .unwrap();
+        let registered = authority.resolve_managed_background("office-2").unwrap();
+        assert_eq!(look_path(&harness), Some(Some(registered.clone())));
+        let revision = harness.shared.lock().unwrap().effect.look_revision;
+
+        // Re-arming once it is registered: the same look, no change and no
+        // new waiter.
+        arm_camera_background(&authority, &harness.shared, Some(&office), true);
+        assert_eq!(
+            harness.shared.lock().unwrap().effect.look_revision,
+            revision
+        );
+        assert_eq!(look_path(&harness), Some(Some(registered)));
+
+        // A picture still unregistered, then a blur before it registers:
+        // the late registration leaves the blur alone.
+        let mut late = setting(CameraBackgroundMode::Image);
+        late.asset_id = Some("office-3".to_string());
+        arm_camera_background(&authority, &harness.shared, Some(&late), true);
+        assert_eq!(look_path(&harness), Some(None));
+        harness.apply(CameraBackgroundMode::Blur);
+        authority
+            .register_managed_background("office-3", &late_file.display().to_string())
+            .unwrap();
+        assert_eq!(look_path(&harness), None);
+        assert_eq!(
+            harness
+                .shared
+                .lock()
+                .unwrap()
+                .effect
+                .look
+                .as_ref()
+                .unwrap()
+                .mode,
+            CameraBackgroundMode::Blur
+        );
+
+        // Off before a late registration stays off.
+        let mut gone = setting(CameraBackgroundMode::Image);
+        gone.asset_id = Some("office-4".to_string());
+        arm_camera_background(&authority, &harness.shared, Some(&gone), true);
+        harness.off();
+        authority
+            .register_managed_background("office-4", &late_file.display().to_string())
+            .unwrap();
+        assert!(harness.shared.lock().unwrap().effect.look.is_none());
+        assert!(!harness.shared.lock().unwrap().effect.is_armed());
     }
 
     /// Plan 264 C1: the camera armed before its imported picture was

@@ -26,14 +26,13 @@ use tokio::sync::watch;
 use videorc_app_core::assets::BackgroundAssetRegistry;
 use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::scenes::background::BUNDLED_BACKGROUNDS;
-use videorc_app_core::studio::camera_background_view::{Image, bundled_images, library_images};
+use videorc_app_core::studio::camera_background_view::{
+    Image, PICTURE_EXTENSIONS, bundled_images, library_images,
+};
 use videorc_app_core::studio::room_background::MANAGED_BACKGROUND_DIR;
 use videorc_app_core::{BackendState, Logger};
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The picture types an import may be (`SUPPORTED_BACKGROUND_EXTENSIONS`).
-const IMPORTED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 /// Where `backgrounds.import` copies a picture: the user data folder's
 /// `background-assets`, set once at launch by [`install`].
@@ -80,7 +79,7 @@ pub fn imported_pictures(dir: &Path, taken: &HashSet<String>) -> Vec<(String, Pa
         let Some((stem, extension)) = name.rsplit_once('.') else {
             continue;
         };
-        let supported = IMPORTED_EXTENSIONS
+        let supported = PICTURE_EXTENSIONS
             .iter()
             .any(|ext| extension.eq_ignore_ascii_case(ext));
         let valid_id = !stem.is_empty()

@@ -147,12 +147,17 @@ pub fn bundled_images(root: &std::path::Path) -> Vec<Image> {
         .collect()
 }
 
+/// The picture types an import may be (`SUPPORTED_BACKGROUND_EXTENSIONS`),
+/// the ones the app registers with the backend.
+pub const PICTURE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
 /// Plan 264 C1: the picture's own file on disk, the one the backend
 /// registers for the camera (never its thumbnail), or none when it is not
 /// there. A built-in is its bundled file; an import is the managed copy in
 /// `imported_dir`, a regular file (a symlink is refused, as the app's
-/// registration refuses it) named after the asset's id, since the app
-/// registers an import under its file's stem.
+/// registration refuses it) of a supported type named after the asset's id
+/// (a valid asset id), since the app registers an import under its file's
+/// stem with exactly these rules.
 pub fn picture_file(
     asset: &crate::assets::BackgroundAsset,
     bundled_dir: &std::path::Path,
@@ -167,8 +172,16 @@ pub fn picture_file(
         return path.is_file().then_some(path);
     }
     let file = managed_file_name_from_path(asset.asset_path.as_deref()?)?;
-    let (stem, _) = file.rsplit_once('.')?;
-    if stem != asset.id || file.contains(['/', '\\']) {
+    let (stem, extension) = file.rsplit_once('.')?;
+    let valid_id = !stem.is_empty()
+        && stem.len() <= 128
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let supported = PICTURE_EXTENSIONS
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext));
+    if stem != asset.id || !valid_id || !supported {
         return None;
     }
     let path = imported_dir.join(&file);

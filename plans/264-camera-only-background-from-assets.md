@@ -113,18 +113,24 @@ camera's background into the layout at the output boundary, as today.
   import with the same stem (Electron's precedence). The backend still checks
   each path is a regular file inside the managed roots.
 - **Launch order.** The camera can start, and arm its picture look, before
-  the app has registered the picture: the look arms with no file and the
-  cover shows the neutral ground. So when `resource.capability.register_background`
-  registers an asset, the backend hands the file to a live camera whose
-  armed picture look names that asset and has none
-  (`effect_stage::adopt_registered_picture`, a look change like any new
-  picture, so the held frame is dropped). The registration order no longer
-  decides what the camera shows; imports going first only shortens the
+  the app has registered the picture, and the hardware can take a second or
+  two to open after that. A picture look that arms with no file waits for
+  its registration (`arm_camera_background`: the look is armed first, then
+  `resource_authority.resolve_managed_background_or_wait` either returns the
+  file, if it landed in between, or keeps a waiter that registration runs
+  after its insert, under the same lock as the check). The waiter holds the
+  camera's stage itself, not its slot, so it reaches the camera before
+  `slot.active` exists, while the hardware opens, and after. It adopts the
+  file only if that stage still has that picture with no file, in one lock
+  (`adopt_registered_picture`), so a newer pick (Off, a blur, another
+  picture) is never overwritten. A picture that never registers keeps at
+  most 16 waiters. Imports going first at each READY only shortens the
   neutral moment.
 - **Which pictures are offered.** A picture is a camera choice only when its
   own file is on disk (`picture_file`): the bundled file for a built-in, and
-  for an import the managed copy named `<assetId>.<ext>`, a regular file,
-  never its thumbnail and never a symlink. That is exactly what the app
+  for an import the managed copy named `<assetId>.<ext>` (a valid id, `png`,
+  `jpg`, `jpeg` or `webp`), a regular file, never its thumbnail and never a
+  symlink. That is exactly what the app
   registers, so a choice always resolves on the backend. Images' "Use as
   camera background" checks the same file, because a reloaded registry
   reads every filled slot as ready whether or not its file is still there.
@@ -175,8 +181,9 @@ different source and never passes the stage.
   (`quick_settings.rs`, `scene/camera.rs`, `scene/editor.rs`) uses it instead
   of `bundled_images`. It registers imported pictures first at each READY
   (`pictures_to_register`).
-- Backend: `register_background` hands a just-registered picture to a live
-  camera armed without it (`adopt_registered_camera_picture`).
+- Backend: a camera that arms its picture before the picture is registered
+  waits for it and takes it when it lands (`arm_camera_background`,
+  `resolve_managed_background_or_wait`, `adopt_registered_picture`).
 - Images: "Use as camera background" in each picture tile's ⋯, the "On
   camera" badge.
 - **Done when:** unit tests pass (library order, names, missing files and
@@ -211,10 +218,13 @@ the screen source byte for byte (frame diff), before and after a relaunch.
 - `bundled_backgrounds.rs`: `imported_pictures` and `pictures_to_register`
   (ids, thumbnails, bad stems and folders skipped, bundled id wins, imports
   first, imports still registered with no bundled pictures).
-- `camera_effect_stage.rs`: `a_picture_registered_after_arming_is_adopted_by_its_look_only`
-  (the launch race: the armed look takes the file, keeps its mirror and
-  setting and bumps the look revision; another asset, a look that already
-  has its file, a blur and Off are left alone).
+- `camera_effect_stage.rs`: `a_camera_armed_before_its_picture_registers_takes_it_when_it_lands`
+  (the launch race with no camera slot at all: registration after arming
+  hands the file over; a registered picture re-arms with no look change; a
+  blur or Off picked before a late registration stays) and
+  `a_picture_registered_after_arming_is_adopted_by_its_look_only` (only the
+  armed look naming the asset with no file adopts it, keeping its mirror and
+  setting).
 - `camera_background_view_tests.rs`: the camera door's reason table
   (`use_as_camera_background_reason`).
 - Existing plan 258 tests (treatment table, stage, fixtures) unchanged and

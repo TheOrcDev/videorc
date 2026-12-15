@@ -606,6 +606,17 @@ fn library_images_list_the_ready_slots_with_imports_under_their_names() {
         "2026-12-15T00:00:00.000Z",
     );
     assert_eq!(picture_file(&stray, bundled.path(), imported.path()), None);
+
+    // A type the app never registers is no choice.
+    std::fs::write(imported.path().join("moving.gif"), b"gif").unwrap();
+    let gif = create_imported_asset(
+        "moving",
+        "Moving",
+        "videorc-asset://background/moving.gif",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    assert_eq!(picture_file(&gif, bundled.path(), imported.path()), None);
 }
 
 #[test]

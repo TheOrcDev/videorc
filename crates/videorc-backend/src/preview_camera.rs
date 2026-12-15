@@ -188,21 +188,12 @@ pub(crate) fn apply_camera_background_to_shared(
     shared: &Arc<StdMutex<PreviewCameraShared>>,
     layout: &LayoutSettings,
 ) {
-    let setting = layout.camera_background.as_ref();
-    let image_path = setting
-        .filter(|setting| setting.mode == crate::protocol::CameraBackgroundMode::Image)
-        .and_then(|setting| setting.asset_id.as_deref())
-        .and_then(|asset_id| {
-            state
-                .resource_authority
-                .resolve_managed_background(asset_id)
-                .map_err(|error| {
-                    tracing::warn!("Camera background picture {asset_id}: {error:#}");
-                })
-                .ok()
-        });
-    let look = effect_stage::EffectLook::from_setting(setting, image_path, layout.camera_mirror);
-    effect_stage::apply_look(shared, setting, look);
+    effect_stage::arm_camera_background(
+        &state.resource_authority,
+        shared,
+        layout.camera_background.as_ref(),
+        layout.camera_mirror,
+    );
 }
 
 /// Plan 258 S3: a committed layout's camera background reaches the live
@@ -218,33 +209,6 @@ pub(crate) async fn apply_camera_background(state: &AppState, layout: &LayoutSet
         .map(|active| Arc::clone(&active.shared));
     if let Some(shared) = shared {
         apply_camera_background_to_shared(state, &shared, layout);
-    }
-}
-
-/// Plan 264 C1: a background picture was just registered. A live camera
-/// whose picture look armed before it was (the app registers imported
-/// pictures at each backend start, and the camera may start first) takes
-/// the file now, instead of staying on the neutral cover until the next
-/// layout commit.
-pub(crate) async fn adopt_registered_camera_picture(state: &AppState, asset_id: &str) {
-    let shared = state
-        .preview_camera
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .map(|active| Arc::clone(&active.shared));
-    let Some(shared) = shared else {
-        return;
-    };
-    let Ok(path) = state
-        .resource_authority
-        .resolve_managed_background(asset_id)
-    else {
-        return;
-    };
-    if effect_stage::adopt_registered_picture(&shared, asset_id, path) {
-        tracing::info!("Camera background picture {asset_id} resolved after it was registered.");
     }
 }
 

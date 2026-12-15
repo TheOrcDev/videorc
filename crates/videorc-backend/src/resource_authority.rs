@@ -85,6 +85,35 @@ pub struct ResourceAuthority {
     entries: Arc<Mutex<HashMap<String, ResourceCapability>>>,
     managed_backgrounds: Arc<Mutex<HashMap<String, PathBuf>>>,
     managed_thumbnails: Arc<Mutex<HashMap<String, (PathBuf, SessionFileObjectIdentity)>>>,
+    background_waiters: BackgroundWaiters,
+}
+
+/// Plan 264 C1: what to do with a background picture once it is registered,
+/// handed its canonical path.
+pub type BackgroundWaiter = Box<dyn FnOnce(&Path) + Send>;
+
+/// How many waiters one picture keeps: a picture that never registers would
+/// otherwise collect one per camera start or layout commit. The newest are
+/// the live cameras, so the oldest go first.
+const MAX_WAITERS_PER_BACKGROUND: usize = 16;
+
+/// Plan 264 C1: callers waiting for a background picture that is not
+/// registered yet (a camera that armed its picture before the app registered
+/// the streamer's imports), by asset id.
+#[derive(Clone, Default)]
+struct BackgroundWaiters(Arc<Mutex<HashMap<String, Vec<BackgroundWaiter>>>>);
+
+impl std::fmt::Debug for BackgroundWaiters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let waiting = self
+            .0
+            .lock()
+            .map(|waiters| waiters.values().map(Vec::len).sum::<usize>())
+            .unwrap_or_default();
+        f.debug_struct("BackgroundWaiters")
+            .field("waiting", &waiting)
+            .finish()
+    }
 }
 
 impl ResourceAuthority {
@@ -290,8 +319,56 @@ impl ResourceAuthority {
         self.managed_backgrounds
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(asset_id.to_string(), canonical);
+            .insert(asset_id.to_string(), canonical.clone());
+        // Plan 264 C1: after the insert, so a waiter queued from here on
+        // finds the picture itself (see `resolve_managed_background_or_wait`).
+        let waiters = self
+            .background_waiters
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(asset_id)
+            .unwrap_or_default();
+        for waiter in waiters {
+            waiter(&canonical);
+        }
         Ok(())
+    }
+
+    /// Plan 264 C1: [`Self::resolve_managed_background`], or, when the
+    /// picture is not registered yet, keep `waiter` to run with its path
+    /// once it is. The check and the queueing happen under the waiters' lock
+    /// that registration takes after its insert, so a registration racing
+    /// this call is never missed: it either lands before the check (the path
+    /// comes back) or runs the waiter. An invalid id or a path outside the
+    /// managed roots is an error and queues nothing.
+    pub fn resolve_managed_background_or_wait(
+        &self,
+        asset_id: &str,
+        waiter: BackgroundWaiter,
+    ) -> Result<Option<PathBuf>> {
+        validate_asset_id(asset_id)?;
+        let mut waiters = self
+            .background_waiters
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registered = self
+            .managed_backgrounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(asset_id)
+            .cloned();
+        if let Some(path) = registered {
+            validate_managed_background_path(&path)?;
+            return Ok(Some(path));
+        }
+        let queue = waiters.entry(asset_id.to_string()).or_default();
+        if queue.len() >= MAX_WAITERS_PER_BACKGROUND {
+            queue.remove(0);
+        }
+        queue.push(waiter);
+        Ok(None)
     }
 
     pub fn resolve_managed_background(&self, asset_id: &str) -> Result<PathBuf> {
