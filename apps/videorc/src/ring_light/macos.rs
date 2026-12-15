@@ -20,25 +20,37 @@
 //!   first is the main display (the menu bar's). `NSApplication
 //!   DidChangeScreenParametersNotification` reads them again
 //!   ([`ScreenObserver`]): GPUI's display events miss a rearrangement.
+//! - **Past standard white (EDR):** at the top of the slider
+//!   ([`Look::intensity`]) on a screen whose potential EDR headroom is above
+//!   1.0, the bands are opaque in extended linear sRGB at that intensity, so
+//!   the screen gives its full brightness without the system brightness
+//!   changing. macOS 26 tags the colours with their headroom and sets the
+//!   band layers' `preferredDynamicRange` high (the system tone maps them
+//!   into what the screen has now); macOS 14 and 15 set
+//!   `wantsExtendedDynamicRangeContent` and follow the screen's current
+//!   headroom, which AppKit posts as a screen-parameters change. Older
+//!   systems, and every screen without headroom, keep standard white. Still
+//!   no per-frame work: the colours change only when the look, the screen
+//!   or its headroom does.
 //!
 //! The panel's coordinates are AppKit's (bottom-left origin); the core's
 //! geometry is top-left, so each rect flips against the screen's height.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
 use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSPanel,
     NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType,
     NSWindowStyleMask,
 };
-use objc2_core_foundation::CFType;
-use objc2_core_graphics::CGColor;
+use objc2_core_foundation::{CFRetained, CFType};
+use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceExtendedLinearSRGB};
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSOperationQueue,
     NSPoint, NSRect, NSSize, NSString,
@@ -49,7 +61,7 @@ use objc2_quartz_core::{
 use serde_json::{Value, json};
 use videorc_app_core::ring_light::geometry::FADE_START;
 use videorc_app_core::ring_light::{DisplayId, Edge, FADE, Look, ScreenInfo, band_layout};
-use videorc_app_core::ring_light::{Edges, recede};
+use videorc_app_core::ring_light::{Edges, recede, srgb_to_linear};
 
 use super::Presenter;
 
@@ -99,6 +111,204 @@ struct MacScreen {
     frame: NSRect,
     /// Its `CGDirectDisplayID`, as Videorc's screen capture names it.
     display: u32,
+    /// `maximumExtendedDynamicRangeColorComponentValue`: the headroom the
+    /// screen has right now (1.0 until something on it asks for EDR).
+    headroom_now: f64,
+}
+
+/// A headroom AppKit reported, 1.0 when it is none or not a number.
+fn headroom(value: f64) -> f64 {
+    if value.is_finite() && value > 1.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
+// libSystem's, linked into every Mac binary.
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// A symbol of the loaded frameworks, looked up at run time: macOS 26's
+/// EDR symbols are missing before it, and linking them would stop the app
+/// launching there.
+fn symbol(name: &CStr) -> Option<NonNull<c_void>> {
+    // `RTLD_DEFAULT` on Apple's systems: every loaded image.
+    let every_image = std::ptr::without_provenance_mut::<c_void>(usize::MAX - 1);
+    // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name; it only
+    // reads.
+    NonNull::new(unsafe { dlsym(every_image, name.as_ptr()) })
+}
+
+/// `CGColorCreateWithContentHeadroom` (macOS 26): a colour at +1.
+type ColourWithHeadroom = unsafe extern "C" fn(
+    headroom: f32,
+    space: *const CGColorSpace,
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+) -> *mut CGColor;
+
+/// How this macOS draws past standard white, read once.
+#[derive(Debug, Clone, Copy)]
+enum Range {
+    /// Before macOS 14: standard white is the most a layer shows.
+    Standard,
+    /// macOS 14 and 15: `wantsExtendedDynamicRangeContent`. A value above
+    /// the screen's current headroom clips, so the colour follows it.
+    Extended,
+    /// macOS 26: colours tagged with their headroom on layers whose
+    /// `preferredDynamicRange` is `CADynamicRangeHigh`; the system tone maps
+    /// them into the headroom the screen has.
+    Tagged {
+        create: ColourWithHeadroom,
+        high: NonNull<NSString>,
+    },
+}
+
+impl Range {
+    fn of_system() -> Self {
+        let responds = |selector: Sel| -> bool {
+            // SAFETY: NSObject's class method, on CALayer, with a selector.
+            unsafe { msg_send![objc2::class!(CALayer), instancesRespondToSelector: selector] }
+        };
+        if responds(sel!(setPreferredDynamicRange:))
+            && let (Some(create), Some(high)) = (
+                symbol(c"CGColorCreateWithContentHeadroom"),
+                symbol(c"CADynamicRangeHigh"),
+            )
+        {
+            // SAFETY: the symbol is CoreGraphics' function of this
+            // signature (CGColor.h, macOS 26).
+            let create =
+                unsafe { std::mem::transmute::<*mut c_void, ColourWithHeadroom>(create.as_ptr()) };
+            // SAFETY: the symbol is QuartzCore's `CADynamicRange const`, an
+            // `NSString *` that lives as long as the framework.
+            let high = unsafe { *high.as_ptr().cast::<*mut NSString>() };
+            if let Some(high) = NonNull::new(high) {
+                return Range::Tagged { create, high };
+            }
+        }
+        if responds(sel!(setWantsExtendedDynamicRangeContent:)) {
+            Range::Extended
+        } else {
+            Range::Standard
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Range::Standard => "standard",
+            Range::Extended => "extended",
+            Range::Tagged { .. } => "tagged",
+        }
+    }
+
+    /// The bands' output for `look` on `screen`.
+    fn output(self, look: &Look, screen: &MacScreen, lit: bool) -> Output {
+        let intensity = look.intensity(screen.info.headroom);
+        if !lit || intensity <= 1.0 {
+            return Output::Standard {
+                alpha: intensity.min(1.0),
+            };
+        }
+        match self {
+            Range::Standard => Output::Standard { alpha: 1.0 },
+            Range::Extended => Output::Extended {
+                gain: intensity.min(headroom(screen.headroom_now) as f32).max(1.0),
+            },
+            Range::Tagged { .. } => Output::Extended { gain: intensity },
+        }
+    }
+
+    /// The warmth colour at `output`, at `alpha` of its strength.
+    fn colour(self, look: &Look, output: Output, alpha: f64) -> CFRetained<CGColor> {
+        let Output::Extended { gain } = output else {
+            return srgb(look, alpha as f32);
+        };
+        let [red, green, blue] = look
+            .rgb
+            .map(|channel| f64::from(srgb_to_linear(channel) * gain));
+        // SAFETY: CoreGraphics' constant colour space name.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearSRGB }));
+        let made = space.and_then(|space| match self {
+            Range::Tagged { create, .. } => {
+                // SAFETY: macOS 26's function (see `of_system`), with an
+                // extended-range space; the colour comes at +1.
+                let colour = unsafe { create(gain, &*space, red, green, blue, alpha) };
+                // SAFETY: a +1 colour, owned from here.
+                NonNull::new(colour).map(|colour| unsafe { CFRetained::from_raw(colour) })
+            }
+            _ => {
+                let components = [red, green, blue, alpha];
+                // SAFETY: four components for an RGB space and its alpha.
+                unsafe { CGColor::new(Some(&*space), components.as_ptr()) }
+            }
+        });
+        made.unwrap_or_else(|| srgb(look, alpha as f32))
+    }
+
+    /// Lets `layer` show `output` past standard white.
+    fn apply(self, layer: &CALayer, output: Output) {
+        if !matches!(output, Output::Extended { .. }) {
+            return;
+        }
+        match self {
+            Range::Tagged { high, .. } => {
+                // SAFETY: macOS 26's setter (checked in `of_system`) with
+                // QuartzCore's own constant.
+                unsafe {
+                    let _: () = msg_send![layer, setPreferredDynamicRange: high.as_ref()];
+                }
+            }
+            Range::Extended => {
+                // SAFETY: macOS 14's setter (checked in `of_system`).
+                unsafe {
+                    let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: true];
+                }
+            }
+            Range::Standard => {}
+        }
+    }
+
+    /// What `layer` reports it shows, for the smokes.
+    fn read_back(self, layer: &CALayer) -> Value {
+        match self {
+            Range::Tagged { .. } => {
+                // SAFETY: macOS 26's getter (checked in `of_system`).
+                let range: Option<Retained<NSString>> =
+                    unsafe { msg_send![layer, preferredDynamicRange] };
+                json!(range.map(|range| range.to_string()))
+            }
+            Range::Extended => {
+                // SAFETY: macOS 14's getter (checked in `of_system`).
+                let wants: bool = unsafe { msg_send![layer, wantsExtendedDynamicRangeContent] };
+                json!(wants)
+            }
+            Range::Standard => Value::Null,
+        }
+    }
+}
+
+/// What the bands are drawn in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Output {
+    /// The warmth colour in sRGB at this opacity (at most 1.0), as before.
+    Standard { alpha: f32 },
+    /// Opaque: the warmth colour in linear light times `gain` (above 1.0
+    /// once the screen has the headroom).
+    Extended { gain: f32 },
+}
+
+impl Output {
+    fn json(self) -> Value {
+        match self {
+            Output::Standard { alpha } => json!({ "range": "standard", "alpha": alpha }),
+            Output::Extended { gain } => json!({ "range": "extended", "gain": gain }),
+        }
+    }
 }
 
 /// `NSScreen.screens`, the first one the main display.
@@ -127,6 +337,12 @@ fn read_screens() -> Vec<MacScreen> {
                 let number = number?;
                 let display: u32 = msg_send![&*number, unsignedIntValue];
                 let name: Option<Retained<NSString>> = msg_send![&*screen, localizedName];
+                // CGFloats by value (macOS 10.11 and 10.15).
+                let now: f64 = msg_send![&*screen, maximumExtendedDynamicRangeColorComponentValue];
+                let potential: f64 = msg_send![
+                    &*screen,
+                    maximumPotentialExtendedDynamicRangeColorComponentValue
+                ];
                 let id = display_uuid(display).unwrap_or_else(|| format!("display-{display}"));
                 Some(MacScreen {
                     info: ScreenInfo {
@@ -136,9 +352,11 @@ fn read_screens() -> Vec<MacScreen> {
                         main: index == 0,
                         size: (frame.size.width, frame.size.height),
                         scale: if scale > 0.0 { scale } else { 1.0 },
+                        headroom: headroom(potential),
                     },
                     frame,
                     display,
+                    headroom_now: headroom(now),
                 })
             })
             .collect()
@@ -189,8 +407,9 @@ struct Panel {
     /// Holds the fade: 0 while arming, hidden or invisible, 1 while lit.
     light: Retained<CALayer>,
     bands: Vec<Retained<CAGradientLayer>>,
-    /// What the bands were built for: the screen's size, scale and look.
-    built: Option<((f64, f64), f64, Look)>,
+    /// What the bands were built for: the screen's size, scale and look,
+    /// and their output (standard or past standard white).
+    built: Option<((f64, f64), f64, Look, Output)>,
     /// The screen it is framed on.
     screen: Option<(DisplayId, NSRect)>,
     /// A fade out is running; `finish_hide` takes the panel away.
@@ -404,9 +623,10 @@ impl Panel {
         }
     }
 
-    /// The bands for a screen of `size` points at `scale`, in `look`.
-    fn rebuild(&mut self, size: (f64, f64), scale: f64, look: &Look) {
-        if self.built == Some((size, scale, *look)) {
+    /// The bands for a screen of `size` points at `scale`, in `look`, drawn
+    /// at `output` as `range` allows.
+    fn rebuild(&mut self, size: (f64, f64), scale: f64, look: &Look, range: Range, output: Output) {
+        if self.built == Some((size, scale, *look, output)) {
             return;
         }
         CATransaction::begin();
@@ -418,8 +638,12 @@ impl Panel {
             NSPoint::new(0.0, 0.0),
             NSSize::new(size.0, size.1),
         ));
-        let solid = srgb(look, look.brightness);
-        let clear = srgb(look, 0.0);
+        let alpha = match output {
+            Output::Standard { alpha } => f64::from(alpha),
+            Output::Extended { .. } => 1.0,
+        };
+        let solid = range.colour(look, output, alpha);
+        let clear = range.colour(look, output, 0.0);
         let height = size.1;
         let layout = band_layout(size, scale, look.width, look.edges);
         let flip = |y: f64, h: f64| height - y - h;
@@ -445,6 +669,7 @@ impl Panel {
             // SAFETY: an array of CGColors, as `colors` documents.
             unsafe { band.setColors(Some(&colours(&[&*solid, &*solid, &*clear]))) };
             band.setLocations(Some(&stops(&[0.0, FADE_START, 1.0])));
+            range.apply(&band, output);
             self.light.addSublayer(&band);
             self.bands.push(band);
         }
@@ -477,6 +702,7 @@ impl Panel {
                 piece.solid_radius / reach,
                 1.0,
             ])));
+            range.apply(&band, output);
             self.light.addSublayer(&band);
             self.bands.push(band);
         }
@@ -486,7 +712,7 @@ impl Panel {
             recede.band = layout.band;
             recede.edges = look.edges;
         }
-        self.built = Some((size, scale, *look));
+        self.built = Some((size, scale, *look, output));
     }
 
     /// The mouse-moved monitors while lit, none otherwise (plan 263 R7).
@@ -552,6 +778,8 @@ pub struct MacPresenter {
     screens: Vec<MacScreen>,
     panel: Option<Panel>,
     capturable: bool,
+    /// How this macOS draws past standard white.
+    range: Range,
 }
 
 impl MacPresenter {
@@ -560,6 +788,7 @@ impl MacPresenter {
             screens: Vec::new(),
             panel: None,
             capturable: false,
+            range: Range::of_system(),
         }
     }
 }
@@ -601,7 +830,14 @@ impl Presenter for MacPresenter {
             panel.window.setFrame_display(screen.frame, true);
             panel.screen = Some((display.clone(), screen.frame));
         }
-        panel.rebuild(screen.info.size, screen.info.scale, look);
+        let output = self.range.output(look, &screen, lit);
+        panel.rebuild(
+            screen.info.size,
+            screen.info.scale,
+            look,
+            self.range,
+            output,
+        );
         panel.window.setSharingType(if self.capturable {
             NSWindowSharingType::ReadOnly
         } else {
@@ -653,7 +889,22 @@ impl Presenter for MacPresenter {
         let mask = window.styleMask();
         let behaviour = window.collectionBehavior();
         let screen_frame = panel.screen.as_ref().map(|(_, frame)| rect_json(*frame));
+        // The screen's headroom as AppKit reports it now: above 1.0 while
+        // lit past standard white, the system granted the light EDR.
+        let live = panel.screen.as_ref().and_then(|(id, _)| {
+            read_screens()
+                .into_iter()
+                .find(|screen| &screen.info.id == id)
+        });
+        let edr = json!({
+            "system": self.range.id(),
+            "output": panel.built.map(|(.., output)| output.json()),
+            "layer": panel.bands.first().map(|band| self.range.read_back(band)),
+            "headroomNow": live.as_ref().map(|screen| screen.headroom_now),
+            "headroomPotential": live.as_ref().map(|screen| screen.info.headroom),
+        });
         json!({
+            "edr": edr,
             "level": window.level(),
             "styleMask": mask.bits(),
             "borderless": (mask & !NSWindowStyleMask::NonactivatingPanel).bits() == 0,

@@ -201,6 +201,7 @@ fn x11_screens(monitors: &[x11::Monitor]) -> Vec<LinuxScreen> {
                     f64::from(monitor.height) / scale,
                 ),
                 scale,
+                headroom: 1.0,
             },
             connector: monitor.name.clone(),
             gpui: None,
@@ -242,6 +243,7 @@ fn wayland_screens(probe: &wayland::Probe, cx: &App) -> Vec<LinuxScreen> {
                         f64::from(f32::from(bounds.size.height)),
                     ),
                     scale: f64::from(output.map_or(1, |output| output.scale)),
+                    headroom: 1.0,
                 },
                 connector,
                 gpui: Some((display.id(), bounds)),
@@ -1065,6 +1067,7 @@ mod tests {
                 main: true,
                 size: (1920.0, 1080.0),
                 scale: 1.0,
+                headroom: 1.0,
             },
             connector: connector.into(),
             gpui: Some((

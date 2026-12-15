@@ -81,12 +81,34 @@ pub fn kelvin_to_srgb(kelvin: u32) -> [f32; 3] {
     std::array::from_fn(|channel| (colour[channel] / white[channel]).clamp(0.0, 1.0) as f32)
 }
 
+/// One sRGB channel (0 to 1) in linear light, as extended-range colour
+/// spaces take it (the macOS presenter's EDR colour).
+pub fn srgb_to_linear(channel: f32) -> f32 {
+    let channel = channel.clamp(0.0, 1.0);
+    if channel <= 0.040_45 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn close(actual: f32, expected: f32) -> bool {
         (actual - expected).abs() < 0.01
+    }
+
+    #[test]
+    fn linear_light_keeps_black_and_white_and_darkens_the_middle() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-6);
+        assert!(close(srgb_to_linear(0.5), 0.214), "{}", srgb_to_linear(0.5));
+        assert!(close(srgb_to_linear(0.02), 0.02 / 12.92));
+        // The default warmth's channels.
+        let neutral = kelvin_to_srgb(DEFAULT_KELVIN).map(srgb_to_linear);
+        assert!(close(neutral[0], 1.0) && close(neutral[1], 0.702) && close(neutral[2], 0.522));
     }
 
     #[test]

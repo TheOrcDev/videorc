@@ -506,6 +506,7 @@ impl Core {
             if self.marker {
                 look.rgb = marker_rgb();
                 look.brightness = 1.0;
+                look.boost = false;
             }
             match self.presenter.show(display, &look, lit) {
                 Ok(()) => self.last_error = None,
@@ -594,6 +595,7 @@ impl Core {
                     "main": screen.main,
                     "size": [screen.size.0, screen.size.1],
                     "scale": screen.scale,
+                    "headroom": screen.headroom,
                 })
             })
             .collect();
@@ -1338,6 +1340,7 @@ mod tests {
             main,
             size: (1512.0, 982.0),
             scale: 2.0,
+            headroom: 1.0,
         }
     }
 

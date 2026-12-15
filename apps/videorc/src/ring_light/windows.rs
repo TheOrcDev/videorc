@@ -141,6 +141,7 @@ fn read_screens() -> Vec<WinScreen> {
                     main: info.monitorInfo.dwFlags & PRIMARY != 0,
                     size: (width / scale, height / scale),
                     scale,
+                    headroom: 1.0,
                 },
                 rect,
             })

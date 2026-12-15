@@ -385,6 +385,7 @@ mod tests {
             brightness: 0.8,
             width: 0.1,
             edges: Edges::ALL,
+            boost: false,
         };
         let top_left = layout
             .corners
