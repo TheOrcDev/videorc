@@ -292,6 +292,11 @@ pub(crate) struct D3d11RungMeasurement {
     /// texture to compose into, or the encoder's credit not back within a
     /// frame. The Iris Xe take lost 1,026 slots this way.
     pub skipped_frames: u64,
+    /// Ticks the compositor gave up to pool or queue pressure. Logged only:
+    /// such a tick leaves its output slot empty, and that slot is already one
+    /// of `skipped_frames` (#3117 review: counting both made one pool
+    /// exhaustion two misses).
+    pub compose_pressure_skips: u64,
     /// The compose call's own time, p95: upload, scene and NV12 passes queued.
     pub compose_p95_ms: Option<f64>,
     pub drain_after_stop_ms: Option<u64>,
@@ -420,16 +425,25 @@ pub(crate) fn start_error_means_busy_studio(message: &str) -> bool {
 pub(crate) fn recommend(rungs: &[PerformanceCheckRung]) -> Option<(VideoSettings, bool)> {
     if let Some(passed) = rungs
         .iter()
-        .find(|rung| rung.verdict == PerformanceCheckRungVerdict::Passed)
+        .find(|rung| take_verdict(rung) == PerformanceCheckRungVerdict::Passed)
     {
         return Some((passed.video.clone(), false));
     }
     rungs.last().map(|floor| {
         (
             floor.video.clone(),
-            floor.verdict == PerformanceCheckRungVerdict::Failed,
+            take_verdict(floor) == PerformanceCheckRungVerdict::Failed,
         )
     })
+}
+
+/// #3117 review: what a take at this rung would get. Where the D3D11 path
+/// was measured (a take with a monitor composes on it), its verdict; else
+/// the CPU compositor's, which is the rung's own.
+pub(crate) fn take_verdict(rung: &PerformanceCheckRung) -> PerformanceCheckRungVerdict {
+    rung.d3d11
+        .as_ref()
+        .map_or(rung.verdict, |d3d11| d3d11.verdict)
 }
 
 /// Remaining rungs after a pass are omitted. Fast-skip and the total wall
@@ -626,8 +640,9 @@ fn capability_key_v2_from(
 ///
 /// - A v3 row is stale when its key differs from today's v3 key (a new GPU,
 ///   driver or OS, or a `PERFORMANCE_CHECK_PIPELINE_VERSION` bump).
-/// - A v2 row (written before plan 212) is NOT stale when re-hashing it the
-///   v2 way, with the row's own `app_version` and today's OS, arch and
+/// - A v2 row (written before plan 212) measured pipeline 1, so it is stale
+///   wherever the pipeline version moved on (Windows, #3117). Elsewhere it is
+///   NOT stale when re-hashing it the v2 way, with the row's own `app_version` and today's OS, arch and
 ///   graphics identity, reproduces its key: the same machine, so an update
 ///   keeps its verdict. The crate version in that hash is today's
 ///   `CARGO_PKG_VERSION`; it rarely moves, and when it does, every v2 row
@@ -660,6 +675,12 @@ fn stored_result_is_stale_for(
         .capability_key
         .starts_with(&format!("{CAPABILITY_KEY_V2_VERSION}:"))
     {
+        // #3117 review: a v2 row predates the pipeline version; it measured
+        // pipeline 1 (the CPU compositor only). Once this platform's
+        // pipeline moved on (Windows' D3D11 rung), it is stale too.
+        if pipeline_version != 1 {
+            return true;
+        }
         capability_key_v2_from(
             os,
             arch,
@@ -861,7 +882,12 @@ async fn run_ladder_under_hold(
     let rung_count = ladder.len() as u32;
     let mut rungs = Vec::with_capacity(ladder.len());
     let mut skip_next = false;
-    let mut passed = false;
+    // #3117 review: the CPU ladder and the take's (the D3D11 path where a
+    // take would compose on it) each end at their own first pass. CPU
+    // consumers (the software encoder's cap, CPU Go Live headroom) read the
+    // CPU verdicts; the recommendation follows the take's.
+    let mut cpu_passed = false;
+    let mut take_passed = false;
     let mut any_started = false;
     let mut last_start_error = None;
     // Plan 200 D4: the highest single-encode pixel rate this machine passed.
@@ -875,6 +901,7 @@ async fn run_ladder_under_hold(
             bail!("cancelled");
         }
         let is_floor = index as u32 + 1 == rung_count;
+        let passed = cpu_passed && take_passed;
         if should_skip_rung(
             passed,
             skip_next,
@@ -891,7 +918,7 @@ async fn run_ladder_under_hold(
                     delivered_fps: None,
                     drain_after_stop_ms: None,
                     reasons: Vec::new(),
-                    cpu_compositor: None,
+                    d3d11: None,
                 });
             }
             skip_next = false;
@@ -945,8 +972,7 @@ async fn run_ladder_under_hold(
         }
         reject_host_pressure(state, busy_failure(&reasons, pressure_start, pressure_end))?;
         skip_next = !reasons.is_empty() && should_fast_skip_next(&measurement);
-        passed = reasons.is_empty();
-        let cpu_passed = passed;
+        let passed = reasons.is_empty();
         // One line per rung in the backend log: the support bundle then shows
         // what this machine measured, not only the verdict.
         state.emit_log(
@@ -988,9 +1014,9 @@ async fn run_ladder_under_hold(
                 ),
             );
         }
-        let cpu_rung = PerformanceCheckRung {
+        let mut rung = PerformanceCheckRung {
             video: video.clone(),
-            verdict: if cpu_passed {
+            verdict: if passed {
                 PerformanceCheckRungVerdict::Passed
             } else {
                 PerformanceCheckRungVerdict::Failed
@@ -1001,22 +1027,58 @@ async fn run_ladder_under_hold(
             delivered_fps: measurement.delivered_fps,
             drain_after_stop_ms: measurement.drain_after_stop_ms,
             reasons,
-            cpu_compositor: None,
+            d3d11: None,
         };
-        let d3d11 = match d3d11_screen.as_deref() {
-            Some(screen_id) if takes_d3d11_path(params, &video, stats.as_ref()) => {
-                let pressure_start = sample_pressure();
-                let d3d11 = measure_d3d11_rung(state, screen_id, &video).await;
-                let pressure_end = sample_pressure();
-                if state.performance_check.cancelled() {
-                    bail!("cancelled");
-                }
-                Some((d3d11, pressure_start, pressure_end))
+        // Once the take's verdict passed, a lower rung only finishes the CPU
+        // ladder: the D3D11 path is not measured again.
+        let d3d11_screen_for_rung = match d3d11_screen.as_deref() {
+            Some(screen_id)
+                if !take_passed && takes_d3d11_path(params, &video, &directory).await =>
+            {
+                Some(screen_id)
             }
             _ => None,
         };
-        let rung = match d3d11 {
-            Some((d3d11, _, _)) if !d3d11.started => {
+        if let Some(screen_id) = d3d11_screen_for_rung {
+            let pressure_start = sample_pressure();
+            let d3d11 = measure_d3d11_rung(state, screen_id, &video).await;
+            let pressure_end = sample_pressure();
+            if state.performance_check.cancelled() {
+                bail!("cancelled");
+            }
+            if d3d11.started {
+                let mut reasons = score_d3d11_rung(&d3d11);
+                if forced_failure_above_height().is_some_and(|height| video.height > height) {
+                    reasons.push(FORCED_FAILURE_REASON.to_string());
+                }
+                reject_host_pressure(state, busy_failure(&reasons, pressure_start, pressure_end))?;
+                let d3d11_passed = reasons.is_empty();
+                state.emit_log(
+                    "info",
+                    format!(
+                        "Performance check {}x{}@{} on D3D11: {} {d3d11:?}",
+                        video.width,
+                        video.height,
+                        video.fps,
+                        if d3d11_passed { "passed" } else { "failed" }
+                    ),
+                );
+                rung.d3d11 = Some(Box::new(PerformanceCheckRung {
+                    video: video.clone(),
+                    verdict: if d3d11_passed {
+                        PerformanceCheckRungVerdict::Passed
+                    } else {
+                        PerformanceCheckRungVerdict::Failed
+                    },
+                    encode_backend: Some(EncodeBackend::HardwareMediaFoundation),
+                    compositor_backend: Some(CompositorBackend::D3d11),
+                    encoder_speed: None,
+                    delivered_fps: d3d11.encoded_fps,
+                    drain_after_stop_ms: d3d11.drain_after_stop_ms,
+                    reasons,
+                    d3d11: None,
+                }));
+            } else {
                 // A take that cannot start the D3D11 path records on the CPU
                 // compositor and says so; that rung's verdict stands.
                 state.emit_log(
@@ -1029,43 +1091,10 @@ async fn run_ladder_under_hold(
                         d3d11.start_error.as_deref().unwrap_or("no reason")
                     ),
                 );
-                cpu_rung
             }
-            Some((d3d11, pressure_start, pressure_end)) => {
-                let mut reasons = score_d3d11_rung(&d3d11);
-                if forced_failure_above_height().is_some_and(|height| video.height > height) {
-                    reasons.push(FORCED_FAILURE_REASON.to_string());
-                }
-                reject_host_pressure(state, busy_failure(&reasons, pressure_start, pressure_end))?;
-                passed = reasons.is_empty();
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Performance check {}x{}@{} on D3D11: {} {d3d11:?}",
-                        video.width,
-                        video.height,
-                        video.fps,
-                        if passed { "passed" } else { "failed" }
-                    ),
-                );
-                PerformanceCheckRung {
-                    video,
-                    verdict: if passed {
-                        PerformanceCheckRungVerdict::Passed
-                    } else {
-                        PerformanceCheckRungVerdict::Failed
-                    },
-                    encode_backend: Some(EncodeBackend::HardwareMediaFoundation),
-                    compositor_backend: Some(CompositorBackend::D3d11),
-                    encoder_speed: None,
-                    delivered_fps: d3d11.encoded_fps,
-                    drain_after_stop_ms: d3d11.drain_after_stop_ms,
-                    reasons,
-                    cpu_compositor: Some(Box::new(cpu_rung)),
-                }
-            }
-            None => cpu_rung,
-        };
+        }
+        cpu_passed |= passed;
+        take_passed |= take_verdict(&rung) == PerformanceCheckRungVerdict::Passed;
         rungs.push(rung);
     }
 
@@ -1097,19 +1126,19 @@ async fn run_ladder_under_hold(
     Ok(result)
 }
 
-/// Issue #3117: the encoder output a take on the D3D11 path feeds. The CPU
-/// rung's own encoder decision is the take's: when it is not this, a take
-/// records on the CPU compositor too.
-const D3D11_ENCODED_OUTPUT: &str = "windows-media-foundation-h264-mpegts";
-
 /// Whether a take at this rung, on a monitor, would compose on the D3D11
-/// path (`select_windows_d3d11_session`): the Media Foundation encoded
-/// bridge, within the D3D11 envelope, and no separate files (#1631: those
-/// come from the CPU compositor's ISO legs).
-fn takes_d3d11_path(
+/// path (`select_windows_d3d11_session`): no separate files (#1631: those
+/// come from the CPU compositor's ISO legs), within the D3D11 envelope, and
+/// (#3117 review) the take's own encoder decision hands Media Foundation
+/// D3D11 textures: `feeds_d3d11_textures` is
+/// [`crate::recording::windows_take_feeds_d3d11_textures`], the encoded
+/// bridge on Media Foundation with every leg's probed input accepting
+/// textures (plan 065, B2). A transform qualified only for system-memory
+/// input keeps the CPU verdict.
+fn d3d11_path_eligible(
     params: &PerformanceCheckRunParams,
     video: &VideoSettings,
-    cpu_stats: Option<&DiagnosticStats>,
+    feeds_d3d11_textures: bool,
 ) -> bool {
     !params.separate_source_recordings
         && crate::windows_d3d11_session::windows_d3d11_output_fits_qualified_envelope(
@@ -1120,11 +1149,21 @@ fn takes_d3d11_path(
                 bitrate_kbps: video.bitrate_kbps,
             },
         )
-        && cpu_stats.is_some_and(|stats| {
-            stats.encode_backend == Some(EncodeBackend::HardwareMediaFoundation)
-                && stats.encoder_bridge_effective_video_output.as_deref()
-                    == Some(D3D11_ENCODED_OUTPUT)
-        })
+        && feeds_d3d11_textures
+}
+
+/// [`d3d11_path_eligible`] with the take's encoder decision for this rung's
+/// output (the probe the CPU rung's session just ran, cached).
+async fn takes_d3d11_path(
+    params: &PerformanceCheckRunParams,
+    video: &VideoSettings,
+    directory: &Path,
+) -> bool {
+    d3d11_path_eligible(params, video, true)
+        && crate::recording::windows_take_feeds_d3d11_textures(&benchmark_session_params(
+            video, directory,
+        ))
+        .await
 }
 
 /// The first available DXGI monitor, when the D3D11 path is on: its adapter
@@ -1182,8 +1221,12 @@ async fn measure_d3d11_rung(
         };
         let worker_state = state.clone();
         tokio::task::spawn_blocking(move || {
+            // #3117 review: never the Studio's coordinator. A Record pressed
+            // while this rung winds down gets the Studio's media thread and
+            // its own encoder; this one retires with the rung.
+            let coordinator = crate::state::private_windows_d3d11_media_coordinator();
             crate::windows_d3d11_session::benchmark::measure_d3d11_rung(
-                &worker_state.windows_d3d11_media,
+                &coordinator,
                 &request,
                 &|| worker_state.performance_check.cancelled(),
             )
@@ -1619,7 +1662,7 @@ mod tests {
             delivered_fps: None,
             drain_after_stop_ms: None,
             reasons: Vec::new(),
-            cpu_compositor: None,
+            d3d11: None,
         }
     }
 
@@ -2020,36 +2063,26 @@ mod tests {
         );
         let row = verdict_with_key(&key, "0.17.2");
         assert!(!stored_result_is_stale_for(
-            &row,
-            "macos",
-            "aarch64",
-            THIS_GPU,
-            PERFORMANCE_CHECK_PIPELINE_VERSION
+            &row, "macos", "aarch64", THIS_GPU, 1
         ));
         // A new GPU, or another OS, is another machine.
         assert!(stored_result_is_stale_for(
-            &row,
-            "macos",
-            "aarch64",
-            OTHER_GPU,
-            PERFORMANCE_CHECK_PIPELINE_VERSION
+            &row, "macos", "aarch64", OTHER_GPU, 1
         ));
         assert!(stored_result_is_stale_for(
-            &row,
-            "linux",
-            "aarch64",
-            THIS_GPU,
-            PERFORMANCE_CHECK_PIPELINE_VERSION
+            &row, "linux", "aarch64", THIS_GPU, 1
         ));
         // A v2 row that claims another app version than the one it was hashed
         // with is not this machine's row either.
         let tampered = verdict_with_key(&key, "0.17.3");
         assert!(stored_result_is_stale_for(
-            &tampered,
-            "macos",
-            "aarch64",
-            THIS_GPU,
-            PERFORMANCE_CHECK_PIPELINE_VERSION
+            &tampered, "macos", "aarch64", THIS_GPU, 1
+        ));
+        // #3117 review: a v2 row measured pipeline 1 (the CPU compositor).
+        // Where the pipeline moved on (Windows' D3D11 rung), the same
+        // machine's row is stale too.
+        assert!(stored_result_is_stale_for(
+            &row, "macos", "aarch64", THIS_GPU, 2
         ));
     }
 
@@ -2285,6 +2318,7 @@ mod tests {
             target_fps: 30,
             encoded_fps: Some(30.0),
             skipped_frames: 0,
+            compose_pressure_skips: 0,
             compose_p95_ms: Some(4.0),
             drain_after_stop_ms: Some(120),
             finalized_cleanly: true,
@@ -2315,6 +2349,19 @@ mod tests {
         assert_eq!(score_d3d11_rung(&not_started), vec!["did-not-start"]);
     }
 
+    /// #3117 review: one NV12 pool exhaustion gave up a compose tick and
+    /// left that output slot empty, and both were counted: two lost slots
+    /// out of 120 read as four and failed the 2 % budget. A slot counts once.
+    #[test]
+    fn a_compose_skip_and_its_empty_slot_count_once() {
+        let measurement = D3d11RungMeasurement {
+            skipped_frames: 2,
+            compose_pressure_skips: 2,
+            ..healthy_d3d11_rung()
+        };
+        assert!(score_d3d11_rung(&measurement).is_empty());
+    }
+
     #[test]
     fn the_iris_xe_take_fails_the_d3d11_rung_its_cpu_rung_passed() {
         // #3117: 1080p30 on the D3D11 path delivered 13.3 fps, the 16 NV12
@@ -2336,16 +2383,8 @@ mod tests {
         );
     }
 
-    fn stats_on(backend: EncodeBackend, output: &str) -> DiagnosticStats {
-        DiagnosticStats {
-            encode_backend: Some(backend),
-            encoder_bridge_effective_video_output: Some(output.to_string()),
-            ..crate::diagnostics::idle_diagnostics()
-        }
-    }
-
     #[test]
-    fn only_a_media_foundation_take_inside_the_envelope_is_measured_on_d3d11() {
+    fn only_a_texture_fed_media_foundation_take_inside_the_envelope_is_measured_on_d3d11() {
         let params = |separate: bool| PerformanceCheckRunParams {
             ceiling_width: 3840,
             ceiling_height: 2160,
@@ -2356,66 +2395,80 @@ mod tests {
             .into_iter()
             .find(|video| video.height == 1080 && video.fps == 30)
             .expect("1080p30 rung");
-        let mf = stats_on(EncodeBackend::HardwareMediaFoundation, D3D11_ENCODED_OUTPUT);
-        assert!(takes_d3d11_path(&params(false), &p1080, Some(&mf)));
+        assert!(d3d11_path_eligible(&params(false), &p1080, true));
         // Every rung of the ladder fits the D3D11 envelope (4K30 and 1440p60
         // are its edge).
         for video in full_ladder() {
             assert!(
-                takes_d3d11_path(&params(false), &video, Some(&mf)),
+                d3d11_path_eligible(&params(false), &video, true),
                 "{video:?}"
             );
         }
         // Separate files come from the CPU compositor's ISO legs (#1631).
-        assert!(!takes_d3d11_path(&params(true), &p1080, Some(&mf)));
-        // OpenH264, or Media Foundation through FFmpeg's raw pipe, records on
-        // the CPU compositor too.
-        let software = stats_on(EncodeBackend::SoftwareOpenH264, D3D11_ENCODED_OUTPUT);
-        assert!(!takes_d3d11_path(&params(false), &p1080, Some(&software)));
-        let raw = stats_on(EncodeBackend::HardwareMediaFoundation, "raw-bgra");
-        assert!(!takes_d3d11_path(&params(false), &p1080, Some(&raw)));
-        // A rung that did not start says nothing about the encoder.
-        assert!(!takes_d3d11_path(&params(false), &p1080, None));
+        assert!(!d3d11_path_eligible(&params(true), &p1080, true));
+        // #3117 review: OpenH264, Media Foundation through FFmpeg's raw pipe,
+        // or a transform qualified only for system-memory input: the take
+        // records on the CPU compositor, so its verdict stands.
+        assert!(!d3d11_path_eligible(&params(false), &p1080, false));
         // 4K60 needs H.264 level 5.2 and stays on the legacy bridge.
         let uhd60 = VideoSettings {
             fps: 60,
             ..full_ladder()[0].clone()
         };
-        assert!(!takes_d3d11_path(&params(false), &uhd60, Some(&mf)));
+        assert!(!d3d11_path_eligible(&params(false), &uhd60, true));
     }
 
     #[test]
-    fn a_d3d11_rung_keeps_its_cpu_twin_and_the_wire_omits_it_elsewhere() {
+    fn a_rung_keeps_its_cpu_verdict_and_carries_the_d3d11_one() {
         let video = full_ladder()[3].clone();
-        let cpu = rung(video.clone(), PerformanceCheckRungVerdict::Passed);
-        let d3d11 = PerformanceCheckRung {
-            compositor_backend: Some(CompositorBackend::D3d11),
-            cpu_compositor: Some(Box::new(PerformanceCheckRung {
-                compositor_backend: Some(CompositorBackend::Cpu),
-                ..cpu.clone()
-            })),
-            ..rung(video, PerformanceCheckRungVerdict::Failed)
+        let cpu = PerformanceCheckRung {
+            compositor_backend: Some(CompositorBackend::Cpu),
+            ..rung(video.clone(), PerformanceCheckRungVerdict::Passed)
         };
-        let wire = serde_json::to_value(&d3d11).unwrap();
-        assert_eq!(wire["verdict"], "failed");
-        assert_eq!(wire["compositorBackend"], "d3d11");
-        assert_eq!(wire["cpuCompositor"]["verdict"], "passed");
-        assert_eq!(wire["cpuCompositor"]["compositorBackend"], "cpu");
+        // 1080p30: the CPU compositor held it, the D3D11 path a take with a
+        // monitor composes on did not.
+        let both = PerformanceCheckRung {
+            d3d11: Some(Box::new(PerformanceCheckRung {
+                compositor_backend: Some(CompositorBackend::D3d11),
+                ..rung(video, PerformanceCheckRungVerdict::Failed)
+            })),
+            ..cpu.clone()
+        };
+        let wire = serde_json::to_value(&both).unwrap();
+        assert_eq!(wire["verdict"], "passed");
+        assert_eq!(wire["compositorBackend"], "cpu");
+        assert_eq!(wire["d3d11"]["verdict"], "failed");
+        assert_eq!(wire["d3d11"]["compositorBackend"], "d3d11");
         let back: PerformanceCheckRung = serde_json::from_value(wire).unwrap();
-        assert_eq!(back, d3d11);
-        assert!(
-            serde_json::to_value(&cpu)
-                .unwrap()
-                .get("cpuCompositor")
-                .is_none()
-        );
-        // The recommendation reads only the rung's own verdict: the CPU
-        // twin's pass never recommends a rung the D3D11 path failed.
+        assert_eq!(back, both);
+        assert!(serde_json::to_value(&cpu).unwrap().get("d3d11").is_none());
+        // The rung's own verdict stays the CPU's (the software cap and CPU Go
+        // Live headroom read it); the recommendation follows the take's.
+        assert_eq!(both.verdict, PerformanceCheckRungVerdict::Passed);
+        assert_eq!(take_verdict(&both), PerformanceCheckRungVerdict::Failed);
         let p720 = rung(
             full_ladder()[4].clone(),
             PerformanceCheckRungVerdict::Passed,
         );
-        let result = recommend(&[d3d11, p720.clone()]).expect("a recommendation");
-        assert_eq!(result, (p720.video, false));
+        let result = recommend(&[both.clone(), p720.clone()]).expect("a recommendation");
+        assert_eq!(result, (p720.video.clone(), false));
+        // The reverse: the CPU failed where D3D11 held; D3D11 is what a take
+        // gets, so it is recommended.
+        let gpu_held = PerformanceCheckRung {
+            verdict: PerformanceCheckRungVerdict::Failed,
+            d3d11: Some(Box::new(PerformanceCheckRung {
+                verdict: PerformanceCheckRungVerdict::Passed,
+                ..*both.d3d11.clone().expect("d3d11")
+            })),
+            ..both.clone()
+        };
+        let result = recommend(&[gpu_held.clone(), p720]).expect("a recommendation");
+        assert_eq!(result, (gpu_held.video, false));
+        // A floor the take failed is below the floor even if the CPU held it.
+        let floor = PerformanceCheckRung {
+            video: full_ladder().last().cloned().expect("floor"),
+            ..both
+        };
+        assert!(recommend(&[floor]).expect("floor").1);
     }
 }

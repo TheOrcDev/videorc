@@ -24,6 +24,14 @@
 //! The writer half mirrors `encoder_bridge`'s D3D11 writer: one slot per
 //! output frame, the newest composed frame per slot, and a refused submit
 //! retried for one frame interval before the slot counts as skipped (#1075).
+//! As a take's frame store does, the mailbox keeps the newest frame and the
+//! writer leases copies of its ticket, so a retry after a refusal finds it
+//! again (#3117 review).
+//!
+//! The rung runs on a media coordinator of its own, never the Studio's: a
+//! Record pressed while the check winds down acquires the Studio's media
+//! thread and creates its own encoder, whatever state the rung's is in
+//! (#3117 review).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -68,9 +76,43 @@ pub(crate) struct D3d11RungRequest {
     pub(crate) measure: Duration,
 }
 
-/// The benchmark's newest composed frame, as the session's primary store
-/// holds it for the bridge: replacing it releases the older texture.
-type LatestFrame = Arc<StdMutex<Option<(u64, WindowsD3d11TextureLeaseTicket)>>>;
+/// The benchmark's newest composed frame, as a take's frame store holds it
+/// for the bridge: publishing a newer one releases the older texture, and
+/// the writer leases copies (`latest_ticket` in the session), so a refused
+/// submit leaves the frame here for the retry.
+struct FrameMailbox<T> {
+    slot: StdMutex<Option<(u64, T)>>,
+}
+
+impl<T: Clone> FrameMailbox<T> {
+    const fn new() -> Self {
+        Self {
+            slot: StdMutex::new(None),
+        }
+    }
+
+    fn publish(&self, sequence: u64, frame: T) {
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = Some((sequence, frame));
+        }
+    }
+
+    /// The newest frame when it is newer than `last_submitted`.
+    fn newer_than(&self, last_submitted: Option<u64>) -> Option<(u64, T)> {
+        let slot = self.slot.lock().ok()?;
+        slot.as_ref()
+            .filter(|(sequence, _)| last_submitted.is_none_or(|last| *sequence > last))
+            .cloned()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.take();
+        }
+    }
+}
+
+type LatestFrame = Arc<FrameMailbox<WindowsD3d11TextureLeaseTicket>>;
 
 #[derive(Default)]
 struct ComposeCounters {
@@ -213,7 +255,7 @@ fn run(
 ) {
     let fps = request.video.fps.max(1);
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let latest: LatestFrame = Arc::default();
+    let latest: LatestFrame = Arc::new(FrameMailbox::new());
     let counters = Arc::new(ComposeCounters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let composer = {
@@ -294,10 +336,10 @@ fn run(
         // The newest composed frame this slot has not sent; the bridge waits
         // inside the slot for one landing late (#1042), so this does too.
         let slot_deadline = now + frame_interval / 2;
-        let mut frame = take_newer(&latest, last_submitted);
+        let mut frame = latest.newer_than(last_submitted);
         while frame.is_none() && Instant::now() < slot_deadline {
             thread::sleep(RETRY_POLL);
-            frame = take_newer(&latest, last_submitted);
+            frame = latest.newer_than(last_submitted);
         }
         let Some((mut sequence, mut ticket)) = frame else {
             skipped += 1;
@@ -336,8 +378,9 @@ fn run(
                             break;
                         }
                     }
-                    // The refused ticket went back; take the newest frame.
-                    match take_newer(&latest, None) {
+                    // The refused copy went back; lease the newest frame
+                    // again (the one refused, or a newer one).
+                    match latest.newer_than(None) {
                         Some((newer, newer_ticket)) => {
                             sequence = newer;
                             ticket = newer_ticket;
@@ -356,7 +399,7 @@ fn run(
     }
     stop.store(true, Ordering::Release);
     let _ = composer.join();
-    latest.lock().map(|mut slot| slot.take()).ok();
+    latest.clear();
 
     let compose_skips = counters.pressure_skips.load(Ordering::Acquire);
     if let (Some((from, encoded_from, skipped_from)), Some((until, encoded_until, skipped_until))) =
@@ -366,8 +409,12 @@ fn run(
         if seconds > 0.0 {
             measurement.encoded_fps = Some((encoded_until - encoded_from) as f64 / seconds);
         }
-        measurement.skipped_frames = (skipped_until - skipped_from) + compose_skips;
+        // Each output slot counts once: a tick the compositor gave up to
+        // pool pressure leaves the writer's slot with nothing newer, and
+        // that slot is the miss (#3117 review).
+        measurement.skipped_frames = skipped_until - skipped_from;
     }
+    measurement.compose_pressure_skips = compose_skips;
     measurement.compose_p95_ms = counters
         .compose_times_ms
         .lock()
@@ -479,9 +526,7 @@ fn compose_loop(
         ) {
             Ok(ticket) => {
                 counters.composed.fetch_add(1, Ordering::AcqRel);
-                if let Ok(mut slot) = latest.lock() {
-                    *slot = Some((sequence, ticket));
-                }
+                latest.publish(sequence, ticket);
             }
             Err(error) => {
                 fail(counters, error);
@@ -494,17 +539,6 @@ fn compose_loop(
 fn fail(counters: &ComposeCounters, error: String) {
     if let Ok(mut slot) = counters.error.lock() {
         slot.get_or_insert(error);
-    }
-}
-
-fn take_newer(
-    latest: &LatestFrame,
-    last_submitted: Option<u64>,
-) -> Option<(u64, WindowsD3d11TextureLeaseTicket)> {
-    let mut slot = latest.lock().ok()?;
-    match slot.as_ref() {
-        Some((sequence, _)) if last_submitted.is_none_or(|last| *sequence > last) => slot.take(),
-        _ => None,
     }
 }
 
@@ -534,4 +568,29 @@ fn p95(times: &[f64]) -> Option<f64> {
     sorted
         .get(index.saturating_sub(1).min(sorted.len() - 1))
         .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameMailbox;
+
+    /// #3117 review: a refused submit used to take the only frame out of
+    /// the mailbox, so a retry a few milliseconds later found it empty and
+    /// skipped the slot. The mailbox keeps the frame and lends copies.
+    #[test]
+    fn a_refused_frame_stays_for_the_retry() {
+        let mailbox = FrameMailbox::new();
+        assert_eq!(mailbox.newer_than(None), None);
+        mailbox.publish(1, "frame 1");
+        // The slot leases it; the encoder refuses and drops the copy.
+        assert_eq!(mailbox.newer_than(None), Some((1, "frame 1")));
+        // The retry finds the same frame.
+        assert_eq!(mailbox.newer_than(None), Some((1, "frame 1")));
+        // Once sent, the next slot waits for a newer one.
+        assert_eq!(mailbox.newer_than(Some(1)), None);
+        mailbox.publish(2, "frame 2");
+        assert_eq!(mailbox.newer_than(Some(1)), Some((2, "frame 2")));
+        mailbox.clear();
+        assert_eq!(mailbox.newer_than(None), None);
+    }
 }

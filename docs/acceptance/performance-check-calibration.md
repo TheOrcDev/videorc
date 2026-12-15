@@ -26,16 +26,24 @@ Each rung: 1.5 s warm-up (discarded) + 4 s measured, hard synthetic content
 
 The CPU rung records a test pattern with no screen, so on Windows it always
 measures the CPU compositor. A take with a monitor and the Media Foundation
-encoded bridge composes on the D3D11 path instead. When the CPU rung's own
-encoder decision is that bridge (and the rung is inside the D3D11 envelope,
-with no separate files), the same rung runs again on the D3D11 path
-(`windows_d3d11_session::benchmark`). That run uses the take's media thread,
+encoded bridge composes on the D3D11 path instead. When a take at the rung's
+size would feed D3D11 textures to Media Foundation (the same bridge decision
+and bitrate rule a Record makes, inside the D3D11 envelope, with no separate
+files), the same rung runs again on the D3D11 path
+(`windows_d3d11_session::benchmark`). That run uses its own media coordinator
+(so a Record pressed during the check never waits on it), the take's
 compositor, NV12 pool and Media Foundation encoder, on the first DXGI monitor's
 adapter. It uploads the same noise where the captured screen would be, and
 drops the encoded frames. It never touches the Preview or the shared
-compositor. The rung's verdict is the D3D11 path's. The CPU measurement is
-kept beside it as `cpuCompositor`. A D3D11 rung that cannot start leaves the
-CPU verdict standing, as a take would fall back.
+compositor.
+
+The rung keeps its CPU verdict, which the software encoder cap and CPU Go
+Live headroom read. The D3D11 measurement rides beside it as `d3d11`, and the
+recommendation follows the take's verdict: the D3D11 one when it ran, else
+the CPU one. The ladder keeps stepping down until both a CPU verdict and a
+take verdict have passed, and stops measuring D3D11 once a take rung has
+passed. A D3D11 rung that cannot start
+leaves the CPU verdict standing, as a take would fall back.
 
 | Signal | Budget | Source |
 | --- | --- | --- |

@@ -20430,7 +20430,17 @@ fn performance_check_software_cap(
         .filter(|rung| rung.verdict == crate::protocol::PerformanceCheckRungVerdict::Passed)
         .map(|rung| &rung.video)
         .max_by_key(|video| video.width.min(video.height));
-    let video = passed.or_else(|| result.below_floor.then_some(&result.recommended))?;
+    // #3117 review: the software encoder records on the CPU compositor, so
+    // only the CPU verdicts count: the rungs themselves, never the D3D11
+    // verdict the recommendation follows. Nothing passed: the floor, when
+    // the CPU measured it and it failed.
+    let video = passed.or_else(|| {
+        result
+            .rungs
+            .last()
+            .filter(|floor| floor.verdict == crate::protocol::PerformanceCheckRungVerdict::Failed)
+            .map(|floor| &floor.video)
+    })?;
     Some((
         video
             .width
@@ -20661,6 +20671,30 @@ async fn resolve_windows_record_only_video(
         cache.insert(key, selected.clone());
     }
     Some(selected)
+}
+
+/// #3117 review: whether a take with these params would hand the Media
+/// Foundation encoder D3D11 textures, as `media_foundation_selected` decides
+/// at session start: the encoded bridge resolved to Media Foundation and
+/// every leg's probed input accepts textures (plan 065, B2). The performance
+/// check asks it per rung, after that rung's CPU session ran the same probe.
+pub(crate) async fn windows_take_feeds_d3d11_textures(params: &StartSessionParams) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    let Ok(plan) = encoder_output_topology_plan_from_session(params) else {
+        return false;
+    };
+    let ffmpeg_path = resolve_ffmpeg_path(params.output.ffmpeg_path.clone());
+    let requested = requested_session_video_output(params, true);
+    resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested)
+        .await
+        .is_ok_and(|decision| {
+            matches!(
+                decision.effective,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
+            ) && decision.bitrate_overrides.allows_d3d11_textures()
+        })
 }
 
 async fn resolve_windows_encoded_bridge_decision(
@@ -59600,7 +59634,7 @@ mod low_end_windows_recording_tests {
                 delivered_fps: None,
                 drain_after_stop_ms: None,
                 reasons: Vec::new(),
-                cpu_compositor: None,
+                d3d11: None,
             }
         };
         let result = |rungs: Vec<PerformanceCheckRung>, below_floor: bool| PerformanceCheckResult {
@@ -59663,6 +59697,31 @@ mod low_end_windows_recording_tests {
         assert_eq!(
             performance_check_software_cap(&state(Some(nothing_measured), false)),
             None
+        );
+        // #3117 review: the D3D11 verdict never moves the software cap. Its
+        // CPU rungs all failed while D3D11 held 720p, so the recommendation
+        // is 720p and not below the floor; the software encoder still gets
+        // the CPU floor.
+        let mut d3d11_held = rung(720, 4_000, PerformanceCheckRungVerdict::Failed);
+        d3d11_held.d3d11 = Some(Box::new(rung(
+            720,
+            4_000,
+            PerformanceCheckRungVerdict::Passed,
+        )));
+        let gpu_only = PerformanceCheckResult {
+            recommended: video(1280, 720, 30, 4_000),
+            ..result(
+                vec![
+                    rung(1080, 6_000, PerformanceCheckRungVerdict::Failed),
+                    d3d11_held,
+                    rung(540, 2_500, PerformanceCheckRungVerdict::Failed),
+                ],
+                false,
+            )
+        };
+        assert_eq!(
+            performance_check_software_cap(&state(Some(gpu_only), false)),
+            Some((540, 2_500))
         );
     }
 

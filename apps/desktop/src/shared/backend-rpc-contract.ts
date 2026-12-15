@@ -1685,8 +1685,8 @@ const performanceCheckRungFields = {
 
 const performanceCheckRungSchema = objectSchema({
   ...performanceCheckRungFields,
-  // #3117: the same rung on the CPU compositor, beside the D3D11 verdict.
-  cpuCompositor: optionalSchema(objectSchema(performanceCheckRungFields))
+  // #3117: the same rung on the D3D11 path, beside the CPU verdict.
+  d3d11: optionalSchema(objectSchema(performanceCheckRungFields))
 })
 
 const performanceCheckStateSchema = objectSchema({
