@@ -1451,8 +1451,12 @@ impl TalkShowRoomHost {
             return gpui::Task::ready(None);
         }
         let snapshot = self.studio.snapshot();
-        let mut params =
-            studio_scene_params(&snapshot.settings.capture, &snapshot.settings.studio, false);
+        let mut params = studio_scene_params(
+            &snapshot.settings.capture,
+            &snapshot.settings.studio,
+            false,
+            &snapshot.capture_exclusion.wanted,
+        );
         let orientation = if snapshot.settings.capture.layout.layout_preset.is_vertical() {
             SceneOrientation::V
         } else {

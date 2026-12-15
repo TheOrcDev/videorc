@@ -201,6 +201,16 @@ struct Panel {
     monitors: Vec<Retained<AnyObject>>,
 }
 
+impl Drop for Panel {
+    /// However the panel goes (hidden, the presenter dropped, quit): its
+    /// pointer monitors are removed and the window is closed, never leaked.
+    fn drop(&mut self) {
+        self.follow_pointer(false);
+        self.window.orderOut(None);
+        self.window.close();
+    }
+}
+
 /// Plan 263 R7: a radial mask on the light layer, clear at the pointer and
 /// whole again at [`recede::SOFT_RADIUS`] points, set only while the
 /// pointer is within reach of a lit edge.
@@ -212,6 +222,8 @@ struct Recede {
     band: f64,
     edges: Edges,
     masked: bool,
+    /// The mask's colours (clear, clear, solid, solid), made once.
+    colours: Retained<NSArray>,
 }
 
 /// `NSEventMaskMouseMoved | LeftMouseDragged | RightMouseDragged`.
@@ -222,7 +234,11 @@ impl Recede {
         let mask = CAGradientLayer::new();
         // SAFETY: AppKit's constant gradient type string.
         mask.setType(unsafe { kCAGradientLayerRadial });
+        let clear = CGColor::new_srgb(0.0, 0.0, 0.0, 0.0);
+        let solid = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
+        let colours = colours(&[&*clear, &*clear, &*solid, &*solid]);
         Self {
+            colours,
             light,
             mask,
             frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
@@ -249,18 +265,13 @@ impl Recede {
             Some((x, y)) if w > 0.0 && h > 0.0 => {
                 let reach = (w * w + h * h).sqrt();
                 let (ux, uy) = (x / w, 1.0 - y / h);
-                let clear = CGColor::new_srgb(0.0, 0.0, 0.0, 0.0);
-                let solid = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
                 self.mask
                     .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
                 self.mask.setStartPoint(NSPoint::new(ux, uy));
                 self.mask
                     .setEndPoint(NSPoint::new(ux + reach / w, uy + reach / h));
                 // SAFETY: an array of CGColors, as `colors` documents.
-                unsafe {
-                    self.mask
-                        .setColors(Some(&colours(&[&*clear, &*clear, &*solid, &*solid])))
-                };
+                unsafe { self.mask.setColors(Some(&self.colours)) };
                 self.mask.setLocations(Some(&stops(&[
                     0.0,
                     recede::CLEAR_RADIUS / reach,
@@ -602,6 +613,11 @@ impl Presenter for MacPresenter {
         panel.recede.borrow_mut().frame = screen.frame;
         panel.set_lit(lit);
         panel.follow_pointer(lit);
+        if lit {
+            // Moved to another screen while lit: recede where the pointer
+            // is now, against the new frame.
+            panel.recede.borrow_mut().update();
+        }
         Ok(())
     }
 
@@ -614,12 +630,9 @@ impl Presenter for MacPresenter {
     }
 
     fn finish_hide(&mut self) {
-        if self.panel.as_ref().is_some_and(|panel| panel.fading)
-            && let Some(mut panel) = self.panel.take()
-        {
-            panel.follow_pointer(false);
-            panel.window.orderOut(None);
-            panel.window.close();
+        if self.panel.as_ref().is_some_and(|panel| panel.fading) {
+            // `Drop for Panel` removes its monitors and closes it.
+            self.panel = None;
         }
     }
 

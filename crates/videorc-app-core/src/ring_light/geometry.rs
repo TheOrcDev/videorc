@@ -320,6 +320,41 @@ pub fn band_coverage(point: (f64, f64), size: (f64, f64), band: f64, edges: Edge
     (distance / (band * (1.0 - FADE_START))).clamp(0.0, 1.0) as f32
 }
 
+/// The rectangles a pixel-drawing presenter (Windows, plan 263 R8) fills
+/// with [`band_coverage`], one per lit edge, so that every lit pixel lies
+/// in one: top and bottom run the full width and are two bands deep where
+/// a rounded inside corner reaches (its fade spans two bands); left and
+/// right fill between them. `size` and `band` are in pixels.
+pub fn coverage_strips(size: (f64, f64), band: f64, edges: Edges) -> Vec<EdgeRect> {
+    let (w, h) = size;
+    let rounded = |a: bool, b: bool| a && b;
+    let top_depth = if rounded(edges.top, edges.left) || rounded(edges.top, edges.right) {
+        2.0 * band
+    } else {
+        band
+    };
+    let bottom_depth = if rounded(edges.bottom, edges.left) || rounded(edges.bottom, edges.right) {
+        2.0 * band
+    } else {
+        band
+    };
+    let top = if edges.top { top_depth } else { 0.0 };
+    let bottom = if edges.bottom { h - bottom_depth } else { h };
+    Edge::ALL
+        .into_iter()
+        .filter(|edge| edges.has(*edge))
+        .map(|edge| {
+            let rect = match edge {
+                Edge::Top => Rect::new(0.0, 0.0, w, top_depth),
+                Edge::Bottom => Rect::new(0.0, h - bottom_depth, w, bottom_depth),
+                Edge::Left => Rect::new(0.0, top, band, (bottom - top).max(0.0)),
+                Edge::Right => Rect::new(w - band, top, band, (bottom - top).max(0.0)),
+            };
+            EdgeRect { edge, rect }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +526,73 @@ mod tests {
         let inner = band_coverage((52.0, 52.0), size, band, Edges::ALL);
         assert!(inner > 0.0, "{inner}");
         assert_eq!(band_coverage((100.0, 100.0), size, band, Edges::ALL), 0.0);
+    }
+
+    /// Neon review 4: every pixel the band lights lies in a strip, the
+    /// rounded inside corners' fade included, for every edge set.
+    #[test]
+    fn the_coverage_strips_hold_every_lit_pixel() {
+        let size = (200.0, 120.0);
+        let band = 20.0;
+        let sets = [
+            Edges::ALL,
+            Edges {
+                top: true,
+                left: true,
+                right: false,
+                bottom: false,
+            },
+            Edges {
+                top: false,
+                left: true,
+                right: true,
+                bottom: true,
+            },
+            Edges {
+                top: false,
+                left: false,
+                right: false,
+                bottom: true,
+            },
+        ];
+        for edges in sets {
+            let strips = coverage_strips(size, band, edges);
+            for y in 0..120 {
+                for x in 0..200 {
+                    let point = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                    if band_coverage(point, size, band, edges) == 0.0 {
+                        continue;
+                    }
+                    assert!(
+                        strips.iter().any(|strip| {
+                            let r = strip.rect;
+                            point.0 >= r.x
+                                && point.0 < r.x + r.width
+                                && point.1 >= r.y
+                                && point.1 < r.y + r.height
+                        }),
+                        "{edges:?} lit at {point:?} outside every strip"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_strips_never_overlap_and_round_only_where_both_edges_are_lit() {
+        let strips = coverage_strips((200.0, 120.0), 20.0, Edges::ALL);
+        assert_eq!(strips[0].rect, Rect::new(0.0, 0.0, 200.0, 40.0));
+        assert_eq!(strips[1].rect, Rect::new(0.0, 40.0, 20.0, 40.0));
+        let top_only = Edges {
+            top: true,
+            left: false,
+            right: false,
+            bottom: false,
+        };
+        assert_eq!(
+            coverage_strips((200.0, 120.0), 20.0, top_only)[0].rect,
+            Rect::new(0.0, 0.0, 200.0, 20.0)
+        );
     }
 
     #[test]

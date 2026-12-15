@@ -385,6 +385,14 @@ impl Core {
         self.light.main_window_closed()
     }
 
+    pub fn main_window_shown(&mut self) {
+        self.light.main_window_shown();
+    }
+
+    pub fn main_window_open(&self) -> bool {
+        self.light.main_window_open()
+    }
+
     pub fn tick(&mut self, now: Instant) -> bool {
         self.light.tick(now)
     }
@@ -464,6 +472,11 @@ impl Core {
             source.as_deref(),
             self.presenter.window_number(),
         );
+        // A platform that can't leave it out of a capture (Linux) settles
+        // at once rather than waiting out the arming second for nothing.
+        if self.presenter.capture_note().is_some() && exclusion != Exclusion::NotNeeded {
+            return self.light.exclusion_impossible();
+        }
         self.exclusion(exclusion)
     }
 
@@ -496,7 +509,12 @@ impl Core {
             }
             match self.presenter.show(display, &look, lit) {
                 Ok(()) => self.last_error = None,
-                Err(error) => self.last_error = Some(error),
+                Err(error) => {
+                    // Neon review 7: nothing is drawn, so it is not on.
+                    self.last_error = Some(error);
+                    self.light.failed_to_show();
+                    self.presenter.close_now();
+                }
             }
             return false;
         }
@@ -677,12 +695,14 @@ impl RingLightController {
         let on = self.core.state().is_on();
         match self.auto_on.observe(state, enabled, on) {
             Some(AutoOnStep::TurnOn) => {
-                self.set_on(true, cx);
+                self.switch(true, cx);
                 if !self.core.state().is_on() {
                     self.auto_on.turn_on_refused();
                 }
             }
-            Some(AutoOnStep::TurnOff) => self.set_on(false, cx),
+            Some(AutoOnStep::TurnOff) => {
+                self.switch(false, cx);
+            }
             None => {}
         }
     }
@@ -706,20 +726,41 @@ impl RingLightController {
     }
 
     /// One press of the toggle (the button, ⌘K, the shortcut).
+    /// One press of the toggle by the streamer (the button, ⌘K, the
+    /// shortcut, a remote key): the light is theirs, not auto-on's.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         self.read_screens_before_turning_on(cx);
         if self.core.toggle(Instant::now()) {
+            self.auto_on.user_changed();
             self.changed(cx);
         }
     }
 
+    /// On or off by the streamer (see [`Self::toggle`]).
     pub fn set_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.switch(on, cx) {
+            self.auto_on.user_changed();
+        }
+    }
+
+    /// On or off, whoever asked. Answers whether it changed.
+    fn switch(&mut self, on: bool, cx: &mut Context<Self>) -> bool {
         if on {
             self.read_screens_before_turning_on(cx);
         }
         if self.core.set_on(on, Instant::now()) {
             self.changed(cx);
+            true
+        } else {
+            false
         }
+    }
+
+    /// The main window is back (macOS's Dock): the light may be turned on
+    /// again; it stays off until it is.
+    pub fn main_window_shown(&mut self, cx: &mut Context<Self>) {
+        self.core.main_window_shown();
+        cx.notify();
     }
 
     /// Windows has no display observer yet (plan 263 R8): the screens are
@@ -967,6 +1008,8 @@ pub fn set_on(on: bool, cx: &mut App) {
 pub const PRESSED_TOO_FAST: &str = "Pressed too fast. Press again in a moment.";
 /// A remote key's refusal with no screen connected.
 pub const NO_SCREEN: &str = "There's no screen to light.";
+/// A remote key's refusal while Videorc's main window is closed (Q2).
+pub const WINDOW_CLOSED: &str = "Open Videorc's window to use the ring light.";
 
 /// What a remote key asks for, from the state the light is in.
 fn remote_wants(verb: RingLightVerb, on: bool) -> bool {
@@ -994,6 +1037,9 @@ pub fn remote(
             return refused(reason.clone());
         }
         let want = remote_wants(verb, this.state().is_on());
+        if want && !this.core.main_window_open() {
+            return refused(WINDOW_CLOSED);
+        }
         if this.state().is_on() != want {
             this.set_on(want, cx);
         }
@@ -1005,6 +1051,13 @@ pub fn remote(
             refused(PRESSED_TOO_FAST)
         }
     })
+}
+
+/// The main window is shown again (`ExitGuard::show_main_window`).
+pub fn main_window_shown(cx: &mut App) {
+    if let Some(controller) = controller(cx) {
+        controller.update(cx, |this, cx| this.main_window_shown(cx));
+    }
 }
 
 /// ⌘K's "Ring light settings": the Studio's control opens its popover.
@@ -1551,6 +1604,77 @@ mod tests {
         assert!((red - 224.0 / 255.0).abs() < 1e-6);
         assert!((green - 176.0 / 255.0).abs() < 1e-6);
         assert!((blue - 32.0 / 255.0).abs() < 1e-6);
+    }
+
+    /// A presenter that lists one screen and can never draw.
+    struct Refusing {
+        screens: Vec<ScreenInfo>,
+        closed: Rc<RefCell<bool>>,
+    }
+
+    impl Presenter for Refusing {
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+        fn refresh_screens(&mut self) {}
+        fn screens(&self) -> Vec<ScreenInfo> {
+            self.screens.clone()
+        }
+        fn show(&mut self, _: &DisplayId, _: &Look, _: bool) -> Result<(), String> {
+            Err("The ring light's window was refused.".into())
+        }
+        fn fade_out(&mut self) {}
+        fn finish_hide(&mut self) {}
+        fn close_now(&mut self) {
+            *self.closed.borrow_mut() = true;
+        }
+        fn has_panel(&self) -> bool {
+            false
+        }
+        fn window_number(&self) -> Option<u32> {
+            None
+        }
+        fn read_back(&self) -> Value {
+            Value::Null
+        }
+    }
+
+    /// Neon review 7: a panel that can't be drawn leaves the light off,
+    /// never "on" with nothing on screen, and says why.
+    #[test]
+    fn a_presenter_that_cannot_draw_leaves_the_light_off() {
+        let closed = Rc::new(RefCell::new(false));
+        let mut core = Core::new(
+            RingLightSettings::default(),
+            Box::new(Refusing {
+                screens: vec![screen("laptop", true, true)],
+                closed: closed.clone(),
+            }),
+        );
+        let now = Instant::now();
+        assert!(core.set_on(true, now));
+        core.sync();
+        assert_eq!(core.state(), &RingLightState::Off);
+        assert!(*closed.borrow(), "any half-made panel goes");
+        assert!(!core.settle_exclusion());
+        assert_eq!(core.snapshot()["state"], json!("off"));
+        assert_eq!(
+            core.snapshot()["lastError"],
+            json!("The ring light's window was refused.")
+        );
+    }
+
+    /// Neon review 3: closed, nothing turns it on until the window is back.
+    #[test]
+    fn a_closed_main_window_refuses_a_turn_on() {
+        let (mut core, _, _) =
+            core_with(vec![screen("laptop", true, true)], RingLightSettings::default());
+        let now = Instant::now();
+        core.main_window_closed();
+        assert!(!core.set_on(true, now));
+        assert!(!core.toggle(now));
+        core.main_window_shown();
+        assert!(core.set_on(true, now));
     }
 
     #[test]

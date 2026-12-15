@@ -186,6 +186,8 @@ impl ExitGuard {
                 let _ = crate::platform::current().show_window(window, true);
             });
             cx.activate(true);
+            // The ring light may be turned on again (plan 263, Q2).
+            crate::ring_light::main_window_shown(cx);
         }
     }
 

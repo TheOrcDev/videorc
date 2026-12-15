@@ -1527,6 +1527,9 @@ fn main() -> Result<()> {
             ExitGuard::watch_main_window(window, cx);
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
+                    // A hidden main window brought back by any route (the
+                    // Dock, a page key, a link): the ring light may turn on.
+                    ring_light::main_window_shown(cx);
                     focus_permissions.recheck();
                     settings.update(cx, |settings, cx| settings.refresh(cx));
                 } else {

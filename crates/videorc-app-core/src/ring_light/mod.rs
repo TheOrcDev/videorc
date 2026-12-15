@@ -22,7 +22,8 @@ pub use color::{Warmth, kelvin_to_srgb, warmth_word};
 pub use displays::{DisplayId, ScreenInfo, Target, target_display};
 pub use flash::FlashLimiter;
 pub use geometry::{
-    BandLayout, Corner, CornerPiece, Edge, EdgeRect, Rect, band_coverage, band_layout, strips,
+    BandLayout, Corner, CornerPiece, Edge, EdgeRect, Rect, band_coverage, band_layout,
+    coverage_strips, strips,
 };
 pub use settings::{Edges, RingLightSettings};
 pub use state::{ARMING_TIMEOUT, Exclusion, RingLight, RingLightState};

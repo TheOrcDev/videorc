@@ -23,7 +23,9 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use serde_json::{Value, json};
-use videorc_app_core::ring_light::{DisplayId, Edge, Look, ScreenInfo, band_coverage, band_layout};
+use videorc_app_core::ring_light::{
+    DisplayId, Look, ScreenInfo, band_coverage, band_layout, coverage_strips,
+};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -367,51 +369,37 @@ impl Strip {
     }
 }
 
-/// The strips for a screen: top and bottom the full width, left and right
-/// between them, in physical pixels.
-fn strip_rects(screen: RECT, band: i32, look: &Look) -> Vec<(Edge, RECT)> {
-    let top_edge = if look.edges.top { band } else { 0 };
-    let bottom_edge = if look.edges.bottom { band } else { 0 };
-    Edge::ALL
+/// The strips for a screen, in physical pixels: the core's
+/// [`coverage_strips`] (every lit pixel inside one, the rounded corners'
+/// fade included), placed on the monitor.
+fn strip_rects(screen: RECT, band: f64, look: &Look) -> Vec<RECT> {
+    let size = (
+        f64::from(screen.right - screen.left),
+        f64::from(screen.bottom - screen.top),
+    );
+    coverage_strips(size, band, look.edges)
         .into_iter()
-        .filter(|edge| look.edges.has(*edge))
-        .map(|edge| {
-            let rect = match edge {
-                Edge::Top => RECT {
-                    left: screen.left,
-                    top: screen.top,
-                    right: screen.right,
-                    bottom: screen.top + band,
-                },
-                Edge::Bottom => RECT {
-                    left: screen.left,
-                    top: screen.bottom - band,
-                    right: screen.right,
-                    bottom: screen.bottom,
-                },
-                Edge::Left => RECT {
-                    left: screen.left,
-                    top: screen.top + top_edge,
-                    right: screen.left + band,
-                    bottom: screen.bottom - bottom_edge,
-                },
-                Edge::Right => RECT {
-                    left: screen.right - band,
-                    top: screen.top + top_edge,
-                    right: screen.right,
-                    bottom: screen.bottom - bottom_edge,
-                },
-            };
-            (edge, rect)
+        .map(|strip| {
+            let rect = strip.rect;
+            RECT {
+                left: screen.left + rect.x.round() as i32,
+                top: screen.top + rect.y.round() as i32,
+                right: screen.left + (rect.x + rect.width).round() as i32,
+                bottom: screen.top + (rect.y + rect.height).round() as i32,
+            }
         })
         .collect()
 }
 
+/// What the strips were drawn for: the screen, the look, the monitor's
+/// rectangle and its scale (a resize, a DPI change or a rearrangement
+/// draws them again; Neon review 4).
+type Drawn = (DisplayId, Look, (i32, i32, i32, i32), f64);
+
 pub struct WinPresenter {
     screens: Vec<WinScreen>,
     strips: Vec<Strip>,
-    /// What the strips were drawn for.
-    drawn: Option<(DisplayId, Look)>,
+    drawn: Option<Drawn>,
     lit: bool,
     fading: bool,
 }
@@ -452,17 +440,33 @@ impl Presenter for WinPresenter {
             .cloned()
             .ok_or_else(|| format!("The screen {display} is not connected."))?;
         self.fading = false;
-        let wanted = Some((display.clone(), *look));
-        if self.drawn != wanted || self.strips.is_empty() {
-            self.strips.clear();
+        let rect = screen.rect;
+        let wanted: Drawn = (
+            display.clone(),
+            *look,
+            (rect.left, rect.top, rect.right, rect.bottom),
+            screen.info.scale,
+        );
+        if self.drawn.as_ref() != Some(&wanted) || self.strips.is_empty() {
             let layout = band_layout(screen.info.size, screen.info.scale, look.width, look.edges);
-            let band = layout.band_pixels as i32;
-            for (_, rect) in strip_rects(screen.rect, band, look) {
-                let strip = Strip::create(rect)?;
-                strip.draw(&screen, f64::from(band), look, lit)?;
-                self.strips.push(strip);
+            let band = f64::from(layout.band_pixels);
+            let rects = strip_rects(screen.rect, band, look);
+            // The windows there are drawn again in place (moved, resized and
+            // filled by UpdateLayeredWindow); only a change in their number
+            // makes or destroys one. A failure part way drops them all,
+            // never a half-drawn set.
+            let mut strips = std::mem::take(&mut self.strips);
+            self.drawn = None;
+            strips.truncate(rects.len());
+            while strips.len() < rects.len() {
+                strips.push(Strip::create(rects[strips.len()])?);
             }
-            self.drawn = wanted;
+            for (strip, rect) in strips.iter_mut().zip(&rects) {
+                strip.rect = *rect;
+                strip.draw(&screen, band, look, lit)?;
+            }
+            self.strips = strips;
+            self.drawn = Some(wanted);
             self.lit = lit;
             return Ok(());
         }

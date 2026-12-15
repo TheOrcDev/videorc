@@ -146,11 +146,15 @@ pub fn camera_output_layout(
 /// layout (through the camera's output boundary, as Electron's
 /// `captureConfig.layout` is) and video; the smoke mode's sources in a
 /// preview smoke run. No background: [`preview_scene_request`] adds the
-/// working scene's.
+/// working scene's. `protected` is the app's current capture exclusion list
+/// (plan 263 R3 gap 2): a reload that rebuilds the screen capture builds it
+/// with the list, never without it, and the backend takes the list as said
+/// (an empty one included).
 pub fn studio_scene_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
     smoke_preview: bool,
+    protected: &[u32],
 ) -> SceneConfigParams {
     let layout = camera_output_layout(
         &capture.layout,
@@ -167,7 +171,7 @@ pub fn studio_scene_params(
         layout,
         video: Some(capture.video.clone()),
         background: None,
-        protected_overlay_window_ids: Vec::new(),
+        protected_overlay_window_ids: protected.to_vec(),
         transition_ms: None,
     }
 }
@@ -202,6 +206,7 @@ pub fn preview_scene_request(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
             smoke_preview,
+            &snapshot.capture_exclusion.wanted,
         );
         params.background = snapshot
             .scenes
@@ -462,7 +467,7 @@ mod tests {
             })
             .to_string(),
         )));
-        let params = studio_scene_params(&capture, &studio, false);
+        let params = studio_scene_params(&capture, &studio, false, &[]);
         assert!(params.layout.camera_background.is_some());
         assert!(params.layout.camera_chroma_key_enabled);
         assert_eq!(params.layout.camera_chroma_key_color, "#0000FF");
@@ -472,6 +477,21 @@ mod tests {
     /// Stop) committed the scene with no background, so a live background
     /// and its stage margin left the Preview. It wears the working
     /// background, as Electron's `loadScene` did; with none it sends none.
+    /// Neon review 1 (plan 263 R3 gap 2): the reload carries the app's
+    /// exclusion list as it is now, an empty one included, so a capture it
+    /// rebuilds never drops Notes, the Stream Manager or the ring light, and
+    /// never keeps a window that left the list.
+    #[test]
+    fn the_idle_reload_carries_the_exclusion_list_as_it_is() {
+        let mut snapshot = super::super::test_support::ready_snapshot();
+        snapshot.capture_exclusion.wanted = vec![40, 977];
+        let request = preview_scene_request(&snapshot, false).expect("idle reloads");
+        assert_eq!(request.protected_overlay_window_ids, vec![40, 977]);
+        snapshot.capture_exclusion.wanted = Vec::new();
+        let request = preview_scene_request(&snapshot, false).expect("idle reloads");
+        assert!(request.protected_overlay_window_ids.is_empty());
+    }
+
     #[test]
     fn the_idle_reload_wears_the_working_background() {
         let mut snapshot = super::super::test_support::ready_snapshot();
@@ -544,7 +564,7 @@ mod tests {
         let mut capture = CaptureConfig::default();
         capture.sources.camera_id = Some("camera:1".into());
         capture.sources.test_pattern = true;
-        let request = studio_scene_params(&capture, &StudioSettings::default(), false);
+        let request = studio_scene_params(&capture, &StudioSettings::default(), false, &[]);
         let reload = PreviewReload {
             request: request.clone(),
             layout: doc["layout"].clone(),

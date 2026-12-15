@@ -117,6 +117,11 @@ impl RingLightState {
 pub struct RingLight {
     state: RingLightState,
     flashes: FlashLimiter,
+    /// The main window is open (shown or minimised). The light lives only
+    /// while it is (owner, Q2): on macOS a closed main window only hides,
+    /// and the app stays in the Dock, so every way to turn the light on
+    /// (the shortcut, a remote key, auto-on) is refused until it is back.
+    main_window_open: bool,
 }
 
 impl Default for RingLight {
@@ -124,6 +129,7 @@ impl Default for RingLight {
         Self {
             state: RingLightState::Off,
             flashes: FlashLimiter::default(),
+            main_window_open: true,
         }
     }
 }
@@ -152,7 +158,7 @@ impl RingLight {
     /// state changed: nothing changes while it is already on, unavailable,
     /// or past the flash limit, or with no screen at all.
     pub fn turn_on(&mut self, target: Target, now: Instant) -> bool {
-        if self.state != RingLightState::Off {
+        if self.state != RingLightState::Off || !self.main_window_open {
             return false;
         }
         let next = match target {
@@ -185,10 +191,44 @@ impl RingLight {
 
     /// The main window closed, or the app quits: off, always.
     pub fn main_window_closed(&mut self) -> bool {
+        self.main_window_open = false;
         if matches!(self.state, RingLightState::Unavailable { .. }) {
             return false;
         }
         self.set(RingLightState::Off)
+    }
+
+    /// The main window is back (the Dock's click on macOS): the light may be
+    /// turned on again. It stays off until it is (Q3).
+    pub fn main_window_shown(&mut self) {
+        self.main_window_open = true;
+    }
+
+    pub fn main_window_open(&self) -> bool {
+        self.main_window_open
+    }
+
+    /// The presenter could not draw it: off, not "on" with nothing drawn.
+    /// Not limited: the streamer did not ask for this change.
+    pub fn failed_to_show(&mut self) -> bool {
+        if !self.state.panel_shown() {
+            return false;
+        }
+        self.set(RingLightState::Off)
+    }
+
+    /// A platform that can never leave the light out of a capture of its
+    /// screen (Linux): arming settles at once to "shows in your screen
+    /// capture" instead of waiting out [`ARMING_TIMEOUT`] for nothing.
+    pub fn exclusion_impossible(&mut self) -> bool {
+        let RingLightState::Arming { display, .. } = &self.state else {
+            return self.exclusion_lost();
+        };
+        let display = display.clone();
+        self.set(RingLightState::On {
+            display,
+            exclusion: Exclusion::Unconfirmed,
+        })
     }
 
     /// The streamer picked another screen while it is on: it arms there.
@@ -581,6 +621,43 @@ mod tests {
         assert_eq!(light.state(), &before);
         let mut off = RingLight::default();
         assert!(!off.screens_changed(&rearranged, None, None, now));
+    }
+
+    /// Neon review 3: on macOS a closed main window only hides; nothing may
+    /// turn the light on until it is shown again.
+    #[test]
+    fn a_closed_main_window_refuses_every_turn_on_until_it_is_back() {
+        let now = Instant::now();
+        let mut light = arming(now);
+        assert!(light.main_window_closed());
+        assert!(!light.main_window_open());
+        let later = now + Duration::from_secs(5);
+        assert!(!light.turn_on(on_screen("studio"), later));
+        assert!(!light.toggle(on_screen("studio"), later));
+        assert_eq!(light.state(), &RingLightState::Off);
+        light.main_window_shown();
+        assert!(light.turn_on(on_screen("studio"), later));
+        assert!(light.state().is_on());
+    }
+
+    /// Neon review 7: a panel that can't be drawn turns the light off.
+    #[test]
+    fn a_failed_show_turns_it_off_and_never_settles_on() {
+        let now = Instant::now();
+        let mut light = arming(now);
+        assert!(light.failed_to_show());
+        assert_eq!(light.state(), &RingLightState::Off);
+        assert!(!light.exclusion_confirmed(), "nothing to settle");
+        assert!(!light.failed_to_show());
+    }
+
+    #[test]
+    fn a_platform_that_cannot_exclude_settles_at_once() {
+        let now = Instant::now();
+        let mut light = arming(now);
+        assert!(light.exclusion_impossible());
+        assert!(light.state().shows_in_capture());
+        assert_eq!(light.deadline(), None, "no arming wait");
     }
 
     #[test]

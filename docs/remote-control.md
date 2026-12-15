@@ -459,9 +459,11 @@ send `ringLightOn`, `ringLightOff` or `ringLightToggle` through the existing
 
 - `ringLight` says only whether the light is on. No screen name or id, no
   brightness, warmth, width or edge, no capture state crosses the socket.
-- A refused key acks with one of three fixed sentences (the platform's
+- A refused key acks with one of four fixed sentences (the platform's
   reason, "There's no screen to light.", "Pressed too fast. Press again in a
-  moment."), never a screen's name.
+  moment.", "Open Videorc's window to use the ring light."), never a
+  screen's name. While the main window is closed (on macOS it only hides)
+  nothing turns the light on: not a key, the shortcut or auto-on.
 - No route is added to the LAN router and nothing is added to `LAN_EVENTS`.
 
 The worst a paired device can do is light or darken the streamer's screen

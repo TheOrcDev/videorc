@@ -390,9 +390,9 @@ impl RingLightPanel {
             .p(px(12.))
             .child(header)
             .children(unavailable.map(|reason| line("ring-light-unavailable", reason)))
+            // Linux says it under Screen instead (`capture_note`), once.
             .children(
-                state
-                    .shows_in_capture()
+                (state.shows_in_capture() && capture_note.is_none())
                     .then(|| line("ring-light-shows", SHOWS_IN_CAPTURE.to_string())),
             )
             .children(lost_name.map(|words| line("ring-light-disconnected", words)))
@@ -463,6 +463,11 @@ impl Render for RingLightPanel {
         match self.placement {
             Placement::StatusBar => {
                 if !on {
+                    // Neon review 6: a chip turned off from inside its own
+                    // popover unmounts without an open-change; forget it was
+                    // open, so the next turn on doesn't pop it up.
+                    self.open = false;
+                    self.sliders = None;
                     return div().into_any_element();
                 }
                 let chip = StatusBarAction::new("ring-light-chip", LABEL)

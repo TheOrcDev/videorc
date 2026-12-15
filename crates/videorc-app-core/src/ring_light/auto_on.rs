@@ -67,6 +67,13 @@ impl AutoOn {
         None
     }
 
+    /// The streamer turned the light on or off by hand (the button, ⌘K, the
+    /// shortcut, a remote key): the light is theirs now, and the session's
+    /// end leaves it as it is (Neon review 5).
+    pub fn user_changed(&mut self) {
+        self.turned_on = false;
+    }
+
     /// The turn on it asked for did not happen (the flash limit, no screen,
     /// unavailable): the session does not own the light.
     pub fn turn_on_refused(&mut self) {
@@ -146,6 +153,20 @@ mod tests {
         );
         refused.turn_on_refused();
         assert_eq!(refused.observe(Idle, true, false), None);
+    }
+
+    /// Neon review 5: off and on again by hand mid-session, with no
+    /// capture-state change between, still makes the light the streamer's.
+    #[test]
+    fn a_hand_change_mid_session_is_never_undone_at_the_end() {
+        let mut auto = AutoOn::default();
+        assert_eq!(
+            auto.observe(Recording, true, false),
+            Some(AutoOnStep::TurnOn)
+        );
+        auto.user_changed();
+        auto.user_changed();
+        assert_eq!(auto.observe(Idle, true, true), None);
     }
 
     #[test]

@@ -980,6 +980,9 @@ struct Exclusion {
     /// The sources and video the current session's screen capture started
     /// with (`None` when it captures no screen or window).
     session_capture: Option<(SourceSelection, VideoSettings)>,
+    /// The current session's video, whatever it captures (plan 263 R3): a
+    /// screen it switches to mid-session runs at it.
+    session_video: Option<VideoSettings>,
     last: Option<CaptureExclusionAnswer>,
 }
 
@@ -3153,41 +3156,34 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         let _one_at_a_time = self.exclusion_lock.lock().await;
-        // Plan 263 R3 gap 1: an idle screen capture (the Preview's, which
-        // Clips records from) takes a changed list too, never only a
-        // session's. Read before the Studio's lock.
-        let idle_capture_running = screen_capture_running(&self.telemetry.borrow());
+        // Plan 263 R3: whatever screen capture runs now (the Preview's,
+        // which Clips records from, or a session's) takes a changed list in
+        // place, on the source it runs: `preview.screen.status` names it,
+        // never the source a session started on (a session may have started
+        // on a camera, or switched screens since; Neon review 1). With no
+        // capture running the list waits for the next start, which carries
+        // it. Read before the Studio's lock.
+        let running = self.telemetry.borrow().preview_screen.clone();
         let request = {
             let inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let capturing = matches!(
-                inner.session.phase(),
+            let phase = inner.session.phase();
+            if phase == SessionPhase::Stopping {
+                return;
+            }
+            let in_session = matches!(
+                phase,
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
-            let (params, reason) = if capturing {
-                let Some((sources, video)) = inner.exclusion.session_capture.clone() else {
-                    return;
-                };
-                let params = PreviewScreenStartParams {
-                    sources,
-                    video,
-                    protected_overlay_window_ids: inner.exclusion.wanted.clone(),
-                    ffmpeg_path: None,
-                };
-                (params, "in-session")
-            } else if inner.session.phase() == SessionPhase::Stopping || !idle_capture_running {
+            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session) else {
                 return;
-            } else {
-                let Some(params) = idle_screen_params(&inner) else {
-                    return;
-                };
-                (params, "idle")
             };
             if inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
                 return;
             }
+            let reason = if in_session { "in-session" } else { "idle" };
             (pid, params, reason)
         };
         self.send_exclusion(request.0, request.1, request.2).await;
@@ -3204,6 +3200,7 @@ impl<B: StudioBackend> Studio<B> {
         let _one_at_a_time = self.exclusion_lock.lock().await;
         let request = {
             let mut inner = self.lock();
+            inner.exclusion.session_video = Some(video.clone());
             if !captures_screen(sources) {
                 inner.exclusion.session_capture = None;
                 return;
@@ -4303,14 +4300,65 @@ fn idle_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
     })
 }
 
-/// Whether `preview.screen.status` says a screen or window capture runs.
-fn screen_capture_running(telemetry: &health::HealthTelemetry) -> bool {
-    telemetry
-        .preview_screen
-        .as_ref()
-        .and_then(|status| status.get("state"))
-        .and_then(Value::as_str)
-        .is_some_and(|state| matches!(state, "live" | "starting"))
+/// The running screen capture's `preview.screen.start`, with the list: the
+/// source `preview.screen.status` names (screen or window), at the
+/// session's video in a session and the capture config's otherwise.
+/// `None` while no screen or window capture runs.
+fn running_screen_params(
+    inner: &Inner,
+    status: Option<&Value>,
+    in_session: bool,
+) -> Option<PreviewScreenStartParams> {
+    let running = status.filter(|status| {
+        matches!(
+            status.get("state").and_then(Value::as_str),
+            Some("live" | "starting")
+        )
+    });
+    let Some(status) = running else {
+        // No status says a capture runs: a session that started on a
+        // screen still holds its capture, as before.
+        return match (&inner.exclusion.session_capture, in_session) {
+            (Some((sources, video)), true) => Some(PreviewScreenStartParams {
+                sources: sources.clone(),
+                video: video.clone(),
+                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+                ffmpeg_path: None,
+            }),
+            _ => None,
+        };
+    };
+    let id = status.get("sourceId").and_then(Value::as_str)?.to_string();
+    let config = &inner.capture.view.config;
+    let (mut sources, video) = match (&inner.exclusion.session_capture, in_session) {
+        (Some((sources, video)), true) => (sources.clone(), video.clone()),
+        (None, true) => (
+            config.sources.clone(),
+            inner
+                .exclusion
+                .session_video
+                .clone()
+                .unwrap_or_else(|| config.video.clone()),
+        ),
+        (_, false) => (config.sources.clone(), config.video.clone()),
+    };
+    match status.get("sourceKind").and_then(Value::as_str)? {
+        "screen" => {
+            sources.screen_id = Some(id);
+            sources.window_id = None;
+        }
+        "window" => {
+            sources.window_id = Some(id);
+            sources.screen_id = None;
+        }
+        _ => return None,
+    }
+    Some(PreviewScreenStartParams {
+        sources,
+        video,
+        protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+        ffmpeg_path: None,
+    })
 }
 
 /// The backend's normalisation (`normalized_protected_overlay_window_ids`):

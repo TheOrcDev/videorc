@@ -1879,21 +1879,6 @@ pub(crate) async fn start_preview_screen_for_live_switch(
     layout_intent_id: u64,
     admission_ready: oneshot::Sender<Option<PreviewScreenStartingIdentity>>,
 ) -> PreviewScreenLayoutStart {
-    // Plan 263 R3 gap 2: a scene or source switch's params name no
-    // exclusion list (the scene carries none), and a capture rebuilt from
-    // them dropped Notes, the Stream Manager's Hide from stream and the ring
-    // light from the filter. An empty list keeps the one the capture holds.
-    let mut params = params;
-    let held = state
-        .preview_screen
-        .lock()
-        .await
-        .protected_overlay_window_ids
-        .clone();
-    params.protected_overlay_window_ids = live_switch_protected_overlay_window_ids(
-        std::mem::take(&mut params.protected_overlay_window_ids),
-        &held,
-    );
     start_preview_screen_with_restart_signal(
         state,
         params,
@@ -2497,7 +2482,8 @@ async fn execute_registered_preview_screen(
                 exclude_current_process_windows,
                 updated_at: Utc::now().to_rfc3339(),
                 message,
-                matched_protected_window_ids: None,
+                // Neon review 2: what the new filter matched, from the start.
+                matched_protected_window_ids: matched_protected_window_ids_of(&shared),
             };
             status.frames_captured = initial_frame.0;
             status.dropped_frames = initial_frame.1;
@@ -3166,7 +3152,8 @@ async fn swap_screen_in_place(
         exclude_current_process_windows: plan.exclude_current_process_windows,
         updated_at: Utc::now().to_rfc3339(),
         message: outcome.message.clone(),
-        matched_protected_window_ids: None,
+        // Neon review 2: what the swapped filter matched, from the start.
+        matched_protected_window_ids: matched_protected_window_ids_of(&shared),
     };
     let installed = {
         let mut slot = state.preview_screen.lock().await;
@@ -5215,19 +5202,6 @@ fn normalized_protected_overlay_window_ids(mut window_ids: Vec<u32>) -> Vec<u32>
     window_ids
 }
 
-/// Plan 263 R3 gap 2: the list a live switch's capture starts with. A list
-/// the switch names wins (the app's own, current); none keeps the list the
-/// capture holds, never an empty filter. It never adds an id the app did not
-/// send before.
-fn live_switch_protected_overlay_window_ids(requested: Vec<u32>, held: &[u32]) -> Vec<u32> {
-    let requested = normalized_protected_overlay_window_ids(requested);
-    if requested.is_empty() {
-        normalized_protected_overlay_window_ids(held.to_vec())
-    } else {
-        requested
-    }
-}
-
 /// Plan 263 R3 gap 3: the protected ids ScreenCaptureKit's window list
 /// actually had, so the filter holds them: never an echo of the request. An
 /// id absent from the list (a window not on screen, the panel not yet shown,
@@ -6108,6 +6082,19 @@ fn latest_d3d11_frame(
         let _ = shared;
         None
     }
+}
+
+/// Plan 263 R3: the protected ids the capture's filter holds now (set by
+/// the native start, swap and in-place update), for a status built outside
+/// the metrics poll.
+fn matched_protected_window_ids_of(
+    shared: &Arc<StdMutex<PreviewScreenShared>>,
+) -> Option<Vec<u32>> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .matched_protected_window_ids
+        .clone()
 }
 
 fn apply_screen_snapshot_to_status(
@@ -9940,25 +9927,22 @@ mod tests {
         assert!(matched_protected_overlay_window_ids([412], &[]).is_empty());
     }
 
-    /// Plan 263 R3 gap 2: a live switch whose scene names no list keeps the
-    /// one the capture holds; a list it names wins; nothing is ever added.
-    #[test]
-    fn a_live_switch_keeps_the_held_exclusion_list() {
-        assert_eq!(
-            live_switch_protected_overlay_window_ids(Vec::new(), &[977, 412]),
-            vec![412, 977]
-        );
-        assert_eq!(
-            live_switch_protected_overlay_window_ids(vec![0, 412], &[977, 412]),
-            vec![412],
-            "the app's own list wins, even without an id it removed"
-        );
-        assert!(live_switch_protected_overlay_window_ids(Vec::new(), &[]).is_empty());
-    }
-
     /// Plan 263 R3: the status carries what the filter holds now (set at
     /// start and at each in-place update in the shared state), and none for
     /// a capture that built no display filter.
+    /// Neon review 2: a status built at a fresh start or a swap reads the
+    /// filter's matched ids too, never an absent field.
+    #[test]
+    fn a_status_built_at_start_reads_the_matched_ids() {
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared {
+            matched_protected_window_ids: Some(vec![977]),
+            ..Default::default()
+        }));
+        assert_eq!(matched_protected_window_ids_of(&shared), Some(vec![977]));
+        shared.lock().unwrap().matched_protected_window_ids = None;
+        assert_eq!(matched_protected_window_ids_of(&shared), None);
+    }
+
     #[test]
     fn the_status_carries_the_filters_matched_ids() {
         let shared = Arc::new(StdMutex::new(PreviewScreenShared {

@@ -2454,6 +2454,73 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
     );
 }
 
+fn live_screen(source: &str) -> BackendEvent {
+    BackendEvent::Untyped {
+        event: "preview.screen.status".to_string(),
+        payload: json!({ "state": "live", "sourceId": source, "sourceKind": "screen" }),
+    }
+}
+
+/// Neon review 1: a session that started with no screen (here the test
+/// pattern) and switched to one mid-session still takes a changed list, on
+/// the screen it runs now and at the session's video.
+#[tokio::test]
+async fn a_session_that_switched_to_a_screen_takes_the_list_on_it() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    studio.set_test_pattern(true).await.unwrap();
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    // A live switch put screen 2 on.
+    studio
+        .handle_event(live_screen("screen:screencapturekit:2"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    let script = backend.script.lock().unwrap();
+    let sent = &script.screen_starts[0];
+    assert_eq!(sent.protected_overlay_window_ids, vec![977]);
+    assert_eq!(
+        sent.sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:2")
+    );
+    assert_eq!(sent.video, script.started_with[0].output.video);
+    drop(script);
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "in-session");
+}
+
+/// Neon review 1: a session that switched from screen 1 to screen 2 takes a
+/// changed list on screen 2, never moving the capture back to screen 1.
+#[tokio::test]
+async fn a_session_that_switched_screens_takes_the_list_on_the_new_one() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    studio
+        .handle_event(live_screen("screen:screencapturekit:2"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 2);
+    let script = backend.script.lock().unwrap();
+    assert_eq!(
+        script.screen_starts[1].sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:2")
+    );
+    assert_eq!(script.screen_starts[1].video, script.screen_starts[0].video);
+}
+
 /// Plan 263 R3 gap 1: with the idle capture running (the Preview's, which
 /// Clips records from), a changed list reaches it in place; with none
 /// running, the list waits as before.
