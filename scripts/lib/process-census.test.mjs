@@ -1002,6 +1002,50 @@ test('ignores a pre-execve fork child carrying its backend parent image (Linux c
   )
 })
 
+test('ignores a pre-execve fork child that took its forking thread name (Linux comm race)', async () => {
+  // Plan 262 C7 night 2 (2026-12-15, X11): the backend's 1 s `ps` sampler runs
+  // on a thread named `videorc-resource-sampler`; Linux copies the forking
+  // thread's comm (truncated to 15 bytes), so the pre-exec child reads
+  // `videorc-resourc` while its args are still the backend's.
+  const table = parseProcessTable(`
+  1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate
+  1010  1000 1000 141000 Videorc /repo/target/release/Videorc --backend /repo/target/release/videorc-backend
+  1020  1010 1000 146972 videorc-backend /repo/target/release/videorc-backend --port 0
+  1021  1020 1000 146972 videorc-resourc /repo/target/release/videorc-backend --port 0
+`)
+  assert.equal(table[3].command, 'videorc-resourc')
+  const byPid = new Map(table.map((row) => [row.pid, row]))
+  assert.equal(classifyProcess(table[3], { app: 'gpui' }), 'backend')
+  assert.equal(isPreExecForkChild(table[3], byPid, { app: 'gpui' }), true)
+  assert.equal(classifyProcessInTable(table[3], byPid, { app: 'gpui' }), 'pre-exec-fork')
+
+  const census = await collectProcessCensus({
+    ledgerPaths: [],
+    pgid: 1000,
+    app: 'gpui',
+    readProcessTable: async () => table
+  })
+  assert.deepEqual(census.summary.backend, { count: 1, rssKb: 146972 })
+  assert.equal(
+    census.processRows.some((row) => row.pid === 1021),
+    false
+  )
+  assert.deepEqual(census.forkTransientRows, [
+    { pid: 1021, ppid: 1020, command: 'videorc-resourc' }
+  ])
+})
+
+test('still counts a backend child running different args under a backend parent', async () => {
+  const table = parseProcessTable(`
+  1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate
+  1010  1000 1000 141000 Videorc /repo/target/release/Videorc --backend /repo/target/release/videorc-backend
+  1020  1010 1000 146972 videorc-backend /repo/target/release/videorc-backend --port 0
+  1021  1020 1000  90000 videorc-resourc /repo/target/release/videorc-backend --port 1
+`)
+  const byPid = new Map(table.map((row) => [row.pid, row]))
+  assert.equal(isPreExecForkChild(table[3], byPid, { app: 'gpui' }), false)
+})
+
 test('still counts a real second backend spawned by the app or orphaned under pid 1', async () => {
   const table = parseProcessTable(`
   1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate

@@ -123,6 +123,10 @@ export async function collectProcessCensus({
     aliveRecords,
     deadRecords,
     processRows,
+    // The pre-exec fork children left out above, for the report.
+    forkTransientRows: processTable
+      .filter((row) => interestingPids.has(row.pid) && isForkTransient(row))
+      .map(({ pid, ppid, command }) => ({ pid, ppid, command })),
     processGroupRows: processGroupRows
       .filter((row) => !isForkTransient(row))
       .map((row) => ({
@@ -568,9 +572,14 @@ export function parseWindowsProcessTable(stdout) {
  * parent's own executable and argv. On POSIX, `ps` can snapshot a child in the
  * window between `fork()` and `execve()` (for example `videorc-backend`
  * spawning its 1 s diagnostics `ps` or an `ffmpeg`/`ffprobe` worker): the child
- * briefly carries the parent's `comm`, `args`, and CoW `rssKb`. Ignoring that
- * pre-exec child avoids a phantom duplicate role and doubled RSS while still
- * flagging a real second backend spawned by the app or orphaned under pid 1.
+ * briefly carries the parent's `args` and CoW `rssKb`. Ignoring that pre-exec
+ * child avoids a phantom duplicate role and doubled RSS while still flagging a
+ * real second backend spawned by the app or orphaned under pid 1.
+ *
+ * The child's `comm` is not compared: Linux copies the comm of the THREAD that
+ * forked, not the process's. The backend's sampler runs on a thread named
+ * `videorc-resource-sampler`, so its pre-exec child reads `videorc-resourc`
+ * (15 bytes) while its args are still the backend's (plan 262 C7 night 2).
  */
 const PRE_EXEC_FORK_PARENT_ROLES = new Set([
   'backend',
@@ -586,10 +595,7 @@ export function isPreExecForkChild(row, rowsByPid, { app = processAppKind() } = 
   const role = classifyProcess(row, { app })
   if (!PRE_EXEC_FORK_PARENT_ROLES.has(role)) return false
   if (classifyProcess(parent, { app }) !== role) return false
-  return (
-    String(row.command ?? '').trim() === String(parent.command ?? '').trim() &&
-    String(row.args ?? '').trim() === String(parent.args ?? '').trim()
-  )
+  return String(row.args ?? '').trim() === String(parent.args ?? '').trim()
 }
 
 /**
