@@ -151,7 +151,9 @@ rung.
 | 1920x1080@30 | D3D11 | 30.00 | 0 | 0.81 ms | — | 103 ms | passed |
 
 Recommended 1080p30, which matches this laptop's earlier 1080p screen takes on
-the D3D11 path (no drops). The run took 13 s. It does not show the D3D11 rung
+the D3D11 path (no drops), and a 25 s Screen + camera take right after it on
+the D3D11 path held: capture 30 fps, 0 dropped frames, Health good after 1 s.
+The run took 13 s. It does not show the D3D11 rung
 failing a weak GPU.
 
 ### Reference failure — Intel Iris Xe, Windows, GPUI 0.38.4 (#3117)
