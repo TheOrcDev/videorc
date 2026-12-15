@@ -268,6 +268,14 @@ impl RecordingFrameAccounting {
         self.mf_submitted_frames.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// #3116 review: the inputs Media Foundation's `ProcessInput` took, as
+    /// one D3D11 encoder progress reports them.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn record_mf_submitted_frames(&self, frames: u64) {
+        self.mf_submitted_frames
+            .fetch_add(frames, Ordering::Relaxed);
+    }
+
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn record_mf_input_credit_timeout(&self) {
         self.mf_input_credit_timeouts
@@ -394,6 +402,12 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
         .encoder_bridge_fresh_frames
         .saturating_add(stats.encoder_bridge_repeated_frames)
         .saturating_add(stats.encoder_bridge_synthetic_frames);
+    let legs = FrameAccountingLegs::of(stats);
+    let leg = if legs.stream.is_some() {
+        " (recording leg)"
+    } else {
+        ""
+    };
     let mut parts = vec![
         format!(
             "duration {duration_s:.1}s @ target {} fps (~{} frames)",
@@ -498,10 +512,8 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             format_optional_fps(stats.encoder_bridge_input_fps)
         ),
         format!(
-            "submitted: {} (mf {}), coalesced-dropped {}, encoder-dropped {}",
-            stats
-                .encoder_bridge_zero_copy_frames
-                .saturating_add(stats.encoder_bridge_raw_video_copied_frames),
+            "submitted{leg}: {} (mf {}), coalesced-dropped {}, encoder-dropped {}",
+            legs.recording_submitted,
             stats.encoder_bridge_mf_submitted_frames,
             stats.encoder_bridge_output_queue_dropped_frames,
             stats.encoder_bridge_dropped_frames
@@ -523,12 +535,15 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             stats.encoder_bridge_encoded_access_unit_dropped_frames,
         ),
         format!(
-            "encoded output: {} frames ({} bytes, {} errors)",
-            stats.encoder_bridge_encoded_output_frames,
-            stats.encoder_bridge_encoded_output_bytes,
+            "encoded output{leg}: {} frames ({} bytes, {} errors)",
+            legs.recording_encoded_frames,
+            legs.recording_encoded_bytes,
             stats.encoder_bridge_encoded_output_errors
         ),
     ];
+    if let Some(stream) = legs.stream {
+        parts.push(stream);
+    }
     if let Some(d3d11) = format_windows_d3d11_media_accounting(&stats.windows_d3d11_media) {
         parts.push(d3d11);
     }
@@ -543,6 +558,51 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
         ));
     }
     format!("Frame accounting: {}.", parts.join("; "))
+}
+
+/// #3116 review: the bridge's submitted and encoded counts, per output leg.
+/// Bridge input and the Media Foundation count are the recording leg's, so
+/// with separate record and stream encoders the line's submitted and encoded
+/// totals are the recording leg's too, and the stream leg is named on its
+/// own: 600 frames per leg read as 600, not 1,200. One encoder (record only,
+/// or one shared record+stream encoder) is the one leg.
+struct FrameAccountingLegs {
+    recording_submitted: u64,
+    recording_encoded_frames: u64,
+    recording_encoded_bytes: u64,
+    stream: Option<String>,
+}
+
+impl FrameAccountingLegs {
+    fn of(stats: &DiagnosticStats) -> Self {
+        if !stats.encoder_bridge_separate_output_encoders_active {
+            return Self {
+                recording_submitted: stats
+                    .encoder_bridge_zero_copy_frames
+                    .saturating_add(stats.encoder_bridge_raw_video_copied_frames),
+                recording_encoded_frames: stats.encoder_bridge_encoded_output_frames,
+                recording_encoded_bytes: stats.encoder_bridge_encoded_output_bytes,
+                stream: None,
+            };
+        }
+        let stream_submitted = stats
+            .encoder_bridge_stream_role_diagnostics
+            .zero_copy_frames
+            .saturating_add(stats.encoder_bridge_stream_raw_video_copied_frames);
+        Self {
+            recording_submitted: stats
+                .encoder_bridge_recording_role_diagnostics
+                .zero_copy_frames
+                .saturating_add(stats.encoder_bridge_recording_raw_video_copied_frames),
+            recording_encoded_frames: stats.encoder_bridge_recording_encoded_output_frames,
+            recording_encoded_bytes: stats.encoder_bridge_recording_encoded_output_bytes,
+            stream: Some(format!(
+                "stream leg: submitted {stream_submitted}, encoded {} frames ({} bytes)",
+                stats.encoder_bridge_stream_encoded_output_frames,
+                stats.encoder_bridge_stream_encoded_output_bytes
+            )),
+        }
+    }
 }
 
 /// #3116: a take on the Windows D3D11 media path composes, pools and
@@ -4292,6 +4352,65 @@ mod tests {
             ),
             "{message}"
         );
+    }
+
+    /// #3116 review: with separate record and stream encoders the bridge's
+    /// submitted and encoded totals hold both legs, while bridge input and
+    /// the Media Foundation count are the recording leg's. The line counts
+    /// the recording leg and names the stream leg on its own.
+    #[test]
+    fn recording_frame_accounting_counts_the_recording_leg_of_a_split_session() {
+        let accounting = RecordingFrameAccounting::new();
+        for _ in 0..600 {
+            accounting.record_bridge_input(BridgeInputKind::Fresh);
+        }
+        accounting.record_mf_submitted_frames(600);
+        let mut stats = apply_recording_frame_accounting(
+            starting_diagnostics("session-split", 30, "record+stream"),
+            accounting.snapshot(),
+        );
+        stats.encoder_bridge_separate_output_encoders_active = true;
+        stats.encoder_bridge_zero_copy_frames = 1_200;
+        stats.encoder_bridge_encoded_output_frames = 1_200;
+        stats.encoder_bridge_encoded_output_bytes = 9_000_000;
+        stats
+            .encoder_bridge_recording_role_diagnostics
+            .zero_copy_frames = 600;
+        stats
+            .encoder_bridge_stream_role_diagnostics
+            .zero_copy_frames = 600;
+        stats.encoder_bridge_recording_encoded_output_frames = 600;
+        stats.encoder_bridge_recording_encoded_output_bytes = 6_000_000;
+        stats.encoder_bridge_stream_encoded_output_frames = 600;
+        stats.encoder_bridge_stream_encoded_output_bytes = 3_000_000;
+
+        let message = format_recording_frame_accounting(&stats, 20_000);
+        assert!(
+            message.contains("bridge input: 600 (600 fresh"),
+            "{message}"
+        );
+        assert!(
+            message.contains("submitted (recording leg): 600 (mf 600)"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("encoded output (recording leg): 600 frames (6000000 bytes, 0 errors)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("stream leg: submitted 600, encoded 600 frames (3000000 bytes)"),
+            "{message}"
+        );
+        assert!(!message.contains("1200"), "{message}");
+
+        // One encoder: the one leg, unlabelled.
+        stats.encoder_bridge_separate_output_encoders_active = false;
+        stats.encoder_bridge_zero_copy_frames = 600;
+        stats.encoder_bridge_encoded_output_frames = 600;
+        let message = format_recording_frame_accounting(&stats, 20_000);
+        assert!(message.contains("submitted: 600 (mf 600)"), "{message}");
+        assert!(!message.contains("stream leg"), "{message}");
     }
 
     #[test]

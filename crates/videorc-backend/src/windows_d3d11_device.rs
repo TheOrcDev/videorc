@@ -2541,6 +2541,9 @@ mod runtime {
         pub(crate) encoded_frames: Vec<MediaFoundationEncodedFrame>,
         pub(crate) released_leases: Vec<WindowsD3d11LeaseRelease>,
         pub(crate) status: WindowsD3d11EncoderStatus,
+        /// #3116 review: inputs Media Foundation's `ProcessInput` took since
+        /// the last progress, not inputs the worker's queue accepted.
+        pub(crate) accepted_inputs: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -2681,6 +2684,8 @@ mod runtime {
         pending_frames: usize,
         /// Inputs the media thread refused at the in-flight cap.
         capacity_refusals: u64,
+        /// Inputs `ProcessInput` took, not yet handed to the writer.
+        accepted_inputs: u64,
         /// The first failure; every later call reports it.
         error: Option<WindowsD3d11Error>,
         timers: WindowsD3d11EncoderStageTimers,
@@ -2736,6 +2741,7 @@ mod runtime {
                 encoded_frames: mem::take(&mut state.encoded_frames),
                 released_leases: mem::take(&mut state.released_leases),
                 status: self.status_of(state),
+                accepted_inputs: mem::take(&mut state.accepted_inputs),
             }
         }
 
@@ -2785,6 +2791,7 @@ mod runtime {
                     retained: 0,
                     pending_frames: 0,
                     capacity_refusals: 0,
+                    accepted_inputs: 0,
                     error: None,
                     timers: WindowsD3d11EncoderStageTimers::default(),
                 }),
@@ -3086,6 +3093,10 @@ mod runtime {
         match submitted {
             Ok(progress) => {
                 runtime.retained_tickets.insert(lease_id, ticket);
+                {
+                    let mut state = shared.lock_state();
+                    state.accepted_inputs = state.accepted_inputs.saturating_add(1);
+                }
                 worker_publish(generation, runtime, shared, progress, true);
             }
             Err(failure) => {
