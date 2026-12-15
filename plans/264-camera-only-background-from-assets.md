@@ -201,10 +201,15 @@ The owner asked for PR 3131 to ship in the next beta, so C2 is built in it.
 - **Rule (Studio):** whenever a write to the Images library drops a picture
   from every slot (Remove, Replace image…, "Replace which background?", an
   OBS import into a full slot), every camera whose Background shows that
-  picture turns Off, in the stored settings (`turn_off_camera_pictures`,
-  from `pictures_leaving_library` and `backgrounds_without_pictures`). The
-  selected camera's commit carries it to the live stage at once; a camera
-  that is not selected takes it when it renders. The file stays on disk and
+  picture turns Off, in the stored settings
+  (`Inner::stage_library_change`, from `pictures_leaving_library` and
+  `backgrounds_without_pictures`). The library and the cameras are staged
+  in one `stage_writes` under one lock, so they are journaled, flushed and
+  retried as one batch: a failed write or a quit can never land the slot
+  change without the camera Off. The selected camera's commit carries it
+  to the live stage only when its own Background changed; a camera that is
+  not selected takes it when it renders. A picture another slot still
+  holds stays in the library, so nothing changes for it. The file stays on disk and
   registers again at launch, but no camera names it any more, so a relaunch
   never brings the gone picture back. A rename or a style change drops
   nothing and writes nothing.
@@ -213,7 +218,10 @@ The owner asked for PR 3131 to ship in the next beta, so C2 is built in it.
   room behind you.", is said before anything happens:
   - Remove on a picture any camera shows always asks (even a slot that
     would otherwise remove at once), with the line after the usual
-    description.
+    description; for a built-in picture the description says the slot
+    stays empty until restored, never that a file is deleted.
+  - Every warning applies only when this slot is the last one holding the
+    picture (`picture_leaving_with_slot`), the same rule the Studio uses.
   - Replace image… on such a picture asks first ("Replace {name}?", the
     line, Cancel and "Choose image…", the chrome primary since a replace
     destroys nothing), then opens the file picker.
@@ -226,11 +234,16 @@ The owner asked for PR 3131 to ship in the next beta, so C2 is built in it.
   the OBS import. While the picture is still registered (until the next
   launch) the stage keeps its picture until the Off commit lands, so there
   is no moment with a missing picture.
-- **Tests:** `a_picture_leaving_the_library_turns_off_the_cameras_that_show_it`
-  (app-core, the pure rules) and
-  `removing_or_replacing_a_camera_picture_turns_those_cameras_off` (Studio,
-  through the settings store and a reload); the camera line in the replace
-  copy test.
+- **Tests:** app-core rules
+  (`a_picture_leaving_the_library_turns_off_the_cameras_that_show_it`,
+  `a_picture_leaves_with_its_slot_only_when_no_other_slot_holds_it`);
+  Studio, through the settings store
+  (`removing_or_replacing_a_camera_picture_turns_those_cameras_off` with a
+  reload, `a_picture_still_in_another_slot_keeps_the_camera_on`,
+  `the_selected_camera_turning_off_commits_its_layout_and_another_does_not`,
+  `an_obs_import_over_a_camera_picture_turns_the_camera_off`,
+  `a_failed_write_retries_the_slot_and_the_camera_off_together`); the camera
+  line and the built-in remove copy in the dialog copy test.
 
 ### C3: Proof in a recording
 

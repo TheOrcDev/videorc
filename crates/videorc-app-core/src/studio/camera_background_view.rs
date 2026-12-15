@@ -282,6 +282,22 @@ pub fn camera_pictures_in_use(backgrounds: Option<&Value>) -> std::collections::
         .collect()
 }
 
+/// Plan 264 C2: the picture `slot_id` holds when no other slot holds it
+/// too, so emptying or replacing this slot takes it out of the library
+/// (what [`pictures_leaving_library`] will find). Images warns about a
+/// camera only then.
+pub fn picture_leaving_with_slot<'a>(
+    registry: &'a crate::assets::BackgroundAssetRegistry,
+    slot_id: &str,
+) -> Option<&'a str> {
+    let asset_id = registry.slot(slot_id)?.asset_id.as_deref()?;
+    let elsewhere = registry
+        .slots
+        .iter()
+        .any(|slot| slot.id != slot_id && slot.asset_id.as_deref() == Some(asset_id));
+    (!elsewhere).then_some(asset_id)
+}
+
 /// Plan 264 C2: the assets some slot of `before` holds and no slot of
 /// `after` does (a Remove, a Replace image…, a Replace which background?,
 /// an OBS import into a full slot). The file stays on disk and registers

@@ -712,3 +712,22 @@ fn a_picture_leaving_the_library_turns_off_the_cameras_that_show_it() {
     // A camera that is Off with an old asset id kept is not "in use".
     assert_eq!(camera_pictures_in_use(Some(&next)).len(), 1);
 }
+
+/// Plan 264 C2: Images warns about a camera only when the slot is the last
+/// one holding the picture, as the Studio turns it off only then.
+#[test]
+fn a_picture_leaves_with_its_slot_only_when_no_other_slot_holds_it() {
+    use crate::assets::{create_default_registry, remove_slot_asset};
+    let mut registry = create_default_registry();
+    assert_eq!(
+        picture_leaving_with_slot(&registry, "bg-06"),
+        Some("builtin-bg-06")
+    );
+    registry.slots[1].asset_id = Some("builtin-bg-06".to_string());
+    assert_eq!(picture_leaving_with_slot(&registry, "bg-06"), None);
+    assert_eq!(picture_leaving_with_slot(&registry, "bg-02"), None);
+    let after = remove_slot_asset(&registry, "bg-06");
+    assert!(pictures_leaving_library(&registry, &after).is_empty());
+    assert_eq!(picture_leaving_with_slot(&after, "bg-06"), None);
+    assert_eq!(picture_leaving_with_slot(&registry, "no-such-slot"), None);
+}

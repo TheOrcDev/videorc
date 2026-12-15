@@ -20,7 +20,8 @@ use videorc_app_core::assets::{
 };
 use videorc_app_core::studio::camera_background_view::{
     CAMERA_PICTURE_TURNS_OFF, ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE,
-    USE_AS_CAMERA_BACKGROUND, choice_id, picture_file, use_as_camera_background_reason,
+    USE_AS_CAMERA_BACKGROUND, choice_id, picture_file, picture_leaving_with_slot,
+    use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -110,7 +111,13 @@ pub(super) fn radio_step(index: usize, count: usize, key: &str) -> Option<usize>
 
 /// Exact Electron copy for the P1293 remove confirmation dialog
 /// (`tabs/assets-tab.tsx:310-323`).
-pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (String, &'static str) {
+/// Plan 264 C2: `builtin` (a curated picture, asked only when a camera
+/// shows it) says nothing is deleted from the computer.
+pub(super) fn remove_background_confirm_copy(
+    applied: bool,
+    builtin: bool,
+    name: &str,
+) -> (String, &'static str) {
     if applied {
         (
             assets::REMOVE_APPLIED_TITLE.to_string(),
@@ -124,7 +131,11 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
         };
         (
             format!("{}{label}?", assets::REMOVE_TITLE_PREFIX),
-            assets::REMOVE_SLOT_DESCRIPTION,
+            if builtin {
+                assets::REMOVE_BUILTIN_SLOT_DESCRIPTION
+            } else {
+                assets::REMOVE_SLOT_DESCRIPTION
+            },
         )
     }
 }
@@ -980,9 +991,10 @@ pub(super) fn replace_background_dialog(
     let pending = panel.pending_replace.as_ref();
     let chosen_slot = pending.and_then(|pending| panel.registry.slot(&pending.chosen_slot_id));
     let chosen_name = chosen_slot.map(|slot| slot_name(slot, &panel.registry));
-    // Plan 264 C2: the slot picked holds a picture a camera shows.
-    let camera_line = chosen_slot
-        .and_then(|slot| slot.asset_id.as_deref())
+    // Plan 264 C2: the slot picked holds a picture a camera shows, and no
+    // other slot holds it, so it leaves the library.
+    let camera_line = pending
+        .and_then(|pending| picture_leaving_with_slot(&panel.registry, &pending.chosen_slot_id))
         .is_some_and(|asset_id| panel.camera_door.in_use(asset_id));
     let description = pending
         .map(|pending| {
@@ -1187,13 +1199,25 @@ mod tests {
 
     #[test]
     fn confirm_and_replace_dialog_copy_matches_electron_parity_lines() {
-        let (applied_title, applied_desc) = remove_background_confirm_copy(true, "Code Demo");
+        let (applied_title, applied_desc) =
+            remove_background_confirm_copy(true, false, "Code Demo");
         assert_eq!(applied_title, "Remove applied background?");
         assert_eq!(applied_desc, assets::REMOVE_APPLIED_DESCRIPTION);
 
-        let (imported_title, imported_desc) = remove_background_confirm_copy(false, "Brick Wall");
+        let (imported_title, imported_desc) =
+            remove_background_confirm_copy(false, false, "Brick Wall");
         assert_eq!(imported_title, "Remove Brick Wall?");
         assert_eq!(imported_desc, assets::REMOVE_SLOT_DESCRIPTION);
+        // Plan 264 C2: a built-in a camera shows: nothing is deleted.
+        let (builtin_title, builtin_desc) = remove_background_confirm_copy(false, true, "Focus");
+        assert_eq!(builtin_title, "Remove Focus?");
+        assert_eq!(builtin_desc, assets::REMOVE_BUILTIN_SLOT_DESCRIPTION);
+        assert!(!builtin_desc.contains("deleted"));
+        // Applied wins, whatever the kind.
+        assert_eq!(
+            remove_background_confirm_copy(true, true, "Focus").1,
+            assets::REMOVE_APPLIED_DESCRIPTION
+        );
 
         assert_eq!(
             replace_dialog_description("Studio Wall"),

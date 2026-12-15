@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use videorc_app_core::assets::{
-    self, BackgroundAsset, BackgroundAssetRegistry, BackgroundFit, BackgroundImportTarget,
-    BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase,
+    self, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry, BackgroundFit,
+    BackgroundImportTarget, BackgroundStyle, BackgroundStylePatch, BannerImportKind, ImportPhase,
     LiveBackgroundSettingsPatch, background_import_target, create_imported_asset,
     default_background_style, live_background_still_for, remove_slot_needs_confirm, slot_asset,
     slot_name, wants_live_background_status,
@@ -137,6 +137,8 @@ enum PendingDelete {
         slot_id: String,
         name: String,
         applied: bool,
+        /// Plan 264 C2: a curated picture: nothing is deleted.
+        builtin: bool,
         /// Plan 264 C2: a camera shows this picture; it turns off.
         camera: bool,
     },
@@ -1204,11 +1206,9 @@ impl ImagesPanel {
             .as_ref()
             .and_then(|bg| bg.get("assetId"))
             .and_then(Value::as_str);
-        // Plan 264 C2: a picture a camera shows always asks, and says so.
-        let camera = self
-            .registry
-            .slot(&slot_id)
-            .and_then(|slot| slot.asset_id.as_deref())
+        // Plan 264 C2: a picture a camera shows always asks, and says so,
+        // when this slot is the last to hold it (it leaves the library).
+        let camera = camera_background_view::picture_leaving_with_slot(&self.registry, &slot_id)
             .is_some_and(|asset_id| self.camera_door.in_use(asset_id));
         if !camera && !remove_slot_needs_confirm(&self.registry, &slot_id, scene_asset_id) {
             self.remove_background_slot(slot_id, cx);
@@ -1220,10 +1220,13 @@ impl ImagesPanel {
         let applied = self.registry.active_slot_id.as_deref() == Some(slot_id.as_str())
             || (slot.asset_id.is_some() && slot.asset_id.as_deref() == scene_asset_id);
         let name = slot_name(slot, &self.registry).to_string();
+        let builtin = slot_asset(slot, &self.registry)
+            .is_some_and(|asset| asset.kind == BackgroundAssetKind::Builtin);
         self.pending_delete = Some(PendingDelete::BackgroundSlot {
             slot_id,
             name,
             applied,
+            builtin,
             camera,
         });
         self.delete.open(window, cx);
@@ -1241,9 +1244,7 @@ impl ImagesPanel {
         let Some(slot) = self.registry.slot(&slot_id) else {
             return;
         };
-        let camera = slot
-            .asset_id
-            .as_deref()
+        let camera = camera_background_view::picture_leaving_with_slot(&self.registry, &slot_id)
             .is_some_and(|asset_id| self.camera_door.in_use(asset_id));
         if !camera {
             self.import_background(Some(slot_id), window, cx);
@@ -2647,10 +2648,11 @@ impl Render for ImagesPanel {
             Some(PendingDelete::BackgroundSlot {
                 name,
                 applied,
+                builtin,
                 camera,
                 ..
             }) => {
-                let (title, desc) = remove_background_confirm_copy(*applied, name);
+                let (title, desc) = remove_background_confirm_copy(*applied, *builtin, name);
                 (
                     title,
                     Some(replace_with_camera_line(desc.to_string(), *camera)),
