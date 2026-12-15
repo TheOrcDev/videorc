@@ -39027,6 +39027,7 @@ mod tests {
                 },
                 target_fps: 30,
                 source: crate::protocol::PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -39105,6 +39106,7 @@ mod tests {
                 },
                 target_fps: 30,
                 source: crate::protocol::PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -39539,6 +39541,7 @@ mod tests {
                 },
                 target_fps: 60,
                 source: crate::protocol::PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await

@@ -3349,6 +3349,14 @@ export interface PreviewSurfaceCreateParams {
   bounds: PreviewSurfaceBounds
   targetFps?: number
   source?: PreviewSurfaceSource
+  /** #3114: what the client draws the Preview on itself; the Electron app sends none. */
+  clientSurface?: PreviewClientSurface
+}
+
+/** #3114: a client-drawn Preview's identity (the GPUI app's CPU route). */
+export interface PreviewClientSurface {
+  transport: PreviewTransport
+  backing: PreviewSurfaceBacking
 }
 
 export interface PreviewSurfaceBoundsParams {

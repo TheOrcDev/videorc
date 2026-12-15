@@ -205,6 +205,7 @@ async fn the_typed_client_round_trips_ready_health_and_status_events() {
             },
             target_fps: 30,
             source: PreviewSurfaceSource::Synthetic,
+            client_surface: None,
         })
         .await
         .expect("preview.surface.create");

@@ -15,10 +15,10 @@ use crate::native_preview_host::{
 };
 use crate::protocol::{
     CompositorSceneSourceKind, CompositorSceneSourceStatus, CompositorState, DiagnosticBottleneck,
-    MainOwnedPreviewSurfaceBounds, MainOwnedPreviewSurfaceBoundsParams, PreviewSurfaceBacking,
-    PreviewSurfaceBoundsParams, PreviewSurfaceCreateParams, PreviewSurfacePresentParams,
-    PreviewSurfaceSource, PreviewSurfaceState, PreviewSurfaceStatus, PreviewTransport, Scene,
-    SceneOutputKind, SceneSourceKind,
+    MainOwnedPreviewSurfaceBounds, MainOwnedPreviewSurfaceBoundsParams, PreviewClientSurface,
+    PreviewSurfaceBacking, PreviewSurfaceBoundsParams, PreviewSurfaceCreateParams,
+    PreviewSurfacePresentParams, PreviewSurfaceSource, PreviewSurfaceState, PreviewSurfaceStatus,
+    PreviewTransport, Scene, SceneOutputKind, SceneSourceKind,
 };
 use crate::state::AppState;
 #[cfg(target_os = "windows")]
@@ -63,6 +63,9 @@ pub struct PreviewSurfaceRuntime {
     pub(crate) main_owned_bounds: Option<MainOwnedPreviewSurfaceBounds>,
     pub(crate) main_owned_host_bounds: Option<NativePreviewHostBounds>,
     pub(crate) main_owned_generation: Option<u64>,
+    /// #3114: what the client draws the Preview on itself, from the latest
+    /// `preview.surface.create`. `None`: the Electron proof surface.
+    client_surface: Option<PreviewClientSurface>,
 }
 
 impl PreviewSurfaceRuntime {
@@ -479,6 +482,7 @@ pub fn initial_preview_surface_state() -> PreviewSurfaceRuntime {
         main_owned_bounds: None,
         main_owned_host_bounds: None,
         main_owned_generation: None,
+        client_surface: None,
     }
 }
 
@@ -542,12 +546,13 @@ fn apply_validated_main_owned_preview_surface_bounds(
                     presenter.source_live = false;
                     presenter.first_present_succeeded = false;
                     presenter.fallback_reason = Some(reason.to_string());
-                    slot.status.transport = PreviewTransport::ElectronProofSurface;
-                    slot.status.backing = PreviewSurfaceBacking::ElectronBrowserWindow;
+                    let client = slot.client_surface;
+                    (slot.status.transport, slot.status.backing) = client_drawn_identity(client);
                     slot.status.frame_polling_suppressed = false;
                     slot.status.source_pixels_present = false;
                     slot.status.message = Some(format!(
-                        "Windows native preview presenter stopped; Electron proof fallback is active: {reason}."
+                        "Windows native preview presenter stopped; {} fallback is active: {reason}.",
+                        client_drawn_name(client)
                     ));
                 }
             }
@@ -659,10 +664,12 @@ async fn create_preview_surface_with_reconcile_hook(
     let capture_active = capture_owns_compositor(&state);
     let bounds = params.bounds;
     let source = params.source;
+    let client_surface = accepted_client_surface(params.client_surface);
     let reused = {
         let _lifecycle = acquire_preview_surface_lifecycle(&state).await?;
         let mut slot = state.preview_surface.lock().await;
         slot.lifecycle_revision = slot.lifecycle_revision.saturating_add(1);
+        slot.client_surface = client_surface;
         let reused = slot.status.state == PreviewSurfaceState::Live
             && (capture_active || slot.status.target_fps == target_fps);
         let next = if reused {
@@ -706,13 +713,18 @@ async fn create_preview_surface_with_reconcile_hook(
             }
 
             let now = Utc::now().to_rfc3339();
-            let message =
-                proof_surface_running_message(&source, capture_active, cfg!(target_os = "linux"));
+            let message = proof_surface_running_message(
+                &source,
+                capture_active,
+                cfg!(target_os = "linux"),
+                client_surface,
+            );
+            let (transport, backing) = client_drawn_identity(client_surface);
             let mut next = PreviewSurfaceStatus {
                 state: PreviewSurfaceState::Live,
                 source,
-                transport: PreviewTransport::ElectronProofSurface,
-                backing: PreviewSurfaceBacking::ElectronBrowserWindow,
+                transport,
+                backing,
                 target_fps,
                 width: surface_render_dimension(bounds.width, bounds.scale_factor),
                 height: surface_render_dimension(bounds.height, bounds.scale_factor),
@@ -1191,12 +1203,12 @@ pub async fn update_windows_d3d11_presenter_status(
             next.message =
                 Some("Backend D3D11 DirectComposition preview is presenting.".to_string());
         } else {
-            next.transport = PreviewTransport::ElectronProofSurface;
-            next.backing = PreviewSurfaceBacking::ElectronBrowserWindow;
+            (next.transport, next.backing) = client_drawn_identity(slot.client_surface);
             next.frame_polling_suppressed = false;
             next.source_pixels_present = false;
             next.message = Some(format!(
-                "Windows native preview is using the Electron proof fallback: {}.",
+                "Windows native preview is using the {} fallback: {}.",
+                client_drawn_name(slot.client_surface),
                 presenter
                     .diagnostics
                     .fallback_reason
@@ -1303,12 +1315,12 @@ pub async fn teardown_windows_d3d11_presenter_status(
         diagnostics.source_live = false;
         diagnostics.first_present_succeeded = false;
         diagnostics.fallback_reason = Some(fallback_reason.clone());
-        next.transport = PreviewTransport::ElectronProofSurface;
-        next.backing = PreviewSurfaceBacking::ElectronBrowserWindow;
+        (next.transport, next.backing) = client_drawn_identity(slot.client_surface);
         next.frame_polling_suppressed = false;
         next.source_pixels_present = false;
         next.message = Some(format!(
-            "Windows native preview presenter stopped; Electron proof fallback is active: {fallback_reason}."
+            "Windows native preview presenter stopped; {} fallback is active: {fallback_reason}.",
+            client_drawn_name(slot.client_surface)
         ));
         next.updated_at = Utc::now().to_rfc3339();
         slot.status = next.clone();
@@ -2027,6 +2039,7 @@ async fn sync_preview_surface_source_from_compositor(state: &AppState) {
                 &slot.status.source,
                 false,
                 cfg!(target_os = "linux"),
+                slot.client_surface,
             ));
         }
         slot.status.clone()
@@ -2203,7 +2216,46 @@ fn surface_render_dimension(value: f64, scale_factor: f64) -> u32 {
     surface_dimension(value * scale)
 }
 
-/// The message a fresh Electron proof surface carries. On Linux the proof
+/// #3114: only a client-drawn identity is taken from `preview.surface.create`;
+/// a native or backend-presented surface is claimed by what it presents.
+fn accepted_client_surface(client: Option<PreviewClientSurface>) -> Option<PreviewClientSurface> {
+    client.filter(|client| {
+        client.transport == PreviewTransport::CpuSharedMemory
+            && matches!(
+                client.backing,
+                PreviewSurfaceBacking::GpuiImage
+                    | PreviewSurfaceBacking::WlShmSubsurface
+                    | PreviewSurfaceBacking::X11ShmChildWindow
+            )
+    })
+}
+
+/// #3114: the transport and backing of the Preview the client draws itself:
+/// the GPUI app's CPU route, or the Electron proof surface when the client
+/// named none.
+fn client_drawn_identity(
+    client: Option<PreviewClientSurface>,
+) -> (PreviewTransport, PreviewSurfaceBacking) {
+    client.map_or(
+        (
+            PreviewTransport::ElectronProofSurface,
+            PreviewSurfaceBacking::ElectronBrowserWindow,
+        ),
+        |client| (client.transport, client.backing),
+    )
+}
+
+/// #3114: what status copy calls the client-drawn Preview.
+fn client_drawn_name(client: Option<PreviewClientSurface>) -> &'static str {
+    if client.is_some() {
+        "app-drawn CPU preview"
+    } else {
+        "Electron proof"
+    }
+}
+
+/// The message a fresh client-drawn surface carries: the Electron proof
+/// surface, or (#3114) the GPUI app's CPU preview. On Linux the proof
 /// surface IS the preview (port plan L5, Plan 0007): CPU composition shown
 /// through the BMP proof transport, never a native surface, so the copy
 /// names that path instead of reading like a fallback.
@@ -2211,17 +2263,28 @@ fn proof_surface_running_message(
     source: &PreviewSurfaceSource,
     capture_active: bool,
     linux: bool,
+    client: Option<PreviewClientSurface>,
 ) -> String {
-    if capture_active {
-        return "Native preview surface attached while recording; compositor ownership stays with the recording."
-            .to_string();
-    }
     let kind = match source {
         PreviewSurfaceSource::Camera => "camera",
         PreviewSurfaceSource::Screen => "screen",
         PreviewSurfaceSource::Window => "window",
         PreviewSurfaceSource::Synthetic => "synthetic",
     };
+    if client.is_some() {
+        let doing = if capture_active {
+            "attached while recording; compositor ownership stays with the recording"
+        } else {
+            "running"
+        };
+        return format!(
+            "App-drawn CPU {kind} preview {doing} (shared-memory frames, not a native surface)."
+        );
+    }
+    if capture_active {
+        return "Native preview surface attached while recording; compositor ownership stays with the recording."
+            .to_string();
+    }
     if linux {
         return format!(
             "Linux CPU preview: Electron proof {kind} preview surface running (CPU composition, not a native surface)."
@@ -2386,6 +2449,7 @@ mod tests {
                     bounds: bounds(640.0, 360.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
                 },
             )
             .await
@@ -2443,6 +2507,7 @@ mod tests {
                     bounds: bounds(width, height),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
                 },
             )
         };
@@ -2525,6 +2590,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2576,6 +2642,96 @@ mod tests {
             .expect("preview surface lifecycle available");
     }
 
+    /// #3114: the GPUI app draws its own Preview from the CPU ring, so the
+    /// surface it creates is named for that from the first status on, and a
+    /// client never claims a native surface at create.
+    #[tokio::test]
+    async fn create_surface_names_the_clients_own_preview() {
+        let gpui = PreviewClientSurface {
+            transport: PreviewTransport::CpuSharedMemory,
+            backing: PreviewSurfaceBacking::GpuiImage,
+        };
+        let state = test_state();
+        let status = create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(800.0, 450.0),
+                target_fps: 30,
+                source: PreviewSurfaceSource::Screen,
+                client_surface: Some(gpui),
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+
+        assert_eq!(status.state, PreviewSurfaceState::Live);
+        assert_eq!(status.transport, PreviewTransport::CpuSharedMemory);
+        assert_eq!(status.backing, PreviewSurfaceBacking::GpuiImage);
+        let message = status.message.unwrap_or_default();
+        assert!(
+            message.starts_with("App-drawn CPU screen preview running"),
+            "{message}"
+        );
+        assert!(!message.contains("Electron"), "{message}");
+
+        // A native identity is claimed by presenting, never at create.
+        for claimed in [
+            PreviewClientSurface {
+                transport: PreviewTransport::NativeSurface,
+                backing: PreviewSurfaceBacking::CaMetalLayer,
+            },
+            PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::DirectcompositionSwapChain,
+            },
+        ] {
+            assert_eq!(accepted_client_surface(Some(claimed)), None);
+        }
+        assert_eq!(accepted_client_surface(Some(gpui)), Some(gpui));
+    }
+
+    /// #3114: when the backend D3D11 presenter stops, the GPUI app's own
+    /// Preview is what shows again; the status says so, not "Electron proof".
+    #[tokio::test]
+    async fn d3d11_presenter_teardown_falls_back_to_the_clients_own_preview() {
+        let state = test_state();
+        {
+            let mut surface = state.preview_surface.lock().await;
+            surface.status.state = PreviewSurfaceState::Live;
+            surface.main_owned_generation = Some(41);
+            surface.d3d11_presenter_configuration = Some((31, 41));
+            surface.client_surface = Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            });
+            surface.status.windows_d3d11_presenter =
+                Some(crate::protocol::WindowsD3d11PresenterDiagnostics {
+                    media_generation: 31,
+                    preview_generation: Some(41),
+                    source_live: true,
+                    first_present_succeeded: true,
+                    ..Default::default()
+                });
+        }
+
+        let status =
+            teardown_windows_d3d11_presenter_status(&state, 31, 41, "exact-generation-stopped")
+                .await
+                .expect("the exact current presenter may be torn down");
+
+        assert_eq!(status.transport, PreviewTransport::CpuSharedMemory);
+        assert_eq!(status.backing, PreviewSurfaceBacking::GpuiImage);
+        assert_eq!(
+            status.message.as_deref(),
+            Some(
+                "Windows native preview presenter stopped; app-drawn CPU preview fallback is active: exact-generation-stopped."
+            )
+        );
+    }
+
     #[tokio::test]
     async fn create_surface_starts_synthetic_native_status() {
         let state = test_state();
@@ -2585,6 +2741,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2631,6 +2788,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2672,6 +2830,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Screen,
+                client_surface: None,
             },
         )
         .await
@@ -2755,6 +2914,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2844,6 +3004,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2898,6 +3059,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -2911,6 +3073,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 30,
                 source: PreviewSurfaceSource::Screen,
+                client_surface: None,
             },
         )
         .await
@@ -2955,6 +3118,7 @@ mod tests {
                         bounds: bounds(800.0, 450.0),
                         target_fps: 60,
                         source: PreviewSurfaceSource::Synthetic,
+                        client_surface: None,
                     },
                 )
                 .await
@@ -3007,6 +3171,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3053,6 +3218,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3123,6 +3289,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3157,6 +3324,7 @@ mod tests {
                     bounds: bounds(800.0, 450.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Screen,
+                    client_surface: None,
                 },
             ),
         )
@@ -3201,6 +3369,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3238,6 +3407,7 @@ mod tests {
                     bounds: bounds(800.0, 450.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Screen,
+                    client_surface: None,
                 },
             ),
         )
@@ -3287,6 +3457,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3320,6 +3491,7 @@ mod tests {
                     bounds: bounds(800.0, 450.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Screen,
+                    client_surface: None,
                 },
             ),
         )
@@ -3368,6 +3540,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3453,6 +3626,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3544,6 +3718,7 @@ mod tests {
                     bounds: bounds(640.0, 360.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
                 },
                 move |point| {
                     let PreviewCompositorReconcilePoint::AfterStartBeforeAdopt { run_id, .. } =
@@ -3621,6 +3796,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3701,6 +3877,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3772,6 +3949,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3805,6 +3983,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3856,6 +4035,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3906,6 +4086,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -3962,6 +4143,7 @@ mod tests {
                 bounds: bounds(640.0, 360.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4258,6 +4440,7 @@ mod tests {
                 bounds: bounds(960.0, 540.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4340,6 +4523,7 @@ mod tests {
                 bounds: bounds(160.0, 90.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4400,6 +4584,7 @@ mod tests {
                 bounds: bounds(160.0, 90.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4486,6 +4671,7 @@ mod tests {
                 bounds: bounds(160.0, 90.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4623,6 +4809,7 @@ mod tests {
                 bounds: bounds(160.0, 90.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4666,6 +4853,7 @@ mod tests {
                 bounds: bounds(160.0, 90.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4797,6 +4985,7 @@ mod tests {
                 bounds: bounds(960.0, 540.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4833,6 +5022,7 @@ mod tests {
                     bounds: bounds(800.0, 450.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
                 },
             )
             .await
@@ -4864,6 +5054,7 @@ mod tests {
                     bounds: bounds(800.0, 450.0),
                     target_fps: 60,
                     source: PreviewSurfaceSource::Synthetic,
+                    client_surface: None,
                 },
             )
             .await
@@ -4929,6 +5120,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -4982,6 +5174,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5072,6 +5265,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5121,6 +5315,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5175,6 +5370,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5242,6 +5438,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5325,6 +5522,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5422,6 +5620,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5560,6 +5759,7 @@ mod tests {
                 bounds: bounds(800.0, 450.0),
                 target_fps: 60,
                 source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
             },
         )
         .await
@@ -5636,20 +5836,20 @@ mod tests {
             PreviewSurfaceSource::Window,
             PreviewSurfaceSource::Synthetic,
         ] {
-            let linux = proof_surface_running_message(&source, false, true);
+            let linux = proof_surface_running_message(&source, false, true, None);
             assert!(linux.starts_with("Linux CPU preview"), "{linux}");
             assert!(linux.contains("not a native surface"), "{linux}");
             assert!(!linux.to_lowercase().contains("cametal"), "{linux}");
-            let other = proof_surface_running_message(&source, false, false);
+            let other = proof_surface_running_message(&source, false, false, None);
             assert!(other.contains("Electron proof"), "{other}");
             assert!(!other.starts_with("Linux"), "{other}");
         }
         assert_eq!(
-            proof_surface_running_message(&PreviewSurfaceSource::Screen, false, false),
+            proof_surface_running_message(&PreviewSurfaceSource::Screen, false, false, None),
             "Electron proof screen preview surface running."
         );
         assert!(
-            proof_surface_running_message(&PreviewSurfaceSource::Screen, true, true)
+            proof_surface_running_message(&PreviewSurfaceSource::Screen, true, true, None)
                 .contains("while recording")
         );
     }
