@@ -707,15 +707,31 @@ impl RingLightController {
 
     /// One press of the toggle (the button, ⌘K, the shortcut).
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.read_screens_before_turning_on(cx);
         if self.core.toggle(Instant::now()) {
             self.changed(cx);
         }
     }
 
     pub fn set_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.read_screens_before_turning_on(cx);
+        }
         if self.core.set_on(on, Instant::now()) {
             self.changed(cx);
         }
+    }
+
+    /// Windows has no display observer yet (plan 263 R8): the screens are
+    /// read again each time the light is turned on, so a monitor plugged in
+    /// since is lit and listed. macOS and Linux follow their displays.
+    fn read_screens_before_turning_on(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        if !self.core.state().is_on() {
+            self.screens_changed(cx);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = cx;
     }
 
     /// The main window closed: off, with its fade.

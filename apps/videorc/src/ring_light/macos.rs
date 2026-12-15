@@ -268,13 +268,15 @@ impl Recede {
                     1.0,
                 ])));
                 if !self.masked {
-                    self.light.setMask(Some(&self.mask));
+                    // SAFETY: a mask layer this light owns and keeps alive.
+                    unsafe { self.light.setMask(Some(&self.mask)) };
                     self.masked = true;
                 }
             }
             _ => {
                 if self.masked {
-                    self.light.setMask(None);
+                    // SAFETY: clears the mask this light set.
+                    unsafe { self.light.setMask(None) };
                     self.masked = false;
                 }
             }
@@ -286,7 +288,8 @@ impl Recede {
         if self.masked {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            self.light.setMask(None);
+            // SAFETY: clears the mask this light set.
+            unsafe { self.light.setMask(None) };
             CATransaction::commit();
             self.masked = false;
         }

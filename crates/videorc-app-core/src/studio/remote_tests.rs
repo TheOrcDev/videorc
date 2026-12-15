@@ -166,13 +166,14 @@ fn the_apps_extras_reach_the_surface() {
             name: "Studio Display".to_string(),
         }],
         screen_moves: ScreenMoves::Wayland,
+        ring_light: true,
     };
     let surface = wire(&surface_of(&ready_snapshot(), &extras));
     assert_eq!(surface["state"]["screenHidden"], json!(true));
     assert_eq!(surface["state"]["activeTakeoverId"], json!("t1"));
     assert_eq!(surface["state"]["buddyLive"], json!(true));
-    // Plan 263 R7: off until the app says the ring light is on.
-    assert_eq!(surface["state"]["ringLight"], json!(false));
+    // Plan 263 R7: the app's fact, one boolean.
+    assert_eq!(surface["state"]["ringLight"], json!(true));
     assert_eq!(
         surface["state"]["streamManager"],
         json!({"screenId": "2", "visible": true, "hiddenFromStream": true})

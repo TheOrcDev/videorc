@@ -61,7 +61,7 @@ fn from_wide(buffer: &[u16]) -> String {
 }
 
 /// One monitor, in physical pixels.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct WinScreen {
     info: ScreenInfo,
     rect: RECT,
