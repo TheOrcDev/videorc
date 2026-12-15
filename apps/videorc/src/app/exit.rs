@@ -161,6 +161,19 @@ impl ExitGuard {
         let _ = main.update(cx, |_, window, _| window.remove_window());
     }
 
+    /// Debug smokes (`main-window-close`, plan 263): the main window goes
+    /// the way its close button takes it, without the live question (a
+    /// smoke never runs live here). A smoke-launched app may have no active
+    /// window, so Close Window from the menu can't stand in for this.
+    #[cfg(debug_assertions)]
+    pub fn smoke_close_main(cx: &mut App) -> bool {
+        let Some(main) = Self::main_window(cx) else {
+            return false;
+        };
+        Self::close_main(main, cx);
+        true
+    }
+
     /// Electron's `watchdogLive`: the session streams, or this computer's
     /// cloud room is on air (a talk show has no local session).
     pub fn livestream_on_air(cx: &App) -> bool {

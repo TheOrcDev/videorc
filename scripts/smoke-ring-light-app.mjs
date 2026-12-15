@@ -18,10 +18,15 @@
 // - R2: closing the main window (Window → Close Window) takes the light off
 //   and the panel away.
 //
+// Optional: VIDEORC_SMOKE_PROFILE_DIR runs on a seeded profile (devices
+// Off) and VIDEORC_SMOKE_DEVGUARD names a device guard binary that takes the
+// app's process group and prints BREACH when a camera or microphone turns on.
+//
 // macOS only (the panel is macOS's; Linux's lands with R6).
 
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { appendFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -40,6 +45,10 @@ async function main() {
     process.env.VIDEORC_SMOKE_OUTPUT_DIR ?? join(tmpdir(), `videorc-ring-light-${Date.now()}`)
   )
   mkdirSync(outputDirectory, { recursive: true })
+  // VIDEORC_SMOKE_PROFILE_DIR: a seeded profile (devices Off) to run on.
+  const profile = process.env.VIDEORC_SMOKE_PROFILE_DIR
+    ? resolve(process.env.VIDEORC_SMOKE_PROFILE_DIR)
+    : join(outputDirectory, 'profile')
   const app = await launchDevApp({
     timeoutMs: 120000,
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
@@ -48,10 +57,34 @@ async function main() {
       VIDEORC_SMOKE_COMMAND_SERVER: '1',
       VIDEORC_SMOKE_STATE_DIR: outputDirectory,
       VIDEORC_SMOKE_OUTPUT_DIR: outputDirectory,
-      VIDEORC_USER_DATA_DIR: join(outputDirectory, 'profile')
+      // A seeded profile (devices Off) when the run names one.
+      VIDEORC_USER_DATA_DIR: profile,
+      VIDEORC_APP_DATA_DIR: profile
       // Never VIDEORC_RING_LIGHT_VISIBLE here: unattended runs light nothing.
     }
   })
+  // An OS-level device guard on the app's process group when the run names
+  // one: any camera or microphone turning on fails the run.
+  let guard = null
+  const breaches = []
+  if (process.env.VIDEORC_SMOKE_DEVGUARD) {
+    const pgid = Number(
+      execFileSync('ps', ['-o', 'pgid=', '-p', String(app.process.pid)], {
+        encoding: 'utf8'
+      }).trim()
+    )
+    guard = spawn(process.env.VIDEORC_SMOKE_DEVGUARD, [String(pgid)], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const record = (data) => {
+      const text = String(data)
+      appendFileSync(join(outputDirectory, 'devguard.log'), text)
+      if (/BREACH/.test(text)) breaches.push(text.trim())
+    }
+    guard.stdout.on('data', record)
+    guard.stderr.on('data', record)
+    console.log(`devguard on pgid ${pgid} (pid ${guard.pid})`)
+  }
   const smoke = app.connections['preview-motion-ready']
   const command = (name, params = {}) =>
     requestSmokeCommand(smoke, name, params, { timeoutMs: 20000 })
@@ -114,15 +147,21 @@ async function main() {
 
     await sleep(1200)
     await command('main-window-focus').catch(() => undefined)
-    await command('app-menu-activate', { path: ['Window', 'Close Window'] })
+    // The real close path (a smoke-launched app may have no active window,
+    // so Close Window from the menu closes nothing).
+    await command('main-window-close')
     await sleep(800)
     const closed = await command('ring-light-state')
     check('closing the main window takes the light off and the panel away', () => {
       assert.equal(closed.state, 'off')
       assert.equal(closed.panel, null)
     })
+    check('no camera or microphone turned on', () => {
+      assert.deepEqual(breaches, [])
+    })
   } finally {
     await app.stop()
+    if (guard && guard.exitCode === null) guard.kill('SIGTERM')
   }
   console.log(`smoke:ring-light: ${passed.length} checks passed`)
 }

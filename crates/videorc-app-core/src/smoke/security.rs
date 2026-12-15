@@ -475,6 +475,11 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // launch env asks; these never change that. Never packaged.
     "ring-light-set",
     "ring-light-state",
+    // Plan 263: the main window closed as its close button closes it (a
+    // smoke-launched app may have no active window for Close Window).
+    // Debug builds only; never packaged.
+    #[cfg(debug_assertions)]
+    "main-window-close",
     // S3.0b: the UI driver, what Electron's smokes do with `eval-js` and the
     // DOM: read a window's accessibility tree, find an element by its
     // accessible name, role or element id, click it, type and press keys into

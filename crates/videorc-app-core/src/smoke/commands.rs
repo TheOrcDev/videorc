@@ -207,6 +207,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "inspect-native-preview-live-background",
     "inspect-native-preview-runtime",
     "inspect-preview-stage-badges",
+    #[cfg(debug_assertions)]
+    "main-window-close",
     "main-window-focus",
     "main-window-id",
     "main-window-set-bounds",
