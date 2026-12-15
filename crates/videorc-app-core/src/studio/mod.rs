@@ -1985,7 +1985,7 @@ impl<B: StudioBackend> Studio<B> {
                 if self.handle_agent_event(&event, &payload) {
                     return;
                 }
-                if self.handle_performance_event(&event, &payload)
+                if self.handle_performance_event(&event, &payload).await
                     || self.handle_live_chat_event(&event, &payload)
                     || self.handle_moderation_event(&event, &payload)
                     || self.handle_chat_commands_event(&event, &payload)
@@ -3559,6 +3559,30 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         self.flush_settings().await
+    }
+
+    /// `applyVideoPreset` / `patchVideo`: the streamer (or an agent acting
+    /// for them) picked this output. It is marked chosen first
+    /// (`markOutputChosenByUser`), so no later performance check moves it,
+    /// then set in the layout's orientation.
+    pub async fn choose_output_video(&self, video: Value) -> Result<(), RpcError> {
+        // Storage refused: the check then only ever suggests (Electron's
+        // `catch` in `markOutputChosenByUser`).
+        let _ = self.stage_settings(&[families::mark_output_chosen_by_user()]);
+        self.update_capture_config(move |config| {
+            let vertical = config
+                .pointer("/layout/layoutPreset")
+                .and_then(Value::as_str)
+                .is_some_and(capture_config::layout_preset_is_vertical);
+            capture_config::set_path(
+                config,
+                &["video"],
+                Some(capture_config::coerce_video_to_orientation(
+                    &video, vertical,
+                )),
+            );
+        })
+        .await
     }
 
     /// [`Self::update_capture_config`]'s half under the lock: the config as

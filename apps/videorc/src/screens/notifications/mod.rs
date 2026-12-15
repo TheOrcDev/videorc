@@ -66,6 +66,7 @@ fn hub_reads(event: &str) -> bool {
             | "replay.state"
             | sources::app::AGENTS_ACTIVITY_EVENT
             | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
+            | videorc_app_core::studio::performance_check::COMPLETED_EVENT
     )
 }
 
@@ -95,6 +96,9 @@ pub struct Hub {
     clean_cut_announced: Vec<String>,
     /// "Videorc Cloud is on" showed in this run (`cloudAnnounceShownRef`).
     cloud_announced: bool,
+    /// The lighter output the "too heavy" entry's button applies, while
+    /// the entry is there (`publishOutputTooHeavy`'s `apply`).
+    too_heavy_preset: Option<videorc_app_core::protocol::VideoPreset>,
 }
 
 impl Hub {
@@ -166,6 +170,7 @@ impl Hub {
             clean_cut_reviews: HashMap::new(),
             clean_cut_announced: Vec::new(),
             cloud_announced: false,
+            too_heavy_preset: None,
         };
         this.backend(initial_backend);
         this.refresh();
@@ -458,6 +463,7 @@ impl Hub {
     fn can_run(&self, key: &str, id: &str) -> bool {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
             || (id == "reveal" && self.clip_paths.contains_key(key))
+            || (self.too_heavy_press(key, id) && self.too_heavy_preset.is_some())
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
     }
@@ -502,6 +508,7 @@ impl Hub {
                     cx.reveal_path(std::path::Path::new(path));
                 }
             }
+            _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key),
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),
@@ -540,6 +547,55 @@ impl Hub {
         }
         self.flush(cx);
         Some(kind)
+    }
+    /// The "too heavy" entry's "Use …" (`AppPress::UseLighterPreset`).
+    fn too_heavy_press(&self, key: &str, id: &str) -> bool {
+        sources::app::app_press(key, id) == Some(sources::app::AppPress::UseLighterPreset)
+    }
+    /// `publishOutputTooHeavy`'s `run`: the lighter output is chosen
+    /// (`applyVideoPreset`), and nothing is left to say.
+    fn use_lighter_preset(&mut self, key: &str) {
+        let Some(preset) = self.too_heavy_preset.take() else {
+            return;
+        };
+        let video = serde_json::to_value(&preset).ok().and_then(|name| {
+            name.as_str()
+                .and_then(videorc_app_core::studio::capture_config::video_preset)
+        });
+        if let Some(video) = video {
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                let _ = studio.choose_output_video(video).await;
+            });
+        }
+        self.store.clear(key, now());
+    }
+    /// `performanceCheckTooHeavyToast` on `performance.check.completed`:
+    /// said once per finished check, for a chosen output this computer
+    /// measurably cannot hold.
+    pub(super) fn output_too_heavy(&mut self, payload: serde_json::Value) {
+        use videorc_app_core::studio::performance_check::too_heavy_notice;
+        let Ok(state) =
+            serde_json::from_value::<videorc_app_core::protocol::PerformanceCheckState>(payload)
+        else {
+            return;
+        };
+        let Some(result) = state.result.as_ref().filter(|_| !state.running) else {
+            return;
+        };
+        let chosen = self.studio.snapshot().settings.capture.video;
+        let Some(notice) = too_heavy_notice(&chosen, result) else {
+            return;
+        };
+        self.too_heavy_preset = Some(notice.preset);
+        self.store.publish(
+            sources::app::output_too_heavy(
+                &notice.title,
+                &notice.description,
+                &notice.action_label,
+            ),
+            now(),
+        );
     }
     fn perform(&mut self, action: NoticeAction, key: Option<String>, cx: &mut Context<Self>) {
         match action {

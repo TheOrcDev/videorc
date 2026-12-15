@@ -11,6 +11,11 @@
 //!   its scene, then `performance.check.run` goes out with the ceiling. The
 //!   hold ends when the check completes or the request fails.
 //! - **The line** under the preset select: [`performance_line`].
+//! - **Following the measurement** (issue #3115, `commitPerformanceCheck`):
+//!   an install that never picked an output and is still on a shipped
+//!   default moves to [`auto_apply_preset`]; anyone who chose one gets
+//!   [`too_heavy_notice`] once per finished check, and the suggestion in
+//!   Recording → Output.
 
 use std::time::{Duration, Instant};
 
@@ -21,9 +26,11 @@ use videorc_protocol::{
     VideoPreset, VideoSettings,
 };
 
+use super::capture_config;
+use super::families;
 use super::inspector::format_video_quality;
 use super::session::session_is_replay_only;
-use super::{Studio, StudioBackend};
+use super::{Studio, StudioBackend, keys};
 
 pub const GET_METHOD: &str = "performance.check.get";
 pub const RUN_METHOD: &str = "performance.check.run";
@@ -33,6 +40,22 @@ pub const COMPLETED_EVENT: &str = "performance.check.completed";
 /// How long the ring's stop may take before the check runs anyway.
 const RING_STOP_WAIT: Duration = Duration::from_secs(5);
 const MAX_CEILING_PIXELS: u64 = 3840 * 2160;
+/// `AUTO_APPLY_CEILING`: the pre-check default. An automatic apply never
+/// goes above it: a machine that can hold 4K is told so, not silently moved
+/// to 30 Mbps files.
+const AUTO_APPLY_CEILING: &str = "tutorial-1440p30";
+/// `LADDER_PRESETS`: top-down, as the backend's ladder (`full_ladder`).
+const LADDER_PRESETS: [&str; 6] = [
+    "record-4k30",
+    "tutorial-1440p30",
+    "stream-safe-1080p60",
+    "tutorial-1080p30",
+    "tutorial-720p30",
+    "tutorial-540p30",
+];
+/// `isShippedDefaultOutput`'s two defaults: 1440p30 before the check
+/// existed, 1080p30 since.
+const SHIPPED_DEFAULT_OUTPUTS: [&str; 2] = ["tutorial-1440p30", "tutorial-1080p30"];
 
 /// What the Output page reads.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -123,6 +146,104 @@ pub fn first_run_starts(
     state: Option<&PerformanceCheckState>,
 ) -> bool {
     first_run && !session_active && should_run(state)
+}
+
+/// `videoPresets[name]`, typed.
+fn preset_video(name: &str) -> Option<VideoSettings> {
+    serde_json::from_value(capture_config::video_preset(name)?).ok()
+}
+
+/// `autoApplyPreset`: the preset an untouched install is moved to, or `None`
+/// to leave it. Below the floor that is the recommendation (the floor, even
+/// unverified); otherwise the best verified 30 fps ladder rung at or under
+/// [`AUTO_APPLY_CEILING`].
+pub fn auto_apply_preset(result: &PerformanceCheckResult) -> Option<VideoPreset> {
+    if is_untrusted(result) {
+        return None;
+    }
+    if result.below_floor {
+        return Some(result.recommended.preset.clone());
+    }
+    let ceiling = preset_video(AUTO_APPLY_CEILING)?;
+    LADDER_PRESETS
+        .iter()
+        .filter_map(|name| preset_video(name))
+        .find(|video| {
+            video.fps <= 30
+                && dominates(&ceiling, video)
+                && output_verdict(video, Some(result)) == OutputVerdict::Verified
+        })
+        .map(|video| video.preset)
+}
+
+/// `isShippedDefaultOutput`: only an output nobody picked may be moved.
+/// Installs older than the "chosen by user" flag are judged by value: still
+/// on a shipped default means never chosen.
+pub fn is_shipped_default_output(video: &VideoSettings) -> bool {
+    SHIPPED_DEFAULT_OUTPUTS
+        .iter()
+        .filter_map(|name| preset_video(name))
+        .any(|shipped| {
+            pixels(video.width, video.height) == pixels(shipped.width, shipped.height)
+                && video.fps == shipped.fps
+                && video.bitrate_kbps == shipped.bitrate_kbps
+        })
+}
+
+/// The output a capture config moves to when the check says `preset`
+/// (`commitPerformanceCheck`'s `setCaptureConfig`): `videoPresets[preset]`
+/// in the layout's orientation. `None` when the config's output is not a
+/// shipped default, or already has that size and rate.
+pub fn followed_output(config: &Value, preset: &VideoPreset) -> Option<Value> {
+    let current: VideoSettings = serde_json::from_value(config.get("video")?.clone()).ok()?;
+    if !is_shipped_default_output(&current) {
+        return None;
+    }
+    let name = serde_json::to_value(preset).ok()?;
+    let vertical = config
+        .pointer("/layout/layoutPreset")
+        .and_then(Value::as_str)
+        .is_some_and(capture_config::layout_preset_is_vertical);
+    let next = capture_config::coerce_video_to_orientation(
+        &capture_config::video_preset(name.as_str()?)?,
+        vertical,
+    );
+    let unchanged = next["width"].as_u64() == Some(u64::from(current.width))
+        && next["height"].as_u64() == Some(u64::from(current.height))
+        && next["fps"].as_u64() == Some(u64::from(current.fps));
+    (!unchanged).then_some(next)
+}
+
+/// `performanceCheckTooHeavyToast`'s words: a finished check found the
+/// chosen output heavier than what held, and the lighter preset is one press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooHeavyNotice {
+    pub title: String,
+    pub description: String,
+    pub action_label: String,
+    pub preset: VideoPreset,
+}
+
+/// `performanceCheckTooHeavyToast`: `None` below the floor (the floor is
+/// recommended even when it failed; never claim it held), for a shipped
+/// default (the check moves those itself) and for anything not too heavy.
+pub fn too_heavy_notice(
+    chosen: &VideoSettings,
+    result: &PerformanceCheckResult,
+) -> Option<TooHeavyNotice> {
+    if result.below_floor
+        || is_shipped_default_output(chosen)
+        || output_verdict(chosen, Some(result)) != OutputVerdict::TooHeavy
+    {
+        return None;
+    }
+    let recommended = label(&result.recommended);
+    Some(TooHeavyNotice {
+        title: format!("{} is too heavy for this computer", label(chosen)),
+        description: format!("Recordings will stutter. {recommended} held steady."),
+        action_label: format!("Use {recommended}"),
+        preset: result.recommended.preset.clone(),
+    })
 }
 
 /// `performanceCheckCeiling`: the largest output worth testing, the
@@ -326,10 +447,50 @@ impl<B: StudioBackend> Studio<B> {
             inner.performance.state = Some(state);
         }
         self.publish();
+        self.follow_performance_check().await;
+    }
+
+    /// `commitPerformanceCheck`'s second half: an install that never picked
+    /// an output and still sits on a shipped default follows the
+    /// measurement; anyone who chose one only ever gets the suggestion.
+    /// Before the UI settings are in, the output counts as chosen
+    /// ([`families::output_chosen_by_user`]), so nothing moves.
+    async fn follow_performance_check(&self) {
+        let preset = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let Some(state) = inner.performance.state.as_ref() else {
+                return;
+            };
+            if state.running || state.stale || families::output_chosen_by_user(&inner.settings) {
+                return;
+            }
+            let Some(preset) = state.result.as_ref().and_then(auto_apply_preset) else {
+                return;
+            };
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            if followed_output(&inner.capture.config, &preset).is_none() {
+                return;
+            }
+            preset
+        };
+        let applied = self
+            .update_capture_config(|config| {
+                if let Some(video) = followed_output(config, &preset) {
+                    capture_config::set_path(config, &["video"], Some(video));
+                }
+            })
+            .await;
+        if let Err(error) = applied {
+            self.config.logger.warn(format!(
+                "[performance-check] couldn't follow the check's output: {}",
+                error.message
+            ));
+        }
     }
 
     /// The check's two events. True when the event was one of them.
-    pub(super) fn handle_performance_event(&self, event: &str, payload: &Value) -> bool {
+    pub(super) async fn handle_performance_event(&self, event: &str, payload: &Value) -> bool {
         match event {
             PROGRESS_EVENT => {
                 let Ok(progress) = serde_json::from_value(payload.clone()) else {
@@ -349,6 +510,9 @@ impl<B: StudioBackend> Studio<B> {
             _ => return false,
         }
         self.publish();
+        if event == COMPLETED_EVENT {
+            self.follow_performance_check().await;
+        }
         true
     }
 
@@ -608,5 +772,253 @@ mod tests {
             !first_run_starts(true, true, Some(&fresh)),
             "a running take keeps its studio"
         );
+    }
+
+    // --- issue #3115: following the measurement (`performance-check.test.ts`) ---
+
+    /// A result over named presets, as the Electron tests build theirs.
+    fn ladder(
+        rungs: &[(&str, &str)],
+        recommended: &str,
+        below_floor: bool,
+    ) -> PerformanceCheckResult {
+        let rungs: Vec<_> = rungs
+            .iter()
+            .map(|(preset, verdict)| {
+                json!({
+                    "video": capture_config::video_preset(preset).expect("preset"),
+                    "verdict": verdict,
+                    "reasons": if *verdict == "failed" { vec!["encoder-below-realtime"] } else { Vec::new() },
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "capabilityKey": "performance-check-v3:test",
+            "checkedAt": "2026-12-14T00:00:00Z",
+            "appVersion": "0.0.0",
+            "durationMs": 6000,
+            "recommended": capture_config::video_preset(recommended).expect("preset"),
+            "belowFloor": below_floor,
+            "rungs": rungs,
+        }))
+        .expect("result")
+    }
+
+    fn named(preset: &str) -> VideoSettings {
+        preset_video(preset).expect("preset")
+    }
+
+    fn preset_name(preset: &VideoPreset) -> String {
+        serde_json::to_value(preset)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The UHD 600 tester: 1440p30 selected on a 1080p display, only 720p holds.
+    fn weak() -> PerformanceCheckResult {
+        ladder(
+            &[
+                ("tutorial-1440p30", "failed"),
+                ("tutorial-1080p30", "failed"),
+                ("tutorial-720p30", "passed"),
+            ],
+            "tutorial-720p30",
+            false,
+        )
+    }
+
+    fn strong() -> PerformanceCheckResult {
+        ladder(&[("record-4k30", "passed")], "record-4k30", false)
+    }
+
+    #[test]
+    fn the_check_lowers_a_weak_machine_and_never_raises_one_above_the_old_default() {
+        let apply =
+            |result: &PerformanceCheckResult| auto_apply_preset(result).map(|p| preset_name(&p));
+        assert_eq!(apply(&weak()).as_deref(), Some("tutorial-720p30"));
+        assert_eq!(apply(&strong()).as_deref(), Some("tutorial-1440p30"));
+        assert_eq!(
+            apply(&ladder(
+                &[("tutorial-1080p30", "passed")],
+                "tutorial-1080p30",
+                false
+            ))
+            .as_deref(),
+            Some("tutorial-1080p30")
+        );
+        // Nothing passed: the unverified floor.
+        let nothing = ladder(&[("tutorial-720p30", "failed")], "tutorial-720p30", true);
+        assert_eq!(apply(&nothing).as_deref(), Some("tutorial-720p30"));
+        // Plan 090 D1's floor, when only it held.
+        let floor_held = ladder(
+            &[
+                ("tutorial-1080p30", "failed"),
+                ("tutorial-720p30", "failed"),
+                ("tutorial-540p30", "passed"),
+            ],
+            "tutorial-540p30",
+            false,
+        );
+        assert_eq!(apply(&floor_held).as_deref(), Some("tutorial-540p30"));
+        // Linux v1's did-not-start poison is never applied.
+        let poison = result(
+            json!([rung(1280, 720, 30, "failed")]),
+            true,
+            "performance-check-v1:linux",
+        );
+        assert_eq!(auto_apply_preset(&poison), None);
+    }
+
+    #[test]
+    fn only_the_two_shipped_defaults_count_as_never_chosen() {
+        assert!(is_shipped_default_output(&named("tutorial-1440p30")));
+        assert!(is_shipped_default_output(&named("tutorial-1080p30")));
+        assert!(!is_shipped_default_output(&named("record-4k30")));
+        assert!(!is_shipped_default_output(&named("stream-youtube-1080p30")));
+        let mut sixty = named("tutorial-1080p30");
+        sixty.fps = 60;
+        assert!(!is_shipped_default_output(&sixty));
+    }
+
+    #[test]
+    fn the_followed_output_keeps_the_layouts_orientation_and_leaves_a_chosen_one() {
+        let config = |video: &str, layout: &str| {
+            json!({
+                "video": capture_config::video_preset(video).expect("preset"),
+                "layout": { "layoutPreset": layout },
+            })
+        };
+        let preset = auto_apply_preset(&weak()).expect("preset");
+        let landscape = followed_output(&config("tutorial-1080p30", "screen-camera"), &preset)
+            .expect("a shipped default follows");
+        assert_eq!(
+            (landscape["width"].as_u64(), landscape["height"].as_u64()),
+            (Some(1280), Some(720))
+        );
+        let vertical_layout = capture_config::DEFAULT_LAST_VERTICAL_PRESET;
+        let portrait = followed_output(&config("tutorial-1080p30", vertical_layout), &preset)
+            .expect("a shipped default follows");
+        assert_eq!(
+            (portrait["width"].as_u64(), portrait["height"].as_u64()),
+            (Some(720), Some(1280))
+        );
+        assert_eq!(portrait["preset"], json!("custom"));
+        // Chosen by value, or already there: nothing moves.
+        assert_eq!(
+            followed_output(&config("record-4k30", "screen-camera"), &preset),
+            None
+        );
+        let at_1080 = auto_apply_preset(&ladder(
+            &[("tutorial-1080p30", "passed")],
+            "tutorial-1080p30",
+            false,
+        ))
+        .expect("preset");
+        assert_eq!(
+            followed_output(&config("tutorial-1080p30", "screen-camera"), &at_1080),
+            None
+        );
+    }
+
+    #[test]
+    fn a_chosen_output_heavier_than_what_held_is_said_once_with_the_lighter_one() {
+        assert_eq!(
+            too_heavy_notice(&named("record-4k30"), &weak()),
+            Some(TooHeavyNotice {
+                title: "4K · 30 fps is too heavy for this computer".into(),
+                description: "Recordings will stutter. 720p · 30 fps held steady.".into(),
+                action_label: "Use 720p · 30 fps".into(),
+                preset: named("tutorial-720p30").preset,
+            })
+        );
+        // Never claims the floor held when nothing passed.
+        let nothing = ladder(&[("tutorial-720p30", "failed")], "tutorial-720p30", true);
+        assert_eq!(too_heavy_notice(&named("tutorial-720p30"), &nothing), None);
+        assert_eq!(too_heavy_notice(&named("record-4k30"), &nothing), None);
+        // A shipped default is moved, not told; a verified one is fine.
+        assert_eq!(too_heavy_notice(&named("tutorial-1080p30"), &weak()), None);
+        assert_eq!(too_heavy_notice(&named("tutorial-720p30"), &weak()), None);
+    }
+
+    // --- the Studio following a finished check ---
+
+    async fn studio_with(
+        entries: serde_json::Value,
+    ) -> Studio<crate::studio::test_support::Silent> {
+        let studio = Studio::new(
+            std::sync::Arc::new(crate::studio::test_support::Silent),
+            crate::studio::StudioConfig::default(),
+        );
+        let snapshot: videorc_protocol::ui_settings::UiSettingsSnapshot =
+            serde_json::from_value(json!({
+                "revision": 1,
+                "localStorageMigrated": true,
+                "entries": entries,
+            }))
+            .expect("snapshot");
+        studio.lock().settings.hydrate(snapshot);
+        studio.publish();
+        studio
+    }
+
+    fn completed(result: &PerformanceCheckResult, running: bool, stale: bool) -> Value {
+        json!({ "running": running, "stale": stale, "result": result })
+    }
+
+    fn output(studio: &Studio<crate::studio::test_support::Silent>) -> (u32, u32, u32) {
+        let video = studio.snapshot().settings.capture.video;
+        (video.width, video.height, video.fps)
+    }
+
+    #[tokio::test]
+    async fn an_untouched_install_follows_a_finished_check() {
+        let studio = studio_with(json!({})).await;
+        assert_eq!(output(&studio), (1920, 1080, 30), "the shipped default");
+        assert!(
+            studio
+                .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+                .await
+        );
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    #[tokio::test]
+    async fn a_running_or_stale_check_moves_nothing() {
+        let studio = studio_with(json!({})).await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), true, false))
+            .await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, true))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+    }
+
+    #[tokio::test]
+    async fn an_output_the_streamer_chose_is_never_moved() {
+        // Chosen by the flag, still on the shipped default's value.
+        let studio = studio_with({
+            let mut entries = serde_json::Map::new();
+            entries.insert(keys::OUTPUT_CHOSEN_BY_USER.into(), json!("1"));
+            Value::Object(entries)
+        })
+        .await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // Chosen here: the pick marks it, and the next check only suggests.
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert!(families::output_chosen_by_user(&studio.lock().settings));
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
     }
 }
