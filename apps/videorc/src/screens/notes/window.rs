@@ -825,7 +825,7 @@ mod tests {
                 "a click through the cover focuses the editor"
             );
         });
-        window.simulate_keystrokes("cmd-a");
+        window.simulate_keystrokes("secondary-a");
         window.simulate_input("Wave");
         window.run_until_parked();
         state.read_with(window, |state, _| {
