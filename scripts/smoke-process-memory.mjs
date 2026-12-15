@@ -19,6 +19,8 @@ import {
   formatCensus,
   ownedProcessLedgerPaths,
   appProcessRoleContract,
+  persistentForkTransientFailures,
+  persistentForkTransients,
   pruneDeadOwnedProcessRecords,
   waitForCleanProcessState,
   waitForNoLiveProcessState
@@ -147,8 +149,15 @@ try {
   const withForkTransients = samples.filter((sample) => sample.forkTransientRows?.length)
   forkTransients = {
     samples: withForkTransients.length,
-    rows: withForkTransients.flatMap((sample) => sample.forkTransientRows).slice(0, 10)
+    rows: withForkTransients.flatMap((sample) => sample.forkTransientRows).slice(0, 10),
+    persistent: persistentForkTransients(samples)
   }
+  // One left out in 2+ samples outlived its fork: a stuck child or a real
+  // duplicate of a singleton, which the gate must not hide.
+  budgetFailures = [
+    ...budgetFailures,
+    ...persistentForkTransientFailures(forkTransients.persistent)
+  ]
 
   console.log('\n=== process memory summary ===')
   console.log(formatProcessMemorySummary(summary))

@@ -14,6 +14,8 @@ import {
   ownedProcessLedgerPaths,
   parseProcessTable,
   parseWindowsProcessTable,
+  persistentForkTransientFailures,
+  persistentForkTransients,
   processAppKind,
   appProcessRoleContract,
   processGroupTreeRows,
@@ -1033,6 +1035,50 @@ test('ignores a pre-execve fork child that took its forking thread name (Linux c
   assert.deepEqual(census.forkTransientRows, [
     { pid: 1021, ppid: 1020, command: 'videorc-resourc' }
   ])
+})
+
+test('a same-args child left out in two or more samples is reported, not hidden', async () => {
+  // Neon review of #3123: the fork-child rule is per sample, so a child that
+  // outlives the fork->execve window (stuck, or a real duplicate) would be
+  // left out of every sample. Seen in 2+ samples it is a failure.
+  const table = parseProcessTable(`
+  1000     1 1000  20000 node-MainThread node scripts/smoke-process-memory.mjs --gate
+  1010  1000 1000 141000 Videorc /repo/target/release/Videorc --backend /repo/target/release/videorc-backend
+  1020  1010 1000 146972 videorc-backend /repo/target/release/videorc-backend --port 0
+  1021  1020 1000 146972 videorc-resourc /repo/target/release/videorc-backend --port 0
+`)
+  const sample = () =>
+    collectProcessCensus({
+      ledgerPaths: [],
+      pgid: 1000,
+      app: 'gpui',
+      readProcessTable: async () => table
+    })
+  const once = [await sample()]
+  assert.deepEqual(persistentForkTransients(once), [])
+  const twice = [await sample(), { forkTransientRows: [] }, await sample()]
+  const persistent = persistentForkTransients(twice)
+  assert.deepEqual(persistent, [{ pid: 1021, ppid: 1020, command: 'videorc-resourc', samples: 2 }])
+  const failures = persistentForkTransientFailures(persistent)
+  assert.equal(failures.length, 1)
+  assert.match(failures[0], /pid 1021 .*child of 1020.* 2 samples: not a pre-exec fork child/)
+  // Two different fork children, one sample each, are ordinary forks.
+  assert.deepEqual(
+    persistentForkTransients([
+      { forkTransientRows: [{ pid: 2001, ppid: 1020, command: 'videorc-resourc' }] },
+      { forkTransientRows: [{ pid: 2002, ppid: 1020, command: 'videorc-resourc' }] }
+    ]),
+    []
+  )
+  assert.deepEqual(persistentForkTransientFailures([]), [])
+})
+
+test('a child with empty args is never taken for a pre-exec fork child', () => {
+  const byPid = new Map([
+    [1020, { pid: 1020, ppid: 1010, command: 'videorc-backend', args: '' }],
+    [1021, { pid: 1021, ppid: 1020, command: 'videorc-backend', args: '   ' }]
+  ])
+  assert.equal(isPreExecForkChild(byPid.get(1021), byPid, { app: 'gpui' }), false)
 })
 
 test('still counts a backend child running different args under a backend parent', async () => {

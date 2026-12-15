@@ -595,7 +595,45 @@ export function isPreExecForkChild(row, rowsByPid, { app = processAppKind() } = 
   const role = classifyProcess(row, { app })
   if (!PRE_EXEC_FORK_PARENT_ROLES.has(role)) return false
   if (classifyProcess(parent, { app }) !== role) return false
-  return String(row.args ?? '').trim() === String(parent.args ?? '').trim()
+  const args = String(row.args ?? '').trim()
+  return args !== '' && args === String(parent.args ?? '').trim()
+}
+
+/**
+ * The census can't tell a pre-exec fork child from a same-args duplicate in
+ * one sample, but a fork child lives microseconds: the same (pid, ppid) left
+ * out in two or more samples is a child that outlived its fork (stuck before
+ * execve, or a real duplicate of a singleton), and must not stay hidden.
+ * Pure: `samples` are censuses with `forkTransientRows`.
+ */
+export function persistentForkTransients(samples, { minSamples = 2 } = {}) {
+  const seen = new Map()
+  for (const sample of samples ?? []) {
+    const keys = new Set()
+    for (const row of sample?.forkTransientRows ?? []) {
+      const key = `${row.pid}:${row.ppid}`
+      if (keys.has(key)) continue
+      keys.add(key)
+      const entry = seen.get(key) ?? {
+        pid: row.pid,
+        ppid: row.ppid,
+        command: row.command,
+        samples: 0
+      }
+      entry.samples += 1
+      seen.set(key, entry)
+    }
+  }
+  return [...seen.values()].filter((entry) => entry.samples >= minSamples)
+}
+
+/** The gate's words for `persistentForkTransients` entries. Pure. */
+export function persistentForkTransientFailures(persistent) {
+  return (persistent ?? []).map(
+    (entry) =>
+      `pid ${entry.pid} (${entry.command}, child of ${entry.ppid}) carried its parent's args in ` +
+      `${entry.samples} samples: not a pre-exec fork child but a stuck child or a duplicate`
+  )
 }
 
 /**
