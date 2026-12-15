@@ -5,19 +5,24 @@
 //! user's languages (Settings → Time & language → Language & region) that
 //! have a Windows dictionary.
 //!
-//! The checkers open on the first right-click, on the main thread GPUI's
-//! `OleInitialize` set up, and stay open. Without a dictionary for any of
-//! the user's languages there is no spelling, and the menu shows only the
-//! edit rows, as before.
+//! The checkers open on the first right-click, on the main thread, and stay
+//! open. They hold a COM reference of their own on that thread
+//! ([`Checkers`]): the kit keeps the provider in a GPUI global, and GPUI
+//! drops its globals after `WindowsPlatform::drop` has already called
+//! `OleUninitialize`, so without it the checkers would be released after the
+//! apartment closed. Without a dictionary for any of the user's languages
+//! there is no spelling, and the menu shows only the edit rows, as before.
 
 use std::cell::OnceCell;
 
+use windows::System::UserProfile::GlobalizationPreferences;
 use windows::Win32::Globalization::{
     CORRECTIVE_ACTION_GET_SUGGESTIONS, CORRECTIVE_ACTION_REPLACE, IEnumSpellingError,
     ISpellChecker, ISpellCheckerFactory, ISpellingError, SpellCheckerFactory,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IEnumString,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IEnumString,
 };
 use windows::core::{HSTRING, PWSTR};
 use windows_sys::Win32::Globalization::{
@@ -29,7 +34,43 @@ use windows_sys::Win32::Globalization::{
 const MAX_LANGUAGES: usize = 3;
 
 pub struct WindowsSpelling {
-    checkers: OnceCell<Vec<ISpellChecker>>,
+    checkers: OnceCell<Checkers>,
+}
+
+/// The open checkers and the COM reference that keeps their apartment open.
+/// `CoInitializeEx` on a thread that's already initialised (GPUI's
+/// `OleInitialize`) answers S_FALSE and still counts, so `Drop` releases the
+/// checkers first and then gives that reference back, wherever GPUI's own
+/// `OleUninitialize` fell.
+struct Checkers {
+    list: Vec<ISpellChecker>,
+    /// This thread's COM reference is ours to give back (S_OK or S_FALSE);
+    /// false when the thread is in another apartment (RPC_E_CHANGED_MODE),
+    /// where COM is usable but the reference isn't ours.
+    com: bool,
+}
+
+impl Checkers {
+    fn open() -> Self {
+        // SAFETY: on the thread that will use and drop the checkers (the main
+        // thread); balanced by `Drop`.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        Checkers {
+            list: open_checkers(),
+            com,
+        }
+    }
+}
+
+impl Drop for Checkers {
+    fn drop(&mut self) {
+        // Every `ISpellChecker` released while the apartment is still open.
+        self.list.clear();
+        if self.com {
+            // SAFETY: gives back the reference `open` took, on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 impl WindowsSpelling {
@@ -46,7 +87,7 @@ impl videorc_kit::input::text_menu::Spelling for WindowsSpelling {
         if word.is_empty() {
             return None;
         }
-        let checkers = self.checkers.get_or_init(open_checkers);
+        let checkers = &self.checkers.get_or_init(Checkers::open).list;
         if checkers.is_empty() {
             return None;
         }
@@ -98,7 +139,7 @@ fn check_one(checker: &ISpellChecker, word: &HSTRING) -> Verdict {
                 error
                     .Replacement()
                     .ok()
-                    .and_then(take)
+                    .and_then(|text| take(text))
                     .into_iter()
                     .collect(),
             );
@@ -126,7 +167,8 @@ unsafe fn strings(list: &IEnumString) -> Vec<String> {
         if hr.is_err() || fetched == 0 {
             break;
         }
-        if let Some(text) = take(item[0]) {
+        // SAFETY: the enumerator's string, handed over to us.
+        if let Some(text) = unsafe { take(item[0]) } {
             out.push(text);
         }
     }
@@ -134,11 +176,15 @@ unsafe fn strings(list: &IEnumString) -> Vec<String> {
 }
 
 /// A string the API allocated with `CoTaskMemAlloc`, read and freed.
-fn take(text: PWSTR) -> Option<String> {
+///
+/// # Safety
+/// `text` is null or a NUL-terminated string the caller owns, allocated with
+/// `CoTaskMemAlloc` and used nowhere after this call.
+unsafe fn take(text: PWSTR) -> Option<String> {
     if text.is_null() {
         return None;
     }
-    // SAFETY: a NUL-terminated string the API handed over; freed once here.
+    // SAFETY: the caller's promise above; freed once here.
     unsafe {
         let value = text.to_string().ok();
         CoTaskMemFree(Some(text.0 as *const _));
@@ -149,7 +195,8 @@ fn take(text: PWSTR) -> Option<String> {
 /// One checker per user language with a Windows dictionary, in the user's
 /// order, at most [`MAX_LANGUAGES`].
 fn open_checkers() -> Vec<ISpellChecker> {
-    // SAFETY: COM is initialised on this thread (GPUI's `OleInitialize`).
+    // SAFETY: COM is initialised on this thread (GPUI's `OleInitialize`,
+    // and `Checkers::open`'s own reference).
     let factory: ISpellCheckerFactory =
         match unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) } {
             Ok(factory) => factory,
@@ -179,8 +226,8 @@ fn open_checkers() -> Vec<ISpellChecker> {
     checkers
 }
 
-/// The user's language list, then the user locale's language: the tags to
-/// try, in order, without repeats (case ignored, as BCP 47 does).
+/// The tags to try, in order, without repeats (case ignored, as BCP 47
+/// does).
 fn spelling_languages(candidates: Vec<String>) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for tag in candidates {
@@ -193,8 +240,12 @@ fn spelling_languages(candidates: Vec<String>) -> Vec<String> {
     tags
 }
 
+/// Settings' Preferred languages (Time & language → Language & region),
+/// which include languages added for typing and spelling only; then the
+/// display languages and the user locale, in case that list can't be read.
 fn user_languages() -> Vec<String> {
-    let mut out = preferred_ui_languages();
+    let mut out = preferred_languages();
+    out.extend(preferred_ui_languages());
     let mut name = [0u16; 85];
     // SAFETY: the buffer and its length in UTF-16 units are ours.
     let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
@@ -204,8 +255,22 @@ fn user_languages() -> Vec<String> {
     out
 }
 
-/// `GetUserPreferredUILanguages`: the user's languages as BCP 47 names,
-/// most preferred first.
+/// WinRT's `GlobalizationPreferences.Languages`: the user's Preferred
+/// languages as BCP 47 tags, most preferred first.
+fn preferred_languages() -> Vec<String> {
+    let Ok(list) = GlobalizationPreferences::Languages() else {
+        return Vec::new();
+    };
+    let count = list.Size().unwrap_or(0);
+    (0..count)
+        .filter_map(|index| list.GetAt(index).ok())
+        .map(|tag| tag.to_string())
+        .collect()
+}
+
+/// `GetUserPreferredUILanguages`: the user's display languages as BCP 47
+/// names, most preferred first. Languages without a display language pack
+/// aren't in it.
 fn preferred_ui_languages() -> Vec<String> {
     let mut count = 0u32;
     let mut len = 0u32;
@@ -296,13 +361,11 @@ mod tests {
     #[ignore = "needs a Windows English dictionary; run by hand"]
     fn the_windows_checker_flags_recieve_and_offers_receive() {
         use videorc_kit::input::text_menu::Spelling;
-        // SAFETY: a test thread of its own; COM for this thread only.
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            );
-        }
+        // GPUI's order: the platform initialises COM (`OleInitialize`) ...
+        // SAFETY: this test thread's own COM, given back below.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .expect("COM on the test thread");
         let spelling = WindowsSpelling::new();
         assert_eq!(spelling.check("receive"), None);
         let guesses = spelling.check("recieve").expect("recieve is misspelled");
@@ -310,5 +373,32 @@ mod tests {
             guesses.iter().any(|guess| guess == "receive"),
             "{guesses:?}"
         );
+        // ... then `WindowsPlatform::drop` uninitialises it before the
+        // globals (and so this provider) drop. The checkers' own reference
+        // keeps the apartment open until they're released.
+        // SAFETY: gives back the reference taken above, on this thread.
+        unsafe { CoUninitialize() };
+        drop(spelling);
+    }
+
+    /// Settings' Preferred languages read from a desktop app (no package
+    /// identity), and the user locale's language is among the tags tried.
+    #[test]
+    #[ignore = "reads this PC's language settings; run by hand"]
+    fn the_preferred_languages_read_on_this_pc() {
+        let preferred = preferred_languages();
+        assert!(!preferred.is_empty(), "no Preferred languages");
+        let tags = spelling_languages(user_languages());
+        eprintln!("preferred {preferred:?}, tried {tags:?}");
+        assert_eq!(tags.first(), preferred.first());
+    }
+
+    /// No checker is opened before the first right-click, so a provider
+    /// that was never used takes no COM reference and gives none back.
+    #[test]
+    fn an_unused_provider_opens_nothing() {
+        let spelling = WindowsSpelling::new();
+        assert!(spelling.checkers.get().is_none());
+        drop(spelling);
     }
 }
