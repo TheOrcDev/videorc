@@ -522,13 +522,19 @@ fn library_images_list_the_ready_slots_with_imports_under_their_names() {
 
     // An import replaces slot 3; a rename keeps the built-in's file; an
     // emptied slot drops out.
+    // The real `backgrounds.import` shape: the copy and its thumbnail.
     let office_id = "7d0f3c2a-1b2c-4d5e-8f90-123456789abc";
     std::fs::write(imported.path().join(format!("{office_id}.jpg")), b"jpg").unwrap();
+    std::fs::write(
+        imported.path().join(format!("{office_id}.thumb.jpg")),
+        b"thumb",
+    )
+    .unwrap();
     let office = create_imported_asset(
         office_id,
         "My office",
         format!("videorc-asset://background/{office_id}.jpg"),
-        None,
+        Some(format!("videorc-asset://background/{office_id}.thumb.jpg")),
         "2026-12-15T00:00:00.000Z",
     );
     let registry = import_into_slot(&fresh, "bg-03", office);
@@ -541,22 +547,65 @@ fn library_images_list_the_ready_slots_with_imports_under_their_names() {
     assert_eq!(listed[0].name, "Desk");
     assert_eq!(ids[2], office_id);
     assert_eq!(listed[2].name, "My office");
+    // The tile shows the thumbnail; the check is on the copy itself.
     let office_file = imported.path().join(format!("{office_id}.jpg"));
+    let office_thumb = imported.path().join(format!("{office_id}.thumb.jpg"));
     assert_eq!(
         listed[2].picture,
-        Some(office_file.to_string_lossy().into_owned())
+        Some(office_thumb.to_string_lossy().into_owned())
+    );
+    let asset = registry.assets.get(office_id).unwrap();
+    assert_eq!(
+        picture_file(asset, bundled.path(), imported.path()),
+        Some(office_file.clone())
+    );
+
+    // Two slots naming one asset (a damaged profile) list it once.
+    let mut doubled = registry.clone();
+    doubled.slots[4].asset_id = Some(office_id.to_string());
+    let listed_twice = library_images(&doubled, bundled.path(), imported.path());
+    assert_eq!(
+        listed_twice
+            .iter()
+            .filter(|image| image.asset_id == office_id)
+            .count(),
+        1
     );
     assert!(!ids.contains(&"builtin-bg-10"));
     let chosen = background_for_choice(&off(), &ChoiceId::Image(office_id.into()));
     assert_eq!(value_label(&chosen, &listed), "My office");
 
-    // A picture whose file is gone is no choice.
-    std::fs::remove_file(imported.path().join(format!("{office_id}.jpg"))).unwrap();
+    // A picture whose copy is gone is no choice, even with its thumbnail
+    // still there (the backend never registers a thumbnail).
+    std::fs::remove_file(&office_file).unwrap();
+    assert!(office_thumb.is_file());
+    assert_eq!(picture_file(asset, bundled.path(), imported.path()), None);
     assert!(
         !library_images(&registry, bundled.path(), imported.path())
             .iter()
             .any(|image| image.asset_id == office_id)
     );
+
+    // A symlink in its place is refused, as the registration refuses it.
+    #[cfg(unix)]
+    {
+        let elsewhere = imported.path().join("elsewhere.jpg");
+        std::fs::write(&elsewhere, b"jpg").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &office_file).unwrap();
+        assert_eq!(picture_file(asset, bundled.path(), imported.path()), None);
+    }
+
+    // An import whose file is not named after its id never resolves on the
+    // backend (it registers by stem), so it is no choice either.
+    std::fs::write(imported.path().join("renamed.jpg"), b"jpg").unwrap();
+    let stray = create_imported_asset(
+        "some-other-id",
+        "Stray",
+        "videorc-asset://background/renamed.jpg",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    assert_eq!(picture_file(&stray, bundled.path(), imported.path()), None);
 }
 
 #[test]

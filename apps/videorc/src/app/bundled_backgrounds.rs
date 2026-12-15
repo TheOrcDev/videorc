@@ -156,22 +156,36 @@ pub fn install(
     });
 }
 
+/// Plan 264 C1: what one READY registers, in order: the streamer's imported
+/// pictures first (a camera background naming one is what a launch can be
+/// waiting on; the backend hands a late one to a camera that armed without
+/// it), then the bundled presets and posters. A bundled id still wins over
+/// an import with the same stem, and imports register even when the bundled
+/// folder is empty or missing.
+pub fn pictures_to_register(
+    bundled: Vec<(String, PathBuf)>,
+    imported_dir: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
+    let taken: HashSet<String> = bundled.iter().map(|(id, _)| id.clone()).collect();
+    let mut pictures = imported_dir
+        .map(|dir| imported_pictures(dir, &taken))
+        .unwrap_or_default();
+    pictures.extend(bundled);
+    pictures
+}
+
 async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logger) {
     let dir = &videorc_app_core::bundled::current().backgrounds;
-    let pictures = bundled_pictures(dir);
-    if pictures.is_empty() {
+    let bundled = bundled_pictures(dir);
+    if bundled.is_empty() {
         logger.warn(format!(
             "No bundled background pictures in {}; presets and live posters won't resolve.",
             dir.display()
         ));
-        return;
     }
-    let taken: HashSet<String> = pictures.iter().map(|(id, _)| id.clone()).collect();
-    let imported = imported_dir()
-        .map(|dir| imported_pictures(dir, &taken))
-        .unwrap_or_default();
+    let pictures = pictures_to_register(bundled, imported_dir());
     let mut refused = 0usize;
-    for (asset_id, path) in pictures.iter().chain(imported.iter()) {
+    for (asset_id, path) in &pictures {
         let params = json!({ "assetId": asset_id, "path": path.to_string_lossy() });
         if let Err(error) = admin_request(
             bootstrap,
@@ -192,7 +206,7 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
     if refused > 0 {
         logger.warn(format!(
             "{refused} of {} background pictures were refused.",
-            pictures.len() + imported.len()
+            pictures.len()
         ));
     }
 }
@@ -243,6 +257,31 @@ mod tests {
         assert_eq!(ids, vec![office, "second_pic"]);
         assert_eq!(pictures[0].1, dir.as_path().join(format!("{office}.jpg")));
         assert!(imported_pictures(&dir.as_path().join("missing"), &taken).is_empty());
+
+        // One READY registers the imports first, then the bundled pictures;
+        // a bundled id keeps its file; imports register with no bundled
+        // pictures at all.
+        let bundled = vec![
+            (
+                "builtin-bg-01".to_string(),
+                PathBuf::from("/bundled/code-demo.webp"),
+            ),
+            (
+                "live-silk-satin".to_string(),
+                PathBuf::from("/bundled/live-silk-satin.webp"),
+            ),
+        ];
+        let order = pictures_to_register(bundled.clone(), Some(dir.as_path()));
+        let ids: Vec<&str> = order.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![office, "second_pic", "builtin-bg-01", "live-silk-satin"]
+        );
+        assert_eq!(order[2].1, PathBuf::from("/bundled/code-demo.webp"));
+        let alone = pictures_to_register(Vec::new(), Some(dir.as_path()));
+        let ids: Vec<&str> = alone.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![office, "builtin-bg-01", "second_pic"]);
+        assert_eq!(pictures_to_register(bundled, None).len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -101,16 +101,33 @@ camera's background into the layout at the output boundary, as today.
 
 ## Render path
 
-- **macOS:** unchanged. `apply_camera_background_to_shared` resolves the
-  asset through `resource_authority.resolve_managed_background` and hands the
-  file to the Metal stage, which composites person over picture at the camera
-  publish point. C1 makes sure an imported asset is registered there after
-  every backend start: at each READY the app registers the bundled pictures,
-  the live posters, and every supported file (`png`, `jpg`, `jpeg`, `webp`)
-  whose stem is a valid asset id in `userData/background-assets` (thumbnails,
-  `<id>.thumb.jpg`, are skipped by the id rule), with Electron's precedence
-  (bundled, then posters, then imports). The backend still checks each path
-  is a regular file inside the managed roots.
+- **macOS:** the draw is unchanged. `apply_camera_background_to_shared`
+  resolves the asset through `resource_authority.resolve_managed_background`
+  and hands the file to the Metal stage, which composites person over picture
+  at the camera publish point. C1 makes sure an imported asset is registered
+  there after every backend start: at each READY the app registers every
+  supported file (`png`, `jpg`, `jpeg`, `webp`) whose stem is a valid asset id
+  in `userData/background-assets` (thumbnails, `<id>.thumb.jpg`, are skipped
+  by the id rule) first, then the bundled pictures and the live posters,
+  even when the bundled folder is empty. A bundled id still wins over an
+  import with the same stem (Electron's precedence). The backend still checks
+  each path is a regular file inside the managed roots.
+- **Launch order.** The camera can start, and arm its picture look, before
+  the app has registered the picture: the look arms with no file and the
+  cover shows the neutral ground. So when `resource.capability.register_background`
+  registers an asset, the backend hands the file to a live camera whose
+  armed picture look names that asset and has none
+  (`effect_stage::adopt_registered_picture`, a look change like any new
+  picture, so the held frame is dropped). The registration order no longer
+  decides what the camera shows; imports going first only shortens the
+  neutral moment.
+- **Which pictures are offered.** A picture is a camera choice only when its
+  own file is on disk (`picture_file`): the bundled file for a built-in, and
+  for an import the managed copy named `<assetId>.<ext>`, a regular file,
+  never its thumbnail and never a symlink. That is exactly what the app
+  registers, so a choice always resolves on the backend. Images' "Use as
+  camera background" checks the same file, because a reloaded registry
+  reads every filled slot as ready whether or not its file is still there.
 - **Windows and Linux:** the stage is plan 258 S10 and S11 (ONNX Runtime;
   not built). The pick is listed and stored, disabled with the platform
   reason, exactly like the bundled pictures today. Nothing here changes when
@@ -128,9 +145,15 @@ All plan 258 invariants hold untouched, because the treatment rule
   500 ms, then shows the cover (the picture alone), never raw.
 - A picture that does not resolve (deleted file, missing registration) arms
   the stage with the neutral cover, never raw.
-- Removing a slot whose picture is a camera's background: the camera keeps
-  the pick; at the next resolve it is unregistered after a relaunch, so the
-  cover shows. C2 makes Remove say so and fall back to Off.
+- Removing a slot whose picture is a camera's background: Remove only
+  empties the slot in `videorc.backgroundAssets`; the managed copy stays in
+  `userData/background-assets`, so C1 registers it again at every start and
+  the camera keeps showing it, across relaunches, while the picture is gone
+  from Images and from every picker (the Camera row reads "Picture"). That
+  is not a leak of the room, but the user can no longer see or undo the
+  pick where they expect. **C2 must land before this ships**: Remove and
+  Replace image… on a picture a camera uses say so and set that camera to
+  Off.
 
 ## Recordings and streams
 
@@ -145,12 +168,15 @@ different source and never passes the stage.
 
 - `camera_background_view::library_images(registry, bundled_dir,
   imported_dir)`: the ready slots' pictures in slot order, each slot's name,
-  the file on disk.
-- `app/camera_images.rs`: the imported folder (set once at launch from the
-  user data folder) and `camera_images(registry)`; every picker
+  only when `picture_file` finds the picture's own file, one entry per
+  asset.
+- `app/bundled_backgrounds.rs`: the imported folder (set once at launch from
+  the user data folder) and `camera_images(registry)`; every picker
   (`quick_settings.rs`, `scene/camera.rs`, `scene/editor.rs`) uses it instead
-  of `bundled_images`.
-- `bundled_backgrounds.rs`: registers imported pictures at each READY.
+  of `bundled_images`. It registers imported pictures first at each READY
+  (`pictures_to_register`).
+- Backend: `register_background` hands a just-registered picture to a live
+  camera armed without it (`adopt_registered_camera_picture`).
 - Images: "Use as camera background" in each picture tile's ⋯, the "On
   camera" badge.
 - **Done when:** unit tests pass (library order, names, missing files and
@@ -160,7 +186,7 @@ different source and never passes the stage.
   devices-Off profile with the fixture camera shows an imported picture
   behind the fixture person and the screen untouched (window-only shots).
 
-### C2: Removing a picture the camera uses
+### C2: Removing a picture the camera uses (must land before C1 ships)
 
 Remove and Replace image… on a slot whose asset is some camera's background
 say so in the confirmation ("Your camera uses this picture. Its background
@@ -175,12 +201,20 @@ the screen source byte for byte (frame diff), before and after a relaunch.
 
 ## Tests
 
-- `camera_background_view_tests.rs`: `library_images` (fresh registry equals
-  the bundled list; an import appears under its name in its slot; empty,
-  missing and unsupported slots are dropped; a renamed builtin keeps its
+- `camera_background_view_tests.rs`: `library_images` and `picture_file`
+  (fresh registry equals the bundled list; an import in the real shape, copy
+  plus thumbnail, appears under its name in its slot with the thumbnail as
+  its tile; a missing copy drops out even with its thumbnail left; a symlink
+  and a file not named after the asset id are refused; two slots naming one
+  asset list it once; empty slots drop out; a renamed builtin keeps its
   file).
-- `bundled_backgrounds.rs`: `imported_pictures` (ids, thumbnails skipped,
-  bad stems skipped, bundled id wins).
+- `bundled_backgrounds.rs`: `imported_pictures` and `pictures_to_register`
+  (ids, thumbnails, bad stems and folders skipped, bundled id wins, imports
+  first, imports still registered with no bundled pictures).
+- `camera_effect_stage.rs`: `a_picture_registered_after_arming_is_adopted_by_its_look_only`
+  (the launch race: the armed look takes the file, keeps its mirror and
+  setting and bumps the look revision; another asset, a look that already
+  has its file, a blur and Off are left alone).
 - `camera_background_view_tests.rs`: the camera door's reason table
   (`use_as_camera_background_reason`).
 - Existing plan 258 tests (treatment table, stage, fixtures) unchanged and

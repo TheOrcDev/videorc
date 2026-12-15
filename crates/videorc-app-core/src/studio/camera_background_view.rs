@@ -147,30 +147,67 @@ pub fn bundled_images(root: &std::path::Path) -> Vec<Image> {
         .collect()
 }
 
+/// Plan 264 C1: the picture's own file on disk, the one the backend
+/// registers for the camera (never its thumbnail), or none when it is not
+/// there. A built-in is its bundled file; an import is the managed copy in
+/// `imported_dir`, a regular file (a symlink is refused, as the app's
+/// registration refuses it) named after the asset's id, since the app
+/// registers an import under its file's stem.
+pub fn picture_file(
+    asset: &crate::assets::BackgroundAsset,
+    bundled_dir: &std::path::Path,
+    imported_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use crate::assets::{BackgroundAssetKind, managed_file_name_from_path};
+    if asset.kind == BackgroundAssetKind::Builtin {
+        let (_, file) = crate::scenes::background::BUNDLED_BACKGROUNDS
+            .iter()
+            .find(|(id, _)| *id == asset.id)?;
+        let path = bundled_dir.join(file);
+        return path.is_file().then_some(path);
+    }
+    let file = managed_file_name_from_path(asset.asset_path.as_deref()?)?;
+    let (stem, _) = file.rsplit_once('.')?;
+    if stem != asset.id || file.contains(['/', '\\']) {
+        return None;
+    }
+    let path = imported_dir.join(&file);
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(path)
+}
+
 /// Plan 264 C1 (`useCameraBackgroundImages`): the Images library's pictures
 /// the camera can use, in slot order under each slot's own name: the ten
 /// slots' built-ins on a fresh profile, and the streamer's imports in the
-/// slots they replaced. Empty, missing and unsupported slots drop out, and
-/// so does a picture whose file is not on disk. Built-ins read from
-/// `bundled_dir`, imports from `imported_dir` (`userData/background-assets`).
+/// slots they replaced. Empty, missing and unsupported slots drop out, so
+/// does a picture whose own file ([`picture_file`]) is not on disk, and a
+/// second slot naming the same asset. The tile shows the thumbnail when
+/// there is one.
 pub fn library_images(
     registry: &crate::assets::BackgroundAssetRegistry,
     bundled_dir: &std::path::Path,
     imported_dir: &std::path::Path,
 ) -> Vec<Image> {
     use crate::assets::{can_apply_slot, resolve_asset_disk_path, slot_asset};
+    let mut seen = std::collections::HashSet::new();
     registry
         .slots
         .iter()
         .filter(|slot| can_apply_slot(slot))
         .filter_map(|slot| {
             let asset = slot_asset(slot, registry)?;
-            let path = resolve_asset_disk_path(asset, bundled_dir, imported_dir)
-                .filter(|path| path.is_file())?;
+            let file = picture_file(asset, bundled_dir, imported_dir)?;
+            if !seen.insert(asset.id.clone()) {
+                return None;
+            }
+            let picture = resolve_asset_disk_path(asset, bundled_dir, imported_dir)
+                .filter(|path| path.is_file())
+                .unwrap_or(file);
             Some(Image {
                 asset_id: asset.id.clone(),
                 name: asset.name.clone(),
-                picture: Some(path.to_string_lossy().into_owned()),
+                picture: Some(picture.to_string_lossy().into_owned()),
             })
         })
         .collect()

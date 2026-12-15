@@ -19,7 +19,7 @@ use videorc_app_core::assets::{
 };
 use videorc_app_core::studio::camera_background_view::{
     ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE, USE_AS_CAMERA_BACKGROUND, choice_id,
-    use_as_camera_background_reason,
+    picture_file, use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -748,10 +748,13 @@ pub(super) fn background_slot_tile(
 
         // Plan 264 C1: the picture behind the person on the camera only;
         // the scene's background (and so the screen) stays as it is.
+        // The slot's status is not enough: a reloaded registry reads every
+        // filled slot as ready, so the copy itself must be on disk.
         let camera_reason = if matches!(
             status,
             BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
-        ) {
+        ) && picture_file(asset, bundled_dir, imported_dir).is_some()
+        {
             camera.reason(&asset_id)
         } else {
             Some(PICTURE_UNAVAILABLE)

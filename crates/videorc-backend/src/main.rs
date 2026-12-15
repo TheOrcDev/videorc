@@ -11771,10 +11771,15 @@ async fn handle_text_message_with_role(
                 .resource_authority
                 .register_managed_background(asset_id, path)
             {
-                Ok(()) => ServerResponse::ok(
-                    command.id,
-                    serde_json::json!({ "registered": true, "assetId": asset_id }),
-                ),
+                Ok(()) => {
+                    // Plan 264 C1: a camera armed before this picture was
+                    // registered (launch order) picks it up now.
+                    preview_camera::adopt_registered_camera_picture(state, asset_id).await;
+                    ServerResponse::ok(
+                        command.id,
+                        serde_json::json!({ "registered": true, "assetId": asset_id }),
+                    )
+                }
                 Err(error) => ServerResponse::error(
                     command.id,
                     "managed-background-rejected",

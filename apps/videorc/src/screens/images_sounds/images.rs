@@ -1078,6 +1078,19 @@ impl ImagesPanel {
         if door.reason(&asset_id).is_some() {
             return;
         }
+        // Only a picture whose copy is on disk: the backend resolves the
+        // camera's picture from that file, never from the thumbnail.
+        let on_disk = self.registry.assets.get(&asset_id).is_some_and(|asset| {
+            camera_background_view::picture_file(
+                asset,
+                &videorc_app_core::bundled::current().backgrounds,
+                &self.user_data_dir.join("background-assets"),
+            )
+            .is_some()
+        });
+        if !on_disk {
+            return;
+        }
         let next = camera_background_view::background_for_choice(
             &door.background,
             &camera_background_view::ChoiceId::Image(asset_id),

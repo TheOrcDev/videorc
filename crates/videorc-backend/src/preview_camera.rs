@@ -221,6 +221,33 @@ pub(crate) async fn apply_camera_background(state: &AppState, layout: &LayoutSet
     }
 }
 
+/// Plan 264 C1: a background picture was just registered. A live camera
+/// whose picture look armed before it was (the app registers imported
+/// pictures at each backend start, and the camera may start first) takes
+/// the file now, instead of staying on the neutral cover until the next
+/// layout commit.
+pub(crate) async fn adopt_registered_camera_picture(state: &AppState, asset_id: &str) {
+    let shared = state
+        .preview_camera
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .map(|active| Arc::clone(&active.shared));
+    let Some(shared) = shared else {
+        return;
+    };
+    let Ok(path) = state
+        .resource_authority
+        .resolve_managed_background(asset_id)
+    else {
+        return;
+    };
+    if effect_stage::adopt_registered_picture(&shared, asset_id, path) {
+        tracing::info!("Camera background picture {asset_id} resolved after it was registered.");
+    }
+}
+
 /// Plan 258 S3: the camera effect stage at this module's publish points.
 #[path = "camera_effect_stage.rs"]
 pub(crate) mod effect_stage;

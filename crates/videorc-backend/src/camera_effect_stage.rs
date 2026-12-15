@@ -725,6 +725,49 @@ fn lock_shared(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Plan 264 C1: a picture registered after the stage armed without it.
+/// At launch the camera can start before the app has registered the
+/// streamer's imported pictures, so its picture look arms with no file and
+/// the cover shows the neutral ground. When `asset_id` is registered later,
+/// the armed look that names it and has no file takes `path` (a look change,
+/// so the held frame is invalidated as for any new picture). True when the
+/// look changed; a stage that is off, on another pick, or already has its
+/// file is left alone.
+pub(crate) fn adopt_registered_picture(
+    shared: &Arc<StdMutex<PreviewCameraShared>>,
+    asset_id: &str,
+    path: PathBuf,
+) -> bool {
+    let (setting, look) = {
+        let guard = lock_shared(shared);
+        let Some(look) = guard.effect.look.as_ref() else {
+            return false;
+        };
+        let EffectKind::Image {
+            asset_id: wanted,
+            path: None,
+            mirror,
+        } = &look.kind
+        else {
+            return false;
+        };
+        if wanted != asset_id {
+            return false;
+        }
+        let next = EffectLook {
+            mode: look.mode,
+            kind: EffectKind::Image {
+                asset_id: wanted.clone(),
+                path: Some(path),
+                mirror: *mirror,
+            },
+        };
+        (guard.effect.setting.clone(), next)
+    };
+    apply_look(shared, setting.as_ref(), Some(look));
+    true
+}
+
 /// Set the camera's background on its stage. Turning an effect on swaps the
 /// frame already in the store for the cover before this returns (D2);
 /// turning it Off lets the next capture publish raw. Same look: nothing.
@@ -1803,6 +1846,79 @@ mod tests {
             assert_eq!(harness.status().state, CameraBackgroundStageState::Running);
             assert_eq!(harness.status().cover_frames, covers_before);
         }
+    }
+
+    /// Plan 264 C1: the camera armed before its imported picture was
+    /// registered takes the file once it is, and nothing else does.
+    #[test]
+    fn a_picture_registered_after_arming_is_adopted_by_its_look_only() {
+        let mut harness = Harness::new();
+        let mut office = setting(CameraBackgroundMode::Image);
+        office.asset_id = Some("office-1".to_string());
+        apply_look(
+            &harness.shared,
+            Some(&office),
+            EffectLook::from_setting(Some(&office), None, true),
+        );
+        harness.restart_worker();
+        harness.capture();
+        harness.segment();
+        assert_eq!(harness.latest_tag(), Some(PROCESSED));
+        let revision = harness.shared.lock().unwrap().effect.look_revision;
+
+        // Another picture registering changes nothing.
+        assert!(!adopt_registered_picture(
+            &harness.shared,
+            "builtin-bg-02",
+            PathBuf::from("/bg/b.webp")
+        ));
+        assert_eq!(
+            harness.shared.lock().unwrap().effect.look_revision,
+            revision
+        );
+
+        // Its own picture: the look takes the file, keeps the mirror and the
+        // setting, and the held frame goes as for any new picture.
+        assert!(adopt_registered_picture(
+            &harness.shared,
+            "office-1",
+            PathBuf::from("/imports/office-1.jpg")
+        ));
+        {
+            let guard = harness.shared.lock().unwrap();
+            let look = guard.effect.look.as_ref().unwrap();
+            assert_eq!(
+                look.kind,
+                EffectKind::Image {
+                    asset_id: "office-1".to_string(),
+                    path: Some(PathBuf::from("/imports/office-1.jpg")),
+                    mirror: true,
+                }
+            );
+            assert_eq!(guard.effect.setting.as_ref(), Some(&office));
+            assert_ne!(guard.effect.look_revision, revision);
+        }
+
+        // A look that already has its file is left alone.
+        assert!(!adopt_registered_picture(
+            &harness.shared,
+            "office-1",
+            PathBuf::from("/imports/office-1.jpg")
+        ));
+
+        // Off, or a blur, never adopts a picture.
+        harness.apply(CameraBackgroundMode::Blur);
+        assert!(!adopt_registered_picture(
+            &harness.shared,
+            "office-1",
+            PathBuf::from("/imports/office-1.jpg")
+        ));
+        harness.off();
+        assert!(!adopt_registered_picture(
+            &harness.shared,
+            "office-1",
+            PathBuf::from("/imports/office-1.jpg")
+        ));
     }
 
     #[test]
