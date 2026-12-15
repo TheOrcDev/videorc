@@ -781,6 +781,9 @@ mod tests {
                 cx.new(|cx| TextareaState::new(window, cx).default_value("Say hello to chat"));
             Body { state, covered }
         });
+        // Without the pointer over it, the window never hands its cursor to
+        // the platform and every test reads the platform's default arrow.
+        window.simulate_pointer_over_window();
         window.run_until_parked();
         let state = view.read_with(window, |body, _| body.state.clone());
         (state, window)

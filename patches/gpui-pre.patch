@@ -46,6 +46,9 @@
 #    the cursor the window last asked the platform for, so an app test can
 #    prove which pointer shows over an element (the Notes text keeps the
 #    arrow, #3124). TestPlatform::cursor_style was gpui's own `cfg(test)`.
+#    VisualTestContext::simulate_pointer_over_window makes the test window
+#    active and hovered first: GPUI only sets the cursor of the window that
+#    owns the pointer, so without it every read is the platform's default.
 #
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
@@ -1123,6 +1126,27 @@
      /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
      pub fn new_app(&self) -> TestAppContext {
          Self::build(self.dispatcher.clone(), self.fn_name)
+@@ -1082,7 +1087,20 @@
+     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
+         self.test_window(self.window)
+             .simulate_input(event.to_platform_input());
++        self.background_executor.run_until_parked();
++    }
++
++    /// Simulates the pointer over the window: the window is active and
++    /// hovered. GPUI only gives the platform the cursor of the window that
++    /// owns the pointer (the active one on macOS, the hovered one elsewhere),
++    /// and a test window is neither until then, so call this before reading
++    /// [`TestAppContext::cursor_style`].
++    pub fn simulate_pointer_over_window(&mut self) {
++        let window = self.test_window(self.window);
++        self.test_platform.set_active_window(Some(window.clone()));
+         self.background_executor.run_until_parked();
++        window.simulate_hover_status_change(true);
++        self.background_executor.run_until_parked();
+     }
+ 
+     /// Simulates the user blurring the window.
 --- a/src/platform/test/platform.rs
 +++ b/src/platform/test/platform.rs
 @@ -124,7 +124,7 @@
@@ -1134,3 +1158,22 @@
      pub(crate) fn cursor_style(&self) -> CursorStyle {
          *self.active_cursor.lock()
      }
+--- a/src/platform/test/window.rs
++++ b/src/platform/test/window.rs
+@@ -317,6 +317,16 @@
+         drop(lock);
+         callback(active);
+         self.0.lock().active_status_change_callback = Some(callback);
++    }
++
++    pub(crate) fn simulate_hover_status_change(&self, hovered: bool) {
++        let mut lock = self.0.lock();
++        let Some(mut callback) = lock.hover_status_change_callback.take() else {
++            return;
++        };
++        drop(lock);
++        callback(hovered);
++        self.0.lock().hover_status_change_callback = Some(callback);
+     }
+ 
+     pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {

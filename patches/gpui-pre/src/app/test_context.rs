@@ -1090,6 +1090,19 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Simulates the pointer over the window: the window is active and
+    /// hovered. GPUI only gives the platform the cursor of the window that
+    /// owns the pointer (the active one on macOS, the hovered one elsewhere),
+    /// and a test window is neither until then, so call this before reading
+    /// [`TestAppContext::cursor_style`].
+    pub fn simulate_pointer_over_window(&mut self) {
+        let window = self.test_window(self.window);
+        self.test_platform.set_active_window(Some(window.clone()));
+        self.background_executor.run_until_parked();
+        window.simulate_hover_status_change(true);
+        self.background_executor.run_until_parked();
+    }
+
     /// Simulates the user blurring the window.
     pub fn deactivate_window(&mut self) {
         if Some(self.window) == self.test_platform.active_window() {
