@@ -109,8 +109,8 @@ objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication"
 # Ring light: its bands are `CAGradientLayer`s.
 objc2-quartz-core = { version = "0.3.2", features = ["CAGradientLayer", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-metal"] }
 # Ring light: the gradient colours are `CGColor`s, bridged to the layer's
-# `NSArray` through `CFType`.
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFCGTypes"] }
+# `NSArray` through `CFType`; its EDR colour space is named by a `CFString`.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFCGTypes", "CFString"] }
 # First-run setup's moving backdrop (`screens/first_run/backdrop.rs`): the
 # backend's Liquid Chrome pass drawn into a layer of the app's own, as the
 # preview's presenter draws (the same bindings `videorc-preview` builds).
