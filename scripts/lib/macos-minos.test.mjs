@@ -16,6 +16,7 @@ import {
   scanBundleMinos
 } from './macos-minos.mjs'
 import { MINIMUM_SYSTEM_VERSION } from './gpui-macos-bundle.mjs'
+import { symlinkSkipReason } from './test-symlink-support.mjs'
 
 const buildVersion = (minos, platform = '1') => `Load command 9
       cmd LC_BUILD_VERSION
@@ -150,86 +151,101 @@ test('Mach-O headers are told from other files, and Java classes are not fat bin
   assert.ok(!isMachOHeader(Buffer.alloc(4)))
 })
 
+// Paths as this OS writes them (`owningInfoPlist` resolves and joins with the
+// platform's separator), so the walk is proved on Windows too.
+const at = (...parts) => path.join(path.resolve('/x'), ...parts)
+
 test('an object answers to its innermost bundle, so a system extension keeps its own floor', () => {
-  const app = '/x/Videorc.app'
+  const app = at('Videorc.app')
+  const extension = path.join(app, 'Contents', 'Library', 'SystemExtensions', 'cam.systemextension')
   const plists = new Set([
-    `${app}/Contents/Info.plist`,
-    `${app}/Contents/Library/SystemExtensions/cam.systemextension/Contents/Info.plist`
+    path.join(app, 'Contents', 'Info.plist'),
+    path.join(extension, 'Contents', 'Info.plist')
   ])
   const exists = (file) => plists.has(file)
   assert.equal(
-    owningInfoPlist(`${app}/Contents/Resources/ffmpeg/bin/ffmpeg`, app, { exists }),
-    `${app}/Contents/Info.plist`
+    owningInfoPlist(path.join(app, 'Contents', 'Resources', 'ffmpeg', 'bin', 'ffmpeg'), app, {
+      exists
+    }),
+    path.join(app, 'Contents', 'Info.plist')
   )
   assert.equal(
-    owningInfoPlist(
-      `${app}/Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam`,
-      app,
-      { exists }
-    ),
-    `${app}/Contents/Library/SystemExtensions/cam.systemextension/Contents/Info.plist`
+    owningInfoPlist(path.join(extension, 'Contents', 'MacOS', 'cam'), app, { exists }),
+    path.join(extension, 'Contents', 'Info.plist')
   )
-  assert.equal(owningInfoPlist('/elsewhere/bin/ffmpeg', app, { exists }), null)
+  assert.equal(owningInfoPlist(path.resolve('/elsewhere/bin/ffmpeg'), app, { exists }), null)
 })
 
 test('a sibling sharing the bundle name as a prefix is not inside the bundle', () => {
-  const app = '/x/Videorc.app'
-  const plists = new Set([`${app}/Contents/Info.plist`, '/x/Videorc.app.other/Contents/Info.plist'])
+  const app = at('Videorc.app')
+  const sibling = at('Videorc.app.other')
+  const plists = new Set([
+    path.join(app, 'Contents', 'Info.plist'),
+    path.join(sibling, 'Contents', 'Info.plist')
+  ])
   const exists = (file) => plists.has(file)
-  assert.equal(owningInfoPlist('/x/Videorc.app.other/Contents/MacOS/foo', app, { exists }), null)
   assert.equal(
-    owningInfoPlist(`${app}/Contents/MacOS/Videorc`, app, { exists }),
-    `${app}/Contents/Info.plist`
+    owningInfoPlist(path.join(sibling, 'Contents', 'MacOS', 'foo'), app, { exists }),
+    null
+  )
+  assert.equal(
+    owningInfoPlist(path.join(app, 'Contents', 'MacOS', 'Videorc'), app, { exists }),
+    path.join(app, 'Contents', 'Info.plist')
   )
 })
 
-test('a bundle scan finds Mach-O files, skips the rest, and uses each bundle floor', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'macos-minos-test-'))
-  try {
-    const app = path.join(dir, 'Videorc.app')
-    const write = (relative, bytes) => {
-      const file = path.join(app, relative)
-      fs.mkdirSync(path.dirname(file), { recursive: true })
-      fs.writeFileSync(file, bytes)
-    }
-    const macho = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
-    write('Contents/Info.plist', 'app')
-    write('Contents/MacOS/Videorc', macho)
-    write('Contents/Resources/ffmpeg/bin/ffmpeg', macho)
-    write('Contents/Resources/ffmpeg/NOTICE.txt', 'text, not code')
-    write('Contents/Library/SystemExtensions/cam.systemextension/Contents/Info.plist', 'ext')
-    write('Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam', macho)
-    fs.symlinkSync('../MacOS/Videorc', path.join(app, 'Contents/Resources/videorc-mcp'))
+test(
+  'a bundle scan finds Mach-O files, skips the rest, and uses each bundle floor',
+  // It plants the Resources/videorc-mcp symlink, which Windows refuses without Developer Mode.
+  { skip: symlinkSkipReason() },
+  () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'macos-minos-test-'))
+    try {
+      const app = path.join(dir, 'Videorc.app')
+      const write = (relative, bytes) => {
+        const file = path.join(app, relative)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, bytes)
+      }
+      const macho = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+      write('Contents/Info.plist', 'app')
+      write('Contents/MacOS/Videorc', macho)
+      write('Contents/Resources/ffmpeg/bin/ffmpeg', macho)
+      write('Contents/Resources/ffmpeg/NOTICE.txt', 'text, not code')
+      write('Contents/Library/SystemExtensions/cam.systemextension/Contents/Info.plist', 'ext')
+      write('Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam', macho)
+      fs.symlinkSync('../MacOS/Videorc', path.join(app, 'Contents/Resources/videorc-mcp'))
 
-    assert.equal(findMachOFiles(app).length, 3)
-    const minos = {
-      'Contents/MacOS/Videorc': '11.0',
-      'Contents/Resources/ffmpeg/bin/ffmpeg': '26.0',
-      'Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam': '13.0'
-    }
-    const objects = scanBundleMinos(app, {
-      readOtool: (file) =>
-        `${file}:\n${buildVersion(minos[path.relative(app, file).split(path.sep).join('/')])}`,
-      readMinimum: (plist) => (fs.readFileSync(plist, 'utf8') === 'app' ? '12.0' : '13.0')
-    })
-    assert.deepEqual(
-      objects.map((object) => [object.label, object.floor]),
-      [
+      assert.equal(findMachOFiles(app).length, 3)
+      const minos = {
+        'Contents/MacOS/Videorc': '11.0',
+        'Contents/Resources/ffmpeg/bin/ffmpeg': '26.0',
+        'Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam': '13.0'
+      }
+      const objects = scanBundleMinos(app, {
+        readOtool: (file) =>
+          `${file}:\n${buildVersion(minos[path.relative(app, file).split(path.sep).join('/')])}`,
+        readMinimum: (plist) => (fs.readFileSync(plist, 'utf8') === 'app' ? '12.0' : '13.0')
+      })
+      assert.deepEqual(
+        objects.map((object) => [object.label, object.floor]),
         [
-          'Videorc.app/Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam',
-          '13.0'
-        ],
-        ['Videorc.app/Contents/MacOS/Videorc', '12.0'],
-        ['Videorc.app/Contents/Resources/ffmpeg/bin/ffmpeg', '12.0']
-      ]
-    )
-    const problems = minosProblems(objects)
-    assert.equal(problems.length, 1)
-    assert.match(
-      problems[0],
-      /^Videorc\.app\/Contents\/Resources\/ffmpeg\/bin\/ffmpeg: needs macOS 26\.0/
-    )
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+          [
+            'Videorc.app/Contents/Library/SystemExtensions/cam.systemextension/Contents/MacOS/cam',
+            '13.0'
+          ],
+          ['Videorc.app/Contents/MacOS/Videorc', '12.0'],
+          ['Videorc.app/Contents/Resources/ffmpeg/bin/ffmpeg', '12.0']
+        ]
+      )
+      const problems = minosProblems(objects)
+      assert.equal(problems.length, 1)
+      assert.match(
+        problems[0],
+        /^Videorc\.app\/Contents\/Resources\/ffmpeg\/bin\/ffmpeg: needs macOS 26\.0/
+      )
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   }
-})
+)

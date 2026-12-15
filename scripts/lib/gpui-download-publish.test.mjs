@@ -385,8 +385,9 @@ test('a changelog every origin already has is not rewritten', () => {
 })
 
 test("the Linux entry makes Electron's Linux notice see 0.39.1, and the macOS one does not", async () => {
+  // A file URL, not a path: import() reads Windows' D:\ as a URL scheme.
   const { evaluateLinuxChangelog } = await import(
-    fileURLToPath(new URL('../../apps/desktop/src/main/linux-update-notice.ts', import.meta.url))
+    new URL('../../apps/desktop/src/main/linux-update-notice.ts', import.meta.url).href
   )
   const afterMac = prepareGpuiChangelog({
     entries: LOCAL,
