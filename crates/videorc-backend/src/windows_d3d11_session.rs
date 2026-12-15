@@ -497,7 +497,7 @@ pub(crate) struct WindowsD3d11VideoPlan {
 /// The output is inside H.264 level 5.1: at most 36,864 macroblocks a frame
 /// and 983,040 a second, no side past 4096. That holds 1440p60, 4K30 and their
 /// portrait twins; 4K60 needs level 5.2 and stays on the legacy bridge.
-fn windows_d3d11_output_fits_qualified_envelope(video: WindowsD3d11VideoPlan) -> bool {
+pub(crate) fn windows_d3d11_output_fits_qualified_envelope(video: WindowsD3d11VideoPlan) -> bool {
     let macroblocks = u64::from(video.width.div_ceil(16)) * u64::from(video.height.div_ceil(16));
     video.width.max(video.height) <= WINDOWS_D3D11_QUALIFIED_MAX_SIDE
         && macroblocks <= WINDOWS_D3D11_QUALIFIED_MAX_FRAME_MACROBLOCKS
@@ -1065,7 +1065,7 @@ mod runtime {
     }
 
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
-    const CAPTURE_SOURCE_ID: u64 = 1;
+    pub(super) const CAPTURE_SOURCE_ID: u64 = 1;
     const CAMERA_SOURCE_ID: u64 = 2;
     const CAPTION_PRIMARY_SOURCE_ID: u64 = 10;
     const CAPTION_AUXILIARY_SOURCE_ID: u64 = 11;
@@ -2224,7 +2224,7 @@ mod runtime {
         Arc::new(StdMutex::new(FrameStore::new(0)))
     }
 
-    fn encoder_config(
+    pub(super) fn encoder_config(
         plan: super::WindowsD3d11VideoPlan,
         low_latency: bool,
     ) -> MediaFoundationEncoderConfig {
@@ -3673,7 +3673,7 @@ mod runtime {
         });
     }
 
-    fn is_transient_pressure(error: &WindowsD3d11Error) -> bool {
+    pub(super) fn is_transient_pressure(error: &WindowsD3d11Error) -> bool {
         matches!(
             error.code,
             WindowsD3d11ErrorCode::TexturePoolExhausted | WindowsD3d11ErrorCode::CommandQueueFull
@@ -3733,6 +3733,29 @@ mod runtime {
         let (scene, _) = committed.render_edit.legs().next()?;
         scene.background.as_ref()?.live.as_ref()?;
         Some(input)
+    }
+
+    /// Issue #3117: the performance check's D3D11 rung draws one layer, the
+    /// benchmark noise where the captured screen would be, with nothing of
+    /// the user's scene, camera or overlays.
+    pub(super) fn benchmark_scene_plan(
+        plan: &WindowsD3d11SessionPlan,
+        sequence: u64,
+        generation: u64,
+        capture_dimensions: (u32, u32),
+    ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
+        build_scene_plan(
+            plan,
+            sequence,
+            generation,
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            Some(capture_dimensions),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5619,7 +5642,7 @@ mod runtime {
             .cloned()
     }
 
-    fn ticket_for_role(
+    pub(super) fn ticket_for_role(
         mut texture: WindowsD3d11TicketedTexture,
         role: WindowsD3d11MediaRole,
         expected_kind: WindowsD3d11ComposedTextureKind,
@@ -5648,6 +5671,9 @@ mod runtime {
         Ok(texture.tickets.swap_remove(ticket_index))
     }
 }
+
+#[cfg(target_os = "windows")]
+pub(crate) mod benchmark;
 
 #[cfg(target_os = "windows")]
 pub(crate) use runtime::{

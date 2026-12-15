@@ -2543,6 +2543,12 @@ export interface PerformanceCheckRung {
   deliveredFps?: number
   drainAfterStopMs?: number
   reasons: string[]
+  /**
+   * Windows (#3117): this rung's verdict is the D3D11 path's, the one a take
+   * with a monitor composes on; the same rung on the CPU compositor is kept
+   * here beside it, never as the recommendation.
+   */
+  cpuCompositor?: PerformanceCheckRung
 }
 
 export interface PerformanceCheckResult {

@@ -10226,6 +10226,21 @@ fn synthetic_hard_content_bgra(
     }
 }
 
+/// Issue #3117: the benchmark scene's noise as the performance check's D3D11
+/// rung uploads it, so the GPU path's rung encodes the same pixels as the CPU
+/// rung's (plan 212 S3). Returns the BGRA bytes and their width and height.
+#[cfg(target_os = "windows")]
+pub(crate) fn benchmark_noise_bgra(
+    sequence: u64,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> (Vec<u8>, u32, u32) {
+    let frame = synthetic_hard_content_bgra(sequence, canvas_width, canvas_height);
+    let width = u32::try_from(frame.width).unwrap_or(u32::MAX);
+    let height = u32::try_from(frame.height).unwrap_or(u32::MAX);
+    (frame.bytes, width, height)
+}
+
 /// The test-pattern source's pixels for one frame. `hard_content` is the
 /// scene's own flag (plan 212 S3: a performance check's benchmark scene, so
 /// the noise belongs to the benchmark and never to a user's test pattern);

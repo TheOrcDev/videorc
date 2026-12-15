@@ -2674,6 +2674,12 @@ pub struct PerformanceCheckRung {
     /// Bounded reason codes; empty when the rung passed.
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// Windows (#3117): a take with a monitor composes on the D3D11 path, so
+    /// this rung's verdict is that path's. The same rung on the CPU
+    /// compositor (a window capture's path, and the one the check measured
+    /// before) is kept here beside it, never as the recommendation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_compositor: Option<Box<PerformanceCheckRung>>,
 }
 
 /// A completed check. `capability_key` names the machine the verdict belongs
