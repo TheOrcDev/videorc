@@ -26,7 +26,10 @@
 //!   the screen gives its full brightness without the system brightness
 //!   changing. macOS 26 tags the colours with their headroom and sets the
 //!   band layers' `preferredDynamicRange` high (the system tone maps them
-//!   into what the screen has now); macOS 14 and 15 set
+//!   into what the screen has now), and also the older
+//!   `wantsExtendedDynamicRangeContent`: without it the screen's headroom
+//!   stayed at 1.0 in the 12-15 check, with it it rose to 2.0. macOS 14
+//!   and 15 set
 //!   `wantsExtendedDynamicRangeContent` and follow the screen's current
 //!   headroom, which AppKit posts as a screen-parameters change. Older
 //!   systems, and every screen without headroom, keep standard white. Still
@@ -262,6 +265,19 @@ impl Range {
                 unsafe {
                     let _: () = msg_send![layer, setPreferredDynamicRange: high.as_ref()];
                 }
+                // Also macOS 14's request, deprecated but still answered on
+                // 26: the tagged range alone left the screen's headroom at
+                // 1.0 in the 12-15 check.
+                // SAFETY: NSObject's respondsToSelector:, then the setter.
+                unsafe {
+                    let responds: bool = msg_send![
+                        layer,
+                        respondsToSelector: sel!(setWantsExtendedDynamicRangeContent:)
+                    ];
+                    if responds {
+                        let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: true];
+                    }
+                }
             }
             Range::Extended => {
                 // SAFETY: macOS 14's setter (checked in `of_system`).
@@ -280,7 +296,18 @@ impl Range {
                 // SAFETY: macOS 26's getter (checked in `of_system`).
                 let range: Option<Retained<NSString>> =
                     unsafe { msg_send![layer, preferredDynamicRange] };
-                json!(range.map(|range| range.to_string()))
+                // SAFETY: as in `apply`.
+                let wants: Option<bool> = unsafe {
+                    let responds: bool = msg_send![
+                        layer,
+                        respondsToSelector: sel!(wantsExtendedDynamicRangeContent)
+                    ];
+                    responds.then(|| msg_send![layer, wantsExtendedDynamicRangeContent])
+                };
+                json!({
+                    "preferredDynamicRange": range.map(|range| range.to_string()),
+                    "wantsExtendedDynamicRangeContent": wants,
+                })
             }
             Range::Extended => {
                 // SAFETY: macOS 14's getter (checked in `of_system`).
