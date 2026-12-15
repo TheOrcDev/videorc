@@ -13777,4 +13777,124 @@ mod tests {
             Some(vec![7, 42])
         );
     }
+
+    /// Plan 263 fix 1: the ring light's panel joining and leaving the set
+    /// while a screen capture runs is taken in place, never by a restart (the
+    /// trade-off: no stop, the same run and generation), and the status
+    /// carries what the updated filter matched at once, which is what the
+    /// ring light confirms its exclusion from. The fake capture thread writes
+    /// the matched ids as `update_filter` does after `updateContentFilter`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_ring_light_panel_joins_a_running_capture_in_place_and_is_matched() {
+        const NOTES: u32 = 42;
+        const RING_LIGHT: u32 = 977;
+        let state = test_state();
+        let video = test_video();
+        let source_key = SourceKey::screen("screen:screencapturekit:5");
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::default()));
+        let (command_tx, command_rx) = std_mpsc::channel::<NativeScreenCommand>();
+        let observed = Arc::new(StdMutex::new(Vec::<Vec<u32>>::new()));
+        let stop_seen = Arc::new(AtomicBool::new(false));
+        let thread_shared = Arc::clone(&shared);
+        let thread_observed = Arc::clone(&observed);
+        let thread_stop_seen = Arc::clone(&stop_seen);
+        let join_handle = thread::Builder::new()
+            .name("videorc-test-fake-ring-light-filter".to_string())
+            .spawn(move || {
+                loop {
+                    match command_rx.recv() {
+                        Ok(NativeScreenCommand::UpdateFilter(request)) => {
+                            let ids = request.protected_overlay_window_ids.clone();
+                            thread_observed.lock().unwrap().push(ids.clone());
+                            // Every protected window is on screen here.
+                            thread_shared.lock().unwrap().matched_protected_window_ids =
+                                Some(matched_protected_overlay_window_ids(ids.clone(), &ids));
+                            let _ = request.reply.send(Ok(2));
+                        }
+                        Ok(NativeScreenCommand::Swap(request)) => {
+                            let _ = request.reply.send(Err("unexpected swap".to_string()));
+                        }
+                        Ok(NativeScreenCommand::Resize(request)) => {
+                            let _ = request.reply.send(Err("unexpected resize".to_string()));
+                        }
+                        Ok(NativeScreenCommand::Stop) => {
+                            thread_stop_seen.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn fake screen native thread");
+        shared.lock().unwrap().matched_protected_window_ids = Some(vec![NOTES]);
+        {
+            let mut slot = state.preview_screen.lock().await;
+            slot.source_key = Some(source_key.clone());
+            slot.run_id = Some("run-1".to_string());
+            let mut status = starting_screen_status(&source_key, &video);
+            status.state = PreviewScreenState::Live;
+            status.message = Some("Live".to_string());
+            status.matched_protected_window_ids = Some(vec![NOTES]);
+            slot.status = status;
+            slot.start_generation = 1;
+            slot.active_generation = Some(1);
+            slot.active = Some(NativeScreenPreviewThread {
+                shared: Arc::clone(&shared),
+                source: SelectedScreenSource {
+                    source_id: source_key.id.clone(),
+                    source_kind: PreviewScreenSourceKind::Screen,
+                    callback_cadence: ScreenCaptureCallbackCadence::Authoritative,
+                    display_id: Some(5),
+                    window_id: None,
+                },
+                ffmpeg_path: resolve_ffmpeg_path(None),
+                video: video.clone(),
+                include_cursor: true,
+                exclude_current_process_windows: false,
+                protected_overlay_window_ids: vec![NOTES],
+            });
+            slot.native_supervisor.lock().await.active = Some(OwnedNativeScreenPreviewThread {
+                stop_tx: command_tx,
+                join_handle: Some(join_handle),
+            });
+        }
+
+        // The ring light arms: its panel joins Notes in the set.
+        let mut params = screen_params(Some("screen:screencapturekit:5"), None);
+        params.protected_overlay_window_ids = vec![NOTES, RING_LIGHT];
+        let status = start_preview_screen(state.clone(), params).await;
+        assert_eq!(status.state, PreviewScreenState::Live);
+        assert_eq!(
+            status.message.as_deref(),
+            Some(SCREEN_PREVIEW_REUSED_EXCLUSION_APPLIED_MESSAGE)
+        );
+        assert_eq!(
+            status.matched_protected_window_ids,
+            Some(vec![NOTES, RING_LIGHT]),
+            "the ring light confirms from the matched ids at once"
+        );
+
+        // The light goes off: the panel leaves the set the same way.
+        let mut params = screen_params(Some("screen:screencapturekit:5"), None);
+        params.protected_overlay_window_ids = vec![NOTES];
+        let status = start_preview_screen(state.clone(), params).await;
+        assert_eq!(
+            status.message.as_deref(),
+            Some(SCREEN_PREVIEW_REUSED_EXCLUSION_APPLIED_MESSAGE)
+        );
+        assert_eq!(status.matched_protected_window_ids, Some(vec![NOTES]));
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![vec![NOTES, RING_LIGHT], vec![NOTES]]
+        );
+        assert!(
+            !stop_seen.load(Ordering::SeqCst),
+            "the ring light must never stop the capture"
+        );
+        let slot = state.preview_screen.lock().await;
+        assert_eq!(slot.run_id.as_deref(), Some("run-1"), "the same run");
+        assert_eq!(slot.active_generation, Some(1), "the same generation");
+    }
 }
