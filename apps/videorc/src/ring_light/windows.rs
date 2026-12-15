@@ -536,7 +536,7 @@ impl Presenter for WinPresenter {
         json!({
             "strips": strips,
             "lit": self.lit,
-            "screen": self.drawn.as_ref().map(|(id, _)| id.as_str()),
+            "screen": self.drawn.as_ref().map(|drawn| drawn.0.as_str()),
         })
     }
 }

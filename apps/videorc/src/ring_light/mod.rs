@@ -725,7 +725,6 @@ impl RingLightController {
         self.core.settings()
     }
 
-    /// One press of the toggle (the button, ⌘K, the shortcut).
     /// One press of the toggle by the streamer (the button, ⌘K, the
     /// shortcut, a remote key): the light is theirs, not auto-on's.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -1667,8 +1666,10 @@ mod tests {
     /// Neon review 3: closed, nothing turns it on until the window is back.
     #[test]
     fn a_closed_main_window_refuses_a_turn_on() {
-        let (mut core, _, _) =
-            core_with(vec![screen("laptop", true, true)], RingLightSettings::default());
+        let (mut core, _, _) = core_with(
+            vec![screen("laptop", true, true)],
+            RingLightSettings::default(),
+        );
         let now = Instant::now();
         core.main_window_closed();
         assert!(!core.set_on(true, now));

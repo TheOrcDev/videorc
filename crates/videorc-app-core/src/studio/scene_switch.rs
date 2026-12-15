@@ -908,6 +908,10 @@ impl Inner {
         options: &TransactionOptions,
         session_active: bool,
     ) -> Minted {
+        // The switch hands the backend its own exclusion list: the cache of
+        // what the backend holds can no longer vouch for it (Neon re-review
+        // 2), so the next change is always sent.
+        self.exclusion.forget_sent();
         let switch = &mut self.scenes.switch;
         let now = now_ms();
         let intent = (switch.intent_id + 1).max(now);

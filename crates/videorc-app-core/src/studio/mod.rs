@@ -987,6 +987,13 @@ struct Exclusion {
 }
 
 impl Exclusion {
+    /// Plan 263 R3: a scene or source switch, or a capture that stopped,
+    /// leaves the backend holding a list this cache never saw: forget it,
+    /// so the next change is sent whatever it was.
+    fn forget_sent(&mut self) {
+        self.sent = None;
+    }
+
     fn held_by(&self, pid: u32) -> &[u32] {
         match &self.sent {
             Some((sent_pid, ids)) if *sent_pid == pid => ids,
@@ -3165,7 +3172,7 @@ impl<B: StudioBackend> Studio<B> {
         // it. Read before the Studio's lock.
         let running = self.telemetry.borrow().preview_screen.clone();
         let request = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
@@ -3178,6 +3185,9 @@ impl<B: StudioBackend> Studio<B> {
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
             let Some(params) = running_screen_params(&inner, running.as_ref(), in_session) else {
+                // No capture runs: the next one starts from an explicit
+                // list, never from what this cache last saw.
+                inner.exclusion.forget_sent();
                 return;
             };
             if inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
