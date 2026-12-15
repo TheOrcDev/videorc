@@ -936,6 +936,15 @@ async fn update_settings_writes_a_custom_preset_and_the_output_pages_rate() {
     );
 }
 
+/// A chosen recordings folder as `videorc.recordingsFolder` stores it, at an
+/// absolute path on every system: a stored folder is kept only when its path
+/// is absolute (`StoredFolder::from_stored`), and `/srv/...` is not on
+/// Windows (no drive), so a Unix path there reads as no folder at all.
+fn stored_folder(display_name: &str) -> Value {
+    let path = std::env::temp_dir().join("Media").join("Takes");
+    json!({ "path": path.to_string_lossy(), "displayName": display_name })
+}
+
 /// Plan 262 B1: `recordingFolder: "default"` is Output's Use default: the
 /// folder this app reads (`videorc.recordingsFolder`) goes, and Electron's
 /// record of one too, so the next start really records into the default.
@@ -946,7 +955,7 @@ async fn update_settings_default_folder_forgets_the_chosen_folder() {
         let mut state = backend.lock();
         state.settings.insert(
             keys::RECORDINGS_FOLDER.into(),
-            Value::String(json!({"path": "/srv/Takes", "displayName": "Takes"}).to_string()),
+            Value::String(stored_folder("Takes").to_string()),
         );
         state.settings.insert(
             keys::SETTINGS.into(),
@@ -1000,13 +1009,9 @@ async fn get_settings_names_the_folder_this_app_records_into() {
     })
     .to_string();
     let cases = [
+        (Some(stored_folder("Takes")), electron.clone(), "Takes"),
         (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": "Takes"})),
-            electron.clone(),
-            "Takes",
-        ),
-        (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": " "})),
+            Some(stored_folder(" ")),
             "{}".to_string(),
             crate::studio::recordings_folder::copy::CHOSEN_FOLDER,
         ),
