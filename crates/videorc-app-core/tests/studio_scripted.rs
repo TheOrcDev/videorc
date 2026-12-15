@@ -2504,6 +2504,46 @@ async fn the_same_list_after_a_capture_stopped_is_sent_again() {
     );
 }
 
+/// Neon round 3: after the cache forgot what the backend holds, clearing
+/// the list to empty on a running capture is sent (never skipped because
+/// "nothing sent" read as "sent []"), so the backend stops excluding it.
+#[tokio::test]
+async fn clearing_to_empty_after_the_cache_forgot_is_sent() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![412]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // The capture stops and the list changes meanwhile: the cache forgets.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({ "state": "source-missing" }),
+        })
+        .await;
+    studio.set_protected_overlay_window_ids(vec![5]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // A new capture runs (started with its own list); the list empties.
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(Vec::new()).await;
+    assert_eq!(backend.count("preview.screen.start"), 2, "[] is sent");
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.screen_starts[1]
+            .protected_overlay_window_ids
+            .is_empty()
+    );
+}
+
 /// Neon review 1: a session that started with no screen (here the test
 /// pattern) and switched to one mid-session still takes a changed list, on
 /// the screen it runs now and at the session's video.

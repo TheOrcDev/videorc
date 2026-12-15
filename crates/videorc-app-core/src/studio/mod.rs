@@ -994,10 +994,13 @@ impl Exclusion {
         self.sent = None;
     }
 
-    fn held_by(&self, pid: u32) -> &[u32] {
+    /// The list this backend generation holds from this Studio, or `None`
+    /// when this cache can't say (never sent, a switch or a stopped capture
+    /// since): then any list, an empty one included, is sent (Neon round 3).
+    fn held_by(&self, pid: u32) -> Option<&[u32]> {
         match &self.sent {
-            Some((sent_pid, ids)) if *sent_pid == pid => ids,
-            _ => &[],
+            Some((sent_pid, ids)) if *sent_pid == pid => Some(ids),
+            _ => None,
         }
     }
 }
@@ -3190,7 +3193,7 @@ impl<B: StudioBackend> Studio<B> {
                 inner.exclusion.forget_sent();
                 return;
             };
-            if inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
+            if inner.exclusion.held_by(pid) == Some(inner.exclusion.wanted.as_slice()) {
                 return;
             }
             let reason = if in_session { "in-session" } else { "idle" };
