@@ -85,20 +85,29 @@ const STRESS_CORNERS = ['top-left', 'bottom-left', 'top-right', 'bottom-right']
 /**
  * Each scene revision the compositor rendered, and how long the preview took
  * to present it (null when it never did). Pure.
+ *
+ * `until` (ms) leaves out revisions the compositor first rendered after it.
+ * The take passes the moment it asked Stop: the samplers keep running while
+ * the stop is polled, and after the take ends the Clips replay buffer re-arms
+ * and commits its own scene revision (~155 ms after teardown on Linux), which
+ * the compositor sampler can catch just before sampling stops, leaving the
+ * preview sampler no time to see it (plan 262 C7 night 2, Wayland).
  */
-export function sceneCatchUp(compositorSamples, previewSamples) {
+export function sceneCatchUp(compositorSamples, previewSamples, { until = Infinity } = {}) {
   const firstSeen = new Map()
   for (const sample of compositorSamples) {
     const revision = sample.frameSceneRevision
     if (typeof revision === 'number' && !firstSeen.has(revision)) firstSeen.set(revision, sample.at)
   }
-  return [...firstSeen].map(([revision, at]) => {
-    const shown = previewSamples.find(
-      (sample) =>
-        typeof sample.scene === 'number' && sample.scene >= revision && sample.at >= at - 50
-    )
-    return { revision, lagMs: shown ? Math.max(0, shown.at - at) : null }
-  })
+  return [...firstSeen]
+    .filter(([, at]) => at <= until)
+    .map(([revision, at]) => {
+      const shown = previewSamples.find(
+        (sample) =>
+          typeof sample.scene === 'number' && sample.scene >= revision && sample.at >= at - 50
+      )
+      return { revision, lagMs: shown ? Math.max(0, shown.at - at) : null }
+    })
 }
 
 function runProcess(command, args) {
@@ -500,7 +509,7 @@ async function runVisibleTake({
 
   const judged = continuity(preview)
   failures.push(...continuityFailures(`${label} during the take`, judged))
-  const lags = sceneCatchUp(compositor, preview)
+  const lags = sceneCatchUp(compositor, preview, { until: takeStopRequestedAt || Infinity })
   for (const { revision, lagMs } of lags) {
     if (lagMs === null || lagMs > 2000) {
       failures.push(

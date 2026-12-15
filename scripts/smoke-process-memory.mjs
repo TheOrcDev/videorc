@@ -19,6 +19,8 @@ import {
   formatCensus,
   ownedProcessLedgerPaths,
   appProcessRoleContract,
+  persistentForkTransientFailures,
+  persistentForkTransients,
   pruneDeadOwnedProcessRecords,
   waitForCleanProcessState,
   waitForNoLiveProcessState
@@ -99,6 +101,7 @@ let runError = null
 let teardownError = null
 let teardownClean = false
 let teardownRecovery = null
+let forkTransients = null
 
 try {
   launched = await launchDevApp({
@@ -141,9 +144,29 @@ try {
   resourceCheckpoints.last = await collectProcessResourceDetails(lastResourceCensus)
   summary = summarizeProcessMemory(samples, { tailWindowMs })
   budgetFailures = evaluateProcessMemoryGate(summary, thresholds)
+  // A process `ps` caught between fork() and execve() is left out of the
+  // census (process-census.mjs `isPreExecForkChild`); say how often.
+  const withForkTransients = samples.filter((sample) => sample.forkTransientRows?.length)
+  forkTransients = {
+    samples: withForkTransients.length,
+    rows: withForkTransients.flatMap((sample) => sample.forkTransientRows).slice(0, 10),
+    persistent: persistentForkTransients(samples)
+  }
+  // One left out in 2+ samples outlived its fork: a stuck child or a real
+  // duplicate of a singleton, which the gate must not hide.
+  budgetFailures = [
+    ...budgetFailures,
+    ...persistentForkTransientFailures(forkTransients.persistent)
+  ]
 
   console.log('\n=== process memory summary ===')
   console.log(formatProcessMemorySummary(summary))
+  console.log(
+    `pre-exec fork children left out: ${forkTransients.samples} sample(s)` +
+      (forkTransients.rows.length
+        ? ` (${[...new Set(forkTransients.rows.map((row) => row.command))].join(', ')})`
+        : '')
+  )
 } catch (error) {
   runError = error
 } finally {
@@ -221,6 +244,7 @@ const report = createPerformanceReport({
     thresholds,
     budgetFailures,
     teardownRecovery,
+    forkTransients,
     stateRoot
   },
   checks

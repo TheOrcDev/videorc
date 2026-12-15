@@ -98,6 +98,34 @@ async function minimiseMainWindow(pid, minimised) {
   return stdout.trim() === String(minimised)
 }
 
+/**
+ * After a window close by its button (`preview-window-os-close`) left the
+ * Preview open: whether the window was still there, and whether a second
+ * close landed. Plan 262 C7 night 2 (X11): the window was alive and a second
+ * WM_DELETE_WINDOW closed it in a few ms, so the app lost the first one. The
+ * step still fails; this names why.
+ */
+export async function lostCloseCause(command, state, closed, { budgetMs = 5000 } = {}) {
+  const sent = await command('preview-window-os-close').then(
+    () => null,
+    (error) => error?.message ?? String(error)
+  )
+  if (sent !== null) return `a second close could not be sent (${sent})`
+  const at = Date.now()
+  const landed = await waitUntil('second close', state, closed, { budgetMs }).then(
+    () => Date.now() - at,
+    () => null
+  )
+  return describeLostClose(landed)
+}
+
+/** The words for a lost close, from how long a second one took (null: never). Pure. */
+export function describeLostClose(secondLandedMs) {
+  return secondLandedMs === null
+    ? 'the window is still open and a second close was lost too'
+    : `the window was still open and a second close landed in ${secondLandedMs} ms: the app lost the first close`
+}
+
 const steps = []
 function record(name, verdict, detail = {}) {
   steps.push({ name, verdict, ...detail })
@@ -189,12 +217,18 @@ export async function runGpuiPreviewWindowProbe() {
         }
       }
       await command('preview-window-os-close')
-      await waitUntil(
-        'closing the window by its button never left the Preview closed',
-        state,
-        (seen) => seen?.closed === true && seen?.floatingOpen === false,
-        { budgetMs: 5000, label: describePreview }
-      )
+      const closedByButton = (seen) => seen?.closed === true && seen?.floatingOpen === false
+      try {
+        await waitUntil(
+          'closing the window by its button never left the Preview closed',
+          state,
+          closedByButton,
+          { budgetMs: 5000, label: describePreview }
+        )
+      } catch (error) {
+        // Still a FAIL; this only names which side lost the close.
+        throw new Error(`${error.message}; ${await lostCloseCause(command, state, closedByButton)}`)
+      }
       await command('preview-toggle-open')
       await settleAt(
         '⌘P never reopened the Preview window',

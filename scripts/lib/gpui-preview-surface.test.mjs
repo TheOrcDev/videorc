@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   boundsMismatch,
   resolveDockedSampleMs,
+  retryRebuiltSurface,
   sampleSustainedPresentation
 } from '../gpui-preview-surface.mjs'
 
@@ -82,5 +83,27 @@ test('sampleSustainedPresentation verifies every endurance interval and catches 
         now: () => dropClock
       }),
     /surface is reconnecting/
+  )
+})
+
+test('retryRebuiltSurface waits for the surface Retry created, not the stale one', () => {
+  // Plan 262 C7 night 2 (X11): right after preview-retry the Preview still read
+  // presenting while the backend's surface was mid-rebuild.
+  const before = { state: 'live', startedAt: '2026-12-15T08:30:33.123+00:00' }
+  assert.equal(retryRebuiltSurface(before, before), false)
+  assert.equal(retryRebuiltSurface(before, { state: 'stopped' }), false)
+  assert.equal(retryRebuiltSurface(before, { state: 'live' }), false)
+  assert.equal(retryRebuiltSurface(before, null), false)
+  assert.equal(
+    retryRebuiltSurface(before, { state: 'starting', startedAt: '2026-12-15T08:30:34.400+00:00' }),
+    false
+  )
+  assert.equal(
+    retryRebuiltSurface(before, { state: 'live', startedAt: '2026-12-15T08:30:34.400+00:00' }),
+    true
+  )
+  assert.equal(
+    retryRebuiltSurface(null, { state: 'live', startedAt: '2026-12-15T08:30:34.400+00:00' }),
+    true
   )
 })
