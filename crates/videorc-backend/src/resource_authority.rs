@@ -365,7 +365,8 @@ impl ResourceAuthority {
         }
         let queue = waiters.entry(asset_id.to_string()).or_default();
         if queue.len() >= MAX_WAITERS_PER_BACKGROUND {
-            queue.remove(0);
+            // The oldest waiter goes unrun: its camera has been re-armed since.
+            drop(queue.remove(0));
         }
         queue.push(waiter);
         Ok(None)
