@@ -1788,10 +1788,20 @@ impl CompositorLiveSources {
         state: &AppState,
     ) -> Option<CompositorCameraSourceChange> {
         let Ok(camera) = try_preview_camera_frame_source(state) else {
-            // A retained handle cannot prove current ownership while the
-            // runtime is contended. Keep its cache/edge, but omit its pixels
-            // until a later publication can verify the authority.
-            self.camera_binding_verified = false;
+            // The runtime is held by someone else this tick. Most holders
+            // only read it (status, cadence evidence, diagnostics); dropping
+            // the camera for their tick put one black camera frame into the
+            // owner's recording (2026-12-15, 7.mp4 frame 1475). The retained
+            // handle was read under the runtime lock; while no publication
+            // identity field (key, active session, generation) has been
+            // touched since, it is exactly what the runtime would hand out
+            // now, so it stays verified. A stop, replacement or re-key bumps
+            // that epoch before it changes anything, so its pixels are
+            // omitted until a later publication can verify the authority.
+            self.camera_binding_verified = self
+                .camera
+                .as_ref()
+                .is_some_and(PreviewCameraFrameSource::publication_unchanged);
             return None;
         };
         // Stop admission clears the key before the physical supervisor takes
@@ -28604,6 +28614,41 @@ mod tests {
         }
     }
 
+    /// 2026-12-15 (owner's 7.mp4, frame 1475): a tick that found the camera
+    /// runtime held by a routine reader drew the camera as the black
+    /// missing-source box for one frame. An unchanged owner keeps its pixels.
+    #[tokio::test]
+    async fn published_same_revision_camera_publication_keeps_pixels_while_a_reader_holds_the_runtime()
+     {
+        let (state, mut sources, mut cache, old_capture) =
+            installed_camera_publication_fixture().await;
+        let pending_change = sources.pending_camera_change.clone();
+        // A status/cadence reader holds the runtime across the ticks.
+        let slot = state.preview_camera.lock().await;
+        let mut published = Vec::new();
+        for sequence in 2..5 {
+            published.push(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    publish_same_revision_camera_frame(&state, &mut sources, &mut cache, sequence),
+                )
+                .await
+                .expect("publication must not await contended capture authority"),
+            );
+        }
+        drop(slot);
+
+        assert!(
+            published
+                .iter()
+                .all(|published| *published == (old_capture, Some(7))),
+            "a contended reader must not black out the camera: {published:?}"
+        );
+        assert!(sources.camera_binding_verified);
+        assert_eq!(sources.pending_camera_change, pending_change);
+        crate::preview_camera::stop_preview_camera(&state).await;
+    }
+
     #[tokio::test]
     async fn published_same_revision_camera_publication_refuses_unverified_mutation_without_blocking()
      {
@@ -28611,15 +28656,18 @@ mod tests {
             installed_camera_publication_fixture().await;
         let pending_change = sources.pending_camera_change.clone();
         // Match the existing preview-camera -> admission lock order. A changed
-        // owner is unverified while its runtime authority cannot be read.
-        let slot = state.preview_camera.lock().await;
+        // owner is unverified while its runtime authority cannot be read: a
+        // stop admission clears the key while the runtime stays held.
+        let mut slot = state.preview_camera.lock().await;
         let mutation = state.begin_capture_recovery_explicit_camera_mutation();
+        let admitted_key = slot.take_source_key_for_test();
         let published = tokio::time::timeout(
             Duration::from_secs(1),
             publish_same_revision_camera_frame(&state, &mut sources, &mut cache, 2),
         )
         .await
         .expect("publication must not await contended capture authority");
+        slot.restore_source_key_for_test(admitted_key);
         drop(slot);
         mutation.finish();
 

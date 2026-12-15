@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, TryLockError, mpsc as std_mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -239,7 +239,10 @@ pub struct PreviewCameraRuntime {
     /// capture session replaces its per-session `FrameStore`.
     surface_backing_tracker: SurfaceBackingTrackerHandle,
     run_id: Option<String>,
-    source_key: Option<SourceKey>,
+    /// Bumped by every mutable access to the publication identity fields
+    /// below (`PublicationField`); frame source handles carry it.
+    publication_epoch: PublicationEpoch,
+    source_key: PublicationField<Option<SourceKey>>,
     starting: Option<PreviewCameraStartKey>,
     /// Completion boundary for the persistent supervisor that owns the current
     /// Starting generation. Layout work that holds shutdown admission across a
@@ -261,7 +264,7 @@ pub struct PreviewCameraRuntime {
     pending_stop_generation: Option<u64>,
     /// Generation of `active`. Kept separate from the next/in-flight start
     /// lease so readers can never observe an old session under a new identity.
-    active_generation: Option<u64>,
+    active_generation: PublicationField<Option<u64>>,
     /// Serializes stop/join/start transitions. A recovery restart must never
     /// overlap the native session it is replacing (or a concurrent user start).
     transition_gate: Arc<tokio::sync::Mutex<()>>,
@@ -273,7 +276,7 @@ pub struct PreviewCameraRuntime {
     /// and before startup readiness can suspend or panic.
     pending_native: Option<PendingNativeCameraThread>,
     disconnected: Option<PreviewCameraRestartSnapshot>,
-    active: Option<NativeCameraPreviewThread>,
+    active: PublicationField<Option<NativeCameraPreviewThread>>,
     poll_task: Option<JoinHandle<()>>,
     /// When the current session acked Live. macOS acks Live as soon as
     /// startRunning() returns — before any frame exists — so a session can be
@@ -649,6 +652,59 @@ pub struct PreviewCameraFrameInfo {
     pub frame_age_ms: u64,
 }
 
+/// The camera runtime's publication identity epoch: bumped by every mutable
+/// access to the fields that decide which capture may publish camera pixels
+/// (`source_key`, `active`, `active_generation`). A frame source handle
+/// remembers the epoch it was read at, so a reader that cannot take the
+/// runtime lock can still tell, without waiting, that nothing could have
+/// stopped or replaced the camera since it last verified the handle.
+#[derive(Debug, Clone, Default)]
+struct PublicationEpoch(Arc<AtomicU64>);
+
+impl PublicationEpoch {
+    fn current(&self) -> u64 {
+        self.0.load(AtomicOrdering::SeqCst)
+    }
+
+    fn bump(&self) {
+        self.0.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+}
+
+/// A publication identity field. Reading goes through `Deref`; any mutable
+/// access (assignment, `take`, `as_mut`, a `&mut` borrow) goes through
+/// `DerefMut` and bumps the runtime's [`PublicationEpoch`] first, so the
+/// compiler guarantees no identity change escapes the epoch.
+#[derive(Debug)]
+struct PublicationField<T> {
+    value: T,
+    epoch: PublicationEpoch,
+}
+
+impl<T> PublicationField<T> {
+    fn new(value: T, epoch: &PublicationEpoch) -> Self {
+        Self {
+            value,
+            epoch: epoch.clone(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for PublicationField<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for PublicationField<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.epoch.bump();
+        &mut self.value
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreviewCameraFrameSource {
     shared: Arc<StdMutex<PreviewCameraShared>>,
@@ -656,6 +712,9 @@ pub struct PreviewCameraFrameSource {
     source_key: Option<SourceKey>,
     target_fps: u32,
     generation: u64,
+    publication_epoch: PublicationEpoch,
+    /// The runtime's publication epoch when this handle was read.
+    publication_epoch_at: u64,
 }
 
 impl PreviewCameraFrameSource {
@@ -667,7 +726,17 @@ impl PreviewCameraFrameSource {
             source_key: Some(SourceKey::camera(camera_id)),
             target_fps: 30,
             generation: 1,
+            publication_epoch: PublicationEpoch::default(),
+            publication_epoch_at: 0,
         }
+    }
+
+    /// No publication identity field of the runtime this handle was read
+    /// from has been touched mutably since: the camera it names was neither
+    /// stopped, replaced nor re-keyed in between. Lock-free, for the
+    /// compositor tick that finds the runtime held by a routine reader.
+    pub(crate) fn publication_unchanged(&self) -> bool {
+        self.publication_epoch.current() == self.publication_epoch_at
     }
 
     pub fn source_key(&self) -> Option<&SourceKey> {
@@ -1029,6 +1098,7 @@ fn log_camera_generation(
 }
 
 pub fn initial_preview_camera_state() -> PreviewCameraRuntime {
+    let publication_epoch = PublicationEpoch::default();
     PreviewCameraRuntime {
         #[cfg(all(test, target_os = "windows"))]
         test_dshow_inventory: None,
@@ -1036,21 +1106,22 @@ pub fn initial_preview_camera_state() -> PreviewCameraRuntime {
         lent_to_talk_show: false,
         surface_backing_tracker: SurfaceBackingTrackerHandle::default(),
         run_id: None,
-        source_key: None,
+        source_key: PublicationField::new(None, &publication_epoch),
         starting: None,
         starting_transition_completion: None,
         starting_recovery_epoch: None,
         starting_layout_intent_id: None,
         start_generation: 0,
         pending_stop_generation: None,
-        active_generation: None,
+        active_generation: PublicationField::new(None, &publication_epoch),
         transition_gate: Arc::new(tokio::sync::Mutex::new(())),
         failed_recovery_retry: None,
         pending_native: None,
         disconnected: None,
-        active: None,
+        active: PublicationField::new(None, &publication_epoch),
         poll_task: None,
         live_acked_at: None,
+        publication_epoch,
     }
 }
 
@@ -1660,8 +1731,8 @@ async fn retire_superseded_camera_recovery(
             ));
             slot.status = status.clone();
             slot.run_id = None;
-            slot.source_key = None;
-            slot.active_generation = None;
+            *slot.source_key = None;
+            *slot.active_generation = None;
             slot.live_acked_at = None;
             (status, SourceLifecycleStatus::Stopped, true)
         }
@@ -1995,8 +2066,8 @@ async fn start_registered_preview_camera(
                         .expect("matching pending camera owner");
                     slot.status = status.clone();
                     slot.run_id = Some(run_id.clone());
-                    slot.source_key = Some(source_key.clone());
-                    slot.active = Some(NativeCameraPreviewThread {
+                    *slot.source_key = Some(source_key.clone());
+                    *slot.active = Some(NativeCameraPreviewThread {
                         stop_tx: owned.stop_tx,
                         join_handle: owned.join_handle.take(),
                         shared: Arc::clone(&shared),
@@ -2009,7 +2080,7 @@ async fn start_registered_preview_camera(
                         configured_output: (width, height),
                         capture_target,
                     });
-                    slot.active_generation = Some(start_lease.generation);
+                    *slot.active_generation = Some(start_lease.generation);
                     slot.failed_recovery_retry = None;
                     slot.live_acked_at = Some(Instant::now());
                     true
@@ -2181,11 +2252,11 @@ async fn retire_panicked_camera_generation(
             // predecessor/current native session this panicked transition must
             // reconcile before a replacement is admitted physically.
             let pending = slot.pending_native.take();
-            let owns_active = slot.active_generation == Some(lease.generation);
+            let owns_active = *slot.active_generation == Some(lease.generation);
             let active = slot.active.take();
             let had_active = active.is_some();
             if had_active {
-                slot.active_generation = None;
+                *slot.active_generation = None;
                 slot.run_id = None;
                 slot.live_acked_at = None;
             }
@@ -2266,7 +2337,7 @@ async fn retire_panicked_camera_generation(
     slot.starting_transition_completion = None;
     slot.starting_recovery_epoch = None;
     slot.starting_layout_intent_id = None;
-    slot.source_key = Some(lease.key.source_key.clone());
+    *slot.source_key = Some(lease.key.source_key.clone());
     slot.status = failed.clone();
     registry.acquire(lease.key.source_key.clone(), SourceConsumerReason::Preview);
     registry.set_status(lease.key.source_key.clone(), SourceLifecycleStatus::Failed);
@@ -2337,7 +2408,7 @@ async fn retire_superseded_camera_recovery_after_panic(
     ));
     slot.status = status.clone();
     slot.run_id = None;
-    slot.source_key = None;
+    *slot.source_key = None;
     slot.starting_recovery_epoch = None;
     slot.starting_layout_intent_id = None;
     slot.failed_recovery_retry = None;
@@ -2616,7 +2687,7 @@ fn camera_restart_snapshot_from_slot(
         return None;
     }
     let active = slot.active.as_ref()?;
-    let generation = slot.active_generation?;
+    let generation = (*slot.active_generation)?;
     let source_key = slot.source_key.clone()?;
     let camera_id = active.camera_id.clone();
     if source_key != SourceKey::camera(camera_id.clone()) {
@@ -2747,7 +2818,7 @@ async fn begin_forced_camera_restart(
         };
         slot.status = starting.clone();
         slot.run_id = None;
-        slot.source_key = Some(expected.source_key.clone());
+        *slot.source_key = Some(expected.source_key.clone());
         slot.starting = Some(start_key);
         slot.starting_recovery_epoch = Some(recovery_epoch);
         slot.starting_layout_intent_id = None;
@@ -2857,7 +2928,7 @@ async fn begin_failed_camera_recovery_retry(
         };
         slot.status = starting.clone();
         slot.run_id = None;
-        slot.source_key = Some(expected_source_key.clone());
+        *slot.source_key = Some(expected_source_key.clone());
         slot.starting = Some(start_key);
         slot.starting_recovery_epoch = Some(recovery_epoch);
         slot.starting_layout_intent_id = None;
@@ -3033,6 +3104,19 @@ pub(crate) async fn preview_camera_status_and_starting_identity(
     )
 }
 
+#[cfg(test)]
+impl PreviewCameraRuntime {
+    /// Test seam: clear the publication key as stop admission does, while the
+    /// caller keeps holding the runtime.
+    pub(crate) fn take_source_key_for_test(&mut self) -> Option<SourceKey> {
+        self.source_key.take()
+    }
+
+    pub(crate) fn restore_source_key_for_test(&mut self, key: Option<SourceKey>) {
+        *self.source_key = key;
+    }
+}
+
 /// Legacy test seam for proving physical exclusivity. Production callers must
 /// not wait for this gate before registering intent: stop/start supersession is
 /// admitted under the runtime lock and the persistent supervisor waits here.
@@ -3117,7 +3201,7 @@ async fn try_begin_preview_camera_stop_supervised(
             ));
             slot.status = status.clone();
             slot.run_id = None;
-            slot.source_key = None;
+            *slot.source_key = None;
             slot.starting = None;
             slot.starting_transition_completion = None;
             slot.starting_recovery_epoch = None;
@@ -3317,7 +3401,7 @@ fn prepare_camera_reconnect(
         return None;
     }
     let expected = slot.disconnected.take()?;
-    if slot.active_generation != Some(expected.generation)
+    if *slot.active_generation != Some(expected.generation)
         || slot.source_key.as_ref() != Some(&expected.source_key)
         || slot.status.state != PreviewCameraState::Disconnected
     {
@@ -3403,7 +3487,7 @@ pub async fn preview_camera_latest_frame_info(state: &AppState) -> Option<Previe
 
 pub(crate) fn source_identity_locked(slot: &PreviewCameraRuntime) -> Option<(SourceKey, u64)> {
     slot.active.as_ref()?;
-    Some((slot.source_key.clone()?, slot.active_generation?))
+    Some((slot.source_key.clone()?, (*slot.active_generation)?))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -3417,7 +3501,7 @@ pub(crate) fn available_frame_source_locked(
 
 pub(crate) fn frame_source_locked(slot: &PreviewCameraRuntime) -> Option<PreviewCameraFrameSource> {
     let active = slot.active.as_ref()?;
-    let generation = slot.active_generation?;
+    let generation = (*slot.active_generation)?;
     Some(PreviewCameraFrameSource {
         shared: Arc::clone(&active.shared),
         layout: active.layout.clone(),
@@ -3430,6 +3514,8 @@ pub(crate) fn frame_source_locked(slot: &PreviewCameraRuntime) -> Option<Preview
             .map(|_| SourceKey::camera(active.camera_id.clone())),
         target_fps: active.effective_fps,
         generation,
+        publication_epoch: slot.publication_epoch.clone(),
+        publication_epoch_at: slot.publication_epoch.current(),
     })
 }
 
@@ -3706,14 +3792,14 @@ async fn set_camera_status(state: &AppState, status: PreviewCameraStatus) {
         let mut slot = state.preview_camera.lock().await;
         slot.status = status.clone();
         slot.run_id = None;
-        slot.source_key = status.camera_id.clone().map(SourceKey::camera);
+        *slot.source_key = status.camera_id.clone().map(SourceKey::camera);
         slot.starting = None;
         slot.starting_transition_completion = None;
         slot.starting_recovery_epoch = None;
         slot.starting_layout_intent_id = None;
         slot.failed_recovery_retry = None;
         if slot.active.is_none() {
-            slot.active_generation = None;
+            *slot.active_generation = None;
         }
     }
     {
@@ -3738,9 +3824,9 @@ async fn stop_current_camera_for_restart_if_admitted(
         if !camera_start_admission_is_current_locked(state, &slot, lease, recovery_epoch) {
             return false;
         }
-        let generation = slot.active_generation;
+        let generation = *slot.active_generation;
         slot.run_id = None;
-        slot.active_generation = None;
+        *slot.active_generation = None;
         slot.live_acked_at = None;
         (slot.active.take(), slot.poll_task.take(), generation)
     };
@@ -3913,7 +3999,7 @@ async fn begin_camera_start(
     slot.starting_transition_completion = Some(Arc::clone(&lease.transition_completion));
     slot.status = status.clone();
     slot.run_id = None;
-    slot.source_key = Some(start_key.source_key.clone());
+    *slot.source_key = Some(start_key.source_key.clone());
     slot.starting = Some(start_key);
     slot.starting_recovery_epoch = None;
     slot.starting_layout_intent_id = layout_intent_id;
@@ -4021,12 +4107,12 @@ async fn set_camera_status_for_start(
         }
         slot.status = status.clone();
         slot.run_id = None;
-        slot.source_key = source_key;
+        *slot.source_key = source_key;
         if status.state != PreviewCameraState::Failed {
             slot.failed_recovery_retry = None;
         }
         if slot.active.is_none() {
-            slot.active_generation = None;
+            *slot.active_generation = None;
         }
     }
     {
@@ -4174,7 +4260,7 @@ async fn test_install_live_camera_slot_for_layout(
         );
     }
     let mut slot = state.preview_camera.lock().await;
-    slot.source_key = Some(SourceKey::camera(camera_id.to_string()));
+    *slot.source_key = Some(SourceKey::camera(camera_id.to_string()));
     slot.status.state = PreviewCameraState::Live;
     slot.status.camera_id = Some(camera_id.to_string());
     slot.status.device_unique_id = Some(camera_id.to_string());
@@ -4189,13 +4275,13 @@ async fn test_install_live_camera_slot_for_layout(
     slot.status.sequence = fresh_frame.then_some(42);
     slot.disconnected = None;
     slot.start_generation = slot.start_generation.wrapping_add(1).max(1);
-    slot.active_generation = Some(slot.start_generation);
+    *slot.active_generation = Some(slot.start_generation);
     slot.live_acked_at = Some(if fresh_frame {
         Instant::now()
     } else {
         Instant::now() - CAMERA_FIRST_FRAME_REUSE_GRACE - Duration::from_secs(1)
     });
-    slot.active = Some(NativeCameraPreviewThread {
+    *slot.active = Some(NativeCameraPreviewThread {
         stop_tx,
         join_handle: None,
         shared,
@@ -4324,8 +4410,8 @@ pub(crate) async fn test_install_starting_camera_generation(
     slot.disconnected = None;
     slot.start_generation = slot.start_generation.wrapping_add(1).max(1);
     slot.pending_stop_generation = None;
-    slot.active_generation = None;
-    slot.source_key = Some(source_key.clone());
+    *slot.active_generation = None;
+    *slot.source_key = Some(source_key.clone());
     slot.starting = Some(start_key);
     slot.starting_recovery_epoch = None;
     slot.starting_layout_intent_id = layout_intent_id;
@@ -4335,7 +4421,7 @@ pub(crate) async fn test_install_starting_camera_generation(
     slot.status.target_fps = video.fps;
     slot.status.frames_captured = 0;
     slot.status.sequence = None;
-    slot.active = None;
+    *slot.active = None;
     PreviewCameraStartingIdentity {
         source_key,
         generation: slot.start_generation,
@@ -4379,12 +4465,12 @@ pub(crate) async fn test_publish_starting_camera_live(
     slot.status.actual_height = Some(video.height);
     slot.status.frames_captured = 42;
     slot.status.sequence = Some(42);
-    slot.active_generation = Some(expected.generation);
+    *slot.active_generation = Some(expected.generation);
     slot.starting = None;
     slot.starting_transition_completion = None;
     slot.starting_layout_intent_id = None;
     slot.live_acked_at = Some(Instant::now());
-    slot.active = Some(NativeCameraPreviewThread {
+    *slot.active = Some(NativeCameraPreviewThread {
         stop_tx,
         join_handle: None,
         shared,
@@ -4428,14 +4514,14 @@ pub(crate) async fn test_advance_live_camera_generation(state: &AppState, sequen
     slot.disconnected = None;
     slot.start_generation = slot.start_generation.wrapping_add(1).max(1);
     let generation = slot.start_generation;
-    slot.active_generation = Some(generation);
+    *slot.active_generation = Some(generation);
     slot.failed_recovery_retry = None;
     slot.status.state = PreviewCameraState::Live;
     slot.status.frames_captured = sequence;
     slot.status.sequence = Some(sequence);
     slot.status.actual_width = Some(configured_output.0);
     slot.status.actual_height = Some(configured_output.1);
-    slot.active = Some(NativeCameraPreviewThread {
+    *slot.active = Some(NativeCameraPreviewThread {
         stop_tx,
         join_handle: None,
         shared,
@@ -9892,8 +9978,8 @@ mod tests {
         slot.start_generation = slot.start_generation.wrapping_add(1).max(1);
         let generation = slot.start_generation;
         slot.pending_stop_generation = None;
-        slot.active_generation = Some(generation);
-        slot.source_key = Some(source_key.clone());
+        *slot.active_generation = Some(generation);
+        *slot.source_key = Some(source_key.clone());
         slot.status = PreviewCameraStatus {
             state: PreviewCameraState::Live,
             camera_id: Some(source_key.id.clone()),
@@ -9920,7 +10006,7 @@ mod tests {
             system_effect: None,
             camera_background: None,
         };
-        slot.active = Some(NativeCameraPreviewThread {
+        *slot.active = Some(NativeCameraPreviewThread {
             stop_tx,
             join_handle: Some(join_handle),
             shared,
@@ -10447,7 +10533,7 @@ mod tests {
             slot.starting = None;
             slot.starting_transition_completion = None;
             slot.starting_layout_intent_id = None;
-            slot.source_key = None;
+            *slot.source_key = None;
             slot.status = idle_status(Some("Fenced generation superseded.".to_string()));
         }
         tokio::task::yield_now().await;
@@ -10660,7 +10746,7 @@ mod tests {
         old_status.message = Some("Existing camera session remains live.".to_string());
         {
             let mut slot = state.preview_camera.lock().await;
-            slot.source_key = Some(old_source_key.clone());
+            *slot.source_key = Some(old_source_key.clone());
             slot.status = old_status.clone();
             slot.start_generation = 7;
         }
@@ -11264,8 +11350,8 @@ mod tests {
         .await;
         let stale_thread = {
             let mut slot = state.preview_camera.lock().await;
-            slot.source_key = None;
-            slot.active_generation = None;
+            *slot.source_key = None;
+            *slot.active_generation = None;
             slot.status = idle_status(Some("The late session is no longer desired.".to_string()));
             slot.active.take().expect("fake late native thread")
         };
@@ -11320,10 +11406,10 @@ mod tests {
         {
             let mut slot = state.preview_camera.lock().await;
             let mut spawned = slot.active.take().expect("fake spawned native camera");
-            slot.active_generation = None;
+            *slot.active_generation = None;
             slot.start_generation = lease.generation;
             slot.starting = Some(lease.key.clone());
-            slot.source_key = Some(source_key.clone());
+            *slot.source_key = Some(source_key.clone());
             slot.status = test_camera_starting_status(&source_key, &video);
             slot.pending_native = Some(PendingNativeCameraThread {
                 generation: lease.generation,
@@ -11422,9 +11508,9 @@ mod tests {
             let mut slot = state.preview_camera.lock().await;
             slot.start_generation = lease.generation;
             slot.starting = Some(lease.key.clone());
-            slot.source_key = Some(source_key.clone());
+            *slot.source_key = Some(source_key.clone());
             slot.status = test_camera_starting_status(&source_key, &video);
-            assert_eq!(slot.active_generation, Some(1));
+            assert_eq!(*slot.active_generation, Some(1));
         }
 
         let gate = Arc::clone(&state.preview_camera.lock().await.transition_gate);
@@ -11480,9 +11566,9 @@ mod tests {
         let shared = Arc::new(StdMutex::new(PreviewCameraShared::default()));
         let (stop_tx, _stop_rx) = std_mpsc::channel();
         let mut slot = state.preview_camera.lock().await;
-        slot.source_key = Some(source_key.clone());
+        *slot.source_key = Some(source_key.clone());
         slot.start_generation = generation;
-        slot.active_generation = Some(generation);
+        *slot.active_generation = Some(generation);
         slot.status = PreviewCameraStatus {
             state: PreviewCameraState::Live,
             camera_id: Some(source_key.id.clone()),
@@ -11509,7 +11595,7 @@ mod tests {
             system_effect: None,
             camera_background: None,
         };
-        slot.active = Some(NativeCameraPreviewThread {
+        *slot.active = Some(NativeCameraPreviewThread {
             stop_tx,
             join_handle: None,
             shared: Arc::clone(&shared),
@@ -11594,7 +11680,7 @@ mod tests {
         };
         camera_connection_changed(&state, &event).await;
         let mut slot = state.preview_camera.lock().await;
-        slot.active_generation = Some(8);
+        *slot.active_generation = Some(8);
         let event = crate::device_watch::CameraConnectionEvent {
             connected: true,
             ..event
@@ -11666,7 +11752,7 @@ mod tests {
         );
         let slot = state.preview_camera.lock().await;
         assert_eq!(slot.start_generation, 8);
-        assert_eq!(slot.active_generation, Some(7));
+        assert_eq!(*slot.active_generation, Some(7));
         assert!(
             slot.active.is_some(),
             "CAS alone must not overlap or discard the old session"
@@ -11715,7 +11801,7 @@ mod tests {
             "the stale recovery ticket cannot turn a Hot layout reuse into a physical restart"
         );
         let slot = state.preview_camera.lock().await;
-        assert_eq!(slot.active_generation, Some(17));
+        assert_eq!(*slot.active_generation, Some(17));
         assert!(
             slot.active
                 .as_ref()
@@ -11769,7 +11855,7 @@ mod tests {
         let slot = state.preview_camera.lock().await;
         assert_eq!(slot.starting.as_ref(), Some(&operator_lease.key));
         assert_eq!(slot.starting_recovery_epoch, None);
-        assert_eq!(slot.active_generation, Some(expected.generation));
+        assert_eq!(*slot.active_generation, Some(expected.generation));
     }
 
     #[tokio::test]
@@ -11806,7 +11892,7 @@ mod tests {
         assert_eq!(status.state, PreviewCameraState::Live);
         let slot = state.preview_camera.lock().await;
         assert_eq!(slot.status, predecessor_status);
-        assert_eq!(slot.active_generation, Some(expected.generation));
+        assert_eq!(*slot.active_generation, Some(expected.generation));
         assert!(slot.starting.is_none());
         assert!(slot.starting_recovery_epoch.is_none());
         assert!(
@@ -11985,8 +12071,8 @@ mod tests {
             } else {
                 slot.status = live_status.clone();
                 slot.run_id = Some("replacement-camera-run".to_string());
-                slot.source_key = Some(source_key.clone());
-                slot.active = Some(NativeCameraPreviewThread {
+                *slot.source_key = Some(source_key.clone());
+                *slot.active = Some(NativeCameraPreviewThread {
                     stop_tx: replacement_stop_tx,
                     join_handle: None,
                     shared: Arc::new(StdMutex::new(PreviewCameraShared::default())),
@@ -11999,7 +12085,7 @@ mod tests {
                     configured_output: (video.width, video.height),
                     capture_target: camera_capture_target_dimensions(&layout, &video),
                 });
-                slot.active_generation = Some(replacement_generation);
+                *slot.active_generation = Some(replacement_generation);
                 slot.live_acked_at = Some(Instant::now());
                 true
             }
@@ -12014,7 +12100,7 @@ mod tests {
             PreviewCameraState::Live
         );
         assert_eq!(
-            state.preview_camera.lock().await.active_generation,
+            *state.preview_camera.lock().await.active_generation,
             Some(replacement_generation)
         );
         assert_eq!(live_sessions.load(Ordering::SeqCst), 0);
@@ -12162,7 +12248,7 @@ mod tests {
         assert_eq!(status.state, PreviewCameraState::Live);
         let slot = state.preview_camera.lock().await;
         assert_eq!(slot.start_generation, 24);
-        assert_eq!(slot.active_generation, Some(23));
+        assert_eq!(*slot.active_generation, Some(23));
         assert!(slot.starting.is_none());
         assert!(slot.starting_recovery_epoch.is_none());
         assert!(
@@ -12294,9 +12380,9 @@ mod tests {
             let mut slot = state.preview_camera.lock().await;
             assert!(claim_camera_start(&mut slot, &prepared.lease));
             slot.status.state = PreviewCameraState::Live;
-            slot.source_key = Some(source_key.clone());
-            slot.active_generation = Some(prepared.lease.generation);
-            slot.active = Some(NativeCameraPreviewThread {
+            *slot.source_key = Some(source_key.clone());
+            *slot.active_generation = Some(prepared.lease.generation);
+            *slot.active = Some(NativeCameraPreviewThread {
                 stop_tx,
                 join_handle: None,
                 shared: Arc::clone(&new_shared),
@@ -12410,7 +12496,7 @@ mod tests {
         assert_eq!(evidence.actual_width, Some(video.width));
         assert_eq!(evidence.actual_height, Some(video.height));
 
-        state.preview_camera.lock().await.active_generation = Some(22);
+        *state.preview_camera.lock().await.active_generation = Some(22);
         assert!(
             preview_camera_recovery_evidence(&state, &snapshot)
                 .await
@@ -13970,7 +14056,7 @@ Error opening input file video=HP HD Camera."#;
         let source_key = SourceKey::camera("camera:avfoundation-native:test");
         {
             let mut slot = state.preview_camera.lock().await;
-            slot.source_key = Some(source_key.clone());
+            *slot.source_key = Some(source_key.clone());
         }
 
         acquire_preview_camera_source(&state, source_key.clone(), SourceLifecycleStatus::Live)
@@ -14064,7 +14150,7 @@ Error opening input file video=HP HD Camera."#;
         let video = test_video();
         {
             let mut slot = state.preview_camera.lock().await;
-            slot.source_key = Some(source_key.clone());
+            *slot.source_key = Some(source_key.clone());
             slot.run_id = Some("run-1".to_string());
             slot.status = PreviewCameraStatus {
                 state: PreviewCameraState::Live,
@@ -14093,8 +14179,8 @@ Error opening input file video=HP HD Camera."#;
                 camera_background: None,
             };
             slot.start_generation = 1;
-            slot.active_generation = Some(1);
-            slot.active = Some(NativeCameraPreviewThread {
+            *slot.active_generation = Some(1);
+            *slot.active = Some(NativeCameraPreviewThread {
                 stop_tx,
                 join_handle: None,
                 shared: Arc::new(StdMutex::new(PreviewCameraShared::default())),
@@ -14180,12 +14266,12 @@ Error opening input file video=HP HD Camera."#;
         let (stop_tx, _stop_rx) = std_mpsc::channel();
         {
             let mut slot = state.preview_camera.lock().await;
-            slot.source_key = Some(source_key.clone());
+            *slot.source_key = Some(source_key.clone());
             slot.status.state = PreviewCameraState::Live;
             slot.status.target_fps = video.fps;
             slot.start_generation = 1;
-            slot.active_generation = Some(1);
-            slot.active = Some(NativeCameraPreviewThread {
+            *slot.active_generation = Some(1);
+            *slot.active = Some(NativeCameraPreviewThread {
                 stop_tx,
                 join_handle: None,
                 shared: Arc::new(StdMutex::new(PreviewCameraShared::default())),
@@ -14238,7 +14324,7 @@ Error opening input file video=HP HD Camera."#;
             slot.status.camera_id = Some("camera:test".to_string());
             slot.status.frames_captured = 0;
             slot.status.sequence = None;
-            slot.source_key = Some(SourceKey::camera("camera:test".to_string()));
+            *slot.source_key = Some(SourceKey::camera("camera:test".to_string()));
             slot.live_acked_at =
                 Some(Instant::now() - CAMERA_FIRST_FRAME_REUSE_GRACE - Duration::from_millis(1));
         }
@@ -14395,7 +14481,7 @@ Error opening input file video=HP HD Camera."#;
             slot.status.camera_id = Some("camera:test".to_string());
             slot.status.frames_captured = 0;
             slot.status.sequence = None;
-            slot.source_key = Some(SourceKey::camera("camera:test".to_string()));
+            *slot.source_key = Some(SourceKey::camera("camera:test".to_string()));
             slot.live_acked_at = Some(Instant::now() - Duration::from_secs(10));
         }
         assert!(!camera_live_session_is_frameless_zombie(&state).await);
@@ -14563,5 +14649,29 @@ Error opening input file video=HP HD Camera."#;
         assert!(lag2.is_some());
         assert_eq!(cap2, cap1);
         assert!(cap2 >= cap1);
+    }
+
+    /// The compositor keeps a camera verified under contention only while
+    /// this epoch holds, so every identity write must move it and no read or
+    /// unrelated field write may.
+    #[test]
+    fn publication_epoch_moves_on_identity_writes_only() {
+        let mut slot = initial_preview_camera_state();
+        let start = slot.publication_epoch.current();
+        let _ = slot.source_key.as_ref();
+        let _ = slot.active.is_some();
+        let _ = *slot.active_generation;
+        slot.status.message = Some("status writes are not identity".to_string());
+        slot.start_generation += 1;
+        assert_eq!(slot.publication_epoch.current(), start);
+
+        *slot.active_generation = Some(3);
+        let after_generation = slot.publication_epoch.current();
+        assert!(after_generation > start);
+        *slot.source_key = Some(SourceKey::camera("camera:avfoundation:epoch"));
+        let after_key = slot.publication_epoch.current();
+        assert!(after_key > after_generation);
+        let _ = slot.active.take();
+        assert!(slot.publication_epoch.current() > after_key);
     }
 }
