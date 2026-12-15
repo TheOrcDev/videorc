@@ -8,18 +8,93 @@
 //!
 //! The files are [`videorc_app_core::bundled`]'s: the checkout's in a dev
 //! build, the package's resources once there is one.
+//!
+//! Plan 264 C1: the streamer's imported pictures (`userData/background-assets`)
+//! are registered too, as Electron's `rehydrateManagedBackgrounds` did, so a
+//! camera background naming one still resolves after a relaunch; and
+//! [`camera_images`] is the one list every camera picker shows: the Images
+//! library, imports included.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
+use videorc_app_core::assets::BackgroundAssetRegistry;
 use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::scenes::background::BUNDLED_BACKGROUNDS;
+use videorc_app_core::studio::camera_background_view::{Image, bundled_images, library_images};
+use videorc_app_core::studio::room_background::MANAGED_BACKGROUND_DIR;
 use videorc_app_core::{BackendState, Logger};
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The picture types an import may be (`SUPPORTED_BACKGROUND_EXTENSIONS`).
+const IMPORTED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Where `backgrounds.import` copies a picture: the user data folder's
+/// `background-assets`, set once at launch by [`install`].
+static IMPORTED_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The imported pictures' folder, once [`install`] has run.
+pub fn imported_dir() -> Option<&'static Path> {
+    IMPORTED_DIR.get().map(PathBuf::as_path)
+}
+
+/// Plan 264 C1: the pictures a camera's Background can use, from the Images
+/// library (`library_images`): each ready slot's picture under its own name,
+/// the streamer's imports included. Before [`install`] (unit tests) it is
+/// the bundled list, as before.
+pub fn camera_images(registry: &BackgroundAssetRegistry) -> Vec<Image> {
+    let bundled = &videorc_app_core::bundled::current().backgrounds;
+    match imported_dir() {
+        Some(imported) => library_images(registry, bundled, imported),
+        None => bundled_images(bundled),
+    }
+}
+
+/// Every imported picture in `dir` as `(assetId, path)`, the asset id being
+/// the file's stem (`collectManagedBackgroundRecords`): only supported
+/// regular files whose stem is a valid asset id, so a thumbnail
+/// (`<id>.thumb.jpg`) never registers; an id already in `taken` (a bundled
+/// picture or a poster) keeps its first owner, and an id with several files
+/// takes the first in name order. A missing folder (a fresh profile) is
+/// none.
+pub fn imported_pictures(dir: &Path, taken: &HashSet<String>) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    let mut seen = taken.clone();
+    let mut pictures = Vec::new();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let supported = IMPORTED_EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext));
+        let valid_id = !stem.is_empty()
+            && stem.len() <= 128
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+        if supported && valid_id && regular && seen.insert(stem.to_string()) {
+            pictures.push((stem.to_string(), path));
+        }
+    }
+    pictures
+}
 
 /// Every bundled picture as `(assetId, path)`: the presets in manifest
 /// order, then the live posters (`live-*.webp` beside them) by name. Only
@@ -48,9 +123,15 @@ pub fn bundled_pictures(dir: &Path) -> Vec<(String, PathBuf)> {
     pictures
 }
 
-/// Registers the bundled pictures at each backend READY (once per
-/// generation). A refusal is logged, never fatal.
-pub fn install(runtime: &Handle, mut backend: watch::Receiver<BackendState>, logger: Logger) {
+/// Registers the bundled and imported pictures at each backend READY (once
+/// per generation). A refusal is logged, never fatal.
+pub fn install(
+    runtime: &Handle,
+    mut backend: watch::Receiver<BackendState>,
+    logger: Logger,
+    user_data_dir: &Path,
+) {
+    let _ = IMPORTED_DIR.set(user_data_dir.join(MANAGED_BACKGROUND_DIR));
     runtime.spawn(async move {
         let mut seen = None;
         loop {
@@ -85,8 +166,12 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
         ));
         return;
     }
+    let taken: HashSet<String> = pictures.iter().map(|(id, _)| id.clone()).collect();
+    let imported = imported_dir()
+        .map(|dir| imported_pictures(dir, &taken))
+        .unwrap_or_default();
     let mut refused = 0usize;
-    for (asset_id, path) in &pictures {
+    for (asset_id, path) in pictures.iter().chain(imported.iter()) {
         let params = json!({ "assetId": asset_id, "path": path.to_string_lossy() });
         if let Err(error) = admin_request(
             bootstrap,
@@ -99,15 +184,15 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
             refused += 1;
             if refused == 1 {
                 logger.warn(format!(
-                    "The backend refused the bundled picture {asset_id}: {error}"
+                    "The backend refused the background picture {asset_id}: {error}"
                 ));
             }
         }
     }
     if refused > 0 {
         logger.warn(format!(
-            "{refused} of {} bundled pictures were refused.",
-            pictures.len()
+            "{refused} of {} background pictures were refused.",
+            pictures.len() + imported.len()
         ));
     }
 }
@@ -126,5 +211,38 @@ mod tests {
         assert!(ids[10..].iter().all(|id| id.starts_with("live-")));
         // Ten backgrounds with three looks each.
         assert_eq!(ids.len(), 10 + 30);
+    }
+
+    /// Plan 264 C1: imports register under their stem; thumbnails, bad
+    /// stems, other types and ids a bundled picture owns are skipped.
+    #[test]
+    fn imported_pictures_register_by_stem_and_skip_thumbnails() {
+        let root = std::env::temp_dir().join(format!(
+            "videorc-imported-pictures-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = &root;
+        let office = "7d0f3c2a-1b2c-4d5e-8f90-123456789abc";
+        for name in [
+            format!("{office}.jpg"),
+            format!("{office}.thumb.jpg"),
+            "second_pic.PNG".to_string(),
+            "bad id.webp".to_string(),
+            "notes.txt".to_string(),
+            "builtin-bg-01.webp".to_string(),
+            "noextension".to_string(),
+        ] {
+            std::fs::write(dir.as_path().join(name), b"fixture").unwrap();
+        }
+        std::fs::create_dir(dir.as_path().join("folder.png")).unwrap();
+        let taken: HashSet<String> = ["builtin-bg-01".to_string()].into_iter().collect();
+        let pictures = imported_pictures(dir.as_path(), &taken);
+        let ids: Vec<&str> = pictures.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![office, "second_pic"]);
+        assert_eq!(pictures[0].1, dir.as_path().join(format!("{office}.jpg")));
+        assert!(imported_pictures(&dir.as_path().join("missing"), &taken).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

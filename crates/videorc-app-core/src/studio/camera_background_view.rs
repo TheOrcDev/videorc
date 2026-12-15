@@ -147,6 +147,69 @@ pub fn bundled_images(root: &std::path::Path) -> Vec<Image> {
         .collect()
 }
 
+/// Plan 264 C1 (`useCameraBackgroundImages`): the Images library's pictures
+/// the camera can use, in slot order under each slot's own name: the ten
+/// slots' built-ins on a fresh profile, and the streamer's imports in the
+/// slots they replaced. Empty, missing and unsupported slots drop out, and
+/// so does a picture whose file is not on disk. Built-ins read from
+/// `bundled_dir`, imports from `imported_dir` (`userData/background-assets`).
+pub fn library_images(
+    registry: &crate::assets::BackgroundAssetRegistry,
+    bundled_dir: &std::path::Path,
+    imported_dir: &std::path::Path,
+) -> Vec<Image> {
+    use crate::assets::{can_apply_slot, resolve_asset_disk_path, slot_asset};
+    registry
+        .slots
+        .iter()
+        .filter(|slot| can_apply_slot(slot))
+        .filter_map(|slot| {
+            let asset = slot_asset(slot, registry)?;
+            let path = resolve_asset_disk_path(asset, bundled_dir, imported_dir)
+                .filter(|path| path.is_file())?;
+            Some(Image {
+                asset_id: asset.id.clone(),
+                name: asset.name.clone(),
+                picture: Some(path.to_string_lossy().into_owned()),
+            })
+        })
+        .collect()
+}
+
+/// Plan 264 C1: Images' "Use as camera background" (a picture tile's ⋯).
+pub const USE_AS_CAMERA_BACKGROUND: &str = "Use as camera background";
+/// The badge on the tile the selected camera uses.
+pub const ON_CAMERA_BADGE: &str = "On camera";
+/// Why "Use as camera background" waits: the picture already is.
+pub const ALREADY_CAMERA_BACKGROUND: &str = "This is your camera background.";
+/// Why it waits on a slot whose file is missing or unsupported (its ⋯ has
+/// Replace image… for that).
+pub const PICTURE_UNAVAILABLE: &str = "Replace this picture first.";
+
+/// Why Images' "Use as camera background" can't run for `asset_id` now, or
+/// none when it can. The same rules as the picture tiles in the camera's
+/// Background section: a camera first, then the platform's stage, then a
+/// closed room; a picture that already is the pick says so.
+pub fn use_as_camera_background_reason(
+    background: &Value,
+    asset_id: &str,
+    camera_selected: bool,
+    room_open: bool,
+    platform: Option<&str>,
+) -> Option<&'static str> {
+    if !camera_selected {
+        return Some(NO_CAMERA);
+    }
+    if let Some(reason) = platform_reason(platform) {
+        return Some(reason);
+    }
+    if room_open {
+        return Some(ROOM_BACKGROUND_UNAVAILABLE);
+    }
+    (choice_id(background) == Some(ChoiceId::Image(asset_id.to_string())))
+        .then_some(ALREADY_CAMERA_BACKGROUND)
+}
+
 /// `CameraBackgroundChoice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::app::bundled_backgrounds::camera_images;
 use gpui::{
     AnyElement, Context, EventEmitter, RenderImage, Role, SharedString, Task, Window, div,
     prelude::*, px,
@@ -23,7 +24,7 @@ use videorc_app_core::studio::camera_background_frames::{
 use videorc_app_core::studio::camera_background_view::{
     CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY, CHOOSE_IMAGE_TITLE, ChoiceId, ChoicesInput,
     DONE_LABEL, LABEL as BACKGROUND_LABEL, OPEN_IMAGES_LABEL, POPOVER_IMAGES, background_for,
-    background_for_choice, bundled_images, choices, images_picked_first,
+    background_for_choice, choices, images_picked_first,
 };
 use videorc_app_core::studio::live_sources::{SwitchStatusLine, copy as live_copy};
 use videorc_app_core::studio::room_frames::{FrameCursor, FramePoll};
@@ -107,7 +108,7 @@ fn section_view(
         &SourcesExtras {
             chat_on_air,
             chat_new_count,
-            images: &bundled_images(&videorc_app_core::bundled::current().backgrounds),
+            images: &camera_images(&snapshot.background_registry),
             platform: Some(runtime_platform()),
         },
     )
@@ -580,7 +581,7 @@ impl QuickSettingsSection {
         let choice = line.choice.clone();
         // The trigger's picture: the Orc over the current pick.
         let art = current_art(line.choice.as_ref(), || {
-            bundled_images(&videorc_app_core::bundled::current().backgrounds)
+            camera_images(&self.studio.background_registry())
         });
 
         Popover::new("quick-settings-background")
@@ -637,7 +638,7 @@ impl QuickSettingsSection {
             .sources
             .camera_id
             .is_some();
-        let images = bundled_images(&videorc_app_core::bundled::current().backgrounds);
+        let images = camera_images(&self.studio.background_registry());
         let picked = match selected {
             Some(ChoiceId::Image(id)) => Some(id.as_str()),
             _ => None,
@@ -708,7 +709,7 @@ impl QuickSettingsSection {
         )
         .open;
         let image_choices = choices(&ChoicesInput {
-            images: &bundled_images(&videorc_app_core::bundled::current().backgrounds),
+            images: &camera_images(&self.studio.background_registry()),
             camera_selected,
             room_open,
             platform: Some(runtime_platform()),

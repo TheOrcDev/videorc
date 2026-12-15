@@ -7,6 +7,7 @@ use gpui::{
     Anchor, AnyElement, Context, Entity, ImageSource, KeyDownEvent, ObjectFit, SharedString,
     Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use serde_json::Value;
 use videorc_app_core::assets::{
     self, BACKGROUND_STYLE_FIELDS, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry,
     BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
@@ -15,6 +16,10 @@ use videorc_app_core::assets::{
     default_background_style, live_background_looks, live_background_shown_look,
     live_background_style_fields, normalize_live_settings, resolve_asset_disk_path, slot_asset,
     slot_display_status, slot_name,
+};
+use videorc_app_core::studio::camera_background_view::{
+    ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE, USE_AS_CAMERA_BACKGROUND, choice_id,
+    use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -40,6 +45,37 @@ use super::images::ImagesPanel;
 pub(super) struct PendingBackgroundReplace {
     pub asset: BackgroundAsset,
     pub chosen_slot_id: String,
+}
+
+/// Plan 264 C1: what Images' camera door ("Use as camera background" in a
+/// picture tile's ⋯, and the "On camera" badge) knows about the selected
+/// camera: whether there is one, its Background, whether a talk-show room
+/// is open and the platform (the stage runs on macOS first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct CameraDoor {
+    pub camera_selected: bool,
+    pub background: Value,
+    pub room_open: bool,
+    pub platform: &'static str,
+}
+
+impl CameraDoor {
+    /// The selected camera's Background is this picture.
+    pub fn on_camera(&self, asset_id: &str) -> bool {
+        self.camera_selected
+            && choice_id(&self.background) == Some(ChoiceId::Image(asset_id.to_string()))
+    }
+
+    /// Why "Use as camera background" waits for this picture, or none.
+    pub fn reason(&self, asset_id: &str) -> Option<&'static str> {
+        use_as_camera_background_reason(
+            &self.background,
+            asset_id,
+            self.camera_selected,
+            self.room_open,
+            Some(self.platform),
+        )
+    }
 }
 
 /// Which background the Adjust-style popover is currently editing.
@@ -560,6 +596,7 @@ pub(super) fn background_slot_tile(
     t: &Theme,
     panel: Entity<ImagesPanel>,
     sliders: Option<&BackgroundStyleSliders>,
+    camera: &CameraDoor,
 ) -> AnyElement {
     let asset = slot_asset(slot, registry);
     let status = slot_display_status(slot, registry);
@@ -709,6 +746,31 @@ pub(super) fn background_slot_tile(
             .then(|| disk_path.filter(|path| path.is_file()))
             .flatten();
 
+        // Plan 264 C1: the picture behind the person on the camera only;
+        // the scene's background (and so the screen) stays as it is.
+        let camera_reason = if matches!(
+            status,
+            BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
+        ) {
+            camera.reason(&asset_id)
+        } else {
+            Some(PICTURE_UNAVAILABLE)
+        };
+        let mut camera_item = KebabMenuItem::new("use-on-camera", USE_AS_CAMERA_BACKGROUND, {
+            let panel = panel.clone();
+            let asset_id = asset_id.clone();
+            move |_, cx| {
+                let asset_id = asset_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.use_as_camera_background(asset_id, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::VideoCamera, 14., color))
+        .disabled(offline || camera_reason.is_some());
+        if let Some(reason) = camera_reason {
+            camera_item = camera_item.disabled_reason(reason);
+        }
         let rename_item = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
             let panel = panel.clone();
             let asset_id = asset_id.clone();
@@ -777,6 +839,7 @@ pub(super) fn background_slot_tile(
             KebabMenu::new(
                 SharedString::from(format!("bg-actions-{slot_id}")),
                 vec![
+                    camera_item,
                     rename_item,
                     replace_item,
                     reveal_item,
@@ -805,9 +868,17 @@ pub(super) fn background_slot_tile(
         .rounded(px(radius::ROW))
         .child(card);
 
-    if active || pending {
-        wrapper = wrapper.child(
-            div().absolute().top(px(6.)).left(px(6.)).child(
+    let on_camera = asset.is_some_and(|asset| camera.on_camera(&asset.id));
+    if active || pending || on_camera {
+        let mut badges = div()
+            .absolute()
+            .top(px(6.))
+            .left(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        if active || pending {
+            badges = badges.child(
                 Badge::new(if pending {
                     "Applying…"
                 } else {
@@ -818,8 +889,12 @@ pub(super) fn background_slot_tile(
                 } else {
                     BadgeVariant::Default
                 }),
-            ),
-        );
+            );
+        }
+        if on_camera {
+            badges = badges.child(Badge::new(ON_CAMERA_BADGE).variant(BadgeVariant::Outline));
+        }
+        wrapper = wrapper.child(badges);
     }
 
     if asset.is_none() {

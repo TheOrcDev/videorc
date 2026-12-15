@@ -31,6 +31,7 @@ use videorc_app_core::scenes::background::{
     MANAGED_BACKGROUND_ROOT, bundled_background_name, encode_uri_component,
 };
 use videorc_app_core::studio::StudioBackend;
+use videorc_app_core::studio::camera_background_view;
 use videorc_app_core::studio::scene_editor::{
     BACKGROUND_NOT_APPLIED, BACKGROUND_NOT_APPLIED_CODE, BACKGROUND_TRY_AGAIN,
 };
@@ -57,7 +58,7 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
 use super::backgrounds::{
-    BackgroundStyleSliders, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
+    BackgroundStyleSliders, CameraDoor, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
     background_slot_tile, background_style_popover, live_background_style_popover,
     remove_background_confirm_copy, replace_background_dialog,
 };
@@ -173,6 +174,9 @@ pub struct ImagesPanel {
     background_refusal: Option<SwitchRefusal>,
     background_retry: Option<BackgroundRetry>,
     pub(super) registry: BackgroundAssetRegistry,
+    /// Plan 264 C1: the selected camera as Images' camera door sees it,
+    /// kept so a camera or Background change repaints the tiles.
+    camera_door: CameraDoor,
     load_epoch: u64,
     rename: DialogHandle,
     rename_kind: RenameKind,
@@ -260,6 +264,7 @@ impl ImagesPanel {
             takeover_importing: false,
             background_importing: false,
             background_pending: None,
+            camera_door: CameraDoor::default(),
             background_active: None,
             background_refusal: None,
             background_retry: None,
@@ -434,8 +439,11 @@ impl ImagesPanel {
             }
             cx.notify();
         }
+        let camera_door = self.read_camera_door();
+        let camera_changed = self.camera_door != camera_door;
+        self.camera_door = camera_door;
         // Scene commits and registry updates must repaint tiles even while idle.
-        if background_changed || registry_changed {
+        if background_changed || registry_changed || camera_changed {
             cx.notify();
         }
         // The compositor's word belongs to the live background and the
@@ -1032,6 +1040,53 @@ impl ImagesPanel {
             });
         })
         .detach();
+    }
+
+    /// Plan 264 C1: the selected camera, its Background, the room and the
+    /// platform, for "Use as camera background" and the "On camera" badge.
+    fn read_camera_door(&self) -> CameraDoor {
+        let (camera_id, backgrounds) = {
+            let watch = self.studio.watch();
+            let snapshot = watch.borrow();
+            (
+                snapshot.settings.capture.sources.camera_id.clone(),
+                snapshot.settings.studio.get("cameraBackgrounds").cloned(),
+            )
+        };
+        let camera_id = camera_id.filter(|id| !id.is_empty());
+        CameraDoor {
+            camera_selected: camera_id.is_some(),
+            background: camera_background_view::background_for(
+                backgrounds.as_ref(),
+                camera_id.as_deref(),
+            ),
+            room_open: videorc_app_core::studio::screen_views::talk_show_room(
+                self.studio.cloud_now().status.as_ref(),
+            )
+            .open,
+            platform: crate::app::hotkeys::node_platform(),
+        }
+    }
+
+    /// Plan 264 C1: Images' "Use as camera background": the picture goes
+    /// behind the person on the selected camera only, as a picture tile in
+    /// the camera's Background section does. The scene's background (and so
+    /// the screen) is left alone, and the stage is the confirmation (no
+    /// toast).
+    pub(super) fn use_as_camera_background(&mut self, asset_id: String, cx: &mut Context<Self>) {
+        let door = self.read_camera_door();
+        if door.reason(&asset_id).is_some() {
+            return;
+        }
+        let next = camera_background_view::background_for_choice(
+            &door.background,
+            &camera_background_view::ChoiceId::Image(asset_id),
+        );
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            studio.apply_camera_background(&next).await;
+        });
+        cx.notify();
     }
 
     pub(super) fn apply_background_slot(
@@ -1755,6 +1810,7 @@ impl Render for ImagesPanel {
         // included) rendered in `<Gallery rowsOfFive>`.
         let bundled = &videorc_app_core::bundled::current().backgrounds;
         let imported_dir = self.user_data_dir.join("background-assets");
+        let camera_door = self.read_camera_door();
         let mut grid = Gallery::new("images-gallery-pictures").rows_of_five(true);
         for slot in &self.registry.slots {
             grid = grid.child(background_slot_tile(
@@ -1768,6 +1824,7 @@ impl Render for ImagesPanel {
                 t,
                 entity.clone(),
                 self.style_sliders.as_ref(),
+                &camera_door,
             ));
         }
         let image_tiles = grid.into_any_element();
