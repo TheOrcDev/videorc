@@ -342,11 +342,26 @@ describe('the agent tool catalog (plan 209 S1)', () => {
     const audio = agentTool('set_audio')!.inputSchema as {
       properties: Record<string, { properties: Record<string, unknown> }>
     }
+    // Owner request 12-16: Microphone sync rides on set_audio (D10).
     expect(Object.keys(audio.properties.microphone!.properties)).toEqual([
       'muted',
       'gainDb',
-      'deviceId'
+      'deviceId',
+      'syncOffsetMs'
     ])
+    const sync = { microphone: { syncOffsetMs: 0 } }
+    for (const ok of [-1000, 0, 1000, null]) {
+      sync.microphone.syncOffsetMs = ok as number
+      expect(validateAgentToolValue(agentTool('set_audio')!.inputSchema, sync, 'arguments')).toBe(
+        null
+      )
+    }
+    for (const bad of [1001, -1001, 12.5]) {
+      sync.microphone.syncOffsetMs = bad
+      expect(
+        validateAgentToolValue(agentTool('set_audio')!.inputSchema, sync, 'arguments')
+      ).not.toBe(null)
+    }
     expect(Object.keys(audio.properties.systemAudio!.properties)).toEqual(['on', 'gainDb'])
   })
 

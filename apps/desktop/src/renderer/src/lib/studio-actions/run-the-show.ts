@@ -4,7 +4,13 @@
 // control would show. Nothing here toasts; the D11 notice for `go_live` is
 // the Studio's, from the catalog.
 
-import { buildCameraSources, buildCaptureSources, buildMicrophoneSources } from '@/lib/capture'
+import {
+  buildCameraSources,
+  buildCaptureSources,
+  buildMicrophoneSources,
+  MICROPHONE_SYNC_OFFSET_MAX_MS,
+  MICROPHONE_SYNC_OFFSET_MIN_MS
+} from '@/lib/capture'
 import type { Device } from '@/lib/backend'
 import { SYSTEM_AUDIO_GAIN_DB_MAX, SYSTEM_AUDIO_GAIN_DB_MIN } from '@/lib/backend'
 import { destinationLabel } from '@/lib/platform-copy'
@@ -18,7 +24,9 @@ import { REMOTE_INTENT_COPY } from './copy'
 /** What an agent reads when a Run the show tool refuses before any handler runs. */
 export const RUN_THE_SHOW_COPY = {
   setAudioEmpty:
-    'Say what to change: microphone (muted, gainDb, deviceId) or systemAudio (on, gainDb).',
+    'Say what to change: microphone (muted, gainDb, deviceId, syncOffsetMs) or systemAudio (on, gainDb).',
+  syncOffsetRange:
+    'syncOffsetMs must be a whole number of milliseconds from -1000 to 1000, or null for the default.',
   microphoneMissing: "That microphone isn't available. Use an id from list_sources.",
   setSourcesEmpty: 'Say what to change: screenId, windowId or cameraId.',
   screenOrWindow: 'Choose a screen or a window, not both.',
@@ -135,7 +143,31 @@ async function switchMicrophone(
 }
 
 /**
- * The microphone (`muted`, `gainDb`, `deviceId`) and System audio (`on`,
+ * What `microphone.syncOffsetMs` asks for: undefined leaves Microphone sync
+ * alone, null is the Sync slider's Reset, a number a trim. Anything but a
+ * whole number in the slider's range or null is refused.
+ */
+function syncOffsetRequest(
+  microphone: Record<string, unknown> | undefined
+): { ok: true; offsetMs: number | null | undefined } | { ok: false } {
+  if (!microphone || !('syncOffsetMs' in microphone)) return { ok: true, offsetMs: undefined }
+  const value = microphone.syncOffsetMs
+  if (value === null) return { ok: true, offsetMs: null }
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MICROPHONE_SYNC_OFFSET_MIN_MS &&
+    value <= MICROPHONE_SYNC_OFFSET_MAX_MS
+    ? { ok: true, offsetMs: value }
+    : { ok: false }
+}
+
+/** The Microphone header's own words for an offset: `+120 ms`, `-80 ms`, `0 ms`. */
+function syncOffsetWords(offsetMs: number): string {
+  return `${offsetMs > 0 ? '+' : ''}${offsetMs} ms`
+}
+
+/**
+ * The microphone (`muted`, `gainDb`, `deviceId`, `syncOffsetMs`) and System audio (`on`,
  * `gainDb`), each through the control the Studio shows for it: Mute, the
  * Gain faders, the microphone picker and the System audio switch. Changes
  * apply in that order; a refusal says what already changed.
@@ -155,10 +187,14 @@ export const setAudio: AgentToolExecutor = async (context, args) => {
       : undefined
   const on = typeof systemAudio?.on === 'boolean' ? systemAudio.on : undefined
   const systemGain = gain(systemAudio?.gainDb, SYSTEM_AUDIO_GAIN_DB_RANGE)
+  // Checked before anything changes, so a bad offset changes nothing.
+  const sync = syncOffsetRequest(microphone)
+  if (!sync.ok) return { ok: false, message: RUN_THE_SHOW_COPY.syncOffsetRange }
   if (
     muted === undefined &&
     microphoneGain === undefined &&
     deviceId === undefined &&
+    sync.offsetMs === undefined &&
     on === undefined &&
     systemGain === undefined
   ) {
@@ -195,6 +231,20 @@ export const setAudio: AgentToolExecutor = async (context, args) => {
     context.setAudioGain({ microphoneGainDb: microphoneGain })
     microphoneResult.gainDb = microphoneGain
     said.push(`Microphone gain is ${microphoneGain} dB.`)
+  }
+  if (sync.offsetMs !== undefined) {
+    if (!context.microphoneSync) return refuse(REMOTE_INTENT_COPY.unsupported)
+    const previous = context.microphoneSync.offsetMs
+    const reset = sync.offsetMs === null
+    // The Sync slider's own write, or its Reset.
+    context.microphoneSync.set(sync.offsetMs ?? 0, reset ? 'reset' : 'input')
+    const now = sync.offsetMs ?? 0
+    microphoneResult.syncOffsetMs = now
+    microphoneResult.syncOffsetUserSet = !reset
+    microphoneResult.previousSyncOffsetMs = previous
+    said.push(
+      `Microphone sync is ${reset ? 'back to the default, ' : ''}${syncOffsetWords(now)} (was ${syncOffsetWords(previous)}). It applies from the next recording or stream.`
+    )
   }
   if (on !== undefined) {
     const outcome = await (on ? systemAudioOn : systemAudioOff)(context, {})

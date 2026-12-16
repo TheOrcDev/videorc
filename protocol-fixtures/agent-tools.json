@@ -7,7 +7,7 @@
     {
       "name": "get_status",
       "title": "What's happening",
-      "description": "What Videorc is doing now: idle, recording or live and for how long, each destination with its health and viewers, the scene, the microphone, System audio, banners, the takeover, the comment on stream, Clips, captions, Sidekick and warnings. Call it first, and again after acting.",
+      "description": "What Videorc is doing now: idle, recording or live and for how long, each destination with its health and viewers, the scene, the microphone and its sync, System audio, banners, the takeover, the comment on stream, Clips, captions, Sidekick and warnings. Call it first, and again after acting.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -83,6 +83,12 @@
               },
               "name": {
                 "type": "string"
+              },
+              "syncOffsetMs": {
+                "type": "integer"
+              },
+              "syncOffsetUserSet": {
+                "type": "boolean"
               }
             },
             "required": ["muted"]
@@ -1240,7 +1246,7 @@
     {
       "name": "set_audio",
       "title": "Set the microphone or System audio",
-      "description": "Change the microphone (mute, gain, which microphone) and System audio, the computer's own sound (on or off, gain), like the Studio's switches, Gain faders and microphone picker. Pass only what should change. Works while recording or live; a microphone switch then switches the running session.",
+      "description": "Change the microphone (mute, gain, which microphone, Microphone sync) and System audio, the computer's own sound (on or off, gain), like the Studio's switches, Gain faders, microphone picker and Sync slider. Pass only what should change. Works while recording or live; a microphone switch then switches the running session. A sync change applies from the next recording or stream.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1269,6 +1275,19 @@
                   }
                 ],
                 "description": "A microphone id from list_sources, or null for no microphone."
+              },
+              "syncOffsetMs": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -1000,
+                    "maximum": 1000
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Microphone sync in whole ms, -1000 to 1000, like the Sync slider: positive delays the microphone (voice later), negative moves it earlier. null is Reset: back to the default, 0 ms."
               }
             },
             "additionalProperties": false
@@ -1316,6 +1335,15 @@
               },
               "name": {
                 "type": "string"
+              },
+              "syncOffsetMs": {
+                "type": "integer"
+              },
+              "syncOffsetUserSet": {
+                "type": "boolean"
+              },
+              "previousSyncOffsetMs": {
+                "type": "integer"
               }
             }
           },
@@ -1930,7 +1958,7 @@
     {
       "name": "set_destinations",
       "title": "Choose destinations",
-      "description": "Turn destinations on or off for the next livestream, like their switches in Videorc \u2192 Destinations. Use the ids list_destinations gives. Turning one on respects the plan's destination limit; nothing changes while a session runs.",
+      "description": "Turn destinations on or off for the next livestream, like their switches in Videorc → Destinations. Use the ids list_destinations gives. Turning one on respects the plan's destination limit; nothing changes while a session runs.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2007,7 +2035,7 @@
     {
       "name": "schedule_stream",
       "title": "Schedule a livestream",
-      "description": "Schedule an upcoming livestream on YouTube (default) or X, like Videorc \u2192 Upcoming: the platform lists it, and nothing goes live by itself. Give the start in the streamer's local time and IANA time zone. YouTube needs madeForKids; X gets a two-hour planned end unless one is given.",
+      "description": "Schedule an upcoming livestream on YouTube (default) or X, like Videorc → Upcoming: the platform lists it, and nothing goes live by itself. Give the start in the streamer's local time and IANA time zone. YouTube needs madeForKids; X gets a two-hour planned end unless one is given.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3034,7 +3062,7 @@
     {
       "name": "move_on_scene",
       "title": "Move or resize something on the picture",
-      "description": "Move or resize one item where the Scene canvas's own snaps would put it: a place on the 3\u00d73 grid (full-frame for banners), a size, or an exact rect. A place writes both orientations. The camera at a corner keeps its scene; other source moves switch to freeform. The result has the old rects (pass them back as rects to undo) and what it now covers.",
+      "description": "Move or resize one item where the Scene canvas's own snaps would put it: a place on the 3×3 grid (full-frame for banners), a size, or an exact rect. A place writes both orientations. The camera at a corner keeps its scene; other source moves switch to freeform. The result has the old rects (pass them back as rects to undo) and what it now covers.",
       "inputSchema": {
         "type": "object",
         "properties": {

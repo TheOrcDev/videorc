@@ -25,6 +25,7 @@ use super::remote_app::{
 use super::scene_switch::ApplyOptions;
 use super::session::{SessionStartIntent, session_is_live};
 use super::source_selection::SourceKind;
+use super::sources_audio::microphone_sync_user_set;
 use super::{MicrophoneMode, StartOutcome, StartRpc, Studio, StudioBackend};
 use crate::account::entitlements::{live_cohost_gate, read_snapshot};
 use crate::assets::view::{live_background_name, live_background_style};
@@ -38,8 +39,8 @@ pub const SYSTEM_AUDIO_GAIN_DB_MIN: i64 = -24;
 pub const SYSTEM_AUDIO_GAIN_DB_MAX: i64 = 12;
 
 pub mod copy {
-    pub const SET_AUDIO_EMPTY: &str =
-        "Say what to change: microphone (muted, gainDb, deviceId) or systemAudio (on, gainDb).";
+    pub const SET_AUDIO_EMPTY: &str = "Say what to change: microphone (muted, gainDb, deviceId, syncOffsetMs) or systemAudio (on, gainDb).";
+    pub const SYNC_OFFSET_RANGE: &str = "syncOffsetMs must be a whole number of milliseconds from -1000 to 1000, or null for the default.";
     pub const MICROPHONE_MISSING: &str =
         "That microphone isn't available. Use an id from list_sources.";
     pub const SET_SOURCES_EMPTY: &str = "Say what to change: screenId, windowId or cameraId.";
@@ -69,6 +70,36 @@ fn gain_db(value: Option<&Value>, min: i64, max: i64) -> Option<i64> {
     let raw = value?.as_f64().filter(|v| v.is_finite())?;
     let rounded = (raw + 0.5).floor() as i64;
     Some(rounded.clamp(min, max))
+}
+
+/// What `microphone.syncOffsetMs` asks for: `None` leaves Microphone sync
+/// alone, `Some(None)` is the slider's Reset, `Some(Some(ms))` a trim.
+/// Anything but a whole number in the slider's range or null is refused.
+fn sync_offset_request(
+    mic: Option<&Map<String, Value>>,
+) -> Result<Option<Option<i32>>, &'static str> {
+    let Some(value) = mic.and_then(|m| m.get("syncOffsetMs")) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let (low, high) = super::sources_audio::SYNC_OFFSET_RANGE_MS;
+    value
+        .as_i64()
+        .filter(|ms| (i64::from(low)..=i64::from(high)).contains(ms))
+        .and_then(|ms| i32::try_from(ms).ok())
+        .map(|ms| Some(Some(ms)))
+        .ok_or(copy::SYNC_OFFSET_RANGE)
+}
+
+/// The Microphone header's own words for an offset: `+120 ms`, `-80 ms`, `0 ms`.
+fn sync_offset_words(offset_ms: i32) -> String {
+    if offset_ms > 0 {
+        format!("+{offset_ms} ms")
+    } else {
+        format!("{offset_ms} ms")
+    }
 }
 
 fn pickable<'a>(devices: &'a [Device], id: &str, missing: &str) -> Result<&'a Device, String> {
@@ -272,10 +303,16 @@ impl<B: StudioBackend> Studio<B> {
                 SYSTEM_AUDIO_GAIN_DB_MAX,
             )
         });
+        // Checked before anything changes, so a bad offset changes nothing.
+        let sync_offset = match sync_offset_request(mic) {
+            Ok(request) => request,
+            Err(message) => return AgentIntentOutcome::refused(message),
+        };
 
         if muted.is_none()
             && mic_gain.is_none()
             && device_id.is_none()
+            && sync_offset.is_none()
             && sys_on.is_none()
             && sys_gain.is_none()
         {
@@ -350,6 +387,32 @@ impl<B: StudioBackend> Studio<B> {
             self.set_microphone_gain(gain as f32).await;
             mic_result.insert("gainDb".into(), json!(gain));
             said.push(format!("Microphone gain is {gain} dB."));
+        }
+
+        if let Some(request) = sync_offset {
+            // The Microphone sync slider's own write (and its Reset): a trim
+            // is user-set, the reset puts 0 ms back and clears the flag.
+            let previous = self
+                .snapshot()
+                .settings
+                .capture
+                .audio
+                .microphone_sync_offset_ms;
+            let reset = request.is_none();
+            self.set_microphone_sync_offset(request.unwrap_or(0), reset)
+                .await;
+            let snapshot = self.snapshot();
+            let now = snapshot.settings.capture.audio.microphone_sync_offset_ms;
+            let user_set = microphone_sync_user_set(&snapshot.settings.capture_doc);
+            mic_result.insert("syncOffsetMs".into(), json!(now));
+            mic_result.insert("syncOffsetUserSet".into(), json!(user_set));
+            mic_result.insert("previousSyncOffsetMs".into(), json!(previous));
+            said.push(format!(
+                "Microphone sync is {}{} (was {}). It applies from the next recording or stream.",
+                if reset { "back to the default, " } else { "" },
+                sync_offset_words(now),
+                sync_offset_words(previous),
+            ));
         }
 
         if let Some(on) = sys_on {

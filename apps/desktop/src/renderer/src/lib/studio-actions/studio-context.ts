@@ -11,6 +11,7 @@ import type { SceneShows } from '../scenes'
 // built, after the executors loaded, and again where a step reads fresh.
 
 import type { BackendClient } from '@/backendClient'
+import { applySyncChange } from '@/components/sources/sources-audio-mixer'
 import type {
   Banner,
   ClipMarkedEvent,
@@ -324,6 +325,16 @@ export function studioActionContext(studio: StudioActionSource): StudioActionCon
     },
     setAudioGain: (patch) =>
       studio.setCaptureConfig((current) => ({ ...current, audio: { ...current.audio, ...patch } })),
+    microphoneSync: {
+      offsetMs: config.audio.microphoneSyncOffsetMs,
+      userSet: config.audio.microphoneSyncOffsetUserSet === true,
+      // The Sync slider's own write.
+      set: (offsetMs, reason) =>
+        studio.setCaptureConfig((current) => ({
+          ...current,
+          audio: applySyncChange(current.audio, offsetMs, reason)
+        }))
+    },
     captions: {
       enabled: config.captions.enabled,
       pending: studio.captionsCommandPending,

@@ -80,7 +80,16 @@ export interface AgentSurface {
     shows: string
     onStream: boolean
   }[]
-  microphone: { muted: boolean; name?: string; confirmed?: boolean }
+  microphone: {
+    muted: boolean
+    name?: string
+    confirmed?: boolean
+    /** Microphone sync in ms (positive delays the microphone), as the slider
+     * shows it; it applies from the next recording or stream. */
+    syncOffsetMs: number
+    /** The streamer or an agent chose that offset (false: the default). */
+    syncOffsetUserSet: boolean
+  }
   systemAudio: { on: boolean; available: boolean }
   takeoverId?: string
   takeovers: { id: string; name: string }[]
@@ -116,6 +125,9 @@ export interface AgentSurfaceInput {
   roomMedia?: AgentSurface['roomMedia']
   microphoneConfirmed?: boolean
   microphoneMuted: boolean
+  /** Microphone sync (`captureConfig.audio`); the default when left out. */
+  microphoneSyncOffsetMs?: number
+  microphoneSyncOffsetUserSet?: boolean
   sources: SourceSelection
   devices: DeviceList['devices']
   systemAudioStatus: DeviceStatus | undefined
@@ -255,7 +267,9 @@ export function buildAgentSurface(
     microphone: {
       muted: input.microphoneMuted,
       ...(input.microphoneConfirmed !== undefined ? { confirmed: input.microphoneConfirmed } : {}),
-      ...(microphoneName ? { name: microphoneName } : {})
+      ...(microphoneName ? { name: microphoneName } : {}),
+      syncOffsetMs: input.microphoneSyncOffsetMs ?? 0,
+      syncOffsetUserSet: input.microphoneSyncOffsetUserSet ?? false
     },
     systemAudio: {
       on: systemAudioAvailable && input.systemAudioShown,
