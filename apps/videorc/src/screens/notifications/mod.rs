@@ -508,7 +508,7 @@ impl Hub {
                     cx.reveal_path(std::path::Path::new(path));
                 }
             }
-            _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key),
+            _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key, cx),
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),
@@ -553,44 +553,60 @@ impl Hub {
         sources::app::app_press(key, id) == Some(sources::app::AppPress::UseLighterPreset)
     }
     /// `publishOutputTooHeavy`'s `run`: the lighter output is chosen
-    /// (`applyVideoPreset`), and nothing is left to say. The Output
-    /// screen's lock holds here too: while a session owns the transport
-    /// (or Record is off) the press changes nothing and the entry stays.
-    fn use_lighter_preset(&mut self, key: &str) {
-        use videorc_app_core::studio::performance_check::lighter_output_applies;
+    /// (`applyVideoPreset`), and nothing is left to say. The Studio judges
+    /// the press where it stages the write (`use_lighter_output`: no active
+    /// session, Record on, the verdict still current), so the entry is
+    /// cleared only once that write is staged. A press that changes nothing
+    /// (Record began, a newer check, an output picked meanwhile) leaves it.
+    fn use_lighter_preset(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(preset) = self.too_heavy_preset.clone() else {
             return;
         };
-        if !lighter_output_applies(&self.studio.snapshot(), &preset) {
-            return;
-        }
-        self.too_heavy_preset = None;
+        self.busy.insert(key.to_owned());
+        cx.notify();
         let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let _ = studio.use_lighter_output(&preset).await;
-        });
-        self.store.clear(key, now());
+        let asked = preset.clone();
+        let task = self
+            .runtime
+            .spawn(async move { studio.use_lighter_output(&asked).await });
+        let key = key.to_owned();
+        cx.spawn(async move |entity, cx| {
+            let staged = matches!(task.await, Ok(Ok(true)));
+            let _ = entity.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                // A newer check may have replaced the suggestion meanwhile:
+                // only the entry this press answered is cleared.
+                if staged && this.too_heavy_preset.as_ref() == Some(&preset) {
+                    this.too_heavy_preset = None;
+                    this.store.clear(&key, now());
+                    this.flush(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     /// `performanceCheckTooHeavyToast` on `performance.check.completed`:
     /// said once per finished check, for a chosen output this computer
     /// measurably cannot hold.
     pub(super) fn output_too_heavy(&mut self, payload: serde_json::Value) {
-        use videorc_app_core::studio::performance_check::too_heavy_notice;
+        use videorc_app_core::studio::performance_check::{TooHeavyEntry, too_heavy_entry};
         let Ok(state) =
             serde_json::from_value::<videorc_app_core::protocol::PerformanceCheckState>(payload)
         else {
             return;
         };
-        let Some(result) = state.result.as_ref().filter(|_| !state.running) else {
-            return;
-        };
         let chosen = self.studio.snapshot().settings.capture.video;
-        let Some(notice) = too_heavy_notice(&chosen, result) else {
-            // A later check verified the chosen output (or names nothing
-            // lighter): an earlier suggestion is superseded.
-            self.too_heavy_preset = None;
-            self.store.clear(sources::app::OUTPUT_TOO_HEAVY_KEY, now());
-            return;
+        let notice = match too_heavy_entry(&chosen, &state) {
+            TooHeavyEntry::Unchanged => return,
+            // A later check verified the chosen output, names nothing
+            // lighter, or is stale: an earlier suggestion is superseded.
+            TooHeavyEntry::Retire => {
+                self.too_heavy_preset = None;
+                self.store.clear(sources::app::OUTPUT_TOO_HEAVY_KEY, now());
+                return;
+            }
+            TooHeavyEntry::Say(notice) => notice,
         };
         self.too_heavy_preset = Some(notice.preset);
         self.store.publish(

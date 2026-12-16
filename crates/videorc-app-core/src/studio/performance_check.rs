@@ -578,40 +578,119 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The too-heavy notice's "Use …" (`publishOutputTooHeavy`'s `run`):
-    /// chooses `preset` only while [`lighter_output_applies`] holds, so the
+    /// chooses `preset` only while [`lighter_output_allowed`] holds, so the
     /// bell keeps the Output screen's lock and never applies a suggestion a
-    /// later check has superseded. `Ok(false)`: nothing changed.
+    /// later check has superseded. `Ok(true)`: the choice is staged (the
+    /// Studio holds it and the store's write is sent, or waits in the journal
+    /// for the retry). `Ok(false)`: nothing changed, and the notice stays.
     pub async fn use_lighter_output(&self, preset: &VideoPreset) -> Result<bool, RpcError> {
-        if !lighter_output_applies(&self.snapshot(), preset) {
-            return Ok(false);
-        }
-        let Some(video) = serde_json::to_value(preset)
-            .ok()
-            .and_then(|name| name.as_str().and_then(capture_config::video_preset))
-        else {
-            return Ok(false);
+        let staged = {
+            let mut guard = self.lock();
+            self.stage_lighter_output(&mut guard, preset)
         };
-        self.choose_output_video(video).await.map(|()| true)
+        match staged {
+            None => Ok(false),
+            Some(Err(error)) => Err(error),
+            Some(Ok(())) => {
+                self.publish();
+                if let Err(error) = self.flush_settings().await {
+                    self.config.logger.warn(format!(
+                        "[performance-check] the lighter output waits to be stored: {}",
+                        error.message
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// [`Self::use_lighter_output`]'s half under the lock (review of #3118).
+    /// The session, the chosen output and the verdict are read in the same
+    /// hold that stages the write, so none of these can land in between: a
+    /// Record press, a newer check, an output picked elsewhere. `None` when
+    /// the press no longer applies; else the staging's result.
+    fn stage_lighter_output(
+        &self,
+        inner: &mut Inner,
+        preset: &VideoPreset,
+    ) -> Option<Result<(), RpcError>> {
+        let capture = inner.settings_view().capture;
+        let session = &inner.session;
+        let session_active = (session.phase().is_active() && !session.status().replay_only)
+            || session.start_pending()
+            || session.stop_pending();
+        if !lighter_output_allowed(
+            session_active,
+            capture.record_enabled,
+            &capture.video,
+            inner.performance.state.as_ref(),
+            preset,
+        ) {
+            return None;
+        }
+        let video = serde_json::to_value(preset)
+            .ok()
+            .and_then(|name| name.as_str().and_then(capture_config::video_preset))?;
+        Some(self.stage_output_choice(inner, &video))
     }
 }
 
-/// Whether the too-heavy notice's lighter `preset` may be chosen now: the
-/// Output screen's lock (`quality_locked`: a session owns the transport, or
-/// Record is off) is not on, and the latest finished check still finds the
-/// chosen output too heavy and names this same preset.
-pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, preset: &VideoPreset) -> bool {
-    let capture = &snapshot.settings.capture;
-    if snapshot.session.owns_transport() || !capture.record_enabled {
+/// Whether the too-heavy notice's lighter `preset` may be chosen: no session
+/// is active (`is_session_active`: one owns the transport, or Record, Go
+/// Live or Stop was pressed and not yet answered), Record is on, and the
+/// latest finished check, not stale, still finds `chosen` too heavy and
+/// names this same preset. The Output screen withholds its own "Use …" for
+/// a running or stale check and locks on the same session and Record facts.
+fn lighter_output_allowed(
+    session_active: bool,
+    record_enabled: bool,
+    chosen: &VideoSettings,
+    state: Option<&PerformanceCheckState>,
+    preset: &VideoPreset,
+) -> bool {
+    if session_active || !record_enabled {
         return false;
     }
-    snapshot
-        .performance
-        .state
-        .as_ref()
-        .filter(|state| !state.running)
+    state
+        .filter(|state| !state.running && !state.stale)
         .and_then(|state| state.result.as_ref())
-        .and_then(|result| too_heavy_notice(&capture.video, result))
+        .and_then(|result| too_heavy_notice(chosen, result))
         .is_some_and(|notice| &notice.preset == preset)
+}
+
+/// [`lighter_output_allowed`] on a published snapshot: whether the bell
+/// offers the press. The press itself is judged again where it is staged
+/// ([`Studio::use_lighter_output`]).
+pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, preset: &VideoPreset) -> bool {
+    let capture = &snapshot.settings.capture;
+    lighter_output_allowed(
+        snapshot.session.is_session_active(),
+        capture.record_enabled,
+        &capture.video,
+        snapshot.performance.state.as_ref(),
+        preset,
+    )
+}
+
+/// What a `performance.check.completed` does to the bell's too-heavy entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TooHeavyEntry {
+    /// A check still running, or one with no result: the entry stays as it is.
+    Unchanged,
+    /// The check verified the chosen output, names nothing lighter, or is
+    /// stale (measured on other hardware): an earlier suggestion is retired.
+    Retire,
+    Say(TooHeavyNotice),
+}
+
+pub fn too_heavy_entry(chosen: &VideoSettings, state: &PerformanceCheckState) -> TooHeavyEntry {
+    let Some(result) = state.result.as_ref().filter(|_| !state.running) else {
+        return TooHeavyEntry::Unchanged;
+    };
+    match too_heavy_notice(chosen, result).filter(|_| !state.stale) {
+        Some(notice) => TooHeavyEntry::Say(notice),
+        None => TooHeavyEntry::Retire,
+    }
 }
 
 #[cfg(test)]
@@ -1155,10 +1234,137 @@ mod tests {
             serde_json::from_value(completed(&weak(), false, false)).expect("state");
         studio.lock().performance.state = Some(finished);
         studio.publish();
-        assert!(!matches!(
+        assert!(matches!(
             studio.use_lighter_output(&lighter).await,
-            Ok(false)
+            Ok(true)
         ));
         assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// A 4K pick the weak check found too heavy: the bell offers 720p30.
+    async fn offered_a_lighter_output() -> Studio<crate::studio::test_support::Silent> {
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k30").unwrap())
+            .await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        studio
+    }
+
+    /// Review of #3118: the bell judged its press on a published snapshot
+    /// and wrote in a task that ran later, so a change in between passed
+    /// the lock. The press is now judged in the hold that stages the write:
+    /// whatever landed between the press and the staging, nothing is
+    /// written and `Ok(false)` leaves the notice up.
+    #[tokio::test]
+    async fn a_change_between_the_bells_press_and_its_write_changes_nothing() {
+        let lighter = named("tutorial-720p30").preset;
+
+        // Record begins after the press was accepted. The published
+        // snapshot the press was judged on still shows an idle Studio.
+        let studio = offered_a_lighter_output().await;
+        assert!(lighter_output_applies(&studio.snapshot(), &lighter));
+        {
+            let mut inner = studio.lock();
+            let mut status = inner.session.status().clone();
+            status.state = videorc_protocol::RecordingState::Recording;
+            inner.session.apply_status(status);
+        }
+        assert!(lighter_output_applies(&studio.snapshot(), &lighter));
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &lighter)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        assert!(!lighter_output_applies(&studio.snapshot(), &lighter));
+
+        // Record pressed and not yet answered locks it too.
+        let studio = offered_a_lighter_output().await;
+        assert!(
+            studio
+                .lock()
+                .session
+                .begin_start(super::super::session::SessionStartIntent::RECORD)
+        );
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // Record switched off in between.
+        let studio = offered_a_lighter_output().await;
+        let _ = studio
+            .update_capture_config(|config| {
+                capture_config::set_path(config, &["recordEnabled"], Some(json!(false)));
+            })
+            .await;
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // Another output picked in between: the verdict no longer names
+        // this preset for it.
+        let studio = offered_a_lighter_output().await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // The verdict went stale in between (the hardware changed): the
+        // Output screen withholds its "Use …" then, and so does the bell.
+        let studio = offered_a_lighter_output().await;
+        let stale: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, true)).expect("state");
+        studio.lock().performance.state = Some(stale);
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        assert!(!lighter_output_applies(&studio.snapshot(), &lighter));
+
+        // Nothing in between: the same press stages the lighter output.
+        let studio = offered_a_lighter_output().await;
+        assert!(matches!(
+            studio.stage_lighter_output(&mut studio.lock(), &lighter),
+            Some(Ok(()))
+        ));
+        studio.publish();
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// What a finished check does to the bell's entry: a stale or verified
+    /// one retires an earlier suggestion; a running one leaves it alone.
+    #[test]
+    fn a_stale_or_verified_check_retires_the_bells_suggestion() {
+        let state = |result: &PerformanceCheckResult, running, stale| -> PerformanceCheckState {
+            serde_json::from_value(completed(result, running, stale)).expect("state")
+        };
+        let chosen = named("record-4k30");
+        assert!(matches!(
+            too_heavy_entry(&chosen, &state(&weak(), false, false)),
+            TooHeavyEntry::Say(notice) if notice.preset == named("tutorial-720p30").preset
+        ));
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&weak(), false, true)),
+            TooHeavyEntry::Retire
+        );
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&strong(), false, false)),
+            TooHeavyEntry::Retire
+        );
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&weak(), true, false)),
+            TooHeavyEntry::Unchanged
+        );
+        let unmeasured: PerformanceCheckState =
+            serde_json::from_value(json!({ "running": false, "stale": false })).expect("state");
+        assert_eq!(
+            too_heavy_entry(&chosen, &unmeasured),
+            TooHeavyEntry::Unchanged
+        );
     }
 }
