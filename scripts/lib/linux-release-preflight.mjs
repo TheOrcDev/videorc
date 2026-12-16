@@ -41,9 +41,9 @@ export function evaluateLinuxReleasePreflight({
     check('git-clean', 'release checkout is clean', Boolean(gitClean), 'working tree is dirty'),
     check(
       'release-id',
-      'explicit Linux alpha release id',
+      'explicit Linux release id',
       validReleaseId(env.VIDEORC_RELEASE_ID, packageVersion),
-      `expected ${packageVersion}-alpha.N`
+      `expected ${packageVersion}-alpha.N or ${packageVersion}-beta.N`
     ),
     check(
       'changelog-entry',
@@ -123,7 +123,7 @@ function validReleaseId(value, packageVersion) {
   return Boolean(
     releaseId &&
     typeof packageVersion === 'string' &&
-    new RegExp(`^${escapeRegExp(packageVersion)}-alpha\\.\\d+$`).test(releaseId)
+    new RegExp(`^${escapeRegExp(packageVersion)}-(?:alpha|beta)\\.\\d+$`).test(releaseId)
   )
 }
 

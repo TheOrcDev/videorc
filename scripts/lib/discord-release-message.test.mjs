@@ -73,6 +73,24 @@ describe('buildDiscordReleaseMessage', () => {
     assert.doesNotMatch(message, /Update from Settings/)
   })
 
+  it('scopes a shared macOS and Linux Beta entry to its Linux Beta post', () => {
+    const entry = {
+      version: '0.39.2-beta.1',
+      channel: 'beta',
+      platforms: ['macos', 'linux'],
+      title: 'Vertical streams go out full size',
+      highlights: ['Vertical streams go out full size']
+    }
+    const mac = buildDiscordReleaseMessage(entry)
+    assert.match(mac, /\*\*Videorc 0\.39\.2 — Vertical streams/)
+    assert.doesNotMatch(mac, /Linux/)
+    const linux = buildDiscordReleaseMessage(entry, { platform: 'linux' })
+    assert.match(linux, /\*\*Videorc 0\.39\.2 for Linux — Vertical streams/)
+    assert.match(linux, /Download the Linux Beta: https:\/\/www\.videorc\.com\/download$/)
+    assert.doesNotMatch(linux, /Alpha/)
+    assert.throws(() => buildDiscordReleaseMessage(entry, { platform: 'windows' }), /does not list windows/)
+  })
+
   it('names Windows and Linux on a shared Alpha entry', () => {
     const message = buildDiscordReleaseMessage({
       version: '0.10.0-alpha.3',

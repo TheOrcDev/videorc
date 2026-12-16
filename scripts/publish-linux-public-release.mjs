@@ -2,12 +2,14 @@
 // W280: the GPUI Linux AppImage's public download, without a hand copy.
 // `release-linux-alpha.yml app=gpui` stores the candidate privately under
 // candidates/linux-alpha/<id>/<commit>/gpui/; this copies it create-only to
-// releases/linux-alpha/<id>/ (the AppImage, its .sha256, then release.json with
+// releases/linux-<channel>/<id>/ (alpha or beta, from the id; the AppImage, its .sha256, then release.json with
 // the committed acceptance record) and reads every object back. The logic and
 // the key layout are `scripts/lib/linux-public-release.mjs`; the order is the
-// release guide's (`.claude/skills/videorc-release/gpui.md`, "The Linux switch").
+// release guide's (`.claude/skills/videorc-release/gpui.md`, "Linux Beta (from
+// 0.39.2)"; "The Linux switch" for the Alpha).
 //
-//   pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-alpha.N [mode]
+//   pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-beta.N [mode]
+//   (X.Y.Z-alpha.N for an Alpha; Linux is a Beta from 0.39.2-beta.1 on)
 //
 //   mode, one of:
 //     (none) or --dry-run           read the candidate, download and hash it, check
@@ -21,7 +23,7 @@
 //   and:
 //     --record-commit SHA   the record commit the public release.json pins
 //                           (default: the newest commit on --record-ref that touched
-//                           docs/acceptance/linux-alpha/<id>.json)
+//                           docs/acceptance/linux-<channel>/<id>.json)
 //     --record-ref REF      where the record must be merged (default origin/main)
 //     --repo DIR            the git checkout the record is read from (default this one)
 //     --work-dir DIR        where the AppImage is downloaded
@@ -55,7 +57,7 @@ import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const USAGE = [
-  'pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-alpha.N [mode]',
+  'pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N) [mode]',
   'mode: --dry-run (default) | --fake-target DIR | --verify [--fake-target DIR] | --upload --confirm-release-id <id>',
   'also: --record-commit SHA, --record-ref REF (default origin/main), --repo DIR, --work-dir DIR, --json'
 ].join('\n')
@@ -256,7 +258,7 @@ async function main() {
         )
       }
       log(
-        `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, The Linux switch, step 4).`
+        `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, Linux Beta (from 0.39.2), step 4).`
       )
     }
     printJson()

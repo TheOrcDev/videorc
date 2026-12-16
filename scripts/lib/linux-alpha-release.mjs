@@ -4,13 +4,41 @@ import { readdir, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { JSON_SCHEMA, load as loadYaml } from 'js-yaml'
 
-const DEFAULT_MINIMUM_LINUX = 'Ubuntu 24.04 LTS or later'
-const DEFAULT_KNOWN_ISSUES_URL = 'https://www.videorc.com/linux-alpha'
+// Two Linux tracks share this tooling. The track is the release id's
+// pre-release tag (0.39.1-alpha.1, 0.39.2-beta.1) and decides the public
+// prefix, the known-issues page, the minimum-OS wording and the public stage
+// word, all as videorc-web's Linux download check reads them
+// (lib/download.ts: releases/linux-<channel>/, /linux-<channel>, and a Beta's
+// minimum OS naming GNOME, Omarchy, Hyprland, Wayland and x64). Owner
+// decision 2026-12-16: Linux is a Beta from 0.39.2 on.
+const DEFAULT_MINIMUM_LINUX = Object.freeze({
+  alpha: 'Ubuntu 24.04 LTS or later',
+  beta: 'Ubuntu 24.04 LTS or later, x64 (tested on Ubuntu GNOME on Wayland and Omarchy Hyprland on Wayland)'
+})
+const BETA_MINIMUM_LINUX_NAMES = Object.freeze(['GNOME', 'Omarchy', 'Hyprland', 'Wayland', 'x64'])
 const CANONICAL_RELEASE_ORIGIN = 'https://www.videorc.com'
 const APPIMAGE_NAME = /^Videorc-[A-Za-z0-9][A-Za-z0-9.+-]*-linux-x64\.AppImage$/
-const RELEASE_ID = /^(\d+\.\d+\.\d+)-alpha\.(\d+)$/
+const RELEASE_ID = /^(\d+\.\d+\.\d+)-(alpha|beta)\.(\d+)$/
+// The public stage word each track's release.json carries: every published
+// Linux Alpha says `release`; videorc-web's Linux Beta check wants `public`.
+const PUBLIC_STAGES = Object.freeze({ alpha: ['public', 'release'], beta: ['public'] })
 
 export const LINUX_ALPHA_PUBLIC_PREFIX = 'releases/linux-alpha'
+export const LINUX_BETA_PUBLIC_PREFIX = 'releases/linux-beta'
+
+/** `releases/linux-alpha` or `releases/linux-beta`, from the release id's track. */
+export function linuxPublicPrefix(releaseId) {
+  return `releases/linux-${parseLinuxAlphaReleaseId(releaseId).channel}`
+}
+
+export function linuxKnownIssuesUrl(releaseId) {
+  return `${CANONICAL_RELEASE_ORIGIN}/linux-${parseLinuxAlphaReleaseId(releaseId).channel}`
+}
+
+/** The stage a public release.json of this track says. */
+export function linuxPublicStage(releaseId) {
+  return parseLinuxAlphaReleaseId(releaseId).channel === 'beta' ? 'public' : 'release'
+}
 export const LINUX_ALPHA_UPDATE_FEED_NAME = 'latest-linux.yml'
 export const LINUX_ALPHA_APPS = Object.freeze(['electron', 'gpui'])
 
@@ -94,10 +122,10 @@ export function parseLinuxAlphaReleaseId(releaseId) {
   if (!match) {
     throw new LinuxAlphaReleaseError(
       'invalid-release-id',
-      'Linux Alpha releaseId must be <package version>-alpha.N.'
+      'Linux releaseId must be <package version>-alpha.N or <package version>-beta.N.'
     )
   }
-  return { bundleVersion: match[1], prereleaseNumber: Number(match[2]) }
+  return { bundleVersion: match[1], channel: match[2], prereleaseNumber: Number(match[3]) }
 }
 
 export async function sha256File(path) {
@@ -139,7 +167,7 @@ export function buildLinuxAlphaReleaseManifest({
   const parsed = parseLinuxAlphaReleaseId(releaseId)
   const displayVersion =
     nonEmpty(env.VIDEORC_RELEASE_DISPLAY_VERSION) ??
-    `${parsed.bundleVersion} alpha ${parsed.prereleaseNumber}`
+    `${parsed.bundleVersion} ${parsed.channel} ${parsed.prereleaseNumber}`
   const acceptanceStatus =
     nonEmpty(env.VIDEORC_LINUX_ACCEPTANCE_STATUS) ??
     nonEmpty(env.VIDEORC_RELEASE_ACCEPTANCE_STATUS) ??
@@ -151,22 +179,23 @@ export function buildLinuxAlphaReleaseManifest({
   const manifest = {
     product: 'Videorc',
     app: resolvedApp,
-    channel: 'alpha',
+    channel: parsed.channel,
     releaseId,
     displayVersion,
     bundleVersion: packageVersion,
     platform: 'linux',
     architecture: 'x64',
     filename,
-    objectKey: `${LINUX_ALPHA_PUBLIC_PREFIX}/${releaseId}/${filename}`,
+    objectKey: `${linuxPublicPrefix(releaseId)}/${releaseId}/${filename}`,
     sha256,
     sizeBytes,
-    minimumOS: nonEmpty(env.VIDEORC_RELEASE_MINIMUM_LINUX) ?? DEFAULT_MINIMUM_LINUX,
+    minimumOS:
+      nonEmpty(env.VIDEORC_RELEASE_MINIMUM_LINUX) ?? DEFAULT_MINIMUM_LINUX[parsed.channel],
     releasedAt,
     releaseNotesUrl:
       nonEmpty(env.VIDEORC_RELEASE_NOTES_URL) ??
       `${CANONICAL_RELEASE_ORIGIN}/releases/${releaseId}`,
-    knownIssuesUrl: nonEmpty(env.VIDEORC_LINUX_KNOWN_ISSUES_URL) ?? DEFAULT_KNOWN_ISSUES_URL,
+    knownIssuesUrl: nonEmpty(env.VIDEORC_LINUX_KNOWN_ISSUES_URL) ?? linuxKnownIssuesUrl(releaseId),
     signingStatus: 'unsigned',
     acceptanceStatus,
     acceptanceRecordUrl,
@@ -189,7 +218,7 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
 
   for (const [field, expected] of [
     ['product', 'Videorc'],
-    ['channel', 'alpha'],
+    ['channel', parsed.channel],
     ['platform', 'linux'],
     ['architecture', 'x64'],
     ['signingStatus', 'unsigned']
@@ -213,17 +242,17 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
   if (parsed.bundleVersion !== bundleVersion) {
     throw new LinuxAlphaReleaseError(
       'invalid-release-id',
-      `release.json releaseId must start with ${bundleVersion}-alpha.`
+      `release.json releaseId must start with ${bundleVersion}-${parsed.channel}.`
     )
   }
   if (
     displayVersion !== releaseId &&
     displayVersion.toLowerCase() !==
-      `${bundleVersion} alpha ${parsed.prereleaseNumber}`.toLowerCase()
+      `${bundleVersion} ${parsed.channel} ${parsed.prereleaseNumber}`.toLowerCase()
   ) {
     throw new LinuxAlphaReleaseError(
       'invalid-display-version',
-      `release.json displayVersion must be ${releaseId} or ${bundleVersion} Alpha ${parsed.prereleaseNumber}.`
+      `release.json displayVersion must be ${releaseId} or ${bundleVersion} ${parsed.channel} ${parsed.prereleaseNumber}.`
     )
   }
   const expectedFilename = linuxAlphaAppImageFilename(bundleVersion)
@@ -248,9 +277,18 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
       'release.json minimumOS must explicitly name Ubuntu 24.04.'
     )
   }
+  if (
+    parsed.channel === 'beta' &&
+    !BETA_MINIMUM_LINUX_NAMES.every((name) => minimumOS.includes(name))
+  ) {
+    throw new LinuxAlphaReleaseError(
+      'invalid-minimum-linux',
+      `A Linux Beta release.json minimumOS must name ${BETA_MINIMUM_LINUX_NAMES.join(', ')} (videorc-web's Beta check).`
+    )
+  }
 
   const objectKey = assertIsolatedLinuxObjectKey(requireString(manifest, 'objectKey'))
-  const expectedObjectKey = `${LINUX_ALPHA_PUBLIC_PREFIX}/${releaseId}/${filename}`
+  const expectedObjectKey = `${linuxPublicPrefix(releaseId)}/${releaseId}/${filename}`
   if (objectKey !== expectedObjectKey) {
     throw new LinuxAlphaReleaseError(
       'invalid-object-key',
@@ -281,10 +319,10 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
     )
   }
   const knownIssuesUrl = requireHttpsUrl(manifest, 'knownIssuesUrl')
-  if (knownIssuesUrl.toString() !== DEFAULT_KNOWN_ISSUES_URL) {
+  if (knownIssuesUrl.toString() !== linuxKnownIssuesUrl(releaseId)) {
     throw new LinuxAlphaReleaseError(
       'invalid-known-issues-url',
-      `release.json knownIssuesUrl must be ${DEFAULT_KNOWN_ISSUES_URL}.`
+      `release.json knownIssuesUrl must be ${linuxKnownIssuesUrl(releaseId)}.`
     )
   }
 
@@ -328,6 +366,12 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
     throw new LinuxAlphaReleaseError(
       'invalid-stage',
       'release.json stage must be candidate, pilot, public, or release.'
+    )
+  }
+  if (stage === 'release' && !PUBLIC_STAGES[parsed.channel].includes(stage)) {
+    throw new LinuxAlphaReleaseError(
+      'invalid-stage',
+      `A Linux ${parsed.channel} release.json says stage ${PUBLIC_STAGES[parsed.channel].join(' or ')} once public.`
     )
   }
   if ((stage === 'public' || stage === 'release') && !published) {

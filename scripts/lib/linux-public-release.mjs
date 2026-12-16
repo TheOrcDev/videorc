@@ -2,24 +2,28 @@
 //
 // `release-linux-alpha.yml app=gpui` stores the candidate privately under
 // candidates/linux-alpha/<releaseId>/<sourceCommit>/gpui/ (six key parts).
-// videorc-web's Linux key check accepts releases/linux-alpha/<releaseId>/<file>
+// videorc-web's Linux key check accepts releases/linux-<channel>/<releaseId>/<file>
 // or a five-part Electron candidate key, never the GPUI one, and the
 // candidate's own release.json already names the public key. So the public
-// download is a create-only copy, and nothing else:
+// download is a create-only copy, and nothing else (<channel> is the release
+// id's track: alpha for 0.39.1-alpha.1, beta from 0.39.2-beta.1 on, owner
+// 2026-12-16; the private candidate stays under candidates/linux-alpha/):
 //
-//   releases/linux-alpha/<releaseId>/<AppImage>          immutable, the candidate's bytes
-//   releases/linux-alpha/<releaseId>/<AppImage>.sha256   immutable, the candidate's sidecar
-//   releases/linux-alpha/<releaseId>/release.json        immutable, written last
+//   releases/linux-<channel>/<releaseId>/<AppImage>          immutable, the candidate's bytes
+//   releases/linux-<channel>/<releaseId>/<AppImage>.sha256   immutable, the candidate's sidecar
+//   releases/linux-<channel>/<releaseId>/release.json        immutable, written last
 //
 // The public release.json is the candidate's, field for field, with three
 // changes: `acceptanceStatus: waived`, `acceptanceRecordUrl` (the record at a
-// pinned commit) and `stage: release` (what every public Linux Alpha says). This
-// is the Alpha track, so the record must be the release owner's waiver
-// (`videorc-linux-alpha-owner-waiver`): `linux-acceptance-record.mjs` refuses a
-// physical PASS record on an Alpha (that is the Beta track, plan 257). The record
-// is read from git at a commit whose record is still the one on `origin/main`,
-// and checked against the exact candidate, its byte size included, before
-// anything is written.
+// pinned commit) and `stage` (`release` on an Alpha, what every public Linux
+// Alpha says; `public` on a Beta, what videorc-web's Beta check reads). The
+// record is the release owner's waiver of that track
+// (`videorc-linux-alpha-owner-waiver` or `videorc-linux-beta-owner-waiver`,
+// committed as docs/acceptance/linux-<channel>/<releaseId>.json):
+// `linux-acceptance-record.mjs` refuses a physical PASS record on an Alpha, and
+// this publisher takes waivers only. The record is read from git at a commit
+// whose record is still the one on `origin/main`, and checked against the
+// exact candidate, its byte size included, before anything is written.
 //
 // Every object goes through `publishReleaseUploadPhases` (create-only PUTs,
 // read back after each), origin by origin, mirrors first and the primary last.
@@ -44,8 +48,9 @@ import {
   assertLinuxAlphaReleaseManifest,
   formatSha256File,
   assertLinuxAppImageFilename,
-  LINUX_ALPHA_PUBLIC_PREFIX,
   linuxAlphaAppImageFilename,
+  linuxPublicPrefix,
+  linuxPublicStage,
   parseLinuxAlphaReleaseId,
   sha256File
 } from './linux-alpha-release.mjs'
@@ -60,7 +65,6 @@ import {
 } from './release-upload-s3.mjs'
 
 export const LINUX_PUBLIC_RECORD_REPOSITORY = 'TheOrcDev/videorc'
-export const LINUX_PUBLIC_STAGE = 'release'
 export const LINUX_PUBLIC_APP = 'gpui'
 // The types the 0.39.1-alpha.1 objects were stored with, so a repeat run or
 // --verify on them reads "identical".
@@ -85,10 +89,10 @@ const fail = (code, message) => {
 }
 const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
-/** The committed record's path in the repo, `docs/acceptance/linux-alpha/<id>.json`. */
+/** The committed record's path in the repo, `docs/acceptance/linux-<channel>/<id>.json`. */
 export function linuxAcceptanceRecordPath(releaseId) {
-  parseLinuxAlphaReleaseId(releaseId)
-  return `docs/acceptance/linux-alpha/${releaseId}.json`
+  const { channel } = parseLinuxAlphaReleaseId(releaseId)
+  return `docs/acceptance/linux-${channel}/${releaseId}.json`
 }
 
 /** The commit-pinned GitHub URL the public release.json names. */
@@ -108,7 +112,7 @@ export function linuxPublicKeys({ releaseId, filename }) {
       `${filename} is not the AppImage of ${releaseId} (${linuxAlphaAppImageFilename(bundleVersion)}).`
     )
   }
-  const prefix = `${LINUX_ALPHA_PUBLIC_PREFIX}/${releaseId}`
+  const prefix = `${linuxPublicPrefix(releaseId)}/${releaseId}`
   return {
     appimage: `${prefix}/${filename}`,
     sha256: `${prefix}/${filename}.sha256`,
@@ -162,9 +166,14 @@ export function buildLinuxPublicManifest({ candidate, record, recordCommit, now 
       `The record's artifact.sizeBytes (${record.artifact?.sizeBytes ?? 'missing'}) is not the candidate's ${candidate.sizeBytes}.`
     )
   }
-  // assertLinuxAcceptanceRecord already refuses anything else on an Alpha.
+  // assertLinuxAcceptanceRecord already refuses a PASS record on an Alpha. A
+  // Beta PASS record is plan 257's physical path, which this publisher does not
+  // take: it would need acceptanceStatus pass, not waived.
   if (!isLinuxOwnerWaiverShaped(record)) {
-    fail('record-not-waiver', "A Linux Alpha is published on the release owner's waiver only.")
+    fail(
+      'record-not-waiver',
+      "This publisher ships a Linux release on the release owner's waiver only."
+    )
   }
   const acceptanceStatus = 'waived'
   const manifest = {
@@ -174,7 +183,7 @@ export function buildLinuxPublicManifest({ candidate, record, recordCommit, now 
       recordCommit,
       releaseId: candidate.releaseId
     }),
-    stage: LINUX_PUBLIC_STAGE
+    stage: linuxPublicStage(candidate.releaseId)
   }
   assertLinuxAlphaReleaseManifest(manifest, { requireAccepted: true })
   return { acceptanceStatus, manifest }
@@ -211,7 +220,7 @@ export function readLinuxAcceptanceRecordAtCommit({
     if (!commit) {
       fail(
         'record-missing',
-        `${path} is not on ${recordRef}: merge the record PR first (gpui.md, The Linux switch, step 2).`
+        `${path} is not on ${recordRef}: merge the record PR first (gpui.md, Linux Beta (from 0.39.2), step 2).`
       )
     }
   }

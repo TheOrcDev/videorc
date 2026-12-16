@@ -229,14 +229,70 @@ describe('Linux AppImage and updater names', () => {
     }
   })
 
-  it('parses <version>-alpha.N release ids', () => {
+  it('parses <version>-alpha.N and <version>-beta.N release ids', () => {
     assert.deepEqual(parseLinuxAlphaReleaseId('0.10.0-alpha.3'), {
       bundleVersion: '0.10.0',
+      channel: 'alpha',
       prereleaseNumber: 3
     })
-    assert.throws(
-      () => parseLinuxAlphaReleaseId('0.10.0-beta.1'),
-      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-release-id'
+    assert.deepEqual(parseLinuxAlphaReleaseId('0.39.2-beta.1'), {
+      bundleVersion: '0.39.2',
+      channel: 'beta',
+      prereleaseNumber: 1
+    })
+    for (const id of ['0.10.0', '0.10.0-rc.1', '0.10.0-beta']) {
+      assert.throws(
+        () => parseLinuxAlphaReleaseId(id),
+        (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-release-id',
+        id
+      )
+    }
+  })
+
+  it('builds a Beta release.json under releases/linux-beta with the Beta words', () => {
+    const manifest = buildLinuxAlphaReleaseManifest({
+      app: 'gpui',
+      artifactPath: '/release/Videorc-0.39.2-linux-x64.AppImage',
+      env: { VIDEORC_RELEASE_ID: '0.39.2-beta.1' },
+      packageVersion: '0.39.2',
+      releasedAt: '2026-12-16T10:00:00.000Z',
+      sha256: 'a'.repeat(64),
+      sizeBytes: 10,
+      sourceCommit: 'b'.repeat(40)
+    })
+    assert.equal(manifest.channel, 'beta')
+    assert.equal(manifest.displayVersion, '0.39.2 beta 1')
+    assert.equal(
+      manifest.objectKey,
+      'releases/linux-beta/0.39.2-beta.1/Videorc-0.39.2-linux-x64.AppImage'
+    )
+    assert.equal(manifest.knownIssuesUrl, 'https://www.videorc.com/linux-beta')
+    for (const name of ['Ubuntu 24.04', 'GNOME', 'Omarchy', 'Hyprland', 'Wayland', 'x64'])
+      assert.ok(manifest.minimumOS.includes(name), name)
+    assert.equal(manifest.stage, 'candidate')
+
+    const refuses = (overrides, code) =>
+      assert.throws(
+        () => assertLinuxAlphaReleaseManifest({ ...manifest, ...overrides }),
+        (error) => error instanceof LinuxAlphaReleaseError && error.code === code
+      )
+    refuses({ channel: 'alpha' }, 'invalid-channel')
+    refuses({ minimumOS: 'Ubuntu 24.04 LTS or later' }, 'invalid-minimum-linux')
+    refuses(
+      { objectKey: 'releases/linux-alpha/0.39.2-beta.1/Videorc-0.39.2-linux-x64.AppImage' },
+      'invalid-object-key'
+    )
+    refuses({ knownIssuesUrl: 'https://www.videorc.com/linux-alpha' }, 'invalid-known-issues-url')
+    refuses({ displayVersion: '0.39.2 alpha 1' }, 'invalid-display-version')
+    // A public Beta says stage public (videorc-web's Beta check), never release.
+    refuses(
+      {
+        stage: 'release',
+        acceptanceStatus: 'waived',
+        acceptanceRecordUrl:
+          'https://github.com/TheOrcDev/videorc/blob/0123456789abcdef0123456789abcdef01234567/docs/acceptance/linux-beta/0.39.2-beta.1.json'
+      },
+      'invalid-stage'
     )
   })
 

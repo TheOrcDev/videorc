@@ -128,7 +128,8 @@ function gitRepo() {
   run('config', 'user.name', 'test')
   run('config', 'commit.gpgsign', 'false')
   const commitRecord = (record, message = 'record') => {
-    const path = join(dir, 'docs/acceptance/linux-alpha', `${RELEASE_ID}.json`)
+    const track = record.releaseId?.includes('-beta.') ? 'linux-beta' : 'linux-alpha'
+    const path = join(dir, 'docs/acceptance', track, `${record.releaseId ?? RELEASE_ID}.json`)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, jsonText(record))
     run('add', '.')
@@ -147,6 +148,45 @@ function gitRepo() {
     return run('rev-parse', 'HEAD')
   }
   return { commitOther, commitRecord, dir, removeRecord, run }
+}
+
+// A Beta candidate (0.39.2 on): built as <V>-beta.N, stored under the same
+// candidate root, published under releases/linux-beta/ on the owner's Beta waiver.
+const BETA_ID = '0.40.0-beta.1'
+const BETA_PREFIX = `candidates/linux-alpha/${BETA_ID}/${SOURCE_COMMIT}/gpui`
+const BETA_PUBLIC = `releases/linux-beta/${BETA_ID}`
+function betaCandidateManifest() {
+  return buildLinuxAlphaReleaseManifest({
+    app: 'gpui',
+    artifactPath: `/release/${FILENAME}`,
+    env: { VIDEORC_RELEASE_ID: BETA_ID },
+    packageVersion: '0.40.0',
+    releasedAt: '2026-12-10T10:00:00.000Z',
+    sha256: sha256(APPIMAGE),
+    sizeBytes: APPIMAGE.length,
+    sourceCommit: SOURCE_COMMIT
+  })
+}
+function betaWaiver(overrides = {}) {
+  const { basis: _basis, kind: _kind, releaseId: _releaseId, ...rest } = waiver()
+  return {
+    ...rest,
+    kind: 'videorc-linux-beta-owner-waiver',
+    releaseId: BETA_ID,
+    candidateIdentity: `linux:gpui:${BETA_ID}:${SOURCE_COMMIT}:sha256:${sha256(APPIMAGE)}`,
+    candidateStoragePrefix: BETA_PREFIX,
+    basis: 'owner-declared-stable',
+    statement:
+      "Linux 0.40.0 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes.",
+    ...overrides
+  }
+}
+function seedBetaCandidate(root) {
+  const manifest = betaCandidateManifest()
+  seed(root, `${BETA_PREFIX}/${FILENAME}`, APPIMAGE)
+  seed(root, `${BETA_PREFIX}/${FILENAME}.sha256`, formatSha256File(manifest), 'text/plain')
+  seed(root, `${BETA_PREFIX}/release.json`, jsonText(manifest), 'application/json')
+  return manifest
 }
 
 async function preparedPlan({ fake, root, target }) {
@@ -318,6 +358,55 @@ describe('the public release.json', () => {
           recordCommit: 'abc'
         }),
       codeIs('invalid-record-commit')
+    )
+  })
+
+  it("publishes a Beta candidate on the owner's Beta waiver, stage public under linux-beta", () => {
+    const candidate = betaCandidateManifest()
+    const recordCommit = 'c'.repeat(40)
+    const { acceptanceStatus, manifest } = buildLinuxPublicManifest({
+      candidate,
+      record: betaWaiver(),
+      recordCommit
+    })
+    assert.equal(acceptanceStatus, 'waived')
+    assert.deepEqual(manifest, {
+      ...candidate,
+      acceptanceStatus: 'waived',
+      acceptanceRecordUrl: `https://github.com/TheOrcDev/videorc/blob/${recordCommit}/docs/acceptance/linux-beta/${BETA_ID}.json`,
+      stage: 'public'
+    })
+    assert.equal(manifest.channel, 'beta')
+    assert.equal(manifest.knownIssuesUrl, 'https://www.videorc.com/linux-beta')
+    assert.deepEqual(linuxPublicKeys(manifest), {
+      appimage: `${BETA_PUBLIC}/${FILENAME}`,
+      sha256: `${BETA_PUBLIC}/${FILENAME}.sha256`,
+      manifest: `${BETA_PUBLIC}/release.json`
+    })
+  })
+
+  it('refuses an Alpha waiver, or a Beta waiver without its plain statement, on a Beta', () => {
+    const candidate = betaCandidateManifest()
+    const build = (record) =>
+      buildLinuxPublicManifest({ candidate, record, recordCommit: 'c'.repeat(40) })
+    assert.throws(
+      () =>
+        build(
+          waiver({
+            releaseId: BETA_ID,
+            candidateIdentity: betaWaiver().candidateIdentity,
+            candidateStoragePrefix: BETA_PREFIX
+          })
+        ),
+      codeIs('acceptance-kind-mismatch')
+    )
+    assert.throws(
+      () => build(betaWaiver({ statement: 'ok' })),
+      codeIs('acceptance-statement-missing')
+    )
+    assert.throws(
+      () => build(betaWaiver({ physicalAcceptance: { performed: true } })),
+      codeIs('acceptance-physicalAcceptance.performed-mismatch')
     )
   })
 
@@ -796,6 +885,44 @@ describe('pnpm release:publish:gpui:linux-download', () => {
         .acceptanceRecordUrl,
       `https://github.com/TheOrcDev/videorc/blob/${recordCommit}/docs/acceptance/linux-alpha/${RELEASE_ID}.json`
     )
+    const verified = run(...common, '--verify')
+    assert.equal(verified.status, 0, verified.stderr + verified.stdout)
+    assert.match(verified.stdout, /VERIFY: every public object matches/)
+  })
+
+  it('publishes a Beta candidate under releases/linux-beta and verifies it, end to end', () => {
+    const repo = gitRepo()
+    const recordCommit = repo.commitRecord(betaWaiver())
+    const origin = fakeOrigin()
+    const candidate = seedBetaCandidate(origin.root)
+    const common = [
+      '--release-id',
+      BETA_ID,
+      '--repo',
+      repo.dir,
+      '--record-ref',
+      'main',
+      '--fake-target',
+      origin.root,
+      '--work-dir',
+      join(scratch(), 'work')
+    ]
+    const published = run(...common)
+    assert.equal(published.status, 0, published.stderr + published.stdout)
+    assert.match(
+      published.stdout,
+      new RegExp(`record docs/acceptance/linux-beta/${BETA_ID}\\.json at ${recordCommit}`)
+    )
+    const manifest = JSON.parse(
+      readFileSync(join(origin.root, BETA_PUBLIC, 'release.json'), 'utf8')
+    )
+    assert.equal(manifest.releaseId, BETA_ID)
+    assert.equal(manifest.channel, 'beta')
+    assert.equal(manifest.stage, 'public')
+    assert.equal(manifest.acceptanceStatus, 'waived')
+    assert.equal(manifest.sha256, candidate.sha256)
+    assert.deepEqual(readFileSync(join(origin.root, BETA_PUBLIC, FILENAME)), APPIMAGE)
+    assert.equal(existsSync(join(origin.root, 'releases/linux-alpha')), false)
     const verified = run(...common, '--verify')
     assert.equal(verified.status, 0, verified.stderr + verified.stdout)
     assert.match(verified.stdout, /VERIFY: every public object matches/)
