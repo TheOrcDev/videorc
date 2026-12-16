@@ -85,8 +85,21 @@ fn x11_window_id(window: &Window) -> OsResult<u32> {
     }
 }
 
+/// Waits until the X server has run the request behind `cookie` (and every
+/// request before it on that connection), and answers its error. A one-shot
+/// connection's last request must: flushing only writes it to the socket,
+/// the connection closes when the caller returns, and a server that sees
+/// that hang-up before it has read the request drops the client with it
+/// unread. On a loaded Xwayland about 1 `WM_DELETE_WINDOW` in 30 never
+/// reached the window (W266); Xlib's `XCloseDisplay` syncs for this reason.
+fn x11_seen<C: x11rb::connection::RequestConnection>(
+    cookie: x11rb::cookie::VoidCookie<'_, C>,
+    what: &str,
+) -> OsResult<()> {
+    cookie.check().map_err(|error| format!("{what}: {error}"))
+}
+
 fn x11_place(window: u32, frame: ScreenFrame) -> OsResult<()> {
-    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, StackMode};
 
     let (conn, _) = x11rb::connect(None).map_err(|error| format!("the X connection: {error}"))?;
@@ -94,19 +107,18 @@ fn x11_place(window: u32, frame: ScreenFrame) -> OsResult<()> {
     let y = frame.y.round() as i32;
     let width = frame.width.round().max(1.0) as u32;
     let height = frame.height.round().max(1.0) as u32;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new()
-            .x(x)
-            .y(y)
-            .width(width)
-            .height(height)
-            .stack_mode(StackMode::ABOVE),
-    )
-    .map_err(|error| format!("configure_window(place): {error}"))?;
-    conn.flush()
-        .map_err(|error| format!("flush(place): {error}"))?;
-    Ok(())
+    let placed = conn
+        .configure_window(
+            window,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height)
+                .stack_mode(StackMode::ABOVE),
+        )
+        .map_err(|error| format!("configure_window(place): {error}"))?;
+    x11_seen(placed, "configure_window(place)")
 }
 
 fn x11_raise(window: u32, level: SmokeWindowLevel) -> OsResult<()> {
@@ -116,11 +128,13 @@ fn x11_raise(window: u32, level: SmokeWindowLevel) -> OsResult<()> {
     };
 
     let (conn, _) = x11rb::connect(None).map_err(|error| format!("the X connection: {error}"))?;
-    conn.configure_window(
-        window,
-        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-    )
-    .map_err(|error| format!("configure_window(raise): {error}"))?;
+    let raised = conn
+        .configure_window(
+            window,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        )
+        .map_err(|error| format!("configure_window(raise): {error}"))?;
+    x11_seen(raised, "configure_window(raise)")?;
 
     // Floating / screen-saver ask for `_NET_WM_STATE_ABOVE` so the window
     // stays over the motion stimulus the invisibility smokes draw.
@@ -141,17 +155,16 @@ fn x11_raise(window: u32, level: SmokeWindowLevel) -> OsResult<()> {
         let root = conn.setup().roots.first().map(|s| s.root).unwrap_or(0);
         // _NET_WM_STATE: action 1 = add
         let event = ClientMessageEvent::new(32, window, state, [1u32, above, 0, 0, 0]);
-        conn.send_event(
-            false,
-            root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            event,
-        )
-        .map_err(|error| format!("send_event(_NET_WM_STATE): {error}"))?;
+        let sent = conn
+            .send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )
+            .map_err(|error| format!("send_event(_NET_WM_STATE): {error}"))?;
+        x11_seen(sent, "send_event(_NET_WM_STATE)")?;
     }
-
-    conn.flush()
-        .map_err(|error| format!("flush(raise): {error}"))?;
     Ok(())
 }
 
@@ -183,23 +196,21 @@ fn x11_set_above(window: u32, on: bool) -> OsResult<()> {
         .ok_or("the X server has no such screen")?;
     // _NET_WM_STATE: action 1 adds, 0 removes; source 1 is an application.
     let event = ClientMessageEvent::new(32, window, state, [u32::from(on), above, 0, 1, 0]);
-    conn.send_event(
-        false,
-        root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        event,
-    )
-    .map_err(|error| format!("send_event(_NET_WM_STATE): {error}"))?;
-    conn.flush()
-        .map_err(|error| format!("flush(keep on top): {error}"))?;
-    Ok(())
+    let sent = conn
+        .send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .map_err(|error| format!("send_event(_NET_WM_STATE): {error}"))?;
+    x11_seen(sent, "send_event(_NET_WM_STATE)")
 }
 
 /// The window manager's close: a `WM_DELETE_WINDOW` client message, what a
 /// click on the title bar's close button sends, so GPUI's own should-close
 /// handler runs before the window goes.
 fn x11_close(window: u32) -> OsResult<()> {
-    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
 
     let (conn, _) = x11rb::connect(None).map_err(|error| format!("the X connection: {error}"))?;
@@ -214,11 +225,10 @@ fn x11_close(window: u32) -> OsResult<()> {
     let protocols = intern("WM_PROTOCOLS")?;
     let delete = intern("WM_DELETE_WINDOW")?;
     let event = ClientMessageEvent::new(32, window, protocols, [delete, 0, 0, 0, 0]);
-    conn.send_event(false, window, EventMask::NO_EVENT, event)
+    let sent = conn
+        .send_event(false, window, EventMask::NO_EVENT, event)
         .map_err(|error| format!("send_event(WM_DELETE_WINDOW): {error}"))?;
-    conn.flush()
-        .map_err(|error| format!("flush(close): {error}"))?;
-    Ok(())
+    x11_seen(sent, "send_event(WM_DELETE_WINDOW)")
 }
 
 pub struct Linux {
