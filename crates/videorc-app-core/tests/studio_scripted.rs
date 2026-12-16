@@ -41,6 +41,10 @@ struct Script {
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
     settings_set_fails: bool,
+    /// #3115 review: the next this many `ui.settings.get` calls fail.
+    settings_get_failures: u32,
+    /// `performance.check.get`'s answer (none: not connected).
+    performance_get: Option<Value>,
     /// Every `ui.settings.set` the Studio sent, in order.
     settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
@@ -244,7 +248,15 @@ impl StudioBackend for Scripted {
         _params: UiSettingsGetParams,
     ) -> Result<UiSettingsSnapshot, RpcError> {
         self.note("ui.settings.get");
-        let script = self.script.lock().unwrap();
+        let mut script = self.script.lock().unwrap();
+        if script.settings_get_failures > 0 {
+            script.settings_get_failures -= 1;
+            return Err(RpcError::new(
+                "ui.settings.get",
+                "ui-settings-unavailable",
+                "The settings store did not answer.",
+            ));
+        }
         Ok(UiSettingsSnapshot {
             entries: script.settings.clone(),
             revision: script.revision,
@@ -492,6 +504,23 @@ impl StudioBackend for Scripted {
         self.note("remote.surface.publish");
         self.script.lock().unwrap().remote_surfaces.push(snapshot);
         Ok(())
+    }
+
+    async fn performance_request(
+        &self,
+        method: &'static str,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        // Counted only when scripted, so the bootstrap's call list stays
+        // what every other test expects.
+        let answer = self.script.lock().unwrap().performance_get.clone();
+        match (method, answer) {
+            ("performance.check.get", Some(state)) => {
+                self.note(method);
+                Ok(state)
+            }
+            _ => Err(RpcError::not_connected(method)),
+        }
     }
 
     async fn livestream_request(
@@ -2266,6 +2295,63 @@ async fn settings_write_through_skip_their_own_echo_and_a_failed_send_waits() {
     studio.delete_setting(keys::THEME).await.unwrap();
     assert_eq!(studio.snapshot().settings.theme, None);
     assert_eq!(studio.setting(keys::THEME), None);
+}
+
+/// #3115 review: an untouched install whose first `ui.settings.get` failed
+/// still follows the saved check verdict once the retry hydrates the
+/// settings (the read during bootstrap had to defer: unhydrated settings
+/// count the output as chosen).
+#[tokio::test]
+async fn a_saved_verdict_is_followed_once_a_failed_settings_load_retries() {
+    let backend = Scripted::new();
+    let video = |preset: &str, w: u32, h: u32, kbps: u32| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    backend.with(|script| {
+        script.settings_get_failures = 1;
+        script.performance_get = Some(json!({
+            "running": false, "stale": false,
+            "result": {
+                "capabilityKey": "performance-check-v3:test", "checkedAt": "2026-12-15T00:00:00Z",
+                "appVersion": "0.0.0", "durationMs": 1, "belowFloor": false,
+                "recommended": video("tutorial-720p30", 1280, 720, 4000),
+                "rungs": [
+                    { "video": video("tutorial-1080p30", 1920, 1080, 6000),
+                      "verdict": "failed", "reasons": ["encoder-below-realtime"] },
+                    { "video": video("tutorial-720p30", 1280, 720, 4000),
+                      "verdict": "passed", "reasons": [] },
+                ],
+            },
+        }));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert_eq!(backend.count("performance.check.get"), 1);
+    let snapshot = studio.snapshot();
+    assert!(
+        snapshot.performance.state.is_some(),
+        "the verdict is cached"
+    );
+    assert_eq!(
+        (
+            snapshot.settings.capture.video.width,
+            snapshot.settings.capture.video.height
+        ),
+        (1920, 1080),
+        "deferred while the settings are out"
+    );
+    assert!(studio.settings_retry_due().is_some());
+
+    studio.retry_settings().await;
+    let video = studio.snapshot().settings.capture.video;
+    assert_eq!((video.width, video.height, video.fps), (1280, 720, 30));
+    assert_eq!(
+        backend.count("performance.check.get"),
+        1,
+        "no new check read"
+    );
+    assert!(
+        studio.snapshot().settings.pending.is_empty(),
+        "the write landed"
+    );
 }
 
 // --- P403: Refresh asks a Linux portal share again ---

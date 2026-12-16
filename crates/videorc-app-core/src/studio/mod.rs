@@ -1999,7 +1999,7 @@ impl<B: StudioBackend> Studio<B> {
                 if self.handle_agent_event(&event, &payload) {
                     return;
                 }
-                if self.handle_performance_event(&event, &payload)
+                if self.handle_performance_event(&event, &payload).await
                     || self.handle_live_chat_event(&event, &payload)
                     || self.handle_moderation_event(&event, &payload)
                     || self.handle_chat_commands_event(&event, &payload)
@@ -3574,6 +3574,33 @@ impl<B: StudioBackend> Studio<B> {
         self.flush_settings().await
     }
 
+    /// `applyVideoPreset` / `patchVideo`: the streamer (or an agent acting
+    /// for them) picked this output. It is marked chosen first
+    /// (`markOutputChosenByUser`), so no later performance check moves it,
+    /// then set in the layout's orientation.
+    pub async fn choose_output_video(&self, video: Value) -> Result<(), RpcError> {
+        // Storage refused: the check then only ever suggests (Electron's
+        // `catch` in `markOutputChosenByUser`).
+        let _ = self.stage_settings(&[families::mark_output_chosen_by_user()]);
+        self.update_capture_config(move |config| set_output_video(config, &video))
+            .await
+    }
+
+    /// [`Self::choose_output_video`]'s two writes under a lock the caller
+    /// already holds (the bell's "Use …" judges and stages in one hold): the
+    /// output is marked chosen, then set in the layout's orientation, and a
+    /// running session hears it. Both writes wait in the journal.
+    fn stage_output_choice(&self, inner: &mut Inner, video: &Value) -> Result<(), RpcError> {
+        // Storage refused: the check then only ever suggests (as above).
+        let _ = inner.stage_writes(
+            &[families::mark_output_chosen_by_user()],
+            &self.config.logger,
+        );
+        self.stage_capture_config(inner, |config| set_output_video(config, video))?;
+        self.stage_live_audio_and_kick(inner);
+        Ok(())
+    }
+
     /// [`Self::update_capture_config`]'s half under the lock: the config as
     /// the Studio holds it changes and the store's write waits in the
     /// journal ([`Self::flush_settings`] sends it). S1.6b part 5d: the live
@@ -3769,24 +3796,32 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         let snapshot = self.settings_snapshot().await;
-        let notice = {
+        let (notice, hydrated) = {
             let mut inner = self.lock();
-            match snapshot {
+            let hydrated = match snapshot {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    true
                 }
                 Err(error) => {
                     self.note_error(&mut inner, "ui.settings.get", &error);
                     self.schedule_settings_retry(&mut inner);
+                    false
                 }
-            }
-            inner.take_settings_hold_notice()
+            };
+            (inner.take_settings_hold_notice(), hydrated)
         };
         self.publish();
         self.post(notice.into_iter().collect());
         let _ = self.flush_settings().await;
+        if hydrated {
+            // #3115 review: a check verdict read while the settings were
+            // still out was deferred (the output counted as chosen); now
+            // that they are in, an untouched install follows it.
+            self.follow_performance_check().await;
+        }
     }
 
     /// When the next settings retry is due, if one is scheduled.
@@ -4284,6 +4319,19 @@ pub struct SmokeScreenPrivacySeed {
 }
 
 /// What the toasts read about the session (S3.0f).
+/// `applyVideoPreset`'s edit: `video` in the layout's orientation.
+fn set_output_video(config: &mut Value, video: &Value) {
+    let vertical = config
+        .pointer("/layout/layoutPreset")
+        .and_then(Value::as_str)
+        .is_some_and(capture_config::layout_preset_is_vertical);
+    capture_config::set_path(
+        config,
+        &["video"],
+        Some(capture_config::coerce_video_to_orientation(video, vertical)),
+    );
+}
+
 fn session_context(session: &SessionState) -> SessionContext<'_> {
     SessionContext {
         status: session.status(),

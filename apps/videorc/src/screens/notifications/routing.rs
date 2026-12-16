@@ -189,6 +189,10 @@ impl Hub {
                         self.clean_cut_ready(&job);
                     }
                 }
+                // Issue #3115: a finished check found the chosen output too heavy.
+                videorc_app_core::studio::performance_check::COMPLETED_EVENT => {
+                    self.output_too_heavy(payload);
+                }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
                     if let Some(input) = sources::app::agent_activity_notice(&payload) {

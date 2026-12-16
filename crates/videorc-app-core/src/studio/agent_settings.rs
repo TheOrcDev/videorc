@@ -425,6 +425,11 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
 
+        if video_patch.is_some() {
+            // `patchVideo` marks the output chosen (issue #3115): no later
+            // performance check moves an output an agent picked.
+            let _ = self.stage_settings(&[super::families::mark_output_chosen_by_user()]);
+        }
         if video_patch.is_some() || separate_patch.is_some() || captions_lang_patch.is_some() {
             let _ = self
                 .update_capture_config(move |config| {
