@@ -693,7 +693,10 @@ mod tests {
         assert!(!plan.targets.is_empty());
         for (id, _, _, video) in &plan.targets {
             assert_eq!((video.width, video.height), (1080, 1920), "{id}");
-            let platform = targets.iter().find(|t| t.id == *id).map(|t| t.platform.as_str());
+            let platform = targets
+                .iter()
+                .find(|t| t.id == *id)
+                .map(|t| t.platform.as_str());
             assert!(stream_safe(video, platform), "{id}: {video:?}");
         }
         assert_eq!(

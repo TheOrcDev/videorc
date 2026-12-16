@@ -28585,10 +28585,7 @@ fn require_video_profile(
     // upright, so 1080x1920 is the same Stream Safe 1080p30 as 1920x1080.
     let size_matches = (video.width == width && video.height == height)
         || (video.width == height && video.height == width);
-    if !size_matches
-        || video.fps != fps
-        || video.bitrate_kbps != bitrate_kbps
-    {
+    if !size_matches || video.fps != fps || video.bitrate_kbps != bitrate_kbps {
         // 4K60 has no custom escape hatch (custom 4K60 is itself rejected by
         // the experimental gate), so pointing at the custom preset here sent
         // users in a circle. Its values are simply fixed.
@@ -55783,7 +55780,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         .unwrap();
         eprintln!(
             "W284 Mac stream compositor leg: {:?}",
-            aux.as_ref().map(|leg| format!("{}x{}", leg.width, leg.height))
+            aux.as_ref()
+                .map(|leg| format!("{}x{}", leg.width, leg.height))
         );
 
         let mut ready = resolve_stream_targets(params.streaming.as_ref().unwrap()).ready;
@@ -55802,8 +55800,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let mut stream_only = params.clone();
         stream_only.output.record_enabled = false;
-        let normalized = normalize_stream_only_output_video(&mut stream_only)
-            .map_err(|error| error.to_string());
+        let normalized =
+            normalize_stream_only_output_video(&mut stream_only).map_err(|error| error.to_string());
         let stream_only_validated =
             validate_outputs(&stream_only).map_err(|error| error.to_string());
         eprintln!(
@@ -55813,7 +55811,10 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let portrait = |video: &VideoSettings| video.height > video.width;
         assert_eq!(validated, Ok(()));
-        assert!(plan.targets.iter().all(|t| portrait(&t.video)), "{target_sizes:?}");
+        assert!(
+            plan.targets.iter().all(|t| portrait(&t.video)),
+            "{target_sizes:?}"
+        );
         assert!(portrait(&plan.stream_video), "{}", size(&plan.stream_video));
         assert!(
             aux.as_ref().is_none_or(|leg| leg.height > leg.width),
