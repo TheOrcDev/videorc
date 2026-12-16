@@ -47,6 +47,41 @@ export function ringLightKeyLit(state) {
 export function ringLightKeyIntent() {
     return { kind: 'ringLightToggle' };
 }
+const SCREEN_FIELDS = [
+    ['presentingScreen', 'presentingScreenName'],
+    ['monitorScreen', 'monitorScreenName']
+];
+/** Videorc's own label for a screen with no name ("Screen 2") counts screens
+ * in order, so it may name another screen after a re-plug: never match by it. */
+function stableName(name) {
+    return Boolean(name) && !/^Screen \d+$/.test(name);
+}
+/**
+ * The key's settings with its screens found again by name, or null when
+ * nothing changes. For each picked screen: when exactly one connected screen
+ * has the saved name, it gets the key (a re-plugged monitor with a new id).
+ * Otherwise the saved id stays, and while that id is connected the key learns
+ * its current name. A screen that is gone with no name match stays as it is,
+ * so the key reads Pick screens. `screens`: describe's connected screens
+ * (undefined until describe arrives, or from an app older than the key).
+ */
+export function streamManagerScreensRemembered(settings, screens) {
+    if (!Array.isArray(screens) || screens.length === 0)
+        return null;
+    let next = null;
+    for (const [idKey, nameKey] of SCREEN_FIELDS) {
+        const id = settings[idKey];
+        const name = settings[nameKey];
+        const named = stableName(name) ? screens.filter((screen) => screen.name === name) : [];
+        const found = named.length === 1 ? named[0] : screens.find((screen) => Boolean(id) && screen.id === id);
+        if (!found)
+            continue;
+        if (found.id === id && found.name === name)
+            continue;
+        next = { ...(next ?? settings), [idKey]: found.id, [nameKey]: found.name };
+    }
+    return next;
+}
 function shownOn(state, screenId) {
     const place = state?.streamManager;
     return Boolean(screenId && state?.windows?.comments && place?.visible && place.screenId === screenId);

@@ -38,7 +38,7 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     return useValue ? value : void 0;
 };
 import { privacyKeyTitle, privacyKeyIntent } from './privacy-key.js';
-import { bannerKeyLit, buddyKeyIntent, buddyKeyLit, ringLightKeyIntent, ringLightKeyLit, layoutKeyLit, sceneActionIntent, sceneActionOptions, sceneActionTitle, micKeyLit, recordKeyIntent, recordKeyLit, soundKeyLit, streamKeyIntent, streamKeyLit, streamManagerFrontOrCloseIntent, streamManagerScreenKeyAllows, streamManagerScreenKeyBlock, streamManagerScreenKeyIntent, streamManagerScreenKeyNotice, streamManagerScreenKeyLit, streamManagerScreenKeyTitle, systemAudioKeyLit, takeoverKeyIntent, takeoverKeyLit } from './key-states.js';
+import { bannerKeyLit, buddyKeyIntent, buddyKeyLit, ringLightKeyIntent, ringLightKeyLit, layoutKeyLit, sceneActionIntent, sceneActionOptions, sceneActionTitle, micKeyLit, recordKeyIntent, recordKeyLit, soundKeyLit, streamKeyIntent, streamKeyLit, streamManagerFrontOrCloseIntent, streamManagerScreenKeyAllows, streamManagerScreenKeyBlock, streamManagerScreenKeyIntent, streamManagerScreenKeyNotice, streamManagerScreenKeyLit, streamManagerScreenKeyTitle, streamManagerScreensRemembered, systemAudioKeyLit, takeoverKeyIntent, takeoverKeyLit } from './key-states.js';
 import streamDeck, { action, SingletonAction } from '@elgato/streamdeck';
 import { createHoldGesture } from './hold-gesture.js';
 import { VideorcClient, sceneKeyIntent, sceneKeyTitle, bannerKeyIntent, bannerKeyTitle, soundKeyIntent, soundKeyTitle } from './videorc-client.js';
@@ -68,9 +68,29 @@ class VideorcAction extends SingletonAction {
         client.on('describe', this.refresh);
         client.on('disconnected', this.refresh);
     }
+    /** Settings the key should hold now that Videorc's state or describe
+     * changed (a re-plugged screen found by name), or null to keep them. */
+    rememberedSettings(_settings) {
+        return null;
+    }
+    /** The key's settings after `rememberedSettings`, saved when they change. */
+    remember(key, settings) {
+        const next = this.rememberedSettings(settings);
+        if (!next)
+            return settings;
+        this.settingsById.set(key.id, next);
+        key
+            .setSettings(next)
+            .catch((error) => streamDeck.logger.warn(`Saving the key's settings failed: ${String(error)}`));
+        return next;
+    }
+    /** A visible key's latest settings, `fallback` before it has any. */
+    settingsOf(id, fallback) {
+        return this.settingsById.get(id) ?? fallback;
+    }
     refresh = () => {
         for (const visible of this.actions) {
-            const settings = this.settingsById.get(visible.id) ?? {};
+            const settings = this.remember(visible, this.settingsById.get(visible.id) ?? {});
             if (visible.isKey())
                 this.updatePressed(visible, settings);
             void visible.setTitle(this.renderTitle(client.state, client.connected, settings));
@@ -97,9 +117,10 @@ class VideorcAction extends SingletonAction {
     }
     onWillAppear(ev) {
         this.settingsById.set(ev.action.id, ev.payload.settings);
+        const settings = this.remember(ev.action, ev.payload.settings);
         if (ev.action.isKey())
-            this.updatePressed(ev.action, ev.payload.settings);
-        void ev.action.setTitle(this.renderTitle(client.state, client.connected, ev.payload.settings));
+            this.updatePressed(ev.action, settings);
+        void ev.action.setTitle(this.renderTitle(client.state, client.connected, settings));
     }
     onWillDisappear(ev) {
         this.settingsById.delete(ev.action.id);
@@ -107,9 +128,10 @@ class VideorcAction extends SingletonAction {
     /** The property inspector picked something: the title follows at once. */
     onDidReceiveSettings(ev) {
         this.settingsById.set(ev.action.id, ev.payload.settings);
+        const settings = this.remember(ev.action, ev.payload.settings);
         if (ev.action.isKey())
-            this.updatePressed(ev.action, ev.payload.settings);
-        void ev.action.setTitle(this.renderTitle(client.state, client.connected, ev.payload.settings));
+            this.updatePressed(ev.action, settings);
+        void ev.action.setTitle(this.renderTitle(client.state, client.connected, settings));
     }
     /** The property inspector asks for options when it opens. */
     onSendToPlugin() {
@@ -536,6 +558,10 @@ let StreamManagerScreen = (() => {
         intentFor(settings) {
             return streamManagerScreenKeyIntent(settings);
         }
+        // A re-plugged monitor comes back with a new display id: find it by name.
+        rememberedSettings(settings) {
+            return streamManagerScreensRemembered(settings, client.describe?.screens);
+        }
         pressed = new Map();
         // An older Videorc (no screen list) or a Wayland session (no tap): the
         // title says why, so the press stays quiet instead of alerting each time.
@@ -544,8 +570,11 @@ let StreamManagerScreen = (() => {
         }
         gesture = createHoldGesture({
             onTap: (id) => this.release(id, async (ev) => {
-                if (this.allows('tap'))
-                    await this.send(ev.action, this.intentFor(ev.payload.settings));
+                if (this.allows('tap')) {
+                    // The settings this key holds now, found again by name if needed.
+                    const settings = this.settingsOf(ev.action.id, ev.payload.settings);
+                    await this.send(ev.action, this.intentFor(settings));
+                }
             }),
             onHold: (id) => this.release(id, async (ev) => {
                 if (this.allows('hold')) {

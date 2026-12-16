@@ -21,6 +21,7 @@ import {
   streamManagerScreenKeyNotice,
   streamManagerScreenKeyLit,
   streamManagerScreenKeyTitle,
+  streamManagerScreensRemembered,
   systemAudioKeyLit,
   takeoverKeyIntent,
   takeoverKeyLit
@@ -301,4 +302,109 @@ test('the Scene inspector hints say scenes from Videorc', () => {
     assert.doesNotMatch(hint, /saved scene|preset/i)
   }
   assert.doesNotMatch(html, /saved scenes|presets come/i)
+})
+
+const PICKED = {
+  presentingScreen: '5',
+  presentingScreenName: 'DELL U2723QE',
+  monitorScreen: '6',
+  monitorScreenName: 'DELL U2311H'
+}
+
+test('a re-plugged screen keeps the Stream Manager Screen key by its name', () => {
+  // macOS gave the U2723QE a new display id when it came back.
+  const screens = [
+    { id: '9', name: 'DELL U2723QE' },
+    { id: '6', name: 'DELL U2311H' }
+  ]
+  assert.deepEqual(streamManagerScreensRemembered(PICKED, screens), {
+    ...PICKED,
+    presentingScreen: '9'
+  })
+  // The name wins over an id that now belongs to the other monitor.
+  const swapped = [
+    { id: '6', name: 'DELL U2723QE' },
+    { id: '5', name: 'DELL U2311H' }
+  ]
+  assert.deepEqual(streamManagerScreensRemembered(PICKED, swapped), {
+    ...PICKED,
+    presentingScreen: '6',
+    monitorScreen: '5'
+  })
+})
+
+test('twin screen names leave the key on its saved id', () => {
+  const twins = [
+    { id: '5', name: 'DELL U2723QE' },
+    { id: '8', name: 'DELL U2723QE' },
+    { id: '6', name: 'DELL U2311H' }
+  ]
+  assert.equal(streamManagerScreensRemembered(PICKED, twins), null)
+  // Neither twin is the saved id: no guess, the key reads Pick screens.
+  const gone = [
+    { id: '7', name: 'DELL U2723QE' },
+    { id: '8', name: 'DELL U2723QE' },
+    { id: '6', name: 'DELL U2311H' }
+  ]
+  assert.equal(streamManagerScreensRemembered(PICKED, gone), null)
+})
+
+test('a key picked before names learns them while its screens are connected', () => {
+  const screens = [
+    { id: '1', name: 'Built-in Retina Display' },
+    { id: '2', name: 'DELL U2311H' }
+  ]
+  assert.deepEqual(streamManagerScreensRemembered(SCREENS, screens), {
+    ...SCREENS,
+    presentingScreenName: 'Built-in Retina Display',
+    monitorScreenName: 'DELL U2311H'
+  })
+  // A connected screen whose label changed (a new resolution) is relearned.
+  assert.deepEqual(
+    streamManagerScreensRemembered({ ...PICKED, monitorScreenName: 'DELL U2311H (1080 × 1920)' }, [
+      { id: '5', name: 'DELL U2723QE' },
+      { id: '6', name: 'DELL U2311H' }
+    ]),
+    PICKED
+  )
+})
+
+test('nothing to remember returns null', () => {
+  const screens = [
+    { id: '5', name: 'DELL U2723QE' },
+    { id: '6', name: 'DELL U2311H' }
+  ]
+  assert.equal(streamManagerScreensRemembered(PICKED, screens), null)
+  assert.equal(streamManagerScreensRemembered(PICKED, undefined), null, 'no describe yet')
+  assert.equal(streamManagerScreensRemembered(PICKED, []), null)
+  assert.equal(streamManagerScreensRemembered({}, screens), null, 'nothing picked')
+})
+
+test('a screen that is gone with no name match stays picked as it was', () => {
+  const screens = [
+    { id: '1', name: 'Built-in Retina Display' },
+    { id: '6', name: 'DELL U2311H' }
+  ]
+  assert.equal(streamManagerScreensRemembered(PICKED, screens), null)
+  assert.equal(streamManagerScreenKeyTitle(on('6'), true, PICKED, { screens }), 'Pick\nscreens')
+})
+
+test("Videorc's numbered labels for unnamed screens never move the key", () => {
+  // "Screen 2" counts screens in order, so after a re-plug it can be another one.
+  const saved = {
+    presentingScreen: '10',
+    presentingScreenName: 'Screen 1',
+    monitorScreen: '11',
+    monitorScreenName: 'Screen 2'
+  }
+  const reordered = [
+    { id: '11', name: 'Screen 1' },
+    { id: '10', name: 'Screen 2' }
+  ]
+  assert.deepEqual(streamManagerScreensRemembered(saved, reordered), {
+    ...saved,
+    presentingScreenName: 'Screen 2',
+    monitorScreenName: 'Screen 1'
+  })
+  assert.equal(streamManagerScreensRemembered(saved, [{ id: '12', name: 'Screen 1' }]), null)
 })
