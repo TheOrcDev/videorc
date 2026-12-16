@@ -1053,6 +1053,61 @@ mod tests {
     }
 
     #[test]
+    fn preview_surface_identity_fixture_round_trips_every_client_and_backing() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol-fixtures/preview-surface-identity.json"
+        ))
+        .expect("protocol-fixtures/preview-surface-identity.json is valid JSON");
+
+        let electron: PreviewSurfaceCreateParams =
+            serde_json::from_value(fixture["createParams"]["electron"].clone()).unwrap();
+        assert_eq!(electron.client_surface, None);
+        let gpui: PreviewSurfaceCreateParams =
+            serde_json::from_value(fixture["createParams"]["gpuiCpu"].clone()).unwrap();
+        assert_eq!(
+            gpui.client_surface,
+            Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            })
+        );
+        assert_eq!(gpui.bounds, electron.bounds);
+
+        let expected = [
+            (
+                "electronProof",
+                PreviewTransport::ElectronProofSurface,
+                PreviewSurfaceBacking::ElectronBrowserWindow,
+            ),
+            (
+                "gpuiImage",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::GpuiImage,
+            ),
+            (
+                "waylandSubsurface",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::WlShmSubsurface,
+            ),
+            (
+                "x11ChildWindow",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::X11ShmChildWindow,
+            ),
+        ];
+        let statuses = fixture["statuses"].as_object().unwrap();
+        assert_eq!(statuses.len(), expected.len());
+        for (name, transport, backing) in expected {
+            let wire = statuses[name].clone();
+            let status: PreviewSurfaceStatus = serde_json::from_value(wire.clone())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(status.transport, transport, "{name}");
+            assert_eq!(status.backing, backing, "{name}");
+            assert_eq!(serde_json::to_value(&status).unwrap(), wire, "{name}");
+        }
+    }
+
+    #[test]
     fn shared_high_risk_contract_fixture_preserves_preview_bounds_and_stacking() {
         let wire = shared_high_risk_contract_fixture_value("/previewSurfaceBounds/wire");
         let expected = shared_high_risk_contract_fixture_value("/previewSurfaceBounds/normalized");

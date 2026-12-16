@@ -1739,21 +1739,19 @@ fn surface_source(
 }
 
 /// #3114: what this app draws the Preview on, for `preview.surface.create`.
-/// The CPU ring is drawn by the app itself (GPUI's image, or the Linux
-/// subsurface once the reader has a sink); without it the backend would name
-/// the Electron proof surface until the first present report. The native
-/// lease (macOS) claims its CAMetalLayer by presenting, so it names nothing.
+/// The CPU ring is drawn by the app itself, on the sinks the feed has
+/// configured now (GPUI's image, or the Linux subsurface). It never reads
+/// the reader's telemetry, which takes a new sink order only when it next
+/// wakes. Without it the backend would name the Electron proof surface
+/// until the first present report. The native lease (macOS) claims its
+/// CAMetalLayer by presenting, so it names nothing.
 fn client_surface(
     frame_source: FrameSource,
-    telemetry: &Arc<Mutex<Telemetry>>,
+    sinks: &CpuSinks,
 ) -> Option<videorc_protocol::PreviewClientSurface> {
     (frame_source == FrameSource::CpuRing).then(|| videorc_protocol::PreviewClientSurface {
         transport: PreviewTransport::CpuSharedMemory,
-        backing: telemetry
-            .lock()
-            .ok()
-            .and_then(|telemetry| telemetry.cpu_backing)
-            .unwrap_or(videorc_protocol::PreviewSurfaceBacking::GpuiImage),
+        backing: sinks.backing(),
     })
 }
 
@@ -1761,10 +1759,11 @@ async fn create_surface(
     control: &BackendSocket,
     config: &FeedConfig,
     bounds: &PreviewSurfaceBounds,
+    sinks: &CpuSinks,
     telemetry: &Arc<Mutex<Telemetry>>,
 ) -> Result<PreviewSurfaceStatus> {
     let source = surface_source(config.scene.current().as_ref(), &config.source);
-    let client_surface = client_surface(config.frame_source, telemetry);
+    let client_surface = client_surface(config.frame_source, sinks);
     let status = control
         .call::<PreviewSurfaceCreate>(&PreviewSurfaceCreateParams {
             bounds: bounds.clone(),
@@ -2392,7 +2391,14 @@ async fn session_body(
     let mut surface_up = !carried.held();
     let mut startup = SurfaceStartup::default();
     if surface_up {
-        create_surface(control, config, &sent_bounds, telemetry).await?;
+        create_surface(
+            control,
+            config,
+            &sent_bounds,
+            &carried.cpu_sinks(),
+            telemetry,
+        )
+        .await?;
         drain_if_pending(lease, config, telemetry).await;
         startup = SurfaceStartup::start(false, cpu.is_some());
     } else {
@@ -2423,7 +2429,14 @@ async fn session_body(
     loop {
         if !surface_up && !carried.held() {
             sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
-            create_surface(control, config, &sent_bounds, telemetry).await?;
+            create_surface(
+                control,
+                config,
+                &sent_bounds,
+                &carried.cpu_sinks(),
+                telemetry,
+            )
+            .await?;
             surface_up = true;
             bounds_sent_at = Instant::now();
             last_presented = None;
@@ -3186,27 +3199,36 @@ fn finish_present(
 mod tests {
     use super::*;
 
-    /// #3114: the CPU ring names the app's own drawing (GPUI's image until
-    /// the reader names its sink) so the backend never calls it the Electron
-    /// proof surface; the native lease names nothing and claims its layer by
+    /// #3114: the CPU ring names the app's own drawing on the sinks the
+    /// feed configured, never the reader's telemetry (which may still name
+    /// an earlier sink), so the backend never calls it the Electron proof
+    /// surface; the native lease names nothing and claims its layer by
     /// presenting.
     #[test]
     fn create_names_the_apps_own_cpu_preview() {
         use videorc_protocol::{PreviewClientSurface, PreviewSurfaceBacking};
-        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let none = CpuSinks::default();
         assert_eq!(
-            client_surface(FrameSource::CpuRing, &telemetry),
+            client_surface(FrameSource::CpuRing, &none),
             Some(PreviewClientSurface {
                 transport: PreviewTransport::CpuSharedMemory,
                 backing: PreviewSurfaceBacking::GpuiImage,
             })
         );
-        telemetry.lock().unwrap().cpu_backing = Some(PreviewSurfaceBacking::WlShmSubsurface);
+        let presenter = crate::gpui_image::Presenter::start();
+        #[cfg(target_os = "linux")]
+        let client = crate::CpuPresenterClient::Image(presenter.client());
+        #[cfg(not(target_os = "linux"))]
+        let client = presenter.client();
+        let image = CpuSinks {
+            texture: None,
+            presenter: Some(client),
+        };
         assert_eq!(
-            client_surface(FrameSource::CpuRing, &telemetry).map(|client| client.backing),
-            Some(PreviewSurfaceBacking::WlShmSubsurface)
+            client_surface(FrameSource::CpuRing, &image).map(|client| client.backing),
+            Some(image.backing())
         );
-        assert_eq!(client_surface(FrameSource::NativeLease, &telemetry), None);
+        assert_eq!(client_surface(FrameSource::NativeLease, &image), None);
     }
 
     /// A lease socket that answers like the backend's lease control

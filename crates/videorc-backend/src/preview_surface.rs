@@ -669,7 +669,7 @@ async fn create_preview_surface_with_reconcile_hook(
         let _lifecycle = acquire_preview_surface_lifecycle(&state).await?;
         let mut slot = state.preview_surface.lock().await;
         slot.lifecycle_revision = slot.lifecycle_revision.saturating_add(1);
-        slot.client_surface = client_surface;
+        let previous_client_surface = std::mem::replace(&mut slot.client_surface, client_surface);
         let reused = slot.status.state == PreviewSurfaceState::Live
             && (capture_active || slot.status.target_fps == target_fps);
         let next = if reused {
@@ -687,6 +687,12 @@ async fn create_preview_surface_with_reconcile_hook(
                 host_update,
             );
             next.pending_host_command_count = pending_host_command_count(&slot);
+            refresh_client_drawn_identity(
+                &mut next,
+                previous_client_surface,
+                client_surface,
+                capture_active,
+            );
             if capture_active {
                 // Recording startup replaces any preview-owned compositor.
                 // Never let later surface teardown target that stale run id.
@@ -2245,6 +2251,42 @@ fn client_drawn_identity(
     )
 }
 
+/// #3114: a reused surface the client draws itself takes the creating
+/// client's identity, so a GPUI create never answers with the Electron
+/// label a previous client left. An active native or backend presenter
+/// keeps its claim. The copy changes only with the identity: a
+/// presenter-fallback message keeps its reason with the client renamed,
+/// and a same-client reuse keeps whatever the status said.
+fn refresh_client_drawn_identity(
+    next: &mut PreviewSurfaceStatus,
+    previous: Option<PreviewClientSurface>,
+    client: Option<PreviewClientSurface>,
+    capture_active: bool,
+) {
+    if !matches!(
+        next.transport,
+        PreviewTransport::ElectronProofSurface | PreviewTransport::CpuSharedMemory
+    ) {
+        return;
+    }
+    (next.transport, next.backing) = client_drawn_identity(client);
+    if previous == client {
+        return;
+    }
+    if next.windows_d3d11_presenter.is_some() {
+        if let Some(message) = next.message.as_mut() {
+            *message = message.replacen(client_drawn_name(previous), client_drawn_name(client), 1);
+        }
+    } else {
+        next.message = Some(proof_surface_running_message(
+            &next.source,
+            capture_active,
+            cfg!(target_os = "linux"),
+            client,
+        ));
+    }
+}
+
 /// #3114: what status copy calls the client-drawn Preview.
 fn client_drawn_name(client: Option<PreviewClientSurface>) -> &'static str {
     if client.is_some() {
@@ -2691,6 +2733,85 @@ mod tests {
             assert_eq!(accepted_client_surface(Some(claimed)), None);
         }
         assert_eq!(accepted_client_surface(Some(gpui)), Some(gpui));
+    }
+
+    /// #3114 review: a same-FPS create reuses the live surface. It must
+    /// answer with the creating client's identity, not the one a previous
+    /// client left, while an active native presenter keeps its claim.
+    #[tokio::test]
+    async fn a_reused_surface_takes_the_creating_clients_identity() {
+        let gpui = PreviewClientSurface {
+            transport: PreviewTransport::CpuSharedMemory,
+            backing: PreviewSurfaceBacking::GpuiImage,
+        };
+        let create = |client_surface| PreviewSurfaceCreateParams {
+            bounds: bounds(800.0, 450.0),
+            target_fps: 30,
+            source: PreviewSurfaceSource::Screen,
+            client_surface,
+        };
+        let state = test_state();
+        let electron = create_preview_surface(state.clone(), create(None))
+            .await
+            .expect("preview surface lifecycle available");
+        assert_eq!(electron.transport, PreviewTransport::ElectronProofSurface);
+        let started_at = electron.started_at.clone();
+
+        let reused = create_preview_surface(state.clone(), create(Some(gpui)))
+            .await
+            .expect("preview surface lifecycle available");
+        assert_eq!(reused.started_at, started_at, "the live surface was reused");
+        assert_eq!(reused.transport, PreviewTransport::CpuSharedMemory);
+        assert_eq!(reused.backing, PreviewSurfaceBacking::GpuiImage);
+        let message = reused.message.clone().unwrap_or_default();
+        assert!(
+            message.starts_with("App-drawn CPU screen preview"),
+            "{message}"
+        );
+        assert_eq!(state.preview_surface.lock().await.status, reused);
+
+        // A presenter's fallback copy keeps its reason; only the name moves.
+        {
+            let mut surface = state.preview_surface.lock().await;
+            surface.status.windows_d3d11_presenter =
+                Some(crate::protocol::WindowsD3d11PresenterDiagnostics::default());
+            surface.status.message = Some(
+                "Windows native preview is using the app-drawn CPU preview fallback: adapter-lost."
+                    .to_string(),
+            );
+        }
+        let back = create_preview_surface(state.clone(), create(None))
+            .await
+            .expect("preview surface lifecycle available");
+        assert_eq!(back.transport, PreviewTransport::ElectronProofSurface);
+        assert_eq!(
+            back.message.as_deref(),
+            Some("Windows native preview is using the Electron proof fallback: adapter-lost.")
+        );
+
+        // An active native presenter keeps what it presents.
+        {
+            let mut surface = state.preview_surface.lock().await;
+            surface.status.transport = PreviewTransport::D3d11SharedTexture;
+            surface.status.backing = PreviewSurfaceBacking::DirectcompositionSwapChain;
+            surface.status.message =
+                Some("Backend D3D11 DirectComposition preview is presenting.".to_string());
+        }
+        let presenting = create_preview_surface(state.clone(), create(Some(gpui)))
+            .await
+            .expect("preview surface lifecycle available");
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        assert_eq!(presenting.transport, PreviewTransport::D3d11SharedTexture);
+        assert_eq!(
+            presenting.backing,
+            PreviewSurfaceBacking::DirectcompositionSwapChain
+        );
+        assert_eq!(
+            presenting.message.as_deref(),
+            Some("Backend D3D11 DirectComposition preview is presenting.")
+        );
     }
 
     /// #3114: when the backend D3D11 presenter stops, the GPUI app's own

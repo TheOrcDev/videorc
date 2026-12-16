@@ -2227,6 +2227,8 @@ export type PreviewTransport =
   | 'electron-proof-surface'
   | 'latest-jpeg-polling'
   | 'mjpeg-stream'
+  /** #3114: the GPUI app draws the CPU-composed program from a shared-memory ring itself; never a native surface. */
+  | 'cpu-shared-memory'
   | 'unavailable'
 
 /** Which encoder a recording session requested. Hardware encoders may still fall back
@@ -2862,6 +2864,12 @@ export type PreviewSurfaceBacking =
   | 'cametal-layer'
   | 'directcomposition-swapchain'
   | 'electron-browser-window'
+  /** #3114: the GPUI app paints the CPU frame as an image in its own UI. */
+  | 'gpui-image'
+  /** #3114: the CPU frames on a Wayland `wl_shm` subsurface of the GPUI window (Linux). */
+  | 'wl-shm-subsurface'
+  /** #3114: the CPU frames in an X11 MIT-SHM child window of the GPUI window (Linux). */
+  | 'x11-shm-child-window'
   | 'none'
 export type NativePreviewHostKind =
   | 'in-process'
