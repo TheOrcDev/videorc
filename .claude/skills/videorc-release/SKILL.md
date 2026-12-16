@@ -1,6 +1,6 @@
 ---
 name: videorc-release
-description: Cut and publish coordinated Videorc desktop releases for the signed and notarized macOS Beta, the signed Windows 11 x64 Alpha, and the owner-waived Linux x64 Alpha, including version/changelog preparation, protected Windows candidate and promotion workflows, release storage publication (Neon target origin), updater verification, and release records. Use when the user asks to cut, ship, publish, deploy, or make a new Videorc desktop release or update. Target both macOS and Windows by default unless the user explicitly narrows the platform.
+description: Cut and publish coordinated Videorc desktop releases for the signed and notarized macOS Beta, the signed Windows 11 x64 Alpha, and the owner-waived Linux x64 Beta (Alpha before 0.39.2), including version/changelog preparation, protected Windows candidate and promotion workflows, release storage publication (Neon target origin), updater verification, and release records. Use when the user asks to cut, ship, publish, deploy, or make a new Videorc desktop release or update. Target both macOS and Windows by default unless the user explicitly narrows the platform.
 ---
 
 # Videorc release
@@ -9,8 +9,9 @@ Ship one new numeric desktop version on the supported tracks:
 
 - macOS arm64 Beta: `<version>-beta.<N>`;
 - Windows 11 x64 Alpha: `<version>-alpha.1`;
-- Linux x64 Alpha: the same `<version>-alpha.1`, public under an owner waiver
-  (no physical acceptance yet; announce only once the download is public).
+- Linux x64 Beta (from 0.39.2, owner 2026-12-16; Alpha before): `<version>-beta.1`,
+  public under an owner waiver (no physical acceptance; announce only once the
+  download is public). See `gpui.md`, "Linux Beta (from 0.39.2)".
 
 Target macOS and Windows unless the user explicitly requests a platform-only
 release. Do not silently skip Windows because macOS can be released locally.
@@ -298,6 +299,10 @@ From the switch (`0.39.1-alpha.1`, plan 262) on, Linux releases dispatch
 previous-version link is the already public Electron `0.37.1-alpha.1`, so the
 switch needs no new `app=electron` build.
 
+From 0.39.2 Linux is a Beta: release id `<version>-beta.1`, public under
+`releases/linux-beta/`, a `videorc-linux-beta-owner-waiver` record under
+`docs/acceptance/linux-beta/`. Follow `gpui.md`, "Linux Beta (from 0.39.2)".
+
 Once the Linux download is public, preview then send its Discord
 announcement (see section 6). Hold that post until then. Never print
 `VIDEORC_DISCORD_RELEASE_WEBHOOK`.
@@ -323,7 +328,9 @@ announcement (see section 6). Hold that post until then. Never print
   that platform is publicly live. Preview with
   `pnpm release:notify:discord <releaseId> --dry-run`, then send with
   `pnpm release:notify:discord <releaseId>`. Hold the Windows post until
-  public promotion. Hold the Linux post until its download is public. If one
+  public promotion. Hold the Linux post until its download is public. When
+  the Linux Beta shares the macOS entry (0.39.2-beta.1), post it with
+  `--platform linux` so it says "for Linux" and links the Linux Beta. If one
   Alpha entry names both Windows and Linux, send that post only when every
   named platform is publicly live. Never print
   `VIDEORC_DISCORD_RELEASE_WEBHOOK`.

@@ -55,7 +55,7 @@ export const GPUI_MINIMUM_MACOS = 'macOS 13 Ventura or later'
 
 const RELEASE_ID = {
   macos: /^(\d+\.\d+\.\d+)-beta\.([1-9]\d*)$/,
-  linux: /^(\d+\.\d+\.\d+)-alpha\.([1-9]\d*)$/
+  linux: /^(\d+\.\d+\.\d+)-(?:alpha|beta)\.([1-9]\d*)$/
 }
 const JSON_TYPE = 'application/json'
 const DMG_TYPE = 'application/x-apple-diskimage'
@@ -72,7 +72,7 @@ export function parseGpuiReleaseId(platform, releaseId) {
   const match = RELEASE_ID[platform].exec(String(releaseId ?? ''))
   if (!match) {
     throw new Error(
-      `${releaseId} is not a GPUI ${platform} release id (${platform === 'macos' ? 'X.Y.Z-beta.N' : 'X.Y.Z-alpha.N'})`
+      `${releaseId} is not a GPUI ${platform} release id (${platform === 'macos' ? 'X.Y.Z-beta.N' : 'X.Y.Z-alpha.N or X.Y.Z-beta.N'})`
     )
   }
   return { version: match[1], number: Number(match[2]) }
@@ -225,7 +225,7 @@ export async function planGpuiMacosDownload({ recordPath, dmgPath, releaseId }) 
   return plan
 }
 
-/** The Linux plan: the changelog only. The AppImage's `release.json` stays the owner-waiver path. */
+/** The Linux plan: the changelog only. The AppImage and its `release.json` are `release:publish:gpui:linux-download`. */
 export function planGpuiLinuxChangelog({ releaseId }) {
   const { version } = parseGpuiReleaseId('linux', releaseId)
   return { artifacts: [], dmgFilename: null, manifest: null, platform: 'linux', releaseId, version }
@@ -283,11 +283,21 @@ export function prepareGpuiChangelog({ entries, remotes, platform, releaseId, ge
     publishingPlatform: platform,
     remoteDocument
   })
+  // One entry can serve two platforms (0.39.2-beta.1: macOS and Linux, owner
+  // 2026-12-16). Each platform's publish lists only the platforms that are out:
+  // the ones already on the published entry plus this one. So a macOS publish
+  // of a `[macos, linux]` entry never tells Linux users about a download that
+  // is not up yet, and the Linux publish later adds `linux` to the entry macOS
+  // published, with every other field unchanged.
+  const publishedPlatforms = union.get(releaseId)?.entry.platforms ?? []
   const document = mergeChangelogDocuments({
     generatedAt,
     localEntries: entries,
     publishingPlatform: platform,
     publishingReleaseId: releaseId,
+    publicationPlatforms: {
+      [releaseId]: [...new Set([...publishedPlatforms, platform])]
+    },
     remoteDocument
   })
   const merged = new Set(document.entries.map((entry) => entry.version))
@@ -356,7 +366,7 @@ export function formatGpuiPublishPlan(plan, originsInfo) {
   const lines = [
     plan.platform === 'macos'
       ? `GPUI macOS download ${plan.releaseId} (${plan.dmgFilename})`
-      : `GPUI Linux changelog ${plan.releaseId} (the AppImage's release.json stays the owner-waiver path)`
+      : `GPUI Linux changelog ${plan.releaseId} (the AppImage and its release.json are release:publish:gpui:linux-download)`
   ]
   const origins = originsInfo.origins ?? []
   if (originsInfo.error) lines.push(`origins: none configured here (${originsInfo.error})`)

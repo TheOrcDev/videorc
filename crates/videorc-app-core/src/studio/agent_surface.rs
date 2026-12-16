@@ -88,6 +88,11 @@ pub struct AgentSurfaceMicrophone {
     pub confirmed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Microphone sync in ms (positive delays the microphone), as the
+    /// slider shows it; it applies from the next recording or stream.
+    pub sync_offset_ms: i32,
+    /// The streamer or an agent chose that offset (false: the default).
+    pub sync_offset_user_set: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -436,6 +441,10 @@ pub fn build_agent_surface(
             muted: mic_muted,
             confirmed: None,
             name: mic_name,
+            sync_offset_ms: snapshot.settings.capture.audio.microphone_sync_offset_ms,
+            sync_offset_user_set: super::sources_audio::microphone_sync_user_set(
+                &snapshot.settings.capture_doc,
+            ),
         },
         system_audio: AgentSurfaceSystemAudio {
             on: system_audio_available && system_audio_shown,

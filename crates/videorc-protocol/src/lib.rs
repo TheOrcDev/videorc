@@ -4530,6 +4530,23 @@ pub struct PreviewSurfaceCreateParams {
     pub target_fps: u32,
     #[serde(default)]
     pub source: PreviewSurfaceSource,
+    /// #3114: what the client draws the Preview on itself. Absent: the
+    /// Electron app's proof surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_surface: Option<PreviewClientSurface>,
+}
+
+/// #3114: the surface a client draws the Preview on itself whenever no
+/// backend presenter shows it. The GPUI app sends its CPU route
+/// (`cpu-shared-memory` on `gpui-image`, or on its Linux subsurface); the
+/// Electron app sends none and stays `electron-proof-surface` on
+/// `electron-browser-window`. The backend accepts only a client-drawn
+/// identity here: a native surface is claimed by its first presented frame.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewClientSurface {
+    pub transport: PreviewTransport,
+    pub backing: PreviewSurfaceBacking,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

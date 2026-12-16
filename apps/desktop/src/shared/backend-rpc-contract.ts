@@ -2610,12 +2610,16 @@ const previewLiveStatusSchema = objectSchema(
       'electron-proof-surface',
       'latest-jpeg-polling',
       'mjpeg-stream',
+      'cpu-shared-memory',
       'unavailable'
     ]),
     backing: enumSchema([
       'cametal-layer',
       'directcomposition-swapchain',
       'electron-browser-window',
+      'gpui-image',
+      'wl-shm-subsurface',
+      'x11-shm-child-window',
       'none'
     ]),
     targetFps: optionalSchema(numberSchema({ min: 0, max: 1000 })),
@@ -2766,12 +2770,16 @@ const previewSurfaceStatusFieldsSchema = objectSchema(
       'electron-proof-surface',
       'latest-jpeg-polling',
       'mjpeg-stream',
+      'cpu-shared-memory',
       'unavailable'
     ]),
     backing: enumSchema([
       'cametal-layer',
       'directcomposition-swapchain',
       'electron-browser-window',
+      'gpui-image',
+      'wl-shm-subsurface',
+      'x11-shm-child-window',
       'none'
     ]),
     targetFps: numberSchema({ min: 0, max: 1000 }),

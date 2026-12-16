@@ -986,6 +986,47 @@ impl Drop for Feed {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Feed {
+    /// A feed with no task behind it: the test reads the orders it is sent.
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<FeedCommand>) {
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let feed = Self {
+            commands,
+            telemetry: Arc::new(Mutex::new(Telemetry::default())),
+            task: None,
+        };
+        (feed, inbox)
+    }
+}
+
+/// The backing `preview.surface.create` names when the feed reads `orders`
+/// in turn and creates the surface at the first recreate: the sinks it
+/// holds by then, through the same `client_surface` the create uses.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn backing_named_at_recreate(
+    orders: impl IntoIterator<Item = FeedCommand>,
+) -> Option<videorc_protocol::PreviewSurfaceBacking> {
+    let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+    let mut carried = Carried {
+        bounds: None,
+        suspended: false,
+        parked: false,
+        resting: false,
+        cpu_presenter: None,
+        texture: None,
+        stats: Stats::new(false),
+    };
+    for order in orders {
+        if matches!(order, FeedCommand::RecreateSurface) {
+            return client_surface(FrameSource::CpuRing, &carried.cpu_sinks())
+                .map(|client| client.backing);
+        }
+        carried.idle_command(order, &telemetry);
+    }
+    None
+}
+
 /// What ended a session.
 enum Exit {
     Stop,
@@ -1749,6 +1790,23 @@ fn surface_source(
     }
 }
 
+/// #3114: what this app draws the Preview on, for `preview.surface.create`.
+/// The CPU ring is drawn by the app itself, on the sinks the feed has
+/// configured now (GPUI's image, or the Linux subsurface). It never reads
+/// the reader's telemetry, which takes a new sink order only when it next
+/// wakes. Without it the backend would name the Electron proof surface
+/// until the first present report. The native lease (macOS) claims its
+/// CAMetalLayer by presenting, so it names nothing.
+fn client_surface(
+    frame_source: FrameSource,
+    sinks: &CpuSinks,
+) -> Option<videorc_protocol::PreviewClientSurface> {
+    (frame_source == FrameSource::CpuRing).then(|| videorc_protocol::PreviewClientSurface {
+        transport: PreviewTransport::CpuSharedMemory,
+        backing: sinks.backing(),
+    })
+}
+
 /// Creates the backend's surface. Every surface the feed makes comes
 /// through here: a session's first (after a connect or a reconnect) and each
 /// one made again within a session.
@@ -1756,13 +1814,16 @@ async fn create_surface<S: LeaseSocket>(
     control: &S,
     config: &FeedConfig,
     bounds: &PreviewSurfaceBounds,
+    sinks: &CpuSinks,
     telemetry: &Arc<Mutex<Telemetry>>,
 ) -> Result<PreviewSurfaceStatus> {
     let source = surface_source(config.scene.current().as_ref(), &config.source);
+    let client_surface = client_surface(config.frame_source, sinks);
     let params = serde_json::to_value(PreviewSurfaceCreateParams {
         bounds: bounds.clone(),
         target_fps: config.target_fps,
         source,
+        client_surface,
     })
     .context("preview.surface.create")?;
     let answer = control
@@ -2395,7 +2456,14 @@ async fn session_body(
     let mut surface_up = !carried.held();
     let mut startup = SurfaceStartup::default();
     if surface_up {
-        create_surface(control.as_ref(), config, &sent_bounds, telemetry).await?;
+        create_surface(
+            control.as_ref(),
+            config,
+            &sent_bounds,
+            &carried.cpu_sinks(),
+            telemetry,
+        )
+        .await?;
         drain_if_pending(lease, config, telemetry).await;
         startup = SurfaceStartup::start(false, cpu.is_some());
     } else {
@@ -2426,7 +2494,14 @@ async fn session_body(
     loop {
         if !surface_up && !carried.held() {
             sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
-            create_surface(control.as_ref(), config, &sent_bounds, telemetry).await?;
+            create_surface(
+                control.as_ref(),
+                config,
+                &sent_bounds,
+                &carried.cpu_sinks(),
+                telemetry,
+            )
+            .await?;
             surface_up = true;
             bounds_sent_at = Instant::now();
             last_presented = None;
@@ -3197,6 +3272,58 @@ fn finish_present(
 mod tests {
     use super::*;
 
+    /// #3114: the CPU ring names the app's own drawing on the sinks the
+    /// feed configured, never the reader's telemetry (which may still name
+    /// an earlier sink), so the backend never calls it the Electron proof
+    /// surface; the native lease names nothing and claims its layer by
+    /// presenting.
+    #[test]
+    fn create_names_the_apps_own_cpu_preview() {
+        use videorc_protocol::{PreviewClientSurface, PreviewSurfaceBacking};
+        let none = CpuSinks::default();
+        assert_eq!(
+            client_surface(FrameSource::CpuRing, &none),
+            Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            })
+        );
+        let presenter = crate::gpui_image::Presenter::start();
+        #[cfg(target_os = "linux")]
+        let client = crate::CpuPresenterClient::Image(presenter.client());
+        #[cfg(not(target_os = "linux"))]
+        let client = presenter.client();
+        let image = CpuSinks {
+            texture: None,
+            presenter: Some(client),
+        };
+        assert_eq!(
+            client_surface(FrameSource::CpuRing, &image).map(|client| client.backing),
+            Some(image.backing())
+        );
+        assert_eq!(client_surface(FrameSource::NativeLease, &image), None);
+        // Linux's child surfaces are named by what the display server draws.
+        #[cfg(target_os = "linux")]
+        for backing in [
+            crate::linux::Backing::WaylandSubsurface,
+            crate::linux::Backing::X11ChildWindow,
+        ] {
+            let child = CpuSinks {
+                texture: None,
+                presenter: Some(crate::CpuPresenterClient::Child(
+                    crate::linux::PresenterClient::for_test(backing),
+                )),
+            };
+            assert_eq!(
+                client_surface(FrameSource::CpuRing, &child),
+                Some(PreviewClientSurface {
+                    transport: PreviewTransport::CpuSharedMemory,
+                    backing: backing.protocol(),
+                })
+            );
+        }
+    }
+
     /// A lease socket that answers like the backend's lease control
     /// (`handle_preview_frame_lease_control`): one lease per socket, busy
     /// while it is held. A `new_backend` takes a held lease back inside an
@@ -3476,18 +3603,30 @@ mod tests {
         assert!(params.present_fps.is_some_and(|fps| fps > 9.9));
     }
 
-    /// A control socket that answers `preview.surface.create` with `state`.
+    /// A control socket that answers `preview.surface.create` with `state`
+    /// and keeps what it was asked.
     struct ScriptedControlSocket {
         state: &'static str,
+        asked: Mutex<Option<Value>>,
+    }
+
+    impl ScriptedControlSocket {
+        fn answering(state: &'static str) -> Self {
+            Self {
+                state,
+                asked: Mutex::new(None),
+            }
+        }
     }
 
     impl LeaseSocket for ScriptedControlSocket {
         async fn request(
             &self,
             method: &str,
-            _params: Value,
+            params: Value,
         ) -> std::result::Result<Value, RpcError> {
             assert_eq!(method, "preview.surface.create");
+            *self.asked.lock().unwrap() = Some(params);
             Ok(json!({
                 "state": self.state,
                 "source": "screen",
@@ -3520,7 +3659,8 @@ mod tests {
     /// #3113: the telemetry outlives a connection. A session's first
     /// surface, made after the backend came back, is rated over its own
     /// frames: not the frames before the disconnect, nor the time offline.
-    /// The count of frames presented carries on.
+    /// The count of frames presented carries on. The same create names the
+    /// surface the app draws on (#3114), from the sinks configured now.
     #[tokio::test]
     async fn a_surface_made_after_a_reconnect_rates_only_its_own_frames() {
         let start = Instant::now();
@@ -3535,15 +3675,21 @@ mod tests {
         }
         // The backend was gone 40 s; the new session creates its surface.
         let reconnected = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let control = ScriptedControlSocket::answering("live");
         let status = create_surface(
-            &ScriptedControlSocket { state: "live" },
+            &control,
             &surface_config(),
             &default_bounds(),
+            &CpuSinks::default(),
             &telemetry,
         )
         .await
         .unwrap();
         assert_eq!(status.state, PreviewSurfaceState::Live);
+        assert_eq!(
+            control.asked.lock().unwrap().as_ref().unwrap()["clientSurface"],
+            json!({ "transport": "cpu-shared-memory", "backing": "gpui-image" })
+        );
         let mut t = telemetry.lock().unwrap();
         assert!(t.surface_live);
         assert_eq!(t.present_fps(), None, "no frame of the new surface yet");
@@ -3570,9 +3716,10 @@ mod tests {
             }
         }
         let refused = create_surface(
-            &ScriptedControlSocket { state: "failed" },
+            &ScriptedControlSocket::answering("failed"),
             &surface_config(),
             &default_bounds(),
+            &CpuSinks::default(),
             &telemetry,
         )
         .await;

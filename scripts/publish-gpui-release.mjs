@@ -7,7 +7,7 @@
 //
 //   pnpm release:publish:gpui:macos -- --record <gpui-release.json> --dmg <Videorc-X.Y.Z-mac-arm64.dmg>
 //        --release-id X.Y.Z-beta.N                                   dry run (the default; --dry-run says so)
-//   pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-alpha.N
+//   pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N)
 //                                                                     the Linux entry in changelog.json only
 //
 //   either, plus one of:
@@ -49,7 +49,7 @@ import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const USAGE = [
   'pnpm release:publish:gpui:macos -- --record <gpui-release.json> --dmg <dmg> --release-id X.Y.Z-beta.N [mode]',
-  'pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-alpha.N [mode]',
+  'pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N) [mode]',
   'mode: --dry-run (default) [--remote-changelog FILE] | --fake-target DIR | --verify [--fake-target DIR] | --upload --confirm-release-id <id>',
   'also: --changelog-dir DIR, --allow-unnotarized, --json'
 ].join('\n')
@@ -145,7 +145,7 @@ async function main() {
   } else if (platform === 'linux') {
     if (options.record || options.dmg) {
       throw new Error(
-        "Linux publishes the changelog only: the AppImage's release.json is the owner-waiver path"
+        'Linux publishes the changelog only: the AppImage and its release.json are pnpm release:publish:gpui:linux-download'
       )
     }
     plan = planGpuiLinuxChangelog({ releaseId: options['release-id'] })

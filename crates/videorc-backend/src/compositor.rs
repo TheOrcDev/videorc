@@ -83,9 +83,10 @@ use crate::scene_geometry::{
     ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
     SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
     camera_chroma_key, camera_mask, chroma_key_alpha_rgb, chroma_key_edge_despill_rgb,
-    chroma_key_guide_luma_u8, chroma_key_matte_cell, chroma_key_reduction_level,
-    chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
-    scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
+    chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8, chroma_key_matte_cell,
+    chroma_key_reduction_level, chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels,
+    scene_crop_from_transform, scene_source_fit, scene_source_rect_pixels,
+    scene_source_render_transform,
 };
 #[cfg(target_os = "macos")]
 pub use crate::source_mask::SourceMask;
@@ -8317,6 +8318,19 @@ use crate::metal_compositor::MetalSceneCompositor as GpuCompositor;
 #[cfg(not(target_os = "macos"))]
 enum GpuCompositor {}
 
+/// W282: which camera capture this tick's camera frames come from, so a
+/// keyed camera's matte history never carries over to another camera (a
+/// switch, a reconnect, a recovery: each starts a new capture generation).
+#[cfg(target_os = "macos")]
+fn note_gpu_camera_identity(gpu: Option<&mut GpuCompositor>, identity: Option<u64>) {
+    if let Some(gpu) = gpu {
+        gpu.note_camera_identity(identity);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn note_gpu_camera_identity(_gpu: Option<&mut GpuCompositor>, _identity: Option<u64>) {}
+
 /// Plan 190: the primary leg's live background renderer. Owned by the run
 /// beside its GPU compositor, made the first tick a live background shows,
 /// and holding nothing while none does.
@@ -10707,10 +10721,10 @@ fn publish_compositor_frame(
     mut gpu: Option<&mut GpuCompositor>,
     frame_consumer: CompositorFrameConsumer,
     stream_output: Option<CompositorAuxiliaryOutput>,
-    stream_gpu: Option<&mut GpuCompositor>,
+    mut stream_gpu: Option<&mut GpuCompositor>,
     source_iso_output: Option<CompositorSourceIsoOutput>,
-    iso_screen_gpu: Option<&mut GpuCompositor>,
-    iso_camera_gpu: Option<&mut GpuCompositor>,
+    mut iso_screen_gpu: Option<&mut GpuCompositor>,
+    mut iso_camera_gpu: Option<&mut GpuCompositor>,
     caption_overlay_on_primary: bool,
     caption_overlay_on_aux: bool,
     highlight_overlay_on_primary: bool,
@@ -10729,6 +10743,15 @@ fn publish_compositor_frame(
     let scene_snapshot_started_at = Instant::now();
     render_cache.refresh_nonblocking(state);
     live_sources.adopt_for_scene(state, render_cache);
+    let camera_identity = live_sources
+        .camera
+        .as_ref()
+        .map(PreviewCameraFrameSource::generation);
+    note_gpu_camera_identity(gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(stream_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(iso_screen_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(iso_camera_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(program_leg.state.gpu.as_mut(), camera_identity);
     let frame_store = render_cache.frame_store.clone();
     let stream_frame_store = render_cache.stream_frame_store.clone();
     let snapshot = snapshot_with_transition(
@@ -14939,37 +14962,62 @@ struct KeyedLevelPlane {
 }
 
 impl KeyedLevelPlane {
+    /// One camera frame on its own: the CPU blit keeps no state between
+    /// frames, so its guided matte has no temporal average (the Metal key
+    /// pass's history, [`Self::build_after`]).
     fn build(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
+        Self::build_after(source, spec, look, level, None).0
+    }
+
+    /// [`Self::build`] for the camera's next frame after the one whose guided
+    /// matte is `previous`, as the Metal key pass keys a camera's frames in
+    /// turn; also returns this frame's matte for the frame after.
+    fn build_after(
+        source: &RgbaSource<'_>,
+        spec: &ChromaKeySpec,
+        look: crate::protocol::CameraLook,
+        level: u32,
+        previous: Option<&ChromaKeyMatte>,
+    ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
         let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
         let mut guide_luma = vec![0.0f32; level_width * level_height];
+        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
         // Pass 1: key every camera texel and average each block, premultiplied,
-        // while keeping the block's unkeyed BT.601 luma for the guided matte
-        // refinement pass.
+        // while keeping the block's unkeyed BT.601 luma and CbCr for the
+        // guided matte refinement pass.
         raw_texels
             .par_chunks_mut(level_width.max(1))
             .zip(guide_luma.par_chunks_mut(level_width.max(1)))
+            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
             .enumerate()
-            .for_each(|(level_y, (row, luma_row))| {
+            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
                 let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, (out, out_luma)) in
-                    row.iter_mut().zip(luma_row.iter_mut()).enumerate()
+                for (level_x, ((out, out_luma), out_chroma)) in row
+                    .iter_mut()
+                    .zip(luma_row.iter_mut())
+                    .zip(chroma_row.iter_mut())
+                    .enumerate()
                 {
                     let columns = level_x * block..((level_x + 1) * block).min(width);
                     let mut sum = [0.0f32; 4];
                     let mut luma_sum = 0.0f32;
+                    let mut chroma_sum = [0.0f32; 2];
                     for y in rows.clone() {
                         for x in columns.clone() {
                             let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
                             luma_sum += chroma_key_guide_luma_u8(r, g, b);
+                            let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
+                            chroma_sum[0] += cb;
+                            chroma_sum[1] += cr;
                             // The capture alpha threshold every CPU blit
                             // applies, and Hide edges (plan 227 B).
                             if a < 16
@@ -14995,6 +15043,7 @@ impl KeyedLevelPlane {
                     let count = (rows.len() * columns.len()) as f32;
                     *out = sum.map(|channel| channel / count.max(1.0));
                     *out_luma = luma_sum / count.max(1.0);
+                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
             });
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
@@ -15019,11 +15068,12 @@ impl KeyedLevelPlane {
         // while keeping edges snapped to the camera's full-resolution luma.
         let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
         let matte = (matte_cell > 0).then(|| {
-            ChromaKeyMatte::find(
+            ChromaKeyMatte::find_after(
                 level_width,
                 level_height,
                 matte_cell,
                 |x, y| guide_luma[y * level_width + x],
+                |x, y| guide_chroma[y * level_width + x],
                 |x, y| {
                     if specks.drops(x, y) {
                         0.0
@@ -15031,6 +15081,7 @@ impl KeyedLevelPlane {
                         raw_texels[y * level_width + x][3]
                     }
                 },
+                previous,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -15100,11 +15151,14 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
-        Self {
-            width: level_width,
-            height: level_height,
-            texels,
-        }
+        (
+            Self {
+                width: level_width,
+                height: level_height,
+                texels,
+            },
+            matte,
+        )
     }
 
     #[inline(always)]
@@ -19414,6 +19468,24 @@ mod tests {
                 crate::metal_compositor::CHROMA_KEY_MATTE_CLIP,
                 crate::scene_geometry::CHROMA_KEY_MATTE_CLIP as f32
             );
+            let [motion_low, motion_high] = crate::scene_geometry::CHROMA_KEY_MATTE_MOTION_LUMA;
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_MATTE_TEMPORAL_PARAMS,
+                [
+                    crate::scene_geometry::CHROMA_KEY_MATTE_TEMPORAL_KEEP as f32,
+                    motion_low as f32,
+                    motion_high as f32,
+                ]
+            );
+            for (metal, reference) in crate::metal_compositor::CHROMA_KEY_MATTE_MOTION_CHROMA
+                .into_iter()
+                .zip(crate::scene_geometry::CHROMA_KEY_MATTE_MOTION_CHROMA)
+            {
+                assert!(
+                    (f64::from(metal) - reference).abs() < 1e-7,
+                    "{metal} vs {reference}"
+                );
+            }
             for (width, height) in [
                 (3840, 2160),
                 (1920, 1080),

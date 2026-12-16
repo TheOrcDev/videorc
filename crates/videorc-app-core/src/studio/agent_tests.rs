@@ -875,6 +875,125 @@ async fn last_ack(
     backend.lock().acks.last().cloned().expect("an ack")
 }
 
+fn stored_audio(backend: &AgentFakeBackend) -> Value {
+    let state = backend.lock();
+    let raw = state.settings[keys::CAPTURE_CONFIG].as_str().unwrap();
+    serde_json::from_str::<Value>(raw).unwrap()["audio"].clone()
+}
+
+fn surface_sync(studio: &Studio<AgentFakeBackend>) -> (i32, bool) {
+    let microphone = studio.agent_surface().microphone;
+    (microphone.sync_offset_ms, microphone.sync_offset_user_set)
+}
+
+/// Owner request 12-16: `set_audio`'s `microphone.syncOffsetMs` is the
+/// Microphone sync slider's own write. A trim is user-set and reads back
+/// through `get_status` (the surface), also after a relaunch; null is the
+/// slider's Reset; anything out of range is refused and changes nothing.
+#[tokio::test]
+async fn set_audio_microphone_sync_is_the_sliders_write_and_reset() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    assert_eq!(surface_sync(&studio), (0, false), "the default stays 0");
+
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": 120 } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.message.as_deref(),
+        Some(
+            "Microphone sync is +120 ms (was 0 ms). It applies from the next recording or stream."
+        )
+    );
+    assert_eq!(
+        ack.result,
+        Some(json!({ "microphone": {
+            "syncOffsetMs": 120,
+            "syncOffsetUserSet": true,
+            "previousSyncOffsetMs": 0
+        } }))
+    );
+    let audio = stored_audio(&backend);
+    assert_eq!(audio["microphoneSyncOffsetMs"], json!(120));
+    assert_eq!(audio["microphoneSyncOffsetUserSet"], json!(true));
+    assert_eq!(surface_sync(&studio), (120, true));
+
+    // Round trip: a Studio that reads the saved config back sees the trim.
+    let reread = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    reread.handle_event(ready_event()).await;
+    assert_eq!(surface_sync(&reread), (120, true));
+
+    // Out of range, a fraction or a string: refused before anything changes.
+    for bad in [json!(1001), json!(-1001), json!(12.5), json!("120")] {
+        let ack = last_ack(
+            &studio,
+            &backend,
+            "set_audio",
+            json!({ "microphone": { "muted": true, "syncOffsetMs": bad } }),
+        )
+        .await;
+        assert!(!ack.ok, "{bad}");
+        assert_eq!(
+            ack.message.as_deref(),
+            Some(crate::studio::agent_tools::copy::SYNC_OFFSET_RANGE)
+        );
+        assert!(
+            !studio.snapshot().settings.capture.audio.microphone_muted,
+            "{bad}"
+        );
+        assert_eq!(surface_sync(&studio), (120, true), "{bad}");
+    }
+
+    // The edges of the slider are fine; negative moves the voice earlier.
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": -1000 } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.result.unwrap()["microphone"]["previousSyncOffsetMs"],
+        json!(120)
+    );
+    assert_eq!(surface_sync(&studio), (-1000, true));
+
+    // null is Reset: 0 ms and the flag cleared, so the default rules again.
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": null } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.message.as_deref(),
+        Some(
+            "Microphone sync is back to the default, 0 ms (was -1000 ms). It applies from the next recording or stream."
+        )
+    );
+    assert_eq!(
+        ack.result,
+        Some(json!({ "microphone": {
+            "syncOffsetMs": 0,
+            "syncOffsetUserSet": false,
+            "previousSyncOffsetMs": -1000
+        } }))
+    );
+    let audio = stored_audio(&backend);
+    assert_eq!(audio["microphoneSyncOffsetMs"], json!(0));
+    assert_ne!(audio["microphoneSyncOffsetUserSet"], json!(true));
+    assert_eq!(surface_sync(&studio), (0, false));
+}
+
 /// I14 (review 2026-11-28): `update_settings` writes the size and rate as
 /// the Output page does (`pickRecordingResolution`): always `preset: custom`,
 /// so a Record after it is never refused for a preset that names another
@@ -936,6 +1055,15 @@ async fn update_settings_writes_a_custom_preset_and_the_output_pages_rate() {
     );
 }
 
+/// A chosen recordings folder as `videorc.recordingsFolder` stores it, at an
+/// absolute path on every system: a stored folder is kept only when its path
+/// is absolute (`StoredFolder::from_stored`), and `/srv/...` is not on
+/// Windows (no drive), so a Unix path there reads as no folder at all.
+fn stored_folder(display_name: &str) -> Value {
+    let path = std::env::temp_dir().join("Media").join("Takes");
+    json!({ "path": path.to_string_lossy(), "displayName": display_name })
+}
+
 /// Plan 262 B1: `recordingFolder: "default"` is Output's Use default: the
 /// folder this app reads (`videorc.recordingsFolder`) goes, and Electron's
 /// record of one too, so the next start really records into the default.
@@ -946,7 +1074,7 @@ async fn update_settings_default_folder_forgets_the_chosen_folder() {
         let mut state = backend.lock();
         state.settings.insert(
             keys::RECORDINGS_FOLDER.into(),
-            Value::String(json!({"path": "/srv/Takes", "displayName": "Takes"}).to_string()),
+            Value::String(stored_folder("Takes").to_string()),
         );
         state.settings.insert(
             keys::SETTINGS.into(),
@@ -1000,13 +1128,9 @@ async fn get_settings_names_the_folder_this_app_records_into() {
     })
     .to_string();
     let cases = [
+        (Some(stored_folder("Takes")), electron.clone(), "Takes"),
         (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": "Takes"})),
-            electron.clone(),
-            "Takes",
-        ),
-        (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": " "})),
+            Some(stored_folder(" ")),
             "{}".to_string(),
             crate::studio::recordings_folder::copy::CHOSEN_FOLDER,
         ),

@@ -90,7 +90,10 @@ function releasePresentation(entry, base) {
         entry.channel === 'alpha'
           ? 'Videorc Linux Alpha changelog'
           : `Videorc ${platformLabel} changelog`,
-      ctaLabel: 'Download the public Linux Alpha, heading to Beta',
+      ctaLabel:
+        entry.channel === 'alpha'
+          ? 'Download the public Linux Alpha, heading to Beta'
+          : 'Download the Linux Beta',
       downloadUrl: `${base}/download`
     }
   }

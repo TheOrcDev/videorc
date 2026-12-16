@@ -1218,6 +1218,51 @@ mod tests {
         );
     }
 
+    /// Owner request 12-16: Microphone sync rides on `set_audio` (D10 keeps
+    /// the catalog near forty tools). The slider's range, whole ms, and null
+    /// for Reset; anything else is refused before the Studio hears of it.
+    #[test]
+    fn set_audio_takes_microphone_sync_in_the_sliders_range() {
+        let catalog = catalog();
+        let tool = catalog.tool("set_audio").unwrap();
+        for ok in [
+            serde_json::json!(-1000),
+            serde_json::json!(0),
+            serde_json::json!(160),
+            serde_json::json!(1000),
+            Value::Null,
+        ] {
+            assert!(
+                tool.validate_arguments(
+                    &serde_json::json!({ "microphone": { "syncOffsetMs": ok } })
+                )
+                .is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            serde_json::json!(1001),
+            serde_json::json!(-1001),
+            serde_json::json!(12.5),
+            serde_json::json!("120"),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                tool.validate_arguments(
+                    &serde_json::json!({ "microphone": { "syncOffsetMs": bad } })
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // Read back through get_status, as the Studio's slider shows it.
+        let status = catalog.tool("get_status").unwrap();
+        let microphone = &status.output_schema["properties"]["microphone"]["properties"];
+        assert_eq!(microphone["syncOffsetMs"]["type"], "integer");
+        assert_eq!(microphone["syncOffsetUserSet"]["type"], "boolean");
+        assert!(catalog.tools.len() <= MAX_TOOLS);
+    }
+
     #[test]
     fn mcp_tool_shape_keeps_catalog_fields_inside_videorc() {
         let catalog = catalog();

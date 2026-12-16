@@ -50,6 +50,7 @@ switched on, and how it is rolled back.
 | The GPUI release record: `pnpm release:record:gpui:macos`                            | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                               |
 | The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos`  | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload --confirm-release-id <releaseId>` |
 | The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                                      |
+| The Linux public download: `pnpm release:publish:gpui:linux-download`                | exists (W280, `scripts/publish-linux-public-release.mjs`); a dry run unless the owner adds `--upload --confirm-release-id <releaseId>`  |
 | A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                              |
 
 ## The two versions (review I7)
@@ -304,8 +305,9 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 - **Linux:** `pnpm release:publish:gpui:linux-changelog -- --release-id <V'>-alpha.1`
   publishes only the `changelog/changelog.json` entry (it must list `linux`), with
   the same modes. That entry is what Electron's Linux notice and the GPUI
-  AppImage's notice read; the AppImage's `release.json` stays the owner-waiver
-  path ([The Linux switch](#the-linux-switch)).
+  AppImage's notice read. The AppImage and its `release.json` are
+  `pnpm release:publish:gpui:linux-download` ([The Linux switch](#the-linux-switch),
+  step 3).
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
   second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").
@@ -375,11 +377,45 @@ first.
    `"app": "gpui"` and the `linux:gpui:` identity above. Without `"app": "gpui"`
    the identity check in `scripts/lib/linux-acceptance-record.mjs` fails. Use
    the commit-pinned URL of that record from here on.
-3. **The public `release.json`. OWNER ONLY.** Create-only
-   `releases/linux-alpha/0.39.1-alpha.1/release.json` with the AppImage beside it
-   (`stage: release`, `acceptanceStatus: waived`, the commit-pinned waiver URL,
-   `app: gpui`), read back exactly, as for every Linux Alpha (runbook, Linux
-   Alpha).
+3. **The public download objects. OWNER ONLY.** videorc-web's Linux key check
+   refuses the six-part GPUI candidate key, so the AppImage is copied to the key
+   the candidate's own `release.json` already names. With step 2 merged and
+   `git fetch origin main` done:
+
+   ```sh
+   pnpm release:publish:gpui:linux-download -- --release-id 0.39.1-alpha.1
+   ```
+
+   That is a dry run that writes nothing. It reads the waiver record from
+   `origin/main` (the newest commit that touched it, or `--record-commit <sha>`;
+   a pinned commit is refused when the record on `origin/main` was removed or
+   changed since). Only the owner's waiver is accepted: this is the Alpha track,
+   and a physical PASS record (`videorc-linux-beta-acceptance`) is refused on an
+   Alpha. It takes the source commit from the record, reads the candidate's
+   `release.json` from every reachable origin (every origin that has it must hold
+   the same text) and checks the `.sha256` on each of those origins, downloads the
+   AppImage to `apps/desktop/release/linux-public/<releaseId>/` and checks its
+   size and SHA-256, checks the record against that exact candidate
+   (`scripts/lib/linux-acceptance-record.mjs`, with `artifact.sizeBytes` required),
+   and inspects every public key on every reachable origin. It refuses when any
+   key already holds other bytes, and names any origin it could not reach. Then
+   the same command with `--upload --confirm-release-id 0.39.1-alpha.1` writes,
+   origin by origin (mirrors first, the primary last), create-only, in this
+   order: `releases/linux-alpha/0.39.1-alpha.1/Videorc-0.39.1-linux-x64.AppImage`,
+   its `.sha256`, and last `release.json`: the candidate's, with `stage: release`,
+   `acceptanceStatus: waived` and the commit-pinned record URL. Every object is
+   read back after its PUT, and `release.json` must read back as exactly the text
+   sent. Objects that already match are reused, so a run that stopped half way is
+   repeated as is. `--verify` reads everything back later without writing; it
+   fails when an origin is unreachable unless `VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1`,
+   and then says which origins it did not verify. `--json` prints only the public
+   `release.json` on stdout once every check has passed (status lines go to
+   stderr). An empty flag value is an error, never a default. Rehearse with
+   `--fake-target <dir>` (a local folder that holds a copy of the candidate).
+
+   For `0.39.1-alpha.1` this step was a hand copy (W280 made it this command);
+   the command rebuilds that `release.json` byte for byte.
+
 4. **The download. OWNER ONLY.** With videorc-web #218 (B4) deployed, set
    together in Vercel production:
    - `VIDEORC_LINUX_DOWNLOAD_APP=gpui`;
@@ -407,6 +443,97 @@ first.
 6. **Record and announce. OWNER ONLY.** Record it in `docs/releases/0.39.1.md`
    as "owner-waived", never PASS, then send the Linux announcement (`SKILL.md`,
    section 6).
+
+## Linux Beta (from 0.39.2)
+
+Owner decision 2026-12-16: "lets move linux to beta instead of alpha", "it's
+pretty stable". From `0.39.2` on Linux is a **Beta**, still on the owner's
+waiver (no physical acceptance pass; plan 257 D11 overridden). What changes:
+
+- Release id `<V>-beta.N`, and the candidate is **built** as that id:
+  `-f release_id=<V>-beta.1 -f app=gpui`. A packaged Linux build shows
+  `Beta` in Settings > About (`release_track_label`,
+  `crates/videorc-app-core/src/settings_page/about.rs`), so never publish
+  `-alpha.N` bytes as a Beta.
+- The public objects go under `releases/linux-beta/<id>/` (videorc-web's Beta
+  key check), `release.json` says `channel: beta`, `stage: public`,
+  `knownIssuesUrl` `https://www.videorc.com/linux-beta` and the Beta's
+  minimum-OS words. The private candidate stays under `candidates/linux-alpha/`
+  (the CI credentials' prefix) and the workflow keeps its name,
+  `release-linux-alpha.yml`.
+- The record is `docs/acceptance/linux-beta/<id>.json`, kind
+  `videorc-linux-beta-owner-waiver`, basis `owner-declared-stable`, with a
+  plain `statement` that no physical pass ran
+  (`scripts/lib/linux-acceptance-record.mjs`).
+- The changelog entry can be the macOS entry of the same version with `linux`
+  added to `platforms`, text unchanged (`changelog/0.39.2-beta.1.md`). Each
+  publish lists only the platforms that are out (`prepareGpuiChangelog`), so
+  the macOS publish never announces Linux early.
+
+0.39.2, step by step. macOS 0.39.2 shipped from
+`b7c93846178a91a617c33dd6bf013b44af2bb9a0`; Linux 0.39.2 is built from the
+`main` that has the Linux Beta change (record both source commits in
+`docs/releases/0.39.2.md`). The `0.39.2-alpha.1` candidate (run 49835055785)
+is not published.
+
+1. **The candidate.** From current protected `main`:
+
+   ```sh
+   gh workflow run release-linux-alpha.yml --ref main \
+     -f release_id=0.39.2-beta.1 -f app=gpui
+   ```
+
+   It stores `candidates/linux-alpha/0.39.2-beta.1/<sourceCommit>/gpui/`.
+   Take the AppImage SHA-256, size, `releasedAt` and source commit from its
+   `release.json` (the run log prints the identity).
+2. **The record, by a reviewed PR.** `docs/acceptance/linux-beta/0.39.2-beta.1.json`
+   (it replaces the `linux-alpha/0.39.2-alpha.1.json` draft):
+
+   ```json
+   {
+     "schemaVersion": 1,
+     "kind": "videorc-linux-beta-owner-waiver",
+     "status": "OWNER_WAIVED",
+     "app": "gpui",
+     "releaseId": "0.39.2-beta.1",
+     "sourceCommit": "<sourceCommit>",
+     "candidateIdentity": "linux:gpui:0.39.2-beta.1:<sourceCommit>:sha256:<appImageSha256>",
+     "candidateStoragePrefix": "candidates/linux-alpha/0.39.2-beta.1/<sourceCommit>/gpui",
+     "artifact": {
+       "filename": "Videorc-0.39.2-linux-x64.AppImage",
+       "sha256": "<appImageSha256>",
+       "sizeBytes": <sizeBytes>
+     },
+     "decidedAt": "<UTC ISO time with milliseconds, not before the candidate's releasedAt>",
+     "decidedBy": "release-owner",
+     "basis": "owner-declared-stable",
+     "statement": "Linux 0.39.2 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes. The owner judged the Linux app stable from Alpha use.",
+     "physicalAcceptance": { "performed": false }
+   }
+   ```
+
+   `pnpm test:scripts` validates it (`loadValidatedLinuxBetaAcceptanceHistory`).
+3. **The download. OWNER ONLY.** `pnpm release:publish:gpui:linux-download --
+   --release-id 0.39.2-beta.1` (dry run), then the same with `--upload
+   --confirm-release-id 0.39.2-beta.1`, then `--verify`. It writes
+   `releases/linux-beta/0.39.2-beta.1/` only.
+4. **The web. OWNER ONLY.** With the videorc-web Linux Beta change on
+   production: `VIDEORC_LINUX_DOWNLOAD_CHANNEL=beta`,
+   `VIDEORC_LINUX_BETA_STATE=public`, `VIDEORC_LINUX_DOWNLOAD_APP=gpui`,
+   `VIDEORC_LINUX_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/linux-beta/0.39.2-beta.1/release.json`;
+   keep `VIDEORC_LINUX_DOWNLOAD_PREVIOUS_MANIFEST_OBJECT_KEY=releases/linux-alpha/0.37.1-alpha.1/release.json`
+   and `VIDEORC_LINUX_ALPHA_STATE`. Apply with `pnpm release:web:redeploy`;
+   check the signed-in Linux download (the recorded SHA-256), `/linux-beta`,
+   `/linux-alpha` (redirects to `/linux-beta`) and `/api/downloads/linux/previous`.
+5. **The changelog, last.** `pnpm release:publish:gpui:linux-changelog --
+   --release-id 0.39.2-beta.1`, then `--upload --confirm-release-id
+   0.39.2-beta.1`. `https://www.videorc.com/api/changelog?since=0.39.1-alpha.0`
+   then lists `0.39.2-beta.1` with `macos` and `linux`: the 0.39.1 AppImage's
+   About says 0.39.2-beta.1 is out.
+6. **Record and announce. OWNER ONLY.** `docs/releases/0.39.2.md` says Linux
+   Beta, owner-waived, never PASS, with both source commits. `pnpm
+   release:notify:discord 0.39.2-beta.1 --platform linux --dry-run`, then
+   without `--dry-run`.
 
 ## Rollback
 

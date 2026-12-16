@@ -185,7 +185,7 @@ impl CpuSinks {
 
     /// What the surface's status names as the backing: the presenter's
     /// surface when one shows, else the UI's image.
-    fn backing(&self) -> PreviewSurfaceBacking {
+    pub(crate) fn backing(&self) -> PreviewSurfaceBacking {
         if let Some(presenter) = &self.presenter {
             #[cfg(target_os = "linux")]
             return presenter.protocol_backing();

@@ -99,6 +99,19 @@ Windows and a POSIX shared memory name on macOS (`handleKind`: `memfd-path`,
 - Rust: `cargo test -p videorc-backend --bin videorc-backend -- preview_cpu_ring`
 - Reader: `crates/videorc-preview/src/cpu_frames.rs`; Electron has no consumer.
 
+## `preview-surface-identity.json`
+
+#3114: who draws the Preview. `preview.surface.create` carries the client's
+own surface (`clientSurface`: the GPUI app's `cpu-shared-memory` route on
+`gpui-image`, `wl-shm-subsurface` or `x11-shm-child-window`); the Electron
+app sends none and keeps `electron-proof-surface` on
+`electron-browser-window`. The statuses are the backend's exact
+serialization, and every one must pass the backend RPC reply, the backend
+event and the Electron IPC validators.
+
+- Rust: `cargo test -p videorc-backend --bin videorc-backend -- preview_surface_identity_fixture`
+- TypeScript: `pnpm --filter @videorc/desktop test -- preview-surface-identity-fixture.test.ts`
+
 ## `screen-privacy.json`
 
 Hide screen's wire shapes (plan 210 S7): the `ScreenPrivacy` state as
