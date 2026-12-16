@@ -3780,24 +3780,32 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         let snapshot = self.settings_snapshot().await;
-        let notice = {
+        let (notice, hydrated) = {
             let mut inner = self.lock();
-            match snapshot {
+            let hydrated = match snapshot {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    true
                 }
                 Err(error) => {
                     self.note_error(&mut inner, "ui.settings.get", &error);
                     self.schedule_settings_retry(&mut inner);
+                    false
                 }
-            }
-            inner.take_settings_hold_notice()
+            };
+            (inner.take_settings_hold_notice(), hydrated)
         };
         self.publish();
         self.post(notice.into_iter().collect());
         let _ = self.flush_settings().await;
+        if hydrated {
+            // #3115 review: a check verdict read while the settings were
+            // still out was deferred (the output counted as chosen); now
+            // that they are in, an untouched install follows it.
+            self.follow_performance_check().await;
+        }
     }
 
     /// When the next settings retry is due, if one is scheduled.

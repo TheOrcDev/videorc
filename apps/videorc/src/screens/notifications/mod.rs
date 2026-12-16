@@ -553,21 +553,22 @@ impl Hub {
         sources::app::app_press(key, id) == Some(sources::app::AppPress::UseLighterPreset)
     }
     /// `publishOutputTooHeavy`'s `run`: the lighter output is chosen
-    /// (`applyVideoPreset`), and nothing is left to say.
+    /// (`applyVideoPreset`), and nothing is left to say. The Output
+    /// screen's lock holds here too: while a session owns the transport
+    /// (or Record is off) the press changes nothing and the entry stays.
     fn use_lighter_preset(&mut self, key: &str) {
-        let Some(preset) = self.too_heavy_preset.take() else {
+        use videorc_app_core::studio::performance_check::lighter_output_applies;
+        let Some(preset) = self.too_heavy_preset.clone() else {
             return;
         };
-        let video = serde_json::to_value(&preset).ok().and_then(|name| {
-            name.as_str()
-                .and_then(videorc_app_core::studio::capture_config::video_preset)
-        });
-        if let Some(video) = video {
-            let studio = self.studio.clone();
-            self.runtime.spawn(async move {
-                let _ = studio.choose_output_video(video).await;
-            });
+        if !lighter_output_applies(&self.studio.snapshot(), &preset) {
+            return;
         }
+        self.too_heavy_preset = None;
+        let studio = self.studio.clone();
+        self.runtime.spawn(async move {
+            let _ = studio.use_lighter_output(&preset).await;
+        });
         self.store.clear(key, now());
     }
     /// `performanceCheckTooHeavyToast` on `performance.check.completed`:
@@ -585,6 +586,10 @@ impl Hub {
         };
         let chosen = self.studio.snapshot().settings.capture.video;
         let Some(notice) = too_heavy_notice(&chosen, result) else {
+            // A later check verified the chosen output (or names nothing
+            // lighter): an earlier suggestion is superseded.
+            self.too_heavy_preset = None;
+            self.store.clear(sources::app::OUTPUT_TOO_HEAVY_KEY, now());
             return;
         };
         self.too_heavy_preset = Some(notice.preset);

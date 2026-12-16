@@ -456,7 +456,7 @@ impl<B: StudioBackend> Studio<B> {
     /// measurement; anyone who chose one only ever gets the suggestion.
     /// Before the UI settings are in, the output counts as chosen
     /// ([`families::output_chosen_by_user`]), so nothing moves.
-    async fn follow_performance_check(&self) {
+    pub(super) async fn follow_performance_check(&self) {
         let staged = {
             let mut guard = self.lock();
             match self.stage_performance_follow(&mut guard) {
@@ -576,6 +576,42 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
     }
+
+    /// The too-heavy notice's "Use …" (`publishOutputTooHeavy`'s `run`):
+    /// chooses `preset` only while [`lighter_output_applies`] holds, so the
+    /// bell keeps the Output screen's lock and never applies a suggestion a
+    /// later check has superseded. `Ok(false)`: nothing changed.
+    pub async fn use_lighter_output(&self, preset: &VideoPreset) -> Result<bool, RpcError> {
+        if !lighter_output_applies(&self.snapshot(), preset) {
+            return Ok(false);
+        }
+        let Some(video) = serde_json::to_value(preset)
+            .ok()
+            .and_then(|name| name.as_str().and_then(capture_config::video_preset))
+        else {
+            return Ok(false);
+        };
+        self.choose_output_video(video).await.map(|()| true)
+    }
+}
+
+/// Whether the too-heavy notice's lighter `preset` may be chosen now: the
+/// Output screen's lock (`quality_locked`: a session owns the transport, or
+/// Record is off) is not on, and the latest finished check still finds the
+/// chosen output too heavy and names this same preset.
+pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, preset: &VideoPreset) -> bool {
+    let capture = &snapshot.settings.capture;
+    if snapshot.session.owns_transport() || !capture.record_enabled {
+        return false;
+    }
+    snapshot
+        .performance
+        .state
+        .as_ref()
+        .filter(|state| !state.running)
+        .and_then(|state| state.result.as_ref())
+        .and_then(|result| too_heavy_notice(&capture.video, result))
+        .is_some_and(|notice| &notice.preset == preset)
 }
 
 #[cfg(test)]
@@ -1070,6 +1106,59 @@ mod tests {
         let staged = studio.stage_performance_follow(&mut studio.lock());
         assert!(matches!(staged, Some(Ok(()))));
         studio.publish();
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// #3115 review: the bell's "Use …" keeps the Output screen's lock and
+    /// never applies a suggestion a later check superseded.
+    #[tokio::test]
+    async fn the_bells_lighter_output_keeps_the_output_lock_and_its_verdict() {
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k30").unwrap())
+            .await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        let lighter = named("tutorial-720p30").preset;
+        let snapshot = studio.snapshot();
+        assert!(lighter_output_applies(&snapshot, &lighter));
+        assert!(!lighter_output_applies(
+            &snapshot,
+            &named("tutorial-1080p30").preset
+        ));
+
+        // The Output screen's lock: a recording runs, or Record is off.
+        let mut recording = snapshot.clone();
+        recording.session.phase = super::super::session::SessionPhase::Recording;
+        assert!(!lighter_output_applies(&recording, &lighter));
+        let mut record_off = snapshot.clone();
+        record_off.settings.capture.record_enabled = false;
+        assert!(!lighter_output_applies(&record_off, &lighter));
+        // A running check has no verdict to act on yet.
+        let mut running = snapshot.clone();
+        running.performance.state.as_mut().unwrap().running = true;
+        assert!(!lighter_output_applies(&running, &lighter));
+
+        // A later check that verified the chosen output supersedes it.
+        let verified: PerformanceCheckState =
+            serde_json::from_value(completed(&strong(), false, false)).expect("state");
+        studio.lock().performance.state = Some(verified);
+        studio.publish();
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // The current verdict still names it: chosen. (This test backend
+        // refuses the store's write, which stays pending; the choice holds.)
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        assert!(!matches!(
+            studio.use_lighter_output(&lighter).await,
+            Ok(false)
+        ));
         assert_eq!(output(&studio), (1280, 720, 30));
     }
 }
