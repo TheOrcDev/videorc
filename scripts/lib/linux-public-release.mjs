@@ -42,16 +42,13 @@ import { pipeline } from 'node:stream/promises'
 
 import {
   assertLinuxAcceptanceRecord,
-  isLinuxOwnerWaiverShaped,
-  linuxCandidateReleaseIdOf
+  isLinuxOwnerWaiverShaped
 } from './linux-acceptance-record.mjs'
 import {
   assertLinuxAlphaReleaseManifest,
   formatSha256File,
   assertLinuxAppImageFilename,
   linuxAlphaAppImageFilename,
-  linuxDefaultMinimumOS,
-  linuxKnownIssuesUrl,
   linuxPublicPrefix,
   linuxPublicStage,
   parseLinuxAlphaReleaseId,
@@ -142,34 +139,9 @@ export function assertLinuxPublicKeys(artifacts, { releaseId, filename }) {
  * The public release.json from the stored candidate and the committed record.
  * Throws unless the candidate is a pending GPUI candidate and the record
  * accepts exactly this AppImage (`assertLinuxAcceptanceRecord`).
- *
- * `releaseId` is the public id (default: the candidate's). It differs from the
- * candidate's only when the record is a Beta waiver whose `candidateReleaseId`
- * names this Alpha candidate (0.39.2: built as 0.39.2-alpha.1, published as
- * 0.39.2-beta.1). Then every field that follows from the id is the Beta's: the
- * channel, display version, public key, release notes, known issues page and
- * the Beta's minimum-OS words. The bytes, size, SHA-256, source commit and
- * build time stay the candidate's.
  */
-export function buildLinuxPublicManifest({
-  candidate,
-  record,
-  recordCommit,
-  releaseId = candidate?.releaseId,
-  now = new Date()
-}) {
+export function buildLinuxPublicManifest({ candidate, record, recordCommit, now = new Date() }) {
   assertPendingLinuxCandidateManifest(candidate)
-  if (releaseId !== candidate.releaseId) {
-    if (
-      record?.releaseId !== releaseId ||
-      linuxCandidateReleaseIdOf(record) !== candidate.releaseId
-    ) {
-      fail(
-        'candidate-release-id-mismatch',
-        `The candidate is ${candidate.releaseId}; publishing it as ${releaseId} needs a Beta waiver for ${releaseId} whose candidateReleaseId is ${candidate.releaseId}.`
-      )
-    }
-  }
   if (candidate.app !== LINUX_PUBLIC_APP) {
     fail(
       'candidate-not-gpui',
@@ -179,10 +151,9 @@ export function buildLinuxPublicManifest({
   assertLinuxAcceptanceRecord(record, {
     app: LINUX_PUBLIC_APP,
     appImageSha256: candidate.sha256,
-    candidateReleaseId: candidate.releaseId,
     filename: candidate.filename,
     now,
-    releaseId,
+    releaseId: candidate.releaseId,
     releasedAt: candidate.releasedAt,
     sizeBytes: candidate.sizeBytes,
     sourceCommit: candidate.sourceCommit
@@ -205,24 +176,14 @@ export function buildLinuxPublicManifest({
     )
   }
   const acceptanceStatus = 'waived'
-  const promoted = releaseId !== candidate.releaseId
-  const { bundleVersion, channel, prereleaseNumber } = parseLinuxAlphaReleaseId(releaseId)
   const manifest = {
     ...candidate,
-    ...(promoted
-      ? {
-          channel,
-          releaseId,
-          displayVersion: `${bundleVersion} ${channel} ${prereleaseNumber}`,
-          objectKey: `${linuxPublicPrefix(releaseId)}/${releaseId}/${candidate.filename}`,
-          minimumOS: linuxDefaultMinimumOS(releaseId),
-          releaseNotesUrl: `https://www.videorc.com/releases/${releaseId}`,
-          knownIssuesUrl: linuxKnownIssuesUrl(releaseId)
-        }
-      : {}),
     acceptanceStatus,
-    acceptanceRecordUrl: linuxAcceptanceRecordUrl({ recordCommit, releaseId }),
-    stage: linuxPublicStage(releaseId)
+    acceptanceRecordUrl: linuxAcceptanceRecordUrl({
+      recordCommit,
+      releaseId: candidate.releaseId
+    }),
+    stage: linuxPublicStage(candidate.releaseId)
   }
   assertLinuxAlphaReleaseManifest(manifest, { requireAccepted: true })
   return { acceptanceStatus, manifest }
@@ -259,7 +220,7 @@ export function readLinuxAcceptanceRecordAtCommit({
     if (!commit) {
       fail(
         'record-missing',
-        `${path} is not on ${recordRef}: merge the record PR first (gpui.md, The Linux switch, step 2).`
+        `${path} is not on ${recordRef}: merge the record PR first (gpui.md, Linux Beta (from 0.39.2), step 2).`
       )
     }
   }

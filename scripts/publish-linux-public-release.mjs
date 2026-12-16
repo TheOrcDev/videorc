@@ -5,7 +5,8 @@
 // releases/linux-<channel>/<id>/ (alpha or beta, from the id; the AppImage, its .sha256, then release.json with
 // the committed acceptance record) and reads every object back. The logic and
 // the key layout are `scripts/lib/linux-public-release.mjs`; the order is the
-// release guide's (`.claude/skills/videorc-release/gpui.md`, "The Linux switch").
+// release guide's (`.claude/skills/videorc-release/gpui.md`, "Linux Beta (from
+// 0.39.2)"; "The Linux switch" for the Alpha).
 //
 //   pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-beta.N [mode]
 //   (X.Y.Z-alpha.N for an Alpha; Linux is a Beta from 0.39.2-beta.1 on)
@@ -33,14 +34,11 @@
 // --verify fails when a configured origin is unreachable, unless
 // VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1; then it names the origins it skipped.
 //
-// The candidate's source commit comes from the record, and so does the id it was
-// stored under: a Beta waiver's candidateReleaseId (0.39.2-alpha.1) when it
-// promotes an Alpha candidate of the same version. Never prints credentials.
+// The candidate's source commit comes from the record. Never prints credentials.
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
-import { linuxCandidateReleaseIdOf } from './lib/linux-acceptance-record.mjs'
 import {
   buildLinuxPublicManifest,
   fetchLinuxCandidateAppImage,
@@ -167,14 +165,10 @@ async function main() {
   }
 
   try {
-    // 3. The stored candidate, checked against the record. A Beta waiver may
-    // name the Alpha candidate of the same version it promotes.
-    const candidateReleaseId = linuxCandidateReleaseIdOf(record)
-    if (candidateReleaseId !== releaseId)
-      log(`promoting candidate ${candidateReleaseId} as ${releaseId}`)
+    // 3. The stored candidate, checked against the record.
     const { candidate, missing, prefix, source } = await readLinuxCandidate({
       readText: readRemoteTextObject,
-      releaseId: candidateReleaseId,
+      releaseId,
       sourceCommit: record.sourceCommit,
       targets,
       transportFor
@@ -184,8 +178,7 @@ async function main() {
     const { acceptanceStatus, manifest } = buildLinuxPublicManifest({
       candidate,
       record,
-      recordCommit,
-      releaseId
+      recordCommit
     })
 
     // 4. The AppImage bytes, downloaded and hashed against release.json.
@@ -265,7 +258,7 @@ async function main() {
         )
       }
       log(
-        `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, The Linux switch, step 4).`
+        `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, Linux Beta (from 0.39.2), step 4).`
       )
     }
     printJson()

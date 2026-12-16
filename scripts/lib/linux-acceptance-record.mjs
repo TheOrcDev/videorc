@@ -9,12 +9,8 @@
 //   acceptance pass (`videorc-linux-beta-acceptance`) on at least two named
 //   Tier 1 boxes, every gate PASS on each box, or the release owner's Beta
 //   waiver (`videorc-linux-beta-owner-waiver`), which says in plain words
-//   that no physical pass ran. A Beta waiver may promote a candidate that was
-//   built as an Alpha of the same version (`candidateReleaseId`, 0.39.2:
-//   built as 0.39.2-alpha.1, public as 0.39.2-beta.1). The AppImage does not
-//   embed its release id (the app compiles in only the package version), so
-//   the bytes are the same; the record names both ids, and its
-//   candidateIdentity stays the identity the candidate was stored under.
+//   that no physical pass ran. A Beta is built as a Beta (release_id
+//   <x.y.z>-beta.N): Settings > About reads the track the build was made for.
 //
 // D11 (plan 257, 2026-11-21) made the Beta gate physical acceptance with no
 // waiver. The owner overrode it on 2026-12-16 ("lets move linux to beta
@@ -45,29 +41,9 @@ const OWNER_WAIVERS = Object.freeze({
   beta: {
     kind: LINUX_BETA_OWNER_WAIVER_KIND,
     bases: LINUX_BETA_OWNER_WAIVER_BASES,
-    required: ['statement'],
-    optional: ['candidateReleaseId']
+    required: ['statement']
   }
 })
-
-/**
- * The release id the candidate was built and stored under: the record's own
- * id, or, on a Beta waiver, the Alpha id of the same version it promotes.
- */
-export function linuxCandidateReleaseIdOf(record) {
-  const releaseId = record?.releaseId
-  if (!isObject(record) || !('candidateReleaseId' in record)) return releaseId
-  const candidateReleaseId = record.candidateReleaseId
-  const alpha = ALPHA_RELEASE_ID.exec(candidateReleaseId ?? '')
-  const beta = BETA_RELEASE_ID.exec(releaseId ?? '')
-  if (!alpha || !beta || alpha[1] !== beta[1]) {
-    throw new LinuxAcceptanceRecordError(
-      'invalid-candidate-release-id',
-      'candidateReleaseId must be an <x.y.z>-alpha.N of the same version as the Beta releaseId it is published as.'
-    )
-  }
-  return candidateReleaseId
-}
 export const LINUX_BETA_ACCEPTANCE_KIND = 'videorc-linux-beta-acceptance'
 
 // The gate keys of plan 257 "Physical acceptance", in checklist order.
@@ -190,7 +166,7 @@ export function assertLinuxAcceptanceRecord(record, expectations) {
 // corrupted identity (repaired in #1645); this check keeps that from coming back.
 function assertSelfConsistentCandidateIdentity(record) {
   const appPrefix = record.app === 'gpui' ? 'linux:gpui' : 'linux'
-  const expected = `${appPrefix}:${linuxCandidateReleaseIdOf(record)}:${record.sourceCommit}:sha256:${record.artifact?.sha256}`
+  const expected = `${appPrefix}:${record.releaseId}:${record.sourceCommit}:sha256:${record.artifact?.sha256}`
   if (record.candidateIdentity !== expected) {
     throw new LinuxAcceptanceRecordError(
       'candidate-identity-mismatch',
@@ -223,18 +199,10 @@ function assertLinuxOwnerWaiver(record, expectations, track) {
       'physicalAcceptance',
       ...waiver.required
     ],
-    ['app', 'candidateStoragePrefix', ...(waiver.optional ?? [])],
+    ['app', 'candidateStoragePrefix'],
     'record'
   )
   const expectedApp = expectations.app ?? 'electron'
-  // The id the candidate was stored under (an Alpha id when a Beta waiver
-  // promotes it), which must be the one the caller read the candidate from.
-  const candidateReleaseId = linuxCandidateReleaseIdOf(record)
-  requireEqual(
-    candidateReleaseId,
-    expectations.candidateReleaseId ?? expectations.releaseId,
-    'candidateReleaseId'
-  )
   if ('app' in record) {
     requireEqual(record.app, expectedApp, 'app')
   }
@@ -248,7 +216,7 @@ function assertLinuxOwnerWaiver(record, expectations, track) {
     linuxCandidateIdentity({
       app: expectedApp,
       appImageSha256: expectations.appImageSha256,
-      releaseId: candidateReleaseId,
+      releaseId: expectations.releaseId,
       sourceCommit: expectations.sourceCommit
     }),
     'candidateIdentity'
@@ -256,7 +224,7 @@ function assertLinuxOwnerWaiver(record, expectations, track) {
   if ('candidateStoragePrefix' in record) {
     requireEqual(
       record.candidateStoragePrefix,
-      linuxCandidatePrefix({ ...expectations, app: expectedApp, releaseId: candidateReleaseId }),
+      linuxCandidatePrefix({ ...expectations, app: expectedApp }),
       'candidateStoragePrefix'
     )
   }
@@ -470,7 +438,16 @@ export async function loadValidatedLinuxBetaAcceptanceHistory(directory) {
   const validated = []
   for (const releaseId of releaseIds) {
     const record = await readRecord(directory, releaseId, 'Beta')
+    const core = BETA_RELEASE_ID.exec(releaseId)[1]
+    if (record?.artifact?.filename !== linuxAlphaAppImageFilename(core)) {
+      throw new LinuxAcceptanceRecordError(
+        'acceptance-artifact.filename-mismatch',
+        `Linux Beta record ${releaseId} must name ${linuxAlphaAppImageFilename(core)}.`
+      )
+    }
     assertLinuxAcceptanceRecord(record, {
+      // A GPUI waiver names its app; PASS records are Electron-shaped.
+      ...(record?.app !== undefined ? { app: record.app } : {}),
       appImageSha256: record?.artifact?.sha256,
       filename: record?.artifact?.filename,
       releaseId,

@@ -46,17 +46,13 @@ pub mod copy {
     }
 }
 
-/// `releaseTrackLabel`: Development unpackaged; Alpha on Windows and Linux,
-/// Beta on macOS.
+/// `releaseTrackLabel`: Development unpackaged; Alpha on Windows, Beta on
+/// macOS and on Linux (a Beta from 0.39.2, owner 2026-12-16).
 pub fn release_track_label(platform: &str, packaged: bool) -> &'static str {
     if !packaged {
         return "Development";
     }
-    if platform == "win32" || platform == "linux" {
-        "Alpha"
-    } else {
-        "Beta"
-    }
+    if platform == "win32" { "Alpha" } else { "Beta" }
 }
 
 /// The update row's one control.
@@ -427,6 +423,8 @@ mod tests {
         assert_eq!(release_track_label("darwin", false), "Development");
         assert_eq!(release_track_label("darwin", true), "Beta");
         assert_eq!(release_track_label("win32", true), "Alpha");
+        assert_eq!(release_track_label("linux", true), "Beta");
+        assert_eq!(release_track_label("linux", false), "Development");
         assert_eq!(
             web_link("https://www.videorc.com", "download"),
             "https://www.videorc.com/download"

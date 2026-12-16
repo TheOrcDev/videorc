@@ -35,11 +35,6 @@ export function linuxKnownIssuesUrl(releaseId) {
   return `${CANONICAL_RELEASE_ORIGIN}/linux-${parseLinuxAlphaReleaseId(releaseId).channel}`
 }
 
-/** The minimum-OS words a release.json of this track carries by default. */
-export function linuxDefaultMinimumOS(releaseId) {
-  return DEFAULT_MINIMUM_LINUX[parseLinuxAlphaReleaseId(releaseId).channel]
-}
-
 /** The stage a public release.json of this track says. */
 export function linuxPublicStage(releaseId) {
   return parseLinuxAlphaReleaseId(releaseId).channel === 'beta' ? 'public' : 'release'

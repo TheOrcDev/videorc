@@ -522,11 +522,43 @@ describe('committed Linux acceptance history', () => {
     })
   })
 
-  it('validates a committed Beta waiver and keeps it out of the PASS chain', async () => {
+  it('validates a committed GPUI Beta waiver and keeps it out of the PASS chain', async () => {
     const dir = await scratchDir({
-      [`${betaReleaseId}.json`]: { ...validBetaWaiver(), app: 'electron', candidateIdentity: linuxCandidateIdentity({ appImageSha256, releaseId: betaReleaseId, sourceCommit }) }
+      [`${betaReleaseId}.json`]: validBetaWaiver({
+        candidateStoragePrefix: linuxCandidatePrefix({
+          app: 'gpui',
+          releaseId: betaReleaseId,
+          sourceCommit
+        })
+      })
     })
     assert.deepEqual(await loadValidatedLinuxBetaAcceptanceHistory(dir), [])
+    // A PASS record after it is still the first public Beta of the chain.
+    const withPass = await scratchDir({
+      '0.40.0-beta.1.json': validBetaWaiver(),
+      '0.41.0-beta.1.json': validBetaRecord({
+        releaseId: '0.41.0-beta.1',
+        candidateIdentity: linuxBetaCandidateIdentity({
+          appImageSha256,
+          releaseId: '0.41.0-beta.1',
+          sourceCommit
+        }),
+        artifact: { filename: 'Videorc-0.41.0-linux-x64.AppImage', sha256: appImageSha256, sizeBytes },
+        boxes: [box('arch-hyprland-wayland'), box('ubuntu-24.04-gnome-wayland')]
+      })
+    })
+    assert.deepEqual(await loadValidatedLinuxBetaAcceptanceHistory(withPass), ['0.41.0-beta.1'])
+  })
+
+  it('refuses a committed Beta record that names the AppImage of another version', async () => {
+    const dir = await scratchDir({
+      [`${betaReleaseId}.json`]: validBetaWaiver({
+        artifact: { filename: 'Videorc-0.39.0-linux-x64.AppImage', sha256: appImageSha256, sizeBytes }
+      })
+    })
+    await assert.rejects(loadValidatedLinuxBetaAcceptanceHistory(dir), {
+      code: 'acceptance-artifact.filename-mismatch'
+    })
   })
 
   it('loads a Beta chain and refuses a skipped predecessor', async () => {
