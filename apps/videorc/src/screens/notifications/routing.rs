@@ -108,6 +108,17 @@ impl Hub {
                 self.store.publish(input, now());
             }
             BackendEvent::Untyped { event, payload } => match event.as_str() {
+                // Plan 266 D2: an agent waits for the streamer's Allow.
+                sources::app::AGENT_CONFIRM_EVENT => {
+                    if let Some(ask) = sources::app::agent_ask(&payload) {
+                        self.ask_for_agent(ask, cx);
+                    }
+                }
+                sources::app::AGENT_CONFIRM_CLOSED_EVENT => {
+                    for id in sources::app::agent_asks_closed(&payload) {
+                        cx.emit(Delivery::Dismiss(sources::app::agent_ask_toast_id(&id)));
+                    }
+                }
                 "cloud.state" => {
                     if let Ok(next) = serde_json::from_value::<CloudStatus>(payload) {
                         sources::cloud::publish_cloud_status(

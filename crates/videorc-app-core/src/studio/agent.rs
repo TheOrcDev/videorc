@@ -328,6 +328,18 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    /// Plan 266 D2: the streamer pressed Allow or Deny on an agent's ask card
+    /// (or closed it, which is Deny).
+    pub async fn answer_agent_ask(&self, confirm_id: String, allow: bool) -> Result<(), String> {
+        self.backend
+            .agent_confirm_answer(crate::client::methods::AgentConfirmAnswerParams {
+                confirm_id,
+                allow,
+            })
+            .await
+            .map_err(|error| error.message)
+    }
+
     /// Kicks the connection hook (`agent.intent.listen` + `agents.status`) on
     /// this connection.
     pub(super) fn kick_agent_connect(&self) {

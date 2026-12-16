@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 use videorc_app_core::desktop::agent_bridge::{self, BridgeInfo, BridgeLocation};
 use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::settings_page::agents::{
-    self, AGENT_APPS, AGENT_NAME_MAX_CHARS, ConnectLine, app_label, bridge_path_refusal,
-    connect_line, default_agent_name, line_display, refusal_message,
+    self, AGENT_APPS, AGENT_NAME_MAX_CHARS, ConnectLine, NEW_AGENT_ASKS_FIRST, app_label,
+    bridge_path_refusal, connect_line, create_params, default_agent_name, line_display,
+    new_agent_sets, refusal_message, toggled_sets,
 };
 use videorc_app_core::supervisor::BackendState;
 use videorc_app_core::user_error::{Failure, UserErrorContext, user_error_message};
@@ -87,6 +88,10 @@ pub struct ConnectAgentDialog {
     added: Option<(bool, String)>,
     /// Bumped at every open: an answer for an earlier one is dropped.
     epoch: u64,
+    /// Plan 266: the new agent's tool sets (Q2's four) and its switch (Q1:
+    /// on).
+    sets: Vec<String>,
+    ask_first: bool,
 }
 
 impl ConnectAgentDialog {
@@ -138,6 +143,8 @@ impl ConnectAgentDialog {
             adding: false,
             added: None,
             epoch: 0,
+            sets: new_agent_sets(),
+            ask_first: NEW_AGENT_ASKS_FIRST,
         }
     }
 
@@ -165,6 +172,8 @@ impl ConnectAgentDialog {
         self.shown = false;
         self.adding = false;
         self.added = None;
+        self.sets = new_agent_sets();
+        self.ask_first = NEW_AGENT_ASKS_FIRST;
         let app = self.app;
         self.name.update(cx, |input, cx| {
             input.set_value(default_agent_name(app), window, cx)
@@ -213,7 +222,8 @@ impl ConnectAgentDialog {
     }
 
     fn can_connect(&self, cx: &App) -> bool {
-        !self.name.read(cx).value().trim().is_empty()
+        !self.sets.is_empty()
+            && !self.name.read(cx).value().trim().is_empty()
             && !self.pending
             && !self.bridge_missing()
             && self.path_refusal().is_none()
@@ -235,6 +245,8 @@ impl ConnectAgentDialog {
         let name = self.name.read(cx).value().trim().to_string();
         let client = self.app;
         let enabled = self.enabled;
+        let sets = self.sets.clone();
+        let ask_first = self.ask_first;
         let backend = self.studio.backend().clone();
         let epoch = self.epoch;
         let job = self.runtime.spawn(async move {
@@ -267,7 +279,10 @@ impl ConnectAgentDialog {
                     .map_err(failed)?;
             }
             let created = backend
-                .request("agents.create", json!({ "name": name, "client": client }))
+                .request(
+                    "agents.create",
+                    create_params(&name, client, &sets, ask_first),
+                )
                 .await
                 .map_err(failed)?;
             let token = created
@@ -454,6 +469,32 @@ impl ConnectAgentDialog {
                             .child(error)
                     })),
             );
+        let on_set: super::agent_tool_sets::OnSet = {
+            let entity = cx.entity();
+            std::rc::Rc::new(move |set, on, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.sets = toggled_sets(&this.sets, set, on);
+                    cx.notify();
+                })
+            })
+        };
+        let on_ask: super::agent_tool_sets::OnAsk = {
+            let entity = cx.entity();
+            std::rc::Rc::new(move |on, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.ask_first = on;
+                    cx.notify();
+                })
+            })
+        };
+        body = body.child(super::agent_tool_sets::tool_set_rows(
+            "connect-agent-sets",
+            &self.sets,
+            self.ask_first,
+            self.pending,
+            on_set,
+            on_ask,
+        ));
         if self.bridge_missing() {
             body = body.child(
                 Alert::new("connect-agent-bridge-missing")
