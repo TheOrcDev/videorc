@@ -383,6 +383,19 @@ pub struct PresenterClient {
     backing: Backing,
 }
 
+#[cfg(test)]
+impl PresenterClient {
+    /// A client of `backing` with no presenter thread behind it.
+    pub(crate) fn for_test(backing: Backing) -> Self {
+        let (commands, _) = mpsc::channel();
+        Self {
+            commands,
+            bell: Arc::new(Doorbell::new().expect("a doorbell pipe")),
+            backing,
+        }
+    }
+}
+
 impl PresenterClient {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);

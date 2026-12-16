@@ -976,6 +976,47 @@ impl Drop for Feed {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Feed {
+    /// A feed with no task behind it: the test reads the orders it is sent.
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<FeedCommand>) {
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let feed = Self {
+            commands,
+            telemetry: Arc::new(Mutex::new(Telemetry::default())),
+            task: None,
+        };
+        (feed, inbox)
+    }
+}
+
+/// The backing `preview.surface.create` names when the feed reads `orders`
+/// in turn and creates the surface at the first recreate: the sinks it
+/// holds by then, through the same `client_surface` the create uses.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn backing_named_at_recreate(
+    orders: impl IntoIterator<Item = FeedCommand>,
+) -> Option<videorc_protocol::PreviewSurfaceBacking> {
+    let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+    let mut carried = Carried {
+        bounds: None,
+        suspended: false,
+        parked: false,
+        resting: false,
+        cpu_presenter: None,
+        texture: None,
+        stats: Stats::new(false),
+    };
+    for order in orders {
+        if matches!(order, FeedCommand::RecreateSurface) {
+            return client_surface(FrameSource::CpuRing, &carried.cpu_sinks())
+                .map(|client| client.backing);
+        }
+        carried.idle_command(order, &telemetry);
+    }
+    None
+}
+
 /// What ended a session.
 enum Exit {
     Stop,
@@ -3229,6 +3270,26 @@ mod tests {
             Some(image.backing())
         );
         assert_eq!(client_surface(FrameSource::NativeLease, &image), None);
+        // Linux's child surfaces are named by what the display server draws.
+        #[cfg(target_os = "linux")]
+        for backing in [
+            crate::linux::Backing::WaylandSubsurface,
+            crate::linux::Backing::X11ChildWindow,
+        ] {
+            let child = CpuSinks {
+                texture: None,
+                presenter: Some(crate::CpuPresenterClient::Child(
+                    crate::linux::PresenterClient::for_test(backing),
+                )),
+            };
+            assert_eq!(
+                client_surface(FrameSource::CpuRing, &child),
+                Some(PreviewClientSurface {
+                    transport: PreviewTransport::CpuSharedMemory,
+                    backing: backing.protocol(),
+                })
+            );
+        }
     }
 
     /// A lease socket that answers like the backend's lease control
