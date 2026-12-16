@@ -1407,6 +1407,8 @@ pub struct ChromaKeyMatte {
 }
 
 impl ChromaKeyMatte {
+    /// One frame on its own (the keyed planes go through [`Self::find_after`]).
+    #[cfg(test)]
     pub fn find(
         width: usize,
         height: usize,
