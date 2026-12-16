@@ -55,6 +55,7 @@
     "test:camera-extension": "node scripts/build-camera-extension.mjs --debug --test",
     "build:mcpb": "node scripts/build-mcpb.mjs",
     "package:backend": "cargo build --release -p videorc-backend -p videorc-wer-helper",
+    "package:backend:gpui:windows": "cargo build --release --locked -p videorc-backend -p videorc-wer-helper --features videorc-backend/windows-room",
     "package:desktop:linux": "pnpm package:backend && pnpm ffmpeg:fetch:linux && node scripts/preflight-linux-package.mjs && pnpm --filter @videorc/desktop package:linux",
     "build:gpui:macos:release": "node scripts/wait-until-not-live.mjs && cargo build --release -p videorc-backend --bin videorc-backend --bin videorc-mcp && cargo build --release -p videorc-app --bin Videorc --no-default-features && pnpm ffmpeg:build:macos && pnpm libsrt:build:macos && pnpm build:camera-extension",
     "package:gpui:macos": "node scripts/package-gpui-macos.mjs",

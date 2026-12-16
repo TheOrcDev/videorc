@@ -126,8 +126,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Same backend recipe as the Electron package (package:backend).
-          pnpm package:backend
+          # The backend with the talk show's room (windows-room, gaps B4): the
+          # GPUI app hosts guests through it. The static CRT libwebrtc needs
+          # comes from .cargo/config.toml (W199); package:gpui:windows checks
+          # the staged backend answers backendRoom true.
+          pnpm package:backend:gpui:windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p videorc-app --bin Videorc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -555,9 +555,13 @@ pub fn run_cli(args: &[String]) -> Result<bool> {
     match args.first().map(String::as_str) {
         Some("--windows-incident-capabilities") => {
             ensure!(args.len() == 1, "Unexpected capability arguments");
+            // `backendRoom`: this binary holds the talk show's room
+            // (`cloud.room.owner` can answer `backend: true`). On Windows
+            // only with the `windows-room` feature; package:gpui:windows
+            // refuses a staged backend without it (gaps B4).
             println!(
                 "{}",
-                serde_json::json!({"schemaVersion": 1, "debugBuild": cfg!(debug_assertions), "workerFailureInjection": cfg!(all(target_os = "windows", debug_assertions)), "ffmpegToneControl": cfg!(debug_assertions), "backendCrateVersion": env!("CARGO_PKG_VERSION")})
+                serde_json::json!({"schemaVersion": 1, "debugBuild": cfg!(debug_assertions), "workerFailureInjection": cfg!(all(target_os = "windows", debug_assertions)), "ffmpegToneControl": cfg!(debug_assertions), "backendRoom": cfg!(backend_room), "backendCrateVersion": env!("CARGO_PKG_VERSION")})
             );
             Ok(true)
         }
