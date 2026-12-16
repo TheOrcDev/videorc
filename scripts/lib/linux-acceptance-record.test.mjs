@@ -10,6 +10,7 @@ import {
   compareLinuxReleaseIds,
   LINUX_ALPHA_OWNER_WAIVER_KIND,
   LINUX_BETA_ACCEPTANCE_KIND,
+  LINUX_BETA_OWNER_WAIVER_KIND,
   LINUX_TIER1_DESKTOPS,
   linuxBetaCandidateIdentity,
   LinuxAcceptanceRecordError,
@@ -107,6 +108,31 @@ function validAlphaWaiver(overrides = {}) {
   }
 }
 
+function validBetaWaiver(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    kind: LINUX_BETA_OWNER_WAIVER_KIND,
+    status: 'OWNER_WAIVED',
+    app: 'gpui',
+    releaseId: betaReleaseId,
+    sourceCommit,
+    candidateIdentity: linuxCandidateIdentity({
+      app: 'gpui',
+      appImageSha256,
+      releaseId: betaReleaseId,
+      sourceCommit
+    }),
+    artifact: { filename, sha256: appImageSha256, sizeBytes },
+    decidedAt: '2026-10-02T00:00:00.000Z',
+    decidedBy: 'release-owner',
+    basis: 'owner-declared-stable',
+    statement:
+      'Linux Beta ships on the release owner\'s waiver. No physical acceptance pass ran on the Tier 1 boxes.',
+    physicalAcceptance: { performed: false },
+    ...overrides
+  }
+}
+
 function rejects(record, expectations, code) {
   assert.throws(
     () => assertLinuxAcceptanceRecord(record, expectations),
@@ -152,20 +178,70 @@ describe('Linux Beta acceptance record', () => {
     assert.equal(assertLinuxAcceptanceRecord(record, betaExpectations), record)
   })
 
-  it('refuses every form of owner waiver for a Beta release (D11)', () => {
-    const waivers = [
-      validAlphaWaiver({ releaseId: betaReleaseId }),
-      {
-        ...validAlphaWaiver({ releaseId: betaReleaseId }),
-        kind: 'videorc-linux-beta-owner-waiver'
-      },
+  it("accepts the owner's Beta waiver for the exact GPUI candidate (owner 2026-12-16)", () => {
+    const record = validBetaWaiver()
+    const expectations = { ...betaExpectations, app: 'gpui' }
+    assert.equal(assertLinuxAcceptanceRecord(record, expectations), record)
+    assert.equal(
+      assertLinuxAcceptanceRecord(
+        validBetaWaiver({
+          candidateStoragePrefix: linuxCandidatePrefix({
+            app: 'gpui',
+            releaseId: betaReleaseId,
+            sourceCommit
+          })
+        }),
+        expectations
+      ).kind,
+      LINUX_BETA_OWNER_WAIVER_KIND
+    )
+  })
+
+  it('refuses a Beta waiver that is not plainly a Beta waiver of this candidate', () => {
+    const expectations = { ...betaExpectations, app: 'gpui' }
+    // An Alpha waiver is never a Beta waiver, and a Beta waiver never an Alpha one.
+    rejects(
+      validAlphaWaiver({ releaseId: betaReleaseId, candidateIdentity: validBetaWaiver().candidateIdentity, app: 'gpui' }),
+      expectations,
+      'acceptance-kind-mismatch'
+    )
+    rejects(
+      validBetaWaiver({
+        releaseId: alphaReleaseId,
+        candidateIdentity: linuxCandidateIdentity({
+          app: 'gpui',
+          appImageSha256,
+          releaseId: alphaReleaseId,
+          sourceCommit
+        })
+      }),
+      { ...expectations, releaseId: alphaReleaseId },
+      'acceptance-kind-mismatch'
+    )
+    const { statement: _statement, ...withoutStatement } = validBetaWaiver()
+    rejects(withoutStatement, expectations, 'invalid-record-keys')
+    rejects(validBetaWaiver({ statement: 'waived' }), expectations, 'acceptance-statement-missing')
+    rejects(validBetaWaiver({ basis: 'field-use-by-alpha-testers' }), expectations, 'acceptance-basis-mismatch')
+    rejects(
+      validBetaWaiver({ physicalAcceptance: { performed: true } }),
+      expectations,
+      'acceptance-physicalAcceptance.performed-mismatch'
+    )
+    rejects(validBetaWaiver({ decidedBy: 'someone' }), expectations, 'acceptance-decidedBy-mismatch')
+    rejects(validBetaWaiver({ status: 'PASS' }), expectations, 'acceptance-status-mismatch')
+    rejects(
+      validBetaWaiver(),
+      { ...expectations, appImageSha256: 'c'.repeat(64) },
+      'acceptance-candidateIdentity-mismatch'
+    )
+    // A PASS-shaped record carrying waiver fields is read as a waiver, and fails as one.
+    for (const mixed of [
       { ...validBetaRecord(), status: 'OWNER_WAIVED' },
       { ...validBetaRecord(), physicalAcceptance: { performed: true } },
       { ...validBetaRecord(), decidedBy: 'release-owner' },
       { ...validBetaRecord(), kind: 'videorc-linux-beta-waiver' }
-    ]
-    for (const waiver of waivers) {
-      rejects(waiver, betaExpectations, 'beta-waiver-refused')
+    ]) {
+      rejects(mixed, betaExpectations)
     }
   })
 
@@ -430,13 +506,27 @@ describe('committed Linux acceptance history', () => {
     assert.ok(Array.isArray(ids))
   })
 
-  it('refuses a waiver committed as a Beta record', async () => {
+  it('refuses an Alpha waiver committed as a Beta record', async () => {
     const dir = await scratchDir({
-      [`${betaReleaseId}.json`]: validAlphaWaiver({ releaseId: betaReleaseId })
+      [`${betaReleaseId}.json`]: validAlphaWaiver({
+        releaseId: betaReleaseId,
+        candidateIdentity: linuxCandidateIdentity({
+          appImageSha256,
+          releaseId: betaReleaseId,
+          sourceCommit
+        })
+      })
     })
     await assert.rejects(loadValidatedLinuxBetaAcceptanceHistory(dir), {
-      code: 'beta-waiver-refused'
+      code: 'acceptance-kind-mismatch'
     })
+  })
+
+  it('validates a committed Beta waiver and keeps it out of the PASS chain', async () => {
+    const dir = await scratchDir({
+      [`${betaReleaseId}.json`]: { ...validBetaWaiver(), app: 'electron', candidateIdentity: linuxCandidateIdentity({ appImageSha256, releaseId: betaReleaseId, sourceCommit }) }
+    })
+    assert.deepEqual(await loadValidatedLinuxBetaAcceptanceHistory(dir), [])
   })
 
   it('loads a Beta chain and refuses a skipped predecessor', async () => {

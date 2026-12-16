@@ -128,7 +128,8 @@ function gitRepo() {
   run('config', 'user.name', 'test')
   run('config', 'commit.gpgsign', 'false')
   const commitRecord = (record, message = 'record') => {
-    const path = join(dir, 'docs/acceptance/linux-alpha', `${RELEASE_ID}.json`)
+    const track = record.releaseId?.includes('-beta.') ? 'linux-beta' : 'linux-alpha'
+    const path = join(dir, 'docs/acceptance', track, `${record.releaseId ?? RELEASE_ID}.json`)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, jsonText(record))
     run('add', '.')
@@ -147,6 +148,24 @@ function gitRepo() {
     return run('rev-parse', 'HEAD')
   }
   return { commitOther, commitRecord, dir, removeRecord, run }
+}
+
+// 0.39.2's shape: the candidate was built as the Alpha, the owner made Linux a
+// Beta, and the Beta waiver promotes those exact bytes.
+const BETA_ID = '0.40.0-beta.1'
+const BETA_PUBLIC = `releases/linux-beta/${BETA_ID}`
+function betaWaiver(overrides = {}) {
+  const { basis: _basis, kind: _kind, releaseId: _releaseId, ...rest } = waiver()
+  return {
+    ...rest,
+    kind: 'videorc-linux-beta-owner-waiver',
+    releaseId: BETA_ID,
+    candidateReleaseId: RELEASE_ID,
+    basis: 'owner-declared-stable',
+    statement:
+      "Linux 0.40.0 is published as a Beta on the release owner's waiver. No physical acceptance pass ran. These are the bytes built as 0.40.0-alpha.1.",
+    ...overrides
+  }
 }
 
 async function preparedPlan({ fake, root, target }) {
@@ -318,6 +337,83 @@ describe('the public release.json', () => {
           recordCommit: 'abc'
         }),
       codeIs('invalid-record-commit')
+    )
+  })
+
+  it("promotes an Alpha candidate as the Beta its waiver names, with the Beta's fields", () => {
+    const candidate = candidateManifest()
+    const recordCommit = 'c'.repeat(40)
+    const { acceptanceStatus, manifest } = buildLinuxPublicManifest({
+      candidate,
+      record: betaWaiver(),
+      recordCommit,
+      releaseId: BETA_ID
+    })
+    assert.equal(acceptanceStatus, 'waived')
+    assert.deepEqual(Object.keys(manifest), Object.keys(candidate))
+    assert.deepEqual(manifest, {
+      ...candidate,
+      channel: 'beta',
+      releaseId: BETA_ID,
+      displayVersion: '0.40.0 beta 1',
+      objectKey: `${BETA_PUBLIC}/${FILENAME}`,
+      minimumOS:
+        'Ubuntu 24.04 LTS or later, x64 (tested on Ubuntu GNOME on Wayland and Omarchy Hyprland on Wayland)',
+      releaseNotesUrl: `https://www.videorc.com/releases/${BETA_ID}`,
+      knownIssuesUrl: 'https://www.videorc.com/linux-beta',
+      acceptanceStatus: 'waived',
+      acceptanceRecordUrl: `https://github.com/TheOrcDev/videorc/blob/${recordCommit}/docs/acceptance/linux-beta/${BETA_ID}.json`,
+      stage: 'public'
+    })
+    // The bytes and their provenance stay the candidate's.
+    for (const field of [
+      'sha256',
+      'sizeBytes',
+      'filename',
+      'sourceCommit',
+      'releasedAt',
+      'bundleVersion'
+    ])
+      assert.equal(manifest[field], candidate[field], field)
+    assert.deepEqual(linuxPublicKeys(manifest), {
+      appimage: `${BETA_PUBLIC}/${FILENAME}`,
+      sha256: `${BETA_PUBLIC}/${FILENAME}.sha256`,
+      manifest: `${BETA_PUBLIC}/release.json`
+    })
+  })
+
+  it('refuses a promotion the record does not name exactly', () => {
+    const candidate = candidateManifest()
+    const build = (record, releaseId = BETA_ID) =>
+      buildLinuxPublicManifest({ candidate, record, recordCommit: 'c'.repeat(40), releaseId })
+    const { candidateReleaseId: _id, ...noPromotion } = betaWaiver()
+    // Without candidateReleaseId the record names a Beta candidate, not this one.
+    assert.throws(() => build(noPromotion), codeIs('candidate-release-id-mismatch'))
+    // An Alpha waiver never publishes a Beta.
+    assert.throws(() => build(waiver()), codeIs('candidate-release-id-mismatch'))
+    // Another version, or another Beta number than the record's.
+    assert.throws(
+      () => build(betaWaiver({ releaseId: '0.41.0-beta.1' }), '0.41.0-beta.1'),
+      codeIs('invalid-candidate-release-id')
+    )
+    assert.throws(
+      () => build(betaWaiver(), '0.40.0-beta.2'),
+      codeIs('candidate-release-id-mismatch')
+    )
+    // The identity is still the stored candidate's.
+    assert.throws(
+      () =>
+        build(
+          betaWaiver({
+            candidateIdentity: `linux:gpui:${BETA_ID}:${SOURCE_COMMIT}:sha256:${sha256(APPIMAGE)}`
+          })
+        ),
+      codeIs('candidate-identity-mismatch')
+    )
+    // A Beta waiver must say plainly what it is.
+    assert.throws(
+      () => build(betaWaiver({ statement: 'ok' })),
+      codeIs('acceptance-statement-missing')
     )
   })
 
@@ -795,6 +891,48 @@ describe('pnpm release:publish:gpui:linux-download', () => {
       JSON.parse(readFileSync(join(origin.root, PUBLIC, 'release.json'), 'utf8'))
         .acceptanceRecordUrl,
       `https://github.com/TheOrcDev/videorc/blob/${recordCommit}/docs/acceptance/linux-alpha/${RELEASE_ID}.json`
+    )
+    const verified = run(...common, '--verify')
+    assert.equal(verified.status, 0, verified.stderr + verified.stdout)
+    assert.match(verified.stdout, /VERIFY: every public object matches/)
+  })
+
+  it('promotes the Alpha candidate as the Beta its committed waiver names, end to end', () => {
+    const repo = gitRepo()
+    const recordCommit = repo.commitRecord(betaWaiver())
+    const origin = fakeOrigin()
+    const candidate = seedCandidate(origin.root)
+    const common = [
+      '--release-id',
+      BETA_ID,
+      '--repo',
+      repo.dir,
+      '--record-ref',
+      'main',
+      '--fake-target',
+      origin.root,
+      '--work-dir',
+      join(scratch(), 'work')
+    ]
+    const published = run(...common)
+    assert.equal(published.status, 0, published.stderr + published.stdout)
+    assert.match(published.stdout, new RegExp(`promoting candidate ${RELEASE_ID} as ${BETA_ID}`))
+    assert.match(
+      published.stdout,
+      new RegExp(`record docs/acceptance/linux-beta/${BETA_ID}\\.json at ${recordCommit}`)
+    )
+    const manifest = JSON.parse(
+      readFileSync(join(origin.root, BETA_PUBLIC, 'release.json'), 'utf8')
+    )
+    assert.equal(manifest.releaseId, BETA_ID)
+    assert.equal(manifest.channel, 'beta')
+    assert.equal(manifest.stage, 'public')
+    assert.equal(manifest.sha256, candidate.sha256)
+    assert.deepEqual(readFileSync(join(origin.root, BETA_PUBLIC, FILENAME)), APPIMAGE)
+    assert.equal(
+      existsSync(join(origin.root, PUBLIC)),
+      false,
+      'nothing under releases/linux-alpha/'
     )
     const verified = run(...common, '--verify')
     assert.equal(verified.status, 0, verified.stderr + verified.stdout)

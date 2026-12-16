@@ -14,6 +14,9 @@ import {
   updateFeedVersionFromYml
 } from './linux-alpha-release.mjs'
 
+// Private candidates of both Linux tracks (Alpha and, from 0.39.2, Beta) stay
+// under the one candidate root the CI storage credentials already write; only
+// the public prefix follows the track (linux-alpha-release.mjs).
 const CANDIDATE_ROOT = 'candidates/linux-alpha'
 const MAX_DOWNLOAD_BYTES = Object.freeze({
   appimage: 2 * 1024 * 1024 * 1024,
@@ -42,10 +45,10 @@ export class LinuxReleaseCandidateError extends Error {
 }
 
 export function assertLinuxCandidateCoordinates({ releaseId, sourceCommit, appImageSha256 }) {
-  if (!/^\d+\.\d+\.\d+-alpha\.\d+$/.test(releaseId ?? '')) {
+  if (!/^\d+\.\d+\.\d+-(?:alpha|beta)\.\d+$/.test(releaseId ?? '')) {
     throw new LinuxReleaseCandidateError(
       'invalid-release-id',
-      'Candidate releaseId must be a three-part numeric version followed by -alpha.N.'
+      'Candidate releaseId must be a three-part numeric version followed by -alpha.N or -beta.N.'
     )
   }
   if (!/^[a-f0-9]{40}$/.test(sourceCommit ?? '')) {
@@ -165,7 +168,7 @@ export function linuxCandidateObjectDescriptors(manifest) {
     if (!item.objectKey.startsWith(`${prefix}/`)) {
       throw new LinuxReleaseCandidateError(
         'candidate-prefix-escape',
-        `Candidate object left the Linux Alpha prefix: ${item.objectKey}.`
+        `Candidate object left the Linux candidate prefix: ${item.objectKey}.`
       )
     }
   }

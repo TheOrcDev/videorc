@@ -2,12 +2,13 @@
 // W280: the GPUI Linux AppImage's public download, without a hand copy.
 // `release-linux-alpha.yml app=gpui` stores the candidate privately under
 // candidates/linux-alpha/<id>/<commit>/gpui/; this copies it create-only to
-// releases/linux-alpha/<id>/ (the AppImage, its .sha256, then release.json with
+// releases/linux-<channel>/<id>/ (alpha or beta, from the id; the AppImage, its .sha256, then release.json with
 // the committed acceptance record) and reads every object back. The logic and
 // the key layout are `scripts/lib/linux-public-release.mjs`; the order is the
 // release guide's (`.claude/skills/videorc-release/gpui.md`, "The Linux switch").
 //
-//   pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-alpha.N [mode]
+//   pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-beta.N [mode]
+//   (X.Y.Z-alpha.N for an Alpha; Linux is a Beta from 0.39.2-beta.1 on)
 //
 //   mode, one of:
 //     (none) or --dry-run           read the candidate, download and hash it, check
@@ -21,7 +22,7 @@
 //   and:
 //     --record-commit SHA   the record commit the public release.json pins
 //                           (default: the newest commit on --record-ref that touched
-//                           docs/acceptance/linux-alpha/<id>.json)
+//                           docs/acceptance/linux-<channel>/<id>.json)
 //     --record-ref REF      where the record must be merged (default origin/main)
 //     --repo DIR            the git checkout the record is read from (default this one)
 //     --work-dir DIR        where the AppImage is downloaded
@@ -32,11 +33,14 @@
 // --verify fails when a configured origin is unreachable, unless
 // VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1; then it names the origins it skipped.
 //
-// The candidate's source commit comes from the record. Never prints credentials.
+// The candidate's source commit comes from the record, and so does the id it was
+// stored under: a Beta waiver's candidateReleaseId (0.39.2-alpha.1) when it
+// promotes an Alpha candidate of the same version. Never prints credentials.
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
+import { linuxCandidateReleaseIdOf } from './lib/linux-acceptance-record.mjs'
 import {
   buildLinuxPublicManifest,
   fetchLinuxCandidateAppImage,
@@ -55,7 +59,7 @@ import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const USAGE = [
-  'pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-alpha.N [mode]',
+  'pnpm release:publish:gpui:linux-download -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N) [mode]',
   'mode: --dry-run (default) | --fake-target DIR | --verify [--fake-target DIR] | --upload --confirm-release-id <id>',
   'also: --record-commit SHA, --record-ref REF (default origin/main), --repo DIR, --work-dir DIR, --json'
 ].join('\n')
@@ -163,10 +167,14 @@ async function main() {
   }
 
   try {
-    // 3. The stored candidate, checked against the record.
+    // 3. The stored candidate, checked against the record. A Beta waiver may
+    // name the Alpha candidate of the same version it promotes.
+    const candidateReleaseId = linuxCandidateReleaseIdOf(record)
+    if (candidateReleaseId !== releaseId)
+      log(`promoting candidate ${candidateReleaseId} as ${releaseId}`)
     const { candidate, missing, prefix, source } = await readLinuxCandidate({
       readText: readRemoteTextObject,
-      releaseId,
+      releaseId: candidateReleaseId,
       sourceCommit: record.sourceCommit,
       targets,
       transportFor
@@ -176,7 +184,8 @@ async function main() {
     const { acceptanceStatus, manifest } = buildLinuxPublicManifest({
       candidate,
       record,
-      recordCommit
+      recordCommit,
+      releaseId
     })
 
     // 4. The AppImage bytes, downloaded and hashed against release.json.
