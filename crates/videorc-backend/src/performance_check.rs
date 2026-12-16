@@ -458,6 +458,46 @@ pub(crate) fn should_skip_rung(
     already_passed || ((skip_next || over_budget) && !is_protected)
 }
 
+/// What the ladder does with its next rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RungPlan {
+    /// Both ladders ended above it: left out of the result.
+    Omit,
+    /// The CPU session, then the D3D11 path where a take would compose on it.
+    Measure,
+    /// Dropped: the wall budget ran out, or the fast-skip with the take's
+    /// verdict already in.
+    Skip,
+    /// The fast-skip dropped the CPU session while the take's verdict is
+    /// still open. A take that composes on D3D11 here is still measured.
+    SkipCpuOnly,
+}
+
+/// [`should_skip_rung`] over both ladders. #3117 review: the fast-skip is
+/// the CPU compositor's evidence (its encoder ran far below realtime one
+/// rung up), so alone it never drops the take's D3D11 rung. A 4K rung that
+/// failed on both paths used to skip 1440p whole and recommend 1080p
+/// without measuring a take at 1440p. The wall budget still drops both.
+pub(crate) fn plan_rung(
+    cpu_passed: bool,
+    take_passed: bool,
+    skip_next: bool,
+    over_budget: bool,
+    is_protected: bool,
+) -> RungPlan {
+    let both_passed = cpu_passed && take_passed;
+    if !should_skip_rung(both_passed, skip_next, over_budget, is_protected) {
+        return RungPlan::Measure;
+    }
+    if both_passed {
+        RungPlan::Omit
+    } else if take_passed || over_budget {
+        RungPlan::Skip
+    } else {
+        RungPlan::SkipCpuOnly
+    }
+}
+
 /// The floor, and 720p. Since the 540p rung (plan 090) 720p is no longer the
 /// floor, and slow failing 1440p/1080p rungs on a software encoder spent the
 /// whole budget, so the check said "Use 540p" about a 720p it never measured
@@ -901,16 +941,24 @@ async fn run_ladder_under_hold(
             bail!("cancelled");
         }
         let is_floor = index as u32 + 1 == rung_count;
-        let passed = cpu_passed && take_passed;
-        if should_skip_rung(
-            passed,
-            skip_next,
+        let progress = PerformanceCheckProgress {
+            rung_index: index as u32,
+            rung_count,
+            video: video.clone(),
+        };
+        let plan = plan_rung(
+            cpu_passed,
+            take_passed,
+            std::mem::take(&mut skip_next),
             started.elapsed() > TOTAL_BUDGET,
             is_protected_rung(&video, is_floor),
-        ) {
-            if !passed {
-                rungs.push(PerformanceCheckRung {
-                    video,
+        );
+        match plan {
+            RungPlan::Measure => {}
+            RungPlan::Omit => continue,
+            RungPlan::Skip | RungPlan::SkipCpuOnly => {
+                let mut rung = PerformanceCheckRung {
+                    video: video.clone(),
                     verdict: PerformanceCheckRungVerdict::Skipped,
                     encode_backend: None,
                     compositor_backend: None,
@@ -919,19 +967,29 @@ async fn run_ladder_under_hold(
                     drain_after_stop_ms: None,
                     reasons: Vec::new(),
                     d3d11: None,
-                });
+                };
+                if plan == RungPlan::SkipCpuOnly
+                    && let Some(screen_id) = d3d11_screen.as_deref()
+                    && takes_d3d11_path(params, &video, &directory).await
+                {
+                    state.emit_log(
+                        "info",
+                        format!(
+                            "Performance check {}x{}@{}: the CPU compositor's rung is skipped (the rung above ran far below realtime); a take composes on D3D11 here, so that path is measured.",
+                            video.width, video.height, video.fps
+                        ),
+                    );
+                    state.emit_event("performance.check.progress", progress);
+                    rung.d3d11 =
+                        measure_take_on_d3d11(state, screen_id, &video, &sample_pressure).await?;
+                    any_started |= rung.d3d11.is_some();
+                    take_passed |= take_verdict(&rung) == PerformanceCheckRungVerdict::Passed;
+                }
+                rungs.push(rung);
+                continue;
             }
-            skip_next = false;
-            continue;
         }
-        state.emit_event(
-            "performance.check.progress",
-            PerformanceCheckProgress {
-                rung_index: index as u32,
-                rung_count,
-                video: video.clone(),
-            },
-        );
+        state.emit_event("performance.check.progress", progress);
         let pressure_start = sample_pressure();
         let (measurement, stats) = measure_rung(state, &video, &directory).await;
         let pressure_end = sample_pressure();
@@ -1040,58 +1098,7 @@ async fn run_ladder_under_hold(
             _ => None,
         };
         if let Some(screen_id) = d3d11_screen_for_rung {
-            let pressure_start = sample_pressure();
-            let d3d11 = measure_d3d11_rung(state, screen_id, &video).await;
-            let pressure_end = sample_pressure();
-            if state.performance_check.cancelled() {
-                bail!("cancelled");
-            }
-            if d3d11.started {
-                let mut reasons = score_d3d11_rung(&d3d11);
-                if forced_failure_above_height().is_some_and(|height| video.height > height) {
-                    reasons.push(FORCED_FAILURE_REASON.to_string());
-                }
-                reject_host_pressure(state, busy_failure(&reasons, pressure_start, pressure_end))?;
-                let d3d11_passed = reasons.is_empty();
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Performance check {}x{}@{} on D3D11: {} {d3d11:?}",
-                        video.width,
-                        video.height,
-                        video.fps,
-                        if d3d11_passed { "passed" } else { "failed" }
-                    ),
-                );
-                rung.d3d11 = Some(Box::new(PerformanceCheckRung {
-                    video: video.clone(),
-                    verdict: if d3d11_passed {
-                        PerformanceCheckRungVerdict::Passed
-                    } else {
-                        PerformanceCheckRungVerdict::Failed
-                    },
-                    encode_backend: Some(EncodeBackend::HardwareMediaFoundation),
-                    compositor_backend: Some(CompositorBackend::D3d11),
-                    encoder_speed: None,
-                    delivered_fps: d3d11.encoded_fps,
-                    drain_after_stop_ms: d3d11.drain_after_stop_ms,
-                    reasons,
-                    d3d11: None,
-                }));
-            } else {
-                // A take that cannot start the D3D11 path records on the CPU
-                // compositor and says so; that rung's verdict stands.
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Performance check {}x{}@{} on D3D11 did not start; the CPU compositor's verdict stands: {}",
-                        video.width,
-                        video.height,
-                        video.fps,
-                        d3d11.start_error.as_deref().unwrap_or("no reason")
-                    ),
-                );
-            }
+            rung.d3d11 = measure_take_on_d3d11(state, screen_id, &video, &sample_pressure).await?;
         }
         cpu_passed |= passed;
         take_passed |= take_verdict(&rung) == PerformanceCheckRungVerdict::Passed;
@@ -1124,6 +1131,67 @@ async fn run_ladder_under_hold(
         .host_busy
         .store(false, Ordering::Release);
     Ok(result)
+}
+
+/// One rung on the D3D11 path, scored: the take's verdict for it. `None`
+/// when the path did not start; a take then records on the CPU compositor
+/// and says so, and that rung's own verdict stands.
+async fn measure_take_on_d3d11(
+    state: &AppState,
+    screen_id: &str,
+    video: &VideoSettings,
+    sample_pressure: &impl Fn() -> Option<crate::host_pressure::HostPressureSample>,
+) -> Result<Option<Box<PerformanceCheckRung>>> {
+    let pressure_start = sample_pressure();
+    let d3d11 = measure_d3d11_rung(state, screen_id, video).await;
+    let pressure_end = sample_pressure();
+    if state.performance_check.cancelled() {
+        bail!("cancelled");
+    }
+    if !d3d11.started {
+        state.emit_log(
+            "info",
+            format!(
+                "Performance check {}x{}@{} on D3D11 did not start; the CPU compositor's verdict stands: {}",
+                video.width,
+                video.height,
+                video.fps,
+                d3d11.start_error.as_deref().unwrap_or("no reason")
+            ),
+        );
+        return Ok(None);
+    }
+    let mut reasons = score_d3d11_rung(&d3d11);
+    if forced_failure_above_height().is_some_and(|height| video.height > height) {
+        reasons.push(FORCED_FAILURE_REASON.to_string());
+    }
+    reject_host_pressure(state, busy_failure(&reasons, pressure_start, pressure_end))?;
+    let passed = reasons.is_empty();
+    state.emit_log(
+        "info",
+        format!(
+            "Performance check {}x{}@{} on D3D11: {} {d3d11:?}",
+            video.width,
+            video.height,
+            video.fps,
+            if passed { "passed" } else { "failed" }
+        ),
+    );
+    Ok(Some(Box::new(PerformanceCheckRung {
+        video: video.clone(),
+        verdict: if passed {
+            PerformanceCheckRungVerdict::Passed
+        } else {
+            PerformanceCheckRungVerdict::Failed
+        },
+        encode_backend: Some(EncodeBackend::HardwareMediaFoundation),
+        compositor_backend: Some(CompositorBackend::D3d11),
+        encoder_speed: None,
+        delivered_fps: d3d11.encoded_fps,
+        drain_after_stop_ms: d3d11.drain_after_stop_ms,
+        reasons,
+        d3d11: None,
+    })))
 }
 
 /// Whether a take at this rung, on a monitor, would compose on the D3D11
@@ -2283,6 +2351,53 @@ mod tests {
         assert!(should_skip_rung(false, false, true, false));
         assert!(should_skip_rung(true, false, false, true));
         assert!(!should_skip_rung(false, false, false, true));
+    }
+
+    /// #3117 review: 4K failed on both paths, the CPU far below realtime.
+    /// The fast-skip drops the CPU's 1440p session only; a take's verdict is
+    /// still open, so its D3D11 rung is owed.
+    #[test]
+    fn a_cpu_fast_skip_never_drops_the_takes_open_d3d11_rung() {
+        use RungPlan::{Measure, Omit, Skip, SkipCpuOnly};
+        // (cpu_passed, take_passed, skip_next, over_budget, protected)
+        assert_eq!(plan_rung(false, false, true, false, false), SkipCpuOnly);
+        // The take's verdict is in (the CPU ladder is only being finished),
+        // or the wall budget ran out: the rung is dropped whole, as before.
+        assert_eq!(plan_rung(false, true, true, false, false), Skip);
+        assert_eq!(plan_rung(false, false, true, true, false), Skip);
+        assert_eq!(plan_rung(false, false, false, true, false), Skip);
+        // A protected rung is measured on both paths whatever was asked.
+        assert_eq!(plan_rung(false, false, true, true, true), Measure);
+        assert_eq!(plan_rung(false, false, false, false, false), Measure);
+        // CPU passed above, the take still open: both paths run, as before.
+        assert_eq!(plan_rung(true, false, false, false, false), Measure);
+        assert_eq!(plan_rung(true, false, true, false, false), SkipCpuOnly);
+        // Both ladders ended: the rest is left out, protected or not.
+        assert_eq!(plan_rung(true, true, false, false, true), Omit);
+        assert_eq!(plan_rung(true, true, true, true, false), Omit);
+
+        // A D3D11-only rung is the take's verdict and leaves the CPU's as
+        // skipped: the recommendation follows it.
+        let ladder = ladder_under_ceiling(3840, 2160, 30);
+        let mut top = rung(ladder[0].clone(), PerformanceCheckRungVerdict::Failed);
+        top.d3d11 = Some(Box::new(rung(
+            ladder[0].clone(),
+            PerformanceCheckRungVerdict::Failed,
+        )));
+        let mut d3d11_only = rung(ladder[1].clone(), PerformanceCheckRungVerdict::Skipped);
+        d3d11_only.d3d11 = Some(Box::new(rung(
+            ladder[1].clone(),
+            PerformanceCheckRungVerdict::Passed,
+        )));
+        assert_eq!(
+            take_verdict(&d3d11_only),
+            PerformanceCheckRungVerdict::Passed
+        );
+        let (video, below_floor) = recommend(&[top, d3d11_only]).expect("recommended");
+        assert_eq!(
+            (video.width, video.height, below_floor),
+            (ladder[1].width, ladder[1].height, false)
+        );
     }
 
     #[test]

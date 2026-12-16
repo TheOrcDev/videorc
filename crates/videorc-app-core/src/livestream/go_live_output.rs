@@ -21,7 +21,7 @@ use videorc_protocol::{
 use super::go_live_copy;
 use crate::studio::capture_config::VIDEO_PRESETS;
 use crate::studio::inspector::format_video_quality;
-use crate::studio::performance_check::{OutputVerdict, is_untrusted, output_verdict};
+use crate::studio::performance_check::{OutputVerdict, cpu_output_verdict, is_untrusted};
 
 /// `SOFTWARE_ENCODE_BACKENDS`.
 const SOFTWARE_ENCODE_BACKENDS: [&str; 3] = [
@@ -130,7 +130,7 @@ pub fn software_stream_advice(
     }
     let name = preset_name(&result.recommended);
     let recommended = preset_video(&name).filter(|_| name != "custom")?;
-    if output_verdict(stream_video, Some(result)) != OutputVerdict::TooHeavy
+    if cpu_output_verdict(stream_video, Some(result)) != OutputVerdict::TooHeavy
         || pixels(stream_video) < pixels(&recommended)
         || stream_video.fps < recommended.fps
         || (pixels(stream_video) == pixels(&recommended) && stream_video.fps == recommended.fps)
@@ -345,6 +345,46 @@ mod tests {
         .unwrap();
         serde_json::from_value(json!({ "running": false, "stale": false, "result": result }))
             .unwrap()
+    }
+
+    /// #3117 review: the software cap and the Go Live headroom are the CPU's
+    /// evidence. Where the check also measured the take's D3D11 path and it
+    /// disagrees, they still read each rung's own verdict.
+    #[test]
+    fn the_cpus_readers_keep_the_cpu_verdict_beside_a_d3d11_one() {
+        use PerformanceCheckRungVerdict::{Failed, Passed};
+        let on_both = |preset: &str, cpu, d3d11| {
+            let mut both = rung(preset, cpu, true);
+            both.d3d11 = Some(Box::new(rung(preset, d3d11, false)));
+            both
+        };
+        // The CPU holds 1080p30, a take on D3D11 only 720p30.
+        let measured = state(
+            "tutorial-720p30",
+            false,
+            vec![
+                on_both("tutorial-1080p30", Passed, Failed),
+                on_both("tutorial-720p30", Passed, Passed),
+            ],
+        );
+        assert_eq!(
+            software_stream_advice(
+                &video("stream-safe-1080p30"),
+                Some("software-x264"),
+                Some(&measured)
+            ),
+            None,
+            "the CPU held 1080p30, so a software stream at it is left alone"
+        );
+        // The CPU's 1080p30 pass is 2.25x a 720p30 stream: headroom.
+        assert_eq!(
+            cpu_compositor_stream_advice(
+                &video("tutorial-720p30"),
+                &json!({ "defaultOutputPreset": "tutorial-1080p30", "targets": [] }),
+                Some(&measured)
+            ),
+            None
+        );
     }
 
     /// P833: a CPU encoder that can't hold the stream; nothing held at all.

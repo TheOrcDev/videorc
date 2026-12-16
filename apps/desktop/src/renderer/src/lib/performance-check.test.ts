@@ -8,6 +8,7 @@ import type {
 import { defaultCaptureConfig, videoPresets } from './capture'
 import {
   autoApplyPreset,
+  cpuOutputVerdict,
   isShippedDefaultOutput,
   isUntrustedPerformanceCheckResult,
   outputLabel,
@@ -58,6 +59,57 @@ const weak = result(
   'tutorial-720p30'
 )
 const strong = result([['record-4k30', 'passed']], 'record-4k30')
+
+/**
+ * A Windows check that measured both paths (#3117): each rung's own verdict is
+ * the CPU compositor's, and `d3d11` is the take's where it was measured.
+ */
+function bothPaths(
+  rungs: Array<[VideoPreset, PerformanceCheckRungVerdict, PerformanceCheckRungVerdict?]>,
+  recommended: VideoPreset
+): PerformanceCheckResult {
+  const cpu = result(
+    rungs.map(([preset, verdict]) => [preset, verdict]),
+    recommended
+  )
+  return {
+    ...cpu,
+    rungs: cpu.rungs.map((rung, index) => {
+      const d3d11 = rungs[index][2]
+      return d3d11 === undefined
+        ? rung
+        : {
+            ...rung,
+            compositorBackend: 'cpu' as const,
+            d3d11: {
+              video: rung.video,
+              verdict: d3d11,
+              compositorBackend: 'd3d11' as const,
+              reasons: d3d11 === 'failed' ? ['frames-skipped-or-repeated'] : []
+            }
+          }
+    })
+  }
+}
+
+// The CPU compositor holds 1080p30; a take, on D3D11, holds only 720p30.
+const d3d11Weaker = bothPaths(
+  [
+    ['tutorial-1080p30', 'passed', 'failed'],
+    ['tutorial-720p30', 'passed', 'passed']
+  ],
+  'tutorial-720p30'
+)
+// The Iris Xe tester: the CPU compositor fails every rung, a take holds 1080p30.
+// Below the take's pass the backend only finishes the CPU ladder.
+const d3d11Stronger = bothPaths(
+  [
+    ['tutorial-1080p30', 'failed', 'passed'],
+    ['tutorial-720p30', 'failed'],
+    ['tutorial-540p30', 'passed']
+  ],
+  'tutorial-1080p30'
+)
 
 describe('performanceCheckCeiling', () => {
   it('tests the selection when it is larger than the display', () => {
@@ -118,6 +170,69 @@ describe('outputVerdict', () => {
     expect(outputVerdict(videoPresets['stream-safe-1080p60'], strong)).toBe('unknown')
     expect(outputVerdict(videoPresets['record-4k60-experimental'], strong)).toBe('unknown')
     expect(outputVerdict(videoPresets['tutorial-1080p30'], undefined)).toBe('unknown')
+  })
+})
+
+describe('a check that measured the D3D11 path (#3117)', () => {
+  it('judges a take by the D3D11 verdict where the CPU compositor passed', () => {
+    expect(outputVerdict(videoPresets['tutorial-1080p30'], d3d11Weaker)).toBe('too-heavy')
+    expect(outputVerdict(videoPresets['tutorial-720p30'], d3d11Weaker)).toBe('verified')
+    expect(autoApplyPreset(d3d11Weaker)).toBe('tutorial-720p30')
+    expect(performanceCheckTooHeavyToast(videoPresets['stream-safe-1080p60'], d3d11Weaker)).toEqual(
+      {
+        title: '1080p · 60 fps is too heavy for this computer',
+        description: 'Recordings will stutter. 720p · 30 fps held steady.',
+        actionLabel: 'Use 720p · 30 fps',
+        preset: 'tutorial-720p30'
+      }
+    )
+  })
+
+  it('judges a take by the D3D11 verdict where the CPU compositor failed', () => {
+    expect(outputVerdict(videoPresets['tutorial-1080p30'], d3d11Stronger)).toBe('verified')
+    expect(outputVerdict(videoPresets['tutorial-720p30'], d3d11Stronger)).toBe('verified')
+    expect(autoApplyPreset(d3d11Stronger)).toBe('tutorial-1080p30')
+    // 60 fps was never measured: the CPU compositor's failed 1080p30 says
+    // nothing about a take.
+    expect(
+      performanceCheckTooHeavyToast(videoPresets['stream-safe-1080p60'], d3d11Stronger)
+    ).toBeUndefined()
+  })
+
+  it('reads nothing about a take from the CPU rungs below its pass', () => {
+    // 1440p30 was above the ceiling and never measured. The CPU compositor's
+    // failed 720p30 is not a take's failure.
+    expect(outputVerdict(videoPresets['tutorial-1440p30'], d3d11Stronger)).toBe('unknown')
+    expect(cpuOutputVerdict(videoPresets['tutorial-1440p30'], d3d11Stronger)).toBe('too-heavy')
+  })
+
+  it('keeps the CPU verdict for the CPU readers', () => {
+    expect(cpuOutputVerdict(videoPresets['tutorial-1080p30'], d3d11Weaker)).toBe('verified')
+    expect(cpuOutputVerdict(videoPresets['tutorial-1080p30'], d3d11Stronger)).toBe('too-heavy')
+    expect(cpuOutputVerdict(videoPresets['tutorial-540p30'], d3d11Stronger)).toBe('verified')
+    // A check without the D3D11 path reads the same either way.
+    for (const preset of ['record-4k30', 'tutorial-1080p30', 'tutorial-720p30'] as const) {
+      expect(cpuOutputVerdict(videoPresets[preset], weak)).toBe(
+        outputVerdict(videoPresets[preset], weak)
+      )
+    }
+    const state = { running: false, stale: false, result: d3d11Weaker }
+    // The software stream cap: the CPU held 1080p30, so the stream is left.
+    expect(
+      softwareStreamAdvice({
+        streamVideo: videoPresets['stream-safe-1080p30'],
+        encodeBackend: 'software-open-h264',
+        state
+      })
+    ).toBeNull()
+    // Go Live headroom: the CPU's 1080p30 pass is 2.25x a 720p30 stream.
+    expect(
+      cpuCompositorStreamAdvice({
+        streamVideo: videoPresets['tutorial-720p30'],
+        streaming: { ...defaultCaptureConfig.streaming },
+        state
+      })
+    ).toBeNull()
   })
 })
 

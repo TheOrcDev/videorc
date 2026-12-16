@@ -19504,6 +19504,18 @@ fn requested_session_video_output(
     }
 }
 
+/// The output a take asks the encoder bridge for, or `None` when the request
+/// alone sends it down the legacy path (`bridge_ruled_out` is
+/// [`compositor_encoder_bridge_ruled_out`], as `start_session` reads it).
+/// #3117 review: the performance check's D3D11 probe asked for the bridge's
+/// output whatever the opt-out said.
+fn take_bridge_video_output(
+    params: &StartSessionParams,
+    bridge_ruled_out: bool,
+) -> Option<EncoderBridgeVideoOutput> {
+    (!bridge_ruled_out).then(|| requested_session_video_output(params, true))
+}
+
 async fn should_use_compositor_encoder_bridge(
     state: &AppState,
     params: &StartSessionParams,
@@ -20677,16 +20689,23 @@ async fn resolve_windows_record_only_video(
 /// Foundation encoder D3D11 textures, as `media_foundation_selected` decides
 /// at session start: the encoded bridge resolved to Media Foundation and
 /// every leg's probed input accepts textures (plan 065, B2). The performance
-/// check asks it per rung, after that rung's CPU session ran the same probe.
+/// check asks it per rung; the probe behind the answer is cached per output.
+/// A request the bridge is ruled out for (the developer opt-out, a profile
+/// outside the bridge envelope) records through legacy FFmpeg and never
+/// reaches Media Foundation, so it is answered before any probe.
 pub(crate) async fn windows_take_feeds_d3d11_textures(params: &StartSessionParams) -> bool {
     if !cfg!(target_os = "windows") {
         return false;
     }
+    let Some(requested) =
+        take_bridge_video_output(params, compositor_encoder_bridge_ruled_out(params))
+    else {
+        return false;
+    };
     let Ok(plan) = encoder_output_topology_plan_from_session(params) else {
         return false;
     };
     let ffmpeg_path = resolve_ffmpeg_path(params.output.ffmpeg_path.clone());
-    let requested = requested_session_video_output(params, true);
     resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested)
         .await
         .is_ok_and(|decision| {
@@ -44305,6 +44324,33 @@ mod tests {
         assert!(layout.camera_input_index.is_none());
         assert!(args.contains(&"dshow".to_string()));
         assert!(args.contains(&"video=USB Camera".to_string()));
+    }
+
+    /// #3117 review: a take the bridge is ruled out for (the developer
+    /// opt-out, a profile outside the envelope) records through legacy
+    /// FFmpeg, so the check's D3D11 probe has no bridge output to ask about.
+    #[tokio::test]
+    async fn a_take_the_bridge_is_ruled_out_for_asks_for_no_bridge_output() {
+        let params = base_params(true, false);
+        assert_eq!(
+            take_bridge_video_output(&params, false),
+            Some(requested_session_video_output(&params, true))
+        );
+        // The developer opt-out (`VIDEORC_ENCODER_BRIDGE=0`) rules the
+        // bridge out for any request.
+        assert!(encoder_bridge_disabled_setting(Some("0")));
+        assert_eq!(take_bridge_video_output(&params, true), None);
+
+        // Outside the envelope the request alone rules it out, and the
+        // probe answers before it resolves FFmpeg or an encoder.
+        let mut no_output = base_params(false, false);
+        no_output.output.ffmpeg_path = Some("no-such-ffmpeg-for-this-test".to_string());
+        assert!(compositor_encoder_bridge_ruled_out(&no_output));
+        assert_eq!(
+            take_bridge_video_output(&no_output, compositor_encoder_bridge_ruled_out(&no_output)),
+            None
+        );
+        assert!(!windows_take_feeds_d3d11_textures(&no_output).await);
     }
 
     /// PH-10: `base_params` names FFmpeg devices a lookup would resolve to

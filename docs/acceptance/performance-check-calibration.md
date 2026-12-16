@@ -45,6 +45,20 @@ take verdict have passed, and stops measuring D3D11 once a take rung has
 passed. A D3D11 rung that cannot start
 leaves the CPU verdict standing, as a take would fall back.
 
+The fast-skip (a CPU rung whose encoder ran far below realtime also drops the
+next rung) is the CPU compositor's evidence. While the take's verdict is still
+open it drops only the CPU session of the next rung: a take that composes on
+D3D11 there is still measured, and the rung is saved as CPU `skipped` with its
+`d3d11` verdict. The wall budget drops both paths. A request the encoder
+bridge is ruled out for (the developer opt-out, a profile outside the bridge
+envelope) records through legacy FFmpeg, so it gets no D3D11 rung.
+
+The apps read the same take verdict for Recording Output, the automatic apply
+and the too-heavy notice (`outputVerdict`, `output_verdict`): the `d3d11`
+verdict where a rung has one, down to the take's first pass. The CPU rungs
+measured below that pass only finish the CPU ladder and say nothing about a
+take.
+
 | Signal | Budget | Source |
 | --- | --- | --- |
 | Encoded fps | >= 0.95 x target | frames the encoder returned per second over the measured window |

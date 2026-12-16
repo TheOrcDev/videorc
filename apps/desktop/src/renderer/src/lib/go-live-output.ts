@@ -28,7 +28,11 @@ import {
 } from './capture'
 import { formatVideoQuality } from './format-video'
 import { streamOutputCheckFailureMessage } from './stream-output-check-message'
-import { isUntrustedPerformanceCheckResult, outputLabel, outputVerdict } from './performance-check'
+import {
+  cpuOutputVerdict,
+  isUntrustedPerformanceCheckResult,
+  outputLabel
+} from './performance-check'
 
 // Everything a livestream start decides about its own output (plan 090):
 // which topology the host can run, whether the recording shares the stream's
@@ -204,7 +208,7 @@ export function softwareStreamAdvice({
   if (
     result.recommended.preset === 'custom' ||
     !recommended ||
-    outputVerdict(streamVideo, result) !== 'too-heavy' ||
+    cpuOutputVerdict(streamVideo, result) !== 'too-heavy' ||
     pixels(streamVideo) < pixels(recommended) ||
     streamVideo.fps < recommended.fps ||
     (pixels(streamVideo) === pixels(recommended) && streamVideo.fps === recommended.fps)

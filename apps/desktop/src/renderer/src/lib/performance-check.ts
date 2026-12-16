@@ -2,6 +2,8 @@ import type {
   PerformanceCheckProgress,
   PerformanceCheckResult,
   PerformanceCheckRunParams,
+  PerformanceCheckRung,
+  PerformanceCheckRungVerdict,
   PerformanceCheckState,
   VideoPreset,
   VideoSettings
@@ -79,6 +81,45 @@ export function isUntrustedPerformanceCheckResult(
   )
 }
 
+/**
+ * What a take at this rung gets (#3117): the D3D11 path's verdict where the
+ * check measured it, else the CPU compositor's, which is the rung's own.
+ * Mirrors the backend's `take_verdict`.
+ */
+export const takeVerdict = (rung: PerformanceCheckRung): PerformanceCheckRungVerdict =>
+  rung.d3d11?.verdict ?? rung.verdict
+
+/**
+ * The ladder a take was measured on, top-down to its first pass. The backend
+ * keeps measuring the CPU compositor below that pass for the CPU's own
+ * readers; those rungs say nothing about a take.
+ */
+function takeLadder(
+  result: PerformanceCheckResult
+): Array<{ video: VideoSettings; verdict: PerformanceCheckRungVerdict }> {
+  const ladder = result.rungs.map((rung) => ({ video: rung.video, verdict: takeVerdict(rung) }))
+  const firstPass = ladder.findIndex((rung) => rung.verdict === 'passed')
+  return firstPass === -1 ? ladder : ladder.slice(0, firstPass + 1)
+}
+
+function verdictOn(
+  video: VideoSettings,
+  ladder: Array<{ video: VideoSettings; verdict: PerformanceCheckRungVerdict }>
+): OutputVerdict {
+  if (ladder.some((rung) => rung.verdict === 'passed' && dominates(rung.video, video))) {
+    return 'verified'
+  }
+  if (ladder.some((rung) => rung.verdict === 'failed' && dominates(video, rung.video))) {
+    return 'too-heavy'
+  }
+  return 'unknown'
+}
+
+/**
+ * How a take at this output stands: Recording Output, the automatic apply and
+ * its notices. On Windows that is the D3D11 path where it was measured, so it
+ * agrees with `result.recommended`.
+ */
 export function outputVerdict(
   video: VideoSettings,
   result: PerformanceCheckResult | undefined
@@ -86,13 +127,21 @@ export function outputVerdict(
   if (!result || isUntrustedPerformanceCheckResult(result)) {
     return 'unknown'
   }
-  if (result.rungs.some((rung) => rung.verdict === 'passed' && dominates(rung.video, video))) {
-    return 'verified'
+  return verdictOn(video, takeLadder(result))
+}
+
+/**
+ * The same question for the CPU compositor and a software encoder: each
+ * rung's own verdict. The software stream cap reads this one.
+ */
+export function cpuOutputVerdict(
+  video: VideoSettings,
+  result: PerformanceCheckResult | undefined
+): OutputVerdict {
+  if (!result || isUntrustedPerformanceCheckResult(result)) {
+    return 'unknown'
   }
-  if (result.rungs.some((rung) => rung.verdict === 'failed' && dominates(video, rung.video))) {
-    return 'too-heavy'
-  }
-  return 'unknown'
+  return verdictOn(video, result.rungs)
 }
 
 /** The preset an untouched install is moved to, or undefined to leave it. */

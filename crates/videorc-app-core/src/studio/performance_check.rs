@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use videorc_protocol::{
     PerformanceCheckNotRecorded, PerformanceCheckProgress, PerformanceCheckResult,
-    PerformanceCheckRunParams, PerformanceCheckRungVerdict, PerformanceCheckState, RecordingState,
-    VideoPreset, VideoSettings,
+    PerformanceCheckRunParams, PerformanceCheckRung, PerformanceCheckRungVerdict,
+    PerformanceCheckState, RecordingState, VideoPreset, VideoSettings,
 };
 
 use super::inspector::format_video_quality;
@@ -84,7 +84,53 @@ pub fn is_untrusted(result: &PerformanceCheckResult) -> bool {
         })
 }
 
-/// `outputVerdict`.
+/// `takeVerdict` (#3117): what a take at this rung gets. The D3D11 path's
+/// verdict where the check measured it, else the CPU compositor's, which is
+/// the rung's own. Mirrors the backend's `take_verdict`.
+pub fn take_verdict(rung: &PerformanceCheckRung) -> PerformanceCheckRungVerdict {
+    rung.d3d11
+        .as_ref()
+        .map_or(rung.verdict, |d3d11| d3d11.verdict)
+}
+
+/// `takeLadder`: the ladder a take was measured on, top-down to its first
+/// pass. The backend keeps measuring the CPU compositor below that pass for
+/// the CPU's own readers; those rungs say nothing about a take.
+fn take_ladder(
+    result: &PerformanceCheckResult,
+) -> impl Iterator<Item = (&VideoSettings, PerformanceCheckRungVerdict)> + Clone {
+    let mut passed = false;
+    result
+        .rungs
+        .iter()
+        .map(|rung| (&rung.video, take_verdict(rung)))
+        .take_while(move |(_, verdict)| {
+            let before_the_pass = !passed;
+            passed |= *verdict == PerformanceCheckRungVerdict::Passed;
+            before_the_pass
+        })
+}
+
+fn verdict_on<'a>(
+    video: &VideoSettings,
+    ladder: impl Iterator<Item = (&'a VideoSettings, PerformanceCheckRungVerdict)> + Clone,
+) -> OutputVerdict {
+    if ladder.clone().any(|(rung, verdict)| {
+        verdict == PerformanceCheckRungVerdict::Passed && dominates(rung, video)
+    }) {
+        return OutputVerdict::Verified;
+    }
+    if ladder.into_iter().any(|(rung, verdict)| {
+        verdict == PerformanceCheckRungVerdict::Failed && dominates(video, rung)
+    }) {
+        return OutputVerdict::TooHeavy;
+    }
+    OutputVerdict::Unknown
+}
+
+/// `outputVerdict`: how a take at this output stands, for Recording Output,
+/// the automatic apply and its notices. On Windows that is the D3D11 path
+/// where it was measured, so it agrees with `result.recommended`.
 pub fn output_verdict(
     video: &VideoSettings,
     result: Option<&PerformanceCheckResult>,
@@ -92,17 +138,23 @@ pub fn output_verdict(
     let Some(result) = result.filter(|result| !is_untrusted(result)) else {
         return OutputVerdict::Unknown;
     };
-    if result.rungs.iter().any(|rung| {
-        rung.verdict == PerformanceCheckRungVerdict::Passed && dominates(&rung.video, video)
-    }) {
-        return OutputVerdict::Verified;
-    }
-    if result.rungs.iter().any(|rung| {
-        rung.verdict == PerformanceCheckRungVerdict::Failed && dominates(video, &rung.video)
-    }) {
-        return OutputVerdict::TooHeavy;
-    }
-    OutputVerdict::Unknown
+    verdict_on(video, take_ladder(result))
+}
+
+/// `cpuOutputVerdict`: the same question for the CPU compositor and a
+/// software encoder, from each rung's own verdict. The software stream cap
+/// reads this one.
+pub fn cpu_output_verdict(
+    video: &VideoSettings,
+    result: Option<&PerformanceCheckResult>,
+) -> OutputVerdict {
+    let Some(result) = result.filter(|result| !is_untrusted(result)) else {
+        return OutputVerdict::Unknown;
+    };
+    verdict_on(
+        video,
+        result.rungs.iter().map(|rung| (&rung.video, rung.verdict)),
+    )
 }
 
 /// `shouldRunPerformanceCheck`: run when nothing was ever measured, or it
@@ -482,6 +534,111 @@ mod tests {
             output_verdict(&video(640, 360, 30), Some(&untrusted)),
             OutputVerdict::Unknown
         );
+    }
+
+    /// A rung the check measured on both paths (#3117): its own verdict is
+    /// the CPU compositor's, `d3d11` the take's.
+    fn rung_on_both(
+        width: u32,
+        height: u32,
+        fps: u32,
+        cpu: &str,
+        d3d11: &str,
+    ) -> serde_json::Value {
+        let mut both = rung(width, height, fps, cpu);
+        both["d3d11"] = rung(width, height, fps, d3d11);
+        both
+    }
+
+    /// #3117 review: the reviewer's case. The CPU compositor holds 1080p30,
+    /// a take (on D3D11) holds only 720p30, and 720p30 is recommended.
+    #[test]
+    fn a_take_is_judged_on_the_d3d11_path_where_it_was_measured() {
+        let mut weaker = result(
+            json!([
+                rung_on_both(1920, 1080, 30, "passed", "failed"),
+                rung_on_both(1280, 720, 30, "passed", "passed")
+            ]),
+            false,
+            "performance-check-v2:x",
+        );
+        weaker.recommended = video(1280, 720, 30);
+        let p1080 = video(1920, 1080, 30);
+        assert_eq!(
+            output_verdict(&p1080, Some(&weaker)),
+            OutputVerdict::TooHeavy
+        );
+        assert_eq!(
+            output_verdict(&video(1280, 720, 30), Some(&weaker)),
+            OutputVerdict::Verified
+        );
+        assert_eq!(
+            cpu_output_verdict(&p1080, Some(&weaker)),
+            OutputVerdict::Verified,
+            "the CPU's readers keep the CPU compositor's verdict"
+        );
+        let line = performance_line(
+            &view(json!({"running": false, "stale": false, "result": weaker})),
+            &p1080,
+            "PC",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            line.text,
+            "1080p · 30 fps is too heavy for this computer. Recordings will stutter. 720p · 30 fps held steady."
+        );
+        assert_eq!(
+            line.apply.map(|(_, label)| label).as_deref(),
+            Some("Use 720p · 30 fps")
+        );
+
+        // The Iris Xe tester: the CPU compositor fails every rung above 540p,
+        // a take holds 1080p30. Below the take's pass the backend only
+        // finishes the CPU ladder, and those rungs say nothing about a take.
+        let stronger = result(
+            json!([
+                rung_on_both(1920, 1080, 30, "failed", "passed"),
+                rung(1280, 720, 30, "failed"),
+                rung(960, 540, 30, "passed")
+            ]),
+            false,
+            "performance-check-v2:x",
+        );
+        assert_eq!(
+            output_verdict(&p1080, Some(&stronger)),
+            OutputVerdict::Verified
+        );
+        assert_eq!(
+            cpu_output_verdict(&p1080, Some(&stronger)),
+            OutputVerdict::TooHeavy
+        );
+        // Never measured: above the ceiling, or 60 fps.
+        for unmeasured in [video(2560, 1440, 30), video(1920, 1080, 60)] {
+            assert_eq!(
+                output_verdict(&unmeasured, Some(&stronger)),
+                OutputVerdict::Unknown
+            );
+            assert_eq!(
+                cpu_output_verdict(&unmeasured, Some(&stronger)),
+                OutputVerdict::TooHeavy
+            );
+        }
+        // A check without the D3D11 path reads the same either way.
+        let cpu_only = result(
+            json!([
+                rung(2560, 1440, 30, "failed"),
+                rung(1920, 1080, 30, "passed")
+            ]),
+            false,
+            "performance-check-v2:x",
+        );
+        for v in [video(3840, 2160, 30), p1080.clone(), video(1920, 1080, 60)] {
+            assert_eq!(
+                output_verdict(&v, Some(&cpu_only)),
+                cpu_output_verdict(&v, Some(&cpu_only))
+            );
+        }
     }
 
     #[test]
