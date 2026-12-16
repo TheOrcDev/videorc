@@ -60,14 +60,16 @@ does nothing, and its settings say to update. A tap refuses while either
 screen is not connected ("That screen isn't connected. Pick your screens
 again."), and says so when the window did not reach its screen.
 
-The key remembers each screen's name as well as its id. macOS gives a
-monitor a new id when you plug it in again, so the key finds it by its name
-and keeps working without a new pick. A key picked before it saved names
-learns them the next time both screens are connected. Two monitors of the
-same model get numbers by their order ("DELL U2723QE 1 (2560 × 1440)"), and
-that order can change after a re-plug, so check those picks when you plug
-them in again. A screen Videorc can't name reads "Screen 1", "Screen 2" by
-its place in the list; the key never moves by those names, only by id.
+The key remembers each screen's name as well as its id. While a picked
+screen's id is connected, the key keeps it. macOS gives a monitor a new id
+when you plug it in again, so when the id is gone the key finds the screen
+by its name and keeps working without a new pick. A key picked before it
+saved names learns them the next time both screens are connected. Some
+labels are numbered by the screens' order, which can change after a
+re-plug: two monitors of the same model and size ("DELL U2723QE 1 (2560 ×
+1440)") and a screen Videorc can't name ("Screen 1"). The key never moves by
+those labels, only by id, so after re-plugging twin monitors it may read
+**Pick screens**: pick them again.
 
 ### Stream Deck key states
 

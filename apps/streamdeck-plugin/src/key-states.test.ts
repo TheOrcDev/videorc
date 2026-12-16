@@ -321,32 +321,64 @@ test('a re-plugged screen keeps the Stream Manager Screen key by its name', () =
     ...PICKED,
     presentingScreen: '9'
   })
-  // The name wins over an id that now belongs to the other monitor.
+})
+
+test('a saved id that is still connected always keeps the key', () => {
+  // Another screen took the saved name: the connected id stays and learns.
   const swapped = [
     { id: '6', name: 'DELL U2723QE' },
     { id: '5', name: 'DELL U2311H' }
   ]
   assert.deepEqual(streamManagerScreensRemembered(PICKED, swapped), {
     ...PICKED,
-    presentingScreen: '6',
-    monitorScreen: '5'
+    presentingScreenName: 'DELL U2311H',
+    monitorScreenName: 'DELL U2723QE'
   })
 })
 
-test('twin screen names leave the key on its saved id', () => {
-  const twins = [
-    { id: '5', name: 'DELL U2723QE' },
-    { id: '8', name: 'DELL U2723QE' },
-    { id: '6', name: 'DELL U2311H' }
+const TWIN_1 = 'DELL U2723QE 1 (2560 × 1440)'
+const TWIN_2 = 'DELL U2723QE 2 (2560 × 1440)'
+const TWINS = {
+  presentingScreen: '5',
+  presentingScreenName: TWIN_1,
+  monitorScreen: '8',
+  monitorScreenName: TWIN_2
+}
+
+test("twin monitors' numbered labels never move the key", () => {
+  // Videorc numbers two monitors of one model and size by their order.
+  const same = [
+    { id: '5', name: TWIN_1 },
+    { id: '8', name: TWIN_2 }
   ]
-  assert.equal(streamManagerScreensRemembered(PICKED, twins), null)
-  // Neither twin is the saved id: no guess, the key reads Pick screens.
-  const gone = [
-    { id: '7', name: 'DELL U2723QE' },
-    { id: '8', name: 'DELL U2723QE' },
-    { id: '6', name: 'DELL U2311H' }
+  assert.equal(streamManagerScreensRemembered(TWINS, same), null)
+  // The order flipped (a new main display, a re-plug) and both ids are still
+  // connected: each saved label now names the other twin, and the key stays.
+  const flipped = [
+    { id: '8', name: TWIN_1 },
+    { id: '5', name: TWIN_2 }
   ]
-  assert.equal(streamManagerScreensRemembered(PICKED, gone), null)
+  assert.equal(streamManagerScreensRemembered(TWINS, flipped), null)
+  assert.equal(streamManagerScreenKeyTitle(on('5'), true, TWINS, { screens: flipped }), 'Present')
+  // A twin came back with a new id: its numbered label is no proof, so the
+  // key reads Pick screens rather than guess.
+  const replugged = [
+    { id: '9', name: TWIN_1 },
+    { id: '8', name: TWIN_2 }
+  ]
+  assert.equal(streamManagerScreensRemembered(TWINS, replugged), null)
+  assert.equal(
+    streamManagerScreenKeyTitle(on('8'), true, TWINS, { screens: replugged }),
+    'Pick\nscreens'
+  )
+  // A key picked before names learns a numbered label, never moves by it.
+  assert.deepEqual(
+    streamManagerScreensRemembered({ presentingScreen: '5', monitorScreen: '8' }, same),
+    TWINS
+  )
+  // A saved real name is not traded for a numbered one when a twin arrives.
+  const named = { ...TWINS, presentingScreenName: 'DELL U2723QE' }
+  assert.equal(streamManagerScreensRemembered(named, same), null)
 })
 
 test('a key picked before names learns them while its screens are connected', () => {
@@ -359,9 +391,9 @@ test('a key picked before names learns them while its screens are connected', ()
     presentingScreenName: 'Built-in Retina Display',
     monitorScreenName: 'DELL U2311H'
   })
-  // A connected screen whose label changed (a new resolution) is relearned.
+  // A connected screen whose label changed is relearned.
   assert.deepEqual(
-    streamManagerScreensRemembered({ ...PICKED, monitorScreenName: 'DELL U2311H (1080 × 1920)' }, [
+    streamManagerScreensRemembered({ ...PICKED, monitorScreenName: 'DELL U2311H (old)' }, [
       { id: '5', name: 'DELL U2723QE' },
       { id: '6', name: 'DELL U2311H' }
     ]),
@@ -401,10 +433,6 @@ test("Videorc's numbered labels for unnamed screens never move the key", () => {
     { id: '11', name: 'Screen 1' },
     { id: '10', name: 'Screen 2' }
   ]
-  assert.deepEqual(streamManagerScreensRemembered(saved, reordered), {
-    ...saved,
-    presentingScreenName: 'Screen 2',
-    monitorScreenName: 'Screen 1'
-  })
+  assert.equal(streamManagerScreensRemembered(saved, reordered), null)
   assert.equal(streamManagerScreensRemembered(saved, [{ id: '12', name: 'Screen 1' }]), null)
 })

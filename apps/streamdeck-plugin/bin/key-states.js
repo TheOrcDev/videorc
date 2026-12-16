@@ -51,19 +51,22 @@ const SCREEN_FIELDS = [
     ['presentingScreen', 'presentingScreenName'],
     ['monitorScreen', 'monitorScreenName']
 ];
-/** Videorc's own label for a screen with no name ("Screen 2") counts screens
- * in order, so it may name another screen after a re-plug: never match by it. */
-function stableName(name) {
-    return Boolean(name) && !/^Screen \d+$/.test(name);
+/** Labels Videorc numbers by the screens' order, which can change after a
+ * re-plug or a new main display: a screen with no name ("Screen 2"), and
+ * twin monitors of one model and size ("DELL U2723QE 2 (2560 × 1440)").
+ * The key never moves by them. */
+function positionalName(name) {
+    return /^Screen \d+$/.test(name) || / \d+ \([\d.]+ × [\d.]+\)$/.test(name);
 }
 /**
  * The key's settings with its screens found again by name, or null when
- * nothing changes. For each picked screen: when exactly one connected screen
- * has the saved name, it gets the key (a re-plugged monitor with a new id).
- * Otherwise the saved id stays, and while that id is connected the key learns
- * its current name. A screen that is gone with no name match stays as it is,
- * so the key reads Pick screens. `screens`: describe's connected screens
- * (undefined until describe arrives, or from an app older than the key).
+ * nothing changes. For each picked screen: while its saved id is connected,
+ * the id stays and the key learns that screen's current name (a numbered
+ * label only when none is saved). When the id is gone (macOS gives a
+ * re-plugged monitor a new id), exactly one connected screen with the saved
+ * name gets the key, unless that name is numbered by order. Otherwise the
+ * key stays as it is and reads Pick screens. `screens`: describe's connected
+ * screens (undefined until describe arrives, or from an app older than the key).
  */
 export function streamManagerScreensRemembered(settings, screens) {
     if (!Array.isArray(screens) || screens.length === 0)
@@ -72,11 +75,19 @@ export function streamManagerScreensRemembered(settings, screens) {
     for (const [idKey, nameKey] of SCREEN_FIELDS) {
         const id = settings[idKey];
         const name = settings[nameKey];
-        const named = stableName(name) ? screens.filter((screen) => screen.name === name) : [];
-        const found = named.length === 1 ? named[0] : screens.find((screen) => Boolean(id) && screen.id === id);
+        const connected = id ? screens.find((screen) => screen.id === id) : undefined;
+        let found;
+        if (connected) {
+            const learns = connected.name !== name && (!name || !positionalName(connected.name));
+            if (learns)
+                found = connected;
+        }
+        else if (name && !positionalName(name)) {
+            const named = screens.filter((screen) => screen.name === name);
+            if (named.length === 1)
+                found = named[0];
+        }
         if (!found)
-            continue;
-        if (found.id === id && found.name === name)
             continue;
         next = { ...(next ?? settings), [idKey]: found.id, [nameKey]: found.name };
     }
