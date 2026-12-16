@@ -195,8 +195,8 @@ impl CpuSinks {
         PreviewSurfaceBacking::GpuiImage
     }
 
-    /// The GPUI image presenter's counts (what the UI took to paint against
-    /// what was copied to it), when one is the sink: `None` for Linux's
+    /// The GPUI image presenter's counts (what the UI took out of its mailbox
+    /// against what was copied to it), when one is the sink: `None` for Linux's
     /// child surfaces and the texture route.
     pub(crate) fn image_stats(&self) -> Option<crate::gpui_image::ImageStats> {
         #[cfg(target_os = "linux")]

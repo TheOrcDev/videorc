@@ -2987,12 +2987,13 @@ const windowsD3d11MediaStageTimingsSchema = objectSchema(
     encoderMaxInFlight: nonNegativeInteger,
     encoderDroppedInputs: nonNegativeInteger,
     previewPresent: windowsD3d11StageTimingSchema,
-    previewReadback: windowsD3d11StageTimingSchema,
-    previewReadbackSubmit: windowsD3d11StageTimingSchema,
-    previewReadbackMap: windowsD3d11StageTimingSchema,
-    previewReadbackFrames: nonNegativeInteger,
-    previewReadbackStillDrawing: nonNegativeInteger,
-    previewReadbackStagingFull: nonNegativeInteger,
+    // #3113: absent from a backend built before the read-back was timed.
+    previewReadback: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackSubmit: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackMap: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackFrames: optionalSchema(nonNegativeInteger),
+    previewReadbackStillDrawing: optionalSchema(nonNegativeInteger),
+    previewReadbackStagingFull: optionalSchema(nonNegativeInteger),
     setupLoops: nonNegativeInteger,
     slowestLoop: objectSchema(
       {

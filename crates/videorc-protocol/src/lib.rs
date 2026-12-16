@@ -2992,7 +2992,8 @@ pub struct WindowsD3d11MediaStageTimingDiagnostics {
     /// out of the one the GPU finished.
     #[serde(default)]
     pub preview_readback_map: WindowsD3d11StageTimingDiagnostics,
-    /// Frames the read-back handed to the CPU preview ring.
+    /// Read-back maps that finished. Counted before the frame is offered to
+    /// the CPU preview ring, which counts the frames it writes itself.
     #[serde(default)]
     pub preview_readback_frames: u64,
     /// Read-back maps that found the copy still being drawn (it stays

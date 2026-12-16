@@ -763,11 +763,23 @@ mod tests {
         texture
     }
 
-    /// Stands in for the compose's fence signal, which hands a frame's
-    /// commands, its copy among them, to the GPU.
+    /// What ends a compose: a fence signal, as `WindowsD3d11Device::signal`
+    /// makes it. It hands the commands so far, a copy among them, to the
+    /// GPU; nothing here flushes. The compose itself is driven in
+    /// `windows_d3d11_device`'s
+    /// `a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu`.
     fn hand_over(context: &ID3D11DeviceContext) {
-        // SAFETY: the test's own immediate context, on its thread.
-        unsafe { context.Flush() };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_FENCE_FLAG_NONE, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+        };
+        use windows::core::Interface;
+        // SAFETY (each call): the test's own device and immediate context,
+        // on its thread; the fence outlives its signal.
+        let device: ID3D11Device5 = unsafe { context.GetDevice() }.unwrap().cast().unwrap();
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }.unwrap();
+        let context: ID3D11DeviceContext4 = context.cast().unwrap();
+        unsafe { context.Signal(&fence.unwrap(), 1) }.unwrap();
     }
 
     /// The frame held under `lease`, as it is offered to the Preview.

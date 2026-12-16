@@ -253,7 +253,7 @@ pub(crate) struct WindowsD3d11ReadbackStepTimings {
     /// The maps tried (and the row copy out of a finished one), when a copy
     /// was pending.
     pub(crate) map_micros: Option<u64>,
-    /// A finished copy was handed on.
+    /// A copy the GPU finished was mapped; its frame is offered to the ring.
     pub(crate) mapped: bool,
     /// Maps that found their copy still being drawn.
     pub(crate) still_drawing: u32,
@@ -531,6 +531,7 @@ pub(crate) struct WindowsD3d11MediaStageTimings {
     pub(crate) preview_readback_submit: WindowsD3d11StageTiming,
     /// Its non-blocking maps and the row copy out of a finished copy.
     pub(crate) preview_readback_map: WindowsD3d11StageTiming,
+    /// Maps that finished, counted before the ring is offered the frame.
     pub(crate) preview_readback_frames: u64,
     pub(crate) preview_readback_still_drawing: u64,
     pub(crate) preview_readback_staging_full: u64,
