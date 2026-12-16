@@ -225,7 +225,7 @@ export async function planGpuiMacosDownload({ recordPath, dmgPath, releaseId }) 
   return plan
 }
 
-/** The Linux plan: the changelog only. The AppImage's `release.json` stays the owner-waiver path. */
+/** The Linux plan: the changelog only. The AppImage and its `release.json` are `release:publish:gpui:linux-download`. */
 export function planGpuiLinuxChangelog({ releaseId }) {
   const { version } = parseGpuiReleaseId('linux', releaseId)
   return { artifacts: [], dmgFilename: null, manifest: null, platform: 'linux', releaseId, version }
@@ -356,7 +356,7 @@ export function formatGpuiPublishPlan(plan, originsInfo) {
   const lines = [
     plan.platform === 'macos'
       ? `GPUI macOS download ${plan.releaseId} (${plan.dmgFilename})`
-      : `GPUI Linux changelog ${plan.releaseId} (the AppImage's release.json stays the owner-waiver path)`
+      : `GPUI Linux changelog ${plan.releaseId} (the AppImage and its release.json are release:publish:gpui:linux-download)`
   ]
   const origins = originsInfo.origins ?? []
   if (originsInfo.error) lines.push(`origins: none configured here (${originsInfo.error})`)

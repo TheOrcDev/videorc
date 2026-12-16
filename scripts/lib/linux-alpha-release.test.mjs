@@ -124,6 +124,25 @@ describe('Linux alpha release manifest', () => {
     )
   })
 
+  it('accepts stage=release, the published Linux Alpha word, only once accepted', () => {
+    assert.throws(
+      () => buildManifest({ VIDEORC_LINUX_RELEASE_STAGE: 'release' }),
+      (error) =>
+        error instanceof LinuxAlphaReleaseError && error.code === 'public-stage-not-accepted'
+    )
+    const manifest = buildManifest({
+      VIDEORC_LINUX_ACCEPTANCE_RECORD_URL:
+        'https://github.com/TheOrcDev/videorc/blob/0123456789abcdef0123456789abcdef01234567/docs/acceptance/linux-alpha/0.10.0-alpha.1.json',
+      VIDEORC_LINUX_ACCEPTANCE_STATUS: 'waived',
+      VIDEORC_LINUX_RELEASE_STAGE: 'release'
+    })
+    assert.equal(manifest.stage, 'release')
+    assert.throws(
+      () => assertLinuxAlphaReleaseManifest({ ...manifest, stage: 'shipped' }),
+      (error) => error instanceof LinuxAlphaReleaseError && error.code === 'invalid-stage'
+    )
+  })
+
   it('rejects macOS or Windows storage keys and feed names', () => {
     const manifest = buildManifest()
     for (const [override, code] of [
