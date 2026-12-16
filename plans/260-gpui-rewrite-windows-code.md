@@ -69,6 +69,9 @@ You don't need to rebuild these; the new app uses them through the backend.
   HTTP (the "proof surface"). Anything below beats it.
 - **Not on Windows today, so not in scope:** a tray icon (no platform has
   one), Videorc Camera (hidden on Windows until proven).
+  (2026-12-14: macOS gets a menu bar item in
+  [plan 265](265-menu-bar-record.md); a Windows tray icon is its follow-up,
+  hand-written on `Shell_NotifyIconW`.)
 - The dev loop, gates and launcher rules: [docs/windows-dev-loop.md](../docs/windows-dev-loop.md).
 
 ## Phase 0: spikes (on the `spikes/gpui` branch)

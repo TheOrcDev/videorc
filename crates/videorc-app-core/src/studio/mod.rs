@@ -3352,6 +3352,19 @@ impl<B: StudioBackend> Studio<B> {
     /// `requestStopSession`: a recording stops now; a livestream asks (the
     /// confirmation lands in the snapshot) or arms the hotkey.
     pub async fn request_stop(&self, origin: StopOrigin) -> StopOutcome {
+        self.request_stop_of(origin, None).await
+    }
+
+    /// [`Self::request_stop`] for the session `session` names, when the
+    /// caller saw one (the menu bar item's click): a stop that runs only
+    /// after its session ended, and another began, never stops that one
+    /// ([`Self::stop_of`]). `None` stops whatever runs, as the Studio's
+    /// button does.
+    pub async fn request_stop_of(
+        &self,
+        origin: StopOrigin,
+        session: Option<String>,
+    ) -> StopOutcome {
         let talk_show_live = cloud::talk_show_live_session_id(self.cloud_now().status.as_ref());
         let request = {
             let mut inner = self.lock();
@@ -3373,7 +3386,7 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
         self.post(SessionNotices::stop_requested(&request));
         match request {
-            StopRequest::Stop => StopOutcome::Stopped(self.stop().await),
+            StopRequest::Stop => StopOutcome::Stopped(self.stop_of(session).await),
             StopRequest::Armed => StopOutcome::Armed,
             StopRequest::Confirm(confirmation) => StopOutcome::Confirm(confirmation),
         }
@@ -3425,6 +3438,13 @@ impl<B: StudioBackend> Studio<B> {
     /// stop answered (or nothing was running), false when the request
     /// failed.
     pub async fn stop(&self) -> bool {
+        self.stop_of(None).await
+    }
+
+    /// [`Self::stop`], held to `expected`'s session when one is named: once
+    /// the stop has waited for any start in flight, a running session that
+    /// is not `expected` is left alone (the click was for one that ended).
+    pub async fn stop_of(&self, expected: Option<String>) -> bool {
         // A Stop while one is on its way answers with that stop's answer,
         // never a fresh `session.stop` after it failed
         // (`stopSessionInFlightPromiseRef`).
@@ -3465,7 +3485,7 @@ impl<B: StudioBackend> Studio<B> {
             self.platform.next_run();
             let _abandon = AbandonStop(self);
             self.publish();
-            self.stop_once().await
+            self.stop_once(expected).await
         } else {
             true
         };
@@ -3474,9 +3494,23 @@ impl<B: StudioBackend> Studio<B> {
         ok
     }
 
-    async fn stop_once(&self) -> bool {
+    async fn stop_once(&self, expected: Option<String>) -> bool {
         let _after_start = self.start_lock.lock().await;
         let _one_at_a_time = self.stop_lock.lock().await;
+        // Under the start lock every start has answered, so a running
+        // session carries its own id: one that is not `expected` began after
+        // the session this stop was for ended.
+        if let Some(expected) = expected.as_deref() {
+            let mut inner = self.lock();
+            if inner.session.is_active()
+                && inner.session.status().session_id.as_deref() != Some(expected)
+            {
+                inner.session.end_stop();
+                drop(inner);
+                self.publish();
+                return true;
+            }
+        }
         if cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some() {
             {
                 let mut inner = self.lock();
@@ -5090,3 +5124,7 @@ mod tests {
         assert!(cleared.smoke_room_screen_privacy.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "stop_of_tests.rs"]
+mod stop_of_tests;

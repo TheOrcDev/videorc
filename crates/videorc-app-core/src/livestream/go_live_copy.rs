@@ -13,6 +13,9 @@ pub const GO_LIVE: &str = "Go live";
 pub const GO_LIVE_LABEL: &str = "Go Live";
 /// `GO_LIVE_COMMAND`: ⌘K keeps the "…".
 pub const GO_LIVE_COMMAND: &str = "Go live…";
+/// `START_RECORDING_COMMAND`: Record as a command (⌘K's row and the menu bar
+/// item), where the Studio's button reads "Record".
+pub const START_RECORDING_COMMAND: &str = "Start recording";
 /// `goLiveConfirmLabel`'s plural: the Go Live dialog's primary.
 pub fn go_live_on(count: usize) -> String {
     format!("Go live on {count} destinations")

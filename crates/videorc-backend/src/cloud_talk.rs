@@ -2629,9 +2629,42 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
         .await
     }
 
-    pub async fn recording_stop(&self) -> Result<CloudStatus> {
-        self.simple_intent("recording.stop", "Videorc Cloud did not stop the recording")
-            .await
+    /// `recording.stop` for the show `show_id` names, when the caller saw
+    /// one (the menu bar item's queued click, plan 265): the room's show is
+    /// another one now, so nothing is sent and the answer is the status as
+    /// it stands (the caller reads that its show is gone).
+    ///
+    /// The show is read and its control taken under one lock, so the stop
+    /// goes out on the control of the show it was checked against, never a
+    /// show a resume installed in between. A named show with no room open
+    /// (it ended first) is gone too: the status, not an error.
+    pub async fn recording_stop_of(&self, show_id: Option<&str>) -> Result<CloudStatus> {
+        let tx = {
+            let runtime = lock(&self.slot);
+            let current = if runtime.talk_show_open() {
+                runtime.show.as_ref().map(|show| show.record.id.clone())
+            } else {
+                None
+            };
+            match current {
+                None if show_id.is_some() => return Ok(runtime.status()),
+                None => bail!("The room is closed."),
+                Some(current) if !stop_reaches_show(&current, show_id) => {
+                    return Ok(runtime.status());
+                }
+                Some(_) => {}
+            }
+            runtime
+                .control_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Videorc Cloud is not connected right now"))?
+        };
+        self.intent_through(
+            tx,
+            "recording.stop",
+            "Videorc Cloud did not stop the recording",
+        )
+        .await
     }
 
     /// `return.set`: the Program monitor's feed on or off.
@@ -3243,6 +3276,16 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
     async fn simple_intent(&self, kind: &str, failure: &str) -> Result<CloudStatus> {
         self.open_room_show_id()?;
         let tx = self.control_tx().map_err(anyhow::Error::msg)?;
+        self.intent_through(tx, kind, failure).await
+    }
+
+    /// Sends one intent on `tx` and answers the status once it is acked.
+    async fn intent_through(
+        &self,
+        tx: ControlHandle,
+        kind: &str,
+        failure: &str,
+    ) -> Result<CloudStatus> {
         let id = new_intent_id();
         let frame = json!({ "t": "intent", "id": id, "kind": kind });
         tx.intent(frame, id, ACK_TIMEOUT)
@@ -3448,9 +3491,22 @@ fn avatar_observation_visible(
         && ((enabled.0 && applied.0 && running.0) || (enabled.1 && applied.1 && running.1))
 }
 
+/// Whether a recording stop the caller meant for `expected` (none named:
+/// whatever show is open) reaches the open show `current`. Pure.
+fn stop_reaches_show(current: &str, expected: Option<&str>) -> bool {
+    expected.is_none_or(|expected| expected == current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_stop_for_another_show_reaches_nothing() {
+        assert!(stop_reaches_show("show-7", None), "unnamed: the open show");
+        assert!(stop_reaches_show("show-7", Some("show-7")));
+        assert!(!stop_reaches_show("show-7", Some("show-1")));
+    }
 
     fn room_output(
         orientation: crate::streaming::StreamOutputOrientation,

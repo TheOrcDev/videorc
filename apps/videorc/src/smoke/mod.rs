@@ -266,6 +266,26 @@ impl OpenTab {
     }
 }
 
+/// The menu bar item's read-back and click (plan 265), debug builds only:
+/// `status-item-state` (no parameters) and `status-item-activate`
+/// (`{ "title": "Start recording" }`).
+const STATUS_ITEM_COMMANDS: [&str; 2] = ["status-item-activate", "status-item-state"];
+
+/// `status-item-activate`'s one parameter: the entry's words.
+fn status_item_activate_params(params: &serde_json::Map<String, Value>) -> Result<String, String> {
+    if let Some(key) = params.keys().find(|key| key.as_str() != "title") {
+        return Err(format!(
+            "status-item-activate takes only title, not {key:?}."
+        ));
+    }
+    params
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "status-item-activate needs title (an entry's words).".into())
+}
+
 /// `open-tab {tab, waitFor?, subTab?, dialog?}` on the main window. `tab` is
 /// Electron's trigger id (`studio`, `sources`, `layout`, `streaming`, …) or a
 /// page's own id. `waitFor` is a CSS selector on Electron; the GPUI page is
@@ -288,6 +308,7 @@ impl SmokeCommandHandler for ShellCommands {
             || command == "app-menu"
             || command == "app-menu-activate"
             || command == "app-menu-key"
+            || (cfg!(debug_assertions) && STATUS_ITEM_COMMANDS.contains(&command))
             || command == "global-shortcuts-state"
             || command == "global-shortcuts-recorder"
             || command == "deep-link-apple-event"
@@ -677,6 +698,31 @@ impl SmokeCommandHandler for ShellCommands {
                 {
                     let _ = path;
                     return Err("app-menu-activate is only available on macOS.".into());
+                }
+            }
+            if command == "status-item-state" {
+                if !params.is_empty() {
+                    return Err("status-item-state takes no parameters.".into());
+                }
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(crate::platform::macos::status_item::state_json)
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                return Err("status-item-state is only available on macOS.".into());
+            }
+            if command == "status-item-activate" {
+                let title = status_item_activate_params(&params)?;
+                #[cfg(target_os = "macos")]
+                return self
+                    .ui
+                    .run_on_main(move || crate::platform::macos::status_item::activate(&title))
+                    .await?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = title;
+                    return Err("status-item-activate is only available on macOS.".into());
                 }
             }
             if command == "app-menu-key" {
@@ -1342,7 +1388,8 @@ pub fn start(cx: &mut App, start: SmokeStart) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenTab, SmokeDialog, StageGestureAction, room_switch_params, stage_gesture_params,
+        OpenTab, STATUS_ITEM_COMMANDS, SmokeDialog, StageGestureAction, room_switch_params,
+        stage_gesture_params, status_item_activate_params,
     };
     use serde_json::{Map, Value, json};
     use videorc_app_core::first_run::{Goal, Step};
@@ -1410,6 +1457,45 @@ mod tests {
             .unwrap_err()
             .contains("unknown modifier")
         );
+    }
+
+    #[test]
+    fn status_item_activate_takes_one_title() {
+        assert_eq!(
+            status_item_activate_params(&params(json!({ "title": "Start recording" }))),
+            Ok("Start recording".to_string())
+        );
+        assert!(
+            status_item_activate_params(&params(json!({})))
+                .unwrap_err()
+                .contains("needs title")
+        );
+        assert!(
+            status_item_activate_params(&params(json!({ "title": "  " })))
+                .unwrap_err()
+                .contains("needs title")
+        );
+        assert!(
+            status_item_activate_params(&params(json!({ "title": "Quit Videorc", "x": 1 })))
+                .unwrap_err()
+                .contains("\"x\"")
+        );
+    }
+
+    /// Debug-only, and only where the server admits them as window
+    /// commands (`smoke::security`, `smoke::commands`).
+    #[test]
+    fn the_status_item_commands_are_debug_window_commands() {
+        use videorc_app_core::smoke::APP_WINDOW_COMMANDS;
+        use videorc_app_core::smoke::security::is_smoke_command;
+        for name in STATUS_ITEM_COMMANDS {
+            assert_eq!(
+                APP_WINDOW_COMMANDS.contains(&name),
+                cfg!(debug_assertions),
+                "{name}"
+            );
+            assert_eq!(is_smoke_command(name), cfg!(debug_assertions), "{name}");
+        }
     }
 
     #[test]

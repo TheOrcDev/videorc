@@ -41,6 +41,9 @@ pub const GO_LIVE_CHECKING_LABEL: &str = "Checking…";
 pub const OPEN_DESTINATIONS_LABEL: &str = "Open Destinations";
 /// The status bar's mark beside "On air" when the livestream records too.
 pub const ALSO_RECORDS_LABEL: &str = "· Rec";
+/// The session's word while it starts, and the menu bar item's primary
+/// action while Record's own start waits for a session.
+pub const STARTING_LABEL: &str = "Starting…";
 
 /// `STOP_FINALIZE_OVERRUN_ALERT`: the warning under Force stop once a stop
 /// overran its finalize window (B-16).
@@ -97,7 +100,7 @@ pub fn session_status(
     }
     match status.state {
         RecordingState::Idle => ("Ready", StatusTone::Good),
-        RecordingState::Starting => ("Starting…", StatusTone::Neutral),
+        RecordingState::Starting => (STARTING_LABEL, StatusTone::Neutral),
         RecordingState::Recording => ("Recording", StatusTone::Live),
         RecordingState::Streaming => ("On air", StatusTone::Live),
         RecordingState::Stopping => ("Stopping…", StatusTone::Neutral),

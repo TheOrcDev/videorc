@@ -15879,6 +15879,57 @@ mod tests {
         }
     }
 
+    // Plan 265: a stop named for a show that is no longer the room's sends
+    // nothing and answers the status; the room's own show stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_stop_for_another_show_sends_nothing() {
+        let harness = harness(true);
+        managed_room(&harness).await;
+        let web = harness.context.web.clone();
+        harness.context.recording_start().await.unwrap();
+        let status = harness
+            .context
+            .recording_stop_of(Some("sh_other"))
+            .await
+            .unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true]);
+        assert_eq!(
+            status.show.as_ref().map(|show| show.id.as_str()),
+            Some("sh_abc")
+        );
+        harness
+            .context
+            .recording_stop_of(Some("sh_abc"))
+            .await
+            .unwrap();
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
+
+        // The room closed before a named stop arrived: its show is gone, so
+        // the status, not "The room is closed".
+        harness
+            .context
+            .close_room(Some("bearer".to_string()))
+            .await
+            .unwrap();
+        let status = harness
+            .context
+            .recording_stop_of(Some("sh_abc"))
+            .await
+            .unwrap();
+        assert!(status.show.is_none());
+        assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
+        // Unnamed, a closed room is still refused.
+        assert_eq!(
+            harness
+                .context
+                .recording_stop_of(None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The room is closed."
+        );
+    }
+
     // Wire section 2.6: Record is `POST …/recording`, and each refusal
     // reads as the node path's does for the same case (the runner acks
     // `recording.start` with its `problem`).
@@ -15888,7 +15939,7 @@ mod tests {
         managed_room(&harness).await;
         let web = harness.context.web.clone();
         harness.context.recording_start().await.unwrap();
-        harness.context.recording_stop().await.unwrap();
+        harness.context.recording_stop_of(None).await.unwrap();
         assert_eq!(web.managed.lock().unwrap().recordings, vec![true, false]);
 
         let refuse =
@@ -15917,7 +15968,7 @@ mod tests {
         assert_eq!(
             harness
                 .context
-                .recording_stop()
+                .recording_stop_of(None)
                 .await
                 .unwrap_err()
                 .to_string(),

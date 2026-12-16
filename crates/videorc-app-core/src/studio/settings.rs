@@ -480,6 +480,13 @@ impl StudioSettings {
         self.field("studioChat") == Some(&Value::Bool(true))
     }
 
+    /// The menu bar item (macOS): on unless explicitly off
+    /// (`showMenuBarItem !== false`), so a new install and every install
+    /// from before the switch existed shows it.
+    pub fn show_menu_bar_item(&self) -> bool {
+        self.field(SHOW_MENU_BAR_ITEM_KEY) != Some(&Value::Bool(false))
+    }
+
     /// The audio mixer's idle monitor (`audioMixer.monitorWhenIdle`): off
     /// unless explicitly on.
     pub fn monitor_when_idle(&self) -> bool {
@@ -516,6 +523,10 @@ impl StudioSettings {
             .is_some_and(|version| version >= CAMERA_BACKGROUND_MIGRATION_VERSION)
     }
 }
+
+/// The menu bar item's switch in the Studio's settings
+/// ([`StudioSettings::show_menu_bar_item`]).
+pub const SHOW_MENU_BAR_ITEM_KEY: &str = "showMenuBarItem";
 
 /// `CAMERA_BACKGROUND_MIGRATION_VERSION`: the D4 migration's version, stored
 /// once it settles.
@@ -883,6 +894,40 @@ mod tests {
             json!(0.1)
         );
         assert_eq!(looks.camera_look(Some("cam-2")), None);
+    }
+
+    #[test]
+    fn the_menu_bar_item_is_on_unless_explicitly_off() {
+        assert!(
+            StudioSettings::default().show_menu_bar_item(),
+            "a new install shows it"
+        );
+        assert!(
+            StudioSettings::load(None).show_menu_bar_item(),
+            "nothing stored shows it"
+        );
+        assert!(
+            StudioSettings::load(Some(&json!(r#"{"studioChat":true}"#))).show_menu_bar_item(),
+            "settings saved before the switch existed show it"
+        );
+        for (stored, shown) in [
+            (json!(false), false),
+            (json!(true), true),
+            (Value::Null, true),
+            (json!("false"), true),
+            (json!(0), true),
+        ] {
+            let mut settings = StudioSettings::default();
+            settings.set(SHOW_MENU_BAR_ITEM_KEY, stored.clone());
+            assert_eq!(settings.show_menu_bar_item(), shown, "{stored}");
+        }
+        // A write lands in the stored document under its key, and reads back.
+        let mut settings = StudioSettings::default();
+        settings.set(SHOW_MENU_BAR_ITEM_KEY, json!(false));
+        let stored: Value = decode(&settings.stored()).unwrap();
+        assert_eq!(stored["showMenuBarItem"], json!(false));
+        let reloaded = StudioSettings::load(Some(&settings.stored()));
+        assert!(!reloaded.show_menu_bar_item());
     }
 
     #[test]
