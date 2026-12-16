@@ -47,6 +47,52 @@ export function ringLightKeyLit(state) {
 export function ringLightKeyIntent() {
     return { kind: 'ringLightToggle' };
 }
+const SCREEN_FIELDS = [
+    ['presentingScreen', 'presentingScreenName'],
+    ['monitorScreen', 'monitorScreenName']
+];
+/** Labels Videorc numbers by the screens' order, which can change after a
+ * re-plug or a new main display: a screen with no name ("Screen 2"), and
+ * twin monitors of one model and size ("DELL U2723QE 2 (2560 × 1440)").
+ * The key never moves by them. */
+function positionalName(name) {
+    return /^Screen \d+$/.test(name) || / \d+ \([\d.]+ × [\d.]+\)$/.test(name);
+}
+/**
+ * The key's settings with its screens found again by name, or null when
+ * nothing changes. For each picked screen: while its saved id is connected,
+ * the id stays and the key learns that screen's current name (a numbered
+ * label only when none is saved). When the id is gone (macOS gives a
+ * re-plugged monitor a new id), exactly one connected screen with the saved
+ * name gets the key, unless that name is numbered by order. Otherwise the
+ * key stays as it is and reads Pick screens. `screens`: describe's connected
+ * screens (undefined until describe arrives, or from an app older than the key).
+ */
+export function streamManagerScreensRemembered(settings, screens) {
+    if (!Array.isArray(screens) || screens.length === 0)
+        return null;
+    let next = null;
+    for (const [idKey, nameKey] of SCREEN_FIELDS) {
+        const id = settings[idKey];
+        const name = settings[nameKey];
+        const connected = id ? screens.find((screen) => screen.id === id) : undefined;
+        let found;
+        if (connected) {
+            const learns = connected.name !== name && (!name || !positionalName(connected.name));
+            if (learns)
+                found = connected;
+        }
+        else if (name && !positionalName(name)) {
+            const named = screens.filter((screen) => screen.name === name);
+            if (named.length === 1)
+                found = named[0];
+        }
+        if (!found)
+            continue;
+        next = { ...(next ?? settings), [idKey]: found.id, [nameKey]: found.name };
+    }
+    return next;
+}
 function shownOn(state, screenId) {
     const place = state?.streamManager;
     return Boolean(screenId && state?.windows?.comments && place?.visible && place.screenId === screenId);
