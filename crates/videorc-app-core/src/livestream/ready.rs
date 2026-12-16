@@ -479,6 +479,7 @@ mod tests {
             targets: &targets,
             default_preset: "tutorial-1080p30",
             default_bitrate_kbps: 6000,
+            portrait: false,
         };
         let plan = super::super::plan::resolve(&recording, &streaming, true, false, false);
         let view = ready_view(&ReadyInput {

@@ -62,6 +62,20 @@ pub struct Streaming<'a> {
     pub targets: &'a [Target],
     pub default_preset: &'a str,
     pub default_bitrate_kbps: u32,
+    /// W284: the session's one canvas is portrait (a 9:16 Studio, no
+    /// vertical leg beside it). Every stream leg draws that canvas, so every
+    /// preset is taken upright, as the backend's `primary_canvas_is_portrait`.
+    pub portrait: bool,
+}
+
+/// The preset upright when the canvas is portrait (W284). The preset keeps
+/// its name: a preset names size, rate and bitrate in either orientation.
+fn oriented(video: Video, streaming: &Streaming<'_>) -> Video {
+    if streaming.portrait {
+        video.vertical()
+    } else {
+        video
+    }
 }
 
 fn is_youtube_provider_preset(preset: &str) -> bool {
@@ -96,7 +110,7 @@ pub fn stream_output_video(fallback: &Video, streaming: &Streaming<'_>) -> Video
     }
     let mut preset = Video::preset(streaming.default_preset).unwrap_or_else(|| fallback.clone());
     preset.bitrate_kbps = streaming.default_bitrate_kbps;
-    exact(preset)
+    oriented(exact(preset), streaming)
 }
 
 /// `streamOutputVideoForTarget`.
@@ -121,17 +135,25 @@ pub fn video_for_target(fallback: &Video, streaming: &Streaming<'_>, target: &Ta
             } else {
                 preset.bitrate_kbps
             });
-    exact(preset)
+    oriented(exact(preset), streaming)
 }
 
-/// `providerSafeSharedProfile`.
+/// `providerSafeSharedProfile`. The safe twin keeps the picture's
+/// orientation (W284: an upright leg stays upright).
 fn provider_safe_shared(video: &Video) -> Video {
+    let keep_orientation = |safe: Video| {
+        if video.height > video.width {
+            safe.vertical()
+        } else {
+            safe
+        }
+    };
     match video.preset.as_str() {
         "stream-youtube-1080p30" | "stream-youtube-4k30" => {
-            Video::preset("stream-safe-1080p30").expect("a preset")
+            keep_orientation(Video::preset("stream-safe-1080p30").expect("a preset"))
         }
         "stream-youtube-1080p60" | "stream-1080p60" => {
-            Video::preset("stream-safe-1080p60").expect("a preset")
+            keep_orientation(Video::preset("stream-safe-1080p60").expect("a preset"))
         }
         _ if video.bitrate_kbps > 6000 => Video {
             preset: "custom".into(),
@@ -151,8 +173,9 @@ fn canonical_preset(video: &Video) -> String {
         "stream-youtube-1080p60",
         "stream-youtube-4k30",
     ] {
+        // Either orientation names the preset (W284).
         if let Some(preset) = Video::preset(name)
-            && preset.same_profile(video)
+            && (preset.same_profile(video) || preset.vertical().same_profile(video))
         {
             return name.to_string();
         }
@@ -386,8 +409,14 @@ pub(crate) fn streaming_of<'a>(
     targets: &'a [Target],
 ) -> Streaming<'a> {
     let streaming = &capture["streaming"];
+    let vertical_studio = crate::studio::capture_config::layout_preset_is_vertical(
+        capture["layout"]["layoutPreset"].as_str().unwrap_or(""),
+    );
+    let canvas = recording_video(capture);
     Streaming {
         enabled: streaming["enabled"].as_bool().unwrap_or(false),
+        portrait: vertical_studio
+            || (canvas.height > canvas.width && !simulcast_armed(capture, targets, true)),
         targets,
         default_preset: streaming["defaultOutputPreset"]
             .as_str()
@@ -430,23 +459,27 @@ pub fn go_live_plan(capture: &serde_json::Value, recording: &Video, separate_rol
 
 /// `streamVideoProfileValidationReason(...) === null`.
 pub fn stream_safe(video: &Video, platform: Option<&str>) -> bool {
+    // Sizes are read orientation-free (W284): a 9:16 Studio streams its
+    // presets upright, and 1080x1920 is the same 1080p.
+    let long_side = video.width.max(video.height);
+    let short_side = video.width.min(video.height);
     if video.preset != "custom" {
         match Video::preset(&video.preset) {
-            Some(named) if named.same_profile(video) => {}
+            Some(named) if named.same_profile(video) || named.vertical().same_profile(video) => {}
             _ => return false,
         }
     }
     if platform.is_some_and(|p| p != "youtube") && is_youtube_provider_preset(&video.preset) {
         return false;
     }
-    if video.width >= 3840 || video.height >= 2160 {
+    if long_side >= 3840 || short_side >= 2160 {
         return video.preset == "stream-youtube-4k30"
-            && video.width == 3840
-            && video.height == 2160
+            && long_side == 3840
+            && short_side == 2160
             && video.fps == 30
             && video.bitrate_kbps == 30000;
     }
-    if video.width > 1920 || video.height > 1080 {
+    if long_side > 1920 || short_side > 1080 {
         return false;
     }
     !(video.bitrate_kbps > 6000
@@ -626,6 +659,64 @@ mod tests {
             &Video::preset("stream-youtube-1080p30").unwrap(),
             Some("twitch")
         ));
+    }
+
+    /// W284: a 9:16 Studio has one portrait canvas, so every destination
+    /// (the vertical one and a horizontal one) streams it upright, at the
+    /// same named preset, and the plan still reads as stream-safe.
+    #[test]
+    fn a_nine_sixteen_studio_streams_every_destination_upright() {
+        let capture = json!({
+            "recordEnabled": true,
+            "streamEnabled": true,
+            "video": { "preset": "custom", "width": 1080, "height": 1920, "fps": 30, "bitrateKbps": 6000 },
+            "layout": { "layoutPreset": "vertical-camera-only" },
+            "streaming": {
+                "enabled": true,
+                "defaultOutputPreset": "stream-youtube-1080p30",
+                "defaultBitrateKbps": 10000,
+                "enabledTargetIds": ["youtube-vertical", "x"],
+                "targets": [
+                    { "id": "youtube-vertical", "platform": "youtube", "label": "YouTube Vertical", "enabled": true,
+                      "authMode": "manual-rtmp", "serverUrl": "rtmp://a.rtmp.youtube.com/live2",
+                      "streamKeyPresent": true, "outputOrientation": "vertical" },
+                    { "id": "x", "platform": "x", "label": "X", "enabled": true,
+                      "authMode": "manual-rtmp", "serverUrl": "rtmps://va.pscp.tv:443/x",
+                      "streamKeyPresent": true },
+                ],
+            },
+        });
+        let targets = super::super::targets::targets(&capture);
+        assert!(streaming_of(&capture, &targets).portrait);
+        let recording = recording_video(&capture);
+        let plan = go_live_plan(&capture, &recording, true);
+        assert!(!plan.targets.is_empty());
+        for (id, _, _, video) in &plan.targets {
+            assert_eq!((video.width, video.height), (1080, 1920), "{id}");
+            let platform = targets.iter().find(|t| t.id == *id).map(|t| t.platform.as_str());
+            assert!(stream_safe(video, platform), "{id}: {video:?}");
+        }
+        assert_eq!(
+            (plan.stream_video.width, plan.stream_video.height),
+            (1080, 1920)
+        );
+        // The upright safe twin keeps its preset name.
+        let upright_youtube = Video::preset("stream-youtube-1080p30").unwrap().vertical();
+        assert_eq!(provider_safe_shared(&upright_youtube).height, 1920);
+        assert_eq!(
+            canonical_preset(&Video::preset("stream-safe-1080p30").unwrap().vertical()),
+            "stream-safe-1080p30"
+        );
+
+        // A 16:9 Studio keeps landscape presets.
+        let mut landscape = capture.clone();
+        landscape["layout"]["layoutPreset"] = json!("screen-camera");
+        landscape["video"] = json!({ "preset": "tutorial-1080p30", "width": 1920, "height": 1080, "fps": 30, "bitrateKbps": 6000 });
+        landscape["streaming"]["targets"][0]["outputOrientation"] = json!("horizontal");
+        let landscape_targets = super::super::targets::targets(&landscape);
+        assert!(!streaming_of(&landscape, &landscape_targets).portrait);
+        let plan = go_live_plan(&landscape, &recording_video(&landscape), true);
+        assert!(plan.targets.iter().all(|(.., v)| v.width > v.height));
     }
 
     fn one_destination(fps: u32, captions: bool, record: bool) -> serde_json::Value {
