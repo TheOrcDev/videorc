@@ -415,6 +415,10 @@ pub fn stream_video_profile_validation_reason(
     video: &VideoSettings,
     youtube: Option<bool>,
 ) -> Option<String> {
+    // Sizes are read orientation-free (W284): a 9:16 Studio streams every
+    // preset upright, so 1080x1920 is the same Stream Safe 1080p30.
+    let long_side = video.width.max(video.height);
+    let short_side = video.width.min(video.height);
     let preset = preset_name(video);
     let named = VIDEO_PRESETS
         .iter()
@@ -422,8 +426,8 @@ pub fn stream_video_profile_validation_reason(
         .copied();
     if preset != "custom" {
         let exact = named.is_some_and(|(_, width, height, fps, bitrate)| {
-            width == video.width
-                && height == video.height
+            width.max(height) == long_side
+                && width.min(height) == short_side
                 && fps == video.fps
                 && bitrate == video.bitrate_kbps
         });
@@ -446,16 +450,16 @@ pub fn stream_video_profile_validation_reason(
             "{preset} is available only for YouTube destinations."
         ));
     }
-    if video.width >= 3840 || video.height >= 2160 {
+    if long_side >= 3840 || short_side >= 2160 {
         let exact_4k = preset == "stream-youtube-4k30"
-            && video.width == 3840
-            && video.height == 2160
+            && long_side == 3840
+            && short_side == 2160
             && video.fps == 30
             && video.bitrate_kbps == 30_000;
         return (!exact_4k)
             .then(|| "True 4K streaming requires the exact YouTube 4K30 profile.".to_string());
     }
-    if video.width > 1920 || video.height > 1080 {
+    if long_side > 1920 || short_side > 1080 {
         return Some(
             "Livestream output above 1080p requires the exact YouTube 4K30 profile.".to_string(),
         );
@@ -473,8 +477,8 @@ pub fn stream_video_profile_validation_reason(
 }
 
 /// `videoProfileEntitlementGate`: the feature is on, and the profile fits
-/// the shared ceiling (recording in either orientation, streaming on its own
-/// axes) and, for a stream, is a profile Videorc streams. Over the ceiling
+/// the shared ceiling (in either orientation: a 9:16 Studio streams upright,
+/// W284) and, for a stream, is a profile Videorc streams. Over the ceiling
 /// is a pipeline limit with the fix offered, never Premium.
 pub fn video_profile_entitlement_gate(
     snapshot: Option<&EntitlementsSnapshot>,
@@ -509,13 +513,8 @@ pub fn video_profile_entitlement_gate(
             )
         }
     };
-    let over_size = match kind {
-        ProfileKind::Recording => {
-            video.width.max(video.height) > max_width.max(max_height)
-                || video.width.min(video.height) > max_width.min(max_height)
-        }
-        ProfileKind::Streaming => video.width > max_width || video.height > max_height,
-    };
+    let over_size = video.width.max(video.height) > max_width.max(max_height)
+        || video.width.min(video.height) > max_width.min(max_height);
     let over_limit = over_size
         || video.fps > max_fps
         || max_bitrate.is_some_and(|limit| video.bitrate_kbps > limit);
@@ -1135,29 +1134,69 @@ mod tests {
         }
     }
 
+    /// W284: a 9:16 Studio streams upright, so the streaming ceiling reads
+    /// in either orientation, like recording's. A 1080p ceiling still refuses
+    /// what is above 1080p either way.
     #[test]
-    fn streaming_ceilings_keep_their_width_and_height_axes() {
+    fn streaming_ceilings_read_in_either_orientation() {
         let mut narrow = default_basic_entitlements();
         narrow.limits.streaming.max_width = 1920;
         narrow.limits.streaming.max_height = 1080;
-        assert!(
-            video_profile_entitlement_gate(
+        for (width, height) in [(1920, 1080), (1080, 1920)] {
+            let gate = video_profile_entitlement_gate(
                 Some(&narrow),
                 ProfileKind::Streaming,
-                &video("custom", 1920, 1080, 30, 6_000)
-            )
-            .allowed()
-        );
-        let portrait = video_profile_entitlement_gate(
+                &video("custom", width, height, 30, 6_000),
+            );
+            assert!(gate.allowed(), "{width}x{height}: {gate:?}");
+        }
+        let over = video_profile_entitlement_gate(
             Some(&narrow),
             ProfileKind::Streaming,
-            &video("custom", 1080, 1920, 30, 6_000),
+            &video("custom", 1440, 2560, 30, 6_000),
         );
         assert!(
-            portrait
-                .reason()
+            over.reason()
                 .is_some_and(|reason| reason.contains("exceeds the streaming limit")),
-            "{portrait:?}"
+            "{over:?}"
+        );
+    }
+
+    /// W284: every upright stream preset a 9:16 Studio sends passes the
+    /// streaming gate on the free and the paid caps, and upright 4K30 is
+    /// accepted where landscape 4K30 is.
+    #[test]
+    fn a_nine_sixteen_studio_passes_the_streaming_gate() {
+        let free = default_basic_entitlements();
+        let mut paid = default_basic_entitlements();
+        paid.limits.streaming = STREAMING_LIMITS;
+        for snapshot in [None, Some(&free), Some(&paid)] {
+            for upright in [
+                video("stream-safe-1080p30", 1080, 1920, 30, 6_000),
+                video("stream-safe-1080p60", 1080, 1920, 60, 6_000),
+                video("stream-youtube-1080p30", 1080, 1920, 30, 10_000),
+                video("tutorial-720p30", 720, 1280, 30, 4_000),
+                video("custom", 1080, 1920, 30, 6_000),
+            ] {
+                let gate =
+                    video_profile_entitlement_gate(snapshot, ProfileKind::Streaming, &upright);
+                assert!(gate.allowed(), "{upright:?}: {gate:?}");
+            }
+        }
+        for (width, height) in [(3840, 2160), (2160, 3840)] {
+            assert_eq!(
+                stream_video_profile_validation_reason(
+                    &video("stream-youtube-4k30", width, height, 30, 30_000),
+                    Some(true)
+                ),
+                None,
+                "{width}x{height}"
+            );
+        }
+        assert!(
+            stream_video_profile_validation_reason(&video("custom", 1440, 2560, 30, 6_000), None)
+                .is_some_and(|reason| reason.contains("above 1080p")),
+            "portrait 1440p is above 1080p, not 4K"
         );
     }
 

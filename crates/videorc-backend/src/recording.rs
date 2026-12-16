@@ -26889,9 +26889,16 @@ fn validate_session_entitlements(
                 destination_count
             );
         }
+        // Either orientation (W284): a 9:16 Studio streams upright, so the
+        // ceiling's long and short sides bound the leg's long and short sides.
+        let limits = &snapshot.limits.streaming;
+        let (max_long, max_short) = (
+            limits.max_width.max(limits.max_height),
+            limits.max_width.min(limits.max_height),
+        );
         for stream_video in resolved_enabled_stream_output_videos(params)? {
-            if stream_video.width > snapshot.limits.streaming.max_width
-                || stream_video.height > snapshot.limits.streaming.max_height
+            if stream_video.width.max(stream_video.height) > max_long
+                || stream_video.width.min(stream_video.height) > max_short
                 || stream_video.fps > snapshot.limits.streaming.max_fps
                 || stream_video.bitrate_kbps > snapshot.limits.streaming.max_bitrate_kbps
             {
@@ -28375,7 +28382,9 @@ fn resolve_stream_output_video(params: &StartSessionParams) -> Result<VideoSetti
 }
 
 fn is_true_4k_stream_output(video: &VideoSettings) -> bool {
-    video.width >= 3840 || video.height >= 2160
+    // Orientation-symmetric (W284): an upright 2160x3840 is 4K, a portrait
+    // 1440x2560 is not.
+    video.width.max(video.height) >= 3840 || video.width.min(video.height) >= 2160
 }
 
 fn validate_true_4k_stream_profile(
@@ -28416,10 +28425,7 @@ fn validate_true_4k_stream_profile(
                 bail!("True 4K streaming requires the YouTube 4K30 stream profile.");
             }
             require_video_profile(&target_video, 3840, 2160, 30, 30_000)?;
-        } else if target_video.width > 1920
-            || target_video.height > 1080
-            || target_video.bitrate_kbps > 6000
-        {
+        } else if above_1080p(&target_video) || target_video.bitrate_kbps > 6000 {
             bail!(
                 "Mixed 4K streaming requires non-YouTube destinations to use stream-safe 1080p output."
             );
@@ -55817,7 +55823,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         );
         assert!(portrait(&plan.stream_video), "{}", size(&plan.stream_video));
         assert!(
-            aux.as_ref().is_none_or(|leg| leg.height > leg.width),
+            aux.as_ref().is_some_and(|leg| leg.height > leg.width),
             "the Mac stream leg redraws the portrait scene into 16:9"
         );
         assert!(direct.iter().all(|s| s == "1080x1920"), "{direct:?}");
@@ -55828,6 +55834,41 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert_eq!(normalized, Ok(()));
         assert_eq!(stream_only_validated, Ok(()));
         assert!(portrait(&stream_only.output.video));
+    }
+
+    /// W284 (review 6374274103): a 9:16 Studio recording at another bitrate
+    /// gets an upright companion stream leg; the plan's streaming ceiling,
+    /// the 4K test and the 4K profile read in either orientation.
+    #[test]
+    fn w284_upright_companion_leg_entitlements_and_4k_read_either_way() {
+        use crate::streaming::StreamOutputOrientation as Orientation;
+        let mut params = base_params(true, true);
+        params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        params.output.video = VideoSettings {
+            bitrate_kbps: 9000,
+            ..portrait_1080()
+        };
+        params.streaming = Some(streaming_with_orientations(&[Orientation::Vertical]));
+        let leg = recording_compositor_stream_output(
+            &params,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+        )
+        .unwrap()
+        .expect("a companion stream leg beside the 9000 kbps recording");
+        assert_eq!((leg.width, leg.height), (1080, 1920));
+        validate_session_entitlements(&params, &entitlements::basic_entitlements()).unwrap();
+
+        let mut youtube_4k = video_preset_defaults(VideoPreset::StreamYoutube4k30);
+        assert!(is_true_4k_stream_output(&youtube_4k));
+        validate_stream_profile_for_provider(StreamPlatform::Youtube, &youtube_4k).unwrap();
+        youtube_4k = upright_video(youtube_4k);
+        assert_eq!((youtube_4k.width, youtube_4k.height), (2160, 3840));
+        assert!(is_true_4k_stream_output(&youtube_4k));
+        validate_stream_profile_for_provider(StreamPlatform::Youtube, &youtube_4k).unwrap();
+        let portrait_1440 = upright_video(video_preset_defaults(VideoPreset::Tutorial1440p30));
+        assert!(!is_true_4k_stream_output(&portrait_1440));
+        assert!(above_1080p(&portrait_1440));
+        assert!(!above_1080p(&portrait_1080()));
     }
 
     fn portrait_1080() -> VideoSettings {
