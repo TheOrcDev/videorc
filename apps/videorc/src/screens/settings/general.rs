@@ -83,6 +83,7 @@ impl SettingsScreen {
             chat: &self.chat,
             usage: &self.usage,
             srt_input: snapshot.srt_input.state.as_ref(),
+            show_menu_bar_item: settings.show_menu_bar_item(),
             // `firstRunReplayLocked`: a recording or livestream, never the
             // Clips ring alone (#2478). Clips is on by default, so with the
             // phase alone both buttons were off at every launch.
@@ -128,18 +129,30 @@ impl SettingsScreen {
         } else {
             scene_row
         };
+        let mut appearance_rows = GroupedList::new()
+            .item(
+                SettingsRow::new("theme-row", c::THEME)
+                    .description(static_text(model.theme_description))
+                    .child(theme),
+            )
+            .row(scene_row);
+        // Show Videorc in the menu bar (plan 265): macOS only so far.
+        if let Some(shown) = model.menu_bar_item {
+            appearance_rows = appearance_rows.item(
+                SettingsRow::new("menu-bar-item-row", c::MENU_BAR_ITEM)
+                    .description(static_text(c::MENU_BAR_ITEM_DESCRIPTION))
+                    .child(self.studio_switch(
+                        videorc_app_core::desktop::status_item::SHOW_MENU_BAR_ITEM_KEY,
+                        c::MENU_BAR_ITEM,
+                        shown,
+                        cx,
+                    )),
+            );
+        }
         let appearance = PanelSection::new(c::APPEARANCE)
             .title(c::APPEARANCE)
             .description(static_text(c::APPEARANCE_DESCRIPTION))
-            .child(
-                GroupedList::new()
-                    .item(
-                        SettingsRow::new("theme-row", c::THEME)
-                            .description(static_text(model.theme_description))
-                            .child(theme),
-                    )
-                    .row(scene_row),
-            );
+            .child(appearance_rows);
         let entity = cx.entity();
         let emotes = Switch::new("seven-tv")
             .accessibility_label(c::SEVEN_TV)

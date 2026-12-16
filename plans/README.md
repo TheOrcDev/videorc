@@ -15,6 +15,17 @@
   door. C1 (draft PR, code freeze until 0.39): the library on the camera,
   import re-registration, "Use as camera background" and an "On camera"
   badge in Images. C2 Remove/Replace warnings, C3 a recording proof.
+- 2026-12-14: [Plan 265](265-menu-bar-record.md), the owner's ask: start
+  and stop a recording from the macOS menu bar. IN PROGRESS 2026-12-14,
+  five slices, D1-D9 taken with the recommended defaults:
+  - macOS first, an `NSStatusItem` in the GPUI app; its click opens a menu
+    (the status bar's words, the Studio's own Record or Stop action, Open
+    Videorc, Quit Videorc), never a recording.
+  - `StopOrigin::MenuBar` asks before ending a livestream; SF Symbols, red
+    only while recording or on air; "Show Videorc in the menu bar" in
+    Settings → General, on by default.
+  - Windows (`Shell_NotifyIconW`) and Linux (StatusNotifierItem over zbus)
+    are follow-ups, with no `tray-icon` crate.
 - 2026-12-14: [Plan 263](263-screen-edge-light-ring.md), the owner's ask:
   a "light ring", a frame of light along the edges of a chosen monitor to
   light the streamer's face. DECIDED 2026-12-14 (Q1-Q9), not started: Ring

@@ -565,6 +565,8 @@ pub enum RecordOrigin {
     Keyboard(KeyboardButton),
     /// The Record button, tapped on a touch screen.
     Touch { at: (f32, f32) },
+    /// The menu bar item's Start recording (`app::status_item`, plan 265).
+    MenuBar,
 }
 
 impl RecordOrigin {
@@ -589,6 +591,7 @@ impl fmt::Display for RecordOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Space => write!(f, "Space on the Studio page"),
+            Self::MenuBar => write!(f, "the menu bar"),
             Self::Pointer {
                 down,
                 up,
@@ -826,5 +829,6 @@ mod tests {
             "the Record button: Enter key"
         );
         assert_eq!(RecordOrigin::Space.to_string(), "Space on the Studio page");
+        assert_eq!(RecordOrigin::MenuBar.to_string(), "the menu bar");
     }
 }

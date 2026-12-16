@@ -14,7 +14,7 @@ use std::sync::Arc;
 use videorc_app_core::buddy::copy::{AVATAR_TABS, TABS as SIDEKICK_TABS};
 use videorc_app_core::desktop::capture_protection::{self, HideMethod};
 use videorc_app_core::livestream::copy as livestream_copy;
-use videorc_app_core::livestream::go_live_copy::GO_LIVE_COMMAND;
+use videorc_app_core::livestream::go_live_copy::{GO_LIVE_COMMAND, START_RECORDING_COMMAND};
 use videorc_app_core::protocol::{SoundboardState, VirtualCameraStatus};
 use videorc_app_core::settings_page::agents::copy as agents_copy;
 use videorc_app_core::shortcuts::shortcut_accelerator;
@@ -797,7 +797,7 @@ impl CommandPalette {
             Row::new(
                 "record",
                 "Session",
-                "Start recording",
+                START_RECORDING_COMMAND,
                 Command::Record,
                 view.record_enabled,
             )

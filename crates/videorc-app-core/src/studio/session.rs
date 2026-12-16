@@ -296,6 +296,11 @@ pub enum StopOrigin {
     Quit,
     /// The main window is closing while on air (⌘W).
     CloseWindow,
+    /// The menu bar item's Stop recording or End livestream. While on air it
+    /// asks first, as an in-app stop does: the app brings the main window
+    /// forward so the question is seen (never the hotkey's arm, never a
+    /// silent end).
+    MenuBar,
 }
 
 /// What the app does once the livestream ended for a quit or close question.
@@ -384,9 +389,9 @@ pub enum StopDecision {
 }
 
 /// `stopDecision`: a recording that is not live stops at once from every
-/// origin; while live, an in-app stop and the app leaving ask first, a
-/// global hotkey arms and stops on a second press within the window, and
-/// Stream Deck and phone intents stop at once.
+/// origin; while live, an in-app stop, the menu bar item and the app leaving
+/// ask first, a global hotkey arms and stops on a second press within the
+/// window, and Stream Deck and phone intents stop at once.
 pub fn stop_decision(
     origin: StopOrigin,
     live: bool,
@@ -1817,6 +1822,7 @@ mod tests {
             StopOrigin::FailureBanner,
             StopOrigin::Quit,
             StopOrigin::CloseWindow,
+            StopOrigin::MenuBar,
         ] {
             assert_eq!(stop_decision(origin, false, None, now), StopDecision::Stop);
         }
@@ -1857,6 +1863,37 @@ mod tests {
         assert_eq!(
             end_livestream_confirm_label(StopOrigin::CloseWindow),
             "End livestream and close"
+        );
+    }
+
+    /// The menu bar item stops a recording at once, and while on air always
+    /// asks: never a silent end, never the hotkey's arm (even right after a
+    /// hotkey press armed one).
+    #[test]
+    fn the_menu_bar_stops_a_recording_and_asks_before_ending_a_livestream() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(500);
+        for (live, armed_at, expected) in [
+            (false, None, StopDecision::Stop),
+            (false, Some(now), StopDecision::Stop),
+            (true, None, StopDecision::Confirm),
+            (true, Some(now), StopDecision::Confirm),
+        ] {
+            assert_eq!(
+                stop_decision(StopOrigin::MenuBar, live, armed_at, later),
+                expected,
+                "live={live} armed={}",
+                armed_at.is_some()
+            );
+        }
+        assert_eq!(exit_for_stop_origin(StopOrigin::MenuBar), None);
+        assert_eq!(
+            end_livestream_title(StopOrigin::MenuBar),
+            END_LIVESTREAM_TITLE
+        );
+        assert_eq!(
+            end_livestream_confirm_label(StopOrigin::MenuBar),
+            END_LIVESTREAM_LABEL
         );
     }
 

@@ -105,7 +105,11 @@ objc2 = { version = "0.6.4" }
 objc2-foundation = "0.3.2"
 # Ring light (plan 263 R2): the native panel's clear background (`NSColor`)
 # and the typed screen-parameters notification (`NSApplication`).
-objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
+# The menu bar item (`platform/macos/status_item.rs`, plan 265):
+# NSStatusBar/NSStatusItem, its NSMenu, and an SF Symbol NSImage tinted with
+# NSColor. All are in the crate's default features too; listed so the item
+# survives a later `default-features = false`.
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSImage"] }
 # Ring light: its bands are `CAGradientLayer`s.
 objc2-quartz-core = { version = "0.3.2", features = ["CAGradientLayer", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-metal"] }
 # Ring light: the gradient colours are `CGColor`s, bridged to the layer's
