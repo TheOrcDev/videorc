@@ -12,7 +12,7 @@ describe('buildDiscordReleaseMessage', () => {
       title: 'A calmer permission grant, a steadier preview',
       highlights: ['Grant no longer errors', 'Preview no longer stretches']
     })
-    assert.match(message, /🚀 \*\*Videorc 0\.9\.17 — A calmer permission grant/)
+    assert.match(message, /🚀 \*\*Videorc 0\.9\.17: A calmer permission grant/)
     assert.ok(!message.includes('beta'))
     assert.match(message, /• Grant no longer errors/)
     assert.match(message, /• Preview no longer stretches/)
@@ -31,7 +31,7 @@ describe('buildDiscordReleaseMessage', () => {
 
     assert.match(
       message,
-      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Windows — The first Windows test build\*\*/
+      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Windows: The first Windows test build\*\*/
     )
     assert.match(
       message,
@@ -66,7 +66,7 @@ describe('buildDiscordReleaseMessage', () => {
 
     assert.match(
       message,
-      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Linux — The first Linux test build\*\*/
+      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Linux: The first Linux test build\*\*/
     )
     assert.match(message, /Download the Linux Alpha: https:\/\/www\.videorc\.com\/download/)
     assert.doesNotMatch(message, /download\/windows/)
