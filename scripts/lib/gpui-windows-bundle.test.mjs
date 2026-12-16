@@ -112,10 +112,17 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   ]) {
     assert.ok(to[folder]?.required, folder)
   }
-  assert.equal(to['resources/ffmpeg']?.required, false)
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffmpeg.exe'))
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffprobe.exe'))
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffmpeg-capture.exe'))
+  // Gaps B6: no package without FFmpeg (no recording without it).
+  assert.equal(to['resources/ffmpeg']?.required, true)
+  assert.deepEqual(to['resources/ffmpeg'].requiredFiles, [
+    'bin/ffmpeg.exe',
+    'bin/ffprobe.exe',
+    'bin/ffmpeg-capture.exe',
+    'LICENSE.txt'
+  ])
+  for (const file of to['resources/ffmpeg'].requiredFiles) {
+    assert.ok(to['resources/ffmpeg'].files.includes(file), file)
+  }
 
   for (const copy of bundleCopies({
     root,
@@ -124,7 +131,8 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
     werHelper: path.join(binaries, WER_HELPER),
     ffmpeg: '/nowhere'
   })) {
-    if (copy.required && path.dirname(copy.from) !== binaries) {
+    // FFmpeg comes from the build (fetch-ffmpeg-windows, the capture worker).
+    if (copy.required && path.dirname(copy.from) !== binaries && copy.from !== '/nowhere') {
       assert.ok(fs.existsSync(copy.from), copy.from)
     }
   }
