@@ -4693,13 +4693,7 @@ mod runtime {
                         &texture_pool,
                         &mut media_runtime,
                     );
-                    read_back_preview_frame(
-                        generation,
-                        &frame,
-                        &device,
-                        &texture_pool,
-                        &mut media_runtime,
-                    );
+                    read_back_preview_frame(generation, &frame, &device, &mut media_runtime);
                     // Generation 0 is a frame composed for the hand-over
                     // or the read-back alone (no presenter configured).
                     if frame.preview_generation != 0 {
@@ -4832,51 +4826,54 @@ mod runtime {
         }
     }
 
-    /// Plan 260 D17/R2: reads the frame back for the CPU preview ring while
-    /// one wants it (`preview_cpu_readback.rs`); never waits on the GPU. A
+    /// Plan 260 D17/R2: copies a composed Preview frame for the CPU preview
+    /// ring while one wants it (`preview_cpu_readback.rs`). Runs within the
+    /// frame's compose, ahead of its fence signal: the hand-over to the GPU
+    /// the compose makes anyway carries the copy, which has no flush of its
+    /// own (#3113: on a GPU with a full queue that flush held the media
+    /// thread, and with it the frames being recorded, 50 to 60 ms at p95).
+    /// `read_back_preview_frame` maps the copy once the frame is offered. A
     /// failure drops the staging textures (logged once per generation) and
-    /// the next frame tries again; the presenter and the session carry on.
-    fn read_back_preview_frame(
-        generation: u64,
-        frame: &WindowsD3d11QueuedPreviewFrame,
+    /// the next frame tries again; the compose and the session carry on.
+    fn copy_preview_frame_for_read_back(
+        lease: WindowsD3d11TextureLeaseId,
+        program: (u32, u32),
+        producer: WindowsD3d11ProducerTextureLease,
         device: &WindowsD3d11Device,
         texture_pool: &WindowsD3d11TexturePoolOwner,
         media_runtime: &mut WindowsD3d11MediaRuntimeState,
     ) {
-        use crate::windows_d3d11_cpu_readback::{
-            FrameMetadata, WindowsD3d11CpuReadback, bgra_size,
-        };
-        let readback = crate::preview_cpu_readback::readback();
-        if !readback.wanted() {
+        use crate::windows_d3d11_cpu_readback::{WindowsD3d11CpuReadback, bgra_size};
+        if !crate::preview_cpu_readback::readback().wanted() {
             media_runtime.cpu_readback = None;
             return;
         }
-        let started_at = Instant::now();
-        let metadata = frame.ticket.metadata();
-        let stepped = validate_preview_frame(generation, frame, device)
-            .and_then(|()| texture_pool.texture_for_ticket(&frame.ticket))
+        let failed = |operation: &str, error: windows::core::Error| {
+            WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::CompositorUnavailable,
+                format!("CPU preview read-back: {operation} failed: {error}"),
+            )
+        };
+        let copied = texture_pool
+            .texture_for_producer(producer)
             .and_then(|texture| {
-                let failed = |operation: &str, error: windows::core::Error| {
-                    WindowsD3d11Error::new(
-                        WindowsD3d11ErrorCode::CompositorUnavailable,
-                        format!("CPU preview read-back: {operation} failed: {error}"),
-                    )
-                };
                 let (width, height) = bgra_size(texture).ok_or_else(|| {
                     WindowsD3d11Error::new(
                         WindowsD3d11ErrorCode::InvalidLease,
                         "CPU preview read-back: the Preview texture is not single-sample BGRA",
                     )
                 })?;
-                if !media_runtime.cpu_readback.as_ref().is_some_and(|staging| {
-                    staging.fits(width, height, metadata.width, metadata.height)
-                }) {
+                if !media_runtime
+                    .cpu_readback
+                    .as_ref()
+                    .is_some_and(|staging| staging.fits(width, height, program.0, program.1))
+                {
                     media_runtime.cpu_readback = Some(
                         WindowsD3d11CpuReadback::create(
                             device.raw_device(),
                             texture,
-                            metadata.width,
-                            metadata.height,
+                            program.0,
+                            program.1,
                         )
                         .map_err(|error| failed("staging CreateTexture2D", error))?,
                     );
@@ -4885,26 +4882,74 @@ mod runtime {
                     .cpu_readback
                     .as_mut()
                     .expect("the staging textures exist");
-                staging
-                    .step(
+                let copied = staging
+                    .copy(
                         device.immediate_context(),
                         texture,
-                        FrameMetadata {
-                            width: metadata.width,
-                            height: metadata.height,
-                            sequence: metadata.sequence,
-                            scene_revision: frame.scene_revision,
-                            source_live: frame.source_live,
-                            captured_at: frame.offered_at,
-                        },
+                        lease.as_u64(),
+                        program,
                         Instant::now(),
                     )
-                    .map_err(|error| failed("copy or Map", error))
+                    .map_err(|error| failed("copy", error));
+                media_runtime
+                    .stage_timers
+                    .observe_preview_readback_copy(staging.last_copy_step());
+                copied
             });
-        // #3113: the read-back's share of `preview_present`, and its parts.
-        if stepped.is_ok()
-            && let Some(staging) = media_runtime.cpu_readback.as_ref()
-        {
+        if let Err(error) = copied {
+            if !media_runtime.cpu_readback_failed {
+                media_runtime.cpu_readback_failed = true;
+                tracing::warn!("{error}");
+            }
+            media_runtime.cpu_readback = None;
+        }
+    }
+
+    /// Plan 260 D17/R2: as a Preview frame is offered, reads back the newest
+    /// earlier copy the GPU has finished for the CPU preview ring
+    /// (`copy_preview_frame_for_read_back` made the copies); never waits on
+    /// the GPU. A failure drops the staging textures (logged once per
+    /// generation) and the next compose makes them again; the presenter and
+    /// the session carry on.
+    fn read_back_preview_frame(
+        generation: u64,
+        frame: &WindowsD3d11QueuedPreviewFrame,
+        device: &WindowsD3d11Device,
+        media_runtime: &mut WindowsD3d11MediaRuntimeState,
+    ) {
+        use crate::windows_d3d11_cpu_readback::FrameMetadata;
+        let readback = crate::preview_cpu_readback::readback();
+        if !readback.wanted() {
+            media_runtime.cpu_readback = None;
+            return;
+        }
+        // No copy has been made yet: the next compose makes the first.
+        let Some(staging) = media_runtime.cpu_readback.as_mut() else {
+            return;
+        };
+        let started_at = Instant::now();
+        let metadata = frame.ticket.metadata();
+        let stepped = validate_preview_frame(generation, frame, device).and_then(|()| {
+            staging
+                .step(
+                    device.immediate_context(),
+                    FrameMetadata {
+                        lease: metadata.lease_id.as_u64(),
+                        sequence: metadata.sequence,
+                        scene_revision: frame.scene_revision,
+                        source_live: frame.source_live,
+                        captured_at: frame.offered_at,
+                    },
+                )
+                .map_err(|error| {
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::CompositorUnavailable,
+                        format!("CPU preview read-back: Map failed: {error}"),
+                    )
+                })
+        });
+        // #3113: the read-back's share of `preview_present`, and its maps.
+        if stepped.is_ok() {
             let step = staging.last_step();
             media_runtime
                 .stage_timers
@@ -6268,6 +6313,20 @@ mod runtime {
             .expect("composition always publishes at least one target")
             .synchronization
             .fence_value;
+        // #3113: the CPU preview ring's copy of this frame joins the compose's
+        // own commands, so the signal below hands both to the GPU at once.
+        if let (true, Some(producer), Some(lease)) =
+            (preview_requested, preview_producer, published.first())
+        {
+            copy_preview_frame_for_read_back(
+                lease.lease_id,
+                (plan.canvas_dimensions.width, plan.canvas_dimensions.height),
+                producer,
+                device,
+                texture_pool,
+                media_runtime,
+            );
+        }
         let signal_started_at = Instant::now();
         device.signal(last_fence)?;
         breakdown.fence_signal_micros = micros_since(signal_started_at);

@@ -242,12 +242,13 @@ impl WindowsD3d11ComposeGpuTimers {
     }
 }
 
-/// What one CPU preview read-back step did and how long its parts took
-/// (`windows_d3d11_cpu_readback.rs`).
+/// What one CPU preview read-back copy or step did and how long its parts
+/// took (`windows_d3d11_cpu_readback.rs`). A copy fills the submit part and
+/// `staging_full`; a step fills the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WindowsD3d11ReadbackStepTimings {
-    /// The GPU half pass, the copy to staging and the flush, when a copy was
-    /// made.
+    /// The GPU half pass and the copy to staging, recorded during the
+    /// frame's compose, when a copy was made.
     pub(crate) submit_micros: Option<u64>,
     /// The maps tried (and the row copy out of a finished one), when a copy
     /// was pending.
@@ -256,7 +257,7 @@ pub(crate) struct WindowsD3d11ReadbackStepTimings {
     pub(crate) mapped: bool,
     /// Maps that found their copy still being drawn.
     pub(crate) still_drawing: u32,
-    /// A copy was due but both staging textures held unfinished copies.
+    /// A copy was due but every staging texture held an unread copy.
     pub(crate) staging_full: bool,
 }
 
@@ -331,17 +332,26 @@ impl WindowsD3d11MediaStageTimers {
         self.preview_present.observe(micros);
     }
 
-    /// One CPU preview read-back step (#3113): its whole time, and its
-    /// submit and map parts when it made a copy or tried a map.
+    /// One CPU preview read-back copy, made during a compose (#3113): its
+    /// time when a copy was made, and whether one was due with no staging
+    /// texture free.
+    pub(crate) fn observe_preview_readback_copy(&mut self, copy: WindowsD3d11ReadbackStepTimings) {
+        if let Some(micros) = copy.submit_micros {
+            self.preview_readback_submit.observe(micros);
+        }
+        self.preview_readback_staging_full = self
+            .preview_readback_staging_full
+            .saturating_add(u64::from(copy.staging_full));
+    }
+
+    /// One CPU preview read-back step, as a frame is offered (#3113): its
+    /// whole time, and its map part when it tried a map.
     pub(crate) fn observe_preview_readback(
         &mut self,
         micros: u64,
         step: WindowsD3d11ReadbackStepTimings,
     ) {
         self.preview_readback.observe(micros);
-        if let Some(micros) = step.submit_micros {
-            self.preview_readback_submit.observe(micros);
-        }
         if let Some(micros) = step.map_micros {
             self.preview_readback_map.observe(micros);
         }
@@ -351,9 +361,6 @@ impl WindowsD3d11MediaStageTimers {
         self.preview_readback_still_drawing = self
             .preview_readback_still_drawing
             .saturating_add(u64::from(step.still_drawing));
-        self.preview_readback_staging_full = self
-            .preview_readback_staging_full
-            .saturating_add(u64::from(step.staging_full));
     }
 
     /// The media thread's own stages. The encoder fields stay empty until
@@ -517,9 +524,10 @@ pub(crate) struct WindowsD3d11MediaStageTimings {
     /// Accepted inputs a worker released unsubmitted.
     pub(crate) encoder_dropped_inputs: u64,
     pub(crate) preview_present: WindowsD3d11StageTiming,
-    /// The CPU preview ring's read-back, within `preview_present` (#3113).
+    /// The CPU preview ring's read-back step, within `preview_present`
+    /// (#3113).
     pub(crate) preview_readback: WindowsD3d11StageTiming,
-    /// Its GPU half pass, copy to staging and flush.
+    /// Its GPU half pass and copy to staging, within `compose`.
     pub(crate) preview_readback_submit: WindowsD3d11StageTiming,
     /// Its non-blocking maps and the row copy out of a finished copy.
     pub(crate) preview_readback_map: WindowsD3d11StageTiming,
@@ -555,29 +563,29 @@ mod tests {
         assert_eq!(summary.p95_micros, 288);
     }
 
-    /// #3113: the read-back's whole step, its parts only when they ran, and
-    /// its counts.
+    /// #3113: the read-back's copies and steps, their parts only when they
+    /// ran, and their counts.
     #[test]
-    fn read_back_steps_add_up_their_parts_and_counts() {
+    fn read_back_copies_and_steps_add_up_their_parts_and_counts() {
         let mut timers = WindowsD3d11MediaStageTimers::default();
-        timers.observe_preview_readback(
-            51_000,
-            WindowsD3d11ReadbackStepTimings {
-                submit_micros: Some(50_000),
-                map_micros: None,
-                mapped: false,
-                still_drawing: 0,
-                staging_full: false,
-            },
-        );
+        timers.observe_preview_readback_copy(WindowsD3d11ReadbackStepTimings {
+            submit_micros: Some(300),
+            ..WindowsD3d11ReadbackStepTimings::default()
+        });
+        // Due, with no staging texture free; then a frame that was not due.
+        timers.observe_preview_readback_copy(WindowsD3d11ReadbackStepTimings {
+            staging_full: true,
+            ..WindowsD3d11ReadbackStepTimings::default()
+        });
+        timers.observe_preview_readback_copy(WindowsD3d11ReadbackStepTimings::default());
+        timers.observe_preview_readback(20, WindowsD3d11ReadbackStepTimings::default());
         timers.observe_preview_readback(
             900,
             WindowsD3d11ReadbackStepTimings {
-                submit_micros: None,
                 map_micros: Some(800),
                 mapped: true,
                 still_drawing: 1,
-                staging_full: true,
+                ..WindowsD3d11ReadbackStepTimings::default()
             },
         );
         timers.observe_preview_readback(
@@ -590,9 +598,9 @@ mod tests {
         );
         let summary = timers.summary(None);
         assert_eq!(summary.preview_readback.samples, 3);
-        assert_eq!(summary.preview_readback.max_micros, 51_000);
+        assert_eq!(summary.preview_readback.max_micros, 900);
         assert_eq!(summary.preview_readback_submit.samples, 1);
-        assert_eq!(summary.preview_readback_submit.max_micros, 50_000);
+        assert_eq!(summary.preview_readback_submit.max_micros, 300);
         assert_eq!(summary.preview_readback_map.samples, 2);
         assert_eq!(summary.preview_readback_map.max_micros, 800);
         assert_eq!(summary.preview_readback_frames, 1);
