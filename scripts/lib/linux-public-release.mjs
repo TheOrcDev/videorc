@@ -12,11 +12,14 @@
 //   releases/linux-alpha/<releaseId>/release.json        immutable, written last
 //
 // The public release.json is the candidate's, field for field, with three
-// changes: `acceptanceStatus` (waived for an owner waiver, pass for a PASS
-// record), `acceptanceRecordUrl` (the record at a pinned commit) and
-// `stage: release` (what every public Linux Alpha says). The record is read from
-// git at that commit and checked against the exact candidate by
-// `linux-acceptance-record.mjs` before anything is written.
+// changes: `acceptanceStatus: waived`, `acceptanceRecordUrl` (the record at a
+// pinned commit) and `stage: release` (what every public Linux Alpha says). This
+// is the Alpha track, so the record must be the release owner's waiver
+// (`videorc-linux-alpha-owner-waiver`): `linux-acceptance-record.mjs` refuses a
+// physical PASS record on an Alpha (that is the Beta track, plan 257). The record
+// is read from git at a commit whose record is still the one on `origin/main`,
+// and checked against the exact candidate, its byte size included, before
+// anything is written.
 //
 // Every object goes through `publishReleaseUploadPhases` (create-only PUTs,
 // read back after each), origin by origin, mirrors first and the primary last.
@@ -40,7 +43,9 @@ import {
 import {
   assertLinuxAlphaReleaseManifest,
   formatSha256File,
+  assertLinuxAppImageFilename,
   LINUX_ALPHA_PUBLIC_PREFIX,
+  linuxAlphaAppImageFilename,
   parseLinuxAlphaReleaseId,
   sha256File
 } from './linux-alpha-release.mjs'
@@ -96,7 +101,13 @@ export function linuxAcceptanceRecordUrl({ releaseId, recordCommit }) {
 
 /** The three public keys for this release, and nothing else. */
 export function linuxPublicKeys({ releaseId, filename }) {
-  parseLinuxAlphaReleaseId(releaseId)
+  const { bundleVersion } = parseLinuxAlphaReleaseId(releaseId)
+  if (assertLinuxAppImageFilename(filename) !== linuxAlphaAppImageFilename(bundleVersion)) {
+    fail(
+      'linux-public-filename-mismatch',
+      `${filename} is not the AppImage of ${releaseId} (${linuxAlphaAppImageFilename(bundleVersion)}).`
+    )
+  }
   const prefix = `${LINUX_ALPHA_PUBLIC_PREFIX}/${releaseId}`
   return {
     appimage: `${prefix}/${filename}`,
@@ -143,7 +154,19 @@ export function buildLinuxPublicManifest({ candidate, record, recordCommit, now 
     sizeBytes: candidate.sizeBytes,
     sourceCommit: candidate.sourceCommit
   })
-  const acceptanceStatus = isLinuxOwnerWaiverShaped(record) ? 'waived' : 'pass'
+  // The legacy Electron waivers may omit artifact.sizeBytes; a GPUI waiver must
+  // name the candidate's exact size.
+  if (record.artifact?.sizeBytes !== candidate.sizeBytes) {
+    fail(
+      'record-size-mismatch',
+      `The record's artifact.sizeBytes (${record.artifact?.sizeBytes ?? 'missing'}) is not the candidate's ${candidate.sizeBytes}.`
+    )
+  }
+  // assertLinuxAcceptanceRecord already refuses anything else on an Alpha.
+  if (!isLinuxOwnerWaiverShaped(record)) {
+    fail('record-not-waiver', "A Linux Alpha is published on the release owner's waiver only.")
+  }
+  const acceptanceStatus = 'waived'
   const manifest = {
     ...candidate,
     acceptanceStatus,
@@ -164,8 +187,10 @@ function git(repoRoot, args) {
 
 /**
  * The committed record at `recordCommit` (default: the newest commit on
- * `recordRef` that touched it). The commit must be on `recordRef`, so the URL
- * the public release.json names is reviewed, merged history.
+ * `recordRef` that touched it). The commit must be on `recordRef`, and the
+ * record must still be on `recordRef` with the same bytes, so the URL the
+ * public release.json names is reviewed, merged and current: a record that was
+ * reverted or replaced since that commit is refused.
  */
 export function readLinuxAcceptanceRecordAtCommit({
   repoRoot,
@@ -181,7 +206,7 @@ export function readLinuxAcceptanceRecordAtCommit({
     )
   }
   let commit = recordCommit
-  if (!commit) {
+  if (commit === null || commit === undefined) {
     commit = git(repoRoot, ['log', '-1', '--format=%H', recordRef, '--', path]).stdout.trim()
     if (!commit) {
       fail(
@@ -198,6 +223,17 @@ export function readLinuxAcceptanceRecordAtCommit({
   }
   const shown = git(repoRoot, ['show', `${commit}:${path}`])
   if (!shown.ok) fail('record-missing', `${path} does not exist at ${commit}.`)
+  const onRef = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${recordRef}:${path}`])
+  if (!onRef.ok) {
+    fail('record-removed', `${path} is no longer on ${recordRef}: it was removed after ${commit}.`)
+  }
+  const atCommit = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${commit}:${path}`])
+  if (onRef.stdout.trim() !== atCommit.stdout.trim()) {
+    fail(
+      'record-superseded',
+      `${path} on ${recordRef} differs from ${commit}: pin the commit of the current record.`
+    )
+  }
   let record
   try {
     record = JSON.parse(shown.stdout)
@@ -209,8 +245,8 @@ export function readLinuxAcceptanceRecordAtCommit({
 
 /**
  * Reads the stored candidate's release.json and sidecar. Every origin that has
- * the candidate must hold the same release.json; the last one (the primary when
- * it has it) is the source of the AppImage bytes.
+ * the candidate must hold the same release.json and a sidecar that matches it;
+ * the last one (the primary when it has it) is the source of the AppImage bytes.
  */
 export async function readLinuxCandidate({
   targets,
@@ -252,16 +288,18 @@ export async function readLinuxCandidate({
   }
   assertPendingLinuxCandidateManifest(candidate, { releaseId, sourceCommit })
   const sidecarKey = `${prefix}/${candidate.filename}.sha256`
-  const sidecar = await readText({
-    config: source.config,
-    objectKey: sidecarKey,
-    transport: transportFor(source)
-  })
-  if (sidecar !== formatSha256File(candidate)) {
-    fail(
-      'candidate-sidecar-mismatch',
-      `${sidecarKey} on ${source.name} is ${sidecar === null ? 'missing' : 'not the release.json SHA-256'}.`
-    )
+  for (const { target } of found) {
+    const sidecar = await readText({
+      config: target.config,
+      objectKey: sidecarKey,
+      transport: transportFor(target)
+    })
+    if (sidecar !== formatSha256File(candidate)) {
+      fail(
+        'candidate-sidecar-mismatch',
+        `${sidecarKey} on ${target.name} is ${sidecar === null ? 'missing' : 'not the release.json SHA-256'}.`
+      )
+    }
   }
   return { candidate, missing, prefix, source }
 }
@@ -299,6 +337,8 @@ export async function fetchLinuxCandidateAppImage({
     method: 'GET'
   })
   if (!response.ok || !response.body) {
+    if (typeof response.body?.destroy === 'function') response.body.destroy()
+    else await response.body?.cancel?.()
     fail(
       'candidate-download-failed',
       `GET ${objectKey} on ${source.name}: HTTP ${response.status}.`
@@ -497,6 +537,35 @@ export async function verifyLinuxPublicRelease({
     })
   }
   return checks
+}
+
+/**
+ * The --verify verdict. Every check must be identical, and an origin that could
+ * not be reached fails the verify unless `allowSkipped`; then the line names it.
+ */
+export function summarizeLinuxPublicVerify({
+  checks,
+  verified,
+  skipped = [],
+  allowSkipped = false
+}) {
+  const bad = checks.filter(({ state }) => state !== 'identical')
+  if (bad.length) {
+    fail(
+      'linux-public-verify-failed',
+      `Not identical: ${bad.map(({ target, objectKey, state }) => `[${target}] ${objectKey} ${state}`).join(', ')}.`
+    )
+  }
+  if (!verified.length) fail('linux-public-verify-failed', 'No origin was verified.')
+  if (skipped.length && !allowSkipped) {
+    fail(
+      'linux-public-verify-incomplete',
+      `Verified ${verified.join(', ')} only: ${skipped.join(', ')} could not be reached. Run it again, or set VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1 to accept a partial verify.`
+    )
+  }
+  return skipped.length
+    ? `VERIFY (PARTIAL): every public object matches on ${verified.join(', ')}; NOT verified on ${skipped.join(', ')} (unreachable)`
+    : `VERIFY: every public object matches on ${verified.join(', ')}`
 }
 
 /** What a person reads before anything is sent. */

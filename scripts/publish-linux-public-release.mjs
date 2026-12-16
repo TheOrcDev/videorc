@@ -12,6 +12,7 @@
 //   mode, one of:
 //     (none) or --dry-run           read the candidate, download and hash it, check
 //                                   the record and every public key; write nothing
+//                                   (names any unreachable origin it could not check)
 //     --fake-target DIR             publish into a local fake origin that already
 //                                   holds the candidate (rehearsals and tests)
 //     --verify [--fake-target DIR]  read every public object back, no writes
@@ -25,7 +26,11 @@
 //     --repo DIR            the git checkout the record is read from (default this one)
 //     --work-dir DIR        where the AppImage is downloaded
 //                           (default apps/desktop/release/linux-public/<id>)
-//     --json                print the public release.json only, after the checks
+//     --json                stdout is the public release.json only, printed after every
+//                           check of the mode passed; status lines go to stderr
+//
+// --verify fails when a configured origin is unreachable, unless
+// VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1; then it names the origins it skipped.
 //
 // The candidate's source commit comes from the record. Never prints credentials.
 import { dirname, join, resolve } from 'node:path'
@@ -41,6 +46,7 @@ import {
   publishLinuxPublicRelease,
   readLinuxAcceptanceRecordAtCommit,
   readLinuxCandidate,
+  summarizeLinuxPublicVerify,
   verifyLinuxPublicRelease
 } from './lib/linux-public-release.mjs'
 import { planReleaseUploadOrigins } from './lib/release-upload-origins.mjs'
@@ -79,7 +85,11 @@ function parseArgs(argv) {
       if (index + 1 >= argv.length) throw new Error(`${arg} needs a value`)
       const key = arg.slice(2)
       if (options[key] !== undefined) throw new Error(`${arg} is given twice`)
-      options[key] = argv[++index]
+      const value = argv[++index]
+      // An empty shell variable must never turn a flag off: an empty
+      // --fake-target would otherwise fall through to the real origins.
+      if (value.trim() === '') throw new Error(`${arg} is empty`)
+      options[key] = value
     } else if (BOOLEAN_FLAGS[arg]) options[BOOLEAN_FLAGS[arg]] = true
     else if (arg === '-h' || arg === '--help') options.help = true
     else throw new Error(`unknown argument ${arg}`)
@@ -88,7 +98,6 @@ function parseArgs(argv) {
 }
 
 const envFlag = (value) => ['1', 'true', 'yes', 'on'].includes(value?.trim().toLowerCase() ?? '')
-const log = (line) => console.log(`[release:publish:gpui:linux-download] ${line}`)
 
 async function main() {
   const options = parseArgs(process.argv.slice(2))
@@ -96,16 +105,19 @@ async function main() {
     console.log(USAGE)
     return
   }
+  // With --json, stdout carries the public release.json only; status goes to stderr.
+  const log = (line) =>
+    (options.json ? console.error : console.log)(`[release:publish:gpui:linux-download] ${line}`)
   const releaseId = options['release-id']
   if (!releaseId) throw new Error(`--release-id is required\n${USAGE}`)
   const modes = [
     options.dryRun && '--dry-run',
     options.upload && '--upload',
     options.verify && '--verify',
-    options['fake-target'] && !options.verify && '--fake-target'
+    options['fake-target'] !== undefined && !options.verify && '--fake-target'
   ].filter(Boolean)
   if (modes.length > 1) throw new Error(`${modes.join(' and ')} are different modes: pick one`)
-  if (options['confirm-release-id'] && !options.upload) {
+  if (options['confirm-release-id'] !== undefined && !options.upload) {
     throw new Error('--confirm-release-id goes with --upload')
   }
   if (options.upload && options['confirm-release-id'] !== releaseId) {
@@ -113,6 +125,7 @@ async function main() {
       `--confirm-release-id ${options['confirm-release-id'] ?? '(missing)'} is not ${releaseId}`
     )
   }
+  const allowSkipped = envFlag(process.env.VIDEORC_RELEASE_ALLOW_MIRROR_ONLY)
 
   // 1. The record, from merged git history. It names the candidate's commit.
   const { record, recordCommit, path } = readLinuxAcceptanceRecordAtCommit({
@@ -124,13 +137,14 @@ async function main() {
   log(`record ${path} at ${recordCommit} (${record.status ?? record.kind})`)
 
   // 2. The origins: a fake folder, or every reachable configured origin.
-  const fake = options['fake-target'] ? createFakeS3Target(options['fake-target']) : null
+  const fake =
+    options['fake-target'] !== undefined ? createFakeS3Target(options['fake-target']) : null
   let targets
   let blocked = []
   if (fake) targets = [{ name: `fake:${fake.root}`, config: fake.config }]
   else {
     const originPlan = await planReleaseUploadOrigins({
-      allowMirrorOnly: !options.upload || envFlag(process.env.VIDEORC_RELEASE_ALLOW_MIRROR_ONLY)
+      allowMirrorOnly: options.upload ? allowSkipped : true
     })
     targets = originPlan.reachable
     blocked = originPlan.blocked
@@ -138,6 +152,7 @@ async function main() {
       log(`WARNING origin ${origin.name} is unreachable and is skipped (${origin.reason})`)
     }
   }
+  const skipped = blocked.map((origin) => origin.name)
   const transports = new Map()
   const transportFor = (target) => {
     if (fake) return fake.transport
@@ -184,11 +199,12 @@ async function main() {
       appImagePath: appImage.path,
       manifest
     })
-    if (options.json) {
-      console.log(plan.manifestText.trimEnd())
-    }
     for (const line of formatLinuxPublicPlan({ plan, prefix, recordCommit, source, targets }))
       log(line)
+    // Printed only once every check of the chosen mode has passed.
+    const printJson = () => {
+      if (options.json) process.stdout.write(plan.manifestText)
+    }
 
     if (options.verify) {
       const checks = await verifyLinuxPublicRelease({
@@ -198,25 +214,31 @@ async function main() {
         transportFor
       })
       for (const check of checks) log(`verify [${check.target}] ${check.objectKey}: ${check.state}`)
-      if (checks.some((check) => check.state !== 'identical')) {
-        throw new Error('a public object is missing or differs')
-      }
-      log('VERIFY: every public object matches on every origin')
+      log(
+        summarizeLinuxPublicVerify({
+          allowSkipped,
+          checks,
+          skipped,
+          verified: targets.map((target) => target.name)
+        })
+      )
+      printJson()
       return
     }
-
-    // 5. Every public key on every origin, before any write.
-    const states = await preflightLinuxPublicRelease({ plan, targets, transportFor })
-    for (const state of states) log(`now [${state.target}] ${state.objectKey}: ${state.state}`)
 
     if (!fake && !options.upload) {
+      // 5. Every public key on every reachable origin; nothing is written.
+      const states = await preflightLinuxPublicRelease({ plan, targets, transportFor })
+      for (const state of states) log(`now [${state.target}] ${state.objectKey}: ${state.state}`)
       log(
-        `DRY RUN: nothing was written. The owner publishes with --upload --confirm-release-id ${releaseId}`
+        `DRY RUN: nothing was written${skipped.length ? `; NOT checked on ${skipped.join(', ')} (unreachable)` : ''}. The owner publishes with --upload --confirm-release-id ${releaseId}`
       )
+      printJson()
       return
     }
 
-    // A fake target, or OWNER ONLY from here (--upload).
+    // A fake target, or OWNER ONLY from here (--upload). The publisher inspects
+    // every key on every origin before its first write.
     await publishLinuxPublicRelease({
       onPublished: ({ target, artifact, result }) =>
         log(`[${target}] ${result.action} ${artifact.objectKey} ${artifact.sizeBytes} bytes`),
@@ -227,16 +249,17 @@ async function main() {
     })
     if (fake) {
       log(`FAKE TARGET: published into ${fake.root} (nothing left this machine)`)
-      return
-    }
-    if (blocked.length) {
+    } else {
+      if (skipped.length) {
+        log(
+          `WARNING published WITHOUT ${skipped.join(', ')}. Run the same command again once it answers: identical objects are reused.`
+        )
+      }
       log(
-        `WARNING published WITHOUT ${blocked.map((origin) => origin.name).join(', ')}. Run the same command again once it answers: identical objects are reused.`
+        `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, The Linux switch, step 4).`
       )
     }
-    log(
-      `PASS: ${releaseId} on ${targets.map((target) => target.name).join(', ')}, every object read back. Next: the download settings (gpui.md, The Linux switch, step 4).`
-    )
+    printJson()
   } finally {
     for (const transport of transports.values()) transport.close()
   }

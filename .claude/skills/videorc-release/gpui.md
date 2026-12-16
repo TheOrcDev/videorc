@@ -387,23 +387,31 @@ first.
    ```
 
    That is a dry run that writes nothing. It reads the waiver record from
-   `origin/main` (the newest commit that touched it, or `--record-commit <sha>`),
-   takes the source commit from it, reads the candidate's `release.json` and
-   `.sha256` from every reachable origin (they must agree), downloads the
+   `origin/main` (the newest commit that touched it, or `--record-commit <sha>`;
+   a pinned commit is refused when the record on `origin/main` was removed or
+   changed since). Only the owner's waiver is accepted: this is the Alpha track,
+   and a physical PASS record (`videorc-linux-beta-acceptance`) is refused on an
+   Alpha. It takes the source commit from the record, reads the candidate's
+   `release.json` from every reachable origin (every origin that has it must hold
+   the same text) and checks the `.sha256` on each of those origins, downloads the
    AppImage to `apps/desktop/release/linux-public/<releaseId>/` and checks its
    size and SHA-256, checks the record against that exact candidate
-   (`scripts/lib/linux-acceptance-record.mjs`), and inspects every public key on
-   every origin. It refuses when any key already holds other bytes. Then the same
-   command with `--upload --confirm-release-id 0.39.1-alpha.1` writes, origin by
-   origin (mirrors first, the primary last), create-only, in this order:
-   `releases/linux-alpha/0.39.1-alpha.1/Videorc-0.39.1-linux-x64.AppImage`, its
-   `.sha256`, and last `release.json`: the candidate's, with `stage: release`,
-   `acceptanceStatus: waived` (`pass` for a PASS record) and the commit-pinned
-   record URL. Every object is read back after its PUT, and `release.json` must
-   read back as exactly the text sent. Objects that already match are reused, so
-   a run that stopped half way is repeated as is. `--verify` reads everything
-   back later without writing. Rehearse with `--fake-target <dir>` (a local
-   folder that holds a copy of the candidate).
+   (`scripts/lib/linux-acceptance-record.mjs`, with `artifact.sizeBytes` required),
+   and inspects every public key on every reachable origin. It refuses when any
+   key already holds other bytes, and names any origin it could not reach. Then
+   the same command with `--upload --confirm-release-id 0.39.1-alpha.1` writes,
+   origin by origin (mirrors first, the primary last), create-only, in this
+   order: `releases/linux-alpha/0.39.1-alpha.1/Videorc-0.39.1-linux-x64.AppImage`,
+   its `.sha256`, and last `release.json`: the candidate's, with `stage: release`,
+   `acceptanceStatus: waived` and the commit-pinned record URL. Every object is
+   read back after its PUT, and `release.json` must read back as exactly the text
+   sent. Objects that already match are reused, so a run that stopped half way is
+   repeated as is. `--verify` reads everything back later without writing; it
+   fails when an origin is unreachable unless `VIDEORC_RELEASE_ALLOW_MIRROR_ONLY=1`,
+   and then says which origins it did not verify. `--json` prints only the public
+   `release.json` on stdout once every check has passed (status lines go to
+   stderr). An empty flag value is an error, never a default. Rehearse with
+   `--fake-target <dir>` (a local folder that holds a copy of the candidate).
 
    For `0.39.1-alpha.1` this step was a hand copy (W280 made it this command);
    the command rebuilds that `release.json` byte for byte.

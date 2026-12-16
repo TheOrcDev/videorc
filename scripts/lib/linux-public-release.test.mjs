@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { createFakeS3Target } from './fake-s3-target.mjs'
@@ -20,6 +20,7 @@ import {
   publishLinuxPublicRelease,
   readLinuxAcceptanceRecordAtCommit,
   readLinuxCandidate,
+  summarizeLinuxPublicVerify,
   verifyLinuxPublicRelease
 } from './linux-public-release.mjs'
 import { readRemoteTextObject } from './windows-release-publication.mjs'
@@ -32,7 +33,15 @@ const APPIMAGE = Buffer.from('the GPUI AppImage the candidate workflow built')
 const PREFIX = `candidates/linux-alpha/${RELEASE_ID}/${SOURCE_COMMIT}/gpui`
 const PUBLIC = `releases/linux-alpha/${RELEASE_ID}`
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
-const scratch = () => mkdtempSync(join(tmpdir(), 'videorc-linux-public-test-'))
+const scratchDirs = []
+const scratch = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'videorc-linux-public-test-'))
+  scratchDirs.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of scratchDirs) rmSync(dir, { force: true, recursive: true })
+})
 const jsonText = (value) => `${JSON.stringify(value, null, 2)}\n`
 const codeIs = (code) => (error) => {
   assert.equal(error.code, code, error.message)
@@ -126,7 +135,18 @@ function gitRepo() {
     run('commit', '-q', '-m', message)
     return run('rev-parse', 'HEAD')
   }
-  return { commitRecord, dir, run }
+  const commitOther = (message = 'unrelated') => {
+    writeFileSync(join(dir, 'README.md'), `${message}\n`)
+    run('add', '.')
+    run('commit', '-q', '-m', message)
+    return run('rev-parse', 'HEAD')
+  }
+  const removeRecord = () => {
+    run('rm', '-q', join('docs/acceptance/linux-alpha', `${RELEASE_ID}.json`))
+    run('commit', '-q', '-m', 'revert the record')
+    return run('rev-parse', 'HEAD')
+  }
+  return { commitOther, commitRecord, dir, removeRecord, run }
 }
 
 async function preparedPlan({ fake, root, target }) {
@@ -256,6 +276,19 @@ describe('the public release.json', () => {
       /candidateIdentity|artifact/
     )
     assert.throws(build(waiver({ status: 'PASS' })), /status/)
+    // A GPUI waiver must name the candidate's exact size.
+    assert.throws(
+      build(waiver({ artifact: { filename: FILENAME, sha256: sha256(APPIMAGE) } })),
+      codeIs('record-size-mismatch')
+    )
+    assert.throws(
+      build(
+        waiver({
+          artifact: { filename: FILENAME, sha256: sha256(APPIMAGE), sizeBytes: APPIMAGE.length + 1 }
+        })
+      ),
+      /sizeBytes/
+    )
     assert.throws(build(waiver({ physicalAcceptance: { performed: true } })), /performed/)
     assert.throws(build(waiver({ decidedAt: '2026-12-10T09:00:00.000Z' })), /predate/)
     assert.throws(
@@ -304,6 +337,12 @@ describe('the public release.json', () => {
       () => assertLinuxPublicKeys([{ objectKey: keys.manifest, immutable: false }], meta),
       codeIs('linux-public-not-immutable')
     )
+    assert.throws(
+      () =>
+        linuxPublicKeys({ releaseId: RELEASE_ID, filename: 'Videorc-0.39.1-linux-x64.AppImage' }),
+      codeIs('linux-public-filename-mismatch')
+    )
+    assert.throws(() => linuxPublicKeys({ releaseId: RELEASE_ID, filename: '../x.AppImage' }))
     assert.match(
       linuxAcceptanceRecordUrl({ releaseId: RELEASE_ID, recordCommit: 'e'.repeat(40) }),
       /\/blob\/e{40}\/docs\/acceptance\/linux-alpha\/0\.40\.0-alpha\.1\.json$/
@@ -323,13 +362,55 @@ describe('the record from git', () => {
     })
     assert.equal(found.recordCommit, second)
     assert.equal(found.record.decidedAt, '2026-12-10T12:00:00.000Z')
+    // The record changed after `first`: pinning it would publish a superseded record.
+    assert.throws(
+      () =>
+        readLinuxAcceptanceRecordAtCommit({
+          recordCommit: first,
+          recordRef: 'main',
+          releaseId: RELEASE_ID,
+          repoRoot: repo.dir
+        }),
+      codeIs('record-superseded')
+    )
+    // Later commits that leave the record alone keep the pinned commit valid.
+    repo.commitOther()
     const pinned = readLinuxAcceptanceRecordAtCommit({
-      recordCommit: first,
+      recordCommit: second,
       recordRef: 'main',
       releaseId: RELEASE_ID,
       repoRoot: repo.dir
     })
-    assert.equal(pinned.record.decidedAt, '2026-12-10T11:00:00.000Z')
+    assert.equal(pinned.recordCommit, second)
+    assert.equal(pinned.record.decidedAt, '2026-12-10T12:00:00.000Z')
+  })
+
+  it('refuses a record reverted on the ref and an empty or short commit', () => {
+    const repo = gitRepo()
+    const recorded = repo.commitRecord(waiver())
+    for (const recordCommit of ['', '  ', recorded.slice(0, 9)]) {
+      assert.throws(
+        () =>
+          readLinuxAcceptanceRecordAtCommit({
+            recordCommit,
+            recordRef: 'main',
+            releaseId: RELEASE_ID,
+            repoRoot: repo.dir
+          }),
+        codeIs('invalid-record-commit')
+      )
+    }
+    repo.removeRecord()
+    assert.throws(
+      () =>
+        readLinuxAcceptanceRecordAtCommit({
+          recordCommit: recorded,
+          recordRef: 'main',
+          releaseId: RELEASE_ID,
+          repoRoot: repo.dir
+        }),
+      codeIs('record-removed')
+    )
   })
 
   it('refuses a commit that is not merged, a missing record and a missing ref', () => {
@@ -414,6 +495,29 @@ describe('the candidate', () => {
     seedCandidate(origin.root)
     seed(origin.root, `${PREFIX}/${FILENAME}.sha256`, `${'0'.repeat(64)}  ${FILENAME}\n`)
     await assert.rejects(readLinuxCandidate(args), codeIs('candidate-sidecar-mismatch'))
+  })
+
+  it('checks the sidecar on every origin that holds the candidate, not only the source', async () => {
+    const neon = fakeOrigin('neon')
+    const hetzner = fakeOrigin('hetzner')
+    seedCandidate(neon.root)
+    seedCandidate(hetzner.root)
+    seed(hetzner.root, `${PREFIX}/${FILENAME}.sha256`, `${'0'.repeat(64)}  ${FILENAME}\n`)
+    await assert.rejects(
+      readLinuxCandidate({
+        readText: readRemoteTextObject,
+        releaseId: RELEASE_ID,
+        sourceCommit: SOURCE_COMMIT,
+        targets: [hetzner.target, neon.target],
+        transportFor: (target) =>
+          target.name === 'neon' ? neon.fake.transport : hetzner.fake.transport
+      }),
+      (error) => {
+        assert.equal(error.code, 'candidate-sidecar-mismatch')
+        assert.match(error.message, / on hetzner /)
+        return true
+      }
+    )
   })
 
   it('downloads only bytes that hash to release.json and never replaces a local file', async () => {
@@ -611,6 +715,50 @@ describe('publication', () => {
   })
 })
 
+describe('the verify verdict', () => {
+  const ok = [{ objectKey: 'k', state: 'identical', target: 'neon' }]
+  it('names every verified origin', () => {
+    assert.equal(
+      summarizeLinuxPublicVerify({ checks: ok, verified: ['hetzner', 'neon'] }),
+      'VERIFY: every public object matches on hetzner, neon'
+    )
+  })
+  it('fails when an origin was skipped, unless that is allowed, and then says so', () => {
+    assert.throws(
+      () => summarizeLinuxPublicVerify({ checks: ok, verified: ['hetzner'], skipped: ['neon'] }),
+      codeIs('linux-public-verify-incomplete')
+    )
+    const line = summarizeLinuxPublicVerify({
+      allowSkipped: true,
+      checks: ok,
+      skipped: ['neon'],
+      verified: ['hetzner']
+    })
+    assert.match(line, /^VERIFY \(PARTIAL\): .* on hetzner; NOT verified on neon/)
+    assert.doesNotMatch(line, /every origin/)
+  })
+  it('fails on any object that is not identical, or no origin at all', () => {
+    assert.throws(
+      () =>
+        summarizeLinuxPublicVerify({
+          checks: [...ok, { objectKey: 'k2', state: 'missing', target: 'neon' }],
+          verified: ['neon']
+        }),
+      codeIs('linux-public-verify-failed')
+    )
+    assert.throws(
+      () =>
+        summarizeLinuxPublicVerify({
+          checks: [],
+          verified: [],
+          skipped: ['neon'],
+          allowSkipped: true
+        }),
+      codeIs('linux-public-verify-failed')
+    )
+  })
+})
+
 describe('pnpm release:publish:gpui:linux-download', () => {
   const script = join(repoRoot, 'scripts/publish-linux-public-release.mjs')
   const run = (...args) =>
@@ -651,6 +799,58 @@ describe('pnpm release:publish:gpui:linux-download', () => {
     const verified = run(...common, '--verify')
     assert.equal(verified.status, 0, verified.stderr + verified.stdout)
     assert.match(verified.stdout, /VERIFY: every public object matches/)
+  })
+
+  it('--json prints only the public release.json on stdout, after the checks', () => {
+    const repo = gitRepo()
+    repo.commitRecord(waiver())
+    const origin = fakeOrigin()
+    seedCandidate(origin.root)
+    const common = [
+      '--release-id',
+      RELEASE_ID,
+      '--repo',
+      repo.dir,
+      '--record-ref',
+      'main',
+      '--fake-target',
+      origin.root,
+      '--work-dir',
+      join(scratch(), 'work'),
+      '--json'
+    ]
+    const published = run(...common)
+    assert.equal(published.status, 0, published.stderr)
+    const publishedText = readFileSync(join(origin.root, PUBLIC, 'release.json'), 'utf8')
+    assert.equal(published.stdout, publishedText)
+    assert.match(published.stderr, /FAKE TARGET: published/)
+    const verified = run(...common, '--verify')
+    assert.equal(verified.status, 0, verified.stderr)
+    assert.equal(verified.stdout, publishedText)
+    assert.match(verified.stderr, /VERIFY: every public object matches on fake:/)
+
+    // A failed check prints no JSON at all.
+    writeFileSync(join(origin.root, PUBLIC, `${FILENAME}.sha256`), 'tampered\n')
+    const failed = run(...common, '--verify')
+    assert.equal(failed.status, 1)
+    assert.equal(failed.stdout, '')
+  })
+
+  it('fails closed on an empty flag value instead of falling back', () => {
+    for (const flag of [
+      '--fake-target',
+      '--record-commit',
+      '--work-dir',
+      '--record-ref',
+      '--repo'
+    ]) {
+      const result = run('--release-id', RELEASE_ID, flag, '')
+      assert.equal(result.status, 1, flag)
+      assert.match(result.stderr, new RegExp(`${flag} is empty`))
+      assert.doesNotMatch(result.stdout + result.stderr, /origin|record docs/)
+    }
+    const blank = run('--release-id', RELEASE_ID, '--fake-target', '   ')
+    assert.match(blank.stderr, /--fake-target is empty/)
   })
 
   it('refuses --upload without the matching confirmation, before reading anything', () => {
