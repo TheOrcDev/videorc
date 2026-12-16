@@ -399,6 +399,13 @@ pub fn screen_swap(
             height: frame.height,
         };
         platform::current().set_remote_window_frame(window, target)?;
+        // AppKit's setFrame and Windows' SetWindowPos call GPUI's resize
+        // callback synchronously, and that callback drops the resize while
+        // this update holds the app. Without this, GPUI keeps the old screen's
+        // viewport size and scale and draws them into the new frame (a
+        // portrait layout stretched over a landscape screen). X11 reports
+        // later through ConfigureNotify; reading the bounds now is harmless.
+        window.bounds_changed(cx);
         platform::current().show_window(window, focus)?;
         if focus {
             window.activate_window();
