@@ -26889,9 +26889,16 @@ fn validate_session_entitlements(
                 destination_count
             );
         }
+        // Either orientation (W284): a 9:16 Studio streams upright, so the
+        // ceiling's long and short sides bound the leg's long and short sides.
+        let limits = &snapshot.limits.streaming;
+        let (max_long, max_short) = (
+            limits.max_width.max(limits.max_height),
+            limits.max_width.min(limits.max_height),
+        );
         for stream_video in resolved_enabled_stream_output_videos(params)? {
-            if stream_video.width > snapshot.limits.streaming.max_width
-                || stream_video.height > snapshot.limits.streaming.max_height
+            if stream_video.width.max(stream_video.height) > max_long
+                || stream_video.width.min(stream_video.height) > max_short
                 || stream_video.fps > snapshot.limits.streaming.max_fps
                 || stream_video.bitrate_kbps > snapshot.limits.streaming.max_bitrate_kbps
             {
@@ -27058,6 +27065,24 @@ fn validate_canvas_orientation(params: &StartSessionParams) -> Result<()> {
         }
     }
 
+    // W284: the rule holds for the stream legs too. On a portrait canvas
+    // every leg draws that canvas, so a landscape leg is the portrait scene
+    // redrawn into 16:9. A plan that cannot resolve is refused by the
+    // profile policy with its own reason.
+    if params.output.stream_enabled
+        && primary_canvas_is_portrait(params)
+        && let Ok(plan) = resolve_provider_stream_output_plan(params)
+        && let Some(landscape) = std::iter::once(&plan.stream_video)
+            .chain(plan.targets.iter().map(|target| &target.video))
+            .find(|video| video.width > video.height)
+    {
+        bail!(
+            "A vertical Studio streams a portrait picture, but this session would stream {}x{}. Pick a vertical stream quality or switch to horizontal mode.",
+            landscape.width,
+            landscape.height
+        );
+    }
+
     Ok(())
 }
 
@@ -27189,7 +27214,7 @@ fn validate_video_profile_policy(params: &StartSessionParams) -> Result<()> {
             .streaming
             .as_ref()
             .is_some_and(|streaming| streaming.enabled);
-        if (video.width > 1920 || video.height > 1080) && !has_explicit_stream_output_profile {
+        if above_1080p(video) && !has_explicit_stream_output_profile {
             bail!(
                 "4K livestreaming is not enabled for v1. Disable streaming for 4K local recording or select a stream-safe 1080p profile."
             );
@@ -27205,7 +27230,7 @@ fn validate_video_profile_policy(params: &StartSessionParams) -> Result<()> {
         if is_true_4k_stream_output(stream_video) {
             validate_true_4k_stream_profile(params, stream_video)?;
         }
-        if video.width > 1920 || video.height > 1080 {
+        if above_1080p(video) {
             if !params.output.record_enabled {
                 bail!(
                     "4K livestreaming is not enabled for v1. Disable streaming for 4K local recording or select a stream-safe 1080p profile."
@@ -27881,6 +27906,15 @@ fn resolve_provider_stream_output_plan_with_separate_roles(
         }
         let video = stream_target_output_video(streaming, target);
         validate_stream_profile_for_provider(target.platform, &video)?;
+        // W284: a 9:16 Studio has one portrait canvas and every destination
+        // streams it, so each preset is taken upright. A landscape preset
+        // here sent the portrait scene redrawn into 16:9 to every platform,
+        // and told Videorc Cloud the feed was landscape.
+        let video = if primary_canvas_is_portrait(params) {
+            upright_video(video)
+        } else {
+            video
+        };
         targets.push(ResolvedStreamTargetVideo {
             target_id: target.id.clone(),
             platform: target.platform,
@@ -28022,7 +28056,7 @@ fn validate_stream_profile_for_provider(
         return require_video_profile(video, 3840, 2160, 30, 30_000);
     }
 
-    if video.width > 1920 || video.height > 1080 {
+    if above_1080p(video) {
         bail!(
             "Stream output for {:?} must be 1080p or lower unless it uses the exact YouTube 4K30 profile.",
             platform
@@ -28126,12 +28160,21 @@ fn stream_targets_fit_recording_plus_one_stream_role(
 }
 
 fn provider_safe_shared_profile(video: &VideoSettings) -> VideoSettings {
+    // A safe preset keeps the picture's orientation: on a 9:16 Studio the
+    // stream legs are upright (W284), and so is their safe twin.
+    let oriented = |safe: VideoSettings| {
+        if video.height > video.width {
+            upright_video(safe)
+        } else {
+            safe
+        }
+    };
     match video.preset {
         VideoPreset::StreamYoutube1080p30 | VideoPreset::StreamYoutube4k30 => {
-            video_preset_defaults(VideoPreset::StreamSafe1080p30)
+            oriented(video_preset_defaults(VideoPreset::StreamSafe1080p30))
         }
         VideoPreset::StreamYoutube1080p60 | VideoPreset::Stream1080p60 => {
-            video_preset_defaults(VideoPreset::StreamSafe1080p60)
+            oriented(video_preset_defaults(VideoPreset::StreamSafe1080p60))
         }
         _ if video.bitrate_kbps > 6000 => {
             let mut safe = video.clone();
@@ -28182,7 +28225,11 @@ fn strictest_shared_stream_profile(candidates: &[VideoSettings]) -> Result<Video
 }
 
 fn canonical_stream_preset_for_profile(video: &VideoSettings) -> VideoPreset {
-    match (video.width, video.height, video.fps, video.bitrate_kbps) {
+    // A preset names a profile in either orientation (W284): an upright
+    // 1080x1920 at 30 fps and 6000 kbps is still Stream Safe 1080p30.
+    let long_side = video.width.max(video.height);
+    let short_side = video.width.min(video.height);
+    match (long_side, short_side, video.fps, video.bitrate_kbps) {
         (1920, 1080, 30, 6000) => VideoPreset::StreamSafe1080p30,
         (1920, 1080, 60, 6000) => VideoPreset::StreamSafe1080p60,
         (1920, 1080, 30, 10_000) => VideoPreset::StreamYoutube1080p30,
@@ -28322,7 +28369,7 @@ fn resolve_stream_output_video(params: &StartSessionParams) -> Result<VideoSetti
         validate_true_4k_stream_profile(params, &stream_video)?;
         return Ok(stream_video);
     }
-    if stream_video.width > 1920 || stream_video.height > 1080 {
+    if above_1080p(&stream_video) {
         bail!(
             "Stream output preset {:?} resolves to {}x{}; v1 stream output must be 1080p or lower.",
             stream_video.preset,
@@ -28335,7 +28382,9 @@ fn resolve_stream_output_video(params: &StartSessionParams) -> Result<VideoSetti
 }
 
 fn is_true_4k_stream_output(video: &VideoSettings) -> bool {
-    video.width >= 3840 || video.height >= 2160
+    // Orientation-symmetric (W284): an upright 2160x3840 is 4K, a portrait
+    // 1440x2560 is not.
+    video.width.max(video.height) >= 3840 || video.width.min(video.height) >= 2160
 }
 
 fn validate_true_4k_stream_profile(
@@ -28376,10 +28425,7 @@ fn validate_true_4k_stream_profile(
                 bail!("True 4K streaming requires the YouTube 4K30 stream profile.");
             }
             require_video_profile(&target_video, 3840, 2160, 30, 30_000)?;
-        } else if target_video.width > 1920
-            || target_video.height > 1080
-            || target_video.bitrate_kbps > 6000
-        {
+        } else if above_1080p(&target_video) || target_video.bitrate_kbps > 6000 {
             bail!(
                 "Mixed 4K streaming requires non-YouTube destinations to use stream-safe 1080p output."
             );
@@ -28541,11 +28587,11 @@ fn require_video_profile(
     fps: u32,
     bitrate_kbps: u32,
 ) -> Result<()> {
-    if video.width != width
-        || video.height != height
-        || video.fps != fps
-        || video.bitrate_kbps != bitrate_kbps
-    {
+    // Either orientation (W284): a 9:16 Studio streams a named preset
+    // upright, so 1080x1920 is the same Stream Safe 1080p30 as 1920x1080.
+    let size_matches = (video.width == width && video.height == height)
+        || (video.width == height && video.height == width);
+    if !size_matches || video.fps != fps || video.bitrate_kbps != bitrate_kbps {
         // 4K60 has no custom escape hatch (custom 4K60 is itself rejected by
         // the experimental gate), so pointing at the custom preset here sent
         // users in a circle. Its values are simply fixed.
@@ -28564,6 +28610,34 @@ fn require_video_profile(
         );
     }
     Ok(())
+}
+
+/// Above 1080p in either orientation: an upright 1080x1920 is 1080p.
+fn above_1080p(video: &VideoSettings) -> bool {
+    video.width.max(video.height) > 1920 || video.width.min(video.height) > 1080
+}
+
+/// W284: the session's one canvas is portrait (a 9:16 Studio, or any
+/// portrait canvas without a separate vertical leg). Every stream leg then
+/// draws that canvas, so its profile must be upright too. With a simulcast
+/// leg the primary is landscape by rule (`validate_canvas_orientation`).
+fn primary_canvas_is_portrait(params: &StartSessionParams) -> bool {
+    params.simulcast.is_none()
+        && (params.layout.layout_preset.is_vertical()
+            || params.output.video.height > params.output.video.width)
+}
+
+/// The same profile, taller than wide. The preset keeps its name: a preset
+/// names size, rate and bitrate in either orientation.
+fn upright_video(video: VideoSettings) -> VideoSettings {
+    if video.width <= video.height {
+        return video;
+    }
+    VideoSettings {
+        width: video.height,
+        height: video.width,
+        ..video
+    }
 }
 
 fn is_4k_video(video: &VideoSettings) -> bool {
@@ -28659,7 +28733,7 @@ async fn prepare_cloud_stream_targets(
     };
     let mut tls = None;
     let targets = resolution.ready;
-    let outputs = cloud_output_specs(&params.output.video, &targets);
+    let outputs = cloud_output_specs(&params.output.video, &targets)?;
     let destinations = cloud_handover_destinations(&targets, params.streaming.as_ref());
     let outcome = context
         .prepare_session_with_feed_setup(
@@ -28748,6 +28822,7 @@ async fn resume_cloud_stream_targets(
         &handover.ingest,
         &resolution.ready,
         params.simulcast.as_ref().map(|simulcast| &simulcast.video),
+        primary_canvas_is_portrait(params),
         &tls,
     )?;
     tracing::info!(
@@ -28881,35 +28956,48 @@ fn cloud_handover_destinations(
 
 /// One output per orientation the platforms use, at the settings the feed is
 /// encoded with: the targets' own video (the provider plan sets it on every
-/// ready target), the lowest bitrate when they differ, else the session's.
+/// ready target, at the size its leg really encodes), the lowest bitrate when
+/// they differ, else the session's.
+///
+/// W284: the cloud sizes its ingest and draws its page from these numbers,
+/// so a vertical output that is not portrait is refused here: the cloud would
+/// fit a 16:9 picture into its 9:16 page and viewers got a tiny strip.
 fn cloud_output_specs(
     session_video: &VideoSettings,
     targets: &[StreamTarget],
-) -> Vec<crate::cloud_show::ShowOutputSpec> {
+) -> Result<Vec<crate::cloud_show::ShowOutputSpec>> {
     use crate::streaming::StreamOutputOrientation::{Horizontal, Vertical};
-    [Horizontal, Vertical]
-        .into_iter()
-        .filter_map(|orientation| {
-            let videos: Vec<&VideoSettings> = targets
+    let mut specs = Vec::new();
+    for orientation in [Horizontal, Vertical] {
+        let videos: Vec<&VideoSettings> = targets
+            .iter()
+            .filter(|target| target.output_orientation == orientation)
+            .map(|target| target.output_video.as_ref().unwrap_or(session_video))
+            .collect();
+        let Some(first) = videos.first() else {
+            continue;
+        };
+        if orientation == Vertical && first.width >= first.height {
+            bail!(
+                "Videorc Cloud can't carry this vertical stream: the session would send it {}x{}, not a portrait picture.",
+                first.width,
+                first.height
+            );
+        }
+        specs.push(crate::cloud_show::ShowOutputSpec {
+            orientation,
+            width: first.width,
+            height: first.height,
+            fps: first.fps,
+            video_kbps: videos
                 .iter()
-                .filter(|target| target.output_orientation == orientation)
-                .map(|target| target.output_video.as_ref().unwrap_or(session_video))
-                .collect();
-            let first = videos.first()?;
-            Some(crate::cloud_show::ShowOutputSpec {
-                orientation,
-                width: first.width,
-                height: first.height,
-                fps: first.fps,
-                video_kbps: videos
-                    .iter()
-                    .map(|video| video.bitrate_kbps)
-                    .min()
-                    .unwrap_or(first.bitrate_kbps),
-                audio_kbps: CLOUD_FEED_AUDIO_KBPS,
-            })
-        })
-        .collect()
+                .map(|video| video.bitrate_kbps)
+                .min()
+                .unwrap_or(first.bitrate_kbps),
+            audio_kbps: CLOUD_FEED_AUDIO_KBPS,
+        });
+    }
+    Ok(specs)
 }
 
 /// The feed legs that replace the platform targets: `{serverUrl}/{streamKey}`
@@ -29396,15 +29484,23 @@ impl crate::cloud_show::CloudTestPusher for CloudTestFeedPusher {
 /// like a ready horizontal destination when there is one, else like the
 /// session; the vertical feed is the simulcast leg, so it exists only when
 /// one is armed. The show must have a horizontal ingest.
+///
+/// W284: on a portrait primary canvas (a 9:16 Studio) there is no simulcast
+/// leg: the primary is the vertical picture, so it feeds the vertical ingest
+/// too, and a show with only a vertical output is valid.
 fn cloud_resume_feed_targets(
     ingest: &[crate::cloud_show::ShowIngest],
     ready_targets: &[StreamTarget],
     simulcast_video: Option<&VideoSettings>,
+    portrait_primary: bool,
     tls: &FeedTlsVerification,
 ) -> Result<Vec<StreamTarget>> {
     use crate::streaming::StreamOutputOrientation::{Horizontal, Vertical};
-    if !ingest.iter().any(|entry| entry.orientation == Horizontal) {
+    if !portrait_primary && !ingest.iter().any(|entry| entry.orientation == Horizontal) {
         bail!("Videorc Cloud gave no horizontal ingest for this show.");
+    }
+    if ingest.is_empty() {
+        bail!("Videorc Cloud gave no ingest for this show.");
     }
     let mut feeds = Vec::new();
     for entry in ingest {
@@ -29415,6 +29511,10 @@ fn cloud_resume_feed_targets(
                 .and_then(|target| target.output_video.clone()),
             Vertical => match simulcast_video {
                 Some(video) => Some(video.clone()),
+                None if portrait_primary => ready_targets
+                    .iter()
+                    .find(|target| target.output_orientation == Vertical)
+                    .and_then(|target| target.output_video.clone()),
                 None => continue,
             },
         };
@@ -29651,7 +29751,7 @@ mod cloud_seam_tests {
 
     #[test]
     fn output_specs_are_one_per_orientation_at_the_lowest_bitrate() {
-        let specs = cloud_output_specs(&default_video_settings(), &platforms());
+        let specs = cloud_output_specs(&default_video_settings(), &platforms()).unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].orientation, Horizontal);
         assert_eq!(
@@ -29665,6 +29765,23 @@ mod cloud_seam_tests {
         assert_eq!(specs[0].audio_kbps, 160);
         assert_eq!(specs[1].orientation, Vertical);
         assert_eq!((specs[1].width, specs[1].height), (1080, 1920));
+    }
+
+    /// W284: a vertical output the cloud would get as landscape is refused,
+    /// never sent for the cloud to fit into its 9:16 page.
+    #[test]
+    fn a_landscape_vertical_output_is_refused() {
+        let landscape_vertical = vec![target(
+            "youtube-vertical",
+            StreamPlatform::Youtube,
+            "rtmp://a.rtmp.youtube.com/live2/v-key",
+            Vertical,
+            video(1920, 1080, 30, 6000),
+        )];
+        let error = cloud_output_specs(&default_video_settings(), &landscape_vertical)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1920x1080"), "{error}");
     }
 
     #[test]
@@ -29782,7 +29899,8 @@ mod cloud_seam_tests {
         // A vertical scene is armed: both feeds, the vertical one at the
         // simulcast profile, the horizontal one like the ready destination.
         let both =
-            cloud_resume_feed_targets(&ingest, &platforms(), Some(&portrait), &roots()).unwrap();
+            cloud_resume_feed_targets(&ingest, &platforms(), Some(&portrait), false, &roots())
+                .unwrap();
         assert!(
             both.iter()
                 .all(|feed| feed.tls_verification == Some(roots()))
@@ -29805,7 +29923,8 @@ mod cloud_seam_tests {
         // No vertical scene armed and no ready destination (every one of
         // them a sign-in without a key): the horizontal feed alone, encoded
         // like the session.
-        let horizontal_only = cloud_resume_feed_targets(&ingest, &[], None, &roots()).unwrap();
+        let horizontal_only =
+            cloud_resume_feed_targets(&ingest, &[], None, false, &roots()).unwrap();
         assert_eq!(horizontal_only.len(), 1);
         assert_eq!(horizontal_only[0].output_orientation, Horizontal);
         assert_eq!(horizontal_only[0].output_video, None);
@@ -29816,10 +29935,33 @@ mod cloud_seam_tests {
                 &[ingest[1].clone()],
                 &platforms(),
                 Some(&portrait),
+                false,
                 &roots()
             )
             .is_err()
         );
+    }
+
+    /// W284: a 9:16 Studio's resume. Its one portrait picture feeds the
+    /// vertical ingest, and a show with only a vertical output resumes.
+    #[test]
+    fn a_portrait_studio_resume_feeds_the_vertical_ingest_from_the_primary() {
+        let vertical_only = [ingest(Vertical, "sh_abc-v?key=ingestSECRET")];
+        let portrait = video(1080, 1920, 30, 6000);
+        let ready = vec![target(
+            "youtube-vertical",
+            StreamPlatform::Youtube,
+            "rtmp://a.rtmp.youtube.com/live2/v-key",
+            Vertical,
+            portrait.clone(),
+        )];
+        let feeds =
+            cloud_resume_feed_targets(&vertical_only, &ready, None, true, &roots()).unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].output_orientation, Vertical);
+        assert_eq!(feeds[0].output_video.as_ref(), Some(&portrait));
+        // A landscape Studio without a vertical scene still has no vertical feed.
+        assert!(cloud_resume_feed_targets(&vertical_only, &ready, None, false, &roots()).is_err());
     }
 
     #[test]
@@ -55608,6 +55750,125 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.output.video.width = 1440;
         params.output.video.height = 2560;
         validate_outputs(&params).unwrap();
+    }
+
+    /// W284: a 9:16 Studio (portrait canvas, no simulcast leg) that records
+    /// and streams to a vertical and a horizontal destination. Every stream
+    /// leg draws the one portrait canvas, so every leg, and every output
+    /// Videorc Cloud is told about, must be portrait. Before the fix the
+    /// landscape stream presets made a 1920x1080 leg that redrew the portrait
+    /// scene into 16:9, and the cloud fitted that into its 9:16 page again.
+    #[test]
+    fn w284_nine_sixteen_studio_streams_portrait_everywhere() {
+        use crate::streaming::StreamOutputOrientation as Orientation;
+        let size = |video: &VideoSettings| format!("{}x{}", video.width, video.height);
+        let mut params = base_params(true, true);
+        params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        params.output.video = portrait_1080();
+        params.streaming = Some(streaming_with_orientations(&[
+            Orientation::Vertical,
+            Orientation::Horizontal,
+        ]));
+        let validated = validate_outputs(&params).map_err(|error| error.to_string());
+        eprintln!("W284 record+stream validate: {validated:?}");
+
+        let plan = resolve_provider_stream_output_plan_with_separate_roles(&params, true).unwrap();
+        let target_sizes: Vec<String> = plan.targets.iter().map(|t| size(&t.video)).collect();
+        eprintln!(
+            "W284 plan: targets {target_sizes:?}, stream leg {}, separate role {}",
+            size(&plan.stream_video),
+            plan.separate_encoded_output_role
+        );
+        let aux = recording_compositor_stream_output(
+            &params,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+        )
+        .unwrap();
+        eprintln!(
+            "W284 Mac stream compositor leg: {:?}",
+            aux.as_ref()
+                .map(|leg| format!("{}x{}", leg.width, leg.height))
+        );
+
+        let mut ready = resolve_stream_targets(params.streaming.as_ref().unwrap()).ready;
+        apply_provider_output_plan_to_ready_targets(&params, &mut ready).unwrap();
+        let direct: Vec<String> = ready
+            .iter()
+            .map(|t| size(t.output_video.as_ref().unwrap_or(&params.output.video)))
+            .collect();
+        eprintln!("W284 direct RTMP legs: {direct:?}");
+        let specs = cloud_output_specs(&params.output.video, &ready).unwrap();
+        let cloud: Vec<String> = specs
+            .iter()
+            .map(|spec| format!("{:?} {}x{}", spec.orientation, spec.width, spec.height))
+            .collect();
+        eprintln!("W284 cloud outputs: {cloud:?}");
+
+        let mut stream_only = params.clone();
+        stream_only.output.record_enabled = false;
+        let normalized =
+            normalize_stream_only_output_video(&mut stream_only).map_err(|error| error.to_string());
+        let stream_only_validated =
+            validate_outputs(&stream_only).map_err(|error| error.to_string());
+        eprintln!(
+            "W284 stream-only: canvas {}, normalize {normalized:?}, validate {stream_only_validated:?}",
+            size(&stream_only.output.video)
+        );
+
+        let portrait = |video: &VideoSettings| video.height > video.width;
+        assert_eq!(validated, Ok(()));
+        assert!(
+            plan.targets.iter().all(|t| portrait(&t.video)),
+            "{target_sizes:?}"
+        );
+        assert!(portrait(&plan.stream_video), "{}", size(&plan.stream_video));
+        assert!(
+            aux.as_ref().is_some_and(|leg| leg.height > leg.width),
+            "the Mac stream leg redraws the portrait scene into 16:9"
+        );
+        assert!(direct.iter().all(|s| s == "1080x1920"), "{direct:?}");
+        assert!(
+            specs.iter().all(|spec| spec.height > spec.width),
+            "a 9:16 Studio tells Videorc Cloud its feed is landscape: {cloud:?}"
+        );
+        assert_eq!(normalized, Ok(()));
+        assert_eq!(stream_only_validated, Ok(()));
+        assert!(portrait(&stream_only.output.video));
+    }
+
+    /// W284 (review 6374274103): a 9:16 Studio recording at another bitrate
+    /// gets an upright companion stream leg; the plan's streaming ceiling,
+    /// the 4K test and the 4K profile read in either orientation.
+    #[test]
+    fn w284_upright_companion_leg_entitlements_and_4k_read_either_way() {
+        use crate::streaming::StreamOutputOrientation as Orientation;
+        let mut params = base_params(true, true);
+        params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        params.output.video = VideoSettings {
+            bitrate_kbps: 9000,
+            ..portrait_1080()
+        };
+        params.streaming = Some(streaming_with_orientations(&[Orientation::Vertical]));
+        let leg = recording_compositor_stream_output(
+            &params,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+        )
+        .unwrap()
+        .expect("a companion stream leg beside the 9000 kbps recording");
+        assert_eq!((leg.width, leg.height), (1080, 1920));
+        validate_session_entitlements(&params, &entitlements::basic_entitlements()).unwrap();
+
+        let mut youtube_4k = video_preset_defaults(VideoPreset::StreamYoutube4k30);
+        assert!(is_true_4k_stream_output(&youtube_4k));
+        validate_stream_profile_for_provider(StreamPlatform::Youtube, &youtube_4k).unwrap();
+        youtube_4k = upright_video(youtube_4k);
+        assert_eq!((youtube_4k.width, youtube_4k.height), (2160, 3840));
+        assert!(is_true_4k_stream_output(&youtube_4k));
+        validate_stream_profile_for_provider(StreamPlatform::Youtube, &youtube_4k).unwrap();
+        let portrait_1440 = upright_video(video_preset_defaults(VideoPreset::Tutorial1440p30));
+        assert!(!is_true_4k_stream_output(&portrait_1440));
+        assert!(above_1080p(&portrait_1440));
+        assert!(!above_1080p(&portrait_1080()));
     }
 
     fn portrait_1080() -> VideoSettings {

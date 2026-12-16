@@ -394,6 +394,29 @@ fn the_streaming_profile_gate_follows_the_plans_streaming_limit() {
     assert_eq!(gates.recording_profile, None);
 }
 
+/// W284 (review 6374274103): a 9:16 Studio streams its presets upright, and
+/// the streaming profile gate lets that through on the default and on a
+/// signed plan. Before, the upright 1080x1920 read as "above 1080p" and Go
+/// Live was blocked for every 9:16 Studio.
+#[test]
+fn a_nine_sixteen_studio_passes_the_streaming_profile_gate() {
+    let vertical = |mut snapshot: StudioSnapshot| {
+        snapshot.settings.capture.video = video(1080, 1920, 30);
+        let doc = &mut snapshot.settings.capture_doc;
+        doc["layout"] = json!({ "layoutPreset": "vertical-camera-only" });
+        doc["video"] = json!({ "preset": "custom", "width": 1080, "height": 1920, "fps": 30, "bitrateKbps": 6000 });
+        doc["streaming"]["enabled"] = json!(true);
+        doc["streaming"]["defaultOutputPreset"] = json!("stream-youtube-1080p30");
+        doc["streaming"]["defaultBitrateKbps"] = json!(10000);
+        snapshot
+    };
+    for snapshot in [vertical(idle()), vertical(plan(|_| {}))] {
+        let gates = gates_of(&snapshot);
+        assert_eq!(gates.streaming_profile, None, "{gates:?}");
+        assert_eq!(gates.recording_profile, None, "{gates:?}");
+    }
+}
+
 #[test]
 fn the_livestreaming_gate_follows_the_plans_capability() {
     let snapshot = plan(|e| {
