@@ -1,13 +1,15 @@
 # Plan 266: Control everything in Videorc through MCP
 
-> **Executor instructions**: this is a plan. Nothing here is built yet. Work
-> the slices in [Slices](#slices) in order, one draft PR each (the repo's
-> batching rules in `AGENTS.md` apply: drafts first, push when the slice is
-> done, a few minutes between merges, and put these rules in any brief you
-> hand a helper agent). M0 comes first because every later slice depends on
-> it. Read [STOP conditions](#stop-conditions) before each slice. The
-> [Owner questions](#owner-questions) need answers before M0 starts; build
-> to the recommended answers if the owner says "go with your picks".
+> **Executor instructions**: work the slices in [Slices](#slices) in order,
+> M0a first (every later slice depends on it). The owner and coordinator
+> chose **one draft PR for all slices** (#3155, branch
+> `feat/mcp-full-control`): one commit or a few per slice, each naming its
+> slice, pushed when the slice is done, and the PR body keeps a checklist
+> with each slice's done-when check and its status. Slices run one after
+> another, never as paired lanes (they all edit `agent-tools.json`,
+> `docs/agents-mcp.md`, `smoke-agent-mcp-app.mjs` and the tool-count tests).
+> Read [STOP conditions](#stop-conditions) before each slice. Q1 to Q4 and
+> the review's calls are decided (see [Owner questions](#owner-questions)).
 
 ## Status
 
@@ -226,6 +228,9 @@ setting that unlocks them. A slice that would need one stops (STOP).
 | Wake word and Sidekick's voice confirm | Sidekick's own safety switch |
 | Import from OBS | Reads stream keys |
 | Export a support bundle | Logs leave the computer with it |
+| Turn on Cloud ISO, cloud clips or the cloud archive while the streamer's consent for it is off (R2) | Consent is the streamer's own act |
+| Read a pairing code: Phone remote pairing, the Stream Deck token, an agent's connect line (R3) | A secret on screen; `get_picture` would read it back |
+| Export or import viewer memory (R9) | Personal data leaving or arriving |
 | Global shortcuts | OS registration; little to gain, easy to break |
 
 **Read-only views** (rule "read"): the plan and what Premium unlocks, app
@@ -239,17 +244,27 @@ A new catalog field, `confirm: "ask"`, marks tools that change what the
 public sees, cost something, or can't be undone. The backend admits the
 call, then the Studio shows a card naming the agent and the action
 ("Claude Desktop wants to delete the banner Sponsor. Allow / Deny"). The
-call waits for the click, up to 60 s, like `go_live`'s 60 s answer today.
+call waits for the click, up to 45 s (R6).
 Deny or no answer is a refusal with `code: "denied"` or `"no-answer"`.
 Stop agents clears every open card.
 
-New tools that ask: `delete_scene`, `delete_asset` (banner, takeover,
-sound, background), HTML banner import, the camera background effect going
-from an effect to Off, SRT Camera changes, the X title while live, cancel
-an upcoming stream, the Discord test post, sending the stream report, a
-chat command delete, opening and closing the Cloud room, a new invite
-link, letting a guest in, removing or banning a guest, the cloud show's go
-live.
+New tools that **always** ask: `delete_scene`, `delete_asset` (banner,
+takeover, sound, background), HTML banner import, the camera background
+effect going from an effect to Off, SRT Camera changes, the X title while
+live, cancel an upcoming stream, the Discord test post, sending the stream
+report, a chat command delete, marker delete and Notes overwrite (R4),
+opening and closing the Cloud room, a new invite link, every guest action
+and the room door (R1), cloud recording (R1), the cloud show's go live.
+
+New tools that ask **under the switch** (R3): the stream report email
+address, saving a chat command's reply, editing or duplicating a scheduled
+stream, Discord pings and links, the Cloud room screen share and camera
+on.
+
+**Timing (R6).** The card waits at most 45 s (`CONFIRM_TIMEOUT`), then the
+tool runs with its own deadline. The bridge's wait for a tool that can ask
+covers both (45 s plus the longest run, `go_live`'s 60 s, plus a margin).
+A card answered after its deadline never runs its action.
 
 Existing tools that the matrix marks "ask" (`go_live`, `schedule_stream`,
 `delete_recording`) run without asking today by the owner's D2. This plan
@@ -276,11 +291,15 @@ can't change scenes. Turn on Scenes for it in Settings, Remote, Agents."
 | Setup | scenes, camera, assets, settings, chat commands, Discord, watchdog, report |
 | Cloud room | the room, guests, stage, cloud recording |
 
-Agents connected before this plan get every set that holds today's 44
-tools (Look, Run the show, Arrange, Chat and Sidekick, Go live, Library,
-and Setup for `update_settings` and `edit_banner`), so nothing they can do
-today stops working. New agents get the sets of Q2. The sets also keep
-the tool list short (D6).
+Agents connected before this plan keep **exactly today's 44 tools** (R5):
+their record carries the sets that hold them (Look, Run the show, Arrange,
+Chat and Sidekick, Go live, Library, Setup) **and** a plan-209 grant that
+admits only the tools the catalog marks `since: 209`. A plan 266 tool in
+one of those sets stays out until the streamer changes that agent's sets
+in Settings, which drops the plan-209 grant. New agents get the sets of
+Q2. `stop` is in Run the show (an agent that may start a recording may
+stop it); `start_recording` too. The sets also keep the tool list short
+(D6).
 
 ### Notices
 
@@ -297,6 +316,11 @@ These are [Owner questions](#owner-questions) Q1 to Q4, with the
 recommended answer in bold.
 
 ### Recommended (the executor builds these unless the owner changes them)
+
+**Numbering.** This plan's decisions below are **P266-D1 to P266-D11**. A
+bare "D2" elsewhere in this plan (as in Q1's "keep D2") means plan 209's
+D2 (agents act without prompts); this plan's own are named P266-Dn where
+it matters. In the headings below, "D1" to "D11" are P266-D1 to P266-D11.
 
 - **D1 Same door, same rules.** Every new tool goes through the existing
   path: catalog entry, schema check, rate family, Activity row, allowlisted
@@ -361,7 +385,8 @@ recommended answer in bold.
      hold the session open over the stateless listener (M11). If it can't,
      stop at step 1.
 - **D10 Viewer text is still data** (plan 209 D18). Every new read that
-  carries viewer-written text (caption text, guest names, viewer memory)
+  carries viewer-written text (caption text, guest names, viewer memory,
+  `read_recording_chat`, `sidekick_inbox`'s viewer questions, `get_viewer`)
   uses `viewer`-named fields and the same instructions.
 - **D11 Paths.** Tools that import a file (`import_asset`,
   `import_recording`) take a full path on this computer, like
@@ -373,62 +398,62 @@ recommended answer in bold.
 New tools and extensions, by slice. Shapes are the contract; executors
 keep each control's own locks and sentences.
 
-| Slice | Tool | Inputs (all optional unless noted) | Runs in | Rule |
-| --- | --- | --- | --- | --- |
-| M1 | `get_status` + | `since`, `waitSeconds`; adds `plan`, `app` (version, update waiting), `permissions`, `health`, `alerts`, `levels` | backend + Studio | read |
-| M1 | `set_audio` + | `microphone.noiseReduction`, `microphone.echoGuard`, `microphone.keepReady`, `sounds.gainDb`, `sounds.hearWhileIdle` | Studio | open |
-| M1 | `open_window` + | `window` adds every page, `captions-reader`, `health` | Studio | open |
-| M1 | `handle_alert` | `alertId` (req), `action`: acknowledge, snooze; `minutes` | backend | open |
-| M1 | `retry_capture` | none | backend | open |
-| M1 | `get_activity` | `limit`, `cursor` (this agent's rows only) | backend | read |
-| M2 | `create_scene` | `name` (req), `from`: current, preset, scene id; `preset`, `orientation` | Studio | open |
-| M2 | `edit_scene` | `sceneId` (req), `name`, `position`, `followApp`, `saveAudio` | Studio | open |
-| M2 | `delete_scene` | `sceneId` (req) | Studio | ask |
-| M2 | `set_layout` | `preset`, `orientation`, `screenFraming`, `animateChanges`, `vertical` (layout, framing) | Studio | open |
-| M2 | `move_on_scene` + | `crop`, `order` (front, back, forward, backward) | Studio | open |
-| M3 | `import_asset` | `kind` (req): banner, takeover, sound, background; `path` (req); `name`; `html` (banner from a folder: ask) | backend | open / ask |
-| M3 | `edit_asset` | `kind`, `id` (req); `name`, `position`, `banner.hideAfter`, `banner.repeat`, `sound.mode`, `sound.volume`, `background.style` | backend + Studio | open |
-| M3 | `delete_asset` | `kind`, `id` (req) | backend | ask |
-| M3 | `edit_marker` | `recordingId`, `markerId` (req); `title` or `delete: true` | backend | open |
-| M3 | `set_scene_item` + | `item: chat` with `shown` | Studio | open |
-| M4 | `manage_clean_cut` | `recordingId` (req), `action`: cancel, save (renders the current cut) | backend | open |
-| M4 | `import_recording` | `path` (req), `title` | backend | open |
-| M4 | `duplicate_recording` | `recordingId` (req) | backend | open |
-| M4 | `repair_recording` | `recordingId` (req), `action`: check, repair, restore | backend | open |
-| M4 | `reduce_noise` | `recordingId` (req), `cancel` | backend | open |
-| M4 | `read_recording_chat` | `recordingId` (req), `cursor`, `limit` | backend | read |
-| M5 | `set_camera` | `mirror`, `zoom`, `panX`, `panY`, `framing`, `look` (brightness, contrast, saturation, reset), `lowLight` | Studio | open |
-| M5 | `set_camera_background` | `effect`: off, blur, picture, green-screen; `strength`, `pictureId`, `greenScreen` (similarity, smoothness, spill) | Studio | open; ask to Off |
-| M5 | `set_ring_light` | `on`, `display`, `brightness`, `warmth`, `width`, `edges` | Studio | open |
-| M5 | `set_srt_camera` | `on`, `port`, `renewPassphrase`; never returns the passphrase or address | backend | ask |
-| M6 | `update_stream_info` + | `youtube.madeForKids`, `twitch.language`, `x.announce`, `thumbnailPath` | Studio | open |
-| M6 | `set_live_title` | `title` (req), `destinations` (X today) | backend | ask |
-| M6 | `set_destinations` + | per destination `quality`; `vertical` on or off | Studio | open |
-| M6 | `update_settings` + | `saveRecording`, `encoder`, `openStreamManagerOnLive`, `captionsOutputs`, `captionsStyle`, `captionsTextSize` | Studio | open |
-| M6 | `run_performance_check` | `apply` (use the result) | backend + Studio | open |
-| M7 | `list_upcoming` | `cursor` | backend | read |
-| M7 | `edit_upcoming` | `id` (req), `action`: edit, duplicate, cancel (ask), use-for-go-live; edit fields as `schedule_stream` | backend + Studio | open / ask |
-| M7 | `manage_chat_commands` | `action`: list, save, delete (ask), list-on, list-off; `command`, `reply`, `cooldown` | backend | open / ask |
-| M7 | `set_announcements` | `discord` (on, post as, ping, links), `testPost` (ask); `emotes` (7TV, Twitch GIFs) | backend | open / ask |
-| M7 | `set_alerts` | watchdog checks, muted-after, system notifications | backend | open |
-| M7 | `set_stream_report` | `email`, `history`, `sendLast` (ask) | backend | open / ask |
-| M8 | `configure_sidekick` | `answers`, `banter`, `tone`, `rules`, `flagSensitivity`, `persona` (name, personality), `avatarId` (from the library) | backend + Studio | open |
-| M8 | `avatar_react` | `reaction` (req) | backend | open |
-| M8 | `sidekick_inbox` | `action`: list, answered, dismiss, restore, done; `id` | backend | open |
-| M8 | `read_captions` | `since`, `waitSeconds` | backend | read |
-| M8 | `get_viewer` | `name` or `viewerId`: the streamer's notes and links, read-only | backend | read |
-| M8 | `notes` | `action`: read, write, append; `text` | Studio | open |
-| M8 | `get_settings` + | the password-manager hide list, the notification list | Studio | read |
-| M9 | `get_room` | none: open or closed, door, guests waiting and in, stage, invite link present (never the link unless asked, ask) | backend | read |
-| M9 | `set_room` | `open` (ask), `close` (ask), `door`, `newInvite` (ask), `presentation` | backend | open / ask |
-| M9 | `handle_guest` | `guestId` (req), `action`: let-in (ask), decline, mute, unmute, rename, remove (ask), ban (ask) | backend | open / ask |
-| M10 | `set_stage` | `layout`, `spotlight`, `bringOn`, `backstage` | backend | open |
-| M10 | `set_room_media` | `microphone`, `camera`, `shareScreen` | Studio | open |
-| M10 | `set_cloud_recording` | `recording` on/off, `iso` on/off, `clips` on/off, `archive` action | backend | open |
-| M10 | `list_cloud_recordings` | `cursor`; `download` (`id`) | backend | read / open |
-| M10 | `go_live`, `stop` + | in a room, through `cloud.show.goLive` and `end`, with `handOff` | Studio | ask / open |
+| Slice | Tool | Inputs (all optional unless noted) | Runs in | Set | Rule |
+| --- | --- | --- | --- | --- | --- |
+| M1 | `get_status` + | `since`, `waitSeconds`; adds `plan`, `app` (version, update waiting), `permissions`, `health`, `alerts`, `levels` | backend + Studio | look | read |
+| M1 | `set_audio` + | `microphone.noiseReduction`, `microphone.echoGuard`, `microphone.keepReady`, `sounds.gainDb`, `sounds.hearWhileIdle` | Studio | run-the-show | open |
+| M1 | `open_window` + | `window` adds every page, `captions-reader`, `health` | Studio | run-the-show | open; never a page with a pairing code (R3) |
+| M1 | `handle_alert` | `alertId` (req), `action`: acknowledge, snooze; `minutes` | backend | run-the-show | open |
+| M1 | `retry_capture` | none | backend | run-the-show | open |
+| M1 | `get_activity` | `limit`, `cursor` (this agent's rows only) | backend | look | read |
+| M2 | `create_scene` | `name` (req), `from`: current, preset, scene id; `preset`, `orientation` | Studio | setup | open |
+| M2 | `edit_scene` | `sceneId` (req), `name`, `position`, `followApp`, `saveAudio` | Studio | setup | open |
+| M2 | `delete_scene` | `sceneId` (req) | Studio | setup | ask |
+| M2 | `set_layout` | `preset`, `orientation`, `screenFraming`, `animateChanges`, `vertical` (layout, framing) | Studio | arrange | open |
+| M2 | `move_on_scene` + | `crop`, `order` (front, back, forward, backward) | Studio | arrange | open |
+| M3 | `import_asset` | `kind` (req): banner, takeover, sound, background; `path` (req); `name`; `html` (banner from a folder: ask) | backend | setup | open / ask |
+| M3 | `edit_asset` | `kind`, `id` (req); `name`, `position`, `banner.hideAfter`, `banner.repeat`, `sound.mode`, `sound.volume`, `background.style` | backend + Studio | setup | open |
+| M3 | `delete_asset` | `kind`, `id` (req) | backend | setup | ask |
+| M3 | `edit_marker` | `recordingId`, `markerId` (req); `title` or `delete: true` | backend | library | open; delete asks (R4) |
+| M3 | `set_scene_item` + | `item: chat` with `shown` | Studio | arrange | open |
+| M4 | `manage_clean_cut` | `recordingId` (req), `action`: cancel, save (renders the current cut) | backend | library | open |
+| M4 | `import_recording` | `path` (req), `title` | backend | library | open |
+| M4 | `duplicate_recording` | `recordingId` (req) | backend | library | open |
+| M4 | `repair_recording` | `recordingId` (req), `action`: check, repair, restore | backend | library | open |
+| M4 | `reduce_noise` | `recordingId` (req), `cancel` | backend | library | open |
+| M4 | `read_recording_chat` | `recordingId` (req), `cursor`, `limit` | backend | look | read |
+| M5 | `set_camera` | `mirror`, `zoom`, `panX`, `panY`, `framing`, `look` (brightness, contrast, saturation, reset), `lowLight` | Studio | setup | open |
+| M5 | `set_camera_background` | `effect`: off, blur, picture, green-screen; `strength`, `pictureId`, `greenScreen` (similarity, smoothness, spill) | Studio | setup | open; ask to Off |
+| M5 | `set_ring_light` | `on`, `display`, `brightness`, `warmth`, `width`, `edges` | Studio | run-the-show | open |
+| M5 | `set_srt_camera` | `on`, `port`, `renewPassphrase`; never returns the passphrase or address | backend | setup | ask |
+| M6 | `update_stream_info` + | `youtube.madeForKids`, `twitch.language`, `x.announce`, `thumbnailPath` | Studio | go-live | open |
+| M6 | `set_live_title` | `title` (req), `destinations` (X today) | backend | go-live | ask |
+| M6 | `set_destinations` + | per destination `quality`; `vertical` on or off | Studio | go-live | open |
+| M6 | `update_settings` + | `saveRecording`, `encoder`, `openStreamManagerOnLive`, `captionsOutputs`, `captionsStyle`, `captionsTextSize` | Studio | setup | open |
+| M6 | `run_performance_check` | `apply` (use the result) | backend + Studio | setup | open |
+| M7 | `list_upcoming` | `cursor` | backend | look | read |
+| M7 | `edit_upcoming` | `id` (req), `action`: edit, duplicate, cancel (ask), use-for-go-live; edit fields as `schedule_stream` | backend + Studio | go-live | edit, duplicate under the switch (R3); cancel asks |
+| M7 | `manage_chat_commands` | `action`: list, save, delete (ask), list-on, list-off; `command`, `reply`, `cooldown` | backend | setup | save under the switch (R3); delete asks |
+| M7 | `set_announcements` | `discord` (on, post as, ping, links), `testPost` (ask); `emotes` (7TV, Twitch GIFs) | backend | setup | ping, links under the switch (R3); testPost asks |
+| M7 | `set_alerts` | watchdog checks, muted-after, system notifications | backend | setup | open |
+| M7 | `set_stream_report` | `email`, `history`, `sendLast` (ask) | backend | setup | email under the switch (R3); sendLast asks |
+| M8 | `configure_sidekick` | `answers`, `banter`, `tone`, `rules`, `flagSensitivity`, `persona` (name, personality), `avatarId` (from the library) | backend + Studio | chat-and-sidekick | open |
+| M8 | `avatar_react` | `reaction` (req) | backend | chat-and-sidekick | open |
+| M8 | `sidekick_inbox` | `action`: list, answered, dismiss, restore, done; `id` | backend | chat-and-sidekick | open |
+| M8 | `read_captions` | `since`, `waitSeconds` | backend | look | read |
+| M8 | `get_viewer` | `name` or `viewerId`: the streamer's notes and links, read-only | backend | look | read |
+| M8 | `notes` | `action`: read, write, append; `text` | Studio | run-the-show | read, append open; write asks (R4) |
+| M8 | `get_settings` + | the password-manager hide list, the notification list | Studio | look | read |
+| M9 | `get_room` | none: open or closed, door, guests waiting and in, stage, invite link present (never the link unless asked, ask) | backend | look | read |
+| M9 | `set_room` | `open` (ask), `close` (ask), `door`, `newInvite` (ask), `presentation` | backend | cloud-room | open, close, newInvite, door ask (R1) |
+| M9 | `handle_guest` | `guestId` (req), `action`: let-in (ask), decline, mute, unmute, rename, remove (ask), ban (ask) | backend | cloud-room | every action asks (R1) |
+| M10 | `set_stage` | `layout`, `spotlight`, `bringOn`, `backstage` | backend | cloud-room | asks (R1) |
+| M10 | `set_room_media` | `microphone`, `camera`, `shareScreen` | Studio | cloud-room | microphone open; shareScreen, camera on under the switch (R3) |
+| M10 | `set_cloud_recording` | `recording` on/off, `iso` on/off, `clips` on/off, `archive` action | backend | cloud-room | asks (R1); iso, clips, archive need consent already on (R2) |
+| M10 | `list_cloud_recordings` | `cursor`; `download` (`id`) | backend | look | read / open |
+| M10 | `go_live`, `stop` + | in a room, through `cloud.show.goLive` and `end`, with `handOff` | Studio | go-live | ask / open |
 
-Count: 44 today, 42 new tools, 11 extended. 86 in all, split across
+Every tool names its set (R5). Count: 44 today, 42 new tools, 11 extended. 86 in all, split across
 eight tool sets so no agent has to list them all. `edit_banner` stays as
 it is for old clients; `import_asset` and `edit_asset` cover it for new
 ones.
@@ -451,8 +476,10 @@ Each slice: one agent, one draft PR. Every slice also:
 **Gates for every slice** (the smallest that proves it, then the broader
 one before handing off):
 
-- `cargo test -p videorc-backend agent` (catalog, admission, guards, rate
-  limits, backend tools)
+- `cargo test -p videorc-backend --bin videorc-backend -j 1 agent`
+  (catalog, admission, guards, rate limits, backend tools). Never the plain
+  form: it built ~41 GB and ran out of memory on the Mac. Mac builds are
+  serial and wait for the coordinator's GO.
 - `cargo test -p videorc-app-core agent` (the GPUI Studio executors,
   `studio/agent_tests.rs`, catalog parity)
 - `node --test scripts/lib/agent-mcp-client.test.mjs scripts/lib/mcpb.test.mjs`
@@ -464,36 +491,61 @@ one before handing off):
 - `cargo clippy -p videorc-backend --all-targets -- -D warnings`,
   `cargo fmt --check --all`, `pnpm typecheck`, `pnpm lint`
 - Plus the area smokes AGENTS.md names for what the slice touches (listed
-  per slice).
+  per slice), run with `VIDEORC_APP=gpui` (R8). `smoke:srt-camera`,
+  `smoke:recording-studio` and `smoke:rnnoise` have no GPUI mode: M1, M2
+  and M5 rely on `VIDEORC_APP=gpui pnpm smoke:agent-mcp` for those paths
+  until one is added.
 
-### M0. Tool sets, ask first, error codes, GPUI-only tools. Size M.
+### M0a. Backend: tool sets, ask first, codes, GPUI-only tools. Size M.
 
 Route: Claude Hub Opus (security-shaped).
 
-- Catalog fields: `confirm` (`never` default, `ask`), `apps`, `set` (the
-  tool set). Loaders in `agent_tools.rs` and `shared/agent-tools.ts`, and
-  the fixture tests on both sides.
-- Registry: tool sets per agent, migration that gives existing agents
-  today's sets (D3). `agents.create` takes sets; a new
-  `agents.update` changes them (admin/renderer only, never the Agent
-  role).
-- Admission: `tools/list` filtered by sets and by the attached Studio's
-  `apps`; calls outside refused with `not-allowed` or `not-in-this-app`.
-- Ask first: the confirm card in the GPUI Studio (videorc-design skill,
-  Liquid Chrome card with Allow and Deny, the agent's name), the
-  per-agent "Ask before public or hard-to-undo actions" switch, Stop
-  clears open cards.
-- `structuredContent.code` on every refusal (D8), mapped from the
-  existing sentences.
-- Settings, Remote, Agents: tool sets on Connect and on each row; the
-  switch.
+- Catalog fields: `set` (required; a tool without one fails both loaders),
+  `apps`, `gpuiOnly` (argument paths an Electron Studio can't run),
+  `confirm` (`never`, `ask`, `switch`), `askWhen`, `ask` (the card's
+  sentence), `since` (209 or 266, for R5). Loaders in `agent_tools.rs` and
+  `shared/agent-tools.ts`, and the fixture tests on both sides.
+- Registry: tool sets and the switch per agent; agents saved before plan
+  266 keep the plan-209 grant (R5). `agents.create` takes sets and the
+  switch (absent: plan 209's grant, switch off, as the Electron Settings
+  sends); a new `agents.update` changes them (renderer and admin, never the
+  Agent role) and drops the plan-209 grant when it sets the sets.
+- Admission: `tools/list` filtered by the agent's grant and by the
+  attached Studio's app; calls outside refused with `not-allowed` or
+  `not-in-this-app`; `gpuiOnly` arguments refused on Electron.
+- Ask first in the backend: `agent.confirm` to the GPUI Studio (never the
+  FIFO intent lane), `agent.confirm.answer` (renderer-only), 45 s, Stop and
+  Remove close open cards (`agent.confirm.closed`). With no GPUI Studio
+  the call is refused and never runs.
+- `structuredContent.code` on every refusal (D8).
+- The bridge: its offline list is Look (platform-filtered) until the app
+  answers, then `notifications/tools/list_changed`; its wait covers card
+  plus run for tools that can ask.
 
 Done when: an agent with only Look gets 11 tools from `tools/list` and a
-`not-allowed` refusal for `switch_scene`; an existing agent keeps all 44;
-a test tool marked `ask` waits for Allow, refuses on Deny and after 60 s;
-an Electron Studio hides a test `apps: ["gpui"]` tool. Extra gates:
-`pnpm smoke:remote-control` and `pnpm smoke:remote-lan` (allowlists
-unchanged).
+`not-allowed` refusal for `switch_scene`; an existing agent keeps exactly
+the 44 and gets no plan 266 tool; a test tool marked `ask` waits for
+Allow, refuses on Deny and after its deadline, and never runs when Allow
+lands after the deadline; an Electron Studio hides a test `apps: ["gpui"]`
+tool and refuses a `gpuiOnly` argument; on Electron (Windows) an agent
+whose call would ask gets `not-in-this-app` and nothing runs. Gate:
+`cargo test -p videorc-backend --bin videorc-backend -j 1 agent`, the
+desktop parity tests. Extra gates: `pnpm smoke:remote-control` and
+`pnpm smoke:remote-lan` (allowlists unchanged).
+
+### M0b. GPUI ask card and Settings. Size M.
+
+Route: Claude Hub Opus (UI; videorc-design skill).
+
+- The ask card in the GPUI Studio: Liquid Chrome card naming the agent and
+  the action, Allow and Deny kit Buttons, a countdown; it goes when the
+  backend closes it.
+- Settings, Remote, Agents: tool sets on Connect (Q2's four on by default)
+  and on each agent's row, and the switch (on for new agents).
+
+Done when: `cargo test -p videorc-app-core agent` covers the card model
+(open, answer, closed, Stop) and the Connect defaults; light and dark by
+eye on the packaged app is the owner's acceptance step 9.
 
 ### M1. Health, levels and small live controls. Size S.
 
@@ -512,6 +564,10 @@ opens the Library page. Extra gates: `pnpm smoke:rnnoise`.
 
 Route: Claude Hub Opus (GPUI scene model, risky).
 
+- First: move the scene page's `move_scene` and `switch_orientation` (in
+  `apps/videorc/src/screens/...`) into `videorc-app-core`, where the Studio
+  executor lives, with the page calling the moved functions (R8). This is
+  the risky part.
 - `create_scene`, `edit_scene`, `delete_scene`, `set_layout`, and
   `move_on_scene`'s crop and order, all through the scene page's own
   functions (`insert_scenes`, `replace_listed_scene`, `delete_scene`,
@@ -615,6 +671,8 @@ to Notes and reads it back. Extra gates: `pnpm smoke:buddy-act`,
 
 Route: Claude Hub Opus (talk show, guests' privacy).
 
+- First: extend the `smoke:cloud-talk-show` fake Cloud room with a waiting
+  guest, let in, remove and ban (R8).
 - `get_room`, `set_room`, `handle_guest`.
 - The invite link is returned only from `set_room {newInvite}` after
   Allow, never from `get_room`.
@@ -662,13 +720,16 @@ Route: Neon (docs), Opus review.
 - `docs/agents-mcp.md`: a "What an agent can't do" section listing the
   never rows and why, the tool sets, the ask card, the error codes.
 
-Done when: the owner runs [Owner acceptance](#owner-acceptance).
+Done when: an agent runs [Owner acceptance](#owner-acceptance) steps 1 to 8
+on the packaged GPUI build and records the evidence (R8); step 9 (light and
+dark by eye) stays the owner's. The prompts name only tools in their
+stated sets: "Set up my stream" names the sets it needs (Setup, Go live)
+and says to turn them on first.
 
 ### Size
 
-Thirteen slices: three S, nine M, one S to M. About two to three weeks of
-agent time, run two lanes at once after M0 (M1 with M2, M3 with M4, M7
-with M8, M9 then M10).
+Fourteen slices (M0 split into M0a and M0b): three S, ten M, one S to M.
+About two to three weeks of agent time, one after another (R8).
 
 ## Owner questions
 
@@ -682,6 +743,59 @@ with M8, M9 then M10).
 - **Q3, decided:** Cloud talk show control **now** (M9, M10); any action
   that touches guests asks first.
 - **Q4, decided:** about **86 tools**, grouped in tool sets.
+
+**Decided by the coordinator on 2026-12-17**, after the plan review on
+#3155 (reversible calls; they override the text below where they differ):
+
+- **R1 Guests.** Every action that touches a guest asks first, **always**,
+  whatever the agent's switch says: let in, decline, mute, unmute, rename,
+  remove, ban, bring on stage, spotlight, send backstage, the room door, and
+  cloud recording (it records guests).
+- **R2 Consent.** An agent never gives the streamer's consent. Turning on
+  Cloud ISO, cloud clips or the cloud archive is a **never** row, unless the
+  streamer's consent for that feature is already on, in which case the
+  agent may use it (the tool never sends `consent: true` itself).
+- **R3 Public or leaking actions** join the switch ("Ask before public or
+  hard-to-undo actions"): changing the stream report email address, saving
+  a chat command's reply, editing or duplicating a scheduled stream,
+  Discord pings and links, and the Cloud room screen share and camera on.
+  An agent never sees a pairing code: `open_window` never opens a page that
+  shows one (Phone remote pairing, the Stream Deck token, an agent's
+  connect line).
+- **R4 Deletes.** Overwriting Notes and deleting a marker ask first (no
+  cheap undo); appending to Notes stays open. The rule: deletes ask unless
+  they go to the Trash.
+- **R5 Migration.** Agents that exist today keep exactly the tools they can
+  call today (the 44 of plan 209): a new tool never joins an existing
+  agent's grant silently, even inside a set it holds. The grant widens
+  only when the streamer changes that agent's sets in Settings. Every tool
+  belongs to exactly one set; a tool without a set fails the catalog.
+- **R6 Ask card timing.** The card waits at most **45 s**, so `no-answer`
+  returns before a 60 s client timeout. The bridge waits long enough for
+  card plus run on tools that can ask. A card that times out never runs its
+  action, even if Allow lands a moment later (tested at the edge).
+- **R7 Electron (Windows).** Arguments an Electron Studio can't run are
+  refused with `not-in-this-app`, never ignored (a per-argument list in
+  the catalog, `gpuiOnly`, stripped from Electron's `tools/list`). The
+  bridge's offline list honours tool sets (it lists Look until the app
+  answers, then sends `notifications/tools/list_changed`). Where Electron
+  has no ask card, a call that would ask answers "needs the new app" and
+  never runs. Agents made from the Electron Settings keep plan 209's grant
+  with the switch off.
+- **R8 Slices.** M0 splits into **M0a** (backend: sets, switch, ask,
+  timeout, codes, bridge list) and **M0b** (GPUI card and Settings UI). M2
+  starts by moving the scene page's `move_scene` and `switch_orientation`
+  into `videorc-app-core`. Area smokes run with `VIDEORC_APP=gpui`, and a
+  slice whose area smoke has no GPUI mode says so and relies on
+  `VIDEORC_APP=gpui pnpm smoke:agent-mcp`. Backend tests only as
+  `cargo test -p videorc-backend --bin videorc-backend -j 1 <filter>`,
+  serial, after the coordinator's GO. M9 starts by extending the fake
+  Cloud room. M12's done-when is agent-checkable. Slices run one after
+  another.
+- **R9 Coverage.** New matrix rows: live chat on and off, the Cloud room's
+  HTML page, avatar and audio routing, viewer memory export and import,
+  viewer lists in past recordings, scheduled-stream drafts.
+- **R10** One PR for all slices (#3155), with the checklist per slice.
 
 The questions as asked:
 
@@ -771,7 +885,18 @@ the owner asks for a live lab run:
 
 ## Review (Neon)
 
-Pending. The Neon review's findings and what changed go here.
+Reviewed on #3155 on 2026-12-17 (verdict CHANGES; Opus read it as another
+model's work while Neon on Antigravity stalled): review
+`pullrequestreview-6381945132`. It confirmed the catalog facts, the RPC
+names, the MCP coverage rows and the commands. Its ten changes became the
+coordinator's calls R1 to R10 under [Owner questions](#owner-questions),
+and the text above follows them: guests always ask (R1), consent stays the
+streamer's (R2), public and leaking setup tools join the switch and no
+pairing code reaches an agent (R3), Notes overwrite and marker delete ask
+(R4), existing agents keep exactly their 44 tools (R5), the card waits 45 s
+and never runs late (R6), Electron refuses what it can't run and the
+bridge's offline list honours sets (R7), M0 splits and the slice checks
+are agent-checkable (R8), the missed matrix rows (R9), and one PR (R10).
 
 ## As built
 
@@ -896,6 +1021,7 @@ the key in brackets. Slice "-" means covered today or never.
 | Viewer memory: same person, bot, notes | yes: `cohost.community.*` | none | - | read | M8 | viewer data: read-only names at most |
 | Forget a viewer or everyone | yes: `cohost.community.forget`, `forgetAll` | none | - | never | - | irreversible personal data removal |
 | Ban or time out a viewer | - (no RPC) | none | - | never | - | not in the product |
+| Live chat connect and stop (YouTube, Twitch, X) | yes: `liveChat.start`, `liveChat.stop`, `liveChat.x.start` | none | - | open | not planned | `read_chat` depends on it; R9 |
 
 ### Sidekick and avatar
 
@@ -912,6 +1038,8 @@ the key in brackets. Slice "-" means covered today or never.
 | Create or redo an avatar (AI generation) | yes: `cohost.avatar.create`, `cohost.pet.creation.start` | none | - | never | - | spends AI credits; creative choice |
 | Delete an avatar from the library | yes: `cohost.library.delete` | none | - | never | - |  |
 | Wake word and voice-remove confirm | yes: `cohost.settings.set` | none | - | never | - | safety switch for Sidekick itself |
+| Viewer memory export or import | yes: `cohost.community.export`, `import` | none | - | never | - | personal data leaving or arriving; R9 |
+| Viewer memory edits (delete, link, update, suggestions) | yes: `cohost.community.memory.delete`, `link`, `update`, `suggestion.*` | none | - | never | - | R9 |
 
 ### Go Live and destinations
 
@@ -940,6 +1068,8 @@ the key in brackets. Slice "-" means covered today or never.
 | Stream keys and server URLs | yes: `streamTargets.manualKey.*` | none | - | never | - | secret |
 | Choose the YouTube channel | yes: `platformAccounts.youtube.selectChannel` | none | - | never | - | account choice |
 | Discord webhook URL | yes: `discord.webhook.save` | none | - | never | - | secret |
+| Scheduled-stream drafts: save, activate | yes: `scheduledStreams.saveDraft`, `activate` | none | - | open | M7 | under the switch (R3); R9 |
+| Voice markers setup | yes: `session.marker.voice.configure` | none | - | open | not planned | R9 |
 
 ### Output and recording settings
 
@@ -972,6 +1102,9 @@ the key in brackets. Slice "-" means covered today or never.
 | Reduce noise | yes: `noiseCleanup.start` | none | - | open | M4 |  |
 | A take's chat history | yes: `sessions.comments.history` | partial | `get_recording` | open | M4 | totals only |
 | Cloud recordings: list, download, archive | yes: `cloud.recordings.*`, `cloud.archive.*` | none | - | open | M10 |  |
+| Viewer lists and audience of a past recording | yes: `sessions.viewers.list`, `sessions.audience.get` | none | - | read | not planned | personal data, D10 applies; R9 |
+| A take's health events and poster | yes: `sessions.healthEvents.list`, `sessions.poster` | none | - | read | not planned | R9 |
+| Cloud clips save or discard | yes: `cloud.clips.save`, `discard` | none | - | open | M10 | R9 |
 
 ### Cloud talk show
 
@@ -980,15 +1113,18 @@ the key in brackets. Slice "-" means covered today or never.
 | Open or close the room | yes: `cloud.room.open`, `cloud.room.close` | none | - | ask | M9 |  |
 | Read who is in the room and waiting | yes: `cloud.status` | partial | `get_status` | open | M9 | outputSession only |
 | Invite link: read or make new | yes: `cloud.room.invite.rotate` | none | - | ask | M9 | the link lets anyone knock |
-| Door open or closed | yes: `cloud.room.door.set` | none | - | open | M9 |  |
+| Door open or closed | yes: `cloud.room.door.set` | none | - | ask | M9 |  |
 | Let a guest in or decline | yes: `cloud.guest.decide` | none | - | ask | M9 |  |
-| Guest: mute, rename | yes: `cloud.guest.act` | none | - | open | M9 |  |
+| Guest: mute, rename | yes: `cloud.guest.act` | none | - | ask | M9 |  |
 | Guest: remove or ban | yes: `cloud.guest.act` | none | - | ask | M9 |  |
-| Stage: layout, spotlight, bring on, backstage | yes: `cloud.stage.set` | none | - | open | M10 |  |
+| Stage: layout, spotlight, bring on, backstage | yes: `cloud.stage.set` | none | - | ask | M10 |  |
 | Host mic, camera and screen share in the room | yes: `cloud.room.microphone.set`, `camera.set`, `screen.set` | none | - | open | M10 |  |
 | Room presentation: avatar, graphics | yes: `cloud.room.presentation.set` | none | - | open | M10 |  |
 | Cloud show: go live, end, reconnect | yes: `cloud.show.goLive`, `end`, `reconnectDestination` | partial | `stop` | ask | M10 | stop ends the live output; go_live in a room not determined |
-| Cloud recording, ISO files | yes: `cloud.recording.*`, `cloud.iso.*` | none | - | open | M10 |  |
+| Cloud recording, ISO files | yes: `cloud.recording.*`, `cloud.iso.*` | none | - | ask | M10 | R1; ISO and clips need consent already on (R2) |
+| Room HTML page (an untrusted page in the room) | yes: `cloud.room.html.set` | none | - | never | - | same rule as HTML banners; R9 |
+| Room avatar, audio routing, monitor, aux | yes: `cloud.room.avatar.set`, `routing.set`, `monitor.set`, `aux.set` | none | - | open | not planned | R9 |
+| Hand the show to another computer | yes: `cloud.show.handOff` | none | - | never | - | R9 |
 
 ### Privacy
 
