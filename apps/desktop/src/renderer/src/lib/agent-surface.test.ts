@@ -132,7 +132,19 @@ describe('buildAgentSurface', () => {
         onStream: true
       }
     ])
-    expect(surface.microphone).toEqual({ muted: false, name: 'MacBook Pro Microphone' })
+    expect(surface.microphone).toEqual({
+      muted: false,
+      name: 'MacBook Pro Microphone',
+      syncOffsetMs: 0,
+      syncOffsetUserSet: false
+    })
+    // Microphone sync, as the Sync slider shows it (owner request 12-16).
+    expect(
+      buildAgentSurface(
+        input({ microphoneSyncOffsetMs: -120, microphoneSyncOffsetUserSet: true }),
+        []
+      ).microphone
+    ).toMatchObject({ syncOffsetMs: -120, syncOffsetUserSet: true })
     expect(surface.systemAudio).toEqual({ on: true, available: true })
     expect(surface.takeoverId).toBe('brb')
     expect(surface.takeovers).toEqual([{ id: 'brb', name: 'BRB' }])

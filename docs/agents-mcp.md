@@ -116,7 +116,7 @@ called intro done, then stop", "Give me the file of my last recording".
 | `save_clip`         | Save the last 30 or 60 seconds, like the Clip button                               |
 | `add_marker`        | A named marker on the running recording or livestream                              |
 | `switch_scene`      | Switch to a scene by its id from list_scenes                                       |
-| `set_audio`         | Microphone: mute, gain, which one; System audio: on or off, gain                   |
+| `set_audio`         | Microphone: mute, gain, which one, sync; System audio: on or off, gain             |
 | `set_banner`        | Show or hide a banner                                                              |
 | `set_takeover`      | Show a takeover (BRB, Starting soon) or take it down                               |
 | `play_sound`        | Press a soundboard sound                                                           |
@@ -154,6 +154,17 @@ Chat, Sidekick and the avatar, the next stream, settings and the Library:
 Every action goes through the same code as the button you would press, so
 an agent can't start anything the Studio would refuse; it gets Videorc's own
 sentence back instead ("Choose a screen or a camera first.").
+
+**Microphone sync** (lip sync off in a recording): `get_status` reads it as
+`microphone.syncOffsetMs` and `microphone.syncOffsetUserSet`, and
+`set_audio {"microphone": {"syncOffsetMs": 120}}` sets it through the Sync
+slider's own write. Whole milliseconds from -1000 to 1000; positive delays the
+microphone (your voice comes later), negative moves it earlier. A value set
+this way counts as yours (`syncOffsetUserSet: true`); `null` is the slider's
+Reset, back to the default 0 ms with the flag cleared. Anything outside the
+range is refused and nothing changes. Like the slider, it applies from the
+next recording or stream, not the one running. The answer has the new value
+and `previousSyncOffsetMs`.
 
 ### Seeing what agents do, and stopping them
 

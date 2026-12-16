@@ -341,7 +341,12 @@ pub async fn get_status(state: &AppState, _agent: &AgentIdentity, _args: Value) 
             .get("microphone")
             .filter(|value| value.is_object() && (!cloud_owner || facts.microphone_muted.is_some()))
         {
-            let mut projected = pick(microphone, &["muted", "name"]);
+            // Microphone sync rides along: it applies to every next session,
+            // a room's included, so a cloud owner sees it too.
+            let mut projected = pick(
+                microphone,
+                &["muted", "name", "syncOffsetMs", "syncOffsetUserSet"],
+            );
             if cloud_owner {
                 projected.insert("muted".into(), json!(facts.microphone_muted));
             }
@@ -1429,7 +1434,7 @@ mod tests {
                 { "id": "screen-camera", "name": "Screen + camera", "position": 1, "key": "⌃⌥1", "shows": "Display 1", "onStream": true },
                 { "id": "scene-1", "name": "Coding", "position": 2, "key": "⌃⌥2", "shows": "Figma · front window", "onStream": false }
             ],
-            "microphone": { "muted": true, "name": "MacBook Pro Microphone" },
+            "microphone": { "muted": true, "name": "MacBook Pro Microphone", "syncOffsetMs": -120, "syncOffsetUserSet": true },
             "systemAudio": { "on": false, "available": true },
             "takeoverId": "brb",
             "takeovers": [{ "id": "brb", "name": "BRB" }],
@@ -1489,6 +1494,9 @@ mod tests {
         assert_eq!(status["studioOpen"], true);
         assert_eq!(status["scene"]["name"], "Screen + camera");
         assert_eq!(status["microphone"]["muted"], true);
+        // Microphone sync, as the Studio's slider shows it.
+        assert_eq!(status["microphone"]["syncOffsetMs"], -120);
+        assert_eq!(status["microphone"]["syncOffsetUserSet"], true);
         assert_eq!(status["takeover"], json!({ "id": "brb", "name": "BRB" }));
         assert_eq!(status["buddy"]["on"], true);
         // Idle: only the destinations on for the next stream, with readiness.

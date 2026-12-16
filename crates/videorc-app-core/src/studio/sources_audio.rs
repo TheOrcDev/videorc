@@ -177,6 +177,12 @@ pub fn sync_offset_tag(offset_ms: i32, user_set: bool) -> Option<String> {
 /// `MICROPHONE_SYNC_OFFSET_MIN_MS` and `_MAX_MS` (lib/capture.ts).
 pub const SYNC_OFFSET_RANGE_MS: (i32, i32) = (-1000, 1000);
 
+/// `audio.microphoneSyncOffsetUserSet`: the streamer (or an agent) chose
+/// Microphone sync, rather than it following the default.
+pub fn microphone_sync_user_set(capture_doc: &Value) -> bool {
+    capture_doc.pointer("/audio/microphoneSyncOffsetUserSet") == Some(&Value::Bool(true))
+}
+
 /// `microphoneStatus`: switching, permission and missing first, then a
 /// takeover's hold (#1601), then muted; a working microphone says nothing
 /// until a session runs (its meter already moves).
@@ -392,11 +398,7 @@ impl SourcesAudioView {
             None
         };
         let sync_ms = audio.microphone_sync_offset_ms;
-        let sync_user_set = snapshot
-            .settings
-            .capture_doc
-            .pointer("/audio/microphoneSyncOffsetUserSet")
-            == Some(&Value::Bool(true));
+        let sync_user_set = microphone_sync_user_set(&snapshot.settings.capture_doc);
         let microphone = MicrophoneChannelView {
             row: section.microphone,
             chip,
