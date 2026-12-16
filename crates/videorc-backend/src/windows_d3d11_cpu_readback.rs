@@ -274,10 +274,15 @@ struct Pending {
     frame: Option<FrameMetadata>,
 }
 
-/// One more than the two copies a GPU a frame behind keeps in flight: a
-/// frame is copied during its compose, before the step that reads an earlier
-/// copy has freed that copy's texture.
-const STAGING_TEXTURES: usize = 3;
+/// How many copies may wait for the GPU. Copies are made at most every
+/// `READBACK_INTERVAL` and each holds its texture until the GPU has drawn it,
+/// so the Preview's rate is at most this many per GPU delay. A GPU a frame
+/// behind needs three: a frame is copied during its compose, before the step
+/// that reads an earlier copy has freed that copy's texture. An Iris Xe
+/// recording 1080p30 ran 250 to 360 ms behind, where three held the Preview
+/// at about 12 fps (#3113); eight keep 30 fps up to about 240 ms behind. A
+/// texture is the ring's size, 2 MB for a 1080p program.
+const STAGING_TEXTURES: usize = 8;
 
 /// The staging textures for one Preview size.
 pub(crate) struct WindowsD3d11CpuReadback {
@@ -338,7 +343,12 @@ fn staging_textures(
         unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
         staging.ok_or_else(|| windows::core::Error::from(E_POINTER))
     };
-    Ok([make()?, make()?, make()?])
+    let staging = (0..STAGING_TEXTURES)
+        .map(|_| make())
+        .collect::<windows::core::Result<Vec<_>>>()?;
+    Ok(staging
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one texture was made per slot")))
 }
 
 /// A BGRA texture's size, or `None` for any other format.
@@ -404,7 +414,7 @@ impl WindowsD3d11CpuReadback {
             program,
             half,
             staging,
-            pending: [None, None, None],
+            pending: std::array::from_fn(|_| None),
             next: 0,
             copies: 0,
             last_copy: None,
@@ -601,7 +611,7 @@ impl WindowsD3d11CpuReadback {
             self.program.1
         );
         self.half = None;
-        self.pending = [None, None, None];
+        self.pending = std::array::from_fn(|_| None);
         self.next = 0;
         Ok(())
     }
@@ -691,19 +701,29 @@ mod tests {
         // CodeRabbit on #2734: with copies slower than the Preview's rate,
         // the old ping-pong mapped only the slot it had just copied into and
         // overwrote the other unread, so nothing ever mapped.
+        // The first slots as given, the rest `fill`.
+        fn slots<T: Copy>(head: &[T], fill: T) -> [T; STAGING_TEXTURES] {
+            std::array::from_fn(|slot| head.get(slot).copied().unwrap_or(fill))
+        }
         let ready = |copy| Some((copy, true));
-        assert_eq!(map_order([None, None, None]), Vec::<usize>::new());
-        assert_eq!(map_order([ready(4), None, None]), [0]);
-        assert_eq!(map_order([ready(4), ready(5), None]), [1, 0]);
-        assert_eq!(map_order([ready(7), ready(6), ready(8)]), [2, 0, 1]);
+        assert_eq!(map_order(slots(&[], None)), Vec::<usize>::new());
+        assert_eq!(map_order(slots(&[ready(4)], None)), [0]);
+        assert_eq!(map_order(slots(&[ready(4), ready(5)], None)), [1, 0]);
+        assert_eq!(
+            map_order(slots(&[ready(7), ready(6), ready(8)], None)),
+            [2, 0, 1]
+        );
         // A copy whose frame has not been offered yet is not mapped.
-        assert_eq!(map_order([ready(4), Some((5, false)), None]), [0]);
+        assert_eq!(map_order(slots(&[ready(4), Some((5, false))], None)), [0]);
         // All in flight: no copy until one is read.
-        assert_eq!(free_slot([true, true, true], 0), None);
-        assert_eq!(free_slot([true, false, true], 0), Some(1));
-        assert_eq!(free_slot([false, true, false], 2), Some(2));
-        assert_eq!(free_slot([false, true, true], 1), Some(0));
-        assert_eq!(free_slot([false, false, false], 1), Some(1));
+        assert_eq!(free_slot([true; STAGING_TEXTURES], 0), None);
+        assert_eq!(free_slot(slots(&[true, false], true), 0), Some(1));
+        assert_eq!(free_slot(slots(&[false, true, false], true), 2), Some(2));
+        assert_eq!(free_slot(slots(&[false], true), 1), Some(0));
+        assert_eq!(free_slot([false; STAGING_TEXTURES], 1), Some(1));
+        // The last slot wraps to the first.
+        let last = STAGING_TEXTURES - 1;
+        assert_eq!(free_slot(slots(&[false], true), last), Some(0));
     }
     use super::*;
     use windows::Win32::Foundation::HMODULE;
@@ -945,50 +965,61 @@ mod tests {
         let green = filled(&device, &context, (16, 16), [0.0, 1.0, 0.0, 1.0]);
         let mut readback = WindowsD3d11CpuReadback::create(&device, &red, 16, 16).unwrap();
         let start = Instant::now();
-        // Three frames composed, none offered: every staging texture is taken.
+        // A frame per staging texture composed, none offered: every texture
+        // is taken. The last one is green.
+        let last = STAGING_TEXTURES as u64;
+        for frame in 1..=last {
+            let texture = if frame == last { &green } else { &red };
+            readback
+                .copy(&context, texture, frame, (16, 16), due(start, frame))
+                .unwrap();
+        }
+        assert_eq!(readback.copies, last);
         readback
-            .copy(&context, &red, 1, (16, 16), due(start, 1))
+            .copy(&context, &green, last + 1, (16, 16), due(start, last + 1))
             .unwrap();
-        readback
-            .copy(&context, &red, 2, (16, 16), due(start, 2))
-            .unwrap();
-        readback
-            .copy(&context, &green, 3, (16, 16), due(start, 3))
-            .unwrap();
-        assert_eq!(readback.copies, 3);
-        readback
-            .copy(&context, &green, 4, (16, 16), due(start, 4))
-            .unwrap();
-        assert_eq!(readback.copies, 3, "no texture is free for frame 4");
+        assert_eq!(
+            readback.copies, last,
+            "no texture is free for one more frame"
+        );
         let full = readback.last_copy_step();
         assert!(full.staging_full);
         assert_eq!(full.submit_micros, None);
         hand_over(&context);
 
-        // Frame 3 is offered: frames 1 and 2 were replaced, and frame 3's
-        // own copy waits for the next step.
+        // The last frame is offered: every earlier one was replaced, and the
+        // last one's own copy waits for the next step.
         assert!(
             readback
-                .step(&context, offered(3, None, true))
+                .step(&context, offered(last, None, true))
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(readback.taken(), [false, false, true]);
+        let mut only_the_last = [false; STAGING_TEXTURES];
+        only_the_last[STAGING_TEXTURES - 1] = true;
+        assert_eq!(readback.taken(), only_the_last);
         assert_eq!(readback.last_step().map_micros, None);
         readback
-            .copy(&context, &green, 5, (16, 16), due(start, 5))
+            .copy(&context, &green, last + 2, (16, 16), due(start, last + 2))
             .unwrap();
-        assert_eq!(readback.copies, 4, "a freed texture takes frame 5");
+        assert_eq!(
+            readback.copies,
+            last + 1,
+            "a freed texture takes the next frame"
+        );
         hand_over(&context);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let frame = loop {
-            if let Some(frame) = readback.step(&context, offered(5, None, true)).unwrap() {
+            if let Some(frame) = readback
+                .step(&context, offered(last + 2, None, true))
+                .unwrap()
+            {
                 break frame;
             }
             assert!(Instant::now() < deadline, "no frame within 5 s");
             std::thread::yield_now();
         };
-        assert_eq!(frame.sequence, 3, "only an offered frame comes back");
+        assert_eq!(frame.sequence, last, "only an offered frame comes back");
         assert_eq!(&frame.bgra[..4], &[0, 255, 0, 255]); // BGRA green
     }
 
