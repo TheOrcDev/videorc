@@ -108,7 +108,7 @@ impl CaptureCommands {
                 let handle = crate::screens::stream_manager::window::handle(cx)
                     .ok_or("Chat window is not open.")?;
                 handle
-                    .update(cx, |_, window, _| {
+                    .update(cx, |_, window, cx| {
                         // The window's frame, where it is (`Window::resize`
                         // left the Stream Manager at its own size).
                         let bounds = window.bounds();
@@ -121,6 +121,9 @@ impl CaptureCommands {
                                 height,
                             },
                         );
+                        // The synchronous resize callback can't re-enter
+                        // GPUI inside this update (see smoke/windows.rs).
+                        window.bounds_changed(cx);
                         window.activate_window();
                         placed
                     })
