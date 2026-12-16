@@ -49,7 +49,7 @@ export function buildDiscordReleaseMessage(entry) {
   const highlights = entry.highlights
     .slice(0, MAX_HIGHLIGHTS)
     .map((item) => `• ${stripInline(item)}`)
-  const lines = [`🚀 **Videorc ${version}${audience} — ${entry.title}**`, '', ...highlights]
+  const lines = [`🚀 **Videorc ${version}${audience}: ${entry.title}**`, '', ...highlights]
   if (entry.highlights.length > MAX_HIGHLIGHTS) {
     lines.push('', '…and more.')
   }
