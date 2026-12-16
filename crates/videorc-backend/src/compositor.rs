@@ -14939,12 +14939,28 @@ struct KeyedLevelPlane {
 }
 
 impl KeyedLevelPlane {
+    /// One camera frame on its own: the CPU blit keeps no state between
+    /// frames, so its guided matte has no temporal average (the Metal key
+    /// pass's history, [`Self::build_after`]).
     fn build(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
+        Self::build_after(source, spec, look, level, None).0
+    }
+
+    /// [`Self::build`] for the camera's next frame after the one whose guided
+    /// matte is `previous`, as the Metal key pass keys a camera's frames in
+    /// turn; also returns this frame's matte for the frame after.
+    fn build_after(
+        source: &RgbaSource<'_>,
+        spec: &ChromaKeySpec,
+        look: crate::protocol::CameraLook,
+        level: u32,
+        previous: Option<&ChromaKeyMatte>,
+    ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
@@ -15019,7 +15035,7 @@ impl KeyedLevelPlane {
         // while keeping edges snapped to the camera's full-resolution luma.
         let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
         let matte = (matte_cell > 0).then(|| {
-            ChromaKeyMatte::find(
+            ChromaKeyMatte::find_after(
                 level_width,
                 level_height,
                 matte_cell,
@@ -15031,6 +15047,7 @@ impl KeyedLevelPlane {
                         raw_texels[y * level_width + x][3]
                     }
                 },
+                previous,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -15100,11 +15117,14 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
-        Self {
-            width: level_width,
-            height: level_height,
-            texels,
-        }
+        (
+            Self {
+                width: level_width,
+                height: level_height,
+                texels,
+            },
+            matte,
+        )
     }
 
     #[inline(always)]
@@ -19413,6 +19433,15 @@ mod tests {
             assert_eq!(
                 crate::metal_compositor::CHROMA_KEY_MATTE_CLIP,
                 crate::scene_geometry::CHROMA_KEY_MATTE_CLIP as f32
+            );
+            let [motion_low, motion_high] = crate::scene_geometry::CHROMA_KEY_MATTE_MOTION_LUMA;
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_MATTE_TEMPORAL_PARAMS,
+                [
+                    crate::scene_geometry::CHROMA_KEY_MATTE_TEMPORAL_KEEP as f32,
+                    motion_low as f32,
+                    motion_high as f32,
+                ]
             );
             for (width, height) in [
                 (3840, 2160),

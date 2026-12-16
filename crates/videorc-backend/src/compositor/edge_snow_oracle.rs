@@ -1206,6 +1206,12 @@ fn metal_key_pass_drops_the_owners_speck_and_keeps_a_real_patch_or_skips() {
 /// both the CPU keyed plane and Metal key pass must suppress these shadow-edge
 /// flips by >90 % compared to the raw unrefined alpha and agree with each other.
 fn shadowed_left_head_noisy_frame(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    shadowed_left_head_noisy_frame_at(width, height, seed, 0.0)
+}
+
+/// [`shadowed_left_head_noisy_frame`] with the head's edge `shift` texels
+/// to the right: a head moving across frames.
+fn shadowed_left_head_noisy_frame_at(width: u32, height: u32, seed: u64, shift: f32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let mut rng = Rng::new(seed);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -1236,7 +1242,7 @@ fn shadowed_left_head_noisy_frame(width: u32, height: u32, seed: u64) -> Vec<u8>
     }
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
-        let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin();
+        let edge = (w as f32 * 0.5) + 12.0 * (y as f32 / 90.0).sin() + shift;
         for x in 0..w {
             let d = x as f32 - edge;
             // Smooth optical transition (~2 px sigma) from green screen to shadowed dark hair + green spill.
@@ -1487,8 +1493,19 @@ fn shadowed_left_head_full_frame_has_minimal_edge_flips_on_cpu_and_metal() {
 /// (σ 4 CbCr units) on top, at a size whose short side gives the 4K
 /// camera's 2-texel matte cell.
 fn shadowed_left_head_block_chroma_frame(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    shadowed_left_head_block_chroma_frame_at(width, height, seed, 0.0)
+}
+
+/// [`shadowed_left_head_block_chroma_frame`] with the head's edge `shift`
+/// texels to the right.
+fn shadowed_left_head_block_chroma_frame_at(
+    width: u32,
+    height: u32,
+    seed: u64,
+    shift: f32,
+) -> Vec<u8> {
     const BLOCK: usize = 8;
-    let mut rgba = shadowed_left_head_noisy_frame(width, height, seed);
+    let mut rgba = shadowed_left_head_noisy_frame_at(width, height, seed, shift);
     let (w, h) = (width as usize, height as usize);
     let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
     let mut rng = Rng::new(seed ^ 0x8b10_c4c4);
@@ -1590,7 +1607,10 @@ fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
         let frames: Vec<Vec<u8>> = (0..2)
             .map(|seed| shadowed_left_head_block_chroma_frame(w, h, 201 + seed))
             .collect();
+        // The frames in turn, as the Metal pass below keys them on one
+        // compositor (its matte's temporal average sees the frame before).
         let mut cpu_alphas = Vec::new();
+        let mut previous = None;
         for (index, bytes) in frames.iter().enumerate() {
             let source = RgbaSource {
                 bytes,
@@ -1598,8 +1618,14 @@ fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
                 height: h,
                 format: SourcePixelFormat::Rgba,
             };
-            let plane =
-                KeyedLevelPlane::build(&source, &spec, crate::protocol::CameraLook::default(), 0);
+            let (plane, matte) = KeyedLevelPlane::build_after(
+                &source,
+                &spec,
+                crate::protocol::CameraLook::default(),
+                0,
+                previous.as_ref(),
+            );
+            previous = matte;
             let alpha: Vec<f32> = plane.texels.iter().map(|texel| texel[3]).collect();
             check("CPU", index as u64, &head_edge_matte(w, h, &alpha));
             cpu_alphas.push(alpha);
@@ -1667,6 +1693,209 @@ fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
                         apart * 1000 <= (w * h) as usize,
                         "CPU and Metal refined mattes must agree within 0.05 on >=99.9% of texels, apart={apart}"
                     );
+                }
+            }
+        }
+    });
+}
+
+/// The owner's 4K green-screen recording of 2026-12-16 (W282, after the
+/// matte's clip): on the frames where the head held still, the left head
+/// edge still moved 2.25 px std from frame to frame against the sunlit wall.
+/// Each camera frame brings fresh chroma noise to the raw key, and the
+/// guided fit's offset is the window's mean raw alpha, so the whole local
+/// edge moves with it. The matte's motion-gated temporal average
+/// (`scene_geometry::CHROMA_KEY_MATTE_TEMPORAL_KEEP`, the Metal pass's
+/// `k_matte_temporal`) must steady a still edge, follow a moving one, and
+/// match on CPU and Metal frame after frame.
+#[test]
+fn shadowed_head_edge_holds_still_over_frames_and_follows_a_moving_head_on_cpu_and_metal() {
+    in_own_rayon_pool(|| {
+        const FRAMES: usize = 6;
+        // The 2-texel matte cell of a 4K camera drawn 1:1.
+        let (w, h) = (1620u32, 1620u32);
+        let spec = default_key_spec();
+        let look = crate::protocol::CameraLook::default();
+        let key = |bytes: &[u8], previous: Option<&ChromaKeyMatte>| {
+            let source = RgbaSource {
+                bytes,
+                width: w,
+                height: h,
+                format: SourcePixelFormat::Rgba,
+            };
+            let (plane, matte) = KeyedLevelPlane::build_after(&source, &spec, look, 0, previous);
+            (
+                plane
+                    .texels
+                    .iter()
+                    .map(|texel| texel[3])
+                    .collect::<Vec<f32>>(),
+                matte,
+            )
+        };
+        let in_turn = |frames: &[Vec<u8>]| -> Vec<Vec<f32>> {
+            let mut previous = None;
+            frames
+                .iter()
+                .map(|bytes| {
+                    let (alpha, matte) = key(bytes, previous.as_ref());
+                    previous = matte;
+                    alpha
+                })
+                .collect()
+        };
+        // Mean per-row edge motion over the frame pairs once the average
+        // has settled (from the third frame).
+        let jitter = |alphas: &[Vec<f32>]| -> f32 {
+            let pairs = &alphas[2..];
+            pairs
+                .windows(2)
+                .map(|pair| keyed_edge_motion(w, h, &|i| pair[0][i], &|i| pair[1][i]).row_jitter)
+                .sum::<f32>()
+                / (pairs.len() - 1) as f32
+        };
+        // Mean per-row keyed edge (transparent texels per row).
+        let edge = |alpha: &[f32]| -> f32 { alpha.iter().map(|a| 1.0 - a).sum::<f32>() / h as f32 };
+
+        // A still head, fresh camera noise every frame.
+        let still: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|index| shadowed_left_head_block_chroma_frame(w, h, 401 + index as u64))
+            .collect();
+        let on_its_own: Vec<Vec<f32>> = still.iter().map(|bytes| key(bytes, None).0).collect();
+        let cpu_still = in_turn(&still);
+        let (alone, averaged) = (jitter(&on_its_own), jitter(&cpu_still));
+        eprintln!(
+            "[W282 still head] CPU edge motion per frame: each frame on its own {alone:.3} texels, in turn {averaged:.3} ({:.2}x)",
+            averaged / alone
+        );
+        assert!(
+            averaged <= 0.6 * alone,
+            "the temporal average must steady a still edge: {averaged:.3} texels a frame against {alone:.3} on its own"
+        );
+        // What the average itself does to a still edge's place (fewer
+        // see-through texels inside the hair), to tell lag from it below.
+        let still_offset = edge(&on_its_own[FRAMES - 1]) - edge(&cpu_still[FRAMES - 1]);
+
+        // A moving head: the average must not trail it.
+        let moving = |speed: f32| -> Vec<Vec<u8>> {
+            (0..FRAMES)
+                .map(|index| {
+                    shadowed_left_head_block_chroma_frame_at(
+                        w,
+                        h,
+                        501 + index as u64,
+                        speed * index as f32,
+                    )
+                })
+                .collect()
+        };
+        let mut cpu_moving = Vec::new();
+        for speed in [1.0f32, 4.0] {
+            let frames = moving(speed);
+            let alphas = in_turn(&frames);
+            let last_alone = key(&frames[FRAMES - 1], None).0;
+            let lag = edge(&last_alone) - edge(&alphas[FRAMES - 1]) - still_offset;
+            eprintln!(
+                "[W282 moving head] {speed} texels a frame: the averaged edge trails the frame's own by {lag:.2} texels (still offset {still_offset:.2})"
+            );
+            assert!(
+                lag.abs() <= 1.5,
+                "the temporal average must follow a head moving {speed} texels a frame: it trails by {lag:.2} texels"
+            );
+            cpu_moving.push((frames, alphas));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use crate::metal_compositor::{
+                GpuSource, GpuSourceContentKey, GpuSourceKind, GpuSourceSampler,
+                MetalSceneCompositor, SourceMask,
+            };
+            // One compositor keys a camera's frames in turn (new revisions of
+            // one camera), like the recording.
+            let metal_in_turn = |frames: &[Vec<u8>]| -> Option<Vec<Vec<f32>>> {
+                let mut gpu = MetalSceneCompositor::new()?;
+                let alphas = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| {
+                        let bgra: Vec<u8> = bytes
+                            .chunks_exact(4)
+                            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                            .collect();
+                        let mut compose = |bg: f64| -> Vec<u8> {
+                            let source = GpuSource {
+                                kind: GpuSourceKind::Camera,
+                                bgra: &bgra,
+                                content_key: Some(GpuSourceContentKey {
+                                    namespace: CAMERA_CAPTURE_STORAGE_CONTENT_NAMESPACE,
+                                    revision: 700 + index as u64,
+                                    variant: 0,
+                                }),
+                                iosurface: None,
+                                pixel_buffer: None,
+                                texture: None,
+                                width: w as usize,
+                                height: h as usize,
+                                dest: [0.0, 0.0, 1.0, 1.0],
+                                crop: [0.0; 4],
+                                mirror: false,
+                                mask: SourceMask::None,
+                                blend: true,
+                                chroma_key: scene_chroma_key_into_metal(&spec),
+                                camera_look: None,
+                                corners: None,
+                                sampler: GpuSourceSampler::Scene,
+                                opacity: 1.0,
+                            };
+                            gpu.compose_bgra(w as usize, h as usize, [bg, bg, bg, 1.0], &[source])
+                                .expect("metal compose")
+                        };
+                        // The second compose draws the kept texture: one key a frame.
+                        let black = compose(0.0);
+                        let white = compose(1.0);
+                        (0..(w * h) as usize)
+                            .map(|i| {
+                                let diff =
+                                    f32::from(white[i * 4 + 1]) - f32::from(black[i * 4 + 1]);
+                                (1.0 - diff / 255.0).clamp(0.0, 1.0)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Some(alphas)
+            };
+            let agree = |label: &str, cpu: &[Vec<f32>], gpu: &[Vec<f32>]| {
+                for (index, (c, g)) in cpu.iter().zip(gpu).enumerate() {
+                    let apart = c
+                        .iter()
+                        .zip(g)
+                        .filter(|&(&c, &g)| (c - g).abs() > 0.05)
+                        .count();
+                    eprintln!(
+                        "[W282 {label}] CPU/Metal alpha apart (>0.05) frame {index}: {apart} of {}",
+                        w * h
+                    );
+                    assert!(
+                        apart * 1000 <= (w * h) as usize,
+                        "{label} frame {index}: CPU and Metal temporal mattes must agree within 0.05 on >=99.9% of texels, apart={apart}"
+                    );
+                }
+            };
+            if let Some(metal_still) = metal_in_turn(&still) {
+                let metal = jitter(&metal_still);
+                eprintln!(
+                    "[W282 still head] Metal edge motion per frame in turn {metal:.3} texels ({:.2}x the CPU frame on its own)",
+                    metal / alone
+                );
+                assert!(
+                    metal <= 0.6 * alone,
+                    "Metal's temporal average must steady a still edge: {metal:.3} against {alone:.3}"
+                );
+                agree("still head", &cpu_still, &metal_still);
+                for (frames, cpu) in &cpu_moving {
+                    let metal_moving = metal_in_turn(frames).expect("metal");
+                    agree("moving head", cpu, &metal_moving);
                 }
             }
         }

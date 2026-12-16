@@ -102,6 +102,12 @@ struct KeyParams {
     // CHROMA_KEY_MATTE_*: (cell in keyed texels or 0 when skipped, radius in
     // cells, epsilon, clip black; clip white is 1 - clip black).
     float4 matte;
+    // The guided matte's motion-gated temporal average, mirroring
+    // scene_geometry's CHROMA_KEY_MATTE_TEMPORAL_KEEP and
+    // CHROMA_KEY_MATTE_MOTION_LUMA: (keep, motion low, motion high, history
+    // valid: 1 when the matte cells' history holds this camera's previous
+    // frame under the same key, look and level).
+    float4 matte_temporal;
 };
 vertex VOut v_main(uint vid [[vertex_id]], const device float4* verts [[buffer(0)]]) {
     VOut out;
@@ -445,6 +451,39 @@ kernel void k_matte_cover(texture2d<float, access::read> guide [[texture(0)]],
     float inv = count > 0.0 ? (1.0 / count) : 0.0;
     cells.write(float4(sum_i * inv, sum_p * inv, 0.0, 0.0), gid);
 }
+// Step 1b: the motion-gated temporal average (scene_geometry's
+// ChromaKeyMatte::find_after). Where the guide luma of the cell's 3x3 cells
+// held still since the previous frame, the cell's alpha is blended with its
+// previous blended alpha; the newest frame weighs at least matte_temporal.x.
+// The output is the next frame's history.
+kernel void k_matte_temporal(texture2d<float, access::read> cells [[texture(0)]],
+                             texture2d<float, access::read> history [[texture(1)]],
+                             texture2d<float, access::write> blended [[texture(2)]],
+                             constant KeyParams& p [[buffer(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    int2 size = int2(cells.get_width(), cells.get_height());
+    if (int(gid.x) >= size.x || int(gid.y) >= size.y) {
+        return;
+    }
+    float2 now = cells.read(gid).rg;
+    if (p.matte_temporal.w < 0.5) {
+        blended.write(float4(now, 0.0, 0.0), gid);
+        return;
+    }
+    float motion = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uint2 at = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), size - 1));
+            motion = max(motion, abs(cells.read(at).r - history.read(at).r));
+        }
+    }
+    float s = clamp((motion - p.matte_temporal.y) / (p.matte_temporal.z - p.matte_temporal.y),
+                    0.0, 1.0);
+    float keep = p.matte_temporal.x;
+    float weight = keep + (1.0 - keep) * (s * s * (3.0 - 2.0 * s));
+    float alpha = history.read(gid).g * (1.0 - weight) + now.y * weight;
+    blended.write(float4(now.x, alpha, 0.0, 0.0), gid);
+}
 // Step 2: local linear coefficients (a, b) over the (2*R + 1)^2 cell window.
 kernel void k_matte_ab(texture2d<float, access::read> cells [[texture(0)]],
                        texture2d<float, access::write> ab [[texture(1)]],
@@ -642,6 +681,9 @@ struct KeyParams {
     /// Guided luma matte refinement: (cell in keyed texels or 0 when skipped,
     /// radius in cells, epsilon, clip black).
     matte: [f32; 4],
+    /// The matte's temporal average: (keep, motion low, motion high,
+    /// history valid).
+    matte_temporal: [f32; 4],
 }
 
 /// Per-quad chroma key in shader units, converted once from
@@ -716,6 +758,13 @@ impl GpuChromaKey {
                 CHROMA_KEY_MATTE_PARAMS[1],
                 CHROMA_KEY_MATTE_CLIP,
             ],
+            // History valid is set by the caller that knows the slot.
+            matte_temporal: [
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[0],
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[1],
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[2],
+                0.0,
+            ],
         }
     }
 }
@@ -728,6 +777,11 @@ pub(crate) const CHROMA_KEY_MATTE_PARAMS: [f32; 2] = [3.0, 2.0e-3];
 /// Mirrors scene_geometry's CHROMA_KEY_MATTE_CLIP (the refined matte's clip
 /// black; clip white is `1 - ` it). Pinned equal by the compositor test.
 pub(crate) const CHROMA_KEY_MATTE_CLIP: f32 = 0.2;
+
+/// Mirrors scene_geometry's CHROMA_KEY_MATTE_TEMPORAL_KEEP and
+/// CHROMA_KEY_MATTE_MOTION_LUMA as `(keep, motion low, motion high)`.
+/// Pinned equal by the compositor test.
+pub(crate) const CHROMA_KEY_MATTE_TEMPORAL_PARAMS: [f32; 3] = [0.35, 0.01, 0.03];
 
 /// Mirrors `scene_geometry::chroma_key_matte_cell`: the guided matte cell in
 /// keyed texels (`1/1080` of the camera's short side over the block), or `0`
@@ -1488,9 +1542,9 @@ pub struct MetalSceneCompositor {
     /// The spill zone's two kernels between the two passes: `k_spill_cover`,
     /// `k_spill_blur`.
     spill_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 2],
-    /// Guided luma matte refinement's three kernels between the two passes:
-    /// `k_matte_cover`, `k_matte_ab`, `k_matte_blur`.
-    matte_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
+    /// Guided luma matte refinement's four kernels between the two passes:
+    /// `k_matte_cover`, `k_matte_temporal`, `k_matte_ab`, `k_matte_blur`.
+    matte_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 4],
     /// Plan 233: the keyed cameras' textures, per source slot.
     keyed_cameras: Vec<Option<KeyedCameraTexture>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -1581,11 +1635,13 @@ struct KeyedCameraTexture {
     /// alpha, smoothed (R32Float, one texel a cell).
     spill_cell: usize,
     spill_cells: [Retained<MetalTexture>; 2],
-    /// Guided matte cell (keyed texels, or 0 when skipped) and its three
-    /// cell grids: `(I, p)` means, `(a, b)` coefficients, smoothed `(a, b)`
-    /// (RG32Float, one texel a cell; 1×1 placeholder when `matte_cell == 0`).
+    /// Guided matte cell (keyed texels, or 0 when skipped) and its five
+    /// cell grids: `(I, p)` means, `(a, b)` coefficients, smoothed `(a, b)`,
+    /// this frame's `(I, p)` after the temporal average, and the previous
+    /// frame's (RG32Float, one texel a cell; 1×1 placeholder when
+    /// `matte_cell == 0`). The last two swap after each key.
     matte_cell: usize,
-    matte_cells: [Retained<MetalTexture>; 3],
+    matte_cells: [Retained<MetalTexture>; 5],
 }
 
 impl KeyedCameraTexture {
@@ -2026,6 +2082,7 @@ impl MetalSceneCompositor {
         ];
         let matte_pipelines = [
             build_compute_pipeline(&device, &library, "k_matte_cover")?,
+            build_compute_pipeline(&device, &library, "k_matte_temporal")?,
             build_compute_pipeline(&device, &library, "k_matte_ab")?,
             build_compute_pipeline(&device, &library, "k_matte_blur")?,
         ];
@@ -2735,9 +2792,26 @@ impl MetalSceneCompositor {
                     make_matte_cells()?,
                     make_matte_cells()?,
                     make_matte_cells()?,
+                    make_matte_cells()?,
+                    make_matte_cells()?,
                 ],
             },
         };
+        // The matte's history is this camera's previous frame when the slot
+        // last keyed the same camera (namespace and variant: a new revision
+        // is its next frame) at the same size, key, look and level. A new
+        // slot's history is unwritten, so it never counts.
+        let history_valid =
+            slot.content_key
+                .zip(source.content_key)
+                .is_some_and(|(previous, now)| {
+                    previous.namespace == now.namespace && previous.variant == now.variant
+                })
+                && slot.source_width == source.width
+                && slot.source_height == source.height
+                && slot.key == *key
+                && slot.camera_look == source.camera_look
+                && slot.level == level;
         let camera = match keyed_slot_id(source) {
             Some(id) => self.keyed_texture(id),
             None => self
@@ -2747,13 +2821,14 @@ impl MetalSceneCompositor {
                 .map(|cached| &*cached.texture),
         }
         .ok_or(())?;
-        let params = key.key_params(
+        let mut params = key.key_params(
             block as u32,
             speck_cell,
             spill_cell,
             matte_cell,
             source.camera_look,
         );
+        params.matte_temporal[3] = if history_valid { 1.0 } else { 0.0 };
         encode_key_reduce(
             command_buffer,
             &self.key_reduce_pipeline,
@@ -2802,6 +2877,8 @@ impl MetalSceneCompositor {
             &slot.finished,
             &params,
         )?;
+        // This frame's averaged cells are the next frame's history.
+        slot.matte_cells.swap(3, 4);
         slot.content_key = source.content_key;
         slot.source_width = source.width;
         slot.source_height = source.height;
@@ -3899,15 +3976,18 @@ fn encode_cell_passes(
     Ok(())
 }
 
-/// Guided luma matte refinement's three cell kernels (`k_matte_cover`,
-/// `k_matte_ab`, `k_matte_blur`) in one serial compute encoder.
+/// Guided luma matte refinement's four cell kernels (`k_matte_cover`,
+/// `k_matte_temporal`, `k_matte_ab`, `k_matte_blur`) in one serial compute
+/// encoder. `cells` are the slot's five matte grids (`KeyedCameraTexture::
+/// matte_cells`): `[3]` is written with this frame's averaged means from
+/// `[4]`, the previous frame's.
 fn encode_matte_passes(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-    pipelines: &[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
+    pipelines: &[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 4],
     guide: &MetalTexture,
     reduced: &MetalTexture,
     specks: &MetalTexture,
-    cells: &[Retained<MetalTexture>; 3],
+    cells: &[Retained<MetalTexture>; 5],
     params: &KeyParams,
 ) -> Result<(), ()> {
     let Some(params_ptr) = NonNull::new(std::ptr::from_ref(params) as *mut c_void) else {
@@ -3934,16 +4014,25 @@ fn encode_matte_passes(
         encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
     }
     encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
-    // Step 2: local linear coefficients (a, b).
+    // Step 1b: the temporal average against the previous frame's means.
     encoder.setComputePipelineState(&pipelines[1]);
     unsafe {
         encoder.setTexture_atIndex(Some(&*cells[0]), 0);
+        encoder.setTexture_atIndex(Some(&*cells[4]), 1);
+        encoder.setTexture_atIndex(Some(&*cells[3]), 2);
+        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+    // Step 2: local linear coefficients (a, b).
+    encoder.setComputePipelineState(&pipelines[2]);
+    unsafe {
+        encoder.setTexture_atIndex(Some(&*cells[3]), 0);
         encoder.setTexture_atIndex(Some(&*cells[1]), 1);
         encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
     }
     encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
     // Step 3: smoothed (mean_a, mean_b).
-    encoder.setComputePipelineState(&pipelines[2]);
+    encoder.setComputePipelineState(&pipelines[3]);
     unsafe {
         encoder.setTexture_atIndex(Some(&*cells[1]), 0);
         encoder.setTexture_atIndex(Some(&*cells[2]), 1);
@@ -4643,6 +4732,7 @@ mod tests {
             "kernel void k_speck_ring(",
             "kernel void k_speck_drop(",
             "kernel void k_matte_cover(",
+            "kernel void k_matte_temporal(",
             "kernel void k_matte_ab(",
             "kernel void k_matte_blur(",
             "fragment float4 f_key_finish(",
