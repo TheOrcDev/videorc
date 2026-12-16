@@ -55610,6 +55610,86 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         validate_outputs(&params).unwrap();
     }
 
+    /// W284: a 9:16 Studio (portrait canvas, no simulcast leg) that records
+    /// and streams to a vertical and a horizontal destination. Every stream
+    /// leg draws the one portrait canvas, so every leg, and every output
+    /// Videorc Cloud is told about, must be portrait. Before the fix the
+    /// landscape stream presets made a 1920x1080 leg that redrew the portrait
+    /// scene into 16:9, and the cloud fitted that into its 9:16 page again.
+    #[test]
+    fn w284_nine_sixteen_studio_streams_portrait_everywhere() {
+        use crate::streaming::StreamOutputOrientation as Orientation;
+        let size = |video: &VideoSettings| format!("{}x{}", video.width, video.height);
+        let mut params = base_params(true, true);
+        params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        params.output.video = portrait_1080();
+        params.streaming = Some(streaming_with_orientations(&[
+            Orientation::Vertical,
+            Orientation::Horizontal,
+        ]));
+        let validated = validate_outputs(&params).map_err(|error| error.to_string());
+        eprintln!("W284 record+stream validate: {validated:?}");
+
+        let plan = resolve_provider_stream_output_plan_with_separate_roles(&params, true).unwrap();
+        let target_sizes: Vec<String> = plan.targets.iter().map(|t| size(&t.video)).collect();
+        eprintln!(
+            "W284 plan: targets {target_sizes:?}, stream leg {}, separate role {}",
+            size(&plan.stream_video),
+            plan.separate_encoded_output_role
+        );
+        let aux = recording_compositor_stream_output(
+            &params,
+            EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
+        )
+        .unwrap();
+        eprintln!(
+            "W284 Mac stream compositor leg: {:?}",
+            aux.as_ref().map(|leg| format!("{}x{}", leg.width, leg.height))
+        );
+
+        let mut ready = resolve_stream_targets(params.streaming.as_ref().unwrap()).ready;
+        apply_provider_output_plan_to_ready_targets(&params, &mut ready).unwrap();
+        let direct: Vec<String> = ready
+            .iter()
+            .map(|t| size(t.output_video.as_ref().unwrap_or(&params.output.video)))
+            .collect();
+        eprintln!("W284 direct RTMP legs: {direct:?}");
+        let specs = cloud_output_specs(&params.output.video, &ready);
+        let cloud: Vec<String> = specs
+            .iter()
+            .map(|spec| format!("{:?} {}x{}", spec.orientation, spec.width, spec.height))
+            .collect();
+        eprintln!("W284 cloud outputs: {cloud:?}");
+
+        let mut stream_only = params.clone();
+        stream_only.output.record_enabled = false;
+        let normalized = normalize_stream_only_output_video(&mut stream_only)
+            .map_err(|error| error.to_string());
+        let stream_only_validated =
+            validate_outputs(&stream_only).map_err(|error| error.to_string());
+        eprintln!(
+            "W284 stream-only: canvas {}, normalize {normalized:?}, validate {stream_only_validated:?}",
+            size(&stream_only.output.video)
+        );
+
+        let portrait = |video: &VideoSettings| video.height > video.width;
+        assert_eq!(validated, Ok(()));
+        assert!(plan.targets.iter().all(|t| portrait(&t.video)), "{target_sizes:?}");
+        assert!(portrait(&plan.stream_video), "{}", size(&plan.stream_video));
+        assert!(
+            aux.as_ref().is_none_or(|leg| leg.height > leg.width),
+            "the Mac stream leg redraws the portrait scene into 16:9"
+        );
+        assert!(direct.iter().all(|s| s == "1080x1920"), "{direct:?}");
+        assert!(
+            specs.iter().all(|spec| spec.height > spec.width),
+            "a 9:16 Studio tells Videorc Cloud its feed is landscape: {cloud:?}"
+        );
+        assert_eq!(normalized, Ok(()));
+        assert_eq!(stream_only_validated, Ok(()));
+        assert!(portrait(&stream_only.output.video));
+    }
+
     fn portrait_1080() -> VideoSettings {
         VideoSettings {
             preset: VideoPreset::Custom,
