@@ -345,7 +345,34 @@ const CLOUD_CLIPS_ON = [
   { scroll: { dy: 650 }, wait: 250 }
 ]
 
+// P1353 (gap B5): the player proven by its picture, not its tree. A real take of the test pattern, recorded once a run
+// (the first look) and long enough to still play through both reads, opened in the Library's player like a person does
+// (its row's Session actions, then Markers) and played; the runner reads the slot twice (`picture`) through
+// `session-player-sample`, and the row fails a black slot or a picture that did not move. macOS and Windows: the window
+// capture isn't written for Linux yet (plan 260 gap 3), where the line is still read from the tree.
+const PICTURE_TAKE_MS = 9000
+const RECORD_PICTURE_TAKE = [
+  { cmd: ['enable-synthetic-source', { settleMs: 1000 }], firstLook: true, wait: 500 },
+  { cmd: ['studio-record', { timeoutMs: 30000 }], firstLook: true, wait: PICTURE_TAKE_MS },
+  { cmd: ['studio-stop', { timeoutMs: 60000 }], firstLook: true, wait: 2500 },
+  { cmd: ['open-tab', libraryTab], firstLook: true, wait: 1200 }
+]
+
 export const SCENARIOS = [
+  {
+    id: 'library-player-picture',
+    open: libraryTab,
+    platforms: ['darwin', 'win32'],
+    picture: { samples: 2, gapMs: 1200 },
+    steps: [
+      ...RECORD_PICTURE_TAKE,
+      ...OPEN_MARKERS_DIALOG,
+      // The player opens the take before Play is enabled.
+      { gone: 'Loading recording…', timeoutMs: 15000 },
+      { click: { name: 'Play', role: 'button' }, wait: 1500 }
+    ],
+    close: CLOSE_DIALOG
+  },
   // Library player and markers (P1352-P1361)
   {
     id: 'library-player-markers-ready',
@@ -734,11 +761,22 @@ export const ROWS = [
   },
   {
     row: 'P1353',
-    title: '"Recording player" video slot',
+    title: '"Recording player" video slot plays a lit, moving picture',
+    kind: 'text',
+    states: ['library-player-picture'],
+    label: '^Recording player$',
+    role: 'group',
+    picture: true,
+    platforms: ['darwin', 'win32']
+  },
+  {
+    row: 'P1353',
+    title: '"Recording player" video slot (tree only: no window capture on Linux yet)',
     kind: 'text',
     states: ['library-player-markers-ready'],
     label: '^Recording player$',
-    role: 'group'
+    role: 'group',
+    platforms: ['linux']
   },
   {
     row: 'P1354',

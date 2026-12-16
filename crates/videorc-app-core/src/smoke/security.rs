@@ -345,6 +345,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "session-player-geometry",
     // L6: open a recording in the Library's player (its Markers item).
     "session-player-open",
+    // Gap B5: the player's slot captured and read for a picture (lit, and
+    // moving between two reads), so P1353 is proven by pixels.
+    "session-player-sample",
     // S2.3b: the Studio slot's rect, which Electron's probes read from the
     // DOM with `eval-js`.
     "studio-dock-slot",

@@ -104,17 +104,17 @@ pub(super) struct Native {
 /// takes the mailbox's frame, so a frame handed over after the take wakes
 /// it again.
 #[derive(Debug, Default)]
-pub(super) struct WakeGate {
+pub(crate) struct WakeGate {
     pending: AtomicBool,
 }
 
 impl WakeGate {
     /// True when this arm should send the wake.
-    fn arm(&self) -> bool {
+    pub(crate) fn arm(&self) -> bool {
         !self.pending.swap(true, Ordering::AcqRel)
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.pending.store(false, Ordering::Release);
     }
 }
@@ -129,8 +129,9 @@ fn image_visible(closed: bool, floating: bool, docked_shown: bool) -> bool {
 
 /// The newest frame as a GPUI image. The mailbox's bytes are tight BGRA,
 /// which is what `RenderImage` holds (`talk_show_host.rs` builds its frames
-/// the same way); `RgbaImage` is only the container.
-fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
+/// the same way); `RgbaImage` is only the container. The Library's player
+/// paints its frames the same way on Windows (gap B5).
+pub(crate) fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
     image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
         .map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
@@ -607,19 +608,38 @@ impl Preview {
 
 /// The newest frame as a GPUI image: the one thing that redraws per video
 /// frame. Drawn over the slot's words, on the video ground, so the words
-/// show only while no frame does (as Linux's child above them).
+/// show only while no frame does (as Linux's child above them). The
+/// Library's player draws its recording with it on Windows (gap B5).
 #[derive(Default)]
-pub(super) struct PreviewImage {
+pub(crate) struct PreviewImage {
     image: Option<Arc<RenderImage>>,
+    /// The slot's corner radius (the player's slot is rounded; the
+    /// Preview's square), so the ground never squares a rounded slot.
+    radius: f32,
 }
 
 impl PreviewImage {
+    /// An image layer for a slot with rounded corners.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) fn rounded(radius: f32) -> Self {
+        Self {
+            image: None,
+            radius,
+        }
+    }
+
     /// Swaps the image in; the one it replaces leaves every window's atlas.
-    fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         if let Some(before) = std::mem::replace(&mut self.image, next) {
             cx.drop_image(before, None);
         }
         cx.notify();
+    }
+
+    /// Whether a frame is held (drawn while the host shows the slot).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) fn holds_image(&self) -> bool {
+        self.image.is_some()
     }
 }
 
@@ -627,11 +647,15 @@ impl Render for PreviewImage {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let layer = div().absolute().top_0().left_0().size_full();
         match &self.image {
-            Some(image) => layer.bg(hsla(DARK.video_ground)).child(
-                img(image.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
+            Some(image) => layer
+                .rounded(px(self.radius))
+                .bg(hsla(DARK.video_ground))
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .rounded(px(self.radius))
+                        .object_fit(ObjectFit::Contain),
+                ),
             None => layer,
         }
     }

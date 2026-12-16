@@ -504,6 +504,8 @@ impl Player {
             element.pause();
             element.close();
         }
+        // Windows: the held frame leaves the slot (and GPUI's atlas).
+        self.sync_picture(cx);
 
         cx.notify();
     }
@@ -677,6 +679,13 @@ impl Player {
     /// Whether this is the Library's dialog player (the one Markers opens).
     pub fn smoke_is_dialog(&self) -> bool {
         self.mode == Mode::Dialog
+    }
+
+    /// The slot in the main window's points while the player is open
+    /// (`session-player-sample` captures it).
+    pub fn smoke_active_slot(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.smoke_slot
+            .filter(|_| self.active && self.native.is_some())
     }
 
     /// `session-player-geometry`: where the player's layer is. On macOS the

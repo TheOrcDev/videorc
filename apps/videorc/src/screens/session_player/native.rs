@@ -1,12 +1,15 @@
 //! The player's picture: on macOS the native element (IOSurface frames on
 //! a layer of the player's own view), on Windows and Linux the CPU-ring
 //! element (`videorc_preview::cpu_playback`: the backend's playback ring,
-//! put on the screen by the live preview's Linux presenter). Both have the
+//! put on the screen by the live preview's presenter: Linux's child above
+//! GPUI's drawing, Windows' GPUI image in the slot, gap B5). They have the
 //! same API, so the open, resume and visibility rules below are one.
 
 use super::*;
 #[cfg(target_os = "macos")]
 use crate::preview::macos::{HostView, ViewHost, tune_video_layer};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use crate::preview::{PreviewImage, WakeGate, render_image};
 #[cfg(not(target_os = "macos"))]
 use videorc_preview::cpu_playback::{PlaybackElement, PlaybackView};
 #[cfg(target_os = "macos")]
@@ -16,6 +19,10 @@ pub(super) struct Native {
     pub element: Option<PlaybackElement>,
     #[cfg(target_os = "macos")]
     pub host: HostView,
+    /// Windows: the recording's newest frame as a GPUI image, in its own
+    /// entity so only it redraws per frame.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub image: Entity<PreviewImage>,
     pub before_frame: u64,
     last_status: Option<PlaybackStatus>,
 }
@@ -84,10 +91,11 @@ impl Player {
         .detach();
         Ok(())
     }
-    /// Windows and Linux: the CPU-ring element. On Linux its presenter's
-    /// child goes into this window, above GPUI's drawing, hidden until the
-    /// first frame of the recording is presented; Windows has no presenter
-    /// yet, so the slot says so and the sound and controls work.
+    /// Windows and Linux: the CPU-ring element, hidden until the first
+    /// frame of the recording reached its presenter. On Linux the
+    /// presenter's child goes into this window, above GPUI's drawing; on
+    /// Windows the reader's frames wait in the image presenter's mailbox and
+    /// this player paints the newest in its slot on each wake.
     #[cfg(not(target_os = "macos"))]
     pub(super) fn start_native(
         &mut self,
@@ -100,6 +108,19 @@ impl Player {
             self.logger.clone(),
         )?;
         element.set_visible(false);
+        // The waker before the attach, so the first frame finds it.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let mut wakes = {
+            let gate = Arc::new(WakeGate::default());
+            let (wake_tx, wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let arming = gate.clone();
+            element.image_presenter().set_waker(Some(Arc::new(move || {
+                if arming.arm() {
+                    let _ = wake_tx.send(());
+                }
+            })));
+            (gate, wake_rx)
+        };
         if let Err(error) = element.attach(&*window) {
             self.logger.log(
                 videorc_app_core::Level::Error,
@@ -113,6 +134,8 @@ impl Player {
             .ok_or("Playback isn't available in this window.")?;
         self.native = Some(Native {
             element: Some(element),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            image: cx.new(|_| PreviewImage::rounded(videorc_kit::tokens::radius::ROW)),
             before_frame: 0,
             last_status: None,
         });
@@ -131,8 +154,69 @@ impl Player {
             }
         })
         .detach();
+        // The reader's wakes: paint the mailbox's newest frame. The channel
+        // closes when the element's presenter goes (stop), and the loop
+        // with it.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        cx.spawn(async move |entity, cx| {
+            while wakes.1.recv().await.is_some() {
+                wakes.0.clear();
+                if entity.update(cx, |this, cx| this.paint_latest(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Ok(())
     }
+
+    /// Windows: the mailbox's newest frame becomes the slot's image; only
+    /// the image's entity redraws.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn paint_latest(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_ref() else {
+            return;
+        };
+        let Some(element) = native.element.as_ref() else {
+            return;
+        };
+        let image = native.image.clone();
+        let Some(frame) = element.image_presenter().take_latest() else {
+            // A kick with nothing new: draw the image held again.
+            image.update(cx, |_, cx| cx.notify());
+            return;
+        };
+        let (frame_id, width, height) = (frame.frame_id, frame.width, frame.height);
+        match render_image(frame) {
+            Some(next) => image.update(cx, |image, cx| image.show(Some(next), cx)),
+            None => self.logger.log(
+                videorc_app_core::Level::Warn,
+                &format!("[player] frame {frame_id} ({width}x{height}) doesn't make an image"),
+            ),
+        }
+    }
+
+    /// Windows: a hidden player (a recording opening, the player stopped)
+    /// lets its held frame go, so the next recording never shows the last
+    /// one's picture before its own first frame.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn sync_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(native) = self.native.as_ref() else {
+            return;
+        };
+        let shown = native
+            .element
+            .as_ref()
+            .is_some_and(PlaybackElement::visible);
+        if !shown && native.image.read(cx).holds_image() {
+            native.image.update(cx, |image, cx| image.show(None, cx));
+        }
+    }
+
+    /// macOS and Linux: the presenter draws the picture outside GPUI.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn sync_picture(&mut self, _cx: &mut Context<Self>) {}
+
     pub(super) fn open_native(&mut self) {
         if !self.active || !self.playable || !self.need_open {
             return;
@@ -194,6 +278,7 @@ impl Player {
         }
         if self.need_open {
             self.open_native();
+            self.sync_picture(cx);
             cx.notify();
             return;
         }
@@ -209,10 +294,18 @@ impl Player {
                 view.status.state,
                 PlaybackState::Paused | PlaybackState::Playing | PlaybackState::Ended
             );
+        let mut shown_changed = false;
         if let Some(native) = self.native.as_mut()
             && let Some(element) = native.element.as_mut()
         {
-            element.set_visible(ready && reached_frames(&view) > native.before_frame);
+            let shown = ready && reached_frames(&view) > native.before_frame;
+            shown_changed = shown != element.visible();
+            element.set_visible(shown);
+        }
+        self.sync_picture(cx);
+        // Windows draws the picture in the slot: a show or hide redraws it.
+        if shown_changed {
+            cx.notify();
         }
 
         let resuming = ready && self.resume.is_some();
@@ -253,6 +346,7 @@ impl Player {
             self.resume = Some(resume);
             self.need_open = true;
             self.open_native();
+            self.sync_picture(cx);
             cx.notify();
             return;
         }
@@ -326,9 +420,10 @@ impl Player {
         slot.into_any_element()
     }
 
-    /// Windows and Linux: the slot the presenter's child follows. GPUI
-    /// draws nothing under it but the video ground; on Windows, where no
-    /// presenter draws yet, the slot says the picture is missing.
+    /// Windows and Linux: the slot the presenter follows. On Linux GPUI
+    /// draws nothing under the child but the video ground; on Windows GPUI
+    /// draws the recording's image on that ground once its first frame
+    /// reached the presenter.
     #[cfg(not(target_os = "macos"))]
     pub(super) fn slot(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let t = videorc_kit::tokens::DARK;
@@ -339,13 +434,15 @@ impl Player {
             .overflow_hidden()
             .rounded(gpui::px(videorc_kit::tokens::radius::ROW))
             .bg(videorc_kit::theme::hsla(t.video_ground));
-        if !videorc_preview::cpu_playback::DRAWS_PICTURE {
-            slot = slot.flex().items_center().justify_center().child(
-                gpui::div()
-                    .px(gpui::px(16.))
-                    .text_color(videorc_kit::theme::hsla(t.video_ground_muted))
-                    .child(p::NO_PICTURE_HERE_YET),
-            );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        if self.active
+            && let Some(native) = self.native.as_ref()
+            && native
+                .element
+                .as_ref()
+                .is_some_and(PlaybackElement::visible)
+        {
+            slot = slot.child(native.image.clone());
         }
         if self.active && self.native.is_some() {
             let weak = cx.entity().downgrade();
@@ -354,6 +451,9 @@ impl Player {
                     move |bounds, window, cx| {
                         let scale = f64::from(window.scale_factor());
                         let _ = weak.update(cx, |this, _| {
+                            // The slot in window points, for the smokes'
+                            // picture read (`session-player-sample`).
+                            this.smoke_slot = Some(bounds);
                             if let Some(element) =
                                 this.native.as_mut().and_then(|n| n.element.as_mut())
                             {
