@@ -1592,7 +1592,12 @@ async fn supervise_role(
         })
         .await;
         match report {
-            Ok(report) => {
+            Ok(mut report) => {
+                crate::encoder_bridge::apply_unapplied_final_writer_events(
+                    state,
+                    std::slice::from_mut(&mut report),
+                )
+                .await;
                 if let Some(error) = report.terminal_failure {
                     failure.get_or_insert(error);
                 }

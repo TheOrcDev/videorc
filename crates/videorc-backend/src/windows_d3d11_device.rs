@@ -2745,6 +2745,13 @@ mod runtime {
             }
         }
 
+        /// #3116 review: the inputs Media Foundation took since the writer
+        /// last asked. A failed worker's poll answers only its error, so the
+        /// writer collects these separately or they are lost from the take.
+        fn take_accepted_inputs(&self) -> u64 {
+            mem::take(&mut self.lock_state().accepted_inputs)
+        }
+
         /// The writer's poll: never waits on the worker or the media thread.
         fn poll(&self) -> Result<WindowsD3d11EncoderProgress, WindowsD3d11Error> {
             let mut state = self.lock_state();
@@ -2752,6 +2759,54 @@ mod runtime {
                 return Err(error.clone());
             }
             Ok(self.take_progress_locked(&mut state))
+        }
+    }
+
+    #[cfg(test)]
+    mod encoder_worker_progress_tests {
+        use super::*;
+
+        fn worker() -> WindowsD3d11EncoderWorkerShared {
+            let (commands, _receiver) = mpsc::sync_channel(1);
+            WindowsD3d11EncoderWorkerShared {
+                role: WindowsD3d11MediaRole::Record,
+                in_flight_capacity: 2,
+                commands,
+                stop: AtomicBool::new(false),
+                state: Mutex::new(WindowsD3d11EncoderWorkerState {
+                    identity: String::new(),
+                    diagnostics: MediaFoundationD3d11EncoderDiagnostics::default(),
+                    encoded_frames: Vec::new(),
+                    released_leases: Vec::new(),
+                    queued: 0,
+                    retained: 0,
+                    pending_frames: 0,
+                    capacity_refusals: 0,
+                    accepted_inputs: 0,
+                    error: None,
+                    timers: WindowsD3d11EncoderStageTimers::default(),
+                }),
+            }
+        }
+
+        /// #3116 review: Media Foundation takes an input, then the worker
+        /// fails before the writer polls again. The poll answers only the
+        /// error; the accepted input is still the writer's to collect.
+        #[test]
+        fn a_failed_worker_still_hands_over_the_inputs_it_took() {
+            let worker = worker();
+            worker.lock_state().accepted_inputs = 2;
+            assert_eq!(worker.poll().expect("healthy").accepted_inputs, 2);
+
+            // One more success, then the failure, before the next poll.
+            worker.lock_state().accepted_inputs += 1;
+            worker.lock_state().error = Some(WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::EncoderUnavailable,
+                "ProcessInput failed",
+            ));
+            assert!(worker.poll().is_err());
+            assert_eq!(worker.take_accepted_inputs(), 1);
+            assert_eq!(worker.take_accepted_inputs(), 0, "taken once");
         }
     }
 
@@ -3919,6 +3974,16 @@ mod runtime {
             role: WindowsD3d11MediaRole,
         ) -> Result<WindowsD3d11EncoderProgress, WindowsD3d11Error> {
             self.encoder_worker(role)?.poll()
+        }
+
+        /// #3116 review: the inputs the role's worker accepted since the
+        /// writer last collected them, also after the worker failed. Reads
+        /// shared state only, like [`Self::poll_encoder`].
+        pub(crate) fn take_encoder_accepted_inputs(
+            &self,
+            role: WindowsD3d11MediaRole,
+        ) -> Result<u64, WindowsD3d11Error> {
+            Ok(self.encoder_worker(role)?.take_accepted_inputs())
         }
 
         /// Submits every input already accepted, then drains the transform.

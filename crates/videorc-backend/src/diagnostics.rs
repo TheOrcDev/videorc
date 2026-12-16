@@ -515,8 +515,8 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             "submitted{leg}: {} (mf {}), coalesced-dropped {}, encoder-dropped {}",
             legs.recording_submitted,
             stats.encoder_bridge_mf_submitted_frames,
-            stats.encoder_bridge_output_queue_dropped_frames,
-            stats.encoder_bridge_dropped_frames
+            legs.recording_coalesced_dropped,
+            legs.recording_encoder_dropped
         ),
         format!(
             "output pressure: depth {} (high-water {}), oldest {} (high-water {}), last progress {}, pressure {} / recoveries {} / pre-encode skips {}, stages encode {} + fifo {}, encoded-AU drops {}",
@@ -538,7 +538,7 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             "encoded output{leg}: {} frames ({} bytes, {} errors)",
             legs.recording_encoded_frames,
             legs.recording_encoded_bytes,
-            stats.encoder_bridge_encoded_output_errors
+            legs.recording_encoded_errors
         ),
     ];
     if let Some(stream) = legs.stream {
@@ -564,12 +564,17 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
 /// Bridge input and the Media Foundation count are the recording leg's, so
 /// with separate record and stream encoders the line's submitted and encoded
 /// totals are the recording leg's too, and the stream leg is named on its
-/// own: 600 frames per leg read as 600, not 1,200. One encoder (record only,
-/// or one shared record+stream encoder) is the one leg.
+/// own: 600 frames per leg read as 600, not 1,200. The drops and errors
+/// beside them are per leg too, so a stream-only drop is never read as the
+/// recording's. One encoder (record only, or one shared record+stream
+/// encoder) is the one leg.
 struct FrameAccountingLegs {
     recording_submitted: u64,
+    recording_coalesced_dropped: u64,
+    recording_encoder_dropped: u64,
     recording_encoded_frames: u64,
     recording_encoded_bytes: u64,
+    recording_encoded_errors: u64,
     stream: Option<String>,
 }
 
@@ -580,8 +585,11 @@ impl FrameAccountingLegs {
                 recording_submitted: stats
                     .encoder_bridge_zero_copy_frames
                     .saturating_add(stats.encoder_bridge_raw_video_copied_frames),
+                recording_coalesced_dropped: stats.encoder_bridge_output_queue_dropped_frames,
+                recording_encoder_dropped: stats.encoder_bridge_dropped_frames,
                 recording_encoded_frames: stats.encoder_bridge_encoded_output_frames,
                 recording_encoded_bytes: stats.encoder_bridge_encoded_output_bytes,
+                recording_encoded_errors: stats.encoder_bridge_encoded_output_errors,
                 stream: None,
             };
         }
@@ -594,12 +602,22 @@ impl FrameAccountingLegs {
                 .encoder_bridge_recording_role_diagnostics
                 .zero_copy_frames
                 .saturating_add(stats.encoder_bridge_recording_raw_video_copied_frames),
+            recording_coalesced_dropped: stats.encoder_bridge_recording_queue_dropped_frames,
+            recording_encoder_dropped: stats.encoder_bridge_recording_dropped_frames,
             recording_encoded_frames: stats.encoder_bridge_recording_encoded_output_frames,
             recording_encoded_bytes: stats.encoder_bridge_recording_encoded_output_bytes,
+            recording_encoded_errors: stats
+                .encoder_bridge_recording_role_diagnostics
+                .video_toolbox_probe_errors,
             stream: Some(format!(
-                "stream leg: submitted {stream_submitted}, encoded {} frames ({} bytes)",
+                "stream leg: submitted {stream_submitted}, coalesced-dropped {}, encoder-dropped {}, encoded {} frames ({} bytes, {} errors)",
+                stats.encoder_bridge_stream_queue_dropped_frames,
+                stats.encoder_bridge_stream_dropped_frames,
                 stats.encoder_bridge_stream_encoded_output_frames,
-                stats.encoder_bridge_stream_encoded_output_bytes
+                stats.encoder_bridge_stream_encoded_output_bytes,
+                stats
+                    .encoder_bridge_stream_role_diagnostics
+                    .video_toolbox_probe_errors
             )),
         }
     }
@@ -4383,6 +4401,16 @@ mod tests {
         stats.encoder_bridge_recording_encoded_output_bytes = 6_000_000;
         stats.encoder_bridge_stream_encoded_output_frames = 600;
         stats.encoder_bridge_stream_encoded_output_bytes = 3_000_000;
+        // #3116 review: drops and errors only the stream leg had; the
+        // combined counters carry them too.
+        stats.encoder_bridge_stream_queue_dropped_frames = 7;
+        stats.encoder_bridge_output_queue_dropped_frames = 7;
+        stats.encoder_bridge_stream_dropped_frames = 5;
+        stats.encoder_bridge_dropped_frames = 5;
+        stats
+            .encoder_bridge_stream_role_diagnostics
+            .video_toolbox_probe_errors = 2;
+        stats.encoder_bridge_encoded_output_errors = 2;
 
         let message = format_recording_frame_accounting(&stats, 20_000);
         assert!(
@@ -4390,7 +4418,9 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("submitted (recording leg): 600 (mf 600)"),
+            message.contains(
+                "submitted (recording leg): 600 (mf 600), coalesced-dropped 0, encoder-dropped 0"
+            ),
             "{message}"
         );
         assert!(
@@ -4399,7 +4429,9 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("stream leg: submitted 600, encoded 600 frames (3000000 bytes)"),
+            message.contains(
+                "stream leg: submitted 600, coalesced-dropped 7, encoder-dropped 5, encoded 600 frames (3000000 bytes, 2 errors)"
+            ),
             "{message}"
         );
         assert!(!message.contains("1200"), "{message}");
@@ -4409,7 +4441,11 @@ mod tests {
         stats.encoder_bridge_zero_copy_frames = 600;
         stats.encoder_bridge_encoded_output_frames = 600;
         let message = format_recording_frame_accounting(&stats, 20_000);
-        assert!(message.contains("submitted: 600 (mf 600)"), "{message}");
+        assert!(
+            message.contains("submitted: 600 (mf 600), coalesced-dropped 7, encoder-dropped 5"),
+            "{message}"
+        );
+        assert!(message.contains("bytes, 2 errors)"), "{message}");
         assert!(!message.contains("stream leg"), "{message}");
     }
 

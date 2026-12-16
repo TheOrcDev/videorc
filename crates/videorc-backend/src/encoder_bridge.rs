@@ -3029,6 +3029,11 @@ pub struct EncoderBridgeRecordingSession {
     fifo_path: PathBuf,
     writer: Option<thread::JoinHandle<()>>,
     diagnostics_task: Option<TokioJoinHandle<()>>,
+    /// #3116 review: the writer's diagnostics as the session sees them (its
+    /// own receiver on the writer's watch channel). After the reap the
+    /// latest value is the writer's final event, whether or not the
+    /// diagnostics task got to apply it.
+    writer_events: Option<watch::Receiver<Option<EncoderBridgeWriterEvent>>>,
     lifecycle: Option<EncoderBridgeWriterLifecycle>,
     #[cfg(target_os = "windows")]
     d3d11_input: Option<WindowsD3d11EncoderTicketSource>,
@@ -3119,6 +3124,7 @@ impl EncoderBridgeRecordingSession {
             self.stop();
         }
         let outer_reaped = self.reap_writer_until(deadline_at);
+        let mut unapplied_final_event = None;
         if let Some(task) = self.diagnostics_task.take() {
             // #3116 review: the writer's last counts (its final window and
             // the frames drained at Stop, or the totals it failed with) ride
@@ -3128,6 +3134,16 @@ impl EncoderBridgeRecordingSession {
             // short take reads zero encoded frames.
             if !(outer_reaped && diagnostics_task_finished_by(&task, deadline_at)) {
                 task.abort();
+                // The task was late or blocked: the report carries the
+                // writer's final event itself, for the caller to apply. A
+                // detached writer is still running, so it has none yet.
+                if outer_reaped {
+                    unapplied_final_event = self
+                        .writer_events
+                        .as_ref()
+                        .and_then(|events| events.borrow().clone())
+                        .map(EncoderBridgeFinalWriterEvent);
+                }
             }
         }
         let detached = !outer_reaped
@@ -3150,6 +3166,7 @@ impl EncoderBridgeRecordingSession {
             terminal_failure: self.terminal_failure(),
             teardown_duration_ms: started_at.elapsed().as_millis() as u64,
             lifecycle: encoder_bridge_lifecycle_snapshot(),
+            unapplied_final_event,
         }
     }
 
@@ -3247,6 +3264,7 @@ impl EncoderBridgeRecordingSession {
                 fifo_path: PathBuf::from("/nonexistent-test-fifo"),
                 writer: Some(writer),
                 diagnostics_task: None,
+                writer_events: None,
                 lifecycle: Some(lifecycle),
                 #[cfg(target_os = "windows")]
                 d3d11_input: None,
@@ -3333,6 +3351,48 @@ pub struct EncoderBridgeShutdownReport {
     pub terminal_failure: Option<String>,
     pub teardown_duration_ms: u64,
     pub lifecycle: EncoderBridgeLifecycleSnapshot,
+    /// #3116 review: the reaped writer's final diagnostics, when the
+    /// diagnostics task did not apply them inside the deadline. Carried
+    /// here, independent of that task; [`apply_unapplied_final_writer_events`]
+    /// applies them.
+    pub(crate) unapplied_final_event: Option<EncoderBridgeFinalWriterEvent>,
+}
+
+/// A reaped writer's last diagnostics event, carried by the shutdown report.
+#[derive(Debug, Clone)]
+pub(crate) struct EncoderBridgeFinalWriterEvent(EncoderBridgeWriterEvent);
+
+/// The runtime stats hold floats (no `Eq`); two carried events are the same
+/// event when every field reads the same, which `Debug` spells out in full.
+impl PartialEq for EncoderBridgeFinalWriterEvent {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
+impl Eq for EncoderBridgeFinalWriterEvent {}
+
+/// #3116 review: applies the final writer events a teardown carried because
+/// the diagnostics task was late or blocked, so the take's last counts
+/// (encoded frames and bytes, the drain at Stop) still land. The totals are
+/// assigned, not added, so an event the task half-applied lands once.
+pub(crate) async fn apply_unapplied_final_writer_events(
+    state: &AppState,
+    reports: &mut [EncoderBridgeShutdownReport],
+) {
+    for report in reports {
+        if let Some(EncoderBridgeFinalWriterEvent(event)) = report.unapplied_final_event.take() {
+            emit_encoder_bridge_diagnostics(
+                state,
+                &event.session_id,
+                event.target_fps,
+                event.stats,
+                event.diagnostics_context,
+                event.error,
+            )
+            .await;
+        }
+    }
 }
 
 /// A signal-all/reap-all teardown begun against one absolute deadline.
@@ -3872,6 +3932,7 @@ pub fn start_synthetic_recording_bridge(
     let writer_d3d11_input = d3d11_input.clone();
     let (diagnostics_tx, mut diagnostics_rx) =
         watch::channel::<Option<EncoderBridgeWriterEvent>>(None);
+    let writer_events = diagnostics_rx.clone();
     let diagnostics_state = state.clone();
     let diagnostics_task = tokio::spawn(async move {
         while diagnostics_rx.changed().await.is_ok() {
@@ -3948,6 +4009,7 @@ pub fn start_synthetic_recording_bridge(
         fifo_path,
         writer: Some(writer),
         diagnostics_task: Some(diagnostics_task),
+        writer_events: Some(writer_events),
         lifecycle: Some(lifecycle),
         #[cfg(target_os = "windows")]
         d3d11_input,
@@ -8594,6 +8656,15 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                 queue_depth
             }
             Err(error) => {
+                // #3116 review: a worker that failed after Media Foundation
+                // took inputs still counts them, before a replacement
+                // generation (or the end of the take) drops the worker.
+                if let Ok(inputs) = current_input
+                    .client
+                    .take_encoder_accepted_inputs(current_input.role)
+                {
+                    accepted.take(inputs);
+                }
                 match wait_for_windows_d3d11_generation_replacement(
                     &input,
                     &current_input,
@@ -8929,9 +9000,21 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
             }
         }
     }
-    let _ = current_input
+    // #3116 review: inputs accepted after the last successful poll (a
+    // terminal error skips the drain), counted whether or not the FIFO
+    // still takes output. What shutdown hands back was accepted too.
+    if let Ok(inputs) = current_input
         .client
-        .shutdown_encoder(current_input.role, 2_000);
+        .take_encoder_accepted_inputs(current_input.role)
+    {
+        accepted.take(inputs);
+    }
+    if let Ok(progress) = current_input
+        .client
+        .shutdown_encoder(current_input.role, 2_000)
+    {
+        accepted.take(progress.accepted_inputs);
+    }
     if terminal_error.is_none()
         && let Err(error) = fifo.flush()
     {
@@ -11268,6 +11351,7 @@ mod tests {
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
             writer: Some(writer),
             diagnostics_task: None,
+            writer_events: None,
             lifecycle: Some(lifecycle),
             #[cfg(target_os = "windows")]
             d3d11_input: None,
@@ -11309,23 +11393,29 @@ mod tests {
     }
 
     /// #3116 review: the writer's last counts (sent once more after the
-    /// drain at Stop) ride its diagnostics channel. Teardown used to abort
-    /// the task that applies them right after the reap, so a short take
-    /// could read zero encoded frames. It now waits, inside the deadline,
-    /// for the task to apply that last event and end.
-    #[test]
-    fn stop_and_reap_lets_the_writers_last_counts_land() {
+    /// drain at Stop) ride its diagnostics channel. Teardown waits, inside
+    /// the deadline, for the task that applies them; when that task is late
+    /// or blocked, the report itself carries the writer's final event.
+    /// `gate_open` decides whether the task may apply anything at all.
+    fn stop_and_reap_with_diagnostics_task(
+        session_id: &str,
+        gate_open: bool,
+    ) -> (EncoderBridgeShutdownReport, u64) {
         let _serial = ENCODER_BRIDGE_LIFECYCLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let lifecycle = EncoderBridgeWriterLifecycle::register_for_test(
-            "session-last-counts",
+            session_id,
             EncoderBridgeOutputRole::Recording,
         );
         let (diagnostics_tx, mut diagnostics_rx) =
             watch::channel::<Option<EncoderBridgeWriterEvent>>(None);
+        let writer_events = diagnostics_rx.clone();
         let applied = Arc::new(AtomicU64::new(0));
         let task_applied = applied.clone();
+        // An explicit gate: closed, the task never applies an event (a
+        // delayed consumer however long the reaper is descheduled).
+        let gate = Arc::new(tokio::sync::Semaphore::new(usize::from(gate_open)));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -11336,14 +11426,14 @@ mod tests {
                 let Some(event) = diagnostics_rx.borrow_and_update().clone() else {
                     continue;
                 };
-                // Applying takes a while (locks, health events).
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _permit = gate.acquire().await.expect("gate");
                 task_applied.store(event.stats.video_toolbox_output_frames, Ordering::SeqCst);
             }
         });
         let writer_lifecycle = lifecycle.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let writer_stop = stop.clone();
+        let writer_session = session_id.to_string();
         let writer = thread::spawn(move || {
             let _outer = EncoderBridgeOuterWriterGuard {
                 lifecycle: writer_lifecycle,
@@ -11354,7 +11444,7 @@ mod tests {
             // The drain's totals, sent as the writer leaves.
             emit_encoder_bridge_diagnostics_from_thread(
                 &diagnostics_tx,
-                "session-last-counts".to_string(),
+                writer_session,
                 30,
                 EncoderBridgeRuntimeStats {
                     video_toolbox_output_frames: 42,
@@ -11366,10 +11456,34 @@ mod tests {
         });
         let mut session = test_session_with_writer(stop, writer, lifecycle);
         session.diagnostics_task = Some(diagnostics_task);
+        session.writer_events = Some(writer_events);
         // The reap blocks this thread, as it blocks its own in production.
-        let report = session.stop_and_reap(Duration::from_secs(2));
+        let report = session.stop_and_reap(Duration::from_millis(500));
+        (report, applied.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn stop_and_reap_lets_the_writers_last_counts_land() {
+        let (report, applied) = stop_and_reap_with_diagnostics_task("session-last-counts", true);
         assert!(report.reaped);
-        assert_eq!(applied.load(Ordering::SeqCst), 42);
+        assert_eq!(applied, 42);
+        assert!(
+            report.unapplied_final_event.is_none(),
+            "the task applied it"
+        );
+    }
+
+    #[test]
+    fn a_blocked_diagnostics_task_leaves_the_last_counts_in_the_report() {
+        let (report, applied) =
+            stop_and_reap_with_diagnostics_task("session-blocked-counts", false);
+        assert!(report.reaped);
+        assert_eq!(applied, 0, "the gate held the task");
+        let EncoderBridgeFinalWriterEvent(event) = report
+            .unapplied_final_event
+            .expect("the report carries the writer's final event");
+        assert_eq!(event.session_id, "session-blocked-counts");
+        assert_eq!(event.stats.video_toolbox_output_frames, 42);
     }
 
     #[test]
@@ -11497,6 +11611,7 @@ mod tests {
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
             writer: None,
             diagnostics_task: None,
+            writer_events: None,
             lifecycle: Some(lifecycle),
             #[cfg(target_os = "windows")]
             d3d11_input: None,
@@ -11718,6 +11833,7 @@ mod tests {
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
             writer: Some(writer),
             diagnostics_task: None,
+            writer_events: None,
             lifecycle: Some(lifecycle),
             #[cfg(target_os = "windows")]
             d3d11_input: None,
@@ -13937,6 +14053,7 @@ mod tests {
             )),
             writer: None,
             diagnostics_task: None,
+            writer_events: None,
             lifecycle: None,
             #[cfg(target_os = "windows")]
             d3d11_input: None,
