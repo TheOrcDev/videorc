@@ -6521,9 +6521,22 @@ mod runtime {
         /// made within `compose_scene_submission`, ahead of that compose's
         /// fence signal, and the signal is what hands it to the GPU. So once
         /// a compose's fence has completed, the GPU has finished its copy
-        /// too, and the next offer maps it at the first try. A copy made
-        /// after the signal, or a signal that handed nothing over, would
-        /// leave that map still drawing.
+        /// too, and mapping it waits on no GPU work.
+        ///
+        /// Each frame is judged before anything else is handed to the GPU
+        /// (review of #3136): the offers that map it are frames with no copy
+        /// of their own, as most are (copies are paced), not another compose.
+        /// Another compose's signal would hand over a copy this one made
+        /// after its own signal, and the map could then pass by luck.
+        ///
+        /// Two back-to-back tries are allowed, with nothing between them. A
+        /// driver may answer the first "still drawing" for finished work,
+        /// because it learns what finished only at a flush or a refused map:
+        /// measured on a GTX 1650 SUPER, the map came at the second try in
+        /// 36 of 36 frames, also 35 ms after the fence; on WARP at the first
+        /// in 24 of 24. In a session the next offer follows the next
+        /// compose's signal, which is such a flush. A copy made after the
+        /// signal needs the GPU instead: 30 to 950 tries in 30 of 30 frames.
         #[test]
         fn a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu() {
             let Some(mut device) = media_device() else {
@@ -6568,16 +6581,8 @@ mod runtime {
             };
             let canvas = WindowsD3d11OutputDimensions::new(CANVAS.0, CANVAS.1).unwrap();
             let pixels = usize::try_from(CANVAS.0 * CANVAS.1).unwrap();
-            let mut earlier: Option<(u64, u64)> = None;
             for number in 1..=6_u64 {
-                if let Some((_, fence)) = earlier {
-                    // The earlier compose's fence completes: the GPU has run
-                    // every command handed over up to that signal.
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while device.completed_fence().unwrap() < fence {
-                        assert!(Instant::now() < deadline, "fence {fence} never completed");
-                        thread::sleep(Duration::from_millis(1));
-                    }
+                if number > 1 {
                     // A copy is due again.
                     thread::sleep(crate::preview_cpu_readback::READBACK_INTERVAL);
                 }
@@ -6601,6 +6606,14 @@ mod runtime {
                 )
                 .unwrap_or_else(|error| panic!("compose {number}: {error:?}"));
                 let lease = submission.textures[0].lease.clone();
+                let fence = lease.synchronization.fence_value;
+                let offered = |lease: u64, sequence: u64| FrameMetadata {
+                    lease,
+                    sequence,
+                    scene_revision: Some(sequence),
+                    source_live: true,
+                    captured_at: Instant::now(),
+                };
                 let staging = media_runtime
                     .cpu_readback
                     .as_mut()
@@ -6609,39 +6622,59 @@ mod runtime {
                     staging.last_copy_step().submit_micros.is_some(),
                     "compose {number} copied its Preview frame"
                 );
-                // The frame is offered to the Preview.
-                let read_back = staging
+                // The frame is offered to the Preview: its copy takes its
+                // details. Every earlier copy was mapped already, and a
+                // frame's own copy is never tried at its own offer.
+                let own_offer = staging
                     .step(
                         device.immediate_context(),
-                        FrameMetadata {
-                            lease: lease.lease_id.as_u64(),
-                            sequence: number,
-                            scene_revision: Some(number),
-                            source_live: true,
-                            captured_at: Instant::now(),
-                        },
+                        offered(lease.lease_id.as_u64(), number),
                     )
                     .unwrap();
-                let step = staging.last_step();
-                match earlier {
-                    None => assert!(read_back.is_none(), "the first frame has no earlier copy"),
-                    Some((before, _)) => {
-                        assert_eq!(
-                            step.still_drawing, 0,
-                            "frame {before}'s copy was finished when its fence completed"
-                        );
-                        let frame = read_back.expect("the earlier frame is read back");
-                        assert_eq!(frame.sequence, before);
-                        assert_eq!((frame.width, frame.height), CANVAS);
-                        assert!(
-                            frame
-                                .bgra
-                                .chunks_exact(4)
-                                .all(|pixel| pixel == colour(before)),
-                            "frame {before} holds its own picture"
-                        );
+                assert!(
+                    own_offer.is_none(),
+                    "frame {number}'s own offer maps nothing"
+                );
+                assert_eq!(staging.last_step().map_micros, None);
+
+                // This compose's fence completes: the GPU has run every
+                // command handed over up to its signal. Nothing is drawn,
+                // copied or signalled between here and the map below.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while device.completed_fence().unwrap() < fence {
+                    assert!(Instant::now() < deadline, "fence {fence} never completed");
+                    thread::sleep(Duration::from_millis(1));
+                }
+
+                // Later frames are offered. They have no copy of their own,
+                // so each offer only maps what is finished.
+                let staging = media_runtime.cpu_readback.as_mut().unwrap();
+                let mut read_back = None;
+                for later in 1..=2 {
+                    read_back = staging
+                        .step(
+                            device.immediate_context(),
+                            offered(lease.lease_id.as_u64() + later, number + 100 + later),
+                        )
+                        .unwrap();
+                    if read_back.is_some() {
+                        break;
                     }
                 }
+                let frame = read_back.unwrap_or_else(|| {
+                    panic!(
+                        "frame {number}'s copy was still drawing at two back-to-back tries after its fence completed"
+                    )
+                });
+                assert_eq!(frame.sequence, number);
+                assert_eq!((frame.width, frame.height), CANVAS);
+                assert!(
+                    frame
+                        .bgra
+                        .chunks_exact(4)
+                        .all(|pixel| pixel == colour(number)),
+                    "frame {number} holds its own picture"
+                );
                 texture_pool
                     .state
                     .release_role(WindowsD3d11LeaseRelease {
@@ -6650,7 +6683,6 @@ mod runtime {
                         role: WindowsD3d11MediaRole::Preview,
                     })
                     .unwrap();
-                earlier = Some((number, lease.synchronization.fence_value));
             }
         }
     }
