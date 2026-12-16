@@ -2117,6 +2117,12 @@ describe('backend RPC contract', () => {
             encoderMaxInFlight: 2,
             encoderDroppedInputs: 1,
             previewPresent: idle,
+            previewReadback: stage(300, 4.2, 51),
+            previewReadbackSubmit: stage(150, 3.9, 50.6),
+            previewReadbackMap: stage(290, 0.6, 2.4),
+            previewReadbackFrames: 140,
+            previewReadbackStillDrawing: 88,
+            previewReadbackStagingFull: 61,
             setupLoops: 4,
             slowestLoop: {
               totalMs: 119.5,

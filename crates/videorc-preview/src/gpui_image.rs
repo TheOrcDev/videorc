@@ -297,6 +297,11 @@ impl PresenterClient {
         Backing::GpuiImage
     }
 
+    /// What the presenter counted so far, for the feed's log line.
+    pub fn stats(&self) -> ImageStats {
+        self.shared.state().stats
+    }
+
     /// Copies a leased slot into the mailbox and answers at once: the slot
     /// is no longer read when this returns, so the lease may go back.
     pub fn present(

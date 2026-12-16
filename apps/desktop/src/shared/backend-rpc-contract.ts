@@ -2987,6 +2987,12 @@ const windowsD3d11MediaStageTimingsSchema = objectSchema(
     encoderMaxInFlight: nonNegativeInteger,
     encoderDroppedInputs: nonNegativeInteger,
     previewPresent: windowsD3d11StageTimingSchema,
+    previewReadback: windowsD3d11StageTimingSchema,
+    previewReadbackSubmit: windowsD3d11StageTimingSchema,
+    previewReadbackMap: windowsD3d11StageTimingSchema,
+    previewReadbackFrames: nonNegativeInteger,
+    previewReadbackStillDrawing: nonNegativeInteger,
+    previewReadbackStagingFull: nonNegativeInteger,
     setupLoops: nonNegativeInteger,
     slowestLoop: objectSchema(
       {

@@ -642,6 +642,15 @@ impl Telemetry {
         }
     }
 
+    /// A new surface starts a new rate window. The time no surface was up
+    /// (the feed rested while no Preview showed) holds no frame intervals:
+    /// kept in the window, a rest of 40 s made a 10 fps Preview read
+    /// about 1 fps in the log, the Health page and `previewPresentFps`
+    /// (#3113).
+    pub(crate) fn restart_commit_window(&mut self) {
+        self.commits.clear();
+    }
+
     /// S3.1b: one presented frame's source-to-present latency.
     pub(crate) fn note_latency(&mut self, ms: f64) {
         if self.latencies.len() >= LATENCY_WINDOW {
@@ -2406,7 +2415,11 @@ async fn session_body(
             surface_up = true;
             bounds_sent_at = Instant::now();
             last_presented = None;
-            awaiting_resume_frame = telemetry.lock().ok().map(|t| t.presented);
+            awaiting_resume_frame = telemetry.lock().ok().map(|mut t| {
+                // Rates count from this surface's first frame (#3113).
+                t.restart_commit_window();
+                t.presented
+            });
             // The recreated surface needs the Studio's current scene even
             // when its parameters match the previous surface's commit.
             startup = SurfaceStartup::start(true, cpu.is_some());
@@ -2718,8 +2731,14 @@ async fn session_body(
             _ = log_tick.tick() => {
                 let t = telemetry.lock().map(|t| t.clone()).unwrap_or_default();
                 let interval = t.commit_interval();
+                // #3113: "presented" is a frame copied to GPUI's image; what
+                // the UI took to paint is the presenter's count.
+                let painted = carried.cpu_sinks().image_stats().map(|image| format!(
+                    "; GPUI image: {} copied, {} taken to paint, {} replaced before the UI took them",
+                    image.copied, image.taken, image.replaced
+                )).unwrap_or_default();
                 config.logger.log(Level::Info, &format!(
-                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}",
+                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}{painted}",
                     t.presented,
                     t.presented - presented_at_last_log,
                     t.present_fps().unwrap_or(0.0),
@@ -3414,6 +3433,34 @@ mod tests {
         t.note_cpu_frame(1, Some(41), Some(true), true);
         let report = t.present_params();
         assert_eq!(report.presented_frame_id, Some(8001));
+    }
+
+    /// #3113: a 10 fps Preview after a 40 s rest read 1 fps; a new
+    /// surface's window counts only its own frames.
+    #[test]
+    fn a_new_surface_rates_only_its_own_frames() {
+        let start = Instant::now();
+        let mut t = Telemetry::default();
+        for frame in 0..200_u64 {
+            t.note_commit(start + Duration::from_millis(33 * frame));
+        }
+        // The feed rested 40 s, then a new surface shows 10 fps.
+        let resumed = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let mut stale = t.clone();
+        t.restart_commit_window();
+        for frame in 0..30_u64 {
+            let at = resumed + Duration::from_millis(100 * frame);
+            t.note_commit(at);
+            stale.note_commit(at);
+        }
+        let fps = t.present_fps().unwrap();
+        assert!((fps - 10.0).abs() < 0.01, "{fps}");
+        let p95 = t.commit_interval().p95.unwrap();
+        assert!((p95 - 100.0).abs() < 1.0, "{p95}");
+        // Without the restart the rest is counted as frames' time.
+        assert!(stale.present_fps().unwrap() < 5.0);
+        let params = t.present_params();
+        assert!(params.present_fps.is_some_and(|fps| fps > 9.9));
     }
 
     #[test]

@@ -38,6 +38,11 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::PCSTR;
 
 use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame, ring_size};
+use crate::windows_d3d11_stage_timing::WindowsD3d11ReadbackStepTimings;
+
+fn micros_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
 
 /// One full-screen triangle; each output pixel is the mean of the 2x2 block
 /// under it, rounded half up in whole 8-bit levels, exactly as
@@ -269,6 +274,10 @@ pub(crate) struct WindowsD3d11CpuReadback {
     next: usize,
     copies: u64,
     last_copy: Option<Instant>,
+    /// The last step's parts, for the media thread's stage timers.
+    last_step: WindowsD3d11ReadbackStepTimings,
+    /// Maps in the current step that found their copy still being drawn.
+    still_drawing: u32,
 }
 
 /// The pending slots to map, newest copy first (the `copy` of each slot).
@@ -373,6 +382,8 @@ impl WindowsD3d11CpuReadback {
             next: 0,
             copies: 0,
             last_copy: None,
+            last_step: WindowsD3d11ReadbackStepTimings::default(),
+            still_drawing: 0,
         })
     }
 
@@ -402,8 +413,14 @@ impl WindowsD3d11CpuReadback {
         mut frame: FrameMetadata,
         now: Instant,
     ) -> windows::core::Result<Option<ReadbackFrame>> {
+        let mut timings = WindowsD3d11ReadbackStepTimings::default();
+        self.last_step = timings;
+        self.still_drawing = 0;
+        let map_started = Instant::now();
+        let order = map_order(self.copy_numbers());
+        let tried_map = !order.is_empty();
         let mut mapped = None;
-        for slot in map_order(self.copy_numbers()) {
+        for slot in order {
             let copy = self.pending[slot].as_ref().map(|pending| pending.copy);
             if let Some(frame) = self.map(context, slot)? {
                 // The GPU finishes copies in order: an older one is done and
@@ -419,9 +436,16 @@ impl WindowsD3d11CpuReadback {
                 break;
             }
         }
+        if tried_map {
+            timings.map_micros = Some(micros_since(map_started));
+        }
+        timings.mapped = mapped.is_some();
+        timings.still_drawing = self.still_drawing;
         let due = self
             .last_copy
             .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
+        timings.staging_full = due && free_slot(self.copy_numbers(), self.next).is_none();
+        let submit_started = Instant::now();
         if due && free_slot(self.copy_numbers(), self.next).is_some() {
             let failed = match &self.half {
                 Some(pass) => pass
@@ -466,8 +490,15 @@ impl WindowsD3d11CpuReadback {
             });
             self.last_copy = Some(now);
             self.next = 1 - slot;
+            timings.submit_micros = Some(micros_since(submit_started));
         }
+        self.last_step = timings;
         Ok(mapped)
+    }
+
+    /// What the last [`Self::step`] did and how long its parts took (#3113).
+    pub(crate) fn last_step(&self) -> WindowsD3d11ReadbackStepTimings {
+        self.last_step
     }
 
     /// The GPU pass failed to draw: from now on the full program is read back
@@ -531,7 +562,10 @@ impl WindowsD3d11CpuReadback {
         };
         match result {
             Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                self.still_drawing = self.still_drawing.saturating_add(1);
+                return Ok(None);
+            }
             Err(error) => {
                 self.pending[slot] = None;
                 return Err(error);
@@ -751,6 +785,61 @@ mod tests {
         let due = now + READBACK_INTERVAL;
         readback.step(&context, &texture, frame(3), due).unwrap();
         assert_eq!(readback.copies, 2, "the next copy is due");
+    }
+
+    /// #3113: each step says which parts ran, for the media thread's timers.
+    #[test]
+    fn each_step_names_the_parts_it_ran() {
+        let (device, context) = device();
+        let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 16, 16).unwrap();
+        let start = Instant::now();
+        let frame = |sequence| FrameMetadata {
+            width: 16,
+            height: 16,
+            sequence,
+            scene_revision: None,
+            source_live: true,
+            captured_at: start,
+        };
+        assert!(
+            readback
+                .step(&context, &texture, frame(1), start)
+                .unwrap()
+                .is_none()
+        );
+        let first = readback.last_step();
+        assert!(first.submit_micros.is_some(), "the first copy was made");
+        assert_eq!(first.map_micros, None, "nothing was pending to map");
+        assert!(!first.mapped && !first.staging_full);
+        assert_eq!(first.still_drawing, 0);
+
+        // Not due: the step only maps. Until the copy lands, each map that
+        // finds it unfinished is counted.
+        let not_due = start + READBACK_INTERVAL / 2;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let landed = readback
+                .step(&context, &texture, frame(2), not_due)
+                .unwrap();
+            let step = readback.last_step();
+            assert!(step.map_micros.is_some());
+            assert_eq!(step.submit_micros, None, "no copy is due");
+            assert_eq!(step.mapped, landed.is_some());
+            if landed.is_some() {
+                break;
+            }
+            assert_eq!(step.still_drawing, 1);
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+            std::thread::yield_now();
+        }
+        assert_eq!(readback.copies, 1);
+        // Mapped: nothing is pending, so the next step maps nothing.
+        let due = start + READBACK_INTERVAL;
+        readback.step(&context, &texture, frame(3), due).unwrap();
+        let after = readback.last_step();
+        assert_eq!(after.map_micros, None);
+        assert!(after.submit_micros.is_some());
     }
 
     /// A Preview texture (render target and shader resource, as the

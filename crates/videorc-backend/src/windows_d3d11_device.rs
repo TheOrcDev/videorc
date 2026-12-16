@@ -4851,6 +4851,7 @@ mod runtime {
             media_runtime.cpu_readback = None;
             return;
         }
+        let started_at = Instant::now();
         let metadata = frame.ticket.metadata();
         let stepped = validate_preview_frame(generation, frame, device)
             .and_then(|()| texture_pool.texture_for_ticket(&frame.ticket))
@@ -4900,6 +4901,15 @@ mod runtime {
                     )
                     .map_err(|error| failed("copy or Map", error))
             });
+        // #3113: the read-back's share of `preview_present`, and its parts.
+        if stepped.is_ok()
+            && let Some(staging) = media_runtime.cpu_readback.as_ref()
+        {
+            let step = staging.last_step();
+            media_runtime
+                .stage_timers
+                .observe_preview_readback(micros_since(started_at), step);
+        }
         match stepped {
             Ok(Some(read_back)) => readback.publish(read_back),
             Ok(None) => {}

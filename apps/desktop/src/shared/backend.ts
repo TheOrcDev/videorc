@@ -2692,6 +2692,18 @@ export interface WindowsD3d11MediaStageTimingDiagnostics {
   /** Accepted inputs an encoder worker released unsubmitted. */
   encoderDroppedInputs: number
   previewPresent: WindowsD3d11StageTimingDiagnostics
+  /** The CPU preview ring's read-back of one Preview frame, within previewPresent (#3113). */
+  previewReadback: WindowsD3d11StageTimingDiagnostics
+  /** The read-back's GPU half pass, copy to staging and flush. */
+  previewReadbackSubmit: WindowsD3d11StageTimingDiagnostics
+  /** The read-back's non-blocking maps and the row copy out of a finished copy. */
+  previewReadbackMap: WindowsD3d11StageTimingDiagnostics
+  /** Frames the read-back handed to the CPU preview ring. */
+  previewReadbackFrames: number
+  /** Read-back maps that found the copy still being drawn. */
+  previewReadbackStillDrawing: number
+  /** Read-back steps with no copy made: both staging textures awaited the GPU. */
+  previewReadbackStagingFull: number
   /** Iterations that opened or closed a capture, encoder or preview, kept out of the loop stats. */
   setupLoops: number
   /** The whole breakdown of the single slowest loop iteration. */
