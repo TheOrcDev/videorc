@@ -58,13 +58,12 @@ use videorc_app_core::studio::screen_views::{
     PREVIEW_RUNS_ON_CPU_TITLE, PreviewAction, PreviewMode, PreviewStageView, PreviewWindowState,
     RETRY_PREVIEW_LABEL, SHOW_HERE_LABEL, preview_stage,
 };
-use videorc_kit::ShortcutKeys;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::scroll_area::ScrollArea;
-use videorc_kit::theme::{self, Appearance, TypeScale, hsla};
-use videorc_kit::tokens::{radius, size, text};
-use videorc_kit::{Button, ButtonVariant, Progress, Spinner};
+use videorc_kit::theme::{self, Appearance, TypeScale, hsla, is_forced};
+use videorc_kit::tokens::{Color, Theme, radius, size, text};
+use videorc_kit::{Button, ButtonVariant, Progress, ShortcutKeys, ShortcutStyle, Spinner};
 use videorc_preview::element::Phase;
 use videorc_preview::lifecycle::{PermissionStatus, WindowMode};
 use videorc_preview::words;
@@ -800,11 +799,15 @@ impl StudioPage {
                     // The shortcut opens the remembered mode, so its keys
                     // ride on that button (`preview-stage.tsx:616-637`).
                     .when(spec.shortcut, |button| {
-                        button.child(
-                            div()
-                                .ml(px(4.))
-                                .child(ShortcutKeys::for_action(&TogglePreview)),
-                        )
+                        let keys = ShortcutKeys::for_action(&TogglePreview);
+                        let keys = match stage_shortcut_look(spec.look, theme, is_forced(theme)) {
+                            StageShortcut::Keycap => div().child(keys),
+                            StageShortcut::OnFilled(ink) => div().child(keys.on_filled(ink)),
+                            StageShortcut::Text(ink) => div()
+                                .text_color(hsla(ink))
+                                .child(keys.style(ShortcutStyle::Text)),
+                        };
+                        button.child(keys.ml(px(4.)))
                     })
                     .on_click(move |_, _, cx| {
                         preview.update(cx, |preview, cx| run_stage_action(preview, action, cx))
@@ -1475,6 +1478,97 @@ fn stage_corner_ground(
         video_ground
     } else {
         page_ground
+    }
+}
+
+/// How a stage button's shortcut reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageShortcut {
+    /// The kit's grey keycap (Secondary and Outline).
+    Keycap,
+    /// A chip in the filled button's own ink on a faint fill of it
+    /// ([`ShortcutKeys::on_filled`]).
+    OnFilled(Color),
+    /// Plain keys in the button's own ink, straight on its plate.
+    Text(Color),
+}
+
+/// How a stage button's shortcut reads. Inside the filled Default (chrome
+/// primary) button the chip takes the fill's own ink: the grey keycap's
+/// `muted_foreground` reads at about 1.6:1 on the dark look's silver fill
+/// (#3078). Under a Windows contrast theme the plate is `ButtonFace` and its
+/// ink `ButtonText`, a pair the user may have edited down to the edge of
+/// 4.5:1, and the chip's 10 % ink tint takes it under (black with a grey
+/// `#777777` ink: 4.69:1 to about 4.37:1). There the keys are plain text in
+/// the button's ink on the untinted plate, as Windows prints an accelerator:
+/// they read exactly as well as the button's own words. Secondary and
+/// Outline keep the keycap.
+fn stage_shortcut_look(look: ButtonLook, theme: &Theme, forced: bool) -> StageShortcut {
+    match look {
+        ButtonLook::Primary if forced => StageShortcut::Text(theme.chrome_fill_ink),
+        ButtonLook::Primary => StageShortcut::OnFilled(theme.chrome_fill_ink),
+        ButtonLook::Secondary | ButtonLook::Outline => StageShortcut::Keycap,
+    }
+}
+
+#[cfg(test)]
+mod stage_shortcut_tests {
+    use super::{StageShortcut, stage_shortcut_look};
+    use videorc_app_core::studio::screen_views::ButtonLook;
+    use videorc_kit::theme::{SystemColors, contrast_ratio, forced_theme};
+    use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+
+    #[test]
+    fn the_filled_button_chip_takes_the_chrome_fill_ink_in_every_look() {
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            assert_eq!(
+                stage_shortcut_look(ButtonLook::Primary, theme, false),
+                StageShortcut::OnFilled(theme.chrome_fill_ink)
+            );
+            assert_eq!(
+                stage_shortcut_look(ButtonLook::Secondary, theme, false),
+                StageShortcut::Keycap
+            );
+            assert_eq!(
+                stage_shortcut_look(ButtonLook::Outline, theme, false),
+                StageShortcut::Keycap
+            );
+        }
+    }
+
+    /// The review's palette: a black `ButtonFace` with `#777777` for both
+    /// `ButtonText` and `WindowText`. The keys keep the button's ink on its
+    /// untinted plate, so they hold the 4.5:1 the palette gives its words.
+    #[test]
+    fn a_contrast_theme_keeps_the_button_ink_on_its_untinted_plate() {
+        let palette = SystemColors {
+            window: 0x0000_00ff,
+            window_text: 0x7777_77ff,
+            highlight: 0x1aeb_ffff,
+            highlight_text: 0x0000_00ff,
+            hotlight: 0x8080_ffff,
+            button_face: 0x0000_00ff,
+            button_text: 0x7777_77ff,
+        };
+        let theme = forced_theme(&palette);
+        let StageShortcut::Text(ink) = stage_shortcut_look(ButtonLook::Primary, &theme, true)
+        else {
+            panic!("a contrast theme draws the filled button's keys as text");
+        };
+        assert_eq!(ink, palette.button_text);
+        assert_eq!(theme.chrome_fill_flat, palette.button_face);
+        assert!(contrast_ratio(theme.chrome_fill_flat, ink) >= 4.5);
+        for look in [ButtonLook::Secondary, ButtonLook::Outline] {
+            assert_eq!(
+                stage_shortcut_look(look, &theme, true),
+                StageShortcut::Keycap
+            );
+        }
     }
 }
 
