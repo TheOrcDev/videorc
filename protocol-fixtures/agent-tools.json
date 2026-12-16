@@ -198,7 +198,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "get_picture",
@@ -235,7 +242,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "picture",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "list_scenes",
@@ -292,7 +306,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "list_sources",
@@ -416,7 +437,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "list_assets",
@@ -534,7 +562,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "read_chat",
@@ -632,7 +667,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "list_destinations",
@@ -699,7 +741,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "list_recordings",
@@ -782,7 +831,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "get_recording",
@@ -960,7 +1016,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "start_recording",
@@ -991,7 +1054,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "stop",
@@ -1023,7 +1093,14 @@
       "buddy": true,
       "onAir": true,
       "rateFamily": "stop",
-      "notice": "{agent} ended the {stopped}."
+      "notice": "{agent} ended the {stopped}.",
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to end the livestream."
     },
     {
       "name": "save_clip",
@@ -1116,7 +1193,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "add_marker",
@@ -1193,7 +1277,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "switch_scene",
@@ -1241,7 +1332,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_audio",
@@ -1370,7 +1468,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_banner",
@@ -1429,7 +1534,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_takeover",
@@ -1468,7 +1580,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "play_sound",
@@ -1507,7 +1626,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "stop_sounds",
@@ -1548,7 +1674,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_highlight",
@@ -1587,7 +1720,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "send_chat_message",
@@ -1666,7 +1806,14 @@
       "buddy": true,
       "onAir": true,
       "rateFamily": "chat",
-      "notice": "{agent} posted in chat."
+      "notice": "{agent} posted in chat.",
+      "set": "chat-and-sidekick",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to post in chat: {text}"
     },
     {
       "name": "remove_chat_message",
@@ -1733,7 +1880,14 @@
       "buddy": true,
       "onAir": true,
       "rateFamily": "removal",
-      "notice": "{agent} {summary}."
+      "notice": "{agent} {summary}.",
+      "set": "chat-and-sidekick",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to remove a viewer's message."
     },
     {
       "name": "buddy_say",
@@ -1777,7 +1931,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "chat",
-      "notice": null
+      "notice": null,
+      "set": "chat-and-sidekick",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_buddy",
@@ -1833,7 +1994,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "chat-and-sidekick",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "update_stream_info",
@@ -1953,7 +2121,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "go-live",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_destinations",
@@ -2030,7 +2205,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "go-live",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "schedule_stream",
@@ -2124,7 +2306,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "go-live",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to schedule a public stream: {title}."
     },
     {
       "name": "get_settings",
@@ -2194,7 +2383,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "update_settings",
@@ -2304,7 +2500,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "rename_recording",
@@ -2352,7 +2555,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "delete_recording",
@@ -2394,7 +2604,14 @@
       "buddy": false,
       "onAir": true,
       "rateFamily": "action",
-      "notice": "{agent} moved a recording to the Trash."
+      "notice": "{agent} moved a recording to the Trash.",
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to move a recording to the Trash."
     },
     {
       "name": "export_recording",
@@ -2439,7 +2656,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "start_clean_cut",
@@ -2510,7 +2734,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "open_window",
@@ -2548,7 +2779,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "notify",
@@ -2587,7 +2825,14 @@
       "buddy": false,
       "onAir": true,
       "rateFamily": "action",
-      "notice": "{agent}: {message}"
+      "notice": "{agent}: {message}",
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "go_live",
@@ -2674,7 +2919,14 @@
       "buddy": true,
       "onAir": true,
       "rateFamily": "session",
-      "notice": "{agent} started the livestream."
+      "notice": "{agent} started the livestream.",
+      "set": "go-live",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "switch",
+      "askWhen": null,
+      "ask": "{agent} wants to start the livestream."
     },
     {
       "name": "set_sources",
@@ -2772,7 +3024,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "arrange",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_captions",
@@ -2809,7 +3068,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_background",
@@ -2865,7 +3131,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "edit_banner",
@@ -2934,7 +3207,14 @@
       "buddy": false,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "get_scene_layout",
@@ -3057,7 +3337,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "read",
-      "notice": null
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "move_on_scene",
@@ -3335,7 +3622,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "arrange",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "set_scene_item",
@@ -3407,7 +3701,14 @@
       "buddy": true,
       "onAir": false,
       "rateFamily": "action",
-      "notice": null
+      "notice": null,
+      "set": "arrange",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     },
     {
       "name": "hide_screen",
@@ -3438,7 +3739,14 @@
       "buddy": true,
       "onAir": true,
       "rateFamily": "action",
-      "notice": "{agent} hid your screen."
+      "notice": "{agent} hid your screen.",
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     }
   ]
 }

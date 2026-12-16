@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::agent_tools::{AgentGrant, AgentToolSet};
 use crate::secrets;
 use crate::storage::AgentActivityOutcome;
 
@@ -54,6 +55,76 @@ pub struct AgentRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
+    /// Plan 266 D3: the tool sets this agent may use. An agent saved before
+    /// plan 266 has none on disk and reads back with every set that holds
+    /// the tools it could call then (`AgentToolSet::LEGACY`).
+    #[serde(default = "legacy_tool_sets")]
+    pub tool_sets: Vec<AgentToolSet>,
+    /// Plan 266 Q1: "Ask before public or hard-to-undo actions". Off for
+    /// agents saved before plan 266.
+    #[serde(default)]
+    pub ask_first: bool,
+    /// Plan 266 R5: saved before plan 266 (or made by a client that names
+    /// no sets): the agent keeps exactly plan 209's 44 tools, so a newer
+    /// tool never joins its grant silently. Cleared when the streamer sets
+    /// its tool sets.
+    #[serde(default = "plan_209_only_default")]
+    pub plan_209_only: bool,
+}
+
+fn plan_209_only_default() -> bool {
+    true
+}
+
+fn legacy_tool_sets() -> Vec<AgentToolSet> {
+    AgentToolSet::LEGACY.to_vec()
+}
+
+/// One set at most once, in the catalog's order.
+pub fn normalize_tool_sets(sets: &[AgentToolSet]) -> Vec<AgentToolSet> {
+    AgentToolSet::ALL
+        .iter()
+        .copied()
+        .filter(|set| sets.contains(set))
+        .collect()
+}
+
+pub const NO_TOOL_SETS: &str = "Turn on at least one tool set for this agent.";
+pub const AGENT_NOT_FOUND: &str = "That agent isn't connected any more.";
+
+/// What an agent may do, read at each call (plan 266 D2, D3, R5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPermissions {
+    pub tool_sets: Vec<AgentToolSet>,
+    pub ask_first: bool,
+    pub plan_209_only: bool,
+}
+
+impl AgentPermissions {
+    /// A new agent's permissions as named by its client.
+    pub fn new(tool_sets: Vec<AgentToolSet>, ask_first: bool) -> Self {
+        Self {
+            tool_sets,
+            ask_first,
+            plan_209_only: false,
+        }
+    }
+
+    /// Plan 209's agent: today's 44 tools, no asking.
+    pub fn plan_209() -> Self {
+        Self {
+            tool_sets: legacy_tool_sets(),
+            ask_first: false,
+            plan_209_only: true,
+        }
+    }
+
+    pub fn grant(&self) -> AgentGrant {
+        AgentGrant {
+            sets: self.tool_sets.clone(),
+            plan_209_only: self.plan_209_only,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -132,12 +203,28 @@ impl AgentRegistry {
 
     /// Create an agent and mint its token. The token is returned once and is
     /// never stored; the caller shows it and forgets it.
+    #[cfg(test)]
     pub fn create(
         &mut self,
         name: &str,
         client: AgentClientKind,
         created_at: &str,
     ) -> std::result::Result<(AgentRecord, String), String> {
+        self.create_with(name, client, created_at, AgentPermissions::plan_209())
+    }
+
+    /// Create an agent with its tool sets and Ask-first switch (plan 266).
+    pub fn create_with(
+        &mut self,
+        name: &str,
+        client: AgentClientKind,
+        created_at: &str,
+        permissions: AgentPermissions,
+    ) -> std::result::Result<(AgentRecord, String), String> {
+        let tool_sets = normalize_tool_sets(&permissions.tool_sets);
+        if tool_sets.is_empty() {
+            return Err(NO_TOOL_SETS.to_string());
+        }
         let name = sanitize_agent_name(name);
         if name.is_empty() {
             return Err("Name the agent first.".to_string());
@@ -155,9 +242,54 @@ impl AgentRegistry {
             token_hash: hash_token(&token),
             created_at: created_at.to_string(),
             last_used_at: None,
+            tool_sets,
+            ask_first: permissions.ask_first,
+            plan_209_only: permissions.plan_209_only,
         };
         self.persisted.agents.push(record.clone());
         Ok((record, token))
+    }
+
+    /// Plan 266 M0 (`agents.update`): change an agent's tool sets or its
+    /// Ask-first switch. Only what is given changes.
+    pub fn update(
+        &mut self,
+        id: &str,
+        tool_sets: Option<&[AgentToolSet]>,
+        ask_first: Option<bool>,
+    ) -> std::result::Result<(), String> {
+        let tool_sets = tool_sets.map(normalize_tool_sets);
+        if tool_sets.as_ref().is_some_and(Vec::is_empty) {
+            return Err(NO_TOOL_SETS.to_string());
+        }
+        let Some(agent) = self
+            .persisted
+            .agents
+            .iter_mut()
+            .find(|agent| agent.id == id)
+        else {
+            return Err(AGENT_NOT_FOUND.to_string());
+        };
+        if let Some(tool_sets) = tool_sets {
+            agent.tool_sets = tool_sets;
+            // R5: the streamer chose the sets, so the newer tools in them
+            // join knowingly.
+            agent.plan_209_only = false;
+        }
+        if let Some(ask_first) = ask_first {
+            agent.ask_first = ask_first;
+        }
+        Ok(())
+    }
+
+    /// What the agent may do now. `None` for an agent that isn't here
+    /// (removed mid-call, or Sidekick, which keeps its own subset).
+    pub fn permissions(&self, id: &str) -> Option<AgentPermissions> {
+        self.agent(id).map(|agent| AgentPermissions {
+            tool_sets: agent.tool_sets.clone(),
+            ask_first: agent.ask_first,
+            plan_209_only: agent.plan_209_only,
+        })
     }
 
     /// Remove an agent: its token stops authenticating at once.
@@ -575,6 +707,9 @@ mod tests {
                 token_hash: "0".repeat(64),
                 created_at: "t".to_string(),
                 last_used_at: None,
+                tool_sets: vec![AgentToolSet::Look],
+                ask_first: true,
+                plan_209_only: false,
             }],
         };
         let json = serde_json::to_string(&persisted).unwrap();
@@ -587,5 +722,90 @@ mod tests {
             serde_json::from_str::<AgentsPersisted>("{}").unwrap(),
             AgentsPersisted::default()
         );
+    }
+
+    /// Plan 266 M0: an agent saved before plan 266 keeps every tool it had
+    /// and asks for nothing; a new one takes the sets it was given.
+    #[test]
+    fn an_agent_saved_before_plan_266_keeps_its_tools_and_never_asks() {
+        let old = r#"{"enabled":true,"agents":[{"id":"a","name":"Cursor","client":"cursor","tokenHash":"00","createdAt":"t"}]}"#;
+        let persisted: AgentsPersisted = serde_json::from_str(old).unwrap();
+        assert_eq!(persisted.agents[0].tool_sets, AgentToolSet::LEGACY.to_vec());
+        assert!(!persisted.agents[0].ask_first);
+        assert!(persisted.agents[0].plan_209_only, "R5: exactly the 44");
+        let written = serde_json::to_string(&persisted).unwrap();
+        assert!(
+            written.contains("\"toolSets\":[\"look\",\"run-the-show\""),
+            "{written}"
+        );
+
+        let mut registry = AgentRegistry::default();
+        let (record, _) = registry
+            .create_with(
+                "Claude Desktop",
+                AgentClientKind::ClaudeDesktop,
+                "t",
+                AgentPermissions::new(
+                    vec![
+                        AgentToolSet::Arrange,
+                        AgentToolSet::Look,
+                        AgentToolSet::Look,
+                    ],
+                    true,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            record.tool_sets,
+            [AgentToolSet::Look, AgentToolSet::Arrange]
+        );
+        assert_eq!(
+            registry.permissions(&record.id),
+            Some(AgentPermissions::new(
+                vec![AgentToolSet::Look, AgentToolSet::Arrange],
+                true
+            ))
+        );
+        assert_eq!(
+            registry
+                .create_with(
+                    "None",
+                    AgentClientKind::Other,
+                    "t",
+                    AgentPermissions::new(vec![], false),
+                )
+                .unwrap_err(),
+            NO_TOOL_SETS
+        );
+        registry
+            .update(&record.id, Some(&[AgentToolSet::Setup]), None)
+            .unwrap();
+        assert_eq!(
+            registry.permissions(&record.id).unwrap().tool_sets,
+            [AgentToolSet::Setup]
+        );
+        assert!(registry.permissions(&record.id).unwrap().ask_first);
+        registry.update(&record.id, None, Some(false)).unwrap();
+        assert!(!registry.permissions(&record.id).unwrap().ask_first);
+        assert_eq!(
+            registry.update(&record.id, Some(&[]), None).unwrap_err(),
+            NO_TOOL_SETS
+        );
+        assert_eq!(
+            registry.update("gone", None, Some(true)).unwrap_err(),
+            AGENT_NOT_FOUND
+        );
+        assert_eq!(registry.permissions("buddy"), None);
+        // R5: a plan 209 agent widens only when its sets are set.
+        let (old, _) = registry
+            .create("Cursor", AgentClientKind::Cursor, "t")
+            .unwrap();
+        assert!(registry.permissions(&old.id).unwrap().plan_209_only);
+        registry.update(&old.id, None, Some(true)).unwrap();
+        assert!(registry.permissions(&old.id).unwrap().plan_209_only);
+        registry
+            .update(&old.id, Some(&AgentToolSet::LEGACY), None)
+            .unwrap();
+        assert!(!registry.permissions(&old.id).unwrap().plan_209_only);
     }
 }

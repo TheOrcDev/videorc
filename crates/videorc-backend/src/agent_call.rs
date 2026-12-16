@@ -42,7 +42,98 @@ pub struct ToolOutcome {
     /// Activity row to `attach_activity_row` for a late ack. Never on the
     /// wire.
     pub unanswered_intent: Option<String>,
+    /// Plan 266 D8: a refusal's stable code, set where the refusal is made.
+    /// A refusal without one is classified from its sentence
+    /// (`refusal_code`).
+    pub code: Option<&'static str>,
 }
+
+/// Plan 266 D8: the stable codes a refusal carries in
+/// `structuredContent.code`, so an agent can branch without reading English.
+/// The sentence stays the user-facing truth.
+pub mod codes {
+    pub const NOT_ALLOWED: &str = "not-allowed";
+    pub const DENIED: &str = "denied";
+    pub const NO_ANSWER: &str = "no-answer";
+    pub const NEEDS_PREMIUM: &str = "needs-premium";
+    pub const NEEDS_STREAMER: &str = "needs-streamer";
+    pub const BUSY: &str = "busy";
+    pub const NOT_FOUND: &str = "not-found";
+    pub const NOT_IN_THIS_APP: &str = "not-in-this-app";
+    pub const STUDIO_CLOSED: &str = "studio-closed";
+    pub const RATE_LIMITED: &str = "rate-limited";
+    pub const INVALID: &str = "invalid";
+    /// Any other refusal: the sentence says why.
+    pub const REFUSED: &str = "refused";
+    /// It was tried and went wrong.
+    pub const FAILED: &str = "failed";
+    /// The Studio didn't answer in time (it may still have done it).
+    pub const TIMEOUT: &str = "timeout";
+}
+
+/// The code for a refusal that didn't name one, from its sentence. Only
+/// sentences Videorc itself writes reach here.
+pub fn refusal_code(outcome: AgentActivityOutcome, text: &str) -> &'static str {
+    match outcome {
+        AgentActivityOutcome::Ok => codes::REFUSED,
+        AgentActivityOutcome::Failed => codes::FAILED,
+        AgentActivityOutcome::Timeout => codes::TIMEOUT,
+        AgentActivityOutcome::Refused => {
+            let lower = text.to_lowercase();
+            let has = |needle: &str| lower.contains(needle);
+            if text == STUDIO_CLOSED || has("studio isn't open") || has("open videorc") {
+                codes::STUDIO_CLOSED
+            } else if has("premium") {
+                codes::NEEDS_PREMIUM
+            } else if has("too many") || has("wait a moment") || has("slow down") {
+                codes::RATE_LIMITED
+            } else if has("no tool named")
+                || has("there's no ")
+                || has("there is no ")
+                || has("isn't in the library")
+                || has("couldn't find")
+                || has("no longer")
+                || has("not found")
+            {
+                codes::NOT_FOUND
+            } else if has("sign in")
+                || has("connect ")
+                || has("stream key")
+                || has("ask the streamer")
+                || has("choose a folder")
+            {
+                codes::NEEDS_STREAMER
+            } else if has("while ") || has("already") || has("is running") || has("busy") {
+                codes::BUSY
+            } else if text.starts_with("arguments") {
+                codes::INVALID
+            } else {
+                codes::REFUSED
+            }
+        }
+    }
+}
+
+/// Plan 266 D3: "Claude Desktop can't change scenes. Turn on Run the show
+/// for it in Settings, Remote, Agents."
+pub fn not_allowed_sentence(agent: &str, tool: &AgentTool) -> String {
+    format!(
+        "{agent} can't use \u{201c}{}\u{201d}. Turn on {} for it in Settings, Remote, Agents.",
+        tool.title,
+        tool.set.label()
+    )
+}
+
+/// Plan 266 R5: an agent saved before plan 266 asks for a newer tool.
+pub fn plan_209_sentence(agent: &str, tool: &AgentTool) -> String {
+    format!(
+        "{agent} can't use \u{201c}{}\u{201d} yet. Open its tool sets in Settings, Remote, Agents and save them to give it Videorc's newer tools.",
+        tool.title
+    )
+}
+
+pub const NOT_IN_THIS_APP: &str =
+    "This copy of Videorc can't do that yet. It works in the Videorc app on Mac and Linux.";
 
 impl ToolOutcome {
     pub fn ok(text: impl Into<String>, structured: Option<Value>) -> Self {
@@ -52,11 +143,19 @@ impl ToolOutcome {
             structured,
             image: None,
             unanswered_intent: None,
+            code: None,
         }
     }
 
     pub fn refused(text: impl Into<String>) -> Self {
         Self::without_result(AgentActivityOutcome::Refused, text)
+    }
+
+    /// A refusal with its stable code (D8).
+    pub fn refused_with(code: &'static str, text: impl Into<String>) -> Self {
+        let mut outcome = Self::without_result(AgentActivityOutcome::Refused, text);
+        outcome.code = Some(code);
+        outcome
     }
 
     pub fn failed(text: impl Into<String>) -> Self {
@@ -74,6 +173,7 @@ impl ToolOutcome {
             structured: None,
             image: None,
             unanswered_intent: None,
+            code: None,
         }
     }
 
@@ -88,16 +188,25 @@ impl ToolOutcome {
     }
 
     pub fn into_result(self) -> CallToolResult {
+        let ok = self.outcome == AgentActivityOutcome::Ok;
+        // D8: every refusal names its stable code; the sentence leads.
+        let code = (!ok).then(|| {
+            self.code
+                .unwrap_or_else(|| refusal_code(self.outcome, &self.text))
+        });
         let mut content = vec![ContentBlock::text(self.text)];
         if let Some((data, mime_type)) = self.image {
             content.push(ContentBlock::image(data, mime_type));
         }
-        let mut result = if self.outcome == AgentActivityOutcome::Ok {
+        let mut result = if ok {
             CallToolResult::success(content)
         } else {
             CallToolResult::error(content)
         };
-        result.structured_content = self.structured;
+        result.structured_content = match code {
+            Some(code) => Some(json!({ "code": code })),
+            None => self.structured,
+        };
         result
     }
 }
@@ -176,9 +285,10 @@ pub async fn call_tool(
     let tool = agent_tools::catalog().tool(&name);
     let outcome = match tool {
         Some(tool) => run_tool(state, agent, tool, arguments.clone()).await,
-        None => ToolOutcome::refused(format!(
-            "Videorc has no tool named `{name}`. Call tools/list for the tools it has."
-        )),
+        None => ToolOutcome::refused_with(
+            codes::NOT_FOUND,
+            format!("Videorc has no tool named `{name}`. Call tools/list for the tools it has."),
+        ),
     };
     // D11: a successful onAir call carries its filled notice on the
     // `agents.activity` event; the Studio shows it.
@@ -207,8 +317,43 @@ pub async fn run_tool(
     tool: &AgentTool,
     arguments: Value,
 ) -> ToolOutcome {
+    // Plan 266 D3: the agent's tool sets. Sidekick isn't in the registry and
+    // keeps its own `buddy` subset (plan 209 D15).
+    let sidekick = agent.id == crate::buddy_act::BUDDY_AGENT_ID;
+    let permissions = if sidekick {
+        None
+    } else {
+        match agent_mcp::permissions(state, &agent.id) {
+            Some(permissions) => Some(permissions),
+            None => {
+                return ToolOutcome::refused_with(
+                    codes::NOT_ALLOWED,
+                    crate::agent_registry::AGENT_NOT_FOUND,
+                );
+            }
+        }
+    };
+    if let Some(permissions) = &permissions
+        && !tool.granted(&permissions.grant())
+    {
+        let sentence = if permissions.tool_sets.contains(&tool.set) {
+            plan_209_sentence(&agent.name, tool)
+        } else {
+            not_allowed_sentence(&agent.name, tool)
+        };
+        return ToolOutcome::refused_with(codes::NOT_ALLOWED, sentence);
+    }
+    // D5: a GPUI-only tool while an Electron Studio is attached; R7: a
+    // GPUI-only argument there is refused, never ignored.
+    let attached = state.agents.studio_app();
+    if !tool.runs_in_app(attached)
+        || (attached == Some(crate::agent_tools::AgentApp::Electron)
+            && tool.gpui_only_argument(&arguments).is_some())
+    {
+        return ToolOutcome::refused_with(codes::NOT_IN_THIS_APP, NOT_IN_THIS_APP);
+    }
     if let Err(sentence) = tool.validate_arguments(&arguments) {
-        return ToolOutcome::refused(sentence);
+        return ToolOutcome::refused_with(codes::INVALID, sentence);
     }
     let admitted_at = Instant::now();
     let admitted = state
@@ -217,7 +362,23 @@ pub async fn run_tool(
         .limiter
         .admit(&agent.id, tool.rate_family, admitted_at);
     if let Err(sentence) = admitted {
-        return ToolOutcome::refused(sentence);
+        return ToolOutcome::refused_with(codes::RATE_LIMITED, sentence);
+    }
+    // D2: ask first, then run. Sidekick asks out loud on its own (D14).
+    if let Some(permissions) = &permissions {
+        let live =
+            tool.name == "stop" && permissions.ask_first && crate::agent_look::is_live(state).await;
+        if tool.asks_for(&arguments, permissions.ask_first, live)
+            && let Err(refusal) =
+                crate::agent_confirm::ask_streamer(state, agent, tool, &arguments).await
+        {
+            state
+                .agents
+                .lock()
+                .limiter
+                .release(&agent.id, tool.rate_family, admitted_at);
+            return ToolOutcome::refused_with(refusal.code, refusal.sentence);
+        }
     }
     let outcome = match tool.runs_in {
         AgentToolRunsIn::Backend => match backend_executor(&tool.name) {
@@ -255,7 +416,7 @@ pub async fn relay_studio_intent(
     wait: Duration,
 ) -> ToolOutcome {
     if !state.agents.studio_open() {
-        return ToolOutcome::refused(STUDIO_CLOSED);
+        return ToolOutcome::refused_with(codes::STUDIO_CLOSED, STUDIO_CLOSED);
     }
     let (sender, receiver) = tokio::sync::oneshot::channel::<AgentIntentAck>();
     // Review fix 1: the Studio drops an intent it hasn't started once its
@@ -1594,5 +1755,342 @@ mod tests {
             banner_import_sentence(&own, assets),
             "Could not open /Users/me/Desktop/logo.png"
         );
+    }
+}
+
+/// Plan 266 M0a: tool sets, the plan-209 grant, ask first, codes and the
+/// Electron refusals, end to end through `run_tool` and `/mcp`.
+#[cfg(test)]
+mod plan_266_tests {
+    use super::*;
+    use crate::agent_mcp::test_support::{post, rpc, serve, test_state};
+    use crate::agent_registry::{AgentClientKind, AgentPermissions};
+    use crate::agent_tools::{AgentApp, AgentToolConfirm, AgentToolSet};
+
+    fn agent_with(
+        state: &AppState,
+        name: &str,
+        permissions: AgentPermissions,
+    ) -> (AgentIdentity, String) {
+        let (record, token) = state
+            .agent_registry
+            .lock()
+            .unwrap()
+            .create_with(
+                name,
+                AgentClientKind::ClaudeDesktop,
+                "2026-12-17T10:00:00Z",
+                permissions,
+            )
+            .unwrap();
+        (
+            AgentIdentity {
+                id: record.id,
+                name: record.name,
+                buddy_origin: None,
+            },
+            token,
+        )
+    }
+
+    async fn tool_names(address: std::net::SocketAddr, token: &str) -> Vec<String> {
+        let answer: Value = post(address, Some(token), rpc(1, "tools/list", json!({})))
+            .await
+            .json()
+            .await
+            .unwrap();
+        answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_look_only_agent_lists_eleven_and_is_refused_switch_scene() {
+        let state = test_state();
+        let address = serve(&state).await;
+        let (_, token) = agent_with(
+            &state,
+            "Claude Desktop",
+            AgentPermissions::new(vec![AgentToolSet::Look], false),
+        );
+        let names = tool_names(address, &token).await;
+        assert_eq!(names.len(), 11, "{names:?}");
+        assert!(names.contains(&"get_status".to_string()));
+        assert!(!names.contains(&"switch_scene".to_string()));
+        let answer: Value = post(
+            address,
+            Some(&token),
+            rpc(
+                2,
+                "tools/call",
+                json!({ "name": "switch_scene", "arguments": { "sceneId": "x" } }),
+            ),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(answer["result"]["isError"], true);
+        assert_eq!(answer["result"]["structuredContent"]["code"], "not-allowed");
+        assert_eq!(
+            answer["result"]["content"][0]["text"],
+            "Claude Desktop can't use \u{201c}Switch scene\u{201d}. Turn on Run the show for it in Settings, Remote, Agents."
+        );
+    }
+
+    /// R5: an agent saved before plan 266 keeps exactly the 44.
+    #[tokio::test]
+    async fn an_existing_agent_keeps_exactly_its_44_tools() {
+        let state = test_state();
+        let address = serve(&state).await;
+        let (_, token) = agent_with(&state, "Cursor", AgentPermissions::plan_209());
+        let names = tool_names(address, &token).await;
+        assert_eq!(names.len(), 44, "{names:?}");
+        for tool in &agent_tools::catalog().tools {
+            assert_eq!(
+                names.contains(&tool.name),
+                tool.since == 209,
+                "{}",
+                tool.name
+            );
+        }
+        // A newer tool in a set it holds stays out, with its own sentence.
+        let mut newer = agent_tools::catalog().tool("notify").unwrap().clone();
+        newer.since = 266;
+        let agent = AgentIdentity {
+            id: state.agent_registry.lock().unwrap().persisted.agents[0]
+                .id
+                .clone(),
+            name: "Cursor".to_string(),
+            buddy_origin: None,
+        };
+        let outcome = run_tool(&state, &agent, &newer, json!({ "message": "hi" })).await;
+        assert_eq!(outcome.code, Some(codes::NOT_ALLOWED));
+        assert!(outcome.text.contains("save them"), "{}", outcome.text);
+    }
+
+    /// An `ask` copy of `add_marker`: after Allow it runs and answers with
+    /// the marker's own sentence (nothing is recording).
+    fn asking_marker() -> AgentTool {
+        let mut tool = agent_tools::catalog().tool("add_marker").unwrap().clone();
+        tool.confirm = AgentToolConfirm::Ask;
+        tool.ask = Some("{agent} wants to add a marker.".to_string());
+        tool
+    }
+
+    async fn next_confirm(
+        events: &mut tokio::sync::broadcast::Receiver<crate::protocol::ServerEvent>,
+    ) -> Value {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("an ask card")
+                .unwrap();
+            if event.event == "agent.confirm" {
+                return event.payload;
+            }
+        }
+    }
+
+    fn answer(state: &AppState, card: &Value, allow: bool) -> bool {
+        crate::agent_confirm::answer(
+            state,
+            crate::agent_confirm::ConfirmAnswerParams {
+                confirm_id: card["confirmId"].as_str().unwrap().to_string(),
+                allow,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn an_ask_tool_waits_for_allow_refuses_on_deny_and_after_its_deadline() {
+        let state = test_state();
+        let (agent, _) = agent_with(
+            &state,
+            "Claude Desktop",
+            AgentPermissions::new(AgentToolSet::ALL.to_vec(), false),
+        );
+        let tool = asking_marker();
+        let _studio = crate::agent_mcp::StudioSocketGuard::attach(&state, AgentApp::Gpui);
+        let mut events = state.events.subscribe();
+
+        // Allow: it runs (the marker's own sentence: nothing records).
+        let call = {
+            let (state, agent, tool) = (state.clone(), agent.clone(), tool.clone());
+            tokio::spawn(
+                async move { run_tool(&state, &agent, &tool, json!({ "title": "x" })).await },
+            )
+        };
+        let card = next_confirm(&mut events).await;
+        assert_eq!(card["agentName"], "Claude Desktop");
+        assert_eq!(card["sentence"], "Claude Desktop wants to add a marker.");
+        assert!(answer(&state, &card, true));
+        let outcome = call.await.unwrap();
+        assert_eq!(
+            outcome.text,
+            "Start a recording or livestream before making a marker."
+        );
+
+        // Deny: refused, nothing ran.
+        let call = {
+            let (state, agent, tool) = (state.clone(), agent.clone(), tool.clone());
+            tokio::spawn(
+                async move { run_tool(&state, &agent, &tool, json!({ "title": "x" })).await },
+            )
+        };
+        let card = next_confirm(&mut events).await;
+        assert!(answer(&state, &card, false));
+        let outcome = call.await.unwrap();
+        assert_eq!(outcome.code, Some(codes::DENIED));
+        assert_eq!(outcome.text, crate::agent_confirm::DENIED);
+
+        // No answer: refused at its deadline; Allow a moment later is too
+        // late and never runs it (R6).
+        state.agents.lock().confirms.wait_override = Some(Duration::from_millis(80));
+        let call = {
+            let (state, agent, tool) = (state.clone(), agent.clone(), tool.clone());
+            tokio::spawn(
+                async move { run_tool(&state, &agent, &tool, json!({ "title": "x" })).await },
+            )
+        };
+        let card = next_confirm(&mut events).await;
+        let outcome = call.await.unwrap();
+        assert_eq!(outcome.code, Some(codes::NO_ANSWER));
+        assert!(!answer(&state, &card, true), "a late Allow is not taken");
+        assert!(state.agents.lock().confirms.open.is_empty());
+
+        // Allow just inside the deadline still runs.
+        state.agents.lock().confirms.wait_override = Some(Duration::from_millis(400));
+        let call = {
+            let (state, agent, tool) = (state.clone(), agent.clone(), tool.clone());
+            tokio::spawn(
+                async move { run_tool(&state, &agent, &tool, json!({ "title": "x" })).await },
+            )
+        };
+        let card = next_confirm(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(answer(&state, &card, true));
+        let outcome = call.await.unwrap();
+        assert_eq!(outcome.code, None);
+        assert!(outcome.text.starts_with("Start a recording"));
+    }
+
+    #[tokio::test]
+    async fn stop_agents_closes_open_cards_and_refuses_their_calls() {
+        let state = test_state();
+        let (agent, _) = agent_with(
+            &state,
+            "Cursor",
+            AgentPermissions::new(AgentToolSet::ALL.to_vec(), false),
+        );
+        let _studio = crate::agent_mcp::StudioSocketGuard::attach(&state, AgentApp::Gpui);
+        let mut events = state.events.subscribe();
+        let tool = asking_marker();
+        let call = {
+            let (state, agent, tool) = (state.clone(), agent.clone(), tool.clone());
+            tokio::spawn(async move { run_tool(&state, &agent, &tool, json!({})).await })
+        };
+        let card = next_confirm(&mut events).await;
+        crate::agent_confirm::close_for(&state, None);
+        let outcome = call.await.unwrap();
+        assert_eq!(outcome.code, Some(codes::DENIED));
+        assert_eq!(outcome.text, crate::agent_confirm::CANCELLED);
+        let mut closed = false;
+        while let Ok(event) = events.try_recv() {
+            if event.event == "agent.confirm.closed"
+                && event.payload["confirmIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&card["confirmId"])
+            {
+                closed = true;
+            }
+        }
+        assert!(closed, "the card goes");
+    }
+
+    /// The switch: off, `go_live` runs without a card; on, it asks. With no
+    /// Studio the asking call is refused and never runs; with an Electron
+    /// Studio it needs the new app (R7).
+    #[tokio::test]
+    async fn the_switch_asks_and_never_runs_without_a_gpui_card() {
+        let state = test_state();
+        let (agent, _) = agent_with(
+            &state,
+            "Cursor",
+            AgentPermissions::new(AgentToolSet::ALL.to_vec(), true),
+        );
+        let schedule = agent_tools::catalog().tool("schedule_stream").unwrap();
+        let args = json!({ "title": "Show", "start": "2027-01-01T10:00", "timeZone": "UTC" });
+        let outcome = run_tool(&state, &agent, schedule, args.clone()).await;
+        assert_eq!(outcome.code, Some(codes::STUDIO_CLOSED));
+        assert_eq!(outcome.text, crate::agent_confirm::OPEN_VIDEORC_TO_CONFIRM);
+        {
+            let _electron = crate::agent_mcp::StudioSocketGuard::attach(&state, AgentApp::Electron);
+            let outcome = run_tool(&state, &agent, schedule, args.clone()).await;
+            assert_eq!(outcome.code, Some(codes::NOT_IN_THIS_APP));
+            assert_eq!(outcome.text, crate::agent_confirm::CANT_ASK_IN_THIS_APP);
+        }
+        assert_eq!(state.agents.studio_app(), None, "the guard uncounts");
+    }
+
+    /// R7: on Electron a GPUI-only tool or argument is refused, never run
+    /// or ignored.
+    #[tokio::test]
+    async fn an_electron_studio_refuses_gpui_only_tools_and_arguments() {
+        let state = test_state();
+        let (agent, _) = agent_with(
+            &state,
+            "Cursor",
+            AgentPermissions::new(AgentToolSet::ALL.to_vec(), false),
+        );
+        let _electron = crate::agent_mcp::StudioSocketGuard::attach(&state, AgentApp::Electron);
+        let mut gpui_tool = agent_tools::catalog().tool("add_marker").unwrap().clone();
+        gpui_tool.apps = vec![AgentApp::Gpui];
+        let outcome = run_tool(&state, &agent, &gpui_tool, json!({})).await;
+        assert_eq!(outcome.code, Some(codes::NOT_IN_THIS_APP));
+        let mut audio = agent_tools::catalog().tool("set_audio").unwrap().clone();
+        audio.gpui_only = vec!["microphone.syncOffsetMs".to_string()];
+        let outcome = run_tool(
+            &state,
+            &agent,
+            &audio,
+            json!({ "microphone": { "muted": true, "syncOffsetMs": 40 } }),
+        )
+        .await;
+        assert_eq!(outcome.code, Some(codes::NOT_IN_THIS_APP));
+        assert_eq!(outcome.text, NOT_IN_THIS_APP);
+    }
+
+    #[test]
+    fn refusal_codes_come_from_videorcs_own_sentences() {
+        let refused = AgentActivityOutcome::Refused;
+        assert_eq!(refusal_code(refused, STUDIO_CLOSED), codes::STUDIO_CLOSED);
+        assert_eq!(
+            refusal_code(refused, "Reduce noise needs Videorc Premium."),
+            codes::NEEDS_PREMIUM
+        );
+        assert_eq!(
+            refusal_code(refused, "There's no scene with that id."),
+            codes::NOT_FOUND
+        );
+        assert_eq!(
+            refusal_code(refused, "arguments.shown must be true or false."),
+            codes::INVALID
+        );
+        assert_eq!(
+            refusal_code(AgentActivityOutcome::Timeout, STUDIO_TIMEOUT),
+            codes::TIMEOUT
+        );
+        let result = ToolOutcome::refused("Something else.").into_result();
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "code": codes::REFUSED }))
+        );
+        let ok = ToolOutcome::ok("Done.", Some(json!({ "x": 1 }))).into_result();
+        assert_eq!(ok.structured_content, Some(json!({ "x": 1 })));
     }
 }

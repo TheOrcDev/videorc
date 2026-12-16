@@ -9,6 +9,7 @@ mod account;
 mod agent_call;
 mod agent_chat;
 mod agent_config;
+mod agent_confirm;
 mod agent_library;
 mod agent_look;
 mod agent_mcp;
@@ -5271,6 +5272,9 @@ struct ConnectionEventFilter {
     /// other, whatever their event lists say, so the sockets the relay
     /// counts (`studio_sockets`) are exactly the ones it reaches.
     agent_intents: bool,
+    /// Plan 266 D2: this listening socket is the GPUI Studio's, which shows
+    /// the ask cards (`agent.confirm`). An Electron Studio never gets them.
+    agent_confirms: bool,
 }
 
 /// Plan 209 S2/S3: the Agents section's status and activity, and the Studio
@@ -5279,7 +5283,12 @@ struct ConnectionEventFilter {
 fn renderer_only_event(event: &str) -> bool {
     matches!(
         event,
-        "agents.status" | "agents.activity" | "agent.intent" | "agent.intent.cancel"
+        "agents.status"
+            | "agents.activity"
+            | "agent.intent"
+            | "agent.intent.cancel"
+            | "agent.confirm"
+            | "agent.confirm.closed"
     )
 }
 
@@ -5295,6 +5304,9 @@ impl ConnectionEventFilter {
         // Review fix 1: the cancel goes where the intents went.
         if event == "agent.intent" || event == "agent.intent.cancel" {
             return self.renderer && self.agent_intents;
+        }
+        if event == "agent.confirm" || event == "agent.confirm.closed" {
+            return self.renderer && self.agent_intents && self.agent_confirms;
         }
         (self.renderer || !renderer_only_event(event))
             && !self.excluded.contains(event)
@@ -5334,12 +5346,29 @@ fn handle_agent_intent_listen(
     {
         return Some(ServerResponse::error(id, error.code(), error.message()));
     }
-    event_filter
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .agent_intents = true;
+    // Plan 266 D5: the GPUI Studio names itself; Electron sends no params.
+    let app = if command
+        .get("params")
+        .and_then(|params| params.get("app"))
+        .and_then(|app| app.as_str())
+        == Some("gpui")
+    {
+        crate::agent_tools::AgentApp::Gpui
+    } else {
+        crate::agent_tools::AgentApp::Electron
+    };
+    {
+        let mut filter = event_filter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        filter.agent_intents = true;
+        // A socket keeps the app it first listened as.
+        if listening.is_none() {
+            filter.agent_confirms = app == crate::agent_tools::AgentApp::Gpui;
+        }
+    }
     if listening.is_none() {
-        *listening = Some(crate::agent_mcp::StudioSocketGuard::attach(state));
+        *listening = Some(crate::agent_mcp::StudioSocketGuard::attach(state, app));
     }
     Some(ServerResponse::ok(id, serde_json::json!({ "ok": true })))
 }
@@ -6498,6 +6527,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "agents.stop"
         | "agents.create"
         | "agents.remove"
+        | "agents.update"
+        | "agent.confirm.answer"
         | "remote.lan.enable"
         | "remote.lan.disable"
         | "remote.lan.pairing.begin"
@@ -10143,6 +10174,7 @@ async fn websocket_session_with_handler_role_and_redaction(
             }),
             renderer: false,
             agent_intents: false,
+            agent_confirms: false,
         }
     } else {
         ConnectionEventFilter::for_role(role)
@@ -13771,6 +13803,37 @@ async fn handle_text_message_with_role(
                     Ok(created) => ServerResponse::ok(command.id, created),
                     Err(message) => ServerResponse::error(command.id, "agents", message),
                 },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 266 M0: an agent's tool sets and Ask-first switch.
+        "agents.update" => {
+            match serde_json::from_value::<crate::agent_mcp::UpdateAgentParams>(command.params) {
+                Ok(params) => match crate::agent_mcp::update_agent(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(message) => ServerResponse::error(command.id, "agents", message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 266 D2 (renderer-only): the streamer's Allow or Deny on an
+        // ask card. A late or unknown id is still `ok`: the call already
+        // ended with its own sentence.
+        "agent.confirm.answer" => {
+            match serde_json::from_value::<crate::agent_confirm::ConfirmAnswerParams>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    let taken = crate::agent_confirm::answer(state, params);
+                    ServerResponse::ok(
+                        command.id,
+                        serde_json::json!({ "ok": true, "taken": taken }),
+                    )
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
@@ -28136,6 +28199,7 @@ mod tests {
             included: None,
             renderer: false,
             agent_intents: false,
+            agent_confirms: false,
         }));
         let relay = tokio::spawn(relay_websocket_events(
             relay_state.clone(),

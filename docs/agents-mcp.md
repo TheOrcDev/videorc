@@ -166,6 +166,44 @@ range is refused and nothing changes. Like the slider, it applies from the
 next recording or stream, not the one running. The answer has the new value
 and `previousSyncOffsetMs`.
 
+### Tool sets and Ask first (plan 266)
+
+Each agent gets **tool sets**, chosen in Connect an agent… and changed with
+**Tool sets…** on its row in Settings → Remote → Agents. An agent lists and
+calls only the tools in its sets; a call outside them is refused ("Claude
+Desktop can't use “Switch scene”. Turn on Run the show for it in Settings,
+Remote, Agents.").
+
+| Set               | What it lets an agent do                                                    |
+| ----------------- | --------------------------------------------------------------------------- |
+| Look              | Every read: what's happening, the picture, scenes, chat, the Library        |
+| Run the show      | Record and stop, switch scenes, audio, banners, takeovers, sounds, captions |
+| Arrange           | Move and show things on the picture, choose the screen and camera           |
+| Chat and Sidekick | Post and remove chat messages, Sidekick                                     |
+| Go live           | Go live, the stream's title and destinations, scheduling                    |
+| Library           | Rename, export, clean up and delete recordings                              |
+| Setup             | Scenes, the camera, assets, chat commands and settings                      |
+| Cloud room        | The Cloud talk show's room, guests and stage                                |
+
+- A new agent starts with Look, Run the show, Arrange, and Chat and
+  Sidekick. An agent connected before tool sets keeps exactly the tools it
+  had; a newer tool never joins it until you save its tool sets.
+- **Ask before public or hard-to-undo actions** (on for new agents, off for
+  agents connected before) makes going live, ending a livestream, posting
+  or removing chat, scheduling and deleting a recording wait for your Allow.
+  Some actions always ask, whatever the switch says (deleting a scene or an
+  asset, anything that touches a Cloud room guest).
+- **The ask card** shows in Videorc naming the agent and the action, with
+  Allow and Deny. It waits 45 s; Deny, closing it or no answer refuses the
+  call, and nothing runs. A card answered after its 45 s never runs either.
+  Stop agents takes every open card down. With Videorc's Studio closed, an
+  action that asks is refused at once ("Open Videorc to confirm").
+- **Windows (Electron).** Tools only the Mac and Linux app runs are hidden
+  there, and a call that would ask is refused ("This copy of Videorc can't
+  ask the streamer first…"), because the Windows app has no ask card yet.
+  Agents connected from the Windows app keep plan 209's tools with the
+  switch off.
+
 ### Seeing what agents do, and stopping them
 
 - **Activity** in Settings → Remote → Agents lists every call: when, which
@@ -473,13 +511,48 @@ args}` to the Studio's socket: the one that sent `agent.intent.listen`
 
 1. Add the entry to `protocol-fixtures/agent-tools.json`. Descriptions say
    when to use the tool and what the streamer will see, 40 to 400
-   characters, and never name an RPC method.
+   characters, and never name an RPC method. Plan 266: every tool names its
+   `set` (a read is always `look`), its `apps` (`["gpui"]` for a tool only
+   the GPUI Studio runs), `gpuiOnly` (argument paths the Electron Studio
+   can't run, stripped from its list and refused there), `since: 266`,
+   `confirm` (`never`, `ask`, or `switch` for the Ask-first switch),
+   `askWhen` (the argument values that ask, or null) and `ask` (the card's
+   sentence, naming `{agent}`).
 2. A backend tool: a match arm in `backend_executor` and its function. A
    Studio tool: an executor in `lib/studio-actions/tools.ts`, through the
    same handler as the button. The parity tests fail until both match.
 3. Build every result from an allowlist. Never serialize a backend struct.
 4. A unit test for success and one for its refusal sentence, and a step in
    `scripts/smoke-agent-mcp-app.mjs`.
+
+### Refusal codes (plan 266 D8)
+
+Every refusal is a tool result with `isError: true` and Videorc's own
+sentence, plus a stable `structuredContent.code` an agent can branch on.
+The sentence stays the truth for the streamer; the code is additive.
+
+| Code              | Meaning                                                      |
+| ----------------- | ------------------------------------------------------------ |
+| `not-allowed`     | Outside the agent's tool sets                                |
+| `denied`          | The streamer pressed Deny, or Stop agents closed the card    |
+| `no-answer`       | The ask card waited 45 s with no answer                      |
+| `needs-premium`   | The feature needs Videorc Premium                            |
+| `needs-streamer`  | A sign-in, a key or a folder only the streamer can give      |
+| `busy`            | Something already runs (a session, a job)                    |
+| `not-found`       | No such tool, scene, recording or asset                      |
+| `not-in-this-app` | This copy of Videorc (Windows) can't run it or ask first yet |
+| `studio-closed`   | Videorc's Studio isn't open                                  |
+| `rate-limited`    | Too many calls; wait a moment                                |
+| `invalid`         | The arguments don't match the tool's schema                  |
+| `refused`         | Any other refusal: the sentence says why                     |
+| `failed`          | It was tried and went wrong                                  |
+| `timeout`         | The Studio didn't answer in time (it may still have done it) |
+
+The backend RPCs behind this: `agents.create` takes `toolSets` and
+`askFirst` (absent: plan 209's agent, switch off), `agents.update` changes
+them (renderer and admin), `agent.confirm` and `agent.confirm.closed` reach
+only the GPUI Studio's listening socket, and `agent.confirm.answer` is
+renderer-only. None is reachable by the Agent role.
 
 ### Security
 

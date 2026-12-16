@@ -6995,7 +6995,24 @@ export interface AgentSummary {
   lastAction?: AgentLastAction
   /** Heard from (a call or the bridge's heartbeat) inside the last 45 s. */
   connected: boolean
+  /** Plan 266 D3: the tool sets it may use. */
+  toolSets?: AgentToolSetName[]
+  /** Plan 266 Q1: "Ask before public or hard-to-undo actions". */
+  askFirst?: boolean
+  /** Plan 266 R5: keeps exactly plan 209's tools until its sets are set. */
+  plan209Only?: boolean
 }
+
+/** Plan 266 D3: the tool set names (`agent-tools.ts`' `AGENT_TOOL_SETS`). */
+export type AgentToolSetName =
+  | 'look'
+  | 'run-the-show'
+  | 'arrange'
+  | 'chat-and-sidekick'
+  | 'go-live'
+  | 'library'
+  | 'setup'
+  | 'cloud-room'
 
 /** Why the Agents listener could not bind: what Settings branches on. */
 export type AgentBindErrorKind = 'ports-busy' | 'other'

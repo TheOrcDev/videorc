@@ -209,6 +209,15 @@ fn clips_projection(state: &AppState) -> (bool, Value) {
     (on, Value::Object(out))
 }
 
+/// Plan 266 Q1: a livestream runs, here or in the Cloud room (`stop` asks
+/// first only then, for agents with Ask first on).
+pub async fn is_live(state: &AppState) -> bool {
+    let status = crate::current_recording_status(state).await;
+    let cloud = crate::cloud_show_status(state);
+    let facts = crate::output_session::project(&status, &cloud);
+    facts.live || session_word(&status).0 == "live"
+}
+
 pub async fn get_status(state: &AppState, _agent: &AgentIdentity, _args: Value) -> ToolOutcome {
     let status = crate::current_recording_status(state).await;
     let studio_open = state.agents.studio_open();
