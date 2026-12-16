@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-linux-alpha-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.39.2-alpha.1",
+  "sourceCommit": "FILL-squash-commit-of-3147",
+  "candidateIdentity": "linux:gpui:0.39.2-alpha.1:FILL-squash-commit-of-3147:sha256:FILL-appimage-sha256",
+  "candidateStoragePrefix": "candidates/linux-alpha/0.39.2-alpha.1/FILL-squash-commit-of-3147/gpui",
+  "artifact": {
+    "filename": "Videorc-0.39.2-linux-x64.AppImage",
+    "sha256": "FILL-appimage-sha256",
+    "sizeBytes": 0
+  },
+  "decidedAt": "FILL-after-candidate-releasedAt",
+  "decidedBy": "release-owner",
+  "basis": "field-use-by-alpha-testers",
+  "physicalAcceptance": {
+    "performed": false
+  }
+}
