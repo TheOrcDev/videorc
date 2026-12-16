@@ -50,6 +50,7 @@ switched on, and how it is rolled back.
 | The GPUI release record: `pnpm release:record:gpui:macos`                            | exists (`scripts/generate-gpui-macos-release-record.mjs`)                                                                               |
 | The Mac download, its manifest and the changelog: `pnpm release:publish:gpui:macos`  | exists (plan 262 B8, `scripts/publish-gpui-release.mjs`); a dry run unless the owner passes `--upload --confirm-release-id <releaseId>` |
 | The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                                      |
+| The Linux public download: `pnpm release:publish:gpui:linux-download`                | exists (W280, `scripts/publish-linux-public-release.mjs`); a dry run unless the owner adds `--upload --confirm-release-id <releaseId>`  |
 | A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                              |
 
 ## The two versions (review I7)
@@ -304,8 +305,9 @@ plus **Xcode's Metal Toolchain** on the release Mac. Without it the build uses
 - **Linux:** `pnpm release:publish:gpui:linux-changelog -- --release-id <V'>-alpha.1`
   publishes only the `changelog/changelog.json` entry (it must list `linux`), with
   the same modes. That entry is what Electron's Linux notice and the GPUI
-  AppImage's notice read; the AppImage's `release.json` stays the owner-waiver
-  path ([The Linux switch](#the-linux-switch)).
+  AppImage's notice read. The AppImage and its `release.json` are
+  `pnpm release:publish:gpui:linux-download` ([The Linux switch](#the-linux-switch),
+  step 3).
 - The web side is fixed: prefixes `updates/gpui/macos` and `updates/gpui/windows`,
   presigned 302 with `Cache-Control: public, max-age=60`, a mirror route to the
   second origin (videorc-web's `docs/downloads.md`, "The GPUI app's feed").
@@ -375,11 +377,37 @@ first.
    `"app": "gpui"` and the `linux:gpui:` identity above. Without `"app": "gpui"`
    the identity check in `scripts/lib/linux-acceptance-record.mjs` fails. Use
    the commit-pinned URL of that record from here on.
-3. **The public `release.json`. OWNER ONLY.** Create-only
-   `releases/linux-alpha/0.39.1-alpha.1/release.json` with the AppImage beside it
-   (`stage: release`, `acceptanceStatus: waived`, the commit-pinned waiver URL,
-   `app: gpui`), read back exactly, as for every Linux Alpha (runbook, Linux
-   Alpha).
+3. **The public download objects. OWNER ONLY.** videorc-web's Linux key check
+   refuses the six-part GPUI candidate key, so the AppImage is copied to the key
+   the candidate's own `release.json` already names. With step 2 merged and
+   `git fetch origin main` done:
+
+   ```sh
+   pnpm release:publish:gpui:linux-download -- --release-id 0.39.1-alpha.1
+   ```
+
+   That is a dry run that writes nothing. It reads the waiver record from
+   `origin/main` (the newest commit that touched it, or `--record-commit <sha>`),
+   takes the source commit from it, reads the candidate's `release.json` and
+   `.sha256` from every reachable origin (they must agree), downloads the
+   AppImage to `apps/desktop/release/linux-public/<releaseId>/` and checks its
+   size and SHA-256, checks the record against that exact candidate
+   (`scripts/lib/linux-acceptance-record.mjs`), and inspects every public key on
+   every origin. It refuses when any key already holds other bytes. Then the same
+   command with `--upload --confirm-release-id 0.39.1-alpha.1` writes, origin by
+   origin (mirrors first, the primary last), create-only, in this order:
+   `releases/linux-alpha/0.39.1-alpha.1/Videorc-0.39.1-linux-x64.AppImage`, its
+   `.sha256`, and last `release.json`: the candidate's, with `stage: release`,
+   `acceptanceStatus: waived` (`pass` for a PASS record) and the commit-pinned
+   record URL. Every object is read back after its PUT, and `release.json` must
+   read back as exactly the text sent. Objects that already match are reused, so
+   a run that stopped half way is repeated as is. `--verify` reads everything
+   back later without writing. Rehearse with `--fake-target <dir>` (a local
+   folder that holds a copy of the candidate).
+
+   For `0.39.1-alpha.1` this step was a hand copy (W280 made it this command);
+   the command rebuilds that `release.json` byte for byte.
+
 4. **The download. OWNER ONLY.** With videorc-web #218 (B4) deployed, set
    together in Vercel production:
    - `VIDEORC_LINUX_DOWNLOAD_APP=gpui`;

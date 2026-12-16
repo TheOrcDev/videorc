@@ -321,17 +321,19 @@ export function assertLinuxAlphaReleaseManifest(manifest, { requireAccepted = fa
     )
   }
 
+  // `release` is what every published Linux Alpha release.json says and what
+  // videorc-web reads (0.37.1-alpha.1, 0.39.1-alpha.1); `public` is the older word.
   const stage = requireString(manifest, 'stage')
-  if (!['candidate', 'pilot', 'public'].includes(stage)) {
+  if (!['candidate', 'pilot', 'public', 'release'].includes(stage)) {
     throw new LinuxAlphaReleaseError(
       'invalid-stage',
-      'release.json stage must be candidate, pilot, or public.'
+      'release.json stage must be candidate, pilot, public, or release.'
     )
   }
-  if (stage === 'public' && !published) {
+  if ((stage === 'public' || stage === 'release') && !published) {
     throw new LinuxAlphaReleaseError(
       'public-stage-not-accepted',
-      'release.json stage=public requires acceptanceStatus=pass or waived.'
+      `release.json stage=${stage} requires acceptanceStatus=pass or waived.`
     )
   }
 

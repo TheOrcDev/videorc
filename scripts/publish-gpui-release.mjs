@@ -145,7 +145,7 @@ async function main() {
   } else if (platform === 'linux') {
     if (options.record || options.dmg) {
       throw new Error(
-        "Linux publishes the changelog only: the AppImage's release.json is the owner-waiver path"
+        'Linux publishes the changelog only: the AppImage and its release.json are pnpm release:publish:gpui:linux-download'
       )
     }
     plan = planGpuiLinuxChangelog({ releaseId: options['release-id'] })
