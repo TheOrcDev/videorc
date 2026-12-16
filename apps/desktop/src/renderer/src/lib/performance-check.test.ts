@@ -9,6 +9,7 @@ import { defaultCaptureConfig, videoPresets } from './capture'
 import {
   autoApplyPreset,
   cpuOutputVerdict,
+  cpuRecommendation,
   isShippedDefaultOutput,
   isUntrustedPerformanceCheckResult,
   outputLabel,
@@ -233,6 +234,130 @@ describe('a check that measured the D3D11 path (#3117)', () => {
         state
       })
     ).toBeNull()
+  })
+})
+
+describe('the CPU ladder keeps its own recommendation (#3117)', () => {
+  const fresh = (checked: PerformanceCheckResult) => ({
+    running: false,
+    stale: false,
+    result: checked
+  })
+  const untouched = { ...defaultCaptureConfig.streaming }
+
+  // A take holds 1080p30 on D3D11; the CPU compositor holds only 540p30.
+  const cpuWeaker = bothPaths(
+    [
+      ['tutorial-1080p30', 'failed', 'passed'],
+      ['tutorial-720p30', 'failed'],
+      ['tutorial-540p30', 'passed']
+    ],
+    'tutorial-1080p30'
+  )
+  // The CPU compositor holds 1080p30; a take on D3D11 holds only 540p30.
+  const cpuStronger = bothPaths(
+    [
+      ['tutorial-1080p30', 'passed', 'failed'],
+      ['tutorial-720p30', 'passed', 'failed'],
+      ['tutorial-540p30', 'passed', 'passed']
+    ],
+    'tutorial-540p30'
+  )
+
+  it('recommends from each rung own verdict when the D3D11 path was measured', () => {
+    expect(cpuRecommendation(cpuWeaker)).toEqual({
+      recommended: videoPresets['tutorial-540p30'],
+      belowFloor: false
+    })
+    expect(cpuRecommendation(cpuStronger)).toEqual({
+      recommended: videoPresets['tutorial-1080p30'],
+      belowFloor: false
+    })
+    // Nothing held on the CPU: the floor, flagged, whatever the take held.
+    const cpuNothing = bothPaths(
+      [
+        ['tutorial-720p30', 'failed', 'passed'],
+        ['tutorial-540p30', 'failed']
+      ],
+      'tutorial-720p30'
+    )
+    expect(cpuRecommendation(cpuNothing)).toEqual({
+      recommended: videoPresets['tutorial-540p30'],
+      belowFloor: true
+    })
+    // One ladder: the check's own answer, unchanged.
+    expect(cpuRecommendation(weak)).toEqual({
+      recommended: weak.recommended,
+      belowFloor: weak.belowFloor
+    })
+    const nothing = result([['tutorial-720p30', 'failed']], 'tutorial-720p30', true)
+    expect(cpuRecommendation(nothing)).toEqual({
+      recommended: nothing.recommended,
+      belowFloor: true
+    })
+  })
+
+  it('caps a software stream at what the CPU held, not at what the take held', () => {
+    const software = (preset: VideoPreset, checked: PerformanceCheckResult) =>
+      softwareStreamAdvice({
+        streamVideo: videoPresets[preset],
+        encodeBackend: 'software-open-h264',
+        state: fresh(checked)
+      })
+    // The take's 1080p30 recommendation used to leave this stream alone.
+    expect(software('stream-safe-1080p30', cpuWeaker)).toEqual({
+      kind: 'step-down',
+      reason: 'encoder',
+      requested: videoPresets['stream-safe-1080p30'],
+      video: videoPresets['tutorial-540p30']
+    })
+    // And used to cap a 4K request at 1080p30, which the CPU cannot hold.
+    expect(software('record-4k30', cpuWeaker)).toMatchObject({
+      kind: 'step-down',
+      video: { width: 960, height: 540, fps: 30 }
+    })
+    // The CPU held 1080p30: the take's 540p30 is no cap for this stream.
+    expect(software('stream-safe-1080p30', cpuStronger)).toBeNull()
+    // The floor is the CPU's too.
+    const cpuNothing = bothPaths(
+      [
+        ['tutorial-720p30', 'failed', 'passed'],
+        ['tutorial-540p30', 'failed']
+      ],
+      'tutorial-720p30'
+    )
+    expect(software('stream-safe-1080p30', cpuNothing)).toEqual({
+      kind: 'below-floor',
+      floor: videoPresets['tutorial-540p30']
+    })
+  })
+
+  it('steps a Go Live stream down to what the CPU compositor held', () => {
+    // The CPU held 1080p30 for a Record, so there is no headroom for a
+    // 1080p30 stream. It steps to 720p30, not to the take's 540p30.
+    expect(
+      cpuCompositorStreamAdvice({
+        streamVideo: videoPresets['tutorial-1080p30'],
+        streaming: untouched,
+        state: fresh(cpuStronger)
+      })
+    ).toMatchObject({
+      kind: 'step-down',
+      reason: 'go-live-headroom',
+      video: { width: 1280, height: 720, fps: 30 }
+    })
+    // The CPU held only 540p30: the smaller output, though a take held 1080p30.
+    expect(
+      cpuCompositorStreamAdvice({
+        streamVideo: videoPresets['tutorial-1080p30'],
+        streaming: untouched,
+        state: fresh(cpuWeaker)
+      })
+    ).toMatchObject({
+      kind: 'step-down',
+      reason: 'go-live-headroom',
+      video: { width: 960, height: 540, fps: 30 }
+    })
   })
 })
 

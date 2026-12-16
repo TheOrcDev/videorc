@@ -59,6 +59,12 @@ verdict where a rung has one, down to the take's first pass. The CPU rungs
 measured below that pass only finish the CPU ladder and say nothing about a
 take.
 
+The CPU's readers keep the CPU ladder whole: the software stream cap and CPU
+Go Live headroom read each rung's own verdict, and take their recommendation
+and floor from that ladder too (`cpuRecommendation`, `cpu_recommendation`:
+the first rung the CPU held, else its floor). `recommended` and `belowFloor`
+on the result are the take's and differ wherever the two paths disagree.
+
 | Signal | Budget | Source |
 | --- | --- | --- |
 | Encoded fps | >= 0.95 x target | frames the encoder returned per second over the measured window |

@@ -144,6 +144,28 @@ export function cpuOutputVerdict(
   return verdictOn(video, result.rungs)
 }
 
+/**
+ * What the check recommends for the CPU compositor and a software encoder:
+ * the backend's `recommend` over each rung's own verdict. `result.recommended`
+ * and `result.belowFloor` follow the take (#3117), which on Windows is the
+ * D3D11 path where it was measured, so the CPU's readers (the software stream
+ * cap, CPU Go Live headroom) take theirs from here. A check that measured no
+ * D3D11 rung has one ladder, and its own answer is returned.
+ */
+export function cpuRecommendation(result: PerformanceCheckResult): {
+  recommended: VideoSettings
+  belowFloor: boolean
+} {
+  const floor = result.rungs.at(-1)
+  if (!floor || !result.rungs.some((rung) => rung.d3d11)) {
+    return { recommended: result.recommended, belowFloor: result.belowFloor }
+  }
+  const passed = result.rungs.find((rung) => rung.verdict === 'passed')
+  return passed
+    ? { recommended: passed.video, belowFloor: false }
+    : { recommended: floor.video, belowFloor: floor.verdict === 'failed' }
+}
+
 /** The preset an untouched install is moved to, or undefined to leave it. */
 export function autoApplyPreset(result: PerformanceCheckResult): VideoPreset | undefined {
   if (isUntrustedPerformanceCheckResult(result)) {

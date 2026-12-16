@@ -157,6 +157,34 @@ pub fn cpu_output_verdict(
     )
 }
 
+/// `cpuRecommendation`: what the check recommends for the CPU compositor and
+/// a software encoder, as `(recommended, below_floor)`. It is the backend's
+/// `recommend` over each rung's own verdict. `result.recommended` and
+/// `result.below_floor` follow the take (#3117), which on Windows is the
+/// D3D11 path where it was measured, so the CPU's readers (the software
+/// stream cap, CPU Go Live headroom) take theirs from here. A check that
+/// measured no D3D11 rung has one ladder, and its own answer is returned.
+pub fn cpu_recommendation(result: &PerformanceCheckResult) -> (VideoSettings, bool) {
+    let own = || (result.recommended.clone(), result.below_floor);
+    let Some(floor) = result.rungs.last() else {
+        return own();
+    };
+    if result.rungs.iter().all(|rung| rung.d3d11.is_none()) {
+        return own();
+    }
+    match result
+        .rungs
+        .iter()
+        .find(|rung| rung.verdict == PerformanceCheckRungVerdict::Passed)
+    {
+        Some(passed) => (passed.video.clone(), false),
+        None => (
+            floor.video.clone(),
+            floor.verdict == PerformanceCheckRungVerdict::Failed,
+        ),
+    }
+}
+
 /// `shouldRunPerformanceCheck`: run when nothing was ever measured, or it
 /// was measured on other hardware (stale), or the result is untrusted. `None`
 /// (the backend has not answered, or an older one never does) never runs.
@@ -624,6 +652,22 @@ mod tests {
                 OutputVerdict::TooHeavy
             );
         }
+        // The CPU ladder's own recommendation: the first rung it held.
+        assert_eq!(cpu_recommendation(&weaker), (p1080.clone(), false));
+        assert_eq!(cpu_recommendation(&stronger), (video(960, 540, 30), false));
+        // Nothing held on the CPU: its floor, flagged, whatever a take held.
+        let cpu_nothing = result(
+            json!([
+                rung_on_both(1280, 720, 30, "failed", "passed"),
+                rung(960, 540, 30, "failed")
+            ]),
+            false,
+            "performance-check-v2:x",
+        );
+        assert_eq!(
+            cpu_recommendation(&cpu_nothing),
+            (video(960, 540, 30), true)
+        );
         // A check without the D3D11 path reads the same either way.
         let cpu_only = result(
             json!([
@@ -639,6 +683,11 @@ mod tests {
                 cpu_output_verdict(&v, Some(&cpu_only))
             );
         }
+        assert_eq!(
+            cpu_recommendation(&cpu_only),
+            (cpu_only.recommended.clone(), cpu_only.below_floor),
+            "one ladder: the check's own answer"
+        );
     }
 
     #[test]
