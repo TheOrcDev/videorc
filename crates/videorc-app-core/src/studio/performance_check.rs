@@ -247,6 +247,35 @@ pub fn too_heavy_notice(
     })
 }
 
+/// What a too-heavy notice was said about: the output the check found too
+/// heavy, the check that found it, and the lighter preset it offers. The
+/// notice's "Use …" carries this (review of #3118). The preset alone does
+/// not say which notice a press answers: on one weak verdict 4K30 and 4K60
+/// are both too heavy and both offer 720p30.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooHeavyOffer {
+    /// The output the notice named.
+    pub chosen: VideoSettings,
+    /// The check it was read from (`checkedAt`).
+    pub checked_at: String,
+    /// The lighter output it offers.
+    pub preset: VideoPreset,
+}
+
+/// [`too_heavy_notice`] with the identity its press carries.
+fn too_heavy_offer(
+    chosen: &VideoSettings,
+    result: &PerformanceCheckResult,
+) -> Option<(TooHeavyNotice, TooHeavyOffer)> {
+    let notice = too_heavy_notice(chosen, result)?;
+    let offer = TooHeavyOffer {
+        chosen: chosen.clone(),
+        checked_at: result.checked_at.clone(),
+        preset: notice.preset.clone(),
+    };
+    Some((notice, offer))
+}
+
 /// `performanceCheckCeiling`: the largest output worth testing, the
 /// selected one or the display's native size when larger (capped at 4K).
 /// `display` is in device pixels.
@@ -578,15 +607,16 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The too-heavy notice's "Use …" (`publishOutputTooHeavy`'s `run`):
-    /// chooses `preset` only while [`lighter_output_allowed`] holds, so the
-    /// bell keeps the Output screen's lock and never applies a suggestion a
-    /// later check has superseded. `Ok(true)`: the choice is staged (the
-    /// Studio holds it and the store's write is sent, or waits in the journal
-    /// for the retry). `Ok(false)`: nothing changed, and the notice stays.
-    pub async fn use_lighter_output(&self, preset: &VideoPreset) -> Result<bool, RpcError> {
+    /// chooses the offer's preset only while [`lighter_output_allowed`]
+    /// holds, so the bell keeps the Output screen's lock and never applies a
+    /// suggestion made for another output or by an earlier check. `Ok(true)`:
+    /// the choice is staged (the Studio holds it and the store's write is
+    /// sent, or waits in the journal for the retry). `Ok(false)`: nothing
+    /// changed, and the notice stays.
+    pub async fn use_lighter_output(&self, offer: &TooHeavyOffer) -> Result<bool, RpcError> {
         let staged = {
             let mut guard = self.lock();
-            self.stage_lighter_output(&mut guard, preset)
+            self.stage_lighter_output(&mut guard, offer)
         };
         match staged {
             None => Ok(false),
@@ -607,12 +637,14 @@ impl<B: StudioBackend> Studio<B> {
     /// [`Self::use_lighter_output`]'s half under the lock (review of #3118).
     /// The session, the chosen output and the verdict are read in the same
     /// hold that stages the write, so none of these can land in between: a
-    /// Record press, a newer check, an output picked elsewhere. `None` when
-    /// the press no longer applies; else the staging's result.
+    /// Record press, a newer check, an output picked elsewhere. The output
+    /// and the check are compared with the ones the notice was said about,
+    /// not only its preset. `None` when the press no longer applies; else
+    /// the staging's result.
     fn stage_lighter_output(
         &self,
         inner: &mut Inner,
-        preset: &VideoPreset,
+        offer: &TooHeavyOffer,
     ) -> Option<Result<(), RpcError>> {
         let capture = inner.settings_view().capture;
         let session = &inner.session;
@@ -624,29 +656,31 @@ impl<B: StudioBackend> Studio<B> {
             capture.record_enabled,
             &capture.video,
             inner.performance.state.as_ref(),
-            preset,
+            offer,
         ) {
             return None;
         }
-        let video = serde_json::to_value(preset)
+        let video = serde_json::to_value(&offer.preset)
             .ok()
             .and_then(|name| name.as_str().and_then(capture_config::video_preset))?;
         Some(self.stage_output_choice(inner, &video))
     }
 }
 
-/// Whether the too-heavy notice's lighter `preset` may be chosen: no session
-/// is active (`is_session_active`: one owns the transport, or Record, Go
-/// Live or Stop was pressed and not yet answered), Record is on, and the
-/// latest finished check, not stale, still finds `chosen` too heavy and
-/// names this same preset. The Output screen withholds its own "Use …" for
-/// a running or stale check and locks on the same session and Record facts.
+/// Whether a too-heavy notice's lighter output may be chosen: no session is
+/// active (`is_session_active`: one owns the transport, or Record, Go Live
+/// or Stop was pressed and not yet answered), Record is on, and the notice
+/// is still the one the Studio would say now. That is: `chosen` is the
+/// output it named, the latest finished check, not stale, is the one it was
+/// read from, and that check still offers the same preset for it. The Output
+/// screen withholds its own "Use …" for a running or stale check and locks
+/// on the same session and Record facts.
 fn lighter_output_allowed(
     session_active: bool,
     record_enabled: bool,
     chosen: &VideoSettings,
     state: Option<&PerformanceCheckState>,
-    preset: &VideoPreset,
+    offer: &TooHeavyOffer,
 ) -> bool {
     if session_active || !record_enabled {
         return false;
@@ -654,21 +688,21 @@ fn lighter_output_allowed(
     state
         .filter(|state| !state.running && !state.stale)
         .and_then(|state| state.result.as_ref())
-        .and_then(|result| too_heavy_notice(chosen, result))
-        .is_some_and(|notice| &notice.preset == preset)
+        .and_then(|result| too_heavy_offer(chosen, result))
+        .is_some_and(|(_, current)| &current == offer)
 }
 
 /// [`lighter_output_allowed`] on a published snapshot: whether the bell
 /// offers the press. The press itself is judged again where it is staged
 /// ([`Studio::use_lighter_output`]).
-pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, preset: &VideoPreset) -> bool {
+pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, offer: &TooHeavyOffer) -> bool {
     let capture = &snapshot.settings.capture;
     lighter_output_allowed(
         snapshot.session.is_session_active(),
         capture.record_enabled,
         &capture.video,
         snapshot.performance.state.as_ref(),
-        preset,
+        offer,
     )
 }
 
@@ -680,15 +714,16 @@ pub enum TooHeavyEntry {
     /// The check verified the chosen output, names nothing lighter, or is
     /// stale (measured on other hardware): an earlier suggestion is retired.
     Retire,
-    Say(TooHeavyNotice),
+    /// The notice to say, and what its "Use …" carries.
+    Say(TooHeavyNotice, TooHeavyOffer),
 }
 
 pub fn too_heavy_entry(chosen: &VideoSettings, state: &PerformanceCheckState) -> TooHeavyEntry {
     let Some(result) = state.result.as_ref().filter(|_| !state.running) else {
         return TooHeavyEntry::Unchanged;
     };
-    match too_heavy_notice(chosen, result).filter(|_| !state.stale) {
-        Some(notice) => TooHeavyEntry::Say(notice),
+    match too_heavy_offer(chosen, result).filter(|_| !state.stale) {
+        Some((notice, offer)) => TooHeavyEntry::Say(notice, offer),
         None => TooHeavyEntry::Retire,
     }
 }
@@ -1200,12 +1235,16 @@ mod tests {
             serde_json::from_value(completed(&weak(), false, false)).expect("state");
         studio.lock().performance.state = Some(finished);
         studio.publish();
-        let lighter = named("tutorial-720p30").preset;
+        let lighter = offer_of(&studio);
+        assert_eq!(lighter.preset, named("tutorial-720p30").preset);
         let snapshot = studio.snapshot();
         assert!(lighter_output_applies(&snapshot, &lighter));
         assert!(!lighter_output_applies(
             &snapshot,
-            &named("tutorial-1080p30").preset
+            &TooHeavyOffer {
+                preset: named("tutorial-1080p30").preset,
+                ..lighter.clone()
+            }
         ));
 
         // The Output screen's lock: a recording runs, or Record is off.
@@ -1241,6 +1280,17 @@ mod tests {
         assert_eq!(output(&studio), (1280, 720, 30));
     }
 
+    /// What the bell's entry carries now: the offer of the notice the Studio
+    /// would say for the chosen output on the current check.
+    fn offer_of(studio: &Studio<crate::studio::test_support::Silent>) -> TooHeavyOffer {
+        let snapshot = studio.snapshot();
+        let state = snapshot.performance.state.as_ref().expect("a check");
+        match too_heavy_entry(&snapshot.settings.capture.video, state) {
+            TooHeavyEntry::Say(_, offer) => offer,
+            other => panic!("no too-heavy notice: {other:?}"),
+        }
+    }
+
     /// A 4K pick the weak check found too heavy: the bell offers 720p30.
     async fn offered_a_lighter_output() -> Studio<crate::studio::test_support::Silent> {
         let studio = studio_with(json!({})).await;
@@ -1261,7 +1311,9 @@ mod tests {
     /// written and `Ok(false)` leaves the notice up.
     #[tokio::test]
     async fn a_change_between_the_bells_press_and_its_write_changes_nothing() {
-        let lighter = named("tutorial-720p30").preset;
+        // Every case starts from the same notice, so one offer serves all.
+        let lighter = offer_of(&offered_a_lighter_output().await);
+        assert_eq!(lighter.preset, named("tutorial-720p30").preset);
 
         // Record begins after the press was accepted. The published
         // snapshot the press was judged on still shows an idle Studio.
@@ -1336,6 +1388,71 @@ mod tests {
         assert_eq!(output(&studio), (1280, 720, 30));
     }
 
+    /// Review of #3118: the preset alone does not say which notice a press
+    /// answers. On the weak verdict 4K30 and 4K60 are both too heavy and
+    /// both offer 720p30, and so does the same ladder measured again. A
+    /// press made on the 4K30 notice must not write over what came after.
+    #[tokio::test]
+    async fn a_press_for_another_output_or_an_earlier_check_changes_nothing() {
+        let p720 = named("tutorial-720p30").preset;
+
+        // 4K60 is picked between the press and its write.
+        let studio = offered_a_lighter_output().await;
+        let pressed = offer_of(&studio);
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k60-experimental").unwrap())
+            .await;
+        let replacement = offer_of(&studio);
+        assert_eq!(
+            (&replacement.preset, &pressed.preset),
+            (&p720, &p720),
+            "the suggestion is the same for both outputs"
+        );
+        assert_ne!(replacement, pressed);
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &pressed)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&pressed).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 60), "the newer pick is kept");
+        assert!(!lighter_output_applies(&studio.snapshot(), &pressed));
+        // The notice said for 4K60 is the one that applies.
+        assert!(matches!(
+            studio.use_lighter_output(&replacement).await,
+            Ok(true)
+        ));
+        assert_eq!(output(&studio), (1280, 720, 30));
+
+        // A newer check lands between the press and its write: the same
+        // ladder and the same recommendation, measured again.
+        let studio = offered_a_lighter_output().await;
+        let pressed = offer_of(&studio);
+        let mut again = weak();
+        again.checked_at = "2026-12-16T09:00:00Z".to_string();
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&again, false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &pressed)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&pressed).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        let replacement = offer_of(&studio);
+        assert_eq!(replacement.preset, p720);
+        assert_eq!(replacement.chosen, pressed.chosen);
+        assert_ne!(replacement, pressed);
+        assert!(matches!(
+            studio.use_lighter_output(&replacement).await,
+            Ok(true)
+        ));
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
     /// What a finished check does to the bell's entry: a stale or verified
     /// one retires an earlier suggestion; a running one leaves it alone.
     #[test]
@@ -1346,7 +1463,11 @@ mod tests {
         let chosen = named("record-4k30");
         assert!(matches!(
             too_heavy_entry(&chosen, &state(&weak(), false, false)),
-            TooHeavyEntry::Say(notice) if notice.preset == named("tutorial-720p30").preset
+            TooHeavyEntry::Say(notice, offer)
+                if notice.preset == named("tutorial-720p30").preset
+                    && offer.chosen == chosen
+                    && offer.checked_at == weak().checked_at
+                    && offer.preset == notice.preset
         ));
         assert_eq!(
             too_heavy_entry(&chosen, &state(&weak(), false, true)),
