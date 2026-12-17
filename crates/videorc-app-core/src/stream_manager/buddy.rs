@@ -875,6 +875,19 @@ pub fn min_confidence(sensitivity: &str) -> f64 {
     }
 }
 
+/// The flags the stored Flag sensitivity shows: the UI setting both apps'
+/// Sensitivity controls write (`videorc.cohostSensitivity`), as Electron's
+/// Stream Manager reads it (`useCohostSensitivity`).
+pub fn state_for_stored_sensitivity(
+    state: &CohostState,
+    settings: &crate::studio::UiSettingsCache,
+) -> CohostState {
+    state_for_sensitivity(
+        state,
+        crate::studio::families::cohost_sensitivity(settings).as_str(),
+    )
+}
+
 /// `cohostStateForSensitivity`: the flags this sensitivity shows.
 pub fn state_for_sensitivity(state: &CohostState, sensitivity: &str) -> CohostState {
     let floor = min_confidence(sensitivity);
@@ -1526,6 +1539,31 @@ pub fn presence_view(
     }
 }
 
+/// [`presence_view`] with the app's own start (owner fix list item 13):
+/// "Starting…" only while a `cohost.start` is out, and a start that failed
+/// or timed out reads as one in the error tone with its reason, never
+/// "Starting…" forever.
+pub fn presence_view_for_start(
+    state: Option<&CohostState>,
+    now: DateTime<Utc>,
+    start: &super::sidekick_start::StartPresence,
+) -> PresenceView {
+    use super::sidekick_start::{START_FAILED_LABEL, StartPresence};
+    let starting = matches!(start, StartPresence::Starting);
+    let mut view = presence_view(state, now, starting);
+    if let StartPresence::Failed { reason } = start
+        && view.kind == PresenceKind::Off
+    {
+        view.kind = PresenceKind::Error;
+        view.label = START_FAILED_LABEL.to_string();
+        view.dot_tone = "destructive";
+        view.pulse = false;
+        view.dots = false;
+        view.tooltip_lines = vec![reason.clone()];
+    }
+    view
+}
+
 /// The pane's empty-state words, following what the engine does now.
 pub fn empty_state_copy(view: &PresenceView, state: Option<&CohostState>) -> String {
     match view.kind {
@@ -1621,8 +1659,18 @@ impl CommentMarks {
 }
 
 pub fn comment_marks(state: &CohostState, now: DateTime<Utc>) -> CommentMarks {
+    let flags: Vec<(String, CohostFlag)> = state
+        .flags
+        .iter()
+        .map(|flag| (flag.message_id.clone(), flag.clone()))
+        .collect();
+    // Sidekick off: only Videorc's own spam check marks chat (owner fix
+    // list item 12); nothing is suggested or spotlit.
     if state.status == "off" {
-        return CommentMarks::default();
+        return CommentMarks {
+            flags,
+            ..CommentMarks::default()
+        };
     }
     let flags: Vec<(String, CohostFlag)> = state
         .flags
@@ -2502,6 +2550,125 @@ mod tests {
         assert_eq!(unread_badge_label(1), "1 new question");
         assert_eq!(unread_badge_label(2), "2 new questions");
         assert_eq!(unread_badge_label(120), "120 new questions");
+    }
+
+    /// Owner fix list item 13: "Starting…" only while a start is out; a
+    /// failed or timed-out start reads as one, with its reason.
+    #[test]
+    fn presence_follows_the_apps_own_start() {
+        use super::super::sidekick_start::{START_FAILED_LABEL, StartPresence};
+        let now = at("2026-11-11T10:00:30Z");
+        let off = CohostState::default();
+        assert_eq!(
+            presence_view_for_start(Some(&off), now, &StartPresence::None).label,
+            "Off"
+        );
+        assert_eq!(
+            presence_view_for_start(Some(&off), now, &StartPresence::Starting).label,
+            "Starting…"
+        );
+        let failed = StartPresence::Failed {
+            reason: "Videorc's backend didn't answer.".into(),
+        };
+        let view = presence_view_for_start(Some(&off), now, &failed);
+        assert_eq!(view.kind, PresenceKind::Error);
+        assert_eq!(view.label, START_FAILED_LABEL);
+        assert_eq!(view.dot_tone, "destructive");
+        assert!(!view.pulse);
+        assert_eq!(view.tooltip_lines, vec!["Videorc's backend didn't answer."]);
+        // The engine's own state wins once it reads chat.
+        let listening = CohostState {
+            status: "listening".into(),
+            ..CohostState::default()
+        };
+        assert_eq!(
+            presence_view_for_start(Some(&listening), now, &failed).label,
+            "Reading chat"
+        );
+    }
+
+    /// Changing Flag sensitivity changes what the filter shows: the control
+    /// writes the UI setting and the filter reads that same setting.
+    #[test]
+    fn the_filter_follows_the_sensitivity_the_control_saves() {
+        use crate::studio::families::{CohostSensitivity, write_cohost_sensitivity};
+        use crate::studio::settings::SettingWrite;
+        let state = CohostState {
+            status: "listening".into(),
+            flags: ["sure", "unsure", "unscored"]
+                .into_iter()
+                .zip([Some(0.95), Some(0.7), None])
+                .map(|(id, confidence)| CohostFlag {
+                    message_id: id.into(),
+                    kind: "spam".into(),
+                    severity: "low".into(),
+                    reason: String::new(),
+                    at: "2026-11-11T10:00:00Z".into(),
+                    confidence,
+                    target: None,
+                    action: None,
+                    also_kinds: Vec::new(),
+                    rule: None,
+                })
+                .collect(),
+            ..CohostState::default()
+        };
+        let shown = |settings: &crate::studio::UiSettingsCache| -> Vec<String> {
+            state_for_stored_sensitivity(&state, settings)
+                .flags
+                .into_iter()
+                .map(|flag| flag.message_id)
+                .collect()
+        };
+        let mut settings = crate::studio::UiSettingsCache::new();
+        // Nothing saved yet: Balanced (0.6).
+        assert_eq!(shown(&settings), ["sure", "unsure", "unscored"]);
+        let save = |settings: &mut crate::studio::UiSettingsCache, step| {
+            let SettingWrite::Put { key, value } = write_cohost_sensitivity(step) else {
+                panic!("a put");
+            };
+            settings.put_local(&key, value);
+        };
+        save(&mut settings, CohostSensitivity::Relaxed);
+        assert_eq!(shown(&settings), ["sure", "unscored"]);
+        save(&mut settings, CohostSensitivity::Strict);
+        assert_eq!(shown(&settings), ["sure", "unsure", "unscored"]);
+    }
+
+    /// Owner fix list item 12: with Sidekick off, the off state's flags are
+    /// Videorc's own spam check's, and the rows still mark them. Nothing is
+    /// suggested or spotlit while off.
+    #[test]
+    fn the_rows_mark_flags_with_sidekick_off() {
+        let now = at("2026-11-11T10:00:30Z");
+        let off = CohostState {
+            flags: vec![CohostFlag {
+                message_id: "m1".into(),
+                kind: "spam".into(),
+                severity: "low".into(),
+                reason: "Viewer-bot ad, caught by Videorc's spam check".into(),
+                at: "2026-11-11T10:00:00Z".into(),
+                confidence: Some(0.9),
+                target: None,
+                action: None,
+                also_kinds: Vec::new(),
+                rule: None,
+            }],
+            highlights: vec![CohostHighlight {
+                message_id: "m2".into(),
+            }],
+            ..CohostState::default()
+        };
+        let marks = comment_marks(&off, now);
+        assert!(marks.suggested.is_empty());
+        assert_eq!(marks.spotlight, None);
+        let mark = row_mark(&marks, "m1").expect("the spam mark");
+        assert_eq!(mark.kind, "flag");
+        assert_eq!(mark.text, "Spam");
+        assert!(!mark.high);
+        assert_eq!(mark.hint, "Viewer-bot ad, caught by Videorc's spam check");
+        assert_eq!(mark.action, "");
+        assert_eq!(row_mark(&marks, "m2"), None);
     }
 
     #[test]

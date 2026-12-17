@@ -29,6 +29,7 @@ pub mod posters;
 pub mod remote_keys;
 pub mod runtime_info;
 pub mod shell;
+pub mod sidekick_start;
 pub mod sleep;
 #[cfg(target_os = "macos")]
 pub mod speech;

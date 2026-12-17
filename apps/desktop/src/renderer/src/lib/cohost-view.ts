@@ -411,7 +411,11 @@ export function cohostStateForSensitivity<T extends CohostState | null>(
   sensitivity: CohostSensitivity
 ): T {
   if (!state) return state
-  const flags = state.flags.filter((flag) => cohostFlagVisible(flag, sensitivity))
+  // Sidekick off: the flags are Videorc's own spam check's (owner fix list
+  // item 12), which only the GPUI app's chat rows mark. Here the pane lists
+  // nothing while off, as before.
+  const flags =
+    state.status === 'off' ? [] : state.flags.filter((flag) => cohostFlagVisible(flag, sensitivity))
   return flags.length === state.flags.length ? state : { ...state, flags }
 }
 

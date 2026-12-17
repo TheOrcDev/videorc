@@ -855,6 +855,11 @@ impl StreamManager {
                 self.chat
                     .update(cx, |chat, cx| chat.set_question_messages(ids, cx));
             }
+            SidekickEvent::FlagMarks(marks) => {
+                let marks = marks.clone();
+                self.chat
+                    .update(cx, |chat, cx| chat.set_flag_marks(marks, cx));
+            }
             SidekickEvent::Toasts(toasts) => {
                 // Plain, never tinted; keyed, so a newer one replaces the
                 // one shown (`toast(text, { id })`).
