@@ -50,6 +50,7 @@ use videorc_kit::{Alert, AlertVariant, Button, ButtonSize, ButtonVariant, Select
 use super::transport::{AppStudio, OpenPage};
 use crate::preview::Preview;
 use crate::screens::dialogs::{ConfirmRequest, ConfirmVariant, DialogsHost};
+use crate::screens::stream_manager::stats::PRIMARY_FIX_VARIANT;
 
 /// What a watchdog fix asks of the Studio page besides a page door.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +348,9 @@ impl WatchdogCards {
     fn card(&self, card: &WatchdogCardView, muted: gpui::Hsla, cx: &mut Context<Self>) -> Alert {
         let mut row = actions();
         if let Some(fix) = &card.primary_fix {
-            row = row.child(self.fix_button(&card.id, fix, ButtonVariant::Default, cx));
+            // The Stream Manager card's first fix: the dark chip glass, not
+            // the chrome primary's light silver slab (#3187).
+            row = row.child(self.fix_button(&card.id, fix, PRIMARY_FIX_VARIANT, cx));
         }
         for fix in &card.more_fixes {
             row = row.child(self.fix_button(&card.id, fix, ButtonVariant::Outline, cx));
