@@ -147,6 +147,10 @@ pub async fn run(mut changes: watch::Receiver<u64>, state: crate::state::AppStat
     #[cfg(target_os = "linux")]
     let mut cameras =
         linux_cameras::available(&crate::camera_capture::list_native_cameras().devices);
+    // Windows follows a captured display by its listed size before and after
+    // each change (gaps H1), so the first change has a size to compare.
+    #[cfg(target_os = "windows")]
+    let mut displays = crate::screen_capture::list_native_capture_sources().devices;
     while next_change(&mut changes).await {
         #[cfg(target_os = "macos")]
         crate::devices::invalidate_avfoundation_probe_cache();
@@ -181,6 +185,12 @@ pub async fn run(mut changes: watch::Receiver<u64>, state: crate::state::AppStat
         state.emit_event("devices.changed", &devices);
         // Plan 213 F2: a captured display's new resolution or scale.
         crate::preview_screen::follow_display_size(&state, &devices.devices).await;
+        #[cfg(target_os = "windows")]
+        {
+            crate::preview_screen::follow_windows_display_size(&state, &displays, &devices.devices)
+                .await;
+            displays = devices.devices.clone();
+        }
     }
 }
 
@@ -439,8 +449,15 @@ mod win32 {
                 classes = registrations.len(),
                 "[device-watch] watching Windows devices and displays"
             );
+            // The watch lives as long as the process by design: nothing posts
+            // WM_QUIT, so this loop ends only if GetMessageW fails (-1, which
+            // `as_bool` would read as true and spin on). The unregister below
+            // is a best-effort tail for that case; otherwise the registrations
+            // end with the process. Nothing can reach freed state meanwhile:
+            // CONTEXT is thread-local and Windows dispatches this window's
+            // messages only on this thread.
             let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 DispatchMessageW(&message);
             }
             for registration in registrations {
