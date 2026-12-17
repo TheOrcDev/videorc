@@ -1255,6 +1255,11 @@ pub struct Studio<B: StudioBackend> {
     settings_flush: tokio::sync::Mutex<()>,
     /// The settings retry's deadline moved; the driver looks again.
     settings_retry: Notify,
+    /// B11: one FFmpeg recheck `health.ping` at a time; a caller that waited
+    /// shares the answer that came meanwhile instead of asking again.
+    ffmpeg_ping: tokio::sync::Mutex<()>,
+    /// B11: FFmpeg recheck answers so far, so a waiter knows one came.
+    ffmpeg_answers: std::sync::atomic::AtomicU64,
     /// A live source read ended (or was dropped): a refresh that found it
     /// running waits for it, as Electron's `refresh()` returns the read in
     /// flight.
@@ -1485,6 +1490,8 @@ impl<B: StudioBackend> Studio<B> {
             camera_pick_lock: tokio::sync::Mutex::new(()),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
+            ffmpeg_ping: tokio::sync::Mutex::new(()),
+            ffmpeg_answers: std::sync::atomic::AtomicU64::new(0),
             live_read_done: Notify::new(),
             live_audio_kick: Notify::new(),
             vertical_leg_kick: Notify::new(),
@@ -2215,13 +2222,16 @@ impl<B: StudioBackend> Studio<B> {
             }
             let mut effects = Vec::new();
             let mut recover = None;
+            // B11: this connection's rechecks start from the first wait.
+            inner.health.reset_ffmpeg_recheck();
             match health {
-                Ok(health) => {
-                    // B11: this connection's rechecks start from the first wait.
-                    inner.health.reset_ffmpeg_recheck();
-                    inner.health.set_backend(health);
+                Ok(health) => inner.health.set_backend(health),
+                Err(error) => {
+                    self.note_error(&mut inner, "health.ping", &error);
+                    // B11 review: with no answer Record reads "Checking the
+                    // recorder…"; ask again rather than wait for a relaunch.
+                    inner.health.advance_ffmpeg_recheck(Instant::now());
                 }
-                Err(error) => self.note_error(&mut inner, "health.ping", &error),
             }
             match devices {
                 Ok(devices) => inner.sources.set_devices(devices),
@@ -3804,18 +3814,30 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
-    /// B11: the timed-out FFmpeg probe's recheck came up. Asked off the event
-    /// loop: a probe that times out again takes the backend's full 4 s.
+    /// B11: the scheduled FFmpeg recheck came up. Asked off the event loop:
+    /// a probe that times out again takes the backend's full 4 s.
     fn spawn_ffmpeg_recheck(self: &Arc<Self>) {
         self.lock().health.ffmpeg_recheck_due = None;
         let studio = self.clone();
-        tokio::spawn(async move { studio.recheck_ffmpeg().await });
+        tokio::spawn(async move { studio.ask_ffmpeg(true).await });
     }
 
-    /// B11: `health.ping` again, so Record unblocks as soon as FFmpeg
-    /// answers. A timeout again schedules the next recheck; a failed ping
-    /// keeps the last answer and its schedule.
+    /// B11: `health.ping` again for a Record or a Health visit, so Record
+    /// unblocks as soon as FFmpeg answers. It never moves the scheduled
+    /// rechecks' backoff on.
     pub async fn recheck_ffmpeg(&self) {
+        self.ask_ffmpeg(false).await;
+    }
+
+    /// B11: one recheck `health.ping` at a time (each one is an `ffmpeg
+    /// -version` on the backend). A caller that waited behind another
+    /// shares its answer instead of asking again. Only a `scheduled` ask
+    /// moves the backoff on, so Record and Health visits never use up the
+    /// rechecks' window; FFmpeg answering ends the rechecks, whoever asked.
+    async fn ask_ffmpeg(&self, scheduled: bool) {
+        use std::sync::atomic::Ordering;
+        let answers = self.ffmpeg_answers.load(Ordering::SeqCst);
+        let _one_ping = self.ffmpeg_ping.lock().await;
         let generation = {
             let inner = self.lock();
             if !matches!(inner.connection, Connection::Connected { .. }) {
@@ -3823,19 +3845,34 @@ impl<B: StudioBackend> Studio<B> {
             }
             inner.bootstrap_generation
         };
-        let health = self.backend.health().await;
+        let shared = self.ffmpeg_answers.load(Ordering::SeqCst) != answers;
+        let health = if shared {
+            None
+        } else {
+            let health = self.backend.health().await;
+            self.ffmpeg_answers.fetch_add(1, Ordering::SeqCst);
+            Some(health)
+        };
         {
             let mut inner = self.lock();
             // A newer connection's bootstrap read its own health.
             if inner.bootstrap_generation != generation {
                 return;
             }
+            let now = Instant::now();
             match health {
-                Ok(health) => inner.health.set_backend(health),
-                Err(error) => {
+                Some(Ok(health)) => inner.health.set_ffmpeg_answer(health, now, scheduled),
+                Some(Err(error)) => {
                     self.note_error(&mut inner, "health.ping", &error);
-                    if let Some(last) = inner.health.backend.clone() {
-                        inner.health.set_backend(last);
+                    if scheduled {
+                        inner.health.advance_ffmpeg_recheck(now);
+                    }
+                }
+                // The answer that came while this one waited stands; a
+                // scheduled ask still schedules the next one.
+                None => {
+                    if scheduled && !inner.health.ffmpeg_available() {
+                        inner.health.advance_ffmpeg_recheck(now);
                     }
                 }
             }
@@ -3846,15 +3883,17 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// B11: Record and the Health page ask again whenever FFmpeg isn't
-    /// there, so a probe that timed out never blocks for good. A binary that
-    /// really is missing answers at once and stays missing.
+    /// there (or the bootstrap's ping got no answer), so a probe that timed
+    /// out never blocks for good. A binary that really is missing answers at
+    /// once and stays missing.
     pub async fn recheck_ffmpeg_if_unavailable(&self) {
-        let unavailable = self
-            .lock()
-            .health
-            .backend
-            .as_ref()
-            .is_some_and(|health| !health.ffmpeg.available);
+        let unavailable = {
+            let inner = self.lock();
+            match &inner.health.backend {
+                Some(health) => !health.ffmpeg.available,
+                None => inner.bootstrapped,
+            }
+        };
         if unavailable {
             self.recheck_ffmpeg().await;
         }

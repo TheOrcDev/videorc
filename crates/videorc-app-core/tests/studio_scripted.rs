@@ -39,6 +39,10 @@ const WRITER: &str = "studio:test";
 struct Script {
     /// B11: `health.ping`'s next answers; empty answers `health_ok()`.
     health_answers: VecDeque<BackendHealth>,
+    /// B11: `health.ping` waits for a permit here when set.
+    health_gate: Option<Arc<Semaphore>>,
+    /// B11: the next this many `health.ping` calls fail.
+    health_failures: u32,
     start_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
@@ -207,8 +211,20 @@ impl StudioBackend for Scripted {
 
     async fn health(&self) -> Result<BackendHealth, RpcError> {
         self.note("health.ping");
-        let next = self.script.lock().unwrap().health_answers.pop_front();
-        Ok(next.unwrap_or_else(health_ok))
+        let gate = self.script.lock().unwrap().health_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let mut script = self.script.lock().unwrap();
+        if script.health_failures > 0 {
+            script.health_failures -= 1;
+            return Err(RpcError::new(
+                "health.ping",
+                "timeout",
+                "health.ping timed out",
+            ));
+        }
+        Ok(script.health_answers.pop_front().unwrap_or_else(health_ok))
     }
 
     async fn devices(&self) -> Result<DeviceList, RpcError> {
@@ -1881,6 +1897,108 @@ async fn a_restarted_backend_that_reads_ffmpeg_missing_is_asked_again() {
     assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
     assert_eq!(transport(&studio).record_blocked, None);
     assert_eq!(studio.start_recording().await, StartOutcome::Started);
+}
+
+/// B11 review: a scheduled recheck, two Health visits and a Record hotkey
+/// at once send one `health.ping` (one `ffmpeg -version`), and the asks the
+/// user made never use up the scheduled rechecks' window.
+#[tokio::test]
+async fn concurrent_ffmpeg_rechecks_share_one_ping_and_keep_the_backoff() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let due_after_bootstrap = studio.snapshot().health.ffmpeg_recheck_due;
+    assert!(due_after_bootstrap.is_some());
+
+    // Defender is still scanning: the next ping hangs until released, then
+    // times out again.
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.health_gate = Some(gate.clone());
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+    });
+    let asks: Vec<_> = (0..3)
+        .map(|_| {
+            let studio = studio.clone();
+            tokio::spawn(async move { studio.recheck_ffmpeg_if_unavailable().await })
+        })
+        .collect();
+    eventually("the first ask is out", || backend.count("health.ping") == 2).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(10);
+    for ask in asks {
+        ask.await.unwrap();
+    }
+    assert_eq!(backend.count("health.ping"), 2, "one ping for three asks");
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_checking());
+    assert_eq!(
+        snapshot.health.ffmpeg_recheck_due, due_after_bootstrap,
+        "the user's asks leave the backoff where it was"
+    );
+
+    // FFmpeg answering a user's ask ends the rechecks.
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+}
+
+/// B11 review: the event loop itself fires the scheduled recheck; nothing
+/// else asks, and Record unblocks once FFmpeg answers.
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_fires_the_scheduled_ffmpeg_recheck() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    let (sender, events) = broadcast::channel::<BackendEvent>(16);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.drive(events).await }
+    });
+    sender.send(ready()).unwrap();
+    eventually("the bootstrap reads the timeout", || {
+        studio.snapshot().health.ffmpeg_checking()
+    })
+    .await;
+    assert_eq!(backend.count("health.ping"), 1);
+
+    eventually("the scheduled recheck finds FFmpeg", || {
+        studio.snapshot().health.ffmpeg_available()
+    })
+    .await;
+    assert_eq!(backend.count("health.ping"), 2, "the loop asked once");
+    assert_eq!(studio.snapshot().health.ffmpeg_recheck_due, None);
+    drop(sender);
+}
+
+/// B11 review (pre-existing): a bootstrap `health.ping` that errors left
+/// Record on "Checking the recorder…" until a relaunch. A recheck is
+/// scheduled, and Record asks again too.
+#[tokio::test]
+async fn a_bootstrap_health_ping_that_errors_is_asked_again() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_failures = 1);
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.backend.is_none());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "a recheck is scheduled"
+    );
+    assert_eq!(
+        transport(&studio).record_blocked.as_deref(),
+        Some("Checking the recorder…")
+    );
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("health.ping"), 2, "Record asked again");
+    assert!(studio.snapshot().health.ffmpeg_available());
 }
 
 #[tokio::test]

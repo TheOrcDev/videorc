@@ -286,20 +286,34 @@ impl HealthSummary {
         self.set_backend_at(health, Instant::now());
     }
 
-    /// A `health.ping` answer at `now`. An FFmpeg probe that found no
-    /// FFmpeg schedules the next recheck (B11); FFmpeg answering ends them.
+    /// A `health.ping` answer at `now` from the bootstrap or a scheduled
+    /// recheck. An FFmpeg probe that found no FFmpeg schedules the next
+    /// recheck (B11); FFmpeg answering ends them.
     pub fn set_backend_at(&mut self, health: BackendHealth, now: Instant) {
-        if !health.ffmpeg.available {
-            self.ffmpeg_recheck_due = FFMPEG_RECHECK_DELAYS
-                .get(self.ffmpeg_recheck_step)
-                .map(|wait| now + *wait);
-            self.ffmpeg_recheck_step =
-                (self.ffmpeg_recheck_step + 1).min(FFMPEG_RECHECK_DELAYS.len() + 1);
-        } else {
-            self.ffmpeg_recheck_due = None;
-            self.ffmpeg_recheck_step = 0;
-        }
+        self.set_ffmpeg_answer(health, now, true);
+    }
+
+    /// B11: a recheck's answer. FFmpeg answering ends the rechecks, whoever
+    /// asked. Only a `scheduled` answer moves the backoff on: a Record or a
+    /// Health visit asking in between never uses up the rechecks' window.
+    pub fn set_ffmpeg_answer(&mut self, health: BackendHealth, now: Instant, scheduled: bool) {
+        let available = health.ffmpeg.available;
         self.backend = Some(health);
+        if available {
+            self.reset_ffmpeg_recheck();
+        } else if scheduled {
+            self.advance_ffmpeg_recheck(now);
+        }
+    }
+
+    /// B11: the next scheduled recheck, one wait further on; none once the
+    /// waits run out.
+    pub fn advance_ffmpeg_recheck(&mut self, now: Instant) {
+        self.ffmpeg_recheck_due = FFMPEG_RECHECK_DELAYS
+            .get(self.ffmpeg_recheck_step)
+            .map(|wait| now + *wait);
+        self.ffmpeg_recheck_step =
+            (self.ffmpeg_recheck_step + 1).min(FFMPEG_RECHECK_DELAYS.len() + 1);
     }
 
     /// The backend is gone: its health is unknown until the next ping.
@@ -547,6 +561,32 @@ mod tests {
         summary.set_backend_at(missing, start);
         assert!(summary.ffmpeg_missing(), "missing stays missing");
         assert_eq!(summary.ffmpeg_recheck_due, None, "the rechecks stop");
+    }
+
+    /// B11 review: an answer to a Record or a Health visit keeps the
+    /// backoff where it was; FFmpeg answering one still ends the rechecks.
+    #[test]
+    fn only_scheduled_answers_move_the_backoff_on() {
+        let mut summary = HealthSummary::default();
+        let start = Instant::now();
+        summary.set_backend_at(timed_out(), start);
+        let due = summary.ffmpeg_recheck_due;
+        for _ in 0..20 {
+            summary.set_ffmpeg_answer(timed_out(), start, false);
+        }
+        assert_eq!(
+            summary.ffmpeg_recheck_due, due,
+            "the user's asks use up nothing"
+        );
+        assert!(summary.ffmpeg_checking());
+        summary.set_ffmpeg_answer(timed_out(), start, true);
+        assert_eq!(
+            summary.ffmpeg_recheck_due,
+            Some(start + FFMPEG_RECHECK_DELAYS[1])
+        );
+        summary.set_ffmpeg_answer(health(true, true), start, false);
+        assert!(summary.ffmpeg_available());
+        assert_eq!(summary.ffmpeg_recheck_due, None);
     }
 
     /// B11: a probe that failed some other way (a backend started again
