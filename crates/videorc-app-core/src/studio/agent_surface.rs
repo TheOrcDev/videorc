@@ -98,6 +98,22 @@ pub struct AgentSurfaceMicrophone {
     pub keep_ready: bool,
 }
 
+/// Plan 266 M5: the camera's mirror, zoom, pan, look (the inspector's
+/// sliders, -100 to 100) and background effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSurfaceCamera {
+    pub mirror: bool,
+    pub zoom: i64,
+    pub pan_x: i64,
+    pub pan_y: i64,
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    /// off, blur, green, blue or image.
+    pub background: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSurfaceSystemAudio {
@@ -220,6 +236,9 @@ pub struct AgentSurface {
     pub scenes: Vec<AgentSurfaceSceneEntry>,
     pub microphone: AgentSurfaceMicrophone,
     pub system_audio: AgentSurfaceSystemAudio,
+    /// Plan 266 M5: the camera in use, for `get_status`'s read-back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<AgentSurfaceCamera>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub takeover_id: Option<String>,
     pub takeovers: Vec<AgentSurfaceNamed>,
@@ -454,6 +473,7 @@ pub fn build_agent_surface(
                 == videorc_protocol::MicrophoneNoiseSuppression::Rnnoise,
             keep_ready: snapshot.settings.studio.keep_microphone_warm(),
         },
+        camera: agent_surface_camera(snapshot),
         system_audio: AgentSurfaceSystemAudio {
             on: system_audio_available && system_audio_shown,
             available: system_audio_available,
@@ -695,4 +715,47 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
     }
+}
+
+/// Plan 266 M5: the camera block, when a camera is chosen.
+fn agent_surface_camera(snapshot: &super::StudioSnapshot) -> Option<AgentSurfaceCamera> {
+    let camera_id = snapshot
+        .settings
+        .capture
+        .sources
+        .camera_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    let layout = &snapshot.settings.capture_doc["layout"];
+    let number = |key: &str, fallback: i64| {
+        layout
+            .get(key)
+            .and_then(Value::as_f64)
+            .map_or(fallback, |value| value.round() as i64)
+    };
+    let look = snapshot
+        .settings
+        .studio
+        .get("cameraLooks")
+        .and_then(|looks| looks.get(camera_id))
+        .cloned();
+    let sliders = crate::editor::inspector::look_sliders(look.as_ref());
+    let background = super::camera_background_view::background_for(
+        snapshot.settings.studio.get("cameraBackgrounds"),
+        Some(camera_id),
+    );
+    Some(AgentSurfaceCamera {
+        mirror: layout.get("cameraMirror").and_then(Value::as_bool) == Some(true),
+        zoom: number("cameraZoom", 100),
+        pan_x: number("cameraOffsetX", 0),
+        pan_y: number("cameraOffsetY", 0),
+        brightness: sliders.brightness,
+        contrast: sliders.contrast,
+        saturation: sliders.saturation,
+        background: background
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("off")
+            .to_string(),
+    })
 }

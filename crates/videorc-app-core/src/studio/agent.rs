@@ -36,7 +36,7 @@ pub const BUDDY_AGENT_ID: &str = "buddy";
 pub const AGENT_APP_TIMEOUT: Duration = Duration::from_secs(14);
 
 /// Every `runsIn: studio` tool in `protocol-fixtures/agent-tools.json`.
-pub const STUDIO_AGENT_TOOLS: [&str; 29] = [
+pub const STUDIO_AGENT_TOOLS: [&str; 32] = [
     "start_recording",
     "stop",
     "switch_scene",
@@ -67,6 +67,10 @@ pub const STUDIO_AGENT_TOOLS: [&str; 29] = [
     "edit_scene",
     "delete_scene",
     "set_layout",
+    // Plan 266 M5 (GPUI only).
+    "set_camera",
+    "set_camera_background",
+    "set_ring_light",
 ];
 
 /// Every `runsIn: studio` tool with `buddy: true` in `protocol-fixtures/agent-tools.json`.

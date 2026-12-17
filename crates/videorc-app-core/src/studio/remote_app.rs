@@ -91,6 +91,15 @@ pub enum AppRemoteAction {
     /// light lives in the app's main window; the app answers accepted, or
     /// the reason it can't (unavailable, or pressed too fast).
     RingLight(RingLightVerb),
+    /// Plan 266 M5: an agent's Ring light settings, as the light's popover
+    /// sets them. Whole numbers: brightness in percent (10 to 100), width
+    /// in thousandths of the screen's short side (20 to 250), warmth in
+    /// kelvin (2700 to 6500).
+    RingLightSettings {
+        brightness_percent: Option<u32>,
+        width_permille: Option<u32>,
+        warmth_kelvin: Option<u32>,
+    },
 }
 
 /// Plan 263 R7: the ring light key's three forms.
@@ -237,6 +246,31 @@ impl<B: StudioBackend> Studio<B> {
     /// Plan 263 R7: the ring light key, run by the app.
     pub(super) async fn remote_ring_light(&self, verb: RingLightVerb) -> IntentOutcome {
         self.ask_app(AppRemoteAction::RingLight(verb)).await
+    }
+
+    /// Plan 266 M5: an agent's Ring light, on or off.
+    pub(super) async fn agent_ring_light_on(&self, on: bool) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLight(if on {
+            RingLightVerb::On
+        } else {
+            RingLightVerb::Off
+        }))
+        .await
+    }
+
+    /// Plan 266 M5: an agent's Ring light settings, run by the app.
+    pub(super) async fn agent_ring_light_settings(
+        &self,
+        brightness_percent: Option<u32>,
+        width_permille: Option<u32>,
+        warmth_kelvin: Option<u32>,
+    ) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLightSettings {
+            brightness_percent,
+            width_permille,
+            warmth_kelvin,
+        })
+        .await
     }
 
     /// `streamManagerFrontOrClose`: the Screen key held.

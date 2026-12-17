@@ -86,15 +86,26 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
         } => stream_manager::window::screen_swap(presenting, monitor, cx),
         // Plan 263 R7: the ring light key answers with its own reason.
         AppRemoteAction::RingLight(verb) => crate::ring_light::remote(*verb, cx),
+        // Plan 266 M5: an agent's Ring light settings.
+        AppRemoteAction::RingLightSettings {
+            brightness_percent,
+            width_permille,
+            warmth_kelvin,
+        } => crate::ring_light::agent_settings(
+            *brightness_percent,
+            *width_permille,
+            *warmth_kelvin,
+            cx,
+        ),
         action => {
             let done = match action {
                 AppRemoteAction::WindowFront(window) => window_front(*window, cx),
                 AppRemoteAction::StreamManagerFrontOrClose => {
                     stream_manager::window::front_or_close(cx)
                 }
-                AppRemoteAction::StreamManagerScreenSwap { .. } | AppRemoteAction::RingLight(_) => {
-                    unreachable!()
-                }
+                AppRemoteAction::StreamManagerScreenSwap { .. }
+                | AppRemoteAction::RingLight(_)
+                | AppRemoteAction::RingLightSettings { .. } => unreachable!(),
             };
             if done {
                 accepted()

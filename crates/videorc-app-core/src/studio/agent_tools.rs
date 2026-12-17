@@ -184,6 +184,10 @@ impl<B: StudioBackend> Studio<B> {
             "edit_scene" => self.agent_edit_scene(args).await,
             "delete_scene" => self.agent_delete_scene(args).await,
             "set_layout" => self.agent_set_layout(args).await,
+            // Plan 266 M5 (agent_camera.rs), GPUI only.
+            "set_camera" => self.agent_set_camera(args).await,
+            "set_camera_background" => self.agent_set_camera_background(args).await,
+            "set_ring_light" => self.agent_set_ring_light(args).await,
             _ => AgentIntentOutcome::refused(super::agent::copy::UNKNOWN_TOOL),
         }
     }

@@ -271,6 +271,35 @@
                 }
               }
             }
+          },
+          "camera": {
+            "type": "object",
+            "properties": {
+              "mirror": {
+                "type": "boolean"
+              },
+              "zoom": {
+                "type": "integer"
+              },
+              "panX": {
+                "type": "integer"
+              },
+              "panY": {
+                "type": "integer"
+              },
+              "brightness": {
+                "type": "integer"
+              },
+              "contrast": {
+                "type": "integer"
+              },
+              "saturation": {
+                "type": "integer"
+              },
+              "background": {
+                "type": "string"
+              }
+            }
           }
         },
         "required": [
@@ -5406,6 +5435,280 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": null
+    },
+    {
+      "name": "set_camera",
+      "title": "Change the camera",
+      "description": "Changes the camera in use like the Scene inspector: mirror it, zoom (100 to 200 percent), pan (panX, panY, -100 to 100), its look (brightness, contrast, saturation as the sliders, -100 to 100, or reset) and low-light compensation. Pass only what should change; get_status reads it back. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mirror": {
+            "type": "boolean"
+          },
+          "zoom": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 200
+          },
+          "panX": {
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100
+          },
+          "panY": {
+            "type": "integer",
+            "minimum": -100,
+            "maximum": 100
+          },
+          "look": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "brightness": {
+                "type": "integer",
+                "minimum": -100,
+                "maximum": 100
+              },
+              "contrast": {
+                "type": "integer",
+                "minimum": -100,
+                "maximum": 100
+              },
+              "saturation": {
+                "type": "integer",
+                "minimum": -100,
+                "maximum": 100
+              },
+              "reset": {
+                "type": "boolean"
+              }
+            }
+          },
+          "lowLight": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "cameraId": {
+            "type": "string"
+          },
+          "mirror": {
+            "type": "boolean"
+          },
+          "zoom": {
+            "type": "number"
+          },
+          "panX": {
+            "type": "number"
+          },
+          "panY": {
+            "type": "number"
+          },
+          "look": {
+            "type": "object"
+          },
+          "lowLight": {
+            "type": "boolean"
+          }
+        },
+        "required": ["cameraId"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
+    },
+    {
+      "name": "set_camera_background",
+      "title": "Camera background effect",
+      "description": "Sets the camera's background effect like Quick settings: slight or strong blur, a green or blue screen keyed out, or off. Turning an effect off shows the room as it is, so off asks the streamer first. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "effect": {
+            "enum": ["off", "slight-blur", "strong-blur", "green-screen", "blue-screen"]
+          }
+        },
+        "additionalProperties": false,
+        "required": ["effect"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "cameraId": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "string"
+          }
+        },
+        "required": ["cameraId", "effect"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed the camera's background effect: {effect}.",
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "effect": ["off"]
+      },
+      "switchWhen": null,
+      "ask": "{agent} wants to turn the camera's background effect off: the room shows as it is."
+    },
+    {
+      "name": "set_ring_light",
+      "title": "Ring light",
+      "description": "Turns the Ring light (the glowing edges of a screen that light the streamer's face) on or off, and sets its brightness (10 to 100 percent), width (20 to 250 thousandths of the screen's short side) and warmth (2700 to 6500 K). Needs the main window open. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "brightness": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 100
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 20,
+            "maximum": 250
+          },
+          "warmth": {
+            "type": "integer",
+            "minimum": 2700,
+            "maximum": 6500
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "brightness": {
+            "type": "integer"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "warmth": {
+            "type": "integer"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
+    },
+    {
+      "name": "set_srt_camera",
+      "title": "SRT Camera",
+      "description": "Turns the SRT Camera (a phone as a camera over the network) on or off, changes its port, or makes a new passphrase, after the streamer allows it in Videorc. The answer never carries the passphrase or an address: the streamer copies the line in Videorc.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535
+          },
+          "renewPassphrase": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "passphraseRenewed": {
+            "type": "boolean"
+          }
+        },
+        "required": ["on"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed the SRT Camera.",
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": "{agent} wants to change the SRT Camera."
     }
   ]
 }

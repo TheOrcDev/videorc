@@ -1,0 +1,229 @@
+//! Plan 266 M5: the camera, its background effect and the Ring light, for
+//! agents, through the same functions the Scene inspector, Quick settings
+//! and the Ring light's popover call (`apply_layout_patch` for mirror, zoom
+//! and pan, `apply_camera_look`, `set_camera_low_light`,
+//! `apply_camera_background` with Quick settings' choices, and the app's
+//! Ring light). GPUI only.
+//!
+//! Privacy (plan 258): an effect goes on through `apply_camera_background`,
+//! the one path the app uses, so no raw frame reaches an output; turning an
+//! effect Off asks the streamer first (the catalog's `askWhen`).
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+
+use super::agent::AgentIntentOutcome;
+use super::camera_background_view::{ChoiceId, background_for, background_for_choice};
+use super::{Studio, StudioBackend};
+use crate::editor::inspector::{LookSliders, look_of_sliders, look_sliders};
+
+pub mod copy {
+    pub const NO_CAMERA: &str = "Choose a camera first: set_sources with cameraId.";
+    pub const CAMERA_EMPTY: &str =
+        "Say what to change: mirror, zoom, panX, panY, look or lowLight.";
+    pub const FAILED: &str = "Videorc couldn't change the camera.";
+    pub const EFFECT_MISSING: &str =
+        "Say the effect: off, slight-blur, strong-blur, green-screen or blue-screen.";
+    pub const BACKGROUND_FAILED: &str = "Videorc couldn't change the camera's background.";
+    pub const RING_EMPTY: &str = "Say what to change: on, brightness, width or warmth.";
+    pub const RING_FAILED: &str = "Videorc couldn't change the Ring light.";
+}
+
+impl<B: StudioBackend> Studio<B> {
+    fn agent_camera_id(&self) -> Option<String> {
+        self.snapshot()
+            .settings
+            .capture
+            .sources
+            .camera_id
+            .filter(|id| !id.is_empty())
+    }
+
+    /// `set_camera`: mirror, zoom (100 to 200 %), pan (-100 to 100), the
+    /// look (the inspector's sliders, -100 to 100 each, or reset) and
+    /// low-light compensation, for the camera in use.
+    pub(super) async fn agent_set_camera(self: &Arc<Self>, args: &Value) -> AgentIntentOutcome {
+        let Some(camera_id) = self.agent_camera_id() else {
+            return AgentIntentOutcome::refused(copy::NO_CAMERA);
+        };
+        let mut patch = Map::new();
+        if let Some(mirror) = args.get("mirror").and_then(Value::as_bool) {
+            patch.insert("cameraMirror".into(), json!(mirror));
+        }
+        for (arg, key, min, max) in [
+            ("zoom", "cameraZoom", 100.0, 200.0),
+            ("panX", "cameraOffsetX", -100.0, 100.0),
+            ("panY", "cameraOffsetY", -100.0, 100.0),
+        ] {
+            if let Some(value) = args.get(arg).and_then(Value::as_f64) {
+                patch.insert(key.into(), json!(value.clamp(min, max).round()));
+            }
+        }
+        let look = args.get("look").and_then(Value::as_object);
+        let low_light = args.get("lowLight").and_then(Value::as_bool);
+        if patch.is_empty() && look.is_none() && low_light.is_none() {
+            return AgentIntentOutcome::refused(copy::CAMERA_EMPTY);
+        }
+        let mut result = json!({ "cameraId": camera_id });
+        let mut said = Vec::new();
+        if !patch.is_empty() {
+            if !self.apply_layout_patch(patch.clone()).await {
+                return AgentIntentOutcome::refused(copy::FAILED);
+            }
+            for (key, value) in &patch {
+                let name = match key.as_str() {
+                    "cameraMirror" => "mirror",
+                    "cameraZoom" => "zoom",
+                    "cameraOffsetX" => "panX",
+                    _ => "panY",
+                };
+                result[name] = value.clone();
+            }
+            said.push("The camera's framing changed.");
+        }
+        if let Some(look) = look {
+            let current = self
+                .snapshot()
+                .settings
+                .studio
+                .get("cameraLooks")
+                .and_then(|looks| looks.get(&camera_id))
+                .cloned();
+            let reset = look.get("reset").and_then(Value::as_bool) == Some(true);
+            let mut sliders = if reset {
+                LookSliders {
+                    brightness: 0,
+                    contrast: 0,
+                    saturation: 0,
+                }
+            } else {
+                look_sliders(current.as_ref())
+            };
+            let read = |key: &str| {
+                look.get(key)
+                    .and_then(Value::as_f64)
+                    .map(|value| value.clamp(-100.0, 100.0).round() as i32)
+            };
+            if let Some(value) = read("brightness") {
+                sliders.brightness = value;
+            }
+            if let Some(value) = read("contrast") {
+                sliders.contrast = value;
+            }
+            if let Some(value) = read("saturation") {
+                sliders.saturation = value;
+            }
+            if !self.apply_camera_look(look_of_sliders(sliders)).await {
+                return AgentIntentOutcome::refused(copy::FAILED);
+            }
+            result["look"] = json!({
+                "brightness": sliders.brightness,
+                "contrast": sliders.contrast,
+                "saturation": sliders.saturation,
+            });
+            said.push("The camera's look changed.");
+        }
+        if let Some(on) = low_light {
+            self.set_camera_low_light(on).await;
+            result["lowLight"] = json!(on);
+            said.push(if on {
+                "Low-light compensation is on."
+            } else {
+                "Low-light compensation is off."
+            });
+        }
+        AgentIntentOutcome::ok(said.join(" "), result)
+    }
+
+    /// `set_camera_background`: Quick settings' choices for the camera in
+    /// use. Off asks first (catalog); an effect on never does.
+    pub(super) async fn agent_set_camera_background(
+        self: &Arc<Self>,
+        args: &Value,
+    ) -> AgentIntentOutcome {
+        let Some(camera_id) = self.agent_camera_id() else {
+            return AgentIntentOutcome::refused(copy::NO_CAMERA);
+        };
+        let (choice, words) = match args.get("effect").and_then(Value::as_str) {
+            Some("off") => (ChoiceId::Off, "The camera's background is off."),
+            Some("slight-blur") => (ChoiceId::SlightBlur, "The background is slightly blurred."),
+            Some("strong-blur") => (ChoiceId::StrongBlur, "The background is strongly blurred."),
+            Some("green-screen") => (ChoiceId::Green, "The green screen is keyed out."),
+            Some("blue-screen") => (ChoiceId::Blue, "The blue screen is keyed out."),
+            _ => return AgentIntentOutcome::refused(copy::EFFECT_MISSING),
+        };
+        let snapshot = self.snapshot();
+        let current = background_for(
+            snapshot.settings.studio.get("cameraBackgrounds"),
+            Some(&camera_id),
+        );
+        let next = background_for_choice(&current, &choice);
+        if !self.apply_camera_background(&next).await {
+            return AgentIntentOutcome::refused(copy::BACKGROUND_FAILED);
+        }
+        AgentIntentOutcome::ok(
+            words,
+            json!({
+                "cameraId": camera_id,
+                "effect": args.get("effect").cloned().unwrap_or(Value::Null),
+            }),
+        )
+    }
+
+    /// `set_ring_light`: on or off, and its brightness, width and warmth,
+    /// run by the app as the light's own controls run them.
+    pub(super) async fn agent_set_ring_light(self: &Arc<Self>, args: &Value) -> AgentIntentOutcome {
+        let on = args.get("on").and_then(Value::as_bool);
+        let whole = |key: &str, min: f64, max: f64| {
+            args.get(key)
+                .and_then(Value::as_f64)
+                .map(|value| value.clamp(min, max).round() as u32)
+        };
+        let brightness = whole("brightness", 10.0, 100.0);
+        let width = whole("width", 20.0, 250.0);
+        let warmth = whole("warmth", 2700.0, 6500.0);
+        if on.is_none() && brightness.is_none() && width.is_none() && warmth.is_none() {
+            return AgentIntentOutcome::refused(copy::RING_EMPTY);
+        }
+        if brightness.is_some() || width.is_some() || warmth.is_some() {
+            let (ok, message) = self
+                .agent_ring_light_settings(brightness, width, warmth)
+                .await;
+            if !ok {
+                return AgentIntentOutcome::refused(
+                    message.unwrap_or_else(|| copy::RING_FAILED.into()),
+                );
+            }
+        }
+        if let Some(on) = on {
+            let (ok, message) = self.agent_ring_light_on(on).await;
+            if !ok {
+                return AgentIntentOutcome::refused(
+                    message.unwrap_or_else(|| copy::RING_FAILED.into()),
+                );
+            }
+        }
+        let mut result = json!({});
+        if let Some(on) = on {
+            result["on"] = json!(on);
+        }
+        for (key, value) in [
+            ("brightness", brightness),
+            ("width", width),
+            ("warmth", warmth),
+        ] {
+            if let Some(value) = value {
+                result[key] = json!(value);
+            }
+        }
+        AgentIntentOutcome::ok(
+            match on {
+                Some(true) => "The Ring light is on.",
+                Some(false) => "The Ring light is off.",
+                None => "The Ring light's settings changed.",
+            },
+            result,
+        )
+    }
+}

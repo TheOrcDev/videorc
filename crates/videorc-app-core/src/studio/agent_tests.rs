@@ -1378,3 +1378,33 @@ async fn the_scene_tools_dispatch_and_refuse_in_words_before_the_library_loads()
         Some(scene_copy::LAYOUT_MISMATCH)
     );
 }
+
+/// Plan 266 M5: the camera tools need a camera, say what they need, and the
+/// Ring light needs the app (no app listener here).
+#[tokio::test]
+async fn the_camera_tools_refuse_in_words_without_a_camera_or_the_app() {
+    use crate::studio::agent_camera::copy as camera_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (tool, args) in [
+        ("set_camera", json!({ "mirror": true })),
+        ("set_camera_background", json!({ "effect": "strong-blur" })),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", tool, args), &cancelled)
+            .await;
+        assert_eq!(outcome.message.as_deref(), Some(camera_copy::NO_CAMERA), "{tool}");
+    }
+    let outcome = studio
+        .dispatch_agent_intent(&intent("i", "agent-1", "set_ring_light", json!({})), &cancelled)
+        .await;
+    assert_eq!(outcome.message.as_deref(), Some(camera_copy::RING_EMPTY));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_ring_light", json!({ "on": true })),
+            &cancelled,
+        )
+        .await;
+    assert!(!outcome.ok);
+}

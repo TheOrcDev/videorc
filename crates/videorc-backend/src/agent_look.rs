@@ -485,6 +485,28 @@ async fn status_once(state: &AppState, _agent: &AgentIdentity, _args: Value) -> 
                 Value::Object(pick(system_audio, &["on", "available", "echoGuard"])),
             );
         }
+        // Plan 266 M5: the camera's settings, for read-back after set_camera.
+        if let Some(camera) = surface
+            .get("camera")
+            .filter(|value| !cloud_owner && value.is_object())
+        {
+            out.insert(
+                "camera".into(),
+                Value::Object(pick(
+                    camera,
+                    &[
+                        "mirror",
+                        "zoom",
+                        "panX",
+                        "panY",
+                        "brightness",
+                        "contrast",
+                        "saturation",
+                        "background",
+                    ],
+                )),
+            );
+        }
         if let Some(takeover_id) = text_of(surface, "takeoverId") {
             let name = list(Some(surface), "takeovers")
                 .iter()

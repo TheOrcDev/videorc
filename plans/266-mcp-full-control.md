@@ -933,6 +933,16 @@ On #3155 (one draft PR, plan order):
   `read_recording_chat`, `import_recording` (into the chosen recordings
   folder, read from `videorc.recordingsFolder`, never written),
   `repair_recording` (check, repair, restore).
+- **M5**: `set_camera` (mirror, zoom, pan, look as the inspector's
+  sliders, low light), `set_camera_background` (Quick settings' choices:
+  slight or strong blur, green or blue screen, off; off asks, through
+  `apply_camera_background`, the app's one path, plan 258),
+  `set_ring_light` (on or off through the Stream Deck's app path, and
+  brightness, width, warmth through a new app action),
+  `set_srt_camera` (asks; never answers the passphrase or address). The
+  camera's state rides the agent surface for `get_status`. Not done:
+  background pictures as the camera's background (agents have no picture
+  list), green-screen tuning, the Ring light's screen choice and edges.
 - **M7** (started): `manage_chat_commands` (delete always asks, save under
   the switch), `set_alerts` (each watchdog check, the muted-mic wait,
   notifications and pushes; "AI reads chat" stays the streamer's). Not

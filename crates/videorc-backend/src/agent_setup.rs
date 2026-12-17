@@ -16,6 +16,9 @@ pub mod copy {
         "There's no chat command by that name. Call manage_chat_commands with action list.";
     pub const SAVE_NEEDS: &str = "Say the command and its reply.";
     pub const FAILED: &str = "Videorc couldn't save the chat commands.";
+    pub const SRT_EMPTY: &str = "Say what to change: on, port or renewPassphrase.";
+    pub const SRT_FAILED: &str = "Videorc couldn't change the SRT Camera.";
+    pub const SRT_UNSUPPORTED: &str = "The SRT Camera isn't in this copy of Videorc.";
     pub const ALERTS_EMPTY: &str =
         "Say what to change: checks, micMutedAfterSeconds, systemNotifications or phonePush.";
 }
@@ -178,6 +181,68 @@ pub async fn set_alerts(state: &AppState, _agent: &AgentIdentity, args: Value) -
     }
 }
 
+/// Plan 266 M5: the SRT Camera (always asks first). On or off, its port,
+/// or a new passphrase, through the SRT Camera setting's own functions.
+/// The answer never carries the passphrase or an address (STOP rule).
+pub async fn set_srt_camera(state: &AppState, _agent: &AgentIdentity, args: Value) -> ToolOutcome {
+    let vault = crate::srt_camera::settings::SecretStoreVault;
+    let enabled = args.get("on").and_then(Value::as_bool);
+    let port = args
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok());
+    let renew = args.get("renewPassphrase").and_then(Value::as_bool) == Some(true);
+    if enabled.is_none() && port.is_none() && !renew {
+        return ToolOutcome::refused_with(codes::INVALID, copy::SRT_EMPTY);
+    }
+    let mut srt = None;
+    if enabled.is_some() || port.is_some() {
+        let params = videorc_protocol::SrtInputSetParams {
+            enabled,
+            port,
+            connection: None,
+        };
+        match crate::srt_camera::apply(&state.database, &vault, &params) {
+            Ok(next) => srt = Some(next),
+            Err(error) => return ToolOutcome::refused_with(codes::INVALID, error.to_string()),
+        }
+    }
+    if renew {
+        match crate::srt_camera::renew(&state.database, &vault) {
+            Ok(next) => srt = Some(next),
+            Err(error) => return ToolOutcome::refused(error.to_string()),
+        }
+    }
+    let Some(srt) = srt else {
+        return ToolOutcome::failed(copy::SRT_FAILED);
+    };
+    if !srt.supported {
+        return ToolOutcome::refused_with(codes::NOT_IN_THIS_APP, copy::SRT_UNSUPPORTED);
+    }
+    ToolOutcome::ok(
+        format!(
+            "The SRT Camera is {}{}.{}",
+            if srt.enabled { "on, port " } else { "off" },
+            if srt.enabled {
+                srt.port.to_string()
+            } else {
+                String::new()
+            },
+            if renew {
+                " It has a new passphrase: the phone app needs the new line from Videorc."
+            } else {
+                ""
+            }
+        ),
+        Some(json!({
+            "on": srt.enabled,
+            "port": srt.port,
+            "status": srt.status,
+            "passphraseRenewed": renew,
+        })),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +318,20 @@ mod tests {
         );
         let empty = set_alerts(&state, &agent, json!({})).await;
         assert_eq!(empty.text, copy::ALERTS_EMPTY);
+    }
+
+    #[tokio::test]
+    async fn set_srt_camera_says_what_it_needs_and_never_answers_the_passphrase() {
+        let state = test_state();
+        let (agent, _) = connect_agent(&state, "Cursor");
+        let empty = set_srt_camera(&state, &agent, json!({})).await;
+        assert_eq!(empty.text, copy::SRT_EMPTY);
+        let outcome = set_srt_camera(&state, &agent, json!({ "on": false })).await;
+        if let Some(structured) = outcome.structured {
+            let text = structured.to_string();
+            assert!(!text.contains("passphrase\":\""), "{text}");
+            assert!(structured.get("passphrase").is_none());
+            assert!(structured.get("address").is_none());
+        }
     }
 }
