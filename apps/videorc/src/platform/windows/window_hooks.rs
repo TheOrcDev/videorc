@@ -11,7 +11,15 @@
 //!   and the app puts its End livestream question up behind that screen
 //!   ([`hold_session_end`], [`set_on_air`]). GPUI's hidden platform window
 //!   answers yes to the query and quits on `WM_ENDSESSION`, so a "Sign out
-//!   anyway" still quits as it always did.
+//!   anyway" still quits as it always did. Cancel on Windows' screen sends
+//!   `WM_ENDSESSION(FALSE)`: the app withdraws the question the sign-out
+//!   raised ([`SessionEnd::Cancelled`]).
+//!
+//! Beside the hook, [`content_room`] and [`content_resize`] are the floating
+//! Preview's `Platform::content_room` / `content_resize` (gap L3): measured
+//! from the window's real frame (`GetWindowRect` less its client area) and
+//! its monitor's work area, and the resized window is moved back inside the
+//! work area, as macOS's is.
 //!
 //! The hook replaces the window's procedure (`GWLP_WNDPROC`) with
 //! [`hooked`], which answers these messages and hands every other message,
@@ -30,13 +38,19 @@ use std::collections::HashMap;
 
 use gpui::Window;
 use videorc_app_core::desktop::exit_guard::SESSION_END_BLOCK_REASON;
-use videorc_app_core::desktop::window_frames::{Edges, SizingEdge, aspect_sizing_edges};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use videorc_app_core::desktop::window_frames::{
+    Edges, FrameChrome, SizingEdge, aspect_sizing_edges, place_content_in_work_area,
+};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetWindowRect, SetWindowLongPtrW,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WM_SIZING, WNDPROC,
+    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetWindowRect, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+    WM_SIZING, WNDPROC,
 };
 
 use super::{hwnd, wide};
@@ -60,15 +74,34 @@ struct Hook {
     holds_session_end: bool,
 }
 
+/// What the main window's hook tells the app about a session end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// Windows asked while on air: the sign-out waits; put the question up.
+    Asked,
+    /// The person pressed Cancel on Windows' screen after the question went
+    /// up: withdraw it.
+    Cancelled,
+}
+
+/// Tells the app about a session end ([`hold_session_end`]).
+pub type SessionEndNotify = Box<dyn Fn(SessionEnd)>;
+
 thread_local! {
     /// The hooked windows on this UI thread, by `HWND`.
     static HOOKS: RefCell<HashMap<isize, Hook>> = RefCell::new(HashMap::new());
-    /// A livestream is on air (the main window's block reason is set).
+    /// A livestream is on air: a sign-out waits.
     static ON_AIR: Cell<bool> = const { Cell::new(false) };
+    /// The main window carries the block reason now. Kept apart from
+    /// [`ON_AIR`], so a refused `ShutdownBlockReasonCreate` is tried again
+    /// (at the next change and at Windows' query) and never blocks the wait.
+    static REASON_SET: Cell<bool> = const { Cell::new(false) };
+    /// The question went up for this session end (a cancel withdraws it).
+    static ASKED: Cell<bool> = const { Cell::new(false) };
     /// The main window, once it holds the session end.
     static SESSION_WINDOW: Cell<Option<isize>> = const { Cell::new(None) };
-    /// Puts the End livestream question up: sends to the app, never touches GPUI.
-    static ASK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    /// Tells the app: sends on a channel, never touches GPUI.
+    static NOTIFY: RefCell<Option<SessionEndNotify>> = const { RefCell::new(None) };
 }
 
 /// Hooks `window` (once) and lets `change` edit what the hook answers.
@@ -141,10 +174,18 @@ unsafe extern "system" fn hooked(
                 return answer;
             }
         }
+        // The session end was cancelled (Cancel on Windows' screen).
+        WM_ENDSESSION if hook.holds_session_end && wparam == 0 => {
+            if ASKED.replace(false) {
+                notify(SessionEnd::Cancelled);
+            }
+        }
         WM_NCDESTROY => {
             HOOKS.with(|hooks| hooks.borrow_mut().remove(&(window as isize)));
             if SESSION_WINDOW.get() == Some(window as isize) {
                 SESSION_WINDOW.set(None);
+                REASON_SET.set(false);
+                ASKED.set(false);
             }
             // SAFETY: puts GPUI's procedure back on its own window.
             unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, hook.previous) };
@@ -197,17 +238,26 @@ fn conform_sizing(window: HWND, edge: SizingEdge, rect: &mut RECT, lock: AspectL
 }
 
 /// `WM_QUERYENDSESSION` on the main window: `Some(0)` (wait) while on air,
-/// with the question asked; `None` lets GPUI's procedure answer (yes).
+/// with the reason set (tried again if it was refused before) and the
+/// question asked; `None` lets GPUI's procedure answer (yes).
 fn query_end_session() -> Option<LRESULT> {
     if !ON_AIR.get() {
         return None;
     }
-    ASK.with(|ask| {
-        if let Some(ask) = ask.borrow().as_ref() {
-            ask();
+    if let Err(error) = sync_reason() {
+        eprintln!("[videorc-app] the sign-out screen has no reason: {error}");
+    }
+    ASKED.set(true);
+    notify(SessionEnd::Asked);
+    Some(0)
+}
+
+fn notify(event: SessionEnd) {
+    NOTIFY.with(|notify| {
+        if let Some(notify) = notify.borrow().as_ref() {
+            notify(event);
         }
     });
-    Some(0)
 }
 
 /// Electron's `setAspectRatio` and `setMinimumSize` for the floating Preview
@@ -225,33 +275,44 @@ fn lock_aspect_hwnd(window: HWND, lock: Option<AspectLock>) -> OsResult<()> {
 }
 
 /// The main window holds a sign-out, shutdown or restart while on air
-/// ([`set_on_air`]); `ask` puts the End livestream question up. Call on the
-/// UI thread, once the main window is open.
-pub fn hold_session_end(window: &Window, ask: Box<dyn Fn()>) -> OsResult<()> {
-    hold_session_end_hwnd(hwnd(window)?, ask)
+/// ([`set_on_air`]); `notify` puts the End livestream question up and
+/// withdraws it ([`SessionEnd`]). Call on the UI thread, once the main
+/// window is open.
+pub fn hold_session_end(window: &Window, notify: SessionEndNotify) -> OsResult<()> {
+    hold_session_end_hwnd(hwnd(window)?, notify)
 }
 
-fn hold_session_end_hwnd(window: HWND, ask: Box<dyn Fn()>) -> OsResult<()> {
+fn hold_session_end_hwnd(window: HWND, notify: SessionEndNotify) -> OsResult<()> {
     with_hook(window, |hook| hook.holds_session_end = true)?;
-    ASK.with(|slot| *slot.borrow_mut() = Some(ask));
+    NOTIFY.with(|slot| *slot.borrow_mut() = Some(notify));
     SESSION_WINDOW.set(Some(window as isize));
+    REASON_SET.set(false);
     // A livestream already on air when the window opened.
-    if ON_AIR.get() {
-        set_block_reason(window, true)?;
-    }
-    Ok(())
+    sync_reason()
 }
 
-/// A livestream went on air or left it: the main window carries the block
-/// reason Windows shows, or no longer does. Call on the UI thread.
+/// A livestream went on air or left it: a sign-out waits or no longer does
+/// at once, and the main window carries the block reason Windows shows, or
+/// no longer does. A refused call is tried again at the next call and at
+/// Windows' query. Call on the UI thread.
 pub fn set_on_air(on_air: bool) -> OsResult<()> {
-    if ON_AIR.replace(on_air) == on_air {
+    ON_AIR.set(on_air);
+    sync_reason()
+}
+
+/// The main window's block reason follows [`ON_AIR`]; [`REASON_SET`] moves
+/// only once Windows took the change.
+fn sync_reason() -> OsResult<()> {
+    let Some(window) = SESSION_WINDOW.get() else {
+        return Ok(());
+    };
+    let wanted = ON_AIR.get();
+    if REASON_SET.get() == wanted {
         return Ok(());
     }
-    match SESSION_WINDOW.get() {
-        Some(window) => set_block_reason(window as HWND, on_air),
-        None => Ok(()),
-    }
+    set_block_reason(window as HWND, wanted)?;
+    REASON_SET.set(wanted);
+    Ok(())
 }
 
 fn set_block_reason(window: HWND, on_air: bool) -> OsResult<()> {
@@ -274,14 +335,129 @@ fn set_block_reason(window: HWND, on_air: bool) -> OsResult<()> {
     Ok(())
 }
 
+/// The window's DPI scale (1.0 at 96 DPI).
+fn scale_of(window: HWND) -> f64 {
+    // SAFETY: a live window; 0 only for an invalid one.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
+/// The window's outer edges and its frame, side by side, in device pixels.
+fn frame_of(window: HWND) -> OsResult<(Edges, FrameChrome)> {
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: a live window on this thread; the RECTs and POINT are ours.
+    let measured = unsafe {
+        GetWindowRect(window, &mut outer) != 0
+            && GetClientRect(window, &mut client) != 0
+            && ClientToScreen(window, &mut origin) != 0
+    };
+    if !measured {
+        return Err(format!(
+            "measuring the window's frame: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let chrome = FrameChrome {
+        left: origin.x - outer.left,
+        top: origin.y - outer.top,
+        right: outer.right - (origin.x + client.right),
+        bottom: outer.bottom - (origin.y + client.bottom),
+    };
+    Ok((
+        Edges {
+            left: outer.left,
+            top: outer.top,
+            right: outer.right,
+            bottom: outer.bottom,
+        },
+        chrome,
+    ))
+}
+
+/// The work area of the monitor the window is on (most of it), in device
+/// pixels: the display less the taskbar.
+fn work_area_of(window: HWND) -> OsResult<Edges> {
+    // SAFETY: a live window; NEAREST always names a monitor.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is ours, its size set as the call requires.
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err("the window is on no monitor".into());
+    }
+    let work = info.rcWork;
+    Ok(Edges {
+        left: work.left,
+        top: work.top,
+        right: work.right,
+        bottom: work.bottom,
+    })
+}
+
+/// `Platform::content_room` (gap L3): the most content height, in points,
+/// the window's monitor leaves: its work area less this window's frame.
+pub fn content_room(window: &Window) -> OsResult<f64> {
+    content_room_hwnd(hwnd(window)?)
+}
+
+fn content_room_hwnd(window: HWND) -> OsResult<f64> {
+    let (_, chrome) = frame_of(window)?;
+    let work = work_area_of(window)?;
+    Ok(f64::from(work.bottom - work.top - chrome.height()) / scale_of(window))
+}
+
+/// `Platform::content_resize` (gap L3): the content takes `size` points,
+/// the top-left corner kept, and the window moves back inside its monitor's
+/// work area when it would run off it (`place_content_in_work_area`). Run
+/// outside any GPUI update: Windows tells GPUI the new size at once.
+pub fn content_resize(window: &Window, size: (f64, f64)) -> OsResult<Box<dyn FnOnce()>> {
+    let window = hwnd(window)?;
+    Ok(Box::new(move || {
+        if let Err(error) = resize_content(window, size) {
+            eprintln!("[videorc-app] the Preview window didn't resize: {error}");
+        }
+    }))
+}
+
+fn resize_content(window: HWND, size: (f64, f64)) -> OsResult<()> {
+    let (outer, chrome) = frame_of(window)?;
+    let work = work_area_of(window)?;
+    let scale = scale_of(window);
+    let content = (
+        (size.0 * scale).round() as i32,
+        (size.1 * scale).round() as i32,
+    );
+    let placed = place_content_in_work_area(outer, chrome, content, work);
+    // SAFETY: a live window on this thread; no Z-order change, no activation.
+    let moved = unsafe {
+        SetWindowPos(
+            window,
+            std::ptr::null_mut(),
+            placed.left,
+            placed.top,
+            placed.right - placed.left,
+            placed.bottom - placed.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if moved == 0 {
+        return Err(format!("SetWindowPos: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
 
     use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, ENDSESSION_LOGOFF, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-        SetWindowPos, WMSZ_BOTTOM, WMSZ_RIGHT, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, ENDSESSION_LOGOFF, SWP_NOMOVE, SendMessageW, WMSZ_BOTTOM,
+        WMSZ_RIGHT, WS_OVERLAPPEDWINDOW,
     };
 
     use super::*;
@@ -353,33 +529,141 @@ mod tests {
         })
     }
 
+    /// Records what the hook tells the app.
+    type Events = Rc<RefCell<Vec<SessionEnd>>>;
+
+    fn recorder() -> (Events, SessionEndNotify) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        (events, Box::new(move |event| sink.borrow_mut().push(event)))
+    }
+
+    fn end_session(window: HWND, ending: bool) {
+        // SAFETY: this test's window, on its own thread.
+        unsafe {
+            SendMessageW(
+                window,
+                WM_ENDSESSION,
+                WPARAM::from(ending),
+                ENDSESSION_LOGOFF as LPARAM,
+            )
+        };
+    }
+
     /// Gap M8: on air, a sign-out waits, Windows has the reason to show and
-    /// the question goes up; off air, the window says yes as before.
+    /// the question goes up; Cancel on Windows' screen withdraws it once;
+    /// off air, the window says yes as before.
     #[test]
     fn a_sign_out_waits_while_on_air_with_the_reason_and_the_question() {
         let window = TestWindow::new();
-        let asked = Rc::new(Cell::new(0));
-        let counter = asked.clone();
-        hold_session_end_hwnd(window.0, Box::new(move || counter.set(counter.get() + 1)))
-            .expect("the main window holds the session end");
+        let (events, notify) = recorder();
+        hold_session_end_hwnd(window.0, notify).expect("the main window holds the session end");
 
         // Off air: Windows' answer (the system class says yes).
         assert_ne!(query(window.0), 0);
-        assert_eq!(asked.get(), 0);
+        assert!(events.borrow().is_empty());
         assert_eq!(block_reason(window.0), None);
+        // A cancelled session end that never asked withdraws nothing.
+        end_session(window.0, false);
+        assert!(events.borrow().is_empty());
 
         set_on_air(true).expect("the reason is set");
         assert_eq!(query(window.0), 0, "a sign-out waits");
-        assert_eq!(asked.get(), 1, "the End livestream question goes up");
+        assert_eq!(
+            *events.borrow(),
+            [SessionEnd::Asked],
+            "the question goes up"
+        );
         assert_eq!(
             block_reason(window.0).as_deref(),
             Some(SESSION_END_BLOCK_REASON)
         );
+        // Cancel on Windows' screen: the question the sign-out raised goes.
+        end_session(window.0, false);
+        end_session(window.0, false);
+        assert_eq!(
+            *events.borrow(),
+            [SessionEnd::Asked, SessionEnd::Cancelled],
+            "withdrawn once"
+        );
 
         set_on_air(false).expect("the reason is cleared");
         assert_ne!(query(window.0), 0, "off air again: a sign-out goes");
-        assert_eq!(asked.get(), 1);
+        assert_eq!(events.borrow().len(), 2);
         assert_eq!(block_reason(window.0), None);
+    }
+
+    /// Review I2: a reason Windows refused is tried again, and the sign-out
+    /// waits meanwhile. On air before the main window opened, the window
+    /// takes the reason when it holds the session end; a reason lost since
+    /// (standing in for a refused `ShutdownBlockReasonCreate`) comes back at
+    /// Windows' query.
+    #[test]
+    fn a_refused_reason_is_tried_again() {
+        set_on_air(true).expect("no window yet: nothing to set");
+        let window = TestWindow::new();
+        let (events, notify) = recorder();
+        hold_session_end_hwnd(window.0, notify).expect("the reason is set on hold");
+        assert_eq!(
+            block_reason(window.0).as_deref(),
+            Some(SESSION_END_BLOCK_REASON)
+        );
+        // The reason is gone while the app still means to be live.
+        // SAFETY: this test's window, on its own thread.
+        unsafe { ShutdownBlockReasonDestroy(window.0) };
+        REASON_SET.set(false);
+        assert_eq!(block_reason(window.0), None);
+        // A repeated on-air call retries rather than taking an early return.
+        set_on_air(true).expect("the reason is set again");
+        assert_eq!(
+            block_reason(window.0).as_deref(),
+            Some(SESSION_END_BLOCK_REASON)
+        );
+        // SAFETY: as above.
+        unsafe { ShutdownBlockReasonDestroy(window.0) };
+        REASON_SET.set(false);
+        // Windows' query sets it too, and the sign-out waits regardless.
+        assert_eq!(query(window.0), 0);
+        assert_eq!(
+            block_reason(window.0).as_deref(),
+            Some(SESSION_END_BLOCK_REASON)
+        );
+        assert_eq!(*events.borrow(), [SessionEnd::Asked]);
+        set_on_air(false).expect("cleared");
+    }
+
+    /// Gap L3, review I1: a resize that would run off the bottom of the
+    /// monitor's work area moves the window up; the whole window, title bar
+    /// to bottom edge, stays inside the work area.
+    #[test]
+    fn a_resize_keeps_the_window_inside_the_work_area() {
+        let window = TestWindow::new();
+        let work = work_area_of(window.0).expect("a monitor");
+        let (_, chrome) = frame_of(window.0).expect("a frame");
+        let scale = scale_of(window.0);
+        // Low on the screen, then content as tall as the room allows.
+        // SAFETY: this test's window.
+        unsafe {
+            SetWindowPos(
+                window.0,
+                std::ptr::null_mut(),
+                work.left + 50,
+                work.bottom - 200,
+                400,
+                300,
+                SWP_NOZORDER,
+            )
+        };
+        let room = content_room_hwnd(window.0).expect("the room");
+        assert_eq!(
+            room,
+            f64::from(work.bottom - work.top - chrome.height()) / scale
+        );
+        resize_content(window.0, (room * 9.0 / 16.0, room)).expect("resized");
+        let (outer, _) = frame_of(window.0).expect("a frame");
+        assert!(outer.top >= work.top, "{outer:?} in {work:?}");
+        assert!(outer.bottom <= work.bottom, "{outer:?} in {work:?}");
+        assert_eq!(outer.left, work.left + 50, "only moved up");
     }
 
     /// Gap L3: a drag-resize of a locked window keeps its content at the

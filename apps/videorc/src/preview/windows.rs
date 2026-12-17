@@ -527,7 +527,8 @@ impl Preview {
     #[cfg(not(target_os = "linux"))]
     fn conform_floating_windows(&self, cx: &mut Context<Self>) {
         use videorc_app_core::desktop::window_frames::{
-            aspect_min_content, conform_content_to_aspect, preview_min_content_size,
+            aspect_min_content, conform_content_to_aspect, fit_min_content_to_room,
+            preview_min_content_size,
         };
         let Some(handle) = self.cpu_native().and_then(|native| native.floating) else {
             return;
@@ -548,7 +549,13 @@ impl Preview {
             ),
         );
         let platform = crate::platform::current();
-        let planned = handle.update(cx, |_, window, cx| {
+        let planned = handle.update(cx, |_, window, _| {
+            // The most content height the monitor leaves: its work area less
+            // this window's real frame (GPUI's bounds are the client area).
+            let room = platform.content_room(window);
+            // A minimum taller than the room (9:16 on a small screen at
+            // 125 %) would push the window off it: it fits the room instead.
+            let min = fit_min_content_to_room(min, ratio, *room.as_ref().unwrap_or(&0.0));
             let locked =
                 platform.lock_content_aspect(window, (f64::from(width), f64::from(height)), min);
             let viewport = window.viewport_size();
@@ -556,24 +563,14 @@ impl Preview {
                 f64::from(f32::from(viewport.width)),
                 f64::from(f32::from(viewport.height)),
             );
-            // The most content height the display leaves: its work area
-            // less this window's title bar.
-            let title_bar =
-                (f64::from(f32::from(window.bounds().size.height)) - content.1).max(0.0);
-            let room = window
-                .display(cx)
-                .map(|display| {
-                    f64::from(f32::from(display.visible_bounds().size.height)) - title_bar
-                })
-                .unwrap_or(0.0);
-            let conformed = conform_content_to_aspect(content, ratio, 0.0, room);
-            if let Some((new_width, new_height)) = conformed {
-                // GPUI sizes the content (`SetWindowPos` with the frame added).
-                window.resize(size(px(new_width as f32), px(new_height as f32)));
-            }
-            (locked, content, conformed)
+            let resize = room.and_then(|room| {
+                conform_content_to_aspect(content, ratio, 0.0, room)
+                    .map(|size| platform.content_resize(window, size).map(|run| (size, run)))
+                    .transpose()
+            });
+            (locked, content, resize)
         });
-        let Ok((locked, content, conformed)) = planned else {
+        let Ok((locked, content, resize)) = planned else {
             return;
         };
         if let Err(error) = locked {
@@ -582,15 +579,28 @@ impl Preview {
                 &format!("[preview] the Preview window's aspect lock didn't apply: {error}"),
             );
         }
-        if let Some(size) = conformed {
-            self.logger.log(
-                Level::Info,
-                &format!(
-                    "[preview] the Preview window takes the output's {width}x{height}: \
-                     {:.0}x{:.0} -> {:.0}x{:.0}",
-                    content.0, content.1, size.0, size.1
-                ),
-            );
+        match resize {
+            Ok(Some((size, run))) => {
+                self.logger.log(
+                    Level::Info,
+                    &format!(
+                        "[preview] the Preview window takes the output's {width}x{height}: \
+                         {:.0}x{:.0} -> {:.0}x{:.0}",
+                        content.0, content.1, size.0, size.1
+                    ),
+                );
+                // Outside this update: Windows tells GPUI the new size at
+                // once, which GPUI can't take while it is borrowed. The
+                // window moves back inside its work area if it would run off.
+                cx.foreground_executor()
+                    .spawn(async move { run() })
+                    .detach();
+            }
+            Ok(None) => {}
+            Err(error) => self.logger.log(
+                Level::Warn,
+                &format!("[preview] the Preview window can't take the output's aspect: {error}"),
+            ),
         }
     }
 

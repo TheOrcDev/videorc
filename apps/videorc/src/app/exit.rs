@@ -56,6 +56,11 @@ pub struct ExitGuard {
     #[cfg(target_os = "windows")]
     on_air: Arc<tokio::sync::watch::Sender<bool>>,
     answerer: Option<Answerer>,
+    /// Windows: takes back the question a sign-out raised when the person
+    /// pressed Cancel on Windows' screen (`main.rs`: the Studio's stop
+    /// request, withdrawn only while it is still that exit's).
+    #[cfg(target_os = "windows")]
+    withdrawer: Option<Answerer>,
     main_window: Option<AnyWindowHandle>,
 }
 
@@ -102,6 +107,8 @@ impl ExitGuard {
             #[cfg(target_os = "windows")]
             on_air,
             answerer: None,
+            #[cfg(target_os = "windows")]
+            withdrawer: None,
             main_window: None,
         });
         // The Dock's Quit, a logout and a restart ask the same question.
@@ -151,24 +158,30 @@ impl ExitGuard {
     /// shutdown or restart with the reason Windows shows, and the End
     /// livestream question goes up behind Windows' screen, as a quit's does.
     /// Windows asks inside its own message, so the hook only sends; the
-    /// question goes up on the app's next turn.
+    /// question goes up on the app's next turn. Cancel on Windows' screen
+    /// takes that question back, so a later "End livestream and quit" never
+    /// quits after a sign-out the person called off.
     #[cfg(target_os = "windows")]
     fn hold_session_end(window: &Window, cx: &mut App) {
-        use crate::platform::windows::window_hooks;
-        let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel::<()>();
+        use crate::platform::windows::window_hooks::{self, SessionEnd};
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<SessionEnd>();
         let held = window_hooks::hold_session_end(
             window,
-            Box::new(move || {
-                let _ = asks.send(());
+            Box::new(move |event| {
+                let _ = events.send(event);
             }),
         );
         if let Err(error) = held {
             eprintln!("[videorc-app] a sign-out while live can't ask first: {error}");
-            return;
         }
         cx.spawn(async move |cx| {
-            while asked.recv().await.is_some() {
-                cx.update(|cx| Self::may_exit(AppExitKind::Quit, cx));
+            while let Some(event) = received.recv().await {
+                cx.update(|cx| match event {
+                    SessionEnd::Asked => {
+                        Self::may_exit(AppExitKind::Quit, cx);
+                    }
+                    SessionEnd::Cancelled => Self::withdraw_question(AppExitKind::Quit, cx),
+                });
             }
         })
         .detach();
@@ -290,6 +303,25 @@ impl ExitGuard {
             }
             #[cfg(target_os = "windows")]
             publish_on_air(&this.on_air, &guard);
+        }
+    }
+
+    /// Windows: what takes back the question a cancelled sign-out raised.
+    #[cfg(target_os = "windows")]
+    pub fn set_withdrawer(withdrawer: Answerer, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().withdrawer = Some(withdrawer);
+        }
+    }
+
+    /// Windows: the sign-out that asked was cancelled; its question goes.
+    #[cfg(target_os = "windows")]
+    fn withdraw_question(kind: AppExitKind, cx: &mut App) {
+        let withdrawer = cx
+            .try_global::<Self>()
+            .and_then(|this| this.withdrawer.clone());
+        if let Some(withdrawer) = withdrawer {
+            withdrawer(kind, cx);
         }
     }
 

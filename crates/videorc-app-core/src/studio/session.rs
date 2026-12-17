@@ -1122,6 +1122,20 @@ impl SessionState {
         self.stop_confirmation = None;
     }
 
+    /// Withdraws the question only while it is still the one `origin`
+    /// asked (Windows' cancelled sign-out withdraws its quit question, gap
+    /// M8, never a question the person asked since). True when it went.
+    pub fn cancel_stop_from(&mut self, origin: StopOrigin) -> bool {
+        let asked = self
+            .stop_confirmation
+            .as_ref()
+            .is_some_and(|question| question.origin == origin);
+        if asked {
+            self.stop_confirmation = None;
+        }
+        asked
+    }
+
     /// `stopSession` begins: true when a stop may run (one at a time).
     pub fn begin_stop(&mut self) -> bool {
         if self.stop_pending {
@@ -1667,6 +1681,22 @@ mod tests {
         assert_eq!(session.stop_confirmation(), Some(&confirmation));
         session.cancel_stop();
         assert_eq!(session.stop_confirmation(), None);
+
+        // A withdrawal by origin takes only that origin's question.
+        session.request_stop(StopOrigin::Button, Vec::new(), now);
+        assert!(!session.cancel_stop_from(StopOrigin::Quit));
+        assert!(
+            session.stop_confirmation().is_some(),
+            "the person's own question stays"
+        );
+        session.cancel_stop();
+        session.request_stop(StopOrigin::Quit, Vec::new(), now);
+        assert!(session.cancel_stop_from(StopOrigin::Quit));
+        assert_eq!(session.stop_confirmation(), None);
+        assert!(
+            !session.cancel_stop_from(StopOrigin::Quit),
+            "nothing left to withdraw"
+        );
 
         let request = session.request_stop(StopOrigin::Quit, Vec::new(), now);
         assert!(matches!(request, StopRequest::Confirm(_)));

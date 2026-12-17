@@ -606,6 +606,18 @@ impl Platform for WindowsOs {
         window_hooks::lock_aspect(window, aspect, min)
     }
 
+    /// The monitor's work area less the window's real frame (gap L3,
+    /// [`window_hooks::content_room`]).
+    fn content_room(&self, window: &Window) -> OsResult<f64> {
+        window_hooks::content_room(window)
+    }
+
+    /// The content resized, the window kept inside its monitor's work area
+    /// (gap L3, [`window_hooks::content_resize`]).
+    fn content_resize(&self, window: &Window, size: (f64, f64)) -> OsResult<Box<dyn FnOnce()>> {
+        window_hooks::content_resize(window, size)
+    }
+
     fn window_shown(&self, window: &Window) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
         hwnd(window).is_ok_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 })

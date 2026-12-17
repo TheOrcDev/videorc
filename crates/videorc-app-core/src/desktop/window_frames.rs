@@ -406,6 +406,63 @@ pub fn aspect_sizing_edges(
     edges
 }
 
+/// The frame around a window's content in device pixels, side by side:
+/// Windows' outer `RECT` (`GetWindowRect`) less its client area on screen
+/// (the title bar on top, the borders elsewhere).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameChrome {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl FrameChrome {
+    pub fn width(self) -> i32 {
+        self.left + self.right
+    }
+
+    pub fn height(self) -> i32 {
+        self.top + self.bottom
+    }
+}
+
+/// Windows' `content_resize` (gap L3), as macOS's: the window's new outer
+/// edges for `content` (device pixels) with its top-left corner kept, then
+/// moved back up or left as far as it takes to stay inside `work` (its
+/// monitor's work area). Content larger than the work area leaves is
+/// clamped to it, so the whole window, title bar to bottom edge, is always
+/// on the screen.
+pub fn place_content_in_work_area(
+    outer: Edges,
+    chrome: FrameChrome,
+    content: (i32, i32),
+    work: Edges,
+) -> Edges {
+    let width = (content.0.min(work.right - work.left - chrome.width())).max(1) + chrome.width();
+    let height = (content.1.min(work.bottom - work.top - chrome.height())).max(1) + chrome.height();
+    let left = outer.left.min(work.right - width).max(work.left);
+    let top = outer.top.min(work.bottom - height).max(work.top);
+    Edges {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// The aspect lock's least content, no taller than `room` (the content
+/// height the work area leaves): a 9:16 lock's 569 pt minimum doesn't fit
+/// a 1366x768 screen at 125 %, and a minimum that doesn't fit would push
+/// the window off it (gap L3). `room` of 0 (unknown) keeps `min`.
+pub fn fit_min_content_to_room(min: (f64, f64), ratio: f64, room: f64) -> (f64, f64) {
+    if room.is_nan() || room <= 0.0 || min.1 <= room || !ratio.is_finite() || ratio <= 0.0 {
+        return min;
+    }
+    let height = room.floor();
+    ((height * ratio).floor(), height)
+}
+
 // --- the saved preferences ---
 
 /// The Preview window's file (`previewWindowPrefsPath`).
@@ -849,6 +906,127 @@ mod tests {
             aspect_sizing_edges(SizingEdge::Right, free, chrome, f64::NAN, min),
             free
         );
+    }
+
+    /// Gap L3, the review's case: a 1920x1080 display at 100 % with a 48 px
+    /// taskbar, the Preview's 640x360 content at y=300, then a 9:16 preset.
+    /// The window takes the work area's height and moves up so its bottom
+    /// edge stays on the screen, never under the taskbar.
+    #[test]
+    fn a_portrait_preset_keeps_a_low_preview_window_on_the_screen() {
+        let work = Edges {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // Windows 11's frame at 100 %: 8 px borders (mostly invisible) and
+        // a 31 px title bar.
+        let chrome = FrameChrome {
+            left: 8,
+            top: 31,
+            right: 8,
+            bottom: 8,
+        };
+        let outer = Edges {
+            left: 100 - 8,
+            top: 300 - 31,
+            right: 100 + 640 + 8,
+            bottom: 300 + 360 + 8,
+        };
+        let room = f64::from(work.bottom - work.top - chrome.height());
+        let content = conform_content_to_aspect((640.0, 360.0), 9.0 / 16.0, 0.0, room)
+            .expect("a portrait preset resizes");
+        assert_eq!(content, (559.0, 993.0));
+        let placed =
+            place_content_in_work_area(outer, chrome, (content.0 as i32, content.1 as i32), work);
+        assert_eq!(
+            placed,
+            Edges {
+                left: 92,
+                top: 0,
+                right: 92 + 559 + 16,
+                bottom: 1032,
+            }
+        );
+        // Back to 16:9 at the top: the top-left stays where it is.
+        let landscape = conform_content_to_aspect((559.0, 993.0), 16.0 / 9.0, 0.0, room).unwrap();
+        let back = place_content_in_work_area(
+            placed,
+            chrome,
+            (landscape.0 as i32, landscape.1 as i32),
+            work,
+        );
+        assert_eq!((back.left, back.top), (92, 0));
+        // A window near the right edge moves left to stay on the screen.
+        let right = place_content_in_work_area(
+            Edges {
+                left: 1700,
+                top: 100,
+                right: 2000,
+                bottom: 400,
+            },
+            chrome,
+            (640, 360),
+            work,
+        );
+        assert_eq!((right.right, right.left), (1920, 1920 - 656));
+        // Content larger than the work area is clamped to it.
+        let huge = place_content_in_work_area(outer, chrome, (4000, 4000), work);
+        assert_eq!(huge, work);
+    }
+
+    /// Gap L3, the review's small screen: 1366x768 at 125 % with a 48 pt
+    /// taskbar leaves 566 pt of work area; less the frame, 527 pt of
+    /// content. A 9:16 lock's 569 pt minimum is clamped to that, so the
+    /// whole window fits.
+    #[test]
+    fn a_portrait_minimum_fits_a_small_screen_at_125_percent() {
+        let scale = 1.25;
+        let work = Edges {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768 - 60,
+        };
+        let chrome = FrameChrome {
+            left: 10,
+            top: 39,
+            right: 10,
+            bottom: 10,
+        };
+        let room = f64::from(work.bottom - work.top - chrome.height()) / scale;
+        assert_eq!(room, 527.2);
+        let ratio = 9.0 / 16.0;
+        let min = aspect_min_content(ratio, (320.0, 208.0));
+        assert_eq!(min, (320.0, 569.0));
+        let fitted = fit_min_content_to_room(min, ratio, room);
+        assert_eq!(fitted, (296.0, 527.0));
+        // The conformed window fits the work area whole.
+        let content = conform_content_to_aspect((512.0, 288.0), ratio, 0.0, room).unwrap();
+        let device = (
+            (content.0 * scale).round() as i32,
+            (content.1 * scale).round() as i32,
+        );
+        let placed = place_content_in_work_area(
+            Edges {
+                left: 200,
+                top: 300,
+                right: 200 + 640 + 20,
+                bottom: 300 + 360 + 49,
+            },
+            chrome,
+            device,
+            work,
+        );
+        assert!(
+            placed.top >= work.top && placed.bottom <= work.bottom,
+            "{placed:?}"
+        );
+        assert_eq!(placed.bottom - placed.top - chrome.height(), device.1);
+        // A minimum that fits, or an unknown room, stands.
+        assert_eq!(fit_min_content_to_room(min, ratio, 900.0), min);
+        assert_eq!(fit_min_content_to_room(min, ratio, 0.0), min);
     }
 
     #[test]
