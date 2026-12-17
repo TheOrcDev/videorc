@@ -135,7 +135,7 @@ impl Player {
         self.native = Some(Native {
             element: Some(element),
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            image: cx.new(|_| PreviewImage::rounded(videorc_kit::tokens::radius::ROW)),
+            image: cx.new(|cx| PreviewImage::new(videorc_kit::tokens::radius::ROW, cx)),
             before_frame: 0,
             last_status: None,
         });

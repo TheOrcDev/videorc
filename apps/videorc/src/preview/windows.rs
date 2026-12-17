@@ -50,6 +50,8 @@ use videorc_preview::lifecycle::WindowMode;
 #[cfg(not(target_os = "linux"))]
 use videorc_protocol::PreviewSurfaceSource;
 
+use crate::screens::chat_media::release_render_image;
+
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
 use super::{Preview, words_card};
 #[cfg(not(target_os = "linux"))]
@@ -274,7 +276,7 @@ pub(super) fn cpu_half(
         gate,
         rx: mut wake_rx,
     } = wakes;
-    let image = cx.new(|_| PreviewImage::default());
+    let image = cx.new(|cx| PreviewImage::new(0.0, cx));
     // The watchdog's requests for the UI thread (including status phase
     // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
     cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
@@ -610,7 +612,12 @@ impl Preview {
 /// frame. Drawn over the slot's words, on the video ground, so the words
 /// show only while no frame does (as Linux's child above them). The
 /// Library's player draws its recording with it on Windows (gap B5).
-#[derive(Default)]
+///
+/// Every frame it lets go leaves GPUI's sprite atlas through
+/// [`release_render_image`] (deferred, so the window being updated is not
+/// skipped), and the entity's release lets its last frame go the same way:
+/// a closed or dropped player keeps no frame (#3160's VM soak: about 6 MB
+/// per open before).
 pub(crate) struct PreviewImage {
     image: Option<Arc<RenderImage>>,
     /// The slot's corner radius (the player's slot is rounded; the
@@ -619,9 +626,14 @@ pub(crate) struct PreviewImage {
 }
 
 impl PreviewImage {
-    /// An image layer for a slot with rounded corners.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    pub(crate) fn rounded(radius: f32) -> Self {
+    /// An image layer for a slot with corners of `radius` (0: square).
+    pub(crate) fn new(radius: f32, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some(image) = this.image.take() {
+                release_render_image(image, cx);
+            }
+        })
+        .detach();
         Self {
             image: None,
             radius,
@@ -631,7 +643,7 @@ impl PreviewImage {
     /// Swaps the image in; the one it replaces leaves every window's atlas.
     pub(crate) fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         if let Some(before) = std::mem::replace(&mut self.image, next) {
-            cx.drop_image(before, None);
+            release_render_image(before, cx);
         }
         cx.notify();
     }
@@ -834,6 +846,79 @@ mod tests {
         // The UI clears before it takes: the next frame wakes it again.
         gate.clear();
         assert!(gate.arm());
+    }
+
+    /// A window holding the image layer, as the player's slot does.
+    struct Host(Option<Entity<PreviewImage>>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size(px(64.0)).children(self.0.clone())
+        }
+    }
+
+    fn frame(seed: u8) -> Arc<RenderImage> {
+        render_image(ImageFrame {
+            frame_id: u64::from(seed),
+            width: 4,
+            height: 2,
+            pixels: vec![seed; 4 * 2 * 4],
+        })
+        .unwrap()
+    }
+
+    /// #3160's VM soak: each open of the player kept its last frame (about
+    /// 6 MB). Frames swapped, cleared and held at the layer's drop, all from
+    /// inside the window's update as the player's close runs, leave the
+    /// atlas.
+    #[gpui::test]
+    fn a_closed_or_dropped_image_layer_keeps_no_frame_in_the_atlas(cx: &mut gpui::TestAppContext) {
+        let (host, window) =
+            cx.add_window_view(|_, cx| Host(Some(cx.new(|cx| PreviewImage::new(4.0, cx)))));
+        let layer = window.update(|_, cx| host.read(cx).0.clone().unwrap());
+        let show = |frame: Option<Arc<RenderImage>>, window: &mut gpui::VisualTestContext| {
+            window.update(|_, cx| layer.update(cx, |layer, cx| layer.show(frame, cx)));
+            window.run_until_parked();
+        };
+        let mut shown = Vec::new();
+        for cycle in 0..5_u8 {
+            for step in 0..3_u8 {
+                let next = frame(cycle * 3 + step + 1);
+                show(Some(next.clone()), window);
+                assert!(window.update(|window, _| window.has_image_atlas_entry(&next)));
+                shown.push(next);
+            }
+            // Close: the held frame goes.
+            show(None, window);
+        }
+        let kept = |window: &mut gpui::VisualTestContext, frames: &[Arc<RenderImage>]| {
+            window.update(|window, _| {
+                frames
+                    .iter()
+                    .filter(|frame| window.has_image_atlas_entry(frame))
+                    .count()
+            })
+        };
+        assert_eq!(
+            kept(window, &shown),
+            0,
+            "frames kept after 5 open/close cycles"
+        );
+        // Dropped while it still holds a frame (a player released open).
+        let last = frame(200);
+        show(Some(last.clone()), window);
+        assert_eq!(kept(window, std::slice::from_ref(&last)), 1);
+        host.update(window, |host, cx| {
+            host.0 = None;
+            cx.notify();
+        });
+        drop(layer);
+        window.run_until_parked();
+        assert_eq!(
+            kept(window, std::slice::from_ref(&last)),
+            0,
+            "the dropped layer's frame"
+        );
     }
 
     #[test]
