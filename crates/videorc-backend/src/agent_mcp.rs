@@ -1543,9 +1543,14 @@ mod tests {
         .json()
         .await
         .unwrap();
+        // Plan 266 R5: this agent was made as plan 209 made agents, so it
+        // lists exactly plan 209's tools.
         assert_eq!(
             answer["result"]["tools"],
-            serde_json::Value::Array(crate::agent_tools::catalog().mcp_tools())
+            serde_json::Value::Array(
+                crate::agent_tools::catalog()
+                    .mcp_tools_for(&crate::agent_tools::AgentGrant::plan_209(), None)
+            )
         );
         let raw = answer.to_string();
         assert!(
