@@ -119,6 +119,12 @@ impl AgentToolSetsDialog {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(false, window, cx);
+    }
+
+    /// `widen`: the plan 209 note's "Give it the newer tools" (R5: only this
+    /// widens a pre-266 agent; a Save with the same sets keeps its grant).
+    fn send(&mut self, widen: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
@@ -129,12 +135,16 @@ impl AgentToolSetsDialog {
         }
         self.pending = true;
         self.error = None;
-        let params = update_params(
-            &self.agent_id,
-            &self.sets,
-            &self.opened_sets,
-            self.ask_first,
-        );
+        let params = if widen {
+            agents::widen_params(&self.agent_id, &self.sets, self.ask_first)
+        } else {
+            update_params(
+                &self.agent_id,
+                &self.sets,
+                &self.opened_sets,
+                self.ask_first,
+            )
+        };
         let backend = self.studio.backend().clone();
         let epoch = self.epoch;
         let job = self.runtime.spawn(async move {
@@ -201,7 +211,16 @@ impl Render for AgentToolSetsDialog {
             body = body.child(
                 Alert::new("agent-tool-sets-plan-209")
                     .variant(AlertVariant::Default)
-                    .title(agents::copy::PLAN_209_NOTE),
+                    .title(agents::copy::PLAN_209_NOTE)
+                    .action(
+                        Button::new("agent-tool-sets-widen")
+                            .label(agents::copy::GIVE_NEWER_TOOLS)
+                            .variant(ButtonVariant::Outline)
+                            .disabled(self.pending || self.sets.is_empty())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.send(true, window, cx)),
+                            ),
+                    ),
             );
         }
         body = body.child(tool_set_rows(

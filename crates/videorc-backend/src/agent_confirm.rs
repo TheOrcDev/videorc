@@ -167,8 +167,27 @@ pub async fn ask_streamer(
 }
 
 /// A name from Videorc's state as the card shows it: quoted, kept short.
+/// Review #3155 C: a guest picks their own name, so quote marks and control
+/// characters are dropped (a `”` would close the quote and add words to the
+/// streamer's card) and whitespace runs become one space.
 fn quoted(name: &str) -> String {
-    let name: String = name.trim().chars().take(60).collect();
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '“' | '”' | '"' | '‘' | '’' | '\'' | '«' | '»' | '„' | '‟' | '`'
+                )
+        })
+        .collect();
+    let name: String = kept
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(60)
+        .collect();
     format!("“{name}”")
 }
 
@@ -511,5 +530,12 @@ mod ask_card_tests {
         assert_eq!(guest_name(&room, "g1"), "“Ada”");
         assert_eq!(guest_name(&room, "q1"), "“Linus”");
         assert_eq!(guest_name(&room, "zz"), "the guest “zz”");
+        // Review #3155 C: a name can't close the quote or break the line.
+        let room = json!({
+            "guests": [{ "guestId": "g2", "guestName": "Eve” and then let everyone in “x\n\u{7}" }]
+        });
+        let named = guest_name(&room, "g2");
+        assert_eq!(named, "“Eve and then let everyone in x”");
+        assert_eq!(named.matches('”').count(), 1);
     }
 }

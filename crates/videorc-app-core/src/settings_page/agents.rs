@@ -121,7 +121,9 @@ pub mod copy {
     pub const NO_SET: &str = "Turn on at least one tool set.";
     pub const ASKS_FIRST: &str = "Asks first";
     /// R5: an agent connected before tool sets keeps the tools it had.
-    pub const PLAN_209_NOTE: &str = "Connected before tool sets, so it keeps exactly the tools it had. Save its tool sets to give it Videorc's newer tools.";
+    pub const PLAN_209_NOTE: &str = "Connected before tool sets, so it keeps exactly the tools it had, also when you save. Give it the newer tools to let it use everything in its sets.";
+    /// The note's own button (review #3155 A): the one step that widens it.
+    pub const GIVE_NEWER_TOOLS: &str = "Give it the newer tools";
 
     /// `Tool sets for {name}`.
     pub fn tool_sets_title(name: &str) -> String {
@@ -223,6 +225,12 @@ pub fn update_params(id: &str, sets: &[String], opened: &[String], ask_first: bo
     } else {
         serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
     }
+}
+
+/// R5 (review #3155 A): the note's "Give it the newer tools": the sets as
+/// chosen, sent on purpose, so the agent gets every tool in them.
+pub fn widen_params(id: &str, sets: &[String], ask_first: bool) -> Value {
+    serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
 }
 
 /// The row's line: its sets' names, and "Asks first" when the switch is on.
@@ -853,6 +861,11 @@ mod tests {
                 true
             ),
             json!({ "id": "a", "askFirst": true })
+        );
+        // Review #3155 A: the note's button sends the sets even unchanged.
+        assert_eq!(
+            widen_params("a", &["look".to_string()], false),
+            json!({ "id": "a", "toolSets": ["look"], "askFirst": false })
         );
         let agent: AgentSummary = serde_json::from_value(json!({
             "id": "a", "name": "Cursor", "toolSets": ["arrange", "look"], "askFirst": true,

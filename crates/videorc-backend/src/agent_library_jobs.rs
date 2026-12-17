@@ -317,19 +317,45 @@ fn import_folder(state: &AppState) -> ImportFolder {
 /// D11: a sentence for an agent with no path in it (ffprobe's stderr and
 /// "Could not create {dir}" name folders and files on this computer).
 fn without_paths(sentence: &str) -> String {
-    let words: Vec<&str> = sentence
-        .split_whitespace()
-        .map(|word| {
-            let bare = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ':'));
-            // Any slash: a path with spaces leaves its later parts as words.
-            if bare.contains('/') || bare.starts_with('~') || bare.contains(":\\") {
-                "[path]"
-            } else {
-                word
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        if !is_path_piece(words[index]) {
+            out.push(words[index].to_string());
+            index += 1;
+            continue;
+        }
+        // A path with spaces: its later pieces run on while one of the next
+        // words still holds a separator (`My Videos\take.mp4`).
+        let mut last = index;
+        let mut look = index + 1;
+        while look < words.len() && look <= last + PATH_GAP_WORDS {
+            if is_path_piece(words[look]) {
+                last = look;
             }
-        })
-        .collect();
-    words.join(" ")
+            look += 1;
+        }
+        let tail: Vec<char> = words[last]
+            .chars()
+            .rev()
+            .take_while(|c| matches!(c, ':' | ',' | ')' | '"' | '\'' | '.'))
+            .collect();
+        let tail: String = tail.into_iter().rev().collect();
+        out.push(format!("[path]{tail}"));
+        index = last + 1;
+    }
+    out.join(" ")
+}
+
+/// How many plain words a path may hold between two separators.
+const PATH_GAP_WORDS: usize = 2;
+
+/// A word that is (part of) a path: a slash or a backslash in it (Unix,
+/// Windows, UNC), or a home-relative start.
+fn is_path_piece(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ':'));
+    bare.contains('/') || bare.contains('\\') || bare.starts_with('~')
 }
 
 /// `import_recording`: a video file on this computer into the Library, in
@@ -515,6 +541,13 @@ mod tests {
             without_paths("The file looks fine."),
             "The file looks fine."
         );
+        // Review #3155 B: a Windows path with spaces goes whole.
+        assert_eq!(
+            without_paths("Could not open C:\\Users\\me\\My Videos\\take.mp4: Invalid data found"),
+            "Could not open [path]: Invalid data found"
+        );
+        let said = without_paths("\\\\nas\\Shared Clips\\a.mp4 is busy");
+        assert_eq!(said, "[path] is busy");
     }
 
     /// Review #3155 (13): a chosen folder that's gone refuses, as
