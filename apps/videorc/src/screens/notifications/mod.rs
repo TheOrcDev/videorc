@@ -147,7 +147,7 @@ impl Hub {
     /// detail, tone and state; nothing else of the store.
     pub fn agent_list(&self) -> serde_json::Value {
         let mut entries: Vec<&Entry> = self.store.snapshot().iter().collect();
-        entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
         serde_json::Value::Array(
             entries
                 .into_iter()
