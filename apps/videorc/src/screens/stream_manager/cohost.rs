@@ -29,7 +29,7 @@ use videorc_app_core::stream_manager::buddy::{
     RowCommand, RowKey, SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs,
     comment_marks, draft_for_question, enable_patch, grouped_delta_flash, move_selection,
     pane_mode, pane_rows, resolve_selection, row_command, say_text, sidekick_toasts,
-    with_buddy_on_stream, words as pane_words,
+    state_for_sensitivity, with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
@@ -408,7 +408,7 @@ impl SidekickPane {
             self.cohost.last_question_messages = question_ids.clone();
             cx.emit(SidekickEvent::QuestionMessages(question_ids));
         }
-        let flag_marks = flag_marks(&self.state);
+        let flag_marks = flag_marks(&self.listed());
         if self.cohost.last_flag_marks != flag_marks {
             self.cohost.last_flag_marks = flag_marks.clone();
             cx.emit(SidekickEvent::FlagMarks(flag_marks));
@@ -505,6 +505,13 @@ impl SidekickPane {
         }
     }
 
+    /// The state the pane lists and the chat rows mark: the flags the
+    /// Sensitivity setting shows (`cohostStateForSensitivity`).
+    pub(super) fn listed(&self) -> CohostState {
+        let sensitivity = self.studio.read_ui_settings(families::cohost_sensitivity);
+        state_for_sensitivity(&self.state, sensitivity.as_str())
+    }
+
     /// The worn pack's reactions; `None` while an Alive pack is unread.
     pub(super) fn pack_reactions(&self) -> Option<Vec<String>> {
         let persona = self.settings.persona.as_ref()?;
@@ -591,13 +598,13 @@ impl SidekickPane {
     }
 
     pub(super) fn move_row(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let rows = pane_rows(&self.state);
+        let rows = pane_rows(&self.listed());
         self.cohost.selected = move_selection(&rows, self.cohost.selected.as_deref(), delta);
         cx.notify();
     }
 
     pub(super) fn row_key(&mut self, key: RowKey, cx: &mut Context<Self>) {
-        let rows = pane_rows(&self.state);
+        let rows = pane_rows(&self.listed());
         if let Some(command) = row_command(&rows, self.cohost.selected.as_deref(), key) {
             self.run_row(command, cx);
         }
@@ -605,7 +612,7 @@ impl SidekickPane {
 
     /// P1268: Remove from chat on the selected flag (Shift+Backspace).
     pub(super) fn remove_flagged(&mut self, cx: &mut Context<Self>) {
-        let rows = pane_rows(&self.state);
+        let rows = pane_rows(&self.listed());
         let Some(active) = resolve_selection(&rows, self.cohost.selected.as_deref()) else {
             return;
         };

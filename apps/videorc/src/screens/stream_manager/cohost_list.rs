@@ -513,7 +513,8 @@ impl SidekickPane {
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = pane_rows(&self.state);
+        let listed = self.listed();
+        let rows = pane_rows(&listed);
         let active = resolve_selection(&rows, self.cohost.selected.as_deref());
         let focused = self.cohost.list_focus.is_focused(window);
         let spotlight =
@@ -571,7 +572,7 @@ impl SidekickPane {
                 };
                 list = list.child(self.question_row(&question, facts, now, t, cx));
             }
-            for flag in sorted_flags(&self.state.flags) {
+            for flag in sorted_flags(&listed.flags) {
                 let key = flag_row_key(&flag.message_id);
                 let selected = active.as_deref() == Some(key.as_str());
                 list = list.child(self.flag_row(&flag, key, selected, now, t, cx));
@@ -771,7 +772,7 @@ impl SidekickPane {
 
     /// The selected row's actions with their keys (`cohost-actions`).
     fn action_bar(&self, pending: bool, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows = pane_rows(&self.state);
+        let rows = pane_rows(&self.listed());
         let active = resolve_selection(&rows, self.cohost.selected.as_deref())?;
         let question = rows.iter().find(|row| row.key == active)?.question;
         let action = |id: &'static str, label: &'static str, key: &'static str, row: RowKey| {

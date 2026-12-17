@@ -706,6 +706,12 @@ describe('tick wire v2 view', () => {
     // Nothing filtered → same object, so memoised derivations keep identity.
     expect(cohostStateForSensitivity(current, 'strict')).toBe(current)
     expect(cohostStateForSensitivity(null, 'strict')).toBeNull()
+
+    // Sidekick off: the backend's own spam check still sends its flags, and
+    // the pane lists none of them.
+    const off = state({ status: 'off', sessionId: null, flags: [flag({ confidence: 0.9 })] })
+    expect(cohostStateForSensitivity(off, 'strict').flags).toEqual([])
+    expect(cohostRows(cohostStateForSensitivity(off, 'balanced'))).toEqual([])
   })
 
   it('marks flagged and suggested comment rows, never both', () => {

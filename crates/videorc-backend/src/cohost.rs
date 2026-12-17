@@ -7102,9 +7102,7 @@ impl CohostEngine {
             {
                 continue;
             }
-            let Some(verdict) =
-                crate::chat_spam_rule::classify(&message.message_text, message.first_message)
-            else {
+            let Some(verdict) = crate::chat_spam_rule::classify(&message.message_text) else {
                 continue;
             };
             let flag = local_spam_flag(message, verdict, now_iso);
