@@ -154,13 +154,14 @@ fn starting_copy(status: &StatusLine, wait: &PlaceholderWait) -> (String, bool) 
 }
 
 /// What the placeholder still waits on once the backend is ready, from the
-/// Studio's snapshot.
+/// Studio's snapshot and the client's own connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PlaceholderWait {
-    /// The client's socket dropped, and why.
+    /// The client's socket dropped, or never opened, and why.
     disconnected: Option<String>,
-    /// The first settings read failed and its retry is pending: connected,
-    /// not hydrated, with the request's error kept (`lastError`).
+    /// The first settings read failed and its retry is scheduled:
+    /// connected, not hydrated, with the Studio's settings retry pending
+    /// (never another request's `lastError`).
     settings_failing: bool,
 }
 
@@ -173,8 +174,50 @@ impl PlaceholderWait {
             },
             settings_failing: matches!(snapshot.connection, Connection::Connected { .. })
                 && !snapshot.settings.hydrated
-                && snapshot.last_error.is_some(),
+                && snapshot.settings_retry_pending,
         }
+    }
+
+    /// A connect that failed before any socket opened: the Studio never
+    /// hears of it (it stays Waiting), only the client's state says so.
+    fn with_connect_failure(mut self, failure: Option<&str>) -> Self {
+        if self.disconnected.is_none() {
+            self.disconnected = failure.map(str::to_string);
+        }
+        self
+    }
+}
+
+/// The client's own connection, as far as the placeholder cares (the
+/// client's `ConnectionState`, which the Studio hears of only once a socket
+/// opened).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClientLink {
+    /// No ready backend, connected, or closed.
+    Other,
+    Connecting,
+    /// The last connect failed, or the socket dropped; it tries again.
+    Failed(String),
+}
+
+impl ClientLink {
+    fn of(state: &ConnectionState) -> Self {
+        match state {
+            ConnectionState::Connecting { .. } => Self::Connecting,
+            ConnectionState::Disconnected { reason, .. } => Self::Failed(reason.clone()),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The client's last failed connect, kept while it tries again
+/// (`Connecting`) so the line doesn't flip back to "Starting" between
+/// tries; gone once it connects, or has no ready backend to try.
+fn connect_failure(kept: Option<String>, client: &ClientLink) -> Option<String> {
+    match client {
+        ClientLink::Failed(reason) => Some(reason.clone()),
+        ClientLink::Connecting => kept,
+        ClientLink::Other => None,
     }
 }
 
@@ -438,6 +481,11 @@ pub struct Shell {
     session: Option<Entity<Mirror<SessionWords>>>,
     /// The placeholder's words once the backend is ready.
     placeholder_wait: Option<Entity<Mirror<PlaceholderWait>>>,
+    /// The client's own connection, from the Studio's backend.
+    client_link: Option<Entity<Mirror<ClientLink>>>,
+    /// [`connect_failure`]: the client's last failed connect, for the
+    /// placeholder.
+    connect_failure: Option<String>,
     /// Redraws the session clocks each second while the state pulses
     /// (`useSessionElapsedMs`); none otherwise.
     clock_tick: Option<gpui::Task<()>>,
@@ -534,6 +582,15 @@ impl Shell {
             .map(|store| super::bridge::mirror(cx, store, SessionWords::of));
         let placeholder_wait =
             session_store.map(|store| super::bridge::mirror(cx, store, PlaceholderWait::of));
+        // A connect that fails before any socket opens reaches only the
+        // client's state, never the Studio's snapshot.
+        let client_link = cx
+            .try_global::<super::accounts::Shared>()
+            .map(|shared| shared.studio.backend().state())
+            .map(|store| super::bridge::mirror(cx, store, ClientLink::of));
+        if let Some(link) = &client_link {
+            cx.observe(link, |_, _, cx| cx.notify()).detach();
+        }
         if let Some(wait) = &placeholder_wait {
             cx.observe(wait, |_, _, cx| cx.notify()).detach();
         }
@@ -963,6 +1020,8 @@ impl Shell {
             command_held,
             session,
             placeholder_wait,
+            client_link,
+            connect_failure: None,
             clock_tick: None,
             guests_visible,
             preview_replaced,
@@ -3160,6 +3219,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        // Followed on every frame, so a failure kept from before is never
+        // stale when the placeholder shows.
+        let link = self
+            .client_link
+            .as_ref()
+            .map_or(ClientLink::Other, |link| link.read(cx).value().clone());
+        self.connect_failure = connect_failure(self.connect_failure.take(), &link);
         if surface != ShellSurface::Placeholder {
             return None;
         }
@@ -3182,7 +3248,8 @@ impl Shell {
             .placeholder_wait
             .as_ref()
             .map(|wait| wait.read(cx).value().clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .with_connect_failure(self.connect_failure.as_deref());
         let (line, working) = starting_copy(status, &wait);
         Some(
             div()
@@ -3597,11 +3664,12 @@ fn docked_preview_shown(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendPhase, PageId, PlaceholderWait, SessionTone, SessionWords, ShellSurface, StatusLine,
-        docked_preview_shown, starting_copy, until_next_clock_tick,
+        BackendPhase, ClientLink, PageId, PlaceholderWait, SessionTone, SessionWords, ShellSurface,
+        StatusLine, connect_failure, docked_preview_shown, starting_copy, until_next_clock_tick,
     };
+    use videorc_app_core::studio::{Connection, Studio, StudioConfig, StudioSnapshot};
     use videorc_app_core::supervisor::ExitSummary;
-    use videorc_app_core::{BackendState, Tone};
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, ConnectionState, Tone};
 
     const STARTING: (&str, bool) = ("Starting Videorc…", true);
 
@@ -3685,6 +3753,106 @@ mod tests {
         let (line, working) = copy(&ready, &failing);
         assert_eq!(line, "Videorc couldn't load its settings. Trying again…");
         assert!(working);
+    }
+
+    /// A new Studio's own snapshot, as the shell's mirror reads it.
+    fn studio_snapshot() -> StudioSnapshot {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(backend, ClientConfig::default());
+        Studio::new(std::sync::Arc::new(client), StudioConfig::default()).snapshot()
+    }
+
+    #[test]
+    fn the_placeholder_reads_the_studio_and_the_client() {
+        let ready = StatusLine {
+            text: "Backend ready".into(),
+            tone: Tone::Ready,
+            phase: BackendPhase::Ready,
+        };
+        let snapshot = studio_snapshot();
+        assert!(matches!(snapshot.connection, Connection::Waiting));
+        assert_eq!(PlaceholderWait::of(&snapshot), PlaceholderWait::default());
+
+        // READY, and every connect fails before a socket opens: the Studio
+        // stays Waiting, the client says Disconnected. The line names it,
+        // and keeps it while the client tries again.
+        let refused = ConnectionState::Disconnected {
+            generation: 1,
+            reason: "connection refused".into(),
+        };
+        let kept = connect_failure(None, &ClientLink::of(&refused));
+        let line = |kept: &Option<String>| {
+            copy(
+                &ready,
+                &PlaceholderWait::of(&snapshot).with_connect_failure(kept.as_deref()),
+            )
+        };
+        assert_eq!(
+            line(&kept),
+            ("Disconnected: connection refused".into(), true)
+        );
+        let retrying = ClientLink::of(&ConnectionState::Connecting { generation: 1 });
+        assert_eq!(retrying, ClientLink::Connecting);
+        let kept = connect_failure(kept, &retrying);
+        assert_eq!(
+            line(&kept),
+            ("Disconnected: connection refused".into(), true)
+        );
+        // No ready backend to try (a restart): the failure is gone.
+        assert_eq!(
+            connect_failure(
+                kept.clone(),
+                &ClientLink::of(&ConnectionState::WaitingForBackend)
+            ),
+            None
+        );
+        assert_eq!(
+            connect_failure(kept.clone(), &ClientLink::of(&ConnectionState::Closed)),
+            None
+        );
+        assert_eq!(connect_failure(None, &retrying), None);
+
+        // The Studio's own drop wins over the client's older words.
+        let mut dropped = snapshot.clone();
+        dropped.connection = Connection::Disconnected {
+            reason: "socket closed".into(),
+        };
+        assert_eq!(
+            copy(
+                &ready,
+                &PlaceholderWait::of(&dropped).with_connect_failure(kept.as_deref())
+            ),
+            ("Disconnected: socket closed".into(), true)
+        );
+
+        // Connected, settings not in yet: another request's error is not a
+        // settings failure; the settings retry itself is.
+        let mut connected = snapshot.clone();
+        connected.connection = Connection::Connected { pid: 1 };
+        connected.last_error = Some("devices.list failed".into());
+        assert!(!connected.settings.hydrated);
+        assert!(!connected.settings_retry_pending);
+        assert_eq!(
+            copy(&ready, &PlaceholderWait::of(&connected)),
+            (STARTING.0.into(), true)
+        );
+        connected.settings_retry_pending = true;
+        assert_eq!(
+            copy(&ready, &PlaceholderWait::of(&connected)).0,
+            "Videorc couldn't load its settings. Trying again…"
+        );
+        // Once the settings are in, the placeholder is gone; nothing blames
+        // them.
+        connected.settings.hydrated = true;
+        assert!(!PlaceholderWait::of(&connected).settings_failing);
     }
     use chrono::TimeZone;
     use std::time::Duration;
