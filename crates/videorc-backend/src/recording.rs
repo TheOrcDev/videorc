@@ -11880,9 +11880,9 @@ async fn watchdog_tick(
     if crate::watchdog::program_luma_due(state)
         && let Some(store) =
             crate::compositor::compositor_program_frame_store_for_stream(state).await
-        && let Some(luma) = crate::preview_debug_sample::program_mean_luma(&store)
+        && let Some(reading) = crate::preview_debug_sample::program_picture_reading(&store)
     {
-        crate::watchdog::observe_program_luma(state, luma);
+        crate::watchdog::observe_program_picture(state, reading);
     }
     crate::watchdog::tick(state, session_id, facts);
 }
