@@ -974,6 +974,19 @@ On #3155 (one draft PR, plan order):
   its file, on its own thread). Not done: `sidekick_inbox`, `get_viewer`,
   the `get_settings` extensions (the password-manager list, the
   notification list).
+- **M9**: the fake Cloud room already served waiting requests, let in
+  and decline, and mute, unmute, rename, remove and ban
+  (`scripts/lib/fake-cloud-web.mjs`), so R8's first step needed no
+  change. `get_room` (never the link; guest names under `guestName`),
+  `set_room` (open, close, door, new invite: all ask; the link only in
+  the new-invite answer), `handle_guest` (all ask). The open, close and
+  guest-action RPC arms moved into `cloud_room_open`, `cloud_room_close`
+  and `cloud_guest_act` in `main.rs`, which the RPCs and the tools share.
+- **M10**: `set_stage` (asks), `set_cloud_recording` (on or off; asks;
+  ISO, clips and archive stay the streamer's under R2),
+  `list_cloud_recordings` (read, allowlisted, never a download link). Not
+  done: `set_room_media` (the host's microphone, camera and screen share
+  in the room, a GPUI Studio tool), `go_live`/`stop` in a room.
 - **M11 spike: no, for now.** The listener is stateless by design
   (`NeverSessionManager`, JSON answers, POST only: plan 209's DNS-rebinding
   and Origin guards refuse GET and SSE), so a `resources/subscribe` has no

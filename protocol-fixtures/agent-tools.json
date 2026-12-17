@@ -6607,6 +6607,164 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": "{agent} wants to {action} a guest in the Cloud room."
+    },
+    {
+      "name": "set_stage",
+      "title": "The Cloud room's stage",
+      "description": "Changes the Cloud talk show's stage: the layout (solo, side-by-side, screen-people, spotlight), who comes on stage (bringOn), who goes backstage, and the spotlight (an identity, or null), like the room's stage controls. It puts guests on air, so it asks the streamer first.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "layout": {
+            "enum": ["solo", "side-by-side", "screen-people", "spotlight"]
+          },
+          "bringOn": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "backstage": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "spotlight": {
+            "type": ["string", "null"],
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "open": {
+            "type": "boolean"
+          },
+          "stage": {
+            "type": "object"
+          },
+          "guests": {
+            "type": "array"
+          },
+          "waiting": {
+            "type": "array"
+          }
+        },
+        "required": ["open"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed the Cloud room's stage.",
+      "set": "cloud-room",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": "{agent} wants to change who is on the Cloud room's stage."
+    },
+    {
+      "name": "set_cloud_recording",
+      "title": "Cloud recording",
+      "description": "Starts or stops the Cloud talk show's recording. It records the guests too, so it asks the streamer first. ISO files, cloud clips and the archive need the streamer's own consent and stay theirs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "recording": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": ["recording"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "open": {
+            "type": "boolean"
+          },
+          "stage": {
+            "type": "object"
+          },
+          "guests": {
+            "type": "array"
+          },
+          "waiting": {
+            "type": "array"
+          }
+        },
+        "required": ["open"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed the Cloud recording.",
+      "set": "cloud-room",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": "{agent} wants to start or stop the Cloud recording (it records the guests)."
+    },
+    {
+      "name": "list_cloud_recordings",
+      "title": "Cloud recordings",
+      "description": "Lists the Cloud talk show's recordings: id, title, when and how long, and their state. Never a download link.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "recordings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": ["recordings"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "read",
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
     }
   ]
 }

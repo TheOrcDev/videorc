@@ -343,6 +343,16 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "handle_guest" => {
             Some(|state, agent, args| Box::pin(crate::agent_room::handle_guest(state, agent, args)))
         }
+        // Plan 266 M10 (agent_room.rs).
+        "set_stage" => {
+            Some(|state, agent, args| Box::pin(crate::agent_room::set_stage(state, agent, args)))
+        }
+        "set_cloud_recording" => Some(|state, agent, args| {
+            Box::pin(crate::agent_room::set_cloud_recording(state, agent, args))
+        }),
+        "list_cloud_recordings" => Some(|state, agent, args| {
+            Box::pin(crate::agent_room::list_cloud_recordings(state, agent, args))
+        }),
         // Plan 266 M5.
         "set_srt_camera" => Some(|state, agent, args| {
             Box::pin(crate::agent_setup::set_srt_camera(state, agent, args))
