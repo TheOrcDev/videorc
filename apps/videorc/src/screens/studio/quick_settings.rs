@@ -50,6 +50,7 @@ use videorc_kit::tokens::{Theme, size, text};
 
 use super::background::{image_tiles, picker_body, thumbnail};
 use super::transport::{AppStudio, OpenPage};
+use crate::screens::chat_media::release_render_image;
 
 /// Indent under the Camera row (`pl-9.5` ≈ 38 px).
 const FOOTER_INDENT_PX: f32 = 38.;
@@ -243,7 +244,7 @@ impl QuickSettingsSection {
                             if let Some(feed) = section.viewer.take()
                                 && let Some((_, frame)) = feed.frame
                             {
-                                cx.drop_image(frame, None);
+                                release_render_image(frame, cx);
                             }
                         }
                         section.view = next;
@@ -353,7 +354,7 @@ impl QuickSettingsSection {
             let _ = this.update(cx, |section, cx| {
                 if let Some(feed) = section.viewer.take() {
                     if let Some((_, frame)) = feed.frame {
-                        cx.drop_image(frame, None);
+                        release_render_image(frame, cx);
                     }
                     feed.task.detach();
                     cx.notify();
@@ -378,7 +379,7 @@ impl QuickSettingsSection {
             ViewerPoll::Unchanged => return,
         };
         if let Some((_, before)) = before {
-            cx.drop_image(before, None);
+            release_render_image(before, cx);
         }
         cx.notify();
     }
