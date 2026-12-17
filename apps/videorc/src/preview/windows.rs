@@ -1020,14 +1020,17 @@ mod tests {
             "frames kept after 5 open/close cycles"
         );
         // Dropped while it still holds a frame (a player released open).
+        // The last handle goes inside an update, as the player's does: GPUI
+        // releases a dropped entity (and runs its `on_release`) when that
+        // update's effects flush, never on a bare drop outside one.
         let last = frame(200);
         show(Some(last.clone()), window);
         assert_eq!(kept(window, std::slice::from_ref(&last)), 1);
         host.update(window, |host, cx| {
             host.0 = None;
+            drop(layer);
             cx.notify();
         });
-        drop(layer);
         window.run_until_parked();
         assert_eq!(
             kept(window, std::slice::from_ref(&last)),
