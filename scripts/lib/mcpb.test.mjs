@@ -115,7 +115,7 @@ test('every catalog tool and prompt is listed, without the catalog-only fields',
   assert.equal(manifest.tools_generated, false)
   assert.deepEqual(
     manifest.prompts.map((prompt) => prompt.name),
-    ['go_live_checklist', 'stream_recap']
+    ['go_live_checklist', 'stream_recap', 'set_up_my_stream', 'after_the_stream']
   )
   for (const prompt of manifest.prompts) {
     assert.deepEqual(Object.keys(prompt), ['name', 'description', 'text'])

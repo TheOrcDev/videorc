@@ -190,4 +190,26 @@ mod tests {
         assert_eq!(normalized.mic_muted_after_seconds, 30);
         assert!(!normalized.checks.contains_key("old"));
     }
+
+    /// Review #3155 (12): the schema offers exactly the watchdog's choices.
+    #[test]
+    fn set_alerts_offers_the_watchdogs_mic_muted_choices() {
+        let catalog = crate::agent_tools::catalog();
+        let tool = catalog.tool("set_alerts").unwrap();
+        let offered: Vec<u64> = tool.input_schema["properties"]["micMutedAfterSeconds"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_u64)
+            .collect();
+        let accepted: Vec<u64> = MIC_MUTED_AFTER_CHOICES
+            .iter()
+            .map(|seconds| u64::from(*seconds))
+            .collect();
+        assert_eq!(offered, accepted);
+        assert!(
+            tool.validate_arguments(&serde_json::json!({ "micMutedAfterSeconds": 45 }))
+                .is_err()
+        );
+    }
 }

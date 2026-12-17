@@ -39,6 +39,9 @@ pub const SYSTEM_AUDIO_GAIN_DB_MIN: i64 = -24;
 pub const SYSTEM_AUDIO_GAIN_DB_MAX: i64 = 12;
 
 pub mod copy {
+    /// Plan 266 M1: Noise reduction is never on without a microphone.
+    pub const NOISE_REDUCTION_NO_MICROPHONE: &str =
+        "Choose a microphone first: Noise reduction works on the microphone.";
     pub const SET_AUDIO_EMPTY: &str = "Say what to change: microphone (muted, gainDb, deviceId, syncOffsetMs) or systemAudio (on, gainDb).";
     pub const SYNC_OFFSET_RANGE: &str = "syncOffsetMs must be a whole number of milliseconds from -1000 to 1000, or null for the default.";
     pub const MICROPHONE_MISSING: &str =
@@ -176,6 +179,22 @@ impl<B: StudioBackend> Studio<B> {
             "update_settings" => self.agent_update_settings(args).await,
             "delete_recording" => self.agent_delete_recording(args).await,
             "export_recording" => self.agent_export_recording(args).await,
+            // Plan 266 M2 (agent_scene_edit.rs), GPUI only.
+            "create_scene" => self.agent_create_scene(args).await,
+            "edit_scene" => self.agent_edit_scene(args).await,
+            "delete_scene" => self.agent_delete_scene(args).await,
+            "set_layout" => self.agent_set_layout(args).await,
+            // Plan 266 M5 (agent_camera.rs), GPUI only.
+            "set_camera" => self.agent_set_camera(args).await,
+            "set_camera_background" => self.agent_set_camera_background(args).await,
+            "set_ring_light" => self.agent_set_ring_light(args).await,
+            // Plan 266 M6, GPUI only.
+            "set_live_title" => self.agent_set_live_title(args).await,
+            // Plan 266 M8, GPUI only.
+            "notes" => self.agent_notes_tool(args).await,
+            // Plan 266 M10, GPUI only.
+            "set_room_media" => self.agent_set_room_media(args).await,
+            "run_performance_check" => self.agent_run_performance_check().await,
             _ => AgentIntentOutcome::refused(super::agent::copy::UNKNOWN_TOOL),
         }
     }
@@ -203,10 +222,14 @@ impl<B: StudioBackend> Studio<B> {
 
     async fn agent_stop(&self) -> AgentIntentOutcome {
         let snapshot = self.snapshot();
-        if !self.session_owns_transport() {
+        // M10: a talk show's livestream runs in the Cloud room, not in a local
+        // session; `stop` ends it the way the Stop button does.
+        let room_live =
+            super::cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some();
+        if !self.session_owns_transport() && !room_live {
             return AgentIntentOutcome::refused(remote_copy::NOT_RUNNING);
         }
-        let live = session_is_live(&snapshot.session.status);
+        let live = room_live || session_is_live(&snapshot.session.status);
         let stopped = if live { "livestream" } else { "recording" };
         if !self.stop().await {
             return AgentIntentOutcome::refused(remote_copy::DID_NOT_STOP);
@@ -308,6 +331,16 @@ impl<B: StudioBackend> Studio<B> {
             Ok(request) => request,
             Err(message) => return AgentIntentOutcome::refused(message),
         };
+        // Plan 266 M1: the Audio section's switches.
+        let noise_reduction = mic
+            .and_then(|m| m.get("noiseReduction"))
+            .and_then(Value::as_bool);
+        let keep_ready = mic
+            .and_then(|m| m.get("keepReady"))
+            .and_then(Value::as_bool);
+        let echo_guard = sys
+            .and_then(|s| s.get("echoGuard"))
+            .and_then(Value::as_bool);
 
         if muted.is_none()
             && mic_gain.is_none()
@@ -315,8 +348,22 @@ impl<B: StudioBackend> Studio<B> {
             && sync_offset.is_none()
             && sys_on.is_none()
             && sys_gain.is_none()
+            && noise_reduction.is_none()
+            && keep_ready.is_none()
+            && echo_guard.is_none()
         {
             return AgentIntentOutcome::refused(copy::SET_AUDIO_EMPTY);
+        }
+        if noise_reduction == Some(true)
+            && self
+                .snapshot()
+                .settings
+                .capture
+                .sources
+                .microphone_id
+                .is_none()
+        {
+            return AgentIntentOutcome::refused(copy::NOISE_REDUCTION_NO_MICROPHONE);
         }
 
         let mut said: Vec<String> = Vec::new();
@@ -389,6 +436,40 @@ impl<B: StudioBackend> Studio<B> {
             said.push(format!("Microphone gain is {gain} dB."));
         }
 
+        if let Some(on) = noise_reduction {
+            self.set_microphone_noise_suppression(on).await;
+            let now = self
+                .snapshot()
+                .settings
+                .capture
+                .audio
+                .microphone_noise_suppression
+                == videorc_protocol::MicrophoneNoiseSuppression::Rnnoise;
+            mic_result.insert("noiseReduction".into(), json!(now));
+            said.push(
+                if now {
+                    "Noise reduction is on."
+                } else {
+                    "Noise reduction is off."
+                }
+                .to_string(),
+            );
+        }
+
+        if let Some(on) = keep_ready {
+            self.set_keep_microphone_warm(on).await;
+            let now = self.snapshot().settings.studio.keep_microphone_warm();
+            mic_result.insert("keepReady".into(), json!(now));
+            said.push(
+                if now {
+                    "The microphone stays ready."
+                } else {
+                    "The microphone opens only when needed."
+                }
+                .to_string(),
+            );
+        }
+
         if let Some(request) = sync_offset {
             // The Microphone sync slider's own write (and its Reset): a trim
             // is user-set, the reset puts 0 ms back and clears the flag.
@@ -413,6 +494,25 @@ impl<B: StudioBackend> Studio<B> {
                 sync_offset_words(now),
                 sync_offset_words(previous),
             ));
+        }
+
+        if let Some(on) = echo_guard {
+            self.set_system_audio_echo_guard(on).await;
+            let now = self
+                .snapshot()
+                .settings
+                .capture
+                .audio
+                .system_audio_echo_guard;
+            sys_result.insert("echoGuard".into(), json!(now));
+            said.push(
+                if now {
+                    "System audio pauses if your stream echoes back."
+                } else {
+                    "The echo guard is off."
+                }
+                .to_string(),
+            );
         }
 
         if let Some(on) = sys_on {
@@ -584,7 +684,7 @@ impl<B: StudioBackend> Studio<B> {
             "stream-manager" => Some(RemoteWindow::Comments),
             "notes" => Some(RemoteWindow::Notes),
             "preview" => Some(RemoteWindow::Preview),
-            _ => None,
+            other => agent_window_page(other).map(RemoteWindow::Page),
         };
         let Some(target) = target else {
             return AgentIntentOutcome::refused(remote_copy::WINDOW_MISSING);
@@ -1047,4 +1147,27 @@ fn normalize_library_error(text: &str, fallback: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Plan 266 M1: the main window's pages an agent may open, by the words
+/// `open_window` takes. Settings is never one (plan 266 R3): its Remote tab
+/// can show a pairing code or a token, which `get_picture` would read back.
+pub fn agent_window_page(name: &str) -> Option<crate::nav::PageId> {
+    use crate::nav::PageId;
+    Some(match name {
+        "studio" => PageId::Studio,
+        "sources" => PageId::Sources,
+        "scene" => PageId::Layouts,
+        "captions" => PageId::Captions,
+        "output" => PageId::Recording,
+        "destinations" => PageId::Live,
+        "guests" => PageId::Guests,
+        "avatar" => PageId::Avatar,
+        "sidekick" => PageId::Ai,
+        "images" => PageId::Assets,
+        "sounds" => PageId::Sounds,
+        "library" => PageId::Library,
+        "health" => PageId::Diagnostics,
+        _ => return None,
+    })
 }

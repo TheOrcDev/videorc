@@ -65,6 +65,8 @@ fn hub_reads(event: &str) -> bool {
             | "replay.saveFailed"
             | "replay.state"
             | sources::app::AGENTS_ACTIVITY_EVENT
+            | sources::app::AGENT_CONFIRM_EVENT
+            | sources::app::AGENT_CONFIRM_CLOSED_EVENT
             | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
             | videorc_app_core::studio::performance_check::COMPLETED_EVENT
     )
@@ -141,6 +143,27 @@ impl TooHeavySlot {
 }
 
 impl Hub {
+    /// Plan 266 M8: the bell's entries for an agent, newest first: title,
+    /// detail, tone and state; nothing else of the store.
+    pub fn agent_list(&self) -> serde_json::Value {
+        let mut entries: Vec<&Entry> = self.store.snapshot().iter().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        serde_json::Value::Array(
+            entries
+                .into_iter()
+                .take(50)
+                .map(|entry| {
+                    serde_json::json!({
+                        "title": entry.title,
+                        "detail": entry.detail,
+                        "tone": entry.tone,
+                        "state": entry.state,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn new(
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,
@@ -438,6 +461,43 @@ impl Hub {
             None => return,
         }
         self.flush(cx);
+    }
+
+    /// Plan 266 D2: an agent's call waits for the streamer. The card is a
+    /// kit toast that waits (no timer of its own: the backend closes it at
+    /// its deadline with `agent.confirm.closed`); Allow runs the call, Deny
+    /// or closing the card refuses it. It is the streamer's answer to a
+    /// question, so it pops up whatever the quiet rule says.
+    pub(super) fn ask_for_agent(&mut self, ask: sources::app::AgentAsk, cx: &mut Context<Self>) {
+        use sources::app::agent_ask_copy as copy;
+        let answer = {
+            let studio = self.studio.clone();
+            let runtime = self.runtime.clone();
+            let confirm_id = ask.confirm_id.clone();
+            move |allow: bool| {
+                let studio = studio.clone();
+                let confirm_id = confirm_id.clone();
+                runtime.spawn(async move {
+                    let _ = studio.answer_agent_ask(confirm_id, allow).await;
+                });
+            }
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let deny = answer.clone();
+        let close = answer.clone();
+        let mut toast = ToastData::new(ToastKind::Info, ask.sentence.clone())
+            .description(copy::description(ask.seconds_left(now_ms)))
+            .cancel(copy::DENY, move |_, _| deny(false))
+            .action(copy::ALLOW, move |_, _| answer(true));
+        toast.timeout = Some(None);
+        toast.on_close = Some(Rc::new(move |_, _| close(false)));
+        cx.emit(Delivery::PressToast {
+            id: ask.toast_id(),
+            toast,
+        });
     }
 
     pub fn press_toast(&mut self, id: String, toast: ToastData, cx: &mut Context<Self>) {

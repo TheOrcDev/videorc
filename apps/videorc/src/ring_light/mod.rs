@@ -1054,6 +1054,38 @@ pub fn remote(
     })
 }
 
+/// Plan 266 M5: an agent's Ring light settings (brightness in percent,
+/// width in thousandths of the short side, warmth in kelvin), clamped to
+/// the popover's ranges, saved and applied like the popover's own.
+pub fn agent_settings(
+    brightness_percent: Option<u32>,
+    width_permille: Option<u32>,
+    warmth_kelvin: Option<u32>,
+    cx: &mut App,
+) -> videorc_app_core::studio::remote::IntentOutcome {
+    use videorc_app_core::studio::remote::{accepted, copy, refused};
+    let Some(controller) = controller(cx) else {
+        return refused(copy::UNSUPPORTED);
+    };
+    controller.update(cx, |this, cx| {
+        if let RingLightState::Unavailable { reason } = this.state() {
+            return refused(reason.clone());
+        }
+        let mut settings = this.core.settings().clone();
+        if let Some(percent) = brightness_percent {
+            settings.brightness = (percent.clamp(10, 100) as f32) / 100.0;
+        }
+        if let Some(permille) = width_permille {
+            settings.width = (permille.clamp(20, 250) as f32) / 1000.0;
+        }
+        if let Some(kelvin) = warmth_kelvin {
+            settings.warmth_kelvin = kelvin.clamp(2700, 6500);
+        }
+        this.set_settings(settings, cx);
+        accepted()
+    })
+}
+
 /// The main window is shown again (`ExitGuard::show_main_window`).
 pub fn main_window_shown(cx: &mut App) {
     if let Some(controller) = controller(cx) {

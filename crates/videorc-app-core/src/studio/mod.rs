@@ -65,9 +65,12 @@
 //! to the bootstrap. Nothing here knows the UI framework.
 
 pub mod agent;
+pub(crate) mod agent_camera;
 mod agent_go_live;
+pub(crate) mod agent_notes;
 mod agent_prepare;
 mod agent_scene;
+pub(crate) mod agent_scene_edit;
 mod agent_settings;
 pub mod agent_surface;
 mod agent_tools;

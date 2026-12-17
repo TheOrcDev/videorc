@@ -36,8 +36,10 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_registry::{AgentClientKind, AgentIdentity, AgentLastAction, AgentRegistry};
-use crate::agent_tools::AgentRateFamily;
+use crate::agent_registry::{
+    AgentClientKind, AgentIdentity, AgentLastAction, AgentPermissions, AgentRegistry,
+};
+use crate::agent_tools::{AgentApp, AgentRateFamily, AgentToolSet};
 use crate::backend_authority::BackendRole;
 use crate::state::AppState;
 use crate::storage::{AgentActivityEntry, AgentActivityOutcome};
@@ -174,6 +176,8 @@ pub struct AgentMcpRuntime {
     pub surface: Option<serde_json::Value>,
     /// Review fix 11: the last `get_picture` JPEG, by the frame it shows.
     pub picture: Option<crate::agent_look::CachedPicture>,
+    /// Plan 266 D2: the ask cards open in the Studio.
+    pub confirms: crate::agent_confirm::ConfirmBook,
 }
 
 pub struct AgentMcpShared {
@@ -183,6 +187,9 @@ pub struct AgentMcpShared {
     /// sockets (the Agents store, a Settings row's own client) never count:
     /// they would neither run nor ack an intent.
     pub studio_sockets: AtomicUsize,
+    /// Plan 266 D5: how many of `studio_sockets` are an Electron Studio's
+    /// (`agent.intent.listen` without `app: "gpui"`).
+    pub electron_studio_sockets: AtomicUsize,
     /// Review fix 15: the newest registry snapshot written (`persist`).
     pub persisted_generation: StdMutex<u64>,
 }
@@ -193,6 +200,7 @@ pub fn new_agent_mcp_slot() -> AgentMcpSlot {
     std::sync::Arc::new(AgentMcpShared {
         runtime: StdMutex::new(AgentMcpRuntime::default()),
         studio_sockets: AtomicUsize::new(0),
+        electron_studio_sockets: AtomicUsize::new(0),
         persisted_generation: StdMutex::new(0),
     })
 }
@@ -207,21 +215,46 @@ impl AgentMcpShared {
     pub fn studio_open(&self) -> bool {
         self.studio_sockets.load(Ordering::Relaxed) > 0
     }
+
+    /// Plan 266 D5: the Studio app attached. While any Electron Studio is
+    /// attached it is Electron (GPUI-only tools are hidden); `None` with no
+    /// Studio at all.
+    pub fn studio_app(&self) -> Option<AgentApp> {
+        if self.electron_studio_sockets.load(Ordering::Relaxed) > 0 {
+            Some(AgentApp::Electron)
+        } else if self.studio_open() {
+            Some(AgentApp::Gpui)
+        } else {
+            None
+        }
+    }
 }
 
 /// One socket counted in `studio_sockets` (`agent.intent.listen`) until it
 /// closes. A Drop guard, so every exit path of the socket uncounts it.
-pub struct StudioSocketGuard(AppState);
+pub struct StudioSocketGuard(AppState, AgentApp);
 
 impl StudioSocketGuard {
-    pub fn attach(state: &AppState) -> Self {
+    pub fn attach(state: &AppState, app: AgentApp) -> Self {
         state.agents.studio_sockets.fetch_add(1, Ordering::Relaxed);
-        Self(state.clone())
+        if app == AgentApp::Electron {
+            state
+                .agents
+                .electron_studio_sockets
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Self(state.clone(), app)
     }
 }
 
 impl Drop for StudioSocketGuard {
     fn drop(&mut self) {
+        if self.1 == AgentApp::Electron {
+            self.0
+                .agents
+                .electron_studio_sockets
+                .fetch_sub(1, Ordering::Relaxed);
+        }
         self.0.agents.studio_sockets.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -381,6 +414,12 @@ pub struct AgentSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_action: Option<AgentLastAction>,
     pub connected: bool,
+    /// Plan 266 D3: the tool sets this agent may use.
+    pub tool_sets: Vec<AgentToolSet>,
+    /// Plan 266 Q1: "Ask before public or hard-to-undo actions".
+    pub ask_first: bool,
+    /// Plan 266 R5: keeps exactly plan 209's tools until its sets are set.
+    pub plan_209_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -414,6 +453,27 @@ pub struct AgentCreated {
 pub struct CreateAgentParams {
     pub name: String,
     pub client: AgentClientKind,
+    /// Plan 266: the GPUI Connect sheet always names the sets (Q2's four by
+    /// default). A client that names none (the Electron Settings, which has
+    /// no set picker and no ask card) keeps plan 209's agent: every set
+    /// holding today's tools.
+    #[serde(default)]
+    pub tool_sets: Option<Vec<AgentToolSet>>,
+    /// Plan 266 Q1: on by default in the GPUI Connect sheet; off when not
+    /// given (the Electron Studio can't show the card).
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+/// Plan 266 M0: `agents.update` (renderer and admin, never the Agent role).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateAgentParams {
+    pub id: String,
+    #[serde(default)]
+    pub tool_sets: Option<Vec<AgentToolSet>>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -464,6 +524,9 @@ pub fn status(state: &AppState) -> AgentsStatus {
                 last_used_at: agent.last_used_at.clone(),
                 last_action: registry.last_action(&agent.id).cloned(),
                 connected: registry.connected(&agent.id, now),
+                tool_sets: agent.tool_sets.clone(),
+                ask_first: agent.ask_first,
+                plan_209_only: agent.plan_209_only,
             })
             .collect(),
         connected_count: registry.connected_count(now),
@@ -540,6 +603,7 @@ pub fn disable(state: &AppState) -> Result<AgentsStatus> {
     }
     persist(state)?;
     cancel_intents(state, None);
+    crate::agent_confirm::close_for(state, None);
     stop(state);
     sync_discovery_file(state)?;
     Ok(publish_status(state))
@@ -550,7 +614,17 @@ pub fn create_agent(
     params: CreateAgentParams,
 ) -> std::result::Result<AgentCreated, String> {
     let created_at = chrono::Utc::now().to_rfc3339();
-    let (record, token) = registry(state).create(&params.name, params.client, &created_at)?;
+    // Plan 266 R7: a client that names no sets (the Electron Settings) gets
+    // plan 209's agent; the switch defaults off there (no ask card).
+    let permissions = match params.tool_sets {
+        Some(tool_sets) => AgentPermissions::new(tool_sets, params.ask_first.unwrap_or(false)),
+        None => AgentPermissions {
+            ask_first: params.ask_first.unwrap_or(false),
+            ..AgentPermissions::plan_209()
+        },
+    };
+    let (record, token) =
+        registry(state).create_with(&params.name, params.client, &created_at, permissions)?;
     if let Err(error) = persist(state) {
         // An agent that would vanish on restart is worse than no agent.
         registry(state).remove(&record.id);
@@ -565,6 +639,23 @@ pub fn create_agent(
     Ok(AgentCreated { agent, token })
 }
 
+/// Plan 266 M0: change an agent's tool sets or Ask-first switch. The next
+/// `tools/list` and call read the new sets; nothing already running stops.
+pub fn update_agent(
+    state: &AppState,
+    params: UpdateAgentParams,
+) -> std::result::Result<AgentsStatus, String> {
+    registry(state).update(&params.id, params.tool_sets.as_deref(), params.ask_first)?;
+    persist(state).map_err(|error| format!("Couldn't save the agent: {error:#}"))?;
+    Ok(publish_status(state))
+}
+
+/// Plan 266 D3: what this agent may do now. `None` for an agent that isn't
+/// in the registry (Sidekick, which keeps its own subset).
+pub fn permissions(state: &AppState, agent_id: &str) -> Option<AgentPermissions> {
+    registry(state).permissions(agent_id)
+}
+
 /// Remove revokes the token at once: the next call with it answers 401.
 pub fn remove_agent(state: &AppState, params: AgentIdParams) -> Result<AgentsStatus> {
     let removed = registry(state).remove(&params.id);
@@ -572,6 +663,7 @@ pub fn remove_agent(state: &AppState, params: AgentIdParams) -> Result<AgentsSta
         persist(state)?;
         state.agents.lock().limiter.forget(&params.id);
         cancel_intents(state, Some(&params.id));
+        crate::agent_confirm::close_for(state, Some(&params.id));
     }
     Ok(publish_status(state))
 }
@@ -1141,10 +1233,16 @@ impl rmcp::ServerHandler for VideorcMcp {
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> std::result::Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        // Plan 266 D3, D5: only the agent's sets, and only what the attached
+        // Studio app can run.
+        let grant = identity_from_context(&context)
+            .and_then(|agent| permissions(&self.state, &agent.id))
+            .map(|permissions| permissions.grant())
+            .unwrap_or_else(|| crate::agent_tools::AgentGrant::sets(&[]));
         let tools = crate::agent_tools::catalog()
-            .mcp_tools()
+            .mcp_tools_for(&grant, self.state.agents.studio_app())
             .into_iter()
             .map(|tool| {
                 serde_json::from_value::<rmcp::model::Tool>(tool)
@@ -1445,9 +1543,14 @@ mod tests {
         .json()
         .await
         .unwrap();
+        // Plan 266 R5: this agent was made as plan 209 made agents, so it
+        // lists exactly plan 209's tools.
         assert_eq!(
             answer["result"]["tools"],
-            serde_json::Value::Array(crate::agent_tools::catalog().mcp_tools())
+            serde_json::Value::Array(
+                crate::agent_tools::catalog()
+                    .mcp_tools_for(&crate::agent_tools::AgentGrant::plan_209(), None)
+            )
         );
         let raw = answer.to_string();
         assert!(

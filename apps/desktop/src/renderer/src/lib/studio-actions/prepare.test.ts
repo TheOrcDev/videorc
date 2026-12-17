@@ -289,7 +289,14 @@ describe('get_settings and update_settings (plan 209 S14, D16)', () => {
       properties: Record<string, unknown>
       additionalProperties: boolean
     }
-    expect(Object.keys(schema.properties).sort()).toEqual([...CURATED_SETTINGS].sort())
+    // Plan 266 R7: the GPUI-only settings (gpuiOnly) are refused before
+    // this Studio hears of them; it curates the rest.
+    const gpuiOnly = agentTool('update_settings')!.gpuiOnly
+    expect(
+      Object.keys(schema.properties)
+        .filter((name) => !gpuiOnly.includes(name))
+        .sort()
+    ).toEqual([...CURATED_SETTINGS].sort())
     expect(schema.additionalProperties).toBe(false)
     const read = await executeAgentIntent(
       call('get_settings'),

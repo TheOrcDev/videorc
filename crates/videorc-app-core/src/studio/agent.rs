@@ -36,7 +36,7 @@ pub const BUDDY_AGENT_ID: &str = "buddy";
 pub const AGENT_APP_TIMEOUT: Duration = Duration::from_secs(14);
 
 /// Every `runsIn: studio` tool in `protocol-fixtures/agent-tools.json`.
-pub const STUDIO_AGENT_TOOLS: [&str; 25] = [
+pub const STUDIO_AGENT_TOOLS: [&str; 36] = [
     "start_recording",
     "stop",
     "switch_scene",
@@ -62,6 +62,22 @@ pub const STUDIO_AGENT_TOOLS: [&str; 25] = [
     "update_settings",
     "delete_recording",
     "export_recording",
+    // Plan 266 M2 (GPUI only).
+    "create_scene",
+    "edit_scene",
+    "delete_scene",
+    "set_layout",
+    // Plan 266 M5 (GPUI only).
+    "set_camera",
+    "set_camera_background",
+    "set_ring_light",
+    // Plan 266 M6 (GPUI only).
+    "set_live_title",
+    "run_performance_check",
+    // Plan 266 M8 (GPUI only).
+    "notes",
+    // Plan 266 M10 (GPUI only).
+    "set_room_media",
 ];
 
 /// Every `runsIn: studio` tool with `buddy: true` in `protocol-fixtures/agent-tools.json`.
@@ -326,6 +342,18 @@ impl<B: StudioBackend> Studio<B> {
                 reply: None,
             });
         }
+    }
+
+    /// Plan 266 D2: the streamer pressed Allow or Deny on an agent's ask card
+    /// (or closed it, which is Deny).
+    pub async fn answer_agent_ask(&self, confirm_id: String, allow: bool) -> Result<(), String> {
+        self.backend
+            .agent_confirm_answer(crate::client::methods::AgentConfirmAnswerParams {
+                confirm_id,
+                allow,
+            })
+            .await
+            .map_err(|error| error.message)
     }
 
     /// Kicks the connection hook (`agent.intent.listen` + `agents.status`) on

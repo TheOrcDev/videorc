@@ -47,6 +47,9 @@ const OPEN_POLL: Duration = Duration::from_millis(500);
 /// A call waits a little longer than the backend's longest Studio timeout
 /// (`go_live`, 60 s).
 const CALL_TIMEOUT: Duration = Duration::from_secs(75);
+/// Plan 266 R6: a tool that can ask first waits for the streamer's card
+/// (45 s) and then runs (up to `go_live`'s 60 s); the bridge waits for both.
+const ASK_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Presence for the Session line: the backend counts an agent as connected
 /// for 45 s after its last call or heartbeat.
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -182,7 +185,7 @@ fn initialize_result(params: &Value) -> Value {
     let catalog = agent_tools::catalog();
     json!({
         "protocolVersion": negotiate_protocol_version(params.get("protocolVersion").and_then(Value::as_str)),
-        "capabilities": { "tools": {}, "prompts": {} },
+        "capabilities": { "tools": { "listChanged": true }, "prompts": {} },
         "serverInfo": {
             "name": catalog.server_name,
             "title": catalog.server_title,
@@ -192,8 +195,40 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
+/// Plan 266 R7: the Studio app this platform ships (Windows is Electron
+/// until plan 262).
+fn platform_app() -> agent_tools::AgentApp {
+    if cfg!(windows) {
+        agent_tools::AgentApp::Electron
+    } else {
+        agent_tools::AgentApp::Gpui
+    }
+}
+
+/// Offline (the app isn't reachable or refused the token), the bridge can't
+/// know this agent's tool sets: it lists Look, as this platform's app runs
+/// it, and tells the agent app the list changed once Videorc answers
+/// (plan 266 R7). Never more than the agent may have.
 fn tools_list_result() -> Value {
-    json!({ "tools": agent_tools::catalog().mcp_tools() })
+    json!({
+        "tools": agent_tools::catalog().mcp_tools_for(
+            &agent_tools::AgentGrant::sets(&[agent_tools::AgentToolSet::Look]),
+            Some(platform_app()),
+        )
+    })
+}
+
+/// Tools that can ask first get the longer wait (R6).
+fn call_timeout(request: &Value) -> Duration {
+    let name = request
+        .get("params")
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match agent_tools::catalog().tool(name) {
+        Some(tool) if tool.confirm != agent_tools::AgentToolConfirm::Never => ASK_CALL_TIMEOUT,
+        _ => CALL_TIMEOUT,
+    }
 }
 
 fn prompts_list_result() -> Value {
@@ -377,6 +412,11 @@ struct Bridge {
     token: Option<String>,
     /// Started after the first call that reached the listener.
     heartbeat: tokio::sync::Mutex<bool>,
+    /// Plan 266 R7: the agent app was given the offline (Look) list; the
+    /// first answer from Videorc sends `notifications/tools/list_changed`.
+    served_offline: std::sync::atomic::AtomicBool,
+    /// Where notifications go (stdout's writer), once `main` wires it.
+    notify: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>,
 }
 
 impl Bridge {
@@ -484,13 +524,23 @@ impl Bridge {
         token: &str,
         message: &Value,
     ) -> Result<reqwest::Response, String> {
+        self.post_within(port, token, message, CALL_TIMEOUT).await
+    }
+
+    async fn post_within(
+        &self,
+        port: u16,
+        token: &str,
+        message: &Value,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, String> {
         self.client
             .post(format!("http://127.0.0.1:{port}/mcp"))
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", BACKEND_PROTOCOL_VERSION)
             .bearer_auth(token)
-            .timeout(CALL_TIMEOUT)
+            .timeout(timeout)
             .body(message.to_string())
             .send()
             .await
@@ -518,7 +568,9 @@ impl Bridge {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let answer = self.post(port, &token, &request).await;
+            let answer = self
+                .post_within(port, &token, &request, call_timeout(&request))
+                .await;
             match answer {
                 Ok(http) => {
                     let status = http.status();
@@ -543,6 +595,7 @@ impl Bridge {
                         );
                     }
                     self.start_heartbeat(port, token.clone()).await;
+                    self.tell_list_changed();
                     return match answer_in_body(&content_type, &body, &id) {
                         Some(message) => message,
                         None => response(&id, refusal(NO_ANSWER)),
@@ -562,6 +615,28 @@ impl Bridge {
                 }
                 Err(sentence) => return response(&id, refusal(&sentence)),
             }
+        }
+    }
+
+    /// R7: Videorc answered after the agent app got the offline list; its
+    /// own list (by the agent's sets) is now the truth.
+    fn tell_list_changed(&self) {
+        if !self
+            .served_offline
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let sender = self
+            .notify
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sender) = sender {
+            let _ = sender.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+            }));
         }
     }
 
@@ -603,8 +678,18 @@ async fn handle(bridge: Arc<Bridge>, message: Value) -> Option<Value> {
         (Some(id), "initialize") => Some(response(&id, initialize_result(&params))),
         (Some(id), "ping") => Some(response(&id, json!({}))),
         (Some(id), "tools/list") => Some(match bridge.list_from_app(&message).await {
-            Some(answer) => answer,
-            None => response(&id, tools_list_result()),
+            Some(answer) => {
+                bridge
+                    .served_offline
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                answer
+            }
+            None => {
+                bridge
+                    .served_offline
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                response(&id, tools_list_result())
+            }
         }),
         (Some(id), "prompts/list") => Some(match bridge.list_from_app(&message).await {
             Some(answer) => answer,
@@ -628,6 +713,8 @@ async fn main() {
         discovery: discovery_path(&env_var, &home_dir()),
         token: env_var("VIDEORC_AGENT_TOKEN"),
         heartbeat: tokio::sync::Mutex::new(false),
+        served_offline: std::sync::atomic::AtomicBool::new(false),
+        notify: std::sync::Mutex::new(None),
     });
     if bridge.token.is_none() {
         log(NO_TOKEN);
@@ -635,6 +722,10 @@ async fn main() {
     debug(format!("discovery file: {}", bridge.discovery.display()));
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    *bridge
+        .notify
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(out_tx.clone());
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(message) = out_rx.recv().await {
@@ -686,7 +777,10 @@ mod tests {
         let result = initialize_result(&json!({ "protocolVersion": "2025-06-18" }));
         assert_eq!(result["protocolVersion"], "2025-06-18");
         assert_eq!(result["serverInfo"]["name"], "videorc");
-        assert_eq!(result["capabilities"]["tools"], json!({}));
+        assert_eq!(
+            result["capabilities"]["tools"],
+            json!({ "listChanged": true })
+        );
         assert_eq!(result["capabilities"]["prompts"], json!({}));
         assert_eq!(result["instructions"], agent_tools::catalog().instructions);
         assert_eq!(
@@ -697,10 +791,20 @@ mod tests {
             initialize_result(&json!({}))["protocolVersion"],
             SUPPORTED_PROTOCOL_VERSIONS[0]
         );
+        // Plan 266 R7: offline, Look as this platform's app runs it.
         assert_eq!(
             tools_list_result()["tools"],
-            Value::Array(agent_tools::catalog().mcp_tools())
+            Value::Array(agent_tools::catalog().mcp_tools_for(
+                &agent_tools::AgentGrant::sets(&[agent_tools::AgentToolSet::Look]),
+                Some(platform_app()),
+            ))
         );
+        assert!(tools_list_result()["tools"].as_array().unwrap().len() >= 11);
+        // R6: a tool that can ask gets the longer wait.
+        let call = |name: &str| json!({ "params": { "name": name } });
+        assert_eq!(call_timeout(&call("go_live")), ASK_CALL_TIMEOUT);
+        assert_eq!(call_timeout(&call("get_status")), CALL_TIMEOUT);
+        assert_eq!(call_timeout(&json!({})), CALL_TIMEOUT);
     }
 
     #[test]
@@ -858,6 +962,8 @@ mod tests {
             discovery: PathBuf::from("/nonexistent/agents.json"),
             token: None,
             heartbeat: tokio::sync::Mutex::new(false),
+            served_offline: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Mutex::new(None),
         });
         let answer = handle(
             bridge.clone(),
@@ -880,9 +986,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            answer["result"]["tools"].as_array().unwrap().len(),
-            agent_tools::catalog().tools.len()
+        assert_eq!(answer["result"], tools_list_result());
+        assert!(
+            bridge
+                .served_offline
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the offline list waits for a list_changed"
         );
         let answer = handle(
             bridge.clone(),
@@ -978,6 +1087,8 @@ mod tests {
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
+            served_offline: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Mutex::new(None),
         });
         let answer = handle(good.clone(), call.clone()).await.unwrap();
         assert_eq!(answer["id"], 5);
@@ -997,6 +1108,8 @@ mod tests {
             discovery: discovery.clone(),
             token: Some("vrc_agent_bad".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
+            served_offline: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Mutex::new(None),
         });
         let answer = handle(bad.clone(), call.clone()).await.unwrap();
         assert_eq!(answer["result"]["content"][0]["text"], BAD_TOKEN);
@@ -1007,9 +1120,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            listed["result"]["tools"].as_array().unwrap().len(),
-            agent_tools::catalog().tools.len()
+        // Plan 266 R7: offline, never more than Look.
+        assert_eq!(listed["result"]["tools"], tools_list_result()["tools"]);
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["annotations"]["readOnlyHint"] == true)
         );
         // Agents off: the sentence, at once.
         std::fs::write(
@@ -1022,6 +1140,8 @@ mod tests {
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
+            served_offline: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Mutex::new(None),
         });
         let answer = handle(off, call.clone()).await.unwrap();
         assert_eq!(answer["result"]["content"][0]["text"], TURN_ON_AGENTS);
@@ -1044,6 +1164,8 @@ mod tests {
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
+            served_offline: std::sync::atomic::AtomicBool::new(false),
+            notify: std::sync::Mutex::new(None),
         });
         // Agents goes off while the bridge waits: that sentence, and the
         // file is still the app's.

@@ -318,6 +318,91 @@ pub fn agent_activity_notice(payload: &serde_json::Value) -> Option<Input> {
     Some(agent_notice(&id, title))
 }
 
+// --- An agent asks first (plan 266 D2) -----------------------------------------
+
+/// The event an agent's ask card rides on, and the one that takes cards down.
+pub const AGENT_CONFIRM_EVENT: &str = "agent.confirm";
+pub const AGENT_CONFIRM_CLOSED_EVENT: &str = "agent.confirm.closed";
+
+/// The ask card's words. The card is a kit toast with two buttons: it waits
+/// for the streamer (no timer of its own; the backend closes it at its
+/// deadline), and closing it by hand is Deny.
+pub mod agent_ask_copy {
+    pub const ALLOW: &str = "Allow";
+    pub const DENY: &str = "Deny";
+
+    /// The line under the agent's sentence. Review #3155 (18): a fixed
+    /// line, not a countdown (a toast pushed again every second replays its
+    /// entrance), so it says how long Videorc waits, not how long is left.
+    pub fn description(seconds_left: u64) -> String {
+        if seconds_left == 0 {
+            "It runs only if you allow it.".to_string()
+        } else {
+            format!(
+                "It runs only if you allow it. Videorc waits {seconds_left} s for your answer, then counts it as no."
+            )
+        }
+    }
+}
+
+/// One open ask card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAsk {
+    pub confirm_id: String,
+    pub agent_id: String,
+    /// "Claude Desktop wants to delete the banner Sponsor." (the backend's
+    /// filled catalog sentence; it names the agent).
+    pub sentence: String,
+    /// Epoch ms when the backend stops waiting.
+    pub deadline_at: Option<i64>,
+}
+
+impl AgentAsk {
+    /// One toast per card.
+    pub fn toast_id(&self) -> String {
+        agent_ask_toast_id(&self.confirm_id)
+    }
+
+    /// Whole seconds until the deadline (0 when unknown or past).
+    pub fn seconds_left(&self, now_ms: i64) -> u64 {
+        self.deadline_at
+            .map(|deadline| ((deadline - now_ms).max(0) as u64).div_ceil(1000))
+            .unwrap_or(0)
+    }
+}
+
+pub fn agent_ask_toast_id(confirm_id: &str) -> String {
+    format!("agent-ask:{confirm_id}")
+}
+
+/// An `agent.confirm` payload as a card, or `None` when it lacks an id or a
+/// sentence.
+pub fn agent_ask(payload: &serde_json::Value) -> Option<AgentAsk> {
+    let confirm_id = payload["confirmId"].as_str()?.trim();
+    let sentence = payload["sentence"].as_str()?.trim();
+    if confirm_id.is_empty() || sentence.is_empty() {
+        return None;
+    }
+    Some(AgentAsk {
+        confirm_id: confirm_id.to_string(),
+        agent_id: payload["agentId"].as_str().unwrap_or_default().to_string(),
+        sentence: sentence.to_string(),
+        deadline_at: payload["deadlineAt"].as_i64(),
+    })
+}
+
+/// The cards an `agent.confirm.closed` payload takes down.
+pub fn agent_asks_closed(payload: &serde_json::Value) -> Vec<String> {
+    payload["confirmIds"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `publishOutputTooHeavy`: a finished check found the output too heavy;
 /// the lighter preset is one press. After it runs, the app clears the entry
 /// (`Store::clear(OUTPUT_TOO_HEAVY_KEY, now)`): nothing is left to say.
@@ -561,5 +646,33 @@ mod tests {
         ] {
             assert!(APP.contains(words), "app.ts lacks {words}");
         }
+    }
+
+    #[test]
+    fn an_agent_ask_reads_its_card_and_closes_by_id() {
+        let ask = agent_ask(&serde_json::json!({
+            "confirmId": "ac-3",
+            "agentId": "a1",
+            "agentName": "Claude Desktop",
+            "tool": "go_live",
+            "sentence": "Claude Desktop wants to start the livestream.",
+            "deadlineAt": 10_000,
+        }))
+        .unwrap();
+        assert_eq!(ask.toast_id(), "agent-ask:ac-3");
+        assert_eq!(ask.seconds_left(1_000), 9);
+        assert_eq!(ask.seconds_left(9_500), 1);
+        assert_eq!(ask.seconds_left(20_000), 0);
+        assert_eq!(
+            agent_ask_copy::description(9),
+            "It runs only if you allow it. Videorc waits 9 s for your answer, then counts it as no."
+        );
+        assert!(agent_ask(&serde_json::json!({ "confirmId": "x" })).is_none());
+        assert!(agent_ask(&serde_json::json!({ "sentence": "x" })).is_none());
+        assert_eq!(
+            agent_asks_closed(&serde_json::json!({ "confirmIds": ["ac-1", 2, "ac-3"] })),
+            ["ac-1", "ac-3"]
+        );
+        assert!(agent_asks_closed(&serde_json::json!({})).is_empty());
     }
 }

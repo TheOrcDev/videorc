@@ -154,7 +154,15 @@ mod tests {
             .iter()
             .map(|prompt| prompt.name.as_str())
             .collect();
-        assert_eq!(names, ["go_live_checklist", "stream_recap"]);
+        assert_eq!(
+            names,
+            [
+                "go_live_checklist",
+                "stream_recap",
+                "set_up_my_stream",
+                "after_the_stream"
+            ]
+        );
         let tools = crate::agent_tools::catalog();
         for prompt in &catalog.prompts {
             for tool in &prompt.tools {

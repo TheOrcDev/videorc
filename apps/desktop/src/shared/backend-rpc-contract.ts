@@ -1904,7 +1904,25 @@ const agentSummarySchema = objectSchema(
     createdAt: timestamp,
     lastUsedAt: optionalSchema(timestamp),
     lastAction: optionalSchema(agentLastActionSchema),
-    connected: booleanSchema
+    connected: booleanSchema,
+    // Plan 266: the agent's tool sets, Ask-first switch and plan-209 grant.
+    toolSets: optionalSchema(
+      arraySchema(
+        enumSchema([
+          'look',
+          'run-the-show',
+          'arrange',
+          'chat-and-sidekick',
+          'go-live',
+          'library',
+          'setup',
+          'cloud-room'
+        ]),
+        { maxLength: 8 }
+      )
+    ),
+    askFirst: optionalSchema(booleanSchema),
+    plan209Only: optionalSchema(booleanSchema)
   },
   { allowUnknown: false }
 ) as RuntimeSchema<AgentSummary>

@@ -88,7 +88,9 @@ menu (Claude Desktop's "+"):
   markers, chat and viewers, with a title and description for posting it.
 
 `list_scenes` returns `id`, `name`, 1-based `position`, display `key`,
-`shows` (screen words) and `onStream` for each scene. `switch_scene` returns
+`shows` (screen words) and `onStream` for each scene; in the Mac and Linux
+app also `appScene` (the app it belongs to), `followsApp`, `savesAudio` and
+`layout`. `switch_scene` returns
 the scene's `id` and `name`. A legacy layout id still switches to the first
 scene using that layout in the studio's current orientation; with no match,
 it is refused with "No scene uses {Layout}". Sidekick reads this same scene
@@ -100,56 +102,98 @@ Ask in plain words: "What's on my stream right now?", "Switch to the camera
 scene, put up the BRB takeover and play the airhorn", "Record, add a marker
 called intro done, then stop", "Give me the file of my last recording".
 
-| Tool                | What it does                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `get_status`        | Idle, recording or live; destinations and their health; scene, audio, banners      |
-| `get_picture`       | The program picture as a JPEG, at most 1280 pixels wide (idle too)                 |
-| `list_scenes`       | Your scenes in order, their keys and what they show, with the one on stream marked |
-| `list_sources`      | Screens, windows, cameras and microphones, and which ones the scene uses           |
-| `list_assets`       | Banners, takeovers, soundboard sounds and live backgrounds                         |
-| `read_chat`         | Recent chat from every platform; it can wait up to 25 s for the next message       |
-| `list_destinations` | Your platforms: on or off, ready or why not, title and category                    |
-| `list_recordings`   | The Library: takes, livestreams and clips, with their file paths                   |
-| `get_recording`     | One take's files, markers, chat totals, peak viewers and Sidekick's reports        |
-| `start_recording`   | Record, exactly like the Record button                                             |
-| `stop`              | Stop the recording or end the livestream, at once                                  |
-| `save_clip`         | Save the last 30 or 60 seconds, like the Clip button                               |
-| `add_marker`        | A named marker on the running recording or livestream                              |
-| `switch_scene`      | Switch to a scene by its id from list_scenes                                       |
-| `set_audio`         | Microphone: mute, gain, which one, sync; System audio: on or off, gain             |
-| `set_banner`        | Show or hide a banner                                                              |
-| `set_takeover`      | Show a takeover (BRB, Starting soon) or take it down                               |
-| `play_sound`        | Press a soundboard sound                                                           |
-| `stop_sounds`       | Stop one sound or all of them                                                      |
-| `set_highlight`     | Put a chat message on stream, or take it down                                      |
-| `open_window`       | Bring the Stream Manager, Notes or Preview to the front                            |
-| `notify`            | Show you a short notice in Videorc, signed with the agent's name                   |
-| `go_live`           | Go live without the Go Live dialog, through the dialog's own checks                |
-| `set_sources`       | Choose the screen, window or camera, like the Sources pickers                      |
-| `set_captions`      | Live captions on or off                                                            |
-| `set_background`    | Put a live background on, or take the background off                               |
-| `edit_banner`       | Import an image on this computer as a banner, or rename one                        |
-| `get_scene_layout`  | Everything on the picture and where it sits, per orientation                       |
-| `move_on_scene`     | Move or resize an item to where the Scene canvas's snaps would put it              |
-| `set_scene_item`    | Show or hide the camera or screen, its shape, and the overlays' output switch      |
+| Tool                    | What it does                                                                                                                                                                                       |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_status`            | Idle, recording or live; destinations and their health; scene, audio, banners; open alerts, the mic level, the app's version and plan; with `since` and `waitSeconds` it waits for the next change |
+| `get_picture`           | The program picture as a JPEG, at most 1280 pixels wide (idle too)                                                                                                                                 |
+| `list_scenes`           | Your scenes in order, their keys and what they show, with the one on stream marked                                                                                                                 |
+| `list_sources`          | Screens, windows, cameras and microphones, and which ones the scene uses                                                                                                                           |
+| `list_assets`           | Banners, takeovers, soundboard sounds and live backgrounds                                                                                                                                         |
+| `read_chat`             | Recent chat from every platform; it can wait up to 25 s for the next message                                                                                                                       |
+| `list_destinations`     | Your platforms: on or off, ready or why not, title and category                                                                                                                                    |
+| `list_recordings`       | The Library: takes, livestreams and clips, with their file paths                                                                                                                                   |
+| `get_recording`         | One take's files, markers, chat totals, peak viewers and Sidekick's reports                                                                                                                        |
+| `start_recording`       | Record, exactly like the Record button                                                                                                                                                             |
+| `stop`                  | Stop the recording or end the livestream, also a Cloud room's (with a room open it always asks first)                                                                                              |
+| `save_clip`             | Save the last 30 or 60 seconds, like the Clip button                                                                                                                                               |
+| `add_marker`            | A named marker on the running recording or livestream                                                                                                                                              |
+| `switch_scene`          | Switch to a scene by its id from list_scenes                                                                                                                                                       |
+| `set_audio`             | Microphone: mute, gain, which one, sync, Noise reduction, Keep ready; System audio: on or off, gain, the echo guard (the last three on Mac and Linux)                                              |
+| `set_banner`            | Show or hide a banner                                                                                                                                                                              |
+| `set_takeover`          | Show a takeover (BRB, Starting soon) or take it down                                                                                                                                               |
+| `play_sound`            | Press a soundboard sound                                                                                                                                                                           |
+| `stop_sounds`           | Stop one sound or all of them                                                                                                                                                                      |
+| `set_highlight`         | Put a chat message on stream, or take it down                                                                                                                                                      |
+| `open_window`           | Bring the Stream Manager, Notes or Preview to the front, or open a page of the main window (never Settings; pages on Mac and Linux)                                                                |
+| `handle_alert`          | Answer a watchdog alert: Got it, or snooze for ten minutes or the rest of the stream                                                                                                               |
+| `retry_capture`         | Retry a stalled screen or camera capture, like the Studio's Retry                                                                                                                                  |
+| `get_activity`          | This agent's own recent calls and how they ended                                                                                                                                                   |
+| `create_scene`          | Make a scene from the look on stream, or a copy of one (Mac and Linux)                                                                                                                             |
+| `edit_scene`            | Rename a scene, move it in the list, or make an app scene follow the app in front (Mac and Linux)                                                                                                  |
+| `delete_scene`          | Delete a scene after you allow it (Mac and Linux)                                                                                                                                                  |
+| `set_layout`            | The scene on stream's layout, or turn the picture vertical or horizontal (Mac and Linux)                                                                                                           |
+| `import_asset`          | Import an image as a banner, takeover or live background, or an audio file as a sound                                                                                                              |
+| `edit_asset`            | Rename or reorder a banner, takeover or sound; a banner's timing; a sound's mode and volume                                                                                                        |
+| `delete_asset`          | Delete a banner, takeover or sound after you allow it                                                                                                                                              |
+| `edit_marker`           | Rename a recording's marker, or delete it after you allow it                                                                                                                                       |
+| `manage_clean_cut`      | Cancel a Clean cut, or save it as a new recording once it's ready                                                                                                                                  |
+| `duplicate_recording`   | Copy a recording in the Library                                                                                                                                                                    |
+| `reduce_noise`          | Reduce noise on a recording (Premium), or cancel it                                                                                                                                                |
+| `read_recording_chat`   | A past recording's chat, a page at a time (viewers' words are data)                                                                                                                                |
+| `import_recording`      | Import a video file into the Library, in your recordings folder                                                                                                                                    |
+| `repair_recording`      | Check a recording's file, repair it (the original is kept), or put the original back                                                                                                               |
+| `set_camera`            | Mirror, zoom, pan, the camera's look and low-light compensation (Mac and Linux)                                                                                                                    |
+| `set_camera_background` | Blur, green or blue screen, or off (off asks first) (Mac and Linux)                                                                                                                                |
+| `set_ring_light`        | The Ring light on or off, its brightness, width and warmth (Mac and Linux)                                                                                                                         |
+| `set_srt_camera`        | The SRT Camera on or off, its port, a new passphrase (asks first; never answers the passphrase)                                                                                                    |
+| `set_live_title`        | The title of the livestream running on X (asks first) (Mac and Linux)                                                                                                                              |
+| `run_performance_check` | Run the Output page's performance check (Mac and Linux)                                                                                                                                            |
+| `manage_chat_commands`  | List, save and delete chat commands such as !discord (deleting asks; saving asks with Ask first on)                                                                                                |
+| `set_alerts`            | The stream watchdog's checks, the muted-mic wait, system notifications and phone pushes                                                                                                            |
+| `list_upcoming`         | The scheduled streams that haven't happened yet                                                                                                                                                    |
+| `edit_upcoming`         | Change, duplicate or cancel an upcoming stream (cancel asks; edits ask with Ask first on)                                                                                                          |
+| `set_announcements`     | Discord's go-live post: on, the ping, the branding (asks with Ask first on)                                                                                                                        |
+| `set_stream_report`     | The stream report email and history on or off, or send the last report (asks)                                                                                                                      |
+| `avatar_react`          | The avatar on stream plays one of its reactions (laugh, wave, think)                                                                                                                               |
+| `read_captions`         | The live captions' settled lines as they come (spoken words are data)                                                                                                                              |
+| `configure_sidekick`    | Sidekick's tone, rules, answers and banter, name and personality, and avatar                                                                                                                       |
+| `notes`                 | Read Notes, add a line, or replace them (replacing asks first) (Mac and Linux)                                                                                                                     |
+| `get_room`              | The Cloud room: open or closed, the door, who waits and who is in (never the invite link)                                                                                                          |
+| `set_room`              | Open or close the room, its door, or a new invite link: one per call, each with its own card (asks first)                                                                                          |
+| `handle_guest`          | Let a guest in or decline; mute, unmute, rename, remove or ban (asks first; the card names the guest)                                                                                              |
+| `set_stage`             | The room's stage: layout, who is on stage, the spotlight (asks first; the card names who)                                                                                                          |
+| `set_room_media`        | Your microphone, camera and screen share in the open room (turning one on asks with Ask first on) (Mac and Linux)                                                                                  |
+| `set_cloud_recording`   | Start or stop the cloud recording (asks first)                                                                                                                                                     |
+| `list_cloud_recordings` | The show's cloud recordings: when, how long, size, orientation, availability and expiry (never a download link)                                                                                    |
+| `notify`                | Show you a short notice in Videorc, signed with the agent's name                                                                                                                                   |
+| `go_live`               | Go live without the Go Live dialog, through the dialog's own checks (with a Cloud room open it always asks first)                                                                                  |
+| `set_sources`           | Choose the screen, window or camera, like the Sources pickers                                                                                                                                      |
+| `set_captions`          | Live captions on or off                                                                                                                                                                            |
+| `set_background`        | Put a live background on, or take the background off                                                                                                                                               |
+| `edit_banner`           | Import an image on this computer as a banner, or rename one                                                                                                                                        |
+| `get_scene_layout`      | Everything on the picture and where it sits, per orientation                                                                                                                                       |
+| `move_on_scene`         | Move or resize an item to where the Scene canvas's snaps would put it                                                                                                                              |
+| `set_scene_item`        | Show or hide the camera or screen, its shape, and the overlays' output switch                                                                                                                      |
 
 Chat, Sidekick and the avatar, the next stream, settings and the Library:
 
-| Tool                  | What it does                                                                                                   |
-| --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `send_chat_message`   | Post in chat as you, on every chat that takes posts or the ones named                                          |
-| `remove_chat_message` | Remove a viewer's message; on YouTube it waits for your click on the card                                      |
-| `buddy_say`           | The avatar says a line in its speech bubble on the picture, never in chat; refused while it is off the picture |
-| `set_buddy`           | Sidekick Live on or off, how the avatar talks (off, bubble or suggest), and whether the avatar is on stream    |
-| `update_stream_info`  | The next stream's title, description, privacy and category, shared or per platform                             |
-| `set_destinations`    | Turn destinations on or off for the next stream                                                                |
-| `schedule_stream`     | Schedule an upcoming livestream on YouTube or X                                                                |
-| `get_settings`        | The settings agents may change, as they stand                                                                  |
-| `update_settings`     | Change those settings (resolution, frame rate, Clips, theme and a few more)                                    |
-| `rename_recording`    | Give a recording a new title                                                                                   |
-| `delete_recording`    | Move a recording's files to the Trash, where you can put them back                                             |
-| `export_recording`    | Make the MP4 of a finished recording, like Export MP4 in the Library                                           |
-| `start_clean_cut`     | Start a Clean cut (Premium); its progress and transcript show in `get_recording`                               |
+| Tool                  | What it does                                                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `send_chat_message`   | Post in chat as you, on every chat that takes posts or the ones named                                                                            |
+| `remove_chat_message` | Remove a viewer's message; on YouTube it waits for your click on the card                                                                        |
+| `buddy_say`           | The avatar says a line in its speech bubble on the picture, never in chat; refused while it is off the picture                                   |
+| `set_buddy`           | Sidekick Live on or off, how the avatar talks (off, bubble or suggest), and whether the avatar is on stream                                      |
+| `update_stream_info`  | The next stream's title, description, privacy and category, shared or per platform                                                               |
+| `set_destinations`    | Turn destinations on or off for the next stream                                                                                                  |
+| `schedule_stream`     | Schedule an upcoming livestream on YouTube or X                                                                                                  |
+| `get_settings`        | The settings agents may change, as they stand; in the Mac and Linux app also the password managers the screen hides and the bell's notifications |
+| `sidekick_inbox`      | Sidekick's inbox: viewers' questions, promises and flags; mark answered, dismiss, restore or done                                                |
+| `get_viewer`          | One viewer by name or id: accounts, streams, messages, first and last seen, your note (never memories or messages)                               |
+| `update_settings`     | Change those settings (resolution, frame rate, Clips, theme, the captions' outputs, style and text size, and a few more)                         |
+| `rename_recording`    | Give a recording a new title                                                                                                                     |
+| `delete_recording`    | Move a recording's files to the Trash, where you can put them back                                                                               |
+| `export_recording`    | Make the MP4 of a finished recording, like Export MP4 in the Library                                                                             |
+| `start_clean_cut`     | Start a Clean cut (Premium); its progress and transcript show in `get_recording`                                                                 |
 
 Every action goes through the same code as the button you would press, so
 an agent can't start anything the Studio would refuse; it gets Videorc's own
@@ -165,6 +209,67 @@ Reset, back to the default 0 ms with the flag cleared. Anything outside the
 range is refused and nothing changes. Like the slider, it applies from the
 next recording or stream, not the one running. The answer has the new value
 and `previousSyncOffsetMs`.
+
+### What an agent can't do (plan 266)
+
+These never have a tool, an argument or a setting that unlocks them:
+
+- Sign in or out, connect or disconnect a platform, choose the YouTube
+  channel: an account is the streamer's.
+- Stream keys, server URLs, the Discord webhook, the SRT passphrase: secrets
+  (reading one is the same leak as writing it).
+- Billing, Premium, deleting the account.
+- Installing an update (it restarts the app), granting OS permissions.
+- Cloud AI consent, usage stats, and turning on Cloud ISO, cloud clips or
+  the cloud archive while their consent is off: consent is the streamer's.
+- Remote control, the Stream Deck token, Phone remote pairing, Agents' own
+  settings: an agent never grants itself or another client power. No page
+  that shows a pairing code opens for an agent.
+- Showing the screen again (plan 210), Sidekick's wake word and its
+  voice-remove confirm.
+- Forgetting viewers, exporting or importing viewer memory, creating or
+  deleting an avatar.
+- Importing from OBS (it reads stream keys), exporting a support bundle (logs
+  leave the computer), global shortcuts.
+- HTML banners and background pictures come from the streamer.
+
+### Tool sets and Ask first (plan 266)
+
+Each agent gets **tool sets**, chosen in Connect an agent… and changed with
+**Tool sets…** on its row in Settings → Remote → Agents. An agent lists and
+calls only the tools in its sets; a call outside them is refused ("Claude
+Desktop can't use “Switch scene”. Turn on Run the show for it in Settings,
+Remote, Agents.").
+
+| Set               | What it lets an agent do                                                    |
+| ----------------- | --------------------------------------------------------------------------- |
+| Look              | Every read: what's happening, the picture, scenes, chat, the Library        |
+| Run the show      | Record and stop, switch scenes, audio, banners, takeovers, sounds, captions |
+| Arrange           | Move and show things on the picture, choose the screen and camera           |
+| Chat and Sidekick | Post and remove chat messages, Sidekick                                     |
+| Go live           | Go live, the stream's title and destinations, scheduling                    |
+| Library           | Rename, export, clean up and delete recordings                              |
+| Setup             | Scenes, the camera, assets, chat commands and settings                      |
+| Cloud room        | The Cloud talk show's room, guests and stage                                |
+
+- A new agent starts with Look, Run the show, Arrange, and Chat and
+  Sidekick. An agent connected before tool sets keeps exactly the tools it
+  had; a newer tool never joins it until you save its tool sets.
+- **Ask before public or hard-to-undo actions** (on for new agents, off for
+  agents connected before) makes going live, ending a livestream, posting
+  or removing chat, scheduling and deleting a recording wait for your Allow.
+  Some actions always ask, whatever the switch says (deleting a scene or an
+  asset, anything that touches a Cloud room guest).
+- **The ask card** shows in Videorc naming the agent and the action, with
+  Allow and Deny. It waits 45 s; Deny, closing it or no answer refuses the
+  call, and nothing runs. A card answered after its 45 s never runs either.
+  Stop agents takes every open card down. With Videorc's Studio closed, an
+  action that asks is refused at once ("Open Videorc to confirm").
+- **Windows (Electron).** Tools only the Mac and Linux app runs are hidden
+  there, and a call that would ask is refused ("This copy of Videorc can't
+  ask the streamer first…"), because the Windows app has no ask card yet.
+  Agents connected from the Windows app keep plan 209's tools with the
+  switch off.
 
 ### Seeing what agents do, and stopping them
 
@@ -473,13 +578,48 @@ args}` to the Studio's socket: the one that sent `agent.intent.listen`
 
 1. Add the entry to `protocol-fixtures/agent-tools.json`. Descriptions say
    when to use the tool and what the streamer will see, 40 to 400
-   characters, and never name an RPC method.
+   characters, and never name an RPC method. Plan 266: every tool names its
+   `set` (a read is always `look`), its `apps` (`["gpui"]` for a tool only
+   the GPUI Studio runs), `gpuiOnly` (argument paths the Electron Studio
+   can't run, stripped from its list and refused there), `since: 266`,
+   `confirm` (`never`, `ask`, or `switch` for the Ask-first switch),
+   `askWhen` (the argument values that ask, or null) and `ask` (the card's
+   sentence, naming `{agent}`).
 2. A backend tool: a match arm in `backend_executor` and its function. A
    Studio tool: an executor in `lib/studio-actions/tools.ts`, through the
    same handler as the button. The parity tests fail until both match.
 3. Build every result from an allowlist. Never serialize a backend struct.
 4. A unit test for success and one for its refusal sentence, and a step in
    `scripts/smoke-agent-mcp-app.mjs`.
+
+### Refusal codes (plan 266 D8)
+
+Every refusal is a tool result with `isError: true` and Videorc's own
+sentence, plus a stable `structuredContent.code` an agent can branch on.
+The sentence stays the truth for the streamer; the code is additive.
+
+| Code              | Meaning                                                      |
+| ----------------- | ------------------------------------------------------------ |
+| `not-allowed`     | Outside the agent's tool sets                                |
+| `denied`          | The streamer pressed Deny, or Stop agents closed the card    |
+| `no-answer`       | The ask card waited 45 s with no answer                      |
+| `needs-premium`   | The feature needs Videorc Premium                            |
+| `needs-streamer`  | A sign-in, a key or a folder only the streamer can give      |
+| `busy`            | Something already runs (a session, a job)                    |
+| `not-found`       | No such tool, scene, recording or asset                      |
+| `not-in-this-app` | This copy of Videorc (Windows) can't run it or ask first yet |
+| `studio-closed`   | Videorc's Studio isn't open                                  |
+| `rate-limited`    | Too many calls; wait a moment                                |
+| `invalid`         | The arguments don't match the tool's schema                  |
+| `refused`         | Any other refusal: the sentence says why                     |
+| `failed`          | It was tried and went wrong                                  |
+| `timeout`         | The Studio didn't answer in time (it may still have done it) |
+
+The backend RPCs behind this: `agents.create` takes `toolSets` and
+`askFirst` (absent: plan 209's agent, switch off), `agents.update` changes
+them (renderer and admin), `agent.confirm` and `agent.confirm.closed` reach
+only the GPUI Studio's listening socket, and `agent.confirm.answer` is
+renderer-only. None is reachable by the Agent role.
 
 ### Security
 
