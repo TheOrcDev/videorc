@@ -803,7 +803,7 @@ mod tests {
             sets,
             ["look", "run-the-show", "arrange", "chat-and-sidekick"]
         );
-        assert!(NEW_AGENT_ASKS_FIRST);
+        const { assert!(NEW_AGENT_ASKS_FIRST) };
         let sets = toggled_sets(&sets, "setup", true);
         assert_eq!(sets.last().map(String::as_str), Some("setup"));
         let sets = toggled_sets(&sets, "go-live", true);
