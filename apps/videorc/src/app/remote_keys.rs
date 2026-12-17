@@ -86,6 +86,14 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
         } => stream_manager::window::screen_swap(presenting, monitor, cx),
         // Plan 263 R7: the ring light key answers with its own reason.
         AppRemoteAction::RingLight(verb) => crate::ring_light::remote(*verb, cx),
+        // Plan 266 M8: the bell's list (JSON rides the message).
+        AppRemoteAction::NotificationList => match cx
+            .try_global::<crate::screens::notifications::Shared>()
+            .map(|shared| shared.0.clone())
+        {
+            Some(hub) => (true, Some(hub.read(cx).agent_list().to_string())),
+            None => (false, None),
+        },
         // Plan 266 M8: an agent's Notes (the text rides the message).
         AppRemoteAction::Notes { append, replace } => {
             match notes::window::agent_notes(append.clone(), replace.clone(), cx) {
@@ -113,7 +121,8 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
                 AppRemoteAction::StreamManagerScreenSwap { .. }
                 | AppRemoteAction::RingLight(_)
                 | AppRemoteAction::RingLightSettings { .. }
-                | AppRemoteAction::Notes { .. } => unreachable!(),
+                | AppRemoteAction::Notes { .. }
+                | AppRemoteAction::NotificationList => unreachable!(),
             };
             if done {
                 accepted()

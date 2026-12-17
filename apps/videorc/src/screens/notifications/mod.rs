@@ -143,6 +143,27 @@ impl TooHeavySlot {
 }
 
 impl Hub {
+    /// Plan 266 M8: the bell's entries for an agent, newest first: title,
+    /// detail, tone and state; nothing else of the store.
+    pub fn agent_list(&self) -> serde_json::Value {
+        let mut entries: Vec<&Entry> = self.store.snapshot().iter().collect();
+        entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        serde_json::Value::Array(
+            entries
+                .into_iter()
+                .take(50)
+                .map(|entry| {
+                    serde_json::json!({
+                        "title": entry.title,
+                        "detail": entry.detail,
+                        "tone": entry.tone,
+                        "state": entry.state,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn new(
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,

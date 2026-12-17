@@ -107,6 +107,9 @@ pub enum AppRemoteAction {
         append: Option<String>,
         replace: Option<String>,
     },
+    /// Plan 266 M8: the notification list as the bell shows it (read only).
+    /// The app answers accepted with the list as JSON in the message.
+    NotificationList,
 }
 
 /// Plan 263 R7: the ring light key's three forms.
@@ -289,6 +292,11 @@ impl<B: StudioBackend> Studio<B> {
     ) -> IntentOutcome {
         self.ask_app(AppRemoteAction::Notes { append, replace })
             .await
+    }
+
+    /// Plan 266 M8: the bell's list, read by the app.
+    pub(super) async fn agent_notification_list(&self) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::NotificationList).await
     }
 
     /// `streamManagerFrontOrClose`: the Screen key held.

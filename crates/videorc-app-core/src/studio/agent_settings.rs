@@ -203,10 +203,40 @@ impl<B: StudioBackend> Studio<B> {
         }
         let snapshot = self.snapshot();
         let vcam = self.read_virtual_camera_status().await;
-        AgentIntentOutcome::ok(
-            "The settings agents can change, as they stand.",
-            curated_settings_json(&snapshot, vcam.as_ref()),
-        )
+        let mut settings = curated_settings_json(&snapshot, vcam.as_ref());
+        // Plan 266 M8 (read only): the password managers that hide the
+        // screen (an agent may read the list, never weaken it), and the
+        // bell's notifications.
+        let privacy = &snapshot.settings.families.privacy;
+        let removed: Vec<String> = privacy
+            .removed_password_manager_bundle_ids
+            .iter()
+            .map(|id| id.to_lowercase())
+            .collect();
+        let mut managers: Vec<String> = super::families::BUILT_IN_PASSWORD_MANAGERS
+            .iter()
+            .filter(|(_, ids)| !ids.iter().any(|id| removed.contains(&id.to_lowercase())))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        managers.extend(
+            privacy
+                .added_password_managers
+                .iter()
+                .map(|added| added.name.clone()),
+        );
+        settings["passwordManagers"] = json!({
+            "hideScreen": privacy.hide_for_password_managers,
+            "apps": managers,
+        });
+        let (ok, message) = self.agent_notification_list().await;
+        if ok
+            && let Some(list) = message
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            settings["notifications"] = list;
+        }
+        AgentIntentOutcome::ok("The settings agents can change, as they stand.", settings)
     }
 
     pub(super) async fn agent_update_settings(&self, args: &Value) -> AgentIntentOutcome {

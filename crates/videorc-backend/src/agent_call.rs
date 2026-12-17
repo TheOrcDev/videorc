@@ -369,6 +369,12 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
                 state, agent, args,
             ))
         }),
+        "sidekick_inbox" => Some(|state, agent, args| {
+            Box::pin(crate::agent_sidekick::sidekick_inbox(state, agent, args))
+        }),
+        "get_viewer" => Some(|state, agent, args| {
+            Box::pin(crate::agent_sidekick::get_viewer(state, agent, args))
+        }),
         "read_captions" => Some(|state, agent, args| {
             Box::pin(crate::agent_sidekick::read_captions(state, agent, args))
         }),
