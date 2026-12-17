@@ -42,6 +42,7 @@ pub mod resources;
 pub mod restart;
 pub mod ring_light;
 pub mod scenes;
+pub mod session_end;
 pub mod settings_page;
 pub mod shortcuts;
 pub mod smoke;
@@ -63,5 +64,7 @@ pub use studio::{
     SessionEffect, SessionPhase, SessionStartIntent, StartOutcome, StopOrigin, Studio,
     StudioBackend, StudioConfig, StudioSnapshot,
 };
-pub use supervisor::{BackendState, StopOutcome, Supervisor, SupervisorConfig, Tone};
+pub use supervisor::{
+    BackendState, StopOutcome, Supervisor, SupervisorConfig, SupervisorSessionEnd, Tone,
+};
 pub use videorc_protocol as protocol;

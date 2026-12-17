@@ -543,3 +543,203 @@ async fn a_spawn_the_ledger_cannot_record_ends_its_generation() {
     let outcome = supervisor.stop().await;
     assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
 }
+
+/// Every state the supervisor publishes from now on.
+fn record_states(supervisor: &Supervisor) -> Arc<std::sync::Mutex<Vec<BackendState>>> {
+    let mut states = supervisor.state();
+    // The state now is not news.
+    states.borrow_and_update();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    tokio::spawn(async move {
+        while states.changed().await.is_ok() {
+            let state = states.borrow_and_update().clone();
+            record.lock().unwrap().push(state);
+        }
+    });
+    seen
+}
+
+/// Ends the backend the way Windows does at sign-out: from outside, at once.
+fn end_from_outside(pid: u32) {
+    // SAFETY: a pid this test's supervisor started and still owns.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}
+
+fn restarted(seen: &[BackendState]) -> bool {
+    seen.iter().any(|state| {
+        matches!(
+            state,
+            BackendState::Starting { .. } | BackendState::Ready { .. }
+        )
+    })
+}
+
+/// B8: Windows asks, the backend is ended while its screen is up, and the
+/// person presses Cancel: nothing restarts while Windows asks (well past
+/// the ladder's first delay), then one fresh start, never counted as an
+/// attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_out_holds_restarts_and_cancel_starts_one_fresh() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { generation: 1 })
+    })
+    .await;
+    // A permission restart asked for meanwhile is refused, not queued.
+    assert!(
+        supervisor
+            .restarter()
+            .restart("camera granted")
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            !restarted(&seen),
+            "nothing restarts while Windows asks: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|state| matches!(state, BackendState::Restarting { .. })),
+            "no ladder attempt is spent: {seen:?}"
+        );
+    }
+    session_end.signal(SessionEndSignal::End { ending: false });
+    let second = wait_for_state(
+        &supervisor,
+        Duration::from_secs(20),
+        "the fresh start",
+        |s| matches!(s, BackendState::Ready { generation: 2, .. }),
+    )
+    .await;
+    assert_ne!(second.bootstrap().unwrap().pid, first.pid);
+    assert!(
+        seen.lock().unwrap().iter().any(|state| matches!(
+            state,
+            BackendState::Starting {
+                generation: 2,
+                attempt: None
+            }
+        )),
+        "a fresh start, not an attempt: {:?}",
+        seen.lock().unwrap()
+    );
+    // No leak: the next crash goes up the ladder as before.
+    end_from_outside(second.bootstrap().unwrap().pid);
+    let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the ladder", |s| {
+        matches!(s, BackendState::Restarting { .. })
+    })
+    .await;
+    let BackendState::Restarting { attempt, .. } = restarting else {
+        unreachable!()
+    };
+    assert_eq!(attempt, 1, "the budget was reset by the cancel");
+    wait_for_state(&supervisor, Duration::from_secs(20), "generation 3", |s| {
+        matches!(s, BackendState::Ready { generation: 3, .. })
+    })
+    .await;
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+/// B8, in Windows' real order: the backend is ended about 100 ms before
+/// the main window is asked, so the query lands while the first restart
+/// waits out its delay. That restart never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_after_the_backend_went_holds_the_pending_restart() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(
+        &supervisor,
+        Duration::from_secs(10),
+        "the restart delay",
+        |s| matches!(s, BackendState::Restarting { attempt: 1, .. }),
+    )
+    .await;
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !restarted(&seen.lock().unwrap()),
+        "the pending restart never ran: {:?}",
+        seen.lock().unwrap()
+    );
+    session_end.signal(SessionEndSignal::End { ending: false });
+    wait_for_state(
+        &supervisor,
+        Duration::from_secs(20),
+        "the fresh start",
+        |s| matches!(s, BackendState::Ready { generation: 2, .. }),
+    )
+    .await;
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+/// B8: the session ends (WM_ENDSESSION(TRUE)): nothing restarts, and the
+/// app's quit still stops cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_ends_restarts_nothing() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { .. })
+    })
+    .await;
+    session_end.signal(SessionEndSignal::End { ending: true });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !restarted(&seen.lock().unwrap()),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+    assert!(fake.ledger_pids().iter().all(|pid| !process_is_alive(*pid)));
+}

@@ -2301,6 +2301,9 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => {}
             }
+            // B8: a session a Windows sign-out ended was reported above;
+            // a later failure is Videorc's own again.
+            inner.session.forget_ended_by_windows();
             commands.extend(inner.take_settings_hold_notice());
             inner.bootstrapped = true;
             (effects, commands)
@@ -3560,6 +3563,36 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.publish();
         self.post(commands);
+    }
+
+    /// B8: Windows ended the backend because the person began to sign out
+    /// (`BackendState::SessionEnding`). If they press Cancel, the session it
+    /// ended is reported as Windows' doing once the backend is back, not as
+    /// "stopped unexpectedly".
+    pub fn note_backend_ended_by_windows(&self) {
+        self.lock().session.note_ended_by_windows();
+    }
+
+    /// B8: follows the supervisor's state for as long as it runs: each
+    /// `SessionEnding` marks the session Windows ended
+    /// ([`Self::note_backend_ended_by_windows`]). Off Windows nothing ever
+    /// publishes that state.
+    pub async fn follow_session_end(
+        self: Arc<Self>,
+        mut state: watch::Receiver<crate::supervisor::BackendState>,
+    ) {
+        loop {
+            let ending = matches!(
+                &*state.borrow_and_update(),
+                crate::supervisor::BackendState::SessionEnding { .. }
+            );
+            if ending {
+                self.note_backend_ended_by_windows();
+            }
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// A read straight from the cache.
@@ -4844,6 +4877,7 @@ mod tests {
                 session_id: Some("rec-1".to_string()),
                 output_path: Some("/tmp/rec.mp4".to_string()),
                 at: Instant::now(),
+                ended_by_windows: false,
             })),
             microphone_notice: Some(Some(MicrophoneNotice {
                 audio_issues: vec![AudioIssue {

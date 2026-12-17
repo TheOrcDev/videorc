@@ -1213,6 +1213,7 @@ fn the_runtime_alert_puts_the_failure_before_the_microphone() {
         session_id: Some("s1".to_string()),
         output_path: Some("/tmp/a.mkv".to_string()),
         at: Instant::now(),
+        ended_by_windows: false,
     });
     failed.session.microphone_notice = Some(microphone_notice(MicrophonePhase::Active, &[]));
     let alert = runtime_alert(&failed).unwrap();

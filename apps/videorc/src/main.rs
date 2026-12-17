@@ -494,6 +494,9 @@ fn main() -> Result<()> {
             }
         }
     });
+    // B8: Windows ended the backend for a sign-out. If the person cancels,
+    // the session it ended is reported as Windows' doing, not a surprise.
+    runtime.spawn(studio.clone().follow_session_end(supervisor.state()));
     let mut connection_lines = client.state();
     runtime.spawn(async move {
         loop {
@@ -665,6 +668,9 @@ fn main() -> Result<()> {
     let smoke_preview = preview_slot.clone();
     let remote_preview = preview_slot.clone();
     let studio_state = studio.watch();
+    // B8: Windows' session end reaches the supervisor's hold.
+    #[cfg(target_os = "windows")]
+    let session_end = supervisor.session_end();
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
@@ -759,6 +765,7 @@ fn main() -> Result<()> {
         // the sign-out raised, only while it is still that question (gap M8).
         #[cfg(target_os = "windows")]
         {
+            ExitGuard::set_session_end(session_end.clone(), cx);
             let withdraw_studio = studio.clone();
             ExitGuard::set_withdrawer(
                 Rc::new(move |kind, _| {

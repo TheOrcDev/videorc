@@ -61,6 +61,10 @@ pub struct ExitGuard {
     /// request, withdrawn only while it is still that exit's).
     #[cfg(target_os = "windows")]
     withdrawer: Option<Answerer>,
+    /// Windows (B8): the supervisor's hold, told about every session end
+    /// straight from the window procedure.
+    #[cfg(target_os = "windows")]
+    session_end: Option<videorc_app_core::SupervisorSessionEnd>,
     main_window: Option<AnyWindowHandle>,
 }
 
@@ -109,6 +113,8 @@ impl ExitGuard {
             answerer: None,
             #[cfg(target_os = "windows")]
             withdrawer: None,
+            #[cfg(target_os = "windows")]
+            session_end: None,
             main_window: None,
         });
         // The Dock's Quit, a logout and a restart ask the same question.
@@ -161,13 +167,27 @@ impl ExitGuard {
     /// question goes up on the app's next turn. Cancel on Windows' screen
     /// takes that question back, so a later "End livestream and quit" never
     /// quits after a sign-out the person called off.
+    ///
+    /// B8: Windows ends the backend before it asks, so every query and its
+    /// answer also go straight to the supervisor, which holds restarts
+    /// until Windows answers (a send, safe inside the window procedure).
     #[cfg(target_os = "windows")]
     fn hold_session_end(window: &Window, cx: &mut App) {
         use crate::platform::windows::window_hooks::{self, SessionEnd};
+        use videorc_app_core::session_end::SessionEndSignal;
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<SessionEnd>();
+        let supervisor = cx.global::<Self>().session_end.clone();
         let held = window_hooks::hold_session_end(
             window,
             Box::new(move |event| {
+                let signal = match event {
+                    SessionEnd::Query => Some(SessionEndSignal::Query),
+                    SessionEnd::End { ending } => Some(SessionEndSignal::End { ending }),
+                    SessionEnd::Asked | SessionEnd::Cancelled => None,
+                };
+                if let (Some(supervisor), Some(signal)) = (&supervisor, signal) {
+                    supervisor.signal(signal);
+                }
                 let _ = events.send(event);
             }),
         );
@@ -181,6 +201,8 @@ impl ExitGuard {
                         Self::may_exit(AppExitKind::Quit, cx);
                     }
                     SessionEnd::Cancelled => Self::withdraw_question(AppExitKind::Quit, cx),
+                    // The supervisor heard these in the window procedure.
+                    SessionEnd::Query | SessionEnd::End { .. } => {}
                 });
             }
         })
@@ -311,6 +333,14 @@ impl ExitGuard {
     pub fn set_withdrawer(withdrawer: Answerer, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.global_mut::<Self>().withdrawer = Some(withdrawer);
+        }
+    }
+
+    /// Windows (B8): the supervisor's hold. Set before the main window opens.
+    #[cfg(target_os = "windows")]
+    pub fn set_session_end(session_end: videorc_app_core::SupervisorSessionEnd, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().session_end = Some(session_end);
         }
     }
 

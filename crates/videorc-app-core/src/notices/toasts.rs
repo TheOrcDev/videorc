@@ -244,6 +244,14 @@ pub mod copy {
     /// `sessionRuntimeNoticeTitle` for a session that died.
     pub const LIVESTREAM_STOPPED_UNEXPECTEDLY: &str = "Livestream stopped unexpectedly";
     pub const RECORDING_STOPPED_UNEXPECTEDLY: &str = "Recording stopped unexpectedly";
+    /// B8: a session Windows ended when the person began to sign out, shut
+    /// down or restart (and then pressed Cancel). Windows ends Videorc's
+    /// engine before it shows its screen, so Cancel can't save the session.
+    pub const WINDOWS_SIGN_OUT_ENDED_LIVESTREAM: &str = "Windows ended the livestream";
+    pub const WINDOWS_SIGN_OUT_ENDED_RECORDING: &str = "Windows ended the recording";
+    pub const WINDOWS_SIGN_OUT_ENDED_DETAIL: &str = "Windows closes Videorc's engine as soon as you start to sign out or shut down, before you can press Cancel. Videorc is ready again.";
+    pub const WINDOWS_SIGN_OUT_RECORDING_RECOVERED: &str =
+        "Videorc recovers what it recorded up to then into the Library.";
     /// `recordingFailurePresentation`'s message when the backend gave none.
     pub const COULDNT_FINISH_LIVESTREAM: &str = "Videorc couldn't finish this livestream.";
     pub const COULDNT_FINISH_RECORDING: &str = "Videorc couldn't finish this recording.";
@@ -877,7 +885,10 @@ pub fn backend_lifecycle(state: &BackendState) -> Option<NoticeCommand> {
             .duration(NoticeLifetime::UntilClosed)
             .finish(),
         )),
-        BackendState::Ready { .. } => {
+        // B8: Windows ended the backend for a sign-out. It is not
+        // recovering (a restart now would die at once), so a "recovering"
+        // toast from the exit Windows caused goes.
+        BackendState::Ready { .. } | BackendState::SessionEnding { .. } => {
             Some(NoticeCommand::Dismiss(ids::BACKEND_LIFECYCLE.to_string()))
         }
         BackendState::Starting { .. }

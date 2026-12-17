@@ -197,6 +197,7 @@ fn only_a_silent_microphone_notice_holds_the_watchdogs_mic_silent_card() {
         session_id: None,
         output_path: None,
         at: Instant::now(),
+        ended_by_windows: false,
     });
     assert!(!silence_notice_shown(&snapshot), "the failure outranks it");
 }

@@ -711,6 +711,7 @@ mod tests {
             session_id: Some("take-1".into()),
             output_path: output.map(str::to_string),
             at: std::time::Instant::now(),
+            ended_by_windows: false,
         };
         let mut store = Store::new(0, 0);
         store.publish(

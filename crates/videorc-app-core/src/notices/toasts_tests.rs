@@ -343,6 +343,7 @@ fn a_failed_session_is_one_persistent_error_with_its_file() {
         session_id: Some("s1".to_string()),
         output_path: Some("/tmp/take.mkv".to_string()),
         at: Instant::now(),
+        ended_by_windows: false,
     };
     let commands = recording_failure(&notice);
     assert_eq!(dismissed(&commands), ["microphone-input-lost"]);
@@ -383,6 +384,15 @@ fn a_failed_session_is_one_persistent_error_with_its_file() {
     let toast = shown(&commands)[0];
     assert_eq!(toast.title, "Livestream stopped unexpectedly");
     assert_eq!(toast.cancel, None);
+
+    // B8: a livestream Windows ended at sign-out says so.
+    let signed_out = RecordingFailedNotice {
+        ended_by_windows: true,
+        ..live
+    };
+    let commands = recording_failure(&signed_out);
+    let toast = shown(&commands)[0];
+    assert_eq!(toast.title, "Windows ended the livestream");
 }
 
 #[test]
