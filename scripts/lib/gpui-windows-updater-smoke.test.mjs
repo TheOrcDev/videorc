@@ -277,9 +277,12 @@ test('PowerShell gets every path and name through the environment, and the trust
     'Cert:\\LocalMachine\\Root',
     'Cert:\\LocalMachine\\TrustedPublisher'
   ]) {
-    assert.ok(MAKE_CERT_SCRIPT.includes(store) || TRUST_CERT_SCRIPT.includes(store), store)
     assert.ok(UNTRUST_SCRIPT.includes(store), store)
   }
+  assert.ok(TRUST_CERT_SCRIPT.includes('Cert:\\LocalMachine\\Root'))
+  // Win11 refuses Import-Certificate into LocalMachine\TrustedPublisher even elevated
+  // (0x80070005 in the VM); the store API is allowed.
+  assert.ok(TRUST_CERT_SCRIPT.includes('X509Store("TrustedPublisher", "LocalMachine")'))
   assert.ok(SIGN_SCRIPT.includes("$sig.Status -ne 'Valid'"))
   // Read share only: a rename (which needs delete access) of the held file fails.
   assert.ok(LOCK_SCRIPT.includes("'Open', 'Read', 'Read'"))

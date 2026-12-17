@@ -274,7 +274,7 @@ export const TRUST_CERT_SCRIPT = [
   '$file = Join-Path $env:VIDEORC_SMOKE_OUT ("$($cert.Thumbprint).cer")',
   '$null = Export-Certificate -Cert $cert -FilePath $file',
   '$null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\Root',
-  '$null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher'
+  '$tp = New-Object Security.Cryptography.X509Certificates.X509Store("TrustedPublisher", "LocalMachine"); $tp.Open("ReadWrite"); $tp.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 $file)); $tp.Close()'
 ].join('\n')
 
 /**
