@@ -58,6 +58,7 @@ mod capture_input;
 mod capture_interruption;
 mod capture_log;
 mod capture_recovery;
+mod capture_resize;
 mod chat_commands;
 mod chat_images;
 mod chat_overlay;
