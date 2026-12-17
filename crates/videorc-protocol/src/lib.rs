@@ -2997,6 +2997,32 @@ pub struct WindowsD3d11MediaStageTimingDiagnostics {
     pub encoder_dropped_inputs: u64,
     #[serde(default)]
     pub preview_present: WindowsD3d11StageTimingDiagnostics,
+    /// The CPU preview ring's read-back step for one offered Preview frame,
+    /// within `preview_present` (#3113): the maps below and their
+    /// bookkeeping.
+    #[serde(default)]
+    pub preview_readback: WindowsD3d11StageTimingDiagnostics,
+    /// The read-back's GPU half pass and its copy to staging, recorded within
+    /// `compose` ahead of the fence signal, which hands them to the GPU with
+    /// the frame (the copy has no flush of its own).
+    #[serde(default)]
+    pub preview_readback_submit: WindowsD3d11StageTimingDiagnostics,
+    /// The read-back's non-blocking maps of earlier copies and the row copy
+    /// out of the one the GPU finished.
+    #[serde(default)]
+    pub preview_readback_map: WindowsD3d11StageTimingDiagnostics,
+    /// Read-back maps that finished. Counted before the frame is offered to
+    /// the CPU preview ring, which counts the frames it writes itself.
+    #[serde(default)]
+    pub preview_readback_frames: u64,
+    /// Read-back maps that found the copy still being drawn (it stays
+    /// pending for a later step).
+    #[serde(default)]
+    pub preview_readback_still_drawing: u64,
+    /// Frames due a read-back copy that got none because every staging
+    /// texture held a copy not yet read.
+    #[serde(default)]
+    pub preview_readback_staging_full: u64,
     /// Loop iterations that opened or closed a capture, encoder or preview,
     /// kept out of `loop_busy` and `slowest_loop`.
     #[serde(default)]

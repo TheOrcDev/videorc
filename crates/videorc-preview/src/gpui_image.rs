@@ -109,7 +109,8 @@ pub fn copy_tight(pixels: &[u8], width: u32, height: u32, stride: u32) -> Result
 pub struct ImageStats {
     /// Frames copied out of the ring.
     pub copied: u64,
-    /// Frames the UI took to paint.
+    /// Frames the UI took out of the mailbox, counted before the image is
+    /// built and painted (so not a count of paints).
     pub taken: u64,
     /// Frames replaced in the mailbox before the UI took them (latest wins).
     pub replaced: u64,
@@ -295,6 +296,11 @@ pub struct PresenterClient {
 impl PresenterClient {
     pub fn backing(&self) -> Backing {
         Backing::GpuiImage
+    }
+
+    /// What the presenter counted so far, for the feed's log line.
+    pub fn stats(&self) -> ImageStats {
+        self.shared.state().stats
     }
 
     /// Copies a leased slot into the mailbox and answers at once: the slot

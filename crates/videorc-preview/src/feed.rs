@@ -64,7 +64,8 @@ use videorc_app_core::client::methods::{
     CompositorStatusGet, PreviewSurfaceCreate, PreviewSurfaceDestroy, PreviewSurfaceUpdateBounds,
     SceneLoadFromCaptureConfig,
 };
-use videorc_app_core::client::{BackendSocket, RpcError, codes};
+use videorc_app_core::client::socket::decode_result;
+use videorc_app_core::client::{BackendSocket, Method, RpcError, codes};
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::scene_switch::{
     is_scene_reload_superseded, scene_reload_retry_delay,
@@ -640,6 +641,15 @@ impl Telemetry {
         if let Some(measurement) = self.measurement.as_mut() {
             measurement.commits.push(at);
         }
+    }
+
+    /// A new surface starts a new rate window. The time no surface was up
+    /// (the feed rested while no Preview showed) holds no frame intervals:
+    /// kept in the window, a rest of 40 s made a 10 fps Preview read
+    /// about 1 fps in the log, the Health page and `previewPresentFps`
+    /// (#3113).
+    pub(crate) fn restart_commit_window(&mut self) {
+        self.commits.clear();
     }
 
     /// S3.1b: one presented frame's source-to-present latency.
@@ -1333,8 +1343,9 @@ struct FrameReady {
     received_at: Instant,
 }
 
-/// What a [`Lease`] asks of its socket (the backend's lease socket; a
-/// scripted one in the tests).
+/// What the feed asks of a backend socket: a [`Lease`]'s calls on the lease
+/// socket and the surface create on the control socket (a scripted one in
+/// the tests).
 trait LeaseSocket {
     fn request(
         &self,
@@ -1796,8 +1807,11 @@ fn client_surface(
     })
 }
 
-async fn create_surface(
-    control: &BackendSocket,
+/// Creates the backend's surface. Every surface the feed makes comes
+/// through here: a session's first (after a connect or a reconnect) and each
+/// one made again within a session.
+async fn create_surface<S: LeaseSocket>(
+    control: &S,
     config: &FeedConfig,
     bounds: &PreviewSurfaceBounds,
     sinks: &CpuSinks,
@@ -1805,15 +1819,18 @@ async fn create_surface(
 ) -> Result<PreviewSurfaceStatus> {
     let source = surface_source(config.scene.current().as_ref(), &config.source);
     let client_surface = client_surface(config.frame_source, sinks);
-    let status = control
-        .call::<PreviewSurfaceCreate>(&PreviewSurfaceCreateParams {
-            bounds: bounds.clone(),
-            target_fps: config.target_fps,
-            source,
-            client_surface,
-        })
+    let params = serde_json::to_value(PreviewSurfaceCreateParams {
+        bounds: bounds.clone(),
+        target_fps: config.target_fps,
+        source,
+        client_surface,
+    })
+    .context("preview.surface.create")?;
+    let answer = control
+        .request(PreviewSurfaceCreate::NAME, params)
         .await
         .context("preview.surface.create")?;
+    let status = decode_result::<PreviewSurfaceCreate>(answer).context("preview.surface.create")?;
     set_surface(telemetry, &status);
     config.logger.log(
         Level::Info,
@@ -1842,6 +1859,13 @@ async fn create_surface(
                 .map(|m| format!(": {m}"))
                 .unwrap_or_default()
         );
+    }
+    // Rates count from this surface's first frame (#3113). The telemetry
+    // outlives a surface and a connection, so without this a surface made
+    // after a rest or a reconnect is rated over the frames and the gap
+    // before it. The count of frames presented carries on.
+    if let Ok(mut t) = telemetry.lock() {
+        t.restart_commit_window();
     }
     Ok(status)
 }
@@ -2487,7 +2511,7 @@ async fn session_body(
     let mut startup = SurfaceStartup::default();
     if surface_up {
         create_surface(
-            control,
+            control.as_ref(),
             config,
             &sent_bounds,
             &carried.cpu_sinks(),
@@ -2525,7 +2549,7 @@ async fn session_body(
         if !surface_up && !carried.held() {
             sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
             create_surface(
-                control,
+                control.as_ref(),
                 config,
                 &sent_bounds,
                 &carried.cpu_sinks(),
@@ -2848,8 +2872,16 @@ async fn session_body(
             _ = log_tick.tick() => {
                 let t = telemetry.lock().map(|t| t.clone()).unwrap_or_default();
                 let interval = t.commit_interval();
+                // #3113: "presented" is a frame copied to GPUI's image. The
+                // presenter counts what the UI took out of its mailbox, which
+                // is before the image is built and painted: the two counts
+                // show the mailbox keeping up, not how often GPUI painted.
+                let painted = carried.cpu_sinks().image_stats().map(|image| format!(
+                    "; GPUI image: {} copied, {} taken by the UI, {} replaced before the UI took them",
+                    image.copied, image.taken, image.replaced
+                )).unwrap_or_default();
                 config.logger.log(Level::Info, &format!(
-                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}",
+                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}{painted}",
                     t.presented,
                     t.presented - presented_at_last_log,
                     t.present_fps().unwrap_or(0.0),
@@ -3596,6 +3628,158 @@ mod tests {
         t.note_cpu_frame(1, Some(41), Some(true), true);
         let report = t.present_params();
         assert_eq!(report.presented_frame_id, Some(8001));
+    }
+
+    /// #3113: a 10 fps Preview after a 40 s rest read 1 fps; a new
+    /// surface's window counts only its own frames.
+    #[test]
+    fn a_new_surface_rates_only_its_own_frames() {
+        let start = Instant::now();
+        let mut t = Telemetry::default();
+        for frame in 0..200_u64 {
+            t.note_commit(start + Duration::from_millis(33 * frame));
+        }
+        // The feed rested 40 s, then a new surface shows 10 fps.
+        let resumed = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let mut stale = t.clone();
+        t.restart_commit_window();
+        for frame in 0..30_u64 {
+            let at = resumed + Duration::from_millis(100 * frame);
+            t.note_commit(at);
+            stale.note_commit(at);
+        }
+        let fps = t.present_fps().unwrap();
+        assert!((fps - 10.0).abs() < 0.01, "{fps}");
+        let p95 = t.commit_interval().p95.unwrap();
+        assert!((p95 - 100.0).abs() < 1.0, "{p95}");
+        // Without the restart the rest is counted as frames' time.
+        assert!(stale.present_fps().unwrap() < 5.0);
+        let params = t.present_params();
+        assert!(params.present_fps.is_some_and(|fps| fps > 9.9));
+    }
+
+    /// A control socket that answers `preview.surface.create` with `state`
+    /// and keeps what it was asked.
+    struct ScriptedControlSocket {
+        state: &'static str,
+        asked: Mutex<Option<Value>>,
+    }
+
+    impl ScriptedControlSocket {
+        fn answering(state: &'static str) -> Self {
+            Self {
+                state,
+                asked: Mutex::new(None),
+            }
+        }
+    }
+
+    impl LeaseSocket for ScriptedControlSocket {
+        async fn request(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> std::result::Result<Value, RpcError> {
+            assert_eq!(method, "preview.surface.create");
+            *self.asked.lock().unwrap() = Some(params);
+            Ok(json!({
+                "state": self.state,
+                "source": "screen",
+                "transport": "cpu-shared-memory",
+                "targetFps": 30,
+                "width": 640,
+                "height": 360,
+                "framesRendered": 0,
+                "updatedAt": "2026-12-16T00:00:00Z",
+            }))
+        }
+        async fn close(&self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn surface_config() -> FeedConfig {
+        let (_scene, rx) = watch::channel(None);
+        FeedConfig {
+            frame_source: FrameSource::CpuRing,
+            scene: SceneFeed::following(rx),
+            source: PreviewSurfaceSource::Screen,
+            target_fps: 30,
+            record_stats: false,
+            logger: Logger::silent(),
+        }
+    }
+
+    /// #3113: the telemetry outlives a connection. A session's first
+    /// surface, made after the backend came back, is rated over its own
+    /// frames: not the frames before the disconnect, nor the time offline.
+    /// The count of frames presented carries on. The same create names the
+    /// surface the app draws on (#3114), from the sinks configured now.
+    #[tokio::test]
+    async fn a_surface_made_after_a_reconnect_rates_only_its_own_frames() {
+        let start = Instant::now();
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        {
+            let mut t = telemetry.lock().unwrap();
+            for frame in 0..200_u64 {
+                t.note_commit(start + Duration::from_millis(33 * frame));
+            }
+            t.presented = 200;
+            assert!(t.present_fps().unwrap() > 29.0);
+        }
+        // The backend was gone 40 s; the new session creates its surface.
+        let reconnected = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let control = ScriptedControlSocket::answering("live");
+        let status = create_surface(
+            &control,
+            &surface_config(),
+            &default_bounds(),
+            &CpuSinks::default(),
+            &telemetry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.state, PreviewSurfaceState::Live);
+        assert_eq!(
+            control.asked.lock().unwrap().as_ref().unwrap()["clientSurface"],
+            json!({ "transport": "cpu-shared-memory", "backing": "gpui-image" })
+        );
+        let mut t = telemetry.lock().unwrap();
+        assert!(t.surface_live);
+        assert_eq!(t.present_fps(), None, "no frame of the new surface yet");
+        assert_eq!(t.presented, 200, "the frames presented carry on");
+        for frame in 0..30_u64 {
+            t.note_commit(reconnected + Duration::from_millis(100 * frame));
+        }
+        let fps = t.present_fps().unwrap();
+        assert!((fps - 10.0).abs() < 0.01, "{fps}");
+        let p95 = t.commit_interval().p95.unwrap();
+        assert!((p95 - 100.0).abs() < 1.0, "{p95}");
+    }
+
+    /// A create the backend answers with no live surface fails, and the
+    /// window of the frames before it is kept.
+    #[tokio::test]
+    async fn a_surface_that_is_not_live_keeps_the_rate_window() {
+        let start = Instant::now();
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        {
+            let mut t = telemetry.lock().unwrap();
+            for frame in 0..30_u64 {
+                t.note_commit(start + Duration::from_millis(100 * frame));
+            }
+        }
+        let refused = create_surface(
+            &ScriptedControlSocket::answering("failed"),
+            &surface_config(),
+            &default_bounds(),
+            &CpuSinks::default(),
+            &telemetry,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(telemetry.lock().unwrap().present_fps().is_some());
     }
 
     #[test]

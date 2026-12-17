@@ -1030,6 +1030,21 @@ fn take_over_from_privacy_stand_in(
     true
 }
 
+/// #3113: whether the preview store's CPU copies may slow to the direct
+/// path's pace (10 a second). Only while the session's own capture draws the
+/// screen: the store's frames are then a stand-in nobody draws. Hidden, and
+/// until the first native frame after a Show, the loop composes from the
+/// store, and after a screen switch or a capture loss it draws the store for
+/// good; then the store copies every frame again.
+#[cfg(any(target_os = "windows", test))]
+fn preview_store_copies_may_slow(
+    native_capture: bool,
+    privacy_hidden: bool,
+    privacy_resume_pending: bool,
+) -> bool {
+    native_capture && !privacy_hidden && !privacy_resume_pending
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use std::collections::BTreeSet;
@@ -2852,6 +2867,12 @@ mod runtime {
         let mut capture_frame: Option<
             FrameHandle<crate::preview_screen::PreviewScreenPixelFormat>,
         > = None;
+        // #3113: held while the preview store's CPU copies are slowed, with
+        // the store it slows; dropping it restores every copy.
+        let mut slowed_store_copies: Option<(
+            (crate::source_registry::SourceKey, u64),
+            Arc<crate::preview_screen::PreviewScreenDirectD3d11ConsumerLease>,
+        )> = None;
         // Plan 210 S7 (Hide screen): the native texture route only runs while
         // the screen is visible. Hidden, this loop composes from the gated
         // BGRA store, the one `screen.hide` covers synchronously; the capture
@@ -3031,6 +3052,32 @@ mod runtime {
                     }
                 }
             }
+            // #3113: on an Iris Xe the store's full-size copies (8 MB a frame
+            // at 1080p) took 86 ms each at p95 while this capture drew the
+            // take: GPU time the take and the Preview were short of.
+            let slow_source = super::preview_store_copies_may_slow(
+                native_capture,
+                privacy_hidden,
+                privacy_resume_pending,
+            )
+            .then(|| {
+                committed
+                    .as_ref()
+                    .and_then(|current| current.capture.as_ref())
+            })
+            .flatten()
+            .and_then(|source| {
+                source
+                    .source_key()
+                    .cloned()
+                    .map(|key| ((key, source.generation()), source))
+            });
+            if slow_source.as_ref().map(|(identity, _)| identity)
+                != slowed_store_copies.as_ref().map(|(identity, _)| identity)
+            {
+                slowed_store_copies =
+                    slow_source.map(|(identity, source)| (identity, source.slow_cpu_copies()));
+            }
             let mut new_capture_sequence = None;
             if native_capture && !privacy_hidden && pending_capture.is_none() {
                 match client.begin_capture_poll(
@@ -3110,6 +3157,9 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // This iteration already reads the BGRA store below.
+                    // Restore its full copy rate before taking that frame.
+                    slowed_store_copies = None;
                     update_snapshot(&snapshot, |current| current.capture_route_bgra = true);
                     native_retire_required = true;
                     retained_capture_ticket = None;
@@ -6431,6 +6481,20 @@ mod tests {
             Some(shown_at + ms(16)),
             Some(shown_at)
         ));
+    }
+
+    /// #3113: the preview store copies every frame again whenever the loop
+    /// may compose from it.
+    #[test]
+    fn windows_d3d11_preview_store_copies_slow_only_while_the_native_capture_draws() {
+        assert!(preview_store_copies_may_slow(true, false, false));
+        // A screen switch or a capture loss: the store is the screen.
+        assert!(!preview_store_copies_may_slow(false, false, false));
+        // Hidden: the loop draws the store's still.
+        assert!(!preview_store_copies_may_slow(true, true, false));
+        // Shown, before the first native frame after the Show.
+        assert!(!preview_store_copies_may_slow(true, false, true));
+        assert!(!preview_store_copies_may_slow(false, true, true));
     }
 
     #[test]

@@ -21705,6 +21705,12 @@ fn windows_d3d11_media_stage_timings(
         encoder_max_in_flight: timings.encoder_max_in_flight,
         encoder_dropped_inputs: timings.encoder_dropped_inputs,
         preview_present: stage(timings.preview_present),
+        preview_readback: stage(timings.preview_readback),
+        preview_readback_submit: stage(timings.preview_readback_submit),
+        preview_readback_map: stage(timings.preview_readback_map),
+        preview_readback_frames: timings.preview_readback_frames,
+        preview_readback_still_drawing: timings.preview_readback_still_drawing,
+        preview_readback_staging_full: timings.preview_readback_staging_full,
         setup_loops: timings.setup_loops,
         slowest_loop: WindowsD3d11MediaLoopBreakdownDiagnostics {
             total_ms: ms(slowest_loop.total_micros),

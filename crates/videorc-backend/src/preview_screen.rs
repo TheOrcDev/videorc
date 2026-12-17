@@ -778,6 +778,16 @@ impl PreviewScreenFrameSource {
         self.generation
     }
 
+    /// Slows this capture's CPU copies to the direct path's pace while the
+    /// lease is held (#3113). The Windows D3D11 session takes it while its
+    /// own capture draws the screen: this store's frames are then only its
+    /// stand-in, and a full-size copy of every frame costs a weak GPU what
+    /// the take and the Preview need.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn slow_cpu_copies(&self) -> Arc<PreviewScreenDirectD3d11ConsumerLease> {
+        PreviewScreenDirectD3d11ConsumerLease::acquire(&self.shared)
+    }
+
     /// The store's newest frame, when it belongs to this source's capture
     /// generation (plan 210 S3). A frame the next window published into the
     /// same store is `None` here, so a compositor still on the previous
@@ -996,7 +1006,9 @@ fn frame_capture_generation(
 
 /// Refcount lease on the Windows Graphics Capture D3D11 frame store's
 /// direct-recording consumer. While held, the capture thread throttles its
-/// CPU preview readback (the recording reads textures directly). Released
+/// CPU preview readback (the recording reads textures directly, or the
+/// Windows D3D11 session draws from its own capture: see
+/// [`PreviewScreenFrameSource::slow_cpu_copies`]). Released
 /// exactly once: explicitly by the recording stop path, or by `Drop` as the
 /// safety net when the bridge writer thread outlives stop. Releasing twice is
 /// a no-op, so the explicit release and the drop can both happen.
