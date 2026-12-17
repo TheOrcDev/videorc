@@ -1305,10 +1305,22 @@ fn format_preview_source_status(
     )
 }
 
+/// The missing recorder's next step. "brew install ffmpeg" only helps a
+/// macOS development build; everywhere else FFmpeg ships with Videorc (B11).
+pub fn ffmpeg_missing_copy(development: bool, mac: bool) -> &'static str {
+    if development && mac {
+        copy::FFMPEG_MISSING_DEV
+    } else {
+        copy::FFMPEG_MISSING_PACKAGED
+    }
+}
+
 /// `formatFfmpegStatus`: the recorder's version, or that it is missing.
 pub fn format_ffmpeg_status(summary: &HealthSummary) -> String {
     match &summary.backend {
         None => "Checking…".to_string(),
+        // B11: a timed-out probe still being asked again.
+        Some(_) if summary.ffmpeg_checking() => "Checking…".to_string(),
         Some(health) if !health.ffmpeg.available => "Missing".to_string(),
         Some(health) => match health.ffmpeg.version.as_deref() {
             Some(version) if !version.is_empty() => format!("Ready · {version}"),
@@ -1966,11 +1978,7 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
             .iter()
             .any(|check| ids.contains(&check.id) && check_needs_attention(check.tone))
     };
-    let ffmpeg_missing = inputs
-        .summary
-        .backend
-        .as_ref()
-        .is_some_and(|health| !health.ffmpeg.available);
+    let ffmpeg_missing = inputs.summary.ffmpeg_missing();
     let mac = inputs.platform == "darwin";
     let device_warnings = unknown_device_warnings(inputs.device_warnings);
 
@@ -2073,11 +2081,7 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     HealthPageView {
         verdict,
         checks,
-        ffmpeg_missing: ffmpeg_missing.then_some(if inputs.development {
-            copy::FFMPEG_MISSING_DEV
-        } else {
-            copy::FFMPEG_MISSING_PACKAGED
-        }),
+        ffmpeg_missing: ffmpeg_missing.then_some(ffmpeg_missing_copy(inputs.development, mac)),
         linux_issues,
         groups,
     }

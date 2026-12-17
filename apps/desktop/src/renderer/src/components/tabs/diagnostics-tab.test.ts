@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatSlowestPhase, formatWebSocketQueue } from './diagnostics-tab'
+import { ffmpegMissingCopy, formatSlowestPhase, formatWebSocketQueue } from './diagnostics-tab'
+
+describe('Diagnostics missing recorder copy (B11)', () => {
+  const brew = 'For local development, install FFmpeg with “brew install ffmpeg”.'
+  it('names brew only on a macOS development build', () => {
+    expect(ffmpegMissingCopy(true, 'darwin')).toBe(brew)
+    expect(ffmpegMissingCopy(true, 'win32')).not.toBe(brew)
+    expect(ffmpegMissingCopy(true, 'linux')).not.toBe(brew)
+    expect(ffmpegMissingCopy(false, 'darwin')).not.toBe(brew)
+    expect(ffmpegMissingCopy(false, 'win32')).toContain('Reinstall Videorc')
+  })
+})
 
 describe('Diagnostics WebSocket queue copy', () => {
   it('shows bounded depth, oldest age, coalescing, and dropped work together', () => {

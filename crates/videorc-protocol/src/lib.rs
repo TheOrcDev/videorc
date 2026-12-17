@@ -122,6 +122,18 @@ pub struct ToolStatus {
     pub message: Option<String>,
 }
 
+/// The backend's `message` for a tool probe that ran out of time. Not a
+/// final "missing": on a cold first launch Windows Defender scans the new
+/// `ffmpeg.exe`, and the same probe answers once the scan is done (B11).
+pub const TOOL_STATUS_TIMED_OUT_MESSAGE: &str = "Timed out while checking FFmpeg.";
+
+impl ToolStatus {
+    /// The probe ran out of time: the tool may well be there, so ask again.
+    pub fn timed_out(&self) -> bool {
+        !self.available && self.message.as_deref() == Some(TOOL_STATUS_TIMED_OUT_MESSAGE)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum FeatureId {

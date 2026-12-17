@@ -299,12 +299,12 @@ pub fn start_blocked_reason_for(
             start_blocked_copy::NO_DESTINATION.to_string()
         });
     }
-    match &snapshot.health.backend {
-        None => return Some(start_blocked_copy::CHECKING_RECORDER.to_string()),
-        Some(health) if !health.ffmpeg.available => {
-            return Some(start_blocked_copy::RECORDER_MISSING.to_string());
-        }
-        Some(_) => {}
+    // B11: a timed-out probe still being asked again is being checked.
+    if snapshot.health.backend.is_none() || snapshot.health.ffmpeg_checking() {
+        return Some(start_blocked_copy::CHECKING_RECORDER.to_string());
+    }
+    if snapshot.health.ffmpeg_missing() {
+        return Some(start_blocked_copy::RECORDER_MISSING.to_string());
     }
     // Only a finished verdict blocks here; a check still running is settled
     // when Go Live is pressed.
@@ -397,12 +397,7 @@ pub fn blocked_jump(snapshot: &StudioSnapshot, gates: &StartGates) -> Option<Blo
         return None;
     }
     if record_blocked_reason(snapshot, gates).is_some() {
-        let ffmpeg_missing = snapshot
-            .health
-            .backend
-            .as_ref()
-            .is_some_and(|health| !health.ffmpeg.available);
-        return ffmpeg_missing.then_some(BlockedJump {
+        return snapshot.health.ffmpeg_missing().then_some(BlockedJump {
             label: OPEN_HEALTH_LABEL,
             page: PageId::Diagnostics,
         });
