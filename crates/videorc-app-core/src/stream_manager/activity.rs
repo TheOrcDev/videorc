@@ -617,12 +617,25 @@ fn is_follow_row(message: &LiveChatMessage) -> bool {
 /// are not guaranteed, and a Twitch notification can be lost), the counter
 /// would read "+4" over an Activity that shows none, so whatever the named
 /// rows don't cover is still listed as a count. Each named follow covers
-/// one follower of the first read at or after it; one that arrived after its
-/// read covers the latest read still uncovered. Gains read outside the
-/// window are never named and stay whole. Nobody is counted twice: the rows
-/// add up to `max(named rows, followers read)` inside the window.
+/// one follower of the first read at or after it, whatever window that read
+/// fell in: the backend keeps only the latest named window, so a
+/// subscription that closed and reopened (an X refresh that failed then
+/// worked, a sign-in pause, a Twitch reconnect) leaves earlier reads outside
+/// it although a named row already showed their follower. One that arrived
+/// after every read covers the latest read in the current window still
+/// uncovered. Nobody is counted twice: a named row never leaves the read it
+/// fell before uncovered.
 fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage>]) -> Vec<u64> {
     let gains = &entry.follower_gains;
+    let mut uncovered: Vec<u64> = gains.iter().map(|gain| gain.count).collect();
+    let mut follows: Vec<i64> = messages
+        .iter()
+        .filter(|message| message.platform == entry.platform && is_follow_row(message))
+        .map(|message| parse_at(&message.received_at))
+        .collect();
+    if follows.is_empty() || gains.is_empty() {
+        return uncovered;
+    }
     let named_window: Vec<bool> = gains
         .iter()
         .map(|gain| {
@@ -633,23 +646,12 @@ fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage
             )
         })
         .collect();
-    let mut uncovered: Vec<u64> = gains.iter().map(|gain| gain.count).collect();
-    if !named_window.iter().any(|named| *named) {
-        return uncovered;
-    }
     let read_at: Vec<i64> = gains.iter().map(|gain| parse_at(&gain.at)).collect();
-    let mut follows: Vec<i64> = messages
-        .iter()
-        .filter(|message| message.platform == entry.platform && is_follow_row(message))
-        .map(|message| parse_at(&message.received_at))
-        .collect();
     follows.sort_unstable();
     let mut late = 0u64;
     let mut index = 0;
     for follow in follows {
-        while index < gains.len()
-            && (read_at[index] < follow || !named_window[index] || uncovered[index] == 0)
-        {
+        while index < gains.len() && (read_at[index] < follow || uncovered[index] == 0) {
             index += 1;
         }
         if index < gains.len() {
@@ -1178,10 +1180,56 @@ mod tests {
         assert!(items.iter().all(|item| !item.unnamed));
         assert_eq!(follows_this_stream(&items, None).total, 5);
 
-        // A read outside the window is never named and stays whole.
+        // A read outside the current window is still covered by a named row
+        // before it (that window may have closed since), and with no named
+        // row before it the read stays whole.
         let outside = x_audience(&[("2026-12-17T09:55:00Z", 2)], Some("2026-12-17T10:00:00Z"));
         let items = activity_items(&[follow("07", "2026-12-17T09:54:00Z")], &[], Some(&outside));
-        assert_eq!(follows_this_stream(&items, None).total, 3);
+        assert_eq!(follows_this_stream(&items, None).total, 2);
+        let unnamed: Vec<u64> = items
+            .iter()
+            .filter(|item| item.unnamed)
+            .map(|item| item.follows)
+            .collect();
+        assert_eq!(unnamed, vec![1]);
+        let items = activity_items(&[], &[], Some(&outside));
+        assert_eq!(follows_this_stream(&items, None).total, 2);
+    }
+
+    /// Review of PR #3180: the subscription named a follow at 10:05, the
+    /// counter read it at 10:06, then the subscription closed at 10:10 (an X
+    /// refresh failed) and reopened at 10:12. The backend keeps only the
+    /// latest window, so the 10:06 read now falls outside it; the named row
+    /// still covers it, and the follower shows once.
+    #[test]
+    fn a_reopened_subscription_never_shows_a_named_follower_twice() {
+        let mut audience = x_audience(&[("2026-12-17T10:06:00Z", 1)], Some("2026-12-17T10:12:00Z"));
+        let named = on(
+            "x",
+            message("01", "follow", serde_json::json!({})),
+            "2026-12-17T10:05:00Z",
+        );
+        let items = activity_items(&[named], &[], Some(&audience));
+        let follows: Vec<(bool, u64)> = items
+            .iter()
+            .filter(|item| item.kind == ActivityKind::Follow)
+            .map(|item| (item.unnamed, item.follows))
+            .collect();
+        assert_eq!(follows, vec![(false, 1)], "one row, the named one");
+        let plus = follows_this_stream(&items, Some("2026-12-17T10:00:00Z"));
+        assert_eq!(plus.total, 1);
+        assert_eq!(plus.for_platform("x"), 1);
+
+        // The same with Twitch, closed by a reconnect.
+        audience.platforms[0].platform = "twitch".into();
+        let named = on(
+            "twitch",
+            message("02", "follow", serde_json::json!({})),
+            "2026-12-17T10:05:00Z",
+        );
+        let items = activity_items(&[named], &[], Some(&audience));
+        assert_eq!(follows_this_stream(&items, None).total, 1);
+        assert!(items.iter().all(|item| !item.unnamed));
     }
 
     #[test]
