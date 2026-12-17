@@ -502,6 +502,13 @@ every smoke runner sets it. Done when tests against a mock web (axum, as in
 (no send), quit before send then relaunch, a 4-day-old queue item (dropped),
 and sign-out.
 
+*Follow-up (2026-12-17, owner fix list item 15):* the row is armed
+(`live`) when the session goes live, and an end the observer never saw (a
+lagged event bus, the app quitting before the end was handled) is
+recovered from the session's own row at launch, after a lag and every two
+minutes while a row is armed. Before this, a missed end lost the report
+without a word. Each dropped report now says why in the log.
+
 **C2. RPCs.** `streamReport.settings.get` / `.set` (proxy the web
 preference, cached for the panel) and `streamReport.sendLast` (D7's
 button). Wire types in `backend.ts` and `backend-rpc-contract.ts` (new

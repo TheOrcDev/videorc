@@ -9,6 +9,12 @@
 //!   the chat totals and Buddy's community block settle (D6). The row holds
 //!   no numbers: the report is built from the session's rows when it is
 //!   sent, and deleting the session deletes the row.
+//! - The row is armed (`live`) as soon as the session goes live, for the
+//!   account signed in then. An end the observer never sees (a lagged event
+//!   bus, the app quitting before the end was handled) is recovered from the
+//!   session's own row at the next launch, after a lag, and every two
+//!   minutes while a row is armed. The end and the recovery move the same
+//!   row from `live` to `queued`, so the report goes once.
 //! - A sender sends due rows one at a time: it checks the row's account is
 //!   still the signed-in one, asks the web whether the account wants these
 //!   emails or history (`GET /api/account/stream-report-email`), and only then sends the
@@ -63,9 +69,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_BUDGET: Duration = Duration::from_secs(8);
 /// Leave startup alone before sending what an earlier run left due.
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
+/// While a report is armed, how often the sender checks whether its session
+/// ended unseen.
+const ARMED_RECHECK: Duration = Duration::from_secs(120);
 const RETRY_MIN: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 
+/// Armed at go-live: the session is (or was) live and its end has not been
+/// handled yet. Never sent as it is; the end, or the recovery below, turns
+/// it into a queued report.
+const STATUS_LIVE: &str = "live";
 const STATUS_QUEUED: &str = "queued";
 const STATUS_SENT: &str = "sent";
 const STATUS_DISABLED: &str = "disabled";
@@ -145,6 +158,16 @@ struct TrackedSession {
     live: bool,
     started_at: DateTime<Utc>,
     platforms: Vec<StreamPlatform>,
+    /// The platforms the report row was last armed with; `None` until the
+    /// session went live and was armed.
+    armed: Option<Vec<StreamPlatform>>,
+}
+
+/// A live session to arm a report row for (or to update its platforms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveToArm {
+    pub session_id: String,
+    pub platforms: Vec<StreamPlatform>,
 }
 
 /// Folds `recording.status` and `stream.targets` into "this live session
@@ -163,6 +186,24 @@ impl LiveTracker {
             .as_ref()
             .filter(|session| session.live)
             .map(|session| (session.session_id.as_str(), session.started_at))
+    }
+
+    /// Once a session is live, and again whenever its platforms grow: the
+    /// row to arm, so a report survives an end this observer never sees (a
+    /// lagged event bus, the app quitting before the end was handled).
+    pub(crate) fn take_arm(&mut self) -> Option<LiveToArm> {
+        let session = self.active.as_mut().filter(|session| session.live)?;
+        let mut platforms = session.platforms.clone();
+        platforms.sort_by_key(|platform| *platform as u8);
+        platforms.dedup();
+        if session.armed.as_ref() == Some(&platforms) {
+            return None;
+        }
+        session.armed = Some(platforms.clone());
+        Some(LiveToArm {
+            session_id: session.session_id.clone(),
+            platforms,
+        })
     }
 
     pub(crate) fn observe(&mut self, event: &ServerEvent, now: DateTime<Utc>) -> Option<EndedLive> {
@@ -215,6 +256,7 @@ impl LiveTracker {
                     live,
                     started_at,
                     platforms: Vec::new(),
+                    armed: None,
                 };
                 if let Some(snapshot) = self
                     .early_targets
@@ -427,22 +469,89 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Queues one ended live session. A session already queued or sent keeps its
-/// row. Returns whether a row was added.
+/// Arms the report of a session that just went live, for the account signed
+/// in now (sign-out is locked while live). Called again when its platforms
+/// grow. Only a row still armed changes; a queued, sent or dropped row keeps
+/// what it has. Returns whether a row was added or updated.
+pub(crate) fn arm(
+    database: &Database,
+    live: &LiveToArm,
+    account_email: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let conn = database.lock()?;
+    // `due_at` and `ended_at` are placeholders until the end is known.
+    let changed = conn.execute(
+        "INSERT INTO stream_report_emails (
+            session_id, report_id, platforms_json, account_email, status, due_at, ended_at,
+            attempts, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?6)
+         ON CONFLICT(session_id) DO UPDATE SET
+            platforms_json = excluded.platforms_json,
+            updated_at = excluded.updated_at
+         WHERE stream_report_emails.status = ?5",
+        params![
+            live.session_id,
+            uuid::Uuid::new_v4().to_string(),
+            serde_json::to_string(&live.platforms)?,
+            account_email.trim(),
+            STATUS_LIVE,
+            stamp(now),
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The end of a live session not worth a report (too short, signed out, a
+/// cloud interval reports it): its armed row goes.
+pub(crate) fn disarm(database: &Database, session_id: &str) -> anyhow::Result<()> {
+    let conn = database.lock()?;
+    conn.execute(
+        "DELETE FROM stream_report_emails WHERE session_id = ?1 AND status = ?2",
+        params![session_id, STATUS_LIVE],
+    )?;
+    Ok(())
+}
+
+/// Queues one ended live session: its armed row becomes due a minute after
+/// the end, keeping the report id and the account it was armed for, or a
+/// new row is added. A session already queued, sent or given up keeps its
+/// row, so an end seen twice (the event and the recovery) is one report.
+/// Returns whether a row was queued.
 pub(crate) fn enqueue(
     database: &Database,
     ended: &EndedLive,
     account_email: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let conn = database.lock()?;
     let due_at = now + TimeDelta::from_std(SETTLE).unwrap_or(TimeDelta::seconds(60));
-    let added = conn.execute(
+    queue_row(database, ended, account_email, now, due_at)
+}
+
+fn queue_row(
+    database: &Database,
+    ended: &EndedLive,
+    account_email: &str,
+    ended_at: DateTime<Utc>,
+    due_at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let conn = database.lock()?;
+    // An armed row keeps its platforms when the end knows none (the
+    // recovery reads them from the row itself).
+    let changed = conn.execute(
         "INSERT INTO stream_report_emails (
             session_id, report_id, platforms_json, account_email, status, due_at, ended_at,
             attempts, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?7)
-         ON CONFLICT(session_id) DO NOTHING",
+         ON CONFLICT(session_id) DO UPDATE SET
+            status = excluded.status,
+            platforms_json = CASE WHEN excluded.platforms_json = '[]'
+                THEN stream_report_emails.platforms_json
+                ELSE excluded.platforms_json END,
+            due_at = excluded.due_at,
+            ended_at = excluded.ended_at,
+            updated_at = excluded.updated_at
+         WHERE stream_report_emails.status = ?8",
         params![
             ended.session_id,
             uuid::Uuid::new_v4().to_string(),
@@ -450,10 +559,163 @@ pub(crate) fn enqueue(
             account_email.trim(),
             STATUS_QUEUED,
             stamp(due_at),
-            stamp(now),
+            stamp(ended_at),
+            STATUS_LIVE,
         ],
     )?;
-    Ok(added == 1)
+    Ok(changed == 1)
+}
+
+/// What the recovery did with one armed row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Recovered {
+    /// The session has not ended yet (or its end is still being written).
+    StillLive,
+    Queued,
+    /// Ended too short, or fed a cloud interval (the interval reports it).
+    NotAReport,
+    /// Ended by a crash: its end time is the next launch, not the stream's.
+    Interrupted,
+    Expired,
+}
+
+/// Finishes every armed row whose session already ended, from the session's
+/// own row: the end this observer missed (a lagged event bus, the app
+/// quitting before the end was handled, a status it could not match). Runs
+/// at launch and whenever the sender wakes. Returns what it did, per session.
+pub(crate) fn recover_missed_ends(
+    database: &Database,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<(String, Recovered)>> {
+    let armed = {
+        let conn = database.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT session_id, platforms_json, account_email
+             FROM stream_report_emails WHERE status = ?1",
+        )?;
+        let rows = statement.query_map(params![STATUS_LIVE], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut outcomes = Vec::new();
+    for (session_id, platforms, account_email) in armed {
+        let outcome = recover_one(database, &session_id, &platforms, &account_email, now)?;
+        if outcome != Recovered::StillLive {
+            tracing::info!("Stream report: recovered the end of session {session_id}: {outcome:?}");
+        }
+        outcomes.push((session_id, outcome));
+    }
+    Ok(outcomes)
+}
+
+fn recover_one(
+    database: &Database,
+    session_id: &str,
+    platforms: &str,
+    account_email: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Recovered> {
+    let Some(facts) = crate::stream_report::session_facts(database, session_id)? else {
+        // Deleted: the cascade took the row too.
+        return Ok(Recovered::NotAReport);
+    };
+    let status = session_status(database, session_id)?;
+    let Some(ended_at) = facts
+        .ended_at
+        .filter(|_| status.as_deref() != Some("running"))
+    else {
+        return Ok(Recovered::StillLive);
+    };
+    let seconds_live = facts
+        .duration_ms
+        .map(|ms| ms.max(0) / 1000)
+        .unwrap_or_else(|| (ended_at - facts.started_at).num_seconds().max(0));
+    if facts.duration_ms.is_none() && status.as_deref() != Some("completed") {
+        // The launch's crash recovery closed it at the time of the launch,
+        // which is not when the stream ended.
+        give_up_armed(database, session_id, STATUS_DROPPED, now)?;
+        return Ok(Recovered::Interrupted);
+    }
+    if seconds_live < MIN_STREAM_SECONDS || fed_a_cloud_interval(database, session_id)? {
+        disarm(database, session_id)?;
+        return Ok(Recovered::NotAReport);
+    }
+    if now - ended_at > MAX_AGE {
+        give_up_armed(database, session_id, STATUS_EXPIRED, now)?;
+        return Ok(Recovered::Expired);
+    }
+    let ended = EndedLive {
+        session_id: session_id.to_string(),
+        platforms: serde_json::from_str(platforms).unwrap_or_default(),
+        seconds_live,
+    };
+    // D6: a minute after the end, so the last viewer poll has settled.
+    let settled = ended_at + TimeDelta::from_std(SETTLE).unwrap_or(TimeDelta::seconds(60));
+    queue_row(database, &ended, account_email, ended_at, settled.max(now))?;
+    Ok(Recovered::Queued)
+}
+
+fn give_up_armed(
+    database: &Database,
+    session_id: &str,
+    status: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let conn = database.lock()?;
+    conn.execute(
+        "UPDATE stream_report_emails SET status = ?2, updated_at = ?3
+         WHERE session_id = ?1 AND status = ?4",
+        params![session_id, status, stamp(now), STATUS_LIVE],
+    )?;
+    Ok(())
+}
+
+fn session_status(database: &Database, session_id: &str) -> anyhow::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let conn = database.lock()?;
+    Ok(conn
+        .query_row(
+            "SELECT status FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// Plan 249 S25: a local session that fed a cloud interval is reported by
+/// the interval. Read from the table, so it holds after a relaunch too.
+fn fed_a_cloud_interval(database: &Database, session_id: &str) -> anyhow::Result<bool> {
+    if crate::cloud_output_session::local_session_bound(session_id) {
+        return Ok(true);
+    }
+    let conn = database.lock()?;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM cloud_interval_sessions WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Whether any row is still armed: the sender then looks again on its own.
+fn any_armed(database: &Database) -> bool {
+    database
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stream_report_emails WHERE status = ?1)",
+                params![STATUS_LIVE],
+                |row| row.get::<_, bool>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(false)
 }
 
 /// Plan 249 S25: queues the report of one ended cloud live interval. Its id
@@ -838,6 +1100,16 @@ pub(crate) enum Delivery {
     Failed,
 }
 
+/// A report given up for `reason`, said in the log: a dropped report is
+/// otherwise silent.
+fn dropped(report: &QueuedReport, reason: &str) -> Delivery {
+    tracing::info!(
+        "Stream report for session {}: dropped ({reason}).",
+        report.session_id
+    );
+    Delivery::Dropped
+}
+
 /// Sends one due report as `web`'s account. Never panics, never blocks the
 /// stream: every failure becomes a status.
 pub(crate) async fn deliver(
@@ -851,10 +1123,10 @@ pub(crate) async fn deliver(
         return Delivery::Expired;
     }
     let Some(web) = web.filter(|web| same_account(&web.email, &report.account_email)) else {
-        return Delivery::Dropped;
+        return dropped(report, "signed out, or another account is signed in");
     };
     if state.stream_report.web_missing.load(Ordering::Acquire) {
-        return Delivery::Dropped;
+        return dropped(report, "videorc.com has no stream report route");
     }
     let retry_or_fail = || {
         let attempts = report.attempts.saturating_add(1);
@@ -874,13 +1146,15 @@ pub(crate) async fn deliver(
             ..
         } => return Delivery::Disabled,
         PreferenceAnswer::Known { .. } => {}
-        PreferenceAnswer::Unauthorized => return Delivery::Dropped,
+        PreferenceAnswer::Unauthorized => {
+            return dropped(report, "videorc.com refused the session (401)");
+        }
         PreferenceAnswer::Missing => {
             state
                 .stream_report
                 .web_missing
                 .store(true, Ordering::Release);
-            return Delivery::Dropped;
+            return dropped(report, "videorc.com has no stream report route");
         }
         PreferenceAnswer::Retry => return retry_or_fail(),
     }
@@ -910,7 +1184,7 @@ pub(crate) async fn deliver(
     };
     let built = match built {
         Ok(Some(built)) => built,
-        Ok(None) => return Delivery::Dropped,
+        Ok(None) => return dropped(report, "the session is gone or never went live"),
         Err(error) => {
             tracing::warn!("Stream report: could not read the session: {error:#}");
             return retry_or_fail();
@@ -924,9 +1198,10 @@ pub(crate) async fn deliver(
                 .stream_report
                 .web_missing
                 .store(true, Ordering::Release);
-            Delivery::Dropped
+            dropped(report, "videorc.com has no stream report route")
         }
-        PostAnswer::RateLimited | PostAnswer::Unauthorized => Delivery::Dropped,
+        PostAnswer::RateLimited => dropped(report, "ten reports in a day already"),
+        PostAnswer::Unauthorized => dropped(report, "videorc.com refused the session (401)"),
         PostAnswer::Refused(status) => {
             tracing::warn!("Stream report: videorc.com refused the report ({status}); dropped it.");
             Delivery::Dropped
@@ -1012,7 +1287,15 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                // The end of a live session may be among the missed events:
+                // the sender's recovery finishes it from the session's row.
+                tracing::info!(
+                    "Stream report: the observer missed {missed} event(s); checking armed reports."
+                );
+                state.stream_report.wake.notify_one();
+                continue;
+            }
             Err(broadcast::error::RecvError::Closed) => return,
         };
         // A benchmark session (Health → performance check) is not a stream.
@@ -1034,19 +1317,31 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
             observe_cloud_interval(&state, &mut intervals, &event).await;
             continue;
         }
-        let Some(ended) = tracker.observe(&event, Utc::now()) else {
+        let ended = tracker.observe(&event, Utc::now());
+        // Armed at go-live, so the report survives an end never seen here.
+        if let Some(live) = tracker.take_arm()
+            && let Some(email) = signed_in_email(&state).await
+            && let Err(error) = arm(&state.database, &live, &email, Utc::now())
+        {
+            tracing::warn!("Stream report: could not arm the report: {error:#}");
+        }
+        let Some(ended) = ended else {
             continue;
         };
-        if !worth_a_report(&ended) {
-            continue;
-        }
         // Plan 249 S25: a local session that fed a cloud live interval is
         // reported once, by the interval, however often it was resumed.
-        if crate::cloud_output_session::local_session_bound(&ended.session_id) {
-            continue;
-        }
-        // Signed out: nobody to email.
-        let Some(email) = signed_in_email(&state).await else {
+        let email = if !worth_a_report(&ended)
+            || crate::cloud_output_session::local_session_bound(&ended.session_id)
+        {
+            None
+        } else {
+            // Signed out: nobody to email.
+            signed_in_email(&state).await
+        };
+        let Some(email) = email else {
+            if let Err(error) = disarm(&state.database, &ended.session_id) {
+                tracing::warn!("Stream report: {error:#}");
+            }
             continue;
         };
         match enqueue(&state.database, &ended, &email, Utc::now()) {
@@ -1107,8 +1402,15 @@ async fn run_sender(state: AppState) {
     };
     tokio::time::sleep(STARTUP_DELAY).await;
     loop {
+        if let Err(error) = recover_missed_ends(&state.database, Utc::now()) {
+            tracing::warn!("Stream report: could not check armed reports: {error:#}");
+        }
         let next_due = send_due(&state, &client).await;
-        let wait = next_due.map(|due| (due - Utc::now()).to_std().unwrap_or_default());
+        let mut wait = next_due.map(|due| (due - Utc::now()).to_std().unwrap_or_default());
+        // A live session's end may never reach the observer: look again.
+        if any_armed(&state.database) {
+            wait = Some(wait.map_or(ARMED_RECHECK, |wait| wait.min(ARMED_RECHECK)));
+        }
         tokio::select! {
             () = state.stream_report.wake.notified() => {}
             () = sleep_for(wait) => {}
@@ -2067,5 +2369,513 @@ mod tests {
             vec![json!({"history":false}), json!({"enabled":true})]
         );
         task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Armed at go-live, recovered when the end is missed (fix list item 15)
+    // -----------------------------------------------------------------------
+
+    async fn signed_in_as(state: &AppState, email: &str) {
+        *state.account_session.lock().await = Some(crate::protocol::VideorcAccountSnapshot {
+            status: AccountStatus::SignedIn,
+            username: Some("ada".to_string()),
+            display_name: None,
+            email: Some(email.to_string()),
+            avatar_url: None,
+        });
+    }
+
+    /// A session row as `session.start` writes it: running, no end yet.
+    fn start_session_row(database: &Database, id: &str, mode: &str, started_at: &str) {
+        database
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (
+                    id, title, started_at, status, mode, sources_json, layout_json, output_json
+                 ) VALUES (?1, 'Friday stream', ?2, 'running', ?3, '{}', '{}', '{}')",
+                params![id, started_at, mode],
+            )
+            .unwrap();
+    }
+
+    /// The row as the backend's stop writes it.
+    fn finish_session_row(database: &Database, id: &str, ended_at: &str, duration_ms: i64) {
+        database
+            .finish_session(
+                id,
+                "completed",
+                Some(ended_at.to_string()),
+                None,
+                Some(duration_ms),
+            )
+            .unwrap();
+    }
+
+    fn viewer_sample(database: &Database, id: &str) {
+        database
+            .add_session_log(
+                id,
+                crate::protocol::HealthLevel::Info,
+                crate::viewer_stats::VIEWER_SAMPLE_LOG_CODE,
+                &format!(
+                    r#"{{"sessionId":"{id}","platforms":[{{"platform":"youtube","count":30}},{{"platform":"twitch","count":12}}],"total":42,"at":"2026-12-17T18:10:00Z"}}"#
+                ),
+                None,
+            )
+            .unwrap();
+    }
+
+    fn row_status(database: &Database, id: &str) -> Option<(String, String)> {
+        use rusqlite::OptionalExtension;
+        database
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, report_id FROM stream_report_emails WHERE session_id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn row_count(database: &Database) -> i64 {
+        database
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM stream_report_emails", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn send(state: &AppState, event: ServerEvent) {
+        state.events.send(event).unwrap();
+    }
+
+    /// Lets the observer task drain what was sent.
+    async fn let_observer_run() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn spawn_observer(state: &AppState) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(run_observer(state.clone(), state.events.subscribe()))
+    }
+
+    fn ended_at(value: &str) -> DateTime<Utc> {
+        parse_utc(value).unwrap()
+    }
+
+    /// The GPUI app's Go Live, as the backend publishes it: the Clips ring
+    /// hands over to the live session (its own id), the destinations arrive,
+    /// End stops it and the ring re-arms. One row, armed at go-live, queued
+    /// at the end, and exactly one report with the session's numbers.
+    #[tokio::test]
+    async fn a_gpui_go_live_and_end_send_exactly_one_report_with_its_numbers() {
+        let state = test_state();
+        signed_in_as(&state, "ada@example.com").await;
+        let observer = spawn_observer(&state);
+
+        send(&state, status("recording", "ring-1", json!({})));
+        send(&state, status("idle", "ring-1", json!({})));
+        start_session_row(
+            &state.database,
+            "live-gpui",
+            "record+stream",
+            "2026-12-17T18:00:00Z",
+        );
+        send(&state, status("starting", "live-gpui", json!({})));
+        send(
+            &state,
+            status(
+                "recording",
+                "live-gpui",
+                json!({ "startedAt": "2026-12-17T18:00:00Z", "streamUrl": "rtmp://redacted" }),
+            ),
+        );
+        send(
+            &state,
+            targets(
+                "live-gpui",
+                &[StreamPlatform::Twitch, StreamPlatform::Youtube],
+            ),
+        );
+        let_observer_run().await;
+        let (armed, report_id) = row_status(&state.database, "live-gpui").expect("armed");
+        assert_eq!(armed, STATUS_LIVE, "armed at go-live, never sent as it is");
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        assert_eq!(
+            saved_platforms(&state.database, "live-gpui"),
+            vec![StreamPlatform::Youtube, StreamPlatform::Twitch]
+        );
+
+        viewer_sample(&state.database, "live-gpui");
+        finish_session_row(
+            &state.database,
+            "live-gpui",
+            "2026-12-17T19:00:00Z",
+            3_600_000,
+        );
+        send(&state, status("stopping", "live-gpui", json!({})));
+        send(
+            &state,
+            status("idle", "live-gpui", json!({ "durationMs": 3_600_000 })),
+        );
+        send(&state, status("recording", "ring-2", json!({})));
+        let_observer_run().await;
+        observer.abort();
+
+        // The recovery finds nothing more to do: the end was seen.
+        assert!(
+            recover_missed_ends(&state.database, ended_at("2026-12-17T19:01:00Z"))
+                .unwrap()
+                .is_empty()
+        );
+        let queued = queued_reports(&state.database).unwrap();
+        assert_eq!(queued.len(), 1, "one report for one stream");
+        assert_eq!(queued[0].session_id, "live-gpui");
+        assert_eq!(queued[0].report_id, report_id, "the armed row's id");
+        assert_eq!(row_count(&state.database), 1, "no row for the Clips ring");
+
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true, "email": "ada@example.com" })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        let client = http_client().unwrap();
+        let delivery = deliver(
+            &state,
+            &client,
+            Some(&access(&base, "ada@example.com")),
+            &queued[0],
+            ended_at("2026-12-17T19:02:00Z"),
+        )
+        .await;
+        assert_eq!(delivery, Delivery::Sent);
+        settle(
+            &state.database,
+            &queued[0],
+            delivery,
+            ended_at("2026-12-17T19:02:00Z"),
+        );
+        let received = web.received.lock().unwrap().clone();
+        let posts: Vec<_> = received.iter().filter(|(kind, _)| kind == "POST").collect();
+        assert_eq!(posts.len(), 1, "exactly one report request");
+        let body = &posts[0].1;
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["reportId"], report_id);
+        assert_eq!(body["startedAt"], "2026-12-17T18:00:00Z");
+        assert_eq!(body["endedAt"], "2026-12-17T19:00:00Z");
+        assert_eq!(body["title"], "Friday stream");
+        assert_eq!(body["platforms"], json!(["youtube", "twitch"]));
+        assert_eq!(body["viewers"]["peak"], 42);
+        assert_eq!(body["viewers"]["coverage"], json!(["youtube", "twitch"]));
+        assert_eq!(body["views"], json!({ "byPlatform": [] }));
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        assert_eq!(
+            row_status(&state.database, "live-gpui").unwrap().0,
+            STATUS_SENT
+        );
+    }
+
+    /// The end is lost on a lagged event bus (before this fix, the report
+    /// with it). The lag wakes the sender, whose recovery queues the armed
+    /// row from the session's own end; a late end and a second recovery add
+    /// nothing, and the report goes once.
+    #[tokio::test]
+    async fn an_end_the_observer_missed_is_recovered_from_the_session_row_once() {
+        let state = test_state();
+        signed_in_as(&state, "ada@example.com").await;
+        let observer = spawn_observer(&state);
+        start_session_row(
+            &state.database,
+            "live-lag",
+            "stream",
+            "2026-12-17T18:00:00Z",
+        );
+        send(
+            &state,
+            status(
+                "streaming",
+                "live-lag",
+                json!({ "startedAt": "2026-12-17T18:00:00Z" }),
+            ),
+        );
+        send(&state, targets("live-lag", &[StreamPlatform::Youtube]));
+        let_observer_run().await;
+        assert_eq!(
+            row_status(&state.database, "live-lag").unwrap().0,
+            STATUS_LIVE
+        );
+
+        // The stop's burst overruns the observer's queue (64 here, 256 in
+        // the app) before it runs again: the end is overwritten.
+        viewer_sample(&state.database, "live-lag");
+        finish_session_row(
+            &state.database,
+            "live-lag",
+            "2026-12-17T19:00:00Z",
+            3_600_000,
+        );
+        send(
+            &state,
+            status("idle", "live-lag", json!({ "durationMs": 3_600_000 })),
+        );
+        for _ in 0..100 {
+            send(
+                &state,
+                ServerEvent {
+                    event: "session.log".to_string(),
+                    payload: json!({ "sessionId": "live-lag" }),
+                },
+            );
+        }
+        let_observer_run().await;
+        observer.abort();
+        assert_eq!(
+            row_status(&state.database, "live-lag").unwrap().0,
+            STATUS_LIVE,
+            "the end never reached the observer"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                state.stream_report.wake.notified()
+            )
+            .await
+            .is_ok(),
+            "the lag wakes the sender"
+        );
+
+        let now = ended_at("2026-12-17T19:00:30Z");
+        assert_eq!(
+            recover_missed_ends(&state.database, now).unwrap(),
+            vec![("live-lag".to_string(), Recovered::Queued)]
+        );
+        let queued = queued_reports(&state.database).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].ended_at, ended_at("2026-12-17T19:00:00Z"));
+        assert_eq!(
+            queued[0].due_at,
+            ended_at("2026-12-17T19:01:00Z"),
+            "D6: a minute after the stream's own end"
+        );
+        assert_eq!(queued[0].platforms, vec![StreamPlatform::Youtube]);
+        // Seen again: a second recovery, the late end itself.
+        assert!(
+            recover_missed_ends(&state.database, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !enqueue(
+                &state.database,
+                &EndedLive {
+                    session_id: "live-lag".to_string(),
+                    platforms: vec![StreamPlatform::Youtube],
+                    seconds_live: 3_600,
+                },
+                "ada@example.com",
+                now,
+            )
+            .unwrap()
+        );
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 1);
+
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        let client = http_client().unwrap();
+        let delivery = deliver(
+            &state,
+            &client,
+            Some(&access(&base, "ada@example.com")),
+            &queued[0],
+            ended_at("2026-12-17T19:02:00Z"),
+        )
+        .await;
+        assert_eq!(delivery, Delivery::Sent);
+        let received = web.received.lock().unwrap().clone();
+        let body = &received.last().unwrap().1;
+        assert_eq!(body["endedAt"], "2026-12-17T19:00:00Z");
+        assert_eq!(body["platforms"], json!(["youtube"]));
+        assert_eq!(body["viewers"]["peak"], 42);
+    }
+
+    /// No report for a session that never went live, one too short, one a
+    /// crash closed at the next launch, or one a cloud interval reports.
+    #[tokio::test]
+    async fn a_stream_that_never_went_live_or_does_not_count_is_never_sent() {
+        let state = test_state();
+        signed_in_as(&state, "ada@example.com").await;
+        let observer = spawn_observer(&state);
+
+        // Record only: never armed, never queued.
+        start_session_row(&state.database, "rec", "record", "2026-12-17T18:00:00Z");
+        send(&state, status("recording", "rec", json!({})));
+        let_observer_run().await;
+        assert_eq!(row_status(&state.database, "rec"), None);
+        finish_session_row(&state.database, "rec", "2026-12-17T19:00:00Z", 3_600_000);
+        send(
+            &state,
+            status("idle", "rec", json!({ "durationMs": 3_600_000 })),
+        );
+
+        // Live for two minutes: armed, then gone at the end (D5).
+        start_session_row(&state.database, "short", "stream", "2026-12-17T20:00:00Z");
+        send(
+            &state,
+            status(
+                "streaming",
+                "short",
+                json!({ "startedAt": "2026-12-17T20:00:00Z" }),
+            ),
+        );
+        let_observer_run().await;
+        assert_eq!(row_status(&state.database, "short").unwrap().0, STATUS_LIVE);
+        finish_session_row(&state.database, "short", "2026-12-17T20:02:00Z", 120_000);
+        send(
+            &state,
+            status("idle", "short", json!({ "durationMs": 120_000 })),
+        );
+        let_observer_run().await;
+        observer.abort();
+        assert_eq!(row_status(&state.database, "short"), None);
+
+        // Armed rows whose ends were missed: a crash closed one at the next
+        // launch (no duration), one was short, one fed a cloud interval.
+        let armed = |id: &str| {
+            arm(
+                &state.database,
+                &LiveToArm {
+                    session_id: id.to_string(),
+                    platforms: vec![StreamPlatform::Twitch],
+                },
+                "ada@example.com",
+                ended_at("2026-12-17T21:00:00Z"),
+            )
+            .unwrap()
+        };
+        start_session_row(&state.database, "crashed", "stream", "2026-12-17T21:00:00Z");
+        assert!(armed("crashed"));
+        state.database.reconcile_orphaned_sessions().unwrap();
+        start_session_row(&state.database, "brief", "stream", "2026-12-17T21:00:00Z");
+        assert!(armed("brief"));
+        finish_session_row(&state.database, "brief", "2026-12-17T21:03:00Z", 180_000);
+        start_session_row(
+            &state.database,
+            "cloud-fed",
+            "stream",
+            "2026-12-17T21:00:00Z",
+        );
+        assert!(armed("cloud-fed"));
+        note_interval_session(&state.database, "sh_1", "iv_1", "cloud-fed").unwrap();
+        finish_session_row(
+            &state.database,
+            "cloud-fed",
+            "2026-12-17T22:00:00Z",
+            3_600_000,
+        );
+        let mut outcomes =
+            recover_missed_ends(&state.database, ended_at("2026-12-17T22:05:00Z")).unwrap();
+        outcomes.sort();
+        assert_eq!(
+            outcomes,
+            vec![
+                ("brief".to_string(), Recovered::NotAReport),
+                ("cloud-fed".to_string(), Recovered::NotAReport),
+                ("crashed".to_string(), Recovered::Interrupted),
+            ]
+        );
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        assert_eq!(
+            row_status(&state.database, "crashed").unwrap().0,
+            STATUS_DROPPED
+        );
+        assert!(!any_armed(&state.database));
+    }
+
+    /// A send that fails is retried with the same report id (the web dedupes
+    /// on it), and nothing on the desktop adds a second report meanwhile.
+    #[tokio::test]
+    async fn a_failed_send_retries_with_the_same_id_and_never_duplicates() {
+        let state = test_state();
+        start_session_row(&state.database, "live-r", "stream", "2026-12-17T18:00:00Z");
+        let live = LiveToArm {
+            session_id: "live-r".to_string(),
+            platforms: vec![StreamPlatform::Kick],
+        };
+        assert!(arm(&state.database, &live, "ada@example.com", at(0)).unwrap());
+        // Armed again with the same platforms: still one row.
+        arm(&state.database, &live, "ada@example.com", at(1)).unwrap();
+        finish_session_row(&state.database, "live-r", "2026-12-17T19:00:00Z", 3_600_000);
+        let now = ended_at("2026-12-17T19:00:05Z");
+        assert!(
+            enqueue(
+                &state.database,
+                &EndedLive {
+                    session_id: "live-r".to_string(),
+                    platforms: Vec::new(),
+                    seconds_live: 3_600,
+                },
+                "ada@example.com",
+                now,
+            )
+            .unwrap()
+        );
+        let report = queued_reports(&state.database).unwrap().remove(0);
+        assert_eq!(
+            report.platforms,
+            vec![StreamPlatform::Kick],
+            "the armed platforms"
+        );
+
+        let (base, web) = fake_web((200, json!({ "enabled": true })), (503, json!({}))).await;
+        let client = http_client().unwrap();
+        let ada = access(&base, "ada@example.com");
+        let first = deliver(&state, &client, Some(&ada), &report, now).await;
+        assert!(matches!(first, Delivery::Retry(_)));
+        settle(&state.database, &report, first, now);
+        // A recovery and a late end while it waits: no second row.
+        assert!(
+            recover_missed_ends(&state.database, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !enqueue(
+                &state.database,
+                &EndedLive {
+                    session_id: "live-r".to_string(),
+                    platforms: Vec::new(),
+                    seconds_live: 3_600,
+                },
+                "ada@example.com",
+                now,
+            )
+            .unwrap()
+        );
+        let retry = queued_reports(&state.database).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].attempts, 1);
+        assert_eq!(retry[0].report_id, report.report_id);
+
+        *web.report.lock().unwrap() = (200, json!({ "status": "sent" }));
+        let second = deliver(&state, &client, Some(&ada), &retry[0], now).await;
+        assert_eq!(second, Delivery::Sent);
+        settle(&state.database, &retry[0], second, now);
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        let received = web.received.lock().unwrap().clone();
+        let ids: Vec<_> = received
+            .iter()
+            .filter(|(kind, _)| kind == "POST")
+            .map(|(_, body)| body["reportId"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!(report.report_id), json!(report.report_id)]);
     }
 }
