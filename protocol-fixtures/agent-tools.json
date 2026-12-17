@@ -3523,7 +3523,7 @@
     {
       "name": "move_on_scene",
       "title": "Move or resize something on the picture",
-      "description": "Move or resize one item where the Scene canvas's own snaps would put it: a place on the 3×3 grid (full-frame for banners), a size, or an exact rect. A place writes both orientations. The camera at a corner keeps its scene; other source moves switch to freeform. The result has the old rects (pass them back as rects to undo) and what it now covers.",
+      "description": "Move or resize one item where the Scene canvas's own snaps would put it: a place on the 3×3 grid (full-frame for banners), a size, or an exact rect; or crop the screen or camera, or set a banner's order. The camera at a corner keeps its scene; other source moves switch to freeform. The result has the old rects (pass them back as rects to undo).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3656,6 +3656,37 @@
             "type": "string",
             "enum": ["horizontal", "vertical", "both"],
             "description": "Which orientation to change. A place defaults to both, a rect to horizontal."
+          },
+          "crop": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Crop the screen or the camera: each side a share of the picture, 0 to 0.95.",
+            "properties": {
+              "left": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.95
+              },
+              "top": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.95
+              },
+              "right": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.95
+              },
+              "bottom": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.95
+              }
+            }
+          },
+          "order": {
+            "enum": ["front", "back", "forward", "backward"],
+            "description": "A banner's place in front of or behind the other banners."
           }
         },
         "required": ["item"],
@@ -3781,9 +3812,18 @@
           "corner": {
             "type": "string",
             "enum": ["top-left", "top-right", "bottom-left", "bottom-right"]
+          },
+          "crop": {
+            "type": "object"
+          },
+          "order": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
           }
         },
-        "required": ["item", "name", "rects", "previous", "overlaps"],
+        "required": ["item", "name"],
         "additionalProperties": false
       },
       "annotations": {
@@ -3799,7 +3839,7 @@
       "notice": null,
       "set": "arrange",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": ["crop", "order"],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -3809,7 +3849,7 @@
     {
       "name": "set_scene_item",
       "title": "Show, hide or shape something on the picture",
-      "description": "Change an item's switches and look, like the Scene inspector: show or hide the camera or the screen, the camera's shape (rectangle, rounded, circle), and Show on stream and Show in recording for the avatar, the highlight card, the chat box and banners. Use set_banner to show or hide a banner itself, and set_captions for the captions bar, which a scene only places.",
+      "description": "Change an item's switches and look, like the Scene inspector: show or hide the camera, the screen or the chat box, the camera's shape (rectangle, rounded, circle), and Show on stream and Show in recording for the avatar, the highlight card, the chat box and banners. Use set_banner to show or hide a banner itself, and set_captions for the captions bar, which a scene only places.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4181,7 +4221,7 @@
     {
       "name": "edit_scene",
       "title": "Change a scene",
-      "description": "Renames a scene, moves it in the list (position 1 is first; its key moves with it) or makes a scene made for an app follow the app in front, like the Scenes section's menu. Pass only what should change. Mac and Linux app.",
+      "description": "Renames a scene, moves it in the list (position 1 is first; its key moves with it), makes a scene made for an app follow the app in front, or keeps the audio as it is now with the scene, like the Scenes section's menu. Pass only what should change. Mac and Linux app.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4205,6 +4245,10 @@
           "followApp": {
             "type": "boolean",
             "description": "An app scene follows the app in front."
+          },
+          "saveAudio": {
+            "type": "boolean",
+            "description": "true: keep the microphone and System audio as they are now with the scene."
           }
         },
         "additionalProperties": false,
@@ -4297,7 +4341,7 @@
     {
       "name": "set_layout",
       "title": "Change the layout",
-      "description": "Changes the scene on stream's layout (screen and camera, screen only, camera only, side by side, and the vertical ones) or turns the picture vertical (9:16) or horizontal (16:9), like the Scenes section's Layout and orientation. Mac and Linux app.",
+      "description": "Changes the scene on stream's layout, turns the picture vertical (9:16) or horizontal (16:9), sets the screen to fill or fit, turns the scene transition on or off, and sets the vertical stream's layout and framing, like the Scenes section. Pass only what should change. Mac and Linux app.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4319,6 +4363,34 @@
           "orientation": {
             "enum": ["horizontal", "vertical"],
             "description": "16:9 or 9:16."
+          },
+          "screenFraming": {
+            "enum": ["fill", "fit"],
+            "description": "The screen fills or fits the picture, for the picture's orientation now."
+          },
+          "animateChanges": {
+            "type": "boolean",
+            "description": "Scene changes animate (the transition), or cut straight."
+          },
+          "vertical": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The vertical stream's 9:16 layout of the scene on stream.",
+            "properties": {
+              "preset": {
+                "enum": [
+                  "vertical-camera-top",
+                  "vertical-camera-bottom",
+                  "vertical-split",
+                  "vertical-screen-camera",
+                  "vertical-screen-only",
+                  "vertical-camera-only"
+                ]
+              },
+              "screenFraming": {
+                "enum": ["fill", "fit"]
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -4331,6 +4403,15 @@
           },
           "orientation": {
             "type": "string"
+          },
+          "screenFraming": {
+            "type": "string"
+          },
+          "animateChanges": {
+            "type": "boolean"
+          },
+          "vertical": {
+            "type": "object"
           }
         }
       },

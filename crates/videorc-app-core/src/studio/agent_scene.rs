@@ -53,6 +53,12 @@ pub mod copy {
         "There's no screen in this scene. Switch to a scene with the screen first.";
     pub const BANNER_MISSING: &str = crate::studio::scene_editor::BANNER_ACTION_MISSING;
     pub const MOVE_EMPTY: &str = "Say where: place, size, rect or rects.";
+    pub const ONE_EDIT_AT_A_TIME: &str =
+        "Do one thing per call: move (place, size, rect, rects), crop, or order.";
+    pub const ORDER_BANNERS_ONLY: &str =
+        "Only banners stack in front of each other; the camera stays above the screen.";
+    pub const CROP_SOURCES_ONLY: &str = "Only the screen and the camera can be cropped.";
+    pub const CROP_EMPTY: &str = "Say which sides to crop: left, top, right or bottom (0 to 0.95).";
     pub const RECT_OR_PLACE: &str = "Give a place and a size, or an exact rect, not both.";
     pub const FULL_FRAME_BANNERS_ONLY: &str =
         "full-frame is for banners. Choose a place on the 3×3 grid.";
@@ -878,6 +884,108 @@ impl<B: StudioBackend> Studio<B> {
         )
     }
 
+    /// Plan 266 M2: a banner to the front, the back, or one step, as the
+    /// Scene page's Bring to front / Send to back (the list's end is front).
+    async fn agent_banner_order(
+        &self,
+        arrange: &ArrangeSnapshot,
+        target: ResolvedItem,
+        order: &str,
+    ) -> AgentIntentOutcome {
+        let ResolvedItem::Banner { banner, name, .. } = target else {
+            return AgentIntentOutcome::refused(copy::ORDER_BANNERS_ONLY);
+        };
+        let banners = &arrange.banners;
+        let Some(from) = banners.iter().position(|entry| entry.id == banner.id) else {
+            return AgentIntentOutcome::refused(copy::FAILED);
+        };
+        let last = banners.len().saturating_sub(1);
+        let to = match order {
+            "front" => last,
+            "back" => 0,
+            "forward" => (from + 1).min(last),
+            _ => from.saturating_sub(1),
+        };
+        let Some(ids) = crate::editor::inspector::banner_order_after_move(banners, &banner.id, to)
+        else {
+            return AgentIntentOutcome::refused(if from == last {
+                inspector_copy::BANNER_IN_FRONT_REASON
+            } else {
+                inspector_copy::BANNER_AT_BACK_REASON
+            });
+        };
+        if !self.reorder_banners(ids).await {
+            return AgentIntentOutcome::refused(copy::FAILED);
+        }
+        let position = to + 1;
+        AgentIntentOutcome::ok(
+            if to == last {
+                format!("{name} is in front.")
+            } else if to == 0 {
+                format!("{name} is at the back.")
+            } else {
+                format!("{name} moved {order}.")
+            },
+            json!({ "item": banner.id, "name": name, "order": order, "position": position }),
+        )
+    }
+
+    /// Plan 266 M2: the screen's or the camera's crop, each side a share of
+    /// the picture (0 to 0.95), clamped like the inspector's fields so some
+    /// picture always stays. The box stays where it is.
+    async fn agent_crop(
+        &self,
+        arrange: &ArrangeSnapshot,
+        target: ResolvedItem,
+        crop: &Map<String, Value>,
+    ) -> AgentIntentOutcome {
+        let ResolvedItem::Source { id, source, name } = target else {
+            return AgentIntentOutcome::refused(copy::CROP_SOURCES_ONLY);
+        };
+        if arrange.session_active {
+            return AgentIntentOutcome::refused(copy::SOURCE_MOVE_LIVE);
+        }
+        let mut committed = crate::editor::stage::stage_crop_of(&source.transform);
+        let mut patch = Map::new();
+        for (side, key) in [
+            ("left", "cropLeft"),
+            ("top", "cropTop"),
+            ("right", "cropRight"),
+            ("bottom", "cropBottom"),
+        ] {
+            let Some(value) = crop.get(side).and_then(Value::as_f64) else {
+                continue;
+            };
+            let (field, clamped) =
+                crate::editor::inspector::crop_field_patch(key, value, committed);
+            committed = crate::editor::inspector::with_crop_field(committed, &field, clamped);
+            patch.insert(field, json!(clamped));
+        }
+        if patch.is_empty() {
+            return AgentIntentOutcome::refused(copy::CROP_EMPTY);
+        }
+        if self
+            .commit_source_transform(&source.id, Value::Object(patch))
+            .await
+            .is_none()
+        {
+            return AgentIntentOutcome::refused(copy::FAILED);
+        }
+        AgentIntentOutcome::ok(
+            format!("Cropped {name}."),
+            json!({
+                "item": id,
+                "name": name,
+                "crop": {
+                    "left": committed.left,
+                    "top": committed.top,
+                    "right": committed.right,
+                    "bottom": committed.bottom,
+                },
+            }),
+        )
+    }
+
     pub(super) async fn agent_move_on_scene(self: &Arc<Self>, args: &Value) -> AgentIntentOutcome {
         let arrange = match self.read_arrange_snapshot().await {
             Ok(arrange) => arrange,
@@ -887,6 +995,24 @@ impl<B: StudioBackend> Studio<B> {
             Ok(target) => target,
             Err(message) => return AgentIntentOutcome::refused(message),
         };
+        // Plan 266 M2: crop (the screen or the camera) and stacking order
+        // (banners), each on its own.
+        let crop = args.get("crop").and_then(Value::as_object);
+        let order = args.get("order").and_then(Value::as_str);
+        if crop.is_some() || order.is_some() {
+            let moves = ["place", "size", "rect", "rects"]
+                .iter()
+                .any(|key| args.get(*key).is_some());
+            if moves || (crop.is_some() && order.is_some()) {
+                return AgentIntentOutcome::refused(copy::ONE_EDIT_AT_A_TIME);
+            }
+            if let Some(order) = order {
+                return self.agent_banner_order(&arrange, target, order).await;
+            }
+            if let Some(crop) = crop {
+                return self.agent_crop(&arrange, target, crop).await;
+            }
+        }
         let place = args
             .get("place")
             .and_then(Value::as_str)
@@ -1272,6 +1398,28 @@ impl<B: StudioBackend> Studio<B> {
             }
             ResolvedItem::Overlay { id: "captions", .. } if shown.is_some() || has_switches => {
                 AgentIntentOutcome::refused(copy::CAPTIONS_SWITCHES)
+            }
+            // Plan 266 M3: the chat box is on while either of its switches
+            // is: `shown` sets both.
+            ResolvedItem::Overlay { id: "chat", name } if shown.is_some() && !has_switches => {
+                let on = shown.unwrap_or(false);
+                let mut next = arrange.overlay_layout.clone();
+                next["chat"]["showOnStream"] = json!(on);
+                next["chat"]["showInRecording"] = json!(on);
+                if self.set_overlay_layout(next).await.is_none() {
+                    return AgentIntentOutcome::refused(copy::FAILED);
+                }
+                let mut outcome = finish_switches_outcome(
+                    "chat",
+                    name,
+                    Some(on),
+                    Some(on),
+                    arrange.session_active && arrange.start_time_overlays,
+                );
+                if let Some(result) = outcome.result.as_mut() {
+                    result["shown"] = json!(on);
+                }
+                outcome
             }
             ResolvedItem::Overlay { .. } if shown.is_some() => {
                 AgentIntentOutcome::refused(copy::OVERLAY_SHOWN)

@@ -33,7 +33,12 @@ pub mod copy {
     pub const NOTHING_TO_CHANGE: &str = "Say what to change: name, position or followApp.";
     pub const FOLLOW_ONLY_APPS: &str = "Only a scene made for an app can follow the app in front.";
     pub const NOT_DELETED: &str = "Videorc couldn't delete the scene.";
-    pub const LAYOUT_EMPTY: &str = "Say what to change: preset or orientation.";
+    pub const LAYOUT_EMPTY: &str =
+        "Say what to change: preset, orientation, screenFraming, animateChanges or vertical.";
+    pub const VERTICAL_STREAM_PRESET: &str =
+        "The vertical stream takes a vertical layout (one that starts with vertical-).";
+    pub const VERTICAL_STREAM_FAILED: &str =
+        "Videorc couldn't save the vertical stream's layout. Is a scene on stream?";
     pub const LAYOUT_FAILED: &str = "Videorc couldn't change the layout.";
     pub const LAYOUT_MISMATCH: &str =
         "That layout is for the other orientation: vertical layouts start with vertical-.";
@@ -164,7 +169,8 @@ impl<B: StudioBackend> Studio<B> {
         };
         let position = args.get("position").and_then(Value::as_u64);
         let follow = args.get("followApp").and_then(Value::as_bool);
-        if name.is_none() && position.is_none() && follow.is_none() {
+        let save_audio = args.get("saveAudio").and_then(Value::as_bool) == Some(true);
+        if name.is_none() && position.is_none() && follow.is_none() && !save_audio {
             return AgentIntentOutcome::refused(copy::NOTHING_TO_CHANGE);
         }
         if let Some(name) = &name
@@ -189,6 +195,29 @@ impl<B: StudioBackend> Studio<B> {
                 return AgentIntentOutcome::refused(copy::FOLLOW_ONLY_APPS);
             }
             let next = crate::scenes::list::scene_with_follow(&listed, follow, &now_iso());
+            if !self.replace_listed_scene(&next).await {
+                return AgentIntentOutcome::refused(copy::NOT_SAVED);
+            }
+        }
+        if save_audio {
+            // "Save audio with scene": the microphone and System audio as
+            // they are now, kept with the scene (the ⋯ menu's own write).
+            let snapshot = self.snapshot();
+            let capture = &snapshot.settings.capture_doc;
+            let working = crate::scenes::model::scene_audio(
+                &capture["sources"],
+                capture["audio"]["systemAudioEnabled"] == Value::Bool(true),
+            );
+            let Some(listed) = snapshot
+                .scenes
+                .scenes
+                .iter()
+                .find(|scene| scene.id == id)
+                .cloned()
+            else {
+                return AgentIntentOutcome::refused(copy::SCENE_MISSING);
+            };
+            let next = crate::scenes::list::scene_with_audio(&listed, working, &now_iso());
             if !self.replace_listed_scene(&next).await {
                 return AgentIntentOutcome::refused(copy::NOT_SAVED);
             }
@@ -262,8 +291,26 @@ impl<B: StudioBackend> Studio<B> {
     pub(super) async fn agent_set_layout(self: &Arc<Self>, args: &Value) -> AgentIntentOutcome {
         let preset = args.get("preset").and_then(Value::as_str);
         let orientation = args.get("orientation").and_then(Value::as_str);
-        if preset.is_none() && orientation.is_none() {
+        let framing = args.get("screenFraming").and_then(Value::as_str);
+        let animate = args.get("animateChanges").and_then(Value::as_bool);
+        let vertical = args.get("vertical").and_then(Value::as_object);
+        let vertical_preset = vertical
+            .and_then(|vertical| vertical.get("preset"))
+            .and_then(Value::as_str);
+        let vertical_framing = vertical
+            .and_then(|vertical| vertical.get("screenFraming"))
+            .and_then(Value::as_str);
+        if preset.is_none()
+            && orientation.is_none()
+            && framing.is_none()
+            && animate.is_none()
+            && vertical_preset.is_none()
+            && vertical_framing.is_none()
+        {
             return AgentIntentOutcome::refused(copy::LAYOUT_EMPTY);
+        }
+        if vertical_preset.is_some_and(|preset| !preset.starts_with("vertical-")) {
+            return AgentIntentOutcome::refused(copy::VERTICAL_STREAM_PRESET);
         }
         if let (Some(preset), Some(orientation)) = (preset, orientation)
             && preset.starts_with("vertical-") != (orientation == "vertical")
@@ -288,7 +335,67 @@ impl<B: StudioBackend> Studio<B> {
             }
             said.push("The layout changed.");
         }
+        if let Some(framing) = framing {
+            // Fill or Fit for the picture's orientation now, as the Scenes
+            // section's Framing does.
+            let vertical_now = crate::studio::capture_config::layout_preset_is_vertical(
+                self.snapshot().settings.capture_doc["layout"]["layoutPreset"]
+                    .as_str()
+                    .unwrap_or("screen-camera"),
+            );
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                if vertical_now {
+                    "verticalScreenFraming".into()
+                } else {
+                    "horizontalScreenFraming".into()
+                },
+                json!(framing),
+            );
+            if !self.apply_camera_preset(patch, false).await {
+                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+            }
+            said.push(if framing == "fit" {
+                "The screen fits the picture."
+            } else {
+                "The screen fills the picture."
+            });
+        }
+        if let Some(on) = animate {
+            if self.set_animate_scene_changes(on).await.is_err() {
+                return AgentIntentOutcome::refused(copy::LAYOUT_FAILED);
+            }
+            said.push(if on {
+                "Scene changes animate."
+            } else {
+                "Scene changes cut straight."
+            });
+        }
+        for (key, value) in [
+            ("layoutPreset", vertical_preset),
+            ("verticalScreenFraming", vertical_framing),
+        ] {
+            let Some(value) = value else {
+                continue;
+            };
+            let mut patch = serde_json::Map::new();
+            patch.insert(key.into(), json!(value));
+            if !self.edit_vertical_stream_layout(patch).await {
+                return AgentIntentOutcome::refused(copy::VERTICAL_STREAM_FAILED);
+            }
+            said.push("The vertical stream's layout is saved.");
+        }
         let mut result = json!({});
+        if let Some(framing) = framing {
+            result["screenFraming"] = json!(framing);
+        }
+        if let Some(on) = animate {
+            result["animateChanges"] = json!(on);
+        }
+        if vertical.is_some() {
+            result["vertical"] =
+                json!({ "preset": vertical_preset, "screenFraming": vertical_framing });
+        }
         if let Some(preset) = preset {
             result["preset"] = json!(preset);
         }
