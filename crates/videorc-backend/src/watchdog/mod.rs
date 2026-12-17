@@ -509,8 +509,9 @@ pub fn observe_capture_stage(
 }
 
 /// A 1 Hz reading of the stream leg's program frame (A7). Black only when
-/// it is dark and almost nothing in it is lit (`PictureReading::is_black`):
-/// a dark window with text, or a dark video, is a picture.
+/// it is dark, flat and has no detail but at most a pointer
+/// (`PictureReading::is_black`): a dark window with text, or a dark video,
+/// is a picture; a covered camera's grain is not.
 pub fn observe_program_picture(state: &AppState, reading: luma::PictureReading) {
     let now = Instant::now();
     let mut runtime = lock(&state.watchdog);
