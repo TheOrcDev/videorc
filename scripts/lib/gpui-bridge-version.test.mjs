@@ -9,7 +9,13 @@ import {
   GPUI_MACOS_FEED_BASE_URL,
   GPUI_MACOS_FEED_TIMEOUT_MS,
   GPUI_MACOS_FEED_URL,
+  GPUI_WINDOWS_FEED_FILE,
   MACOS_BRIDGE_FLOOR_VERSION,
+  WINDOWS_BRIDGE_FLOOR_VERSION,
+  evaluateWindowsBridgeFeedPreflight,
+  isWindowsBridgeVersion,
+  windowsBridgeMarkerProblem,
+  windowsDesktopPackageScript,
   bridgeAboveLiveGpuiProblems,
   bridgeHandoffProblems,
   checkBridgeVersionAgainstLiveGpuiFeed,
@@ -283,5 +289,106 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
       assert.equal(isAtOrAboveBridgeFloor(atOrAbove), true, atOrAbove)
       assert.equal(macosDesktopReleaseScript(atOrAbove), 'dist:release:bridge', atOrAbove)
     }
+  })
+})
+
+describe('the Windows bridge build (Windows gaps B2, B3)', () => {
+  const neverCalled = async () => {
+    throw new Error('the GPUI feed must not be read')
+  }
+
+  it('has no Windows floor until the owner sets one: no release is a bridge', async () => {
+    assert.equal(WINDOWS_BRIDGE_FLOOR_VERSION, null)
+    const desktopVersion = JSON.parse(readFileSync(desktopPackage, 'utf8')).version
+    for (const version of [desktopVersion, '0.39.3', '0.40.0', '1.0.0', '99.0.0']) {
+      assert.equal(isWindowsBridgeVersion(version), false, version)
+      assert.equal(windowsDesktopPackageScript(version), 'package:windows:unsigned', version)
+      const skipped = await evaluateWindowsBridgeFeedPreflight({ version, fetchImpl: neverCalled })
+      assert.equal(skipped.ok, true)
+      assert.equal(skipped.skipped, true)
+      assert.match(skipped.note, /no Windows bridge floor is set/)
+    }
+  })
+
+  it('with a floor: picks the bridge package at and above it, the ordinary one below', () => {
+    const floor = '0.41.0'
+    for (const below of ['0.40.9', '0.40.99', '0.4.100', '', null, 'not-a-version']) {
+      assert.equal(windowsDesktopPackageScript(below, floor), 'package:windows:unsigned')
+    }
+    for (const atOrAbove of ['0.41.0', '0.41.0-beta.1', '0.41.1', '0.42.0', '1.0.0']) {
+      assert.equal(
+        windowsDesktopPackageScript(atOrAbove, floor),
+        'package:windows:unsigned:bridge',
+        atOrAbove
+      )
+    }
+  })
+
+  it('reads latest.yml from the GPUI feed, and needs the bridge strictly above it', async () => {
+    assert.equal(GPUI_WINDOWS_FEED_FILE, 'latest.yml')
+    const requested = []
+    const feedAt = (yaml) => async (url) => {
+      requested.push(url)
+      return { ok: true, status: 200, statusText: 'OK', text: async () => yaml }
+    }
+    const refused = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: feedAt('version: 0.41.0\npath: Videorc-0.41.0-win-x64.exe\n')
+    })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.url, 'https://www.videorc.com/api/updates/gpui/latest.yml')
+    assert.match(refused.problems.join(' '), /at or below the live GPUI feed version 0\.41\.0/)
+    const accepted = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: feedAt('version: 0.40.2\n')
+    })
+    assert.equal(accepted.ok, true)
+    assert.equal(accepted.liveGpuiVersion, '0.40.2')
+    assert.deepEqual(requested, [
+      'https://www.videorc.com/api/updates/gpui/latest.yml',
+      'https://www.videorc.com/api/updates/gpui/latest.yml'
+    ])
+    // A dark Windows feed (404) lets the bridge ship, as on macOS (Q4).
+    const dark = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => '' })
+    })
+    assert.equal(dark.ok, true)
+    assert.equal(dark.feedDark, true)
+    // Below the floor: never read.
+    const below = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.40.9',
+      floorVersion: '0.41.0',
+      fetchImpl: neverCalled
+    })
+    assert.equal(below.skipped, true)
+  })
+
+  it('names the wrong marker state for the validator', () => {
+    assert.equal(windowsBridgeMarkerProblem({ version: '0.39.3', markerPresent: false }), null)
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.39.3', markerPresent: true }),
+      /no Windows bridge floor is set/
+    )
+    const floor = '0.41.0'
+    assert.equal(
+      windowsBridgeMarkerProblem({ version: '0.41.0', markerPresent: true, floorVersion: floor }),
+      null
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.41.0', markerPresent: false, floorVersion: floor }),
+      /missing resources\\bridge-to-gpui.*package:windows:unsigned:bridge/
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.40.5', markerPresent: true, floorVersion: floor }),
+      /below 0\.41\.0/
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: 'x', markerPresent: false, floorVersion: floor }),
+      /could not read/
+    )
   })
 })

@@ -30,6 +30,26 @@ export const GPUI_MACOS_FEED_TIMEOUT_MS = 15_000
 /** Plan 262 B3: every macOS Electron release from this version on is a bridge build. */
 export const MACOS_BRIDGE_FLOOR_VERSION = '0.39.0'
 
+/**
+ * The bridge marker's file name, the same as `BRIDGE_MARKER_FILE` in
+ * `apps/desktop/src/main/updater-bridge.ts` (its test pins the two together).
+ * Scripts that check or clean up the marker import it from here, so the name
+ * is spelled in as few places as the packaging guard allows.
+ */
+export const BRIDGE_MARKER_FILE_NAME = 'bridge-to-gpui'
+
+/**
+ * Windows gaps B2/B3: the first Windows Electron release that is a bridge
+ * build. `null` until the owner picks it (plan 262 D18 keeps Windows on
+ * Electron for now): while it is `null`, no Windows release is a bridge, the
+ * release validator refuses a marked one, and the GPUI Windows feed is never
+ * read by a release preflight. Setting it is the owner's switch decision.
+ */
+export const WINDOWS_BRIDGE_FLOOR_VERSION = null
+
+/** Windows gaps B2: the GPUI Windows feed file the Windows bridge build reads. */
+export const GPUI_WINDOWS_FEED_FILE = 'latest.yml'
+
 /** `[major, minor, patch]` for a plain `x.y.z`, else `null`. */
 export function plainVersion(version) {
   const match = PLAIN.exec(typeof version === 'string' ? version : '')
@@ -49,10 +69,10 @@ export function comparePlainVersions(left, right) {
  * Compares the leading `x.y.z` tuple so a prerelease tag like `0.39.0-beta.1`
  * cannot slip below the `0.39.0` floor.
  */
-export function isAtOrAboveBridgeFloor(version) {
+export function isAtOrAboveBridgeFloor(version, floorVersion = MACOS_BRIDGE_FLOOR_VERSION) {
   const text = typeof version === 'string' ? version.trim() : ''
   const core = plainVersion(text.split(/[-+]/, 1)[0])
-  const floor = plainVersion(MACOS_BRIDGE_FLOOR_VERSION)
+  const floor = plainVersion(floorVersion)
   return core !== null && floor !== null && comparePlainVersions(core, floor) >= 0
 }
 
@@ -63,6 +83,58 @@ export function isAtOrAboveBridgeFloor(version) {
  */
 export function macosDesktopReleaseScript(version) {
   return isAtOrAboveBridgeFloor(version) ? 'dist:release:bridge' : 'dist:release'
+}
+
+/**
+ * Windows gaps B3: whether a Windows Electron release at `version` is a bridge
+ * build. Never while the floor is `null` (not decided).
+ */
+export function isWindowsBridgeVersion(version, floorVersion = WINDOWS_BRIDGE_FLOOR_VERSION) {
+  return floorVersion !== null && isAtOrAboveBridgeFloor(version, floorVersion)
+}
+
+/**
+ * Windows gaps B3: the `@videorc/desktop` script that makes the unsigned
+ * Windows package the protected job signs. At or above the Windows floor it is
+ * `package:windows:unsigned:bridge` (the marker in `resources\`, sealed by the
+ * installer's signature and the signed staging manifest); below it, and while
+ * no floor is set, the ordinary `package:windows:unsigned`.
+ */
+export function windowsDesktopPackageScript(version, floorVersion = WINDOWS_BRIDGE_FLOOR_VERSION) {
+  return isWindowsBridgeVersion(version, floorVersion)
+    ? 'package:windows:unsigned:bridge'
+    : 'package:windows:unsigned'
+}
+
+/**
+ * Windows gaps B3: why a Windows Electron package at `version` has the wrong
+ * marker state, or `null`. A bridge version must carry the marker; any other
+ * (and every version while no floor is set) must not.
+ */
+export function windowsBridgeMarkerProblem({
+  version,
+  markerPresent,
+  floorVersion = WINDOWS_BRIDGE_FLOOR_VERSION
+}) {
+  if (!plainVersion(String(version ?? '').split(/[-+]/, 1)[0])) {
+    return `could not read the Windows Electron version (${JSON.stringify(version)})`
+  }
+  const bridge = isWindowsBridgeVersion(version, floorVersion)
+  if (bridge && !markerPresent) {
+    return (
+      `missing resources\\${BRIDGE_MARKER_FILE_NAME}: Windows Electron builds at or above ` +
+      `${floorVersion} (got ${version}) must be bridge builds ` +
+      '(pnpm --filter @videorc/desktop package:windows:unsigned:bridge)'
+    )
+  }
+  if (!bridge && markerPresent) {
+    return floorVersion === null
+      ? `unexpected resources\\${BRIDGE_MARKER_FILE_NAME}: no Windows bridge floor is set, so no ` +
+          `Windows Electron build (got ${version}) may carry the GPUI bridge marker`
+      : `unexpected resources\\${BRIDGE_MARKER_FILE_NAME}: Windows Electron builds below ` +
+          `${floorVersion} (got ${version}) must not carry the GPUI bridge marker`
+  }
+  return null
 }
 
 /** Extracts the top-level `version:` scalar from an electron-builder `latest-mac.yml`. */
@@ -108,16 +180,19 @@ export function bridgeAboveLiveGpuiProblems({ bridgeVersion, liveGpuiVersion }) 
  * refuses a bridge version at or below it. A 404 means the feed is dark (owner
  * Q4 rollback) and passes with a note so an Electron fix can still ship;
  * transport errors, timeouts, 5xx/other non-2xx responses, and unreadable YAML
- * fail closed. `fetchImpl` is injectable for tests.
+ * fail closed. `fetchImpl` is injectable for tests. `feedFile` is
+ * `latest-mac.yml` for the macOS bridge and `latest.yml` for the Windows one
+ * (Windows gaps B2): the same feed folder serves both.
  */
 export async function checkBridgeVersionAgainstLiveGpuiFeed({
   bridgeVersion,
   feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
+  feedFile = GPUI_MACOS_FEED_FILE,
   fetchImpl = globalThis.fetch,
   timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
 }) {
   const normalizedBase = feedBaseUrl.endsWith('/') ? feedBaseUrl : `${feedBaseUrl}/`
-  const url = new URL(GPUI_MACOS_FEED_FILE, normalizedBase).toString()
+  const url = new URL(feedFile, normalizedBase).toString()
   if (typeof fetchImpl !== 'function') {
     return {
       ok: false,
@@ -212,6 +287,41 @@ export async function evaluateMacosBridgeFeedPreflight({
   return checkBridgeVersionAgainstLiveGpuiFeed({
     bridgeVersion: version,
     feedBaseUrl,
+    fetchImpl,
+    timeoutMs
+  })
+}
+
+/**
+ * Windows gaps B2: the same rule for a Windows bridge release, against the
+ * GPUI feed's `latest.yml`. Skipped without touching the network below the
+ * Windows floor and while no floor is set, so today's Windows releases never
+ * read the GPUI feed.
+ */
+export async function evaluateWindowsBridgeFeedPreflight({
+  version,
+  floorVersion = WINDOWS_BRIDGE_FLOOR_VERSION,
+  feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
+}) {
+  if (!isWindowsBridgeVersion(version, floorVersion)) {
+    return {
+      ok: true,
+      skipped: true,
+      bridgeVersion: version,
+      liveGpuiVersion: null,
+      note:
+        floorVersion === null
+          ? `skipped: no Windows bridge floor is set (version ${version} is not a bridge)`
+          : `skipped below Windows bridge floor ${floorVersion} (version ${version})`,
+      problems: []
+    }
+  }
+  return checkBridgeVersionAgainstLiveGpuiFeed({
+    bridgeVersion: version,
+    feedBaseUrl,
+    feedFile: GPUI_WINDOWS_FEED_FILE,
     fetchImpl,
     timeoutMs
   })
