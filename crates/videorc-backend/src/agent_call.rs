@@ -307,6 +307,10 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
                 state, agent, args,
             ))
         }),
+        // Plan 266 M7 (agent_setup.rs).
+        "manage_chat_commands" => Some(|state, agent, args| {
+            Box::pin(crate::agent_setup::manage_chat_commands(state, agent, args))
+        }),
         _ => None,
     }
 }

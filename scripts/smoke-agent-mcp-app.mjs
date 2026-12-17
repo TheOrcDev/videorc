@@ -669,6 +669,7 @@ try {
       'since',
       'confirm',
       'askWhen',
+      'switchWhen',
       'ask'
     ]) {
       if (internal in tool) fail(`tools/list leaks the catalog field ${internal}`)

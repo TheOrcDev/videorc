@@ -84,6 +84,8 @@ export interface AgentTool {
   confirm: AgentToolConfirm
   /** Plan 266 D2: ask only when an argument holds a listed value. */
   askWhen: Record<string, unknown[]> | null
+  /** Plan 266 R3: these values ask only for agents with the switch on. */
+  switchWhen: Record<string, unknown[]> | null
   /** The ask card's sentence, present exactly when `confirm` is not `never`. */
   ask: string | null
 }
@@ -401,6 +403,7 @@ const TOOL_KEYS = [
   'since',
   'confirm',
   'askWhen',
+  'switchWhen',
   'ask'
 ] as const
 
@@ -427,7 +430,10 @@ function parsePlan266Fields(
   name: string,
   inputSchema: AgentToolSchema,
   readOnly: boolean
-): Pick<AgentTool, 'set' | 'apps' | 'gpuiOnly' | 'since' | 'confirm' | 'askWhen' | 'ask'> {
+): Pick<
+  AgentTool,
+  'set' | 'apps' | 'gpuiOnly' | 'since' | 'confirm' | 'askWhen' | 'switchWhen' | 'ask'
+> {
   const set = entry.set
   if (!(AGENT_TOOL_SETS as readonly unknown[]).includes(set))
     throw new Error(`Tool \`${name}\` set must be one of ${AGENT_TOOL_SETS.join(', ')}.`)
@@ -457,7 +463,23 @@ function parsePlan266Fields(
   const ask = entry.ask
   if (ask !== null && typeof ask !== 'string')
     throw new Error(`Tool \`${name}\` ask must be text or null.`)
-  const asks = confirm !== 'never'
+  const switchWhen = entry.switchWhen
+  if (switchWhen !== null) {
+    if (!isRecord(switchWhen) || Object.keys(switchWhen).length === 0)
+      throw new Error(`Tool \`${name}\`: switchWhen names at least one argument.`)
+    for (const [field, values] of Object.entries(switchWhen)) {
+      if (
+        !isRecord(inputSchema.properties) ||
+        !(field in inputSchema.properties) ||
+        !Array.isArray(values) ||
+        values.length === 0
+      )
+        throw new Error(
+          `Tool \`${name}\`: switchWhen.${field} must be an argument with the values that ask.`
+        )
+    }
+  }
+  const asks = confirm !== 'never' || switchWhen !== null
   if (asks !== (ask !== null))
     throw new Error(
       `Tool \`${name}\`: a tool that can ask carries an ask sentence and only it does.`
@@ -466,7 +488,7 @@ function parsePlan266Fields(
     throw new Error(`Tool \`${name}\`: the ask sentence names the agent.`)
   const askWhen = entry.askWhen
   if (askWhen !== null) {
-    if (!isRecord(askWhen) || !asks || Object.keys(askWhen).length === 0)
+    if (!isRecord(askWhen) || confirm === 'never' || Object.keys(askWhen).length === 0)
       throw new Error(`Tool \`${name}\`: askWhen needs confirm ask or switch and an argument.`)
     for (const [field, values] of Object.entries(askWhen)) {
       if (!isRecord(inputSchema.properties) || !(field in inputSchema.properties))
@@ -485,6 +507,7 @@ function parsePlan266Fields(
     since,
     confirm: confirm as AgentToolConfirm,
     askWhen: askWhen as Record<string, unknown[]> | null,
+    switchWhen: switchWhen as Record<string, unknown[]> | null,
     ask
   }
 }

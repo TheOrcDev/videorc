@@ -900,7 +900,38 @@ are agent-checkable (R8), the missed matrix rows (R9), and one PR (R10).
 
 ## As built
 
-Nothing yet.
+On #3155 (one draft PR, plan order):
+
+- **M0a** f92b99385: catalog fields `set`, `apps`, `gpuiOnly`, `since`,
+  `confirm`, `askWhen`, `switchWhen` (added with M7, R3's "asks under the
+  switch" next to "always asks" in one tool) and `ask`; registry sets, the
+  switch and the plan-209 grant; admission; `agent_confirm.rs` (45 s card,
+  never on the FIFO intent lane); refusal codes; bridge offline list Look
+  + `tools/list_changed`, 120 s wait for tools that can ask.
+- **M0b** 5f5c4eb72, 11ad379ac: the ask card is a kit toast (Allow, Deny;
+  closing is Deny) from the notifications Hub; Connect and Tool sets… in
+  Settings, Remote, Agents.
+- **M1** 64a022d30: `get_status` `version` + `since`/`waitSeconds`,
+  alerts, app version, plan, mic level; `set_audio` Noise reduction, Keep
+  ready, echo guard (on `systemAudio`); `open_window` pages (never
+  Settings); `handle_alert`, `retry_capture`, `get_activity`.
+- **M2**: R8's first step was a no-op: the pages' `move_scene` and
+  `switch_orientation` are thin spawns of `Studio::move_scene` and
+  `Studio::switch_orientation`, already in app-core. `create_scene` (from
+  the look on stream, or a copy), `edit_scene` (name, position,
+  followApp), `delete_scene` (asks; the core's D16 words), `set_layout`
+  (preset, orientation). Not yet: `move_on_scene` crop and order, screen
+  framing, the transition, the vertical stream's layout, save audio with
+  scene.
+- **M3**: `import_asset`, `edit_asset`, `delete_asset` (asks),
+  `edit_marker` (delete asks). HTML banners stay the streamer's (refused
+  with `needs-streamer`). Not yet: background rename and style, the chat
+  box item.
+- **M4**: `manage_clean_cut`, `duplicate_recording`, `reduce_noise`,
+  `read_recording_chat`. Not yet: `import_recording` (needs the recordings
+  folder the GPUI app owns) and `repair_recording`.
+- **M7** (started): `manage_chat_commands` (delete always asks, save under
+  the switch).
 
 ## Coverage matrix
 

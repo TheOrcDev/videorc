@@ -80,6 +80,10 @@ pub struct AgentTool {
     /// listed values (`true` matches any value given). `None`: every call
     /// that `confirm` covers asks.
     pub ask_when: Option<serde_json::Map<String, Value>>,
+    /// Plan 266 R3: these argument values ask too, but only for agents with
+    /// the switch on (a chat command's reply is public; its delete always
+    /// asks through `confirm` and `askWhen`).
+    pub switch_when: Option<serde_json::Map<String, Value>>,
     /// The ask card's sentence ("{agent} wants to delete a scene."), filled
     /// like the notice. Present exactly when `confirm` is not `never`.
     pub ask: Option<String>,
@@ -333,7 +337,7 @@ fn check_plan_266_fields(tool: &AgentTool) -> Result<(), String> {
             ));
         }
     }
-    let asks = tool.confirm != AgentToolConfirm::Never;
+    let asks = tool.confirm != AgentToolConfirm::Never || tool.switch_when.is_some();
     if asks != tool.ask.is_some() {
         return Err(format!(
             "Tool `{name}`: a tool that can ask carries an ask sentence and only it does."
@@ -346,8 +350,26 @@ fn check_plan_266_fields(tool: &AgentTool) -> Result<(), String> {
     {
         return Err(format!("Tool `{name}`: the ask sentence names the agent."));
     }
+    for (label, when) in [("switchWhen", &tool.switch_when)] {
+        let Some(when) = when else {
+            continue;
+        };
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object);
+        for (field, values) in when {
+            if !properties.is_some_and(|properties| properties.contains_key(field))
+                || !values.as_array().is_some_and(|values| !values.is_empty())
+            {
+                return Err(format!(
+                    "Tool `{name}`: {label}.{field} must be an argument with the values that ask."
+                ));
+            }
+        }
+    }
     if let Some(when) = &tool.ask_when {
-        if !asks {
+        if tool.confirm == AgentToolConfirm::Never {
             return Err(format!(
                 "Tool `{name}`: askWhen needs confirm ask or switch."
             ));
@@ -489,25 +511,17 @@ impl AgentTool {
             AgentToolConfirm::Ask => true,
             AgentToolConfirm::Switch => ask_first && (self.name != "stop" || live),
         };
-        covered && self.ask_when_matches(arguments)
-    }
-
-    fn ask_when_matches(&self, arguments: &Value) -> bool {
-        let Some(when) = &self.ask_when else {
-            return true;
-        };
-        when.iter().any(|(field, values)| {
-            let Some(given) = arguments.get(field) else {
-                return false;
-            };
-            values.as_array().is_some_and(|values| {
-                values.iter().any(|value| {
-                    value == given
-                        || (value == &Value::Bool(true)
-                            && !matches!(given, Value::Null | Value::Bool(false)))
-                })
-            })
-        })
+        let always = covered
+            && self
+                .ask_when
+                .as_ref()
+                .is_none_or(|when| when_matches(when, arguments));
+        let switched = ask_first
+            && self
+                .switch_when
+                .as_ref()
+                .is_some_and(|when| when_matches(when, arguments));
+        always || switched
     }
 
     /// The ask card's sentence, filled like the notice (`fill_notice`).
@@ -549,6 +563,22 @@ impl AgentTool {
         let text = self.notice.as_ref()?;
         Some(fill_placeholders(text, agent, arguments, result))
     }
+}
+
+/// Any listed argument holds one of its values (`true`: any value given).
+fn when_matches(when: &serde_json::Map<String, Value>, arguments: &Value) -> bool {
+    when.iter().any(|(field, values)| {
+        let Some(given) = arguments.get(field) else {
+            return false;
+        };
+        values.as_array().is_some_and(|values| {
+            values.iter().any(|value| {
+                value == given
+                    || (value == &Value::Bool(true)
+                        && !matches!(given, Value::Null | Value::Bool(false)))
+            })
+        })
+    })
 }
 
 fn fill_placeholders(text: &str, agent: &str, arguments: &Value, result: Option<&Value>) -> String {
@@ -995,6 +1025,7 @@ mod tests {
             "since",
             "confirm",
             "askWhen",
+            "switchWhen",
             "ask",
         ];
         // serde_json sorts object keys; compare the sets.
@@ -1817,6 +1848,55 @@ mod tests {
         );
     }
 
+    /// Plan 266 R3: `switchWhen` asks only for agents with the switch on;
+    /// `askWhen` under `confirm: ask` always asks.
+    #[test]
+    fn switch_when_asks_only_with_the_switch_and_ask_when_always() {
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["confirm"] = serde_json::json!("ask");
+        notify["askWhen"] = serde_json::json!({ "message": ["delete"] });
+        notify["switchWhen"] = serde_json::json!({ "message": ["save"] });
+        notify["ask"] = serde_json::json!("{agent} wants to {message}.");
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        let tool = catalog.tool("notify").unwrap();
+        let call = |message: &str| serde_json::json!({ "message": message });
+        assert!(tool.asks_for(&call("delete"), false, false));
+        assert!(tool.asks_for(&call("delete"), true, false));
+        assert!(!tool.asks_for(&call("save"), false, false));
+        assert!(tool.asks_for(&call("save"), true, false));
+        assert!(!tool.asks_for(&call("list"), true, false));
+        // switchWhen alone (confirm never) still needs its sentence.
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["confirm"] = serde_json::json!("never");
+        notify["askWhen"] = Value::Null;
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        assert!(
+            catalog
+                .tool("notify")
+                .unwrap()
+                .asks_for(&call("save"), true, false)
+        );
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["ask"] = Value::Null;
+        assert!(parse_catalog(&raw.to_string()).is_err());
+    }
+
     /// Plan 266 D5: a GPUI-only tool is hidden while an Electron Studio is
     /// attached, listed with a GPUI Studio or none.
     #[test]
@@ -1960,6 +2040,7 @@ mod tests {
             "since",
             "confirm",
             "askWhen",
+            "switchWhen",
             "ask",
         ] {
             assert!(

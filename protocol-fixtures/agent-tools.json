@@ -300,6 +300,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -344,6 +345,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -408,6 +410,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -539,6 +542,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -664,6 +668,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -769,6 +774,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -843,6 +849,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -933,6 +940,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1118,6 +1126,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1156,6 +1165,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1195,6 +1205,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to end the livestream."
     },
     {
@@ -1295,6 +1306,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1379,6 +1391,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1434,6 +1447,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1591,6 +1605,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1657,6 +1672,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1703,6 +1719,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1749,6 +1766,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1797,6 +1815,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1843,6 +1862,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -1929,6 +1949,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to post in chat: {text}"
     },
     {
@@ -2003,6 +2024,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to remove a viewer's message."
     },
     {
@@ -2054,6 +2076,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2117,6 +2140,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2244,6 +2268,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2328,6 +2353,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2429,6 +2455,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to schedule a public stream: {title}."
     },
     {
@@ -2506,6 +2533,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2623,6 +2651,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2678,6 +2707,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2727,6 +2757,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to move a recording to the Trash."
     },
     {
@@ -2779,6 +2810,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2857,6 +2889,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2919,6 +2952,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -2965,6 +2999,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3059,6 +3094,7 @@
       "since": 209,
       "confirm": "switch",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to start the livestream."
     },
     {
@@ -3164,6 +3200,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3208,6 +3245,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3271,6 +3309,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3347,6 +3386,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3477,6 +3517,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3762,6 +3803,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3841,6 +3883,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3879,6 +3922,7 @@
       "since": 209,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -3959,6 +4003,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4005,6 +4050,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4067,6 +4113,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4128,6 +4175,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4194,6 +4242,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4242,6 +4291,7 @@
       "since": 266,
       "confirm": "ask",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to delete a scene."
     },
     {
@@ -4301,6 +4351,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4376,6 +4427,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4480,6 +4532,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4533,6 +4586,7 @@
       "since": 266,
       "confirm": "ask",
       "askWhen": null,
+      "switchWhen": null,
       "ask": "{agent} wants to delete a {kind}."
     },
     {
@@ -4598,6 +4652,7 @@
       "askWhen": {
         "delete": [true]
       },
+      "switchWhen": null,
       "ask": "{agent} wants to delete a marker."
     },
     {
@@ -4655,6 +4710,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4703,6 +4759,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4760,6 +4817,7 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
     },
     {
@@ -4846,7 +4904,96 @@
       "since": 266,
       "confirm": "never",
       "askWhen": null,
+      "switchWhen": null,
       "ask": null
+    },
+    {
+      "name": "manage_chat_commands",
+      "title": "Chat commands",
+      "description": "Lists, saves (adds or changes) and deletes chat commands such as !discord: a viewer who types one gets its reply, posted publicly as the streamer. Also turns the built-in !commands list on or off. Deleting asks the streamer first; saving asks when the agent's Ask first switch is on.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "enum": ["list", "save", "delete", "list-on", "list-off"],
+            "description": "Default list."
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "The command, with or without the !."
+          },
+          "reply": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "listEnabled": {
+            "type": "boolean"
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "reply": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "required": ["commands", "listEnabled"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "action": ["delete"]
+      },
+      "switchWhen": {
+        "action": ["save"]
+      },
+      "ask": "{agent} wants to {action} the chat command {command}."
     }
   ]
 }
