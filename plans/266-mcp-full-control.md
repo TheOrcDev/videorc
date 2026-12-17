@@ -955,11 +955,16 @@ On #3155 (one draft PR, plan order):
   import takes a picked file's capability, not a path), applying the
   check's result (the Output page's button), the fallback encoder
   (Windows only), the captions outputs and style.
-- **M7** (started): `manage_chat_commands` (delete always asks, save under
-  the switch), `set_alerts` (each watchdog check, the muted-mic wait,
-  notifications and pushes; "AI reads chat" stays the streamer's). Not
-  yet: `list_upcoming`, `edit_upcoming`, `set_announcements`,
-  `set_stream_report`.
+- **M7**: `manage_chat_commands` (delete always asks, save under the
+  switch), `set_alerts` (each watchdog check, the muted-mic wait,
+  notifications and pushes; "AI reads chat" stays the streamer's),
+  `list_upcoming`, `edit_upcoming` (edit and duplicate under the switch,
+  cancel always asks), `set_announcements` (Discord on, ping, branding;
+  any change asks under the switch), `set_stream_report` (email and
+  history on or off; turning email on asks under the switch; sending the
+  last report always asks; the address is never answered). Not done: the
+  Discord test post (needs the webhook choice), 7TV and Twitch GIFs, using
+  an upcoming stream for Go Live (Go Live's confirmation owns that step).
 - **M8** (started): `avatar_react` (Sidekick may use it), `read_captions`
   (settled lines as they come; the backend keeps no caption history, so
   it reads forward from the call, up to 25 s). Not yet:

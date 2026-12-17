@@ -321,6 +321,18 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "manage_chat_commands" => Some(|state, agent, args| {
             Box::pin(crate::agent_setup::manage_chat_commands(state, agent, args))
         }),
+        "set_announcements" => Some(|state, agent, args| {
+            Box::pin(crate::agent_setup::set_announcements(state, agent, args))
+        }),
+        "set_stream_report" => Some(|state, agent, args| {
+            Box::pin(crate::agent_setup::set_stream_report(state, agent, args))
+        }),
+        "list_upcoming" => Some(|state, agent, args| {
+            Box::pin(crate::agent_prepare::list_upcoming(state, agent, args))
+        }),
+        "edit_upcoming" => Some(|state, agent, args| {
+            Box::pin(crate::agent_prepare::edit_upcoming(state, agent, args))
+        }),
         // Plan 266 M5.
         "set_srt_camera" => Some(|state, agent, args| {
             Box::pin(crate::agent_setup::set_srt_camera(state, agent, args))

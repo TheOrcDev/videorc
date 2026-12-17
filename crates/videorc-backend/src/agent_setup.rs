@@ -16,6 +16,8 @@ pub mod copy {
         "There's no chat command by that name. Call manage_chat_commands with action list.";
     pub const SAVE_NEEDS: &str = "Say the command and its reply.";
     pub const FAILED: &str = "Videorc couldn't save the chat commands.";
+    pub const ANNOUNCE_EMPTY: &str = "Say what to change for Discord: on, ping or branding.";
+    pub const REPORT_EMPTY: &str = "Say what to change: email, history or sendLast.";
     pub const SRT_EMPTY: &str = "Say what to change: on, port or renewPassphrase.";
     pub const SRT_FAILED: &str = "Videorc couldn't change the SRT Camera.";
     pub const SRT_UNSUPPORTED: &str = "The SRT Camera isn't in this copy of Videorc.";
@@ -239,6 +241,89 @@ pub async fn set_srt_camera(state: &AppState, _agent: &AgentIdentity, args: Valu
             "port": srt.port,
             "status": srt.status,
             "passphraseRenewed": renew,
+        })),
+    )
+}
+
+/// Plan 266 M7: Discord's go-live post settings, as Settings sets them:
+/// on or off, the ping (none, @here, @everyone: a ping asks under the
+/// switch, R3) and the Videorc branding. The webhook stays the streamer's
+/// (a secret); the test post stays the streamer's button.
+pub async fn set_announcements(
+    state: &AppState,
+    _agent: &AgentIdentity,
+    args: Value,
+) -> ToolOutcome {
+    let discord = args.get("discord").and_then(Value::as_object);
+    let enabled = discord.and_then(|d| d.get("on")).and_then(Value::as_bool);
+    let ping = discord
+        .and_then(|d| d.get("ping"))
+        .and_then(|ping| serde_json::from_value(ping.clone()).ok());
+    let branding = discord
+        .and_then(|d| d.get("branding"))
+        .and_then(Value::as_bool);
+    if enabled.is_none() && ping.is_none() && branding.is_none() {
+        return ToolOutcome::refused_with(codes::INVALID, copy::ANNOUNCE_EMPTY);
+    }
+    let params = crate::discord_announce::UpdateParams {
+        enabled,
+        ping,
+        branding,
+        ..Default::default()
+    };
+    match crate::discord_announce::update(state, params).await {
+        Ok(snapshot) => ToolOutcome::ok(
+            "Discord's go-live post settings are saved.",
+            Some(json!({
+                "discord": {
+                    "on": snapshot.enabled,
+                    "ping": snapshot.ping,
+                    "branding": snapshot.branding,
+                    "webhooks": snapshot.webhooks.len(),
+                }
+            })),
+        ),
+        Err(error) => ToolOutcome::refused(error.message),
+    }
+}
+
+/// Plan 266 M7: the stream report email: on or off (to the account's own
+/// address, which the answer never names), the history, and "Send the last
+/// one" (always asks).
+pub async fn set_stream_report(
+    state: &AppState,
+    _agent: &AgentIdentity,
+    args: Value,
+) -> ToolOutcome {
+    let email = args.get("email").and_then(Value::as_bool);
+    let history = args.get("history").and_then(Value::as_bool);
+    let send_last = args.get("sendLast").and_then(Value::as_bool) == Some(true);
+    if email.is_none() && history.is_none() && !send_last {
+        return ToolOutcome::refused_with(codes::INVALID, copy::REPORT_EMPTY);
+    }
+    if let Some(on) = email
+        && let Err(error) = crate::stream_report_email::set_enabled(state, on).await
+    {
+        return ToolOutcome::refused_with(codes::NEEDS_STREAMER, error.to_string());
+    }
+    if let Some(on) = history
+        && let Err(error) = crate::stream_report_email::set_history(state, on).await
+    {
+        return ToolOutcome::refused_with(codes::NEEDS_STREAMER, error.to_string());
+    }
+    let mut sent = Value::Null;
+    if send_last {
+        let result = crate::stream_report_email::send_last(state).await;
+        sent = serde_json::to_value(result.status).unwrap_or(Value::Null);
+    }
+    let now = crate::stream_report_email::current_state(state).await;
+    ToolOutcome::ok(
+        "The stream report settings are saved.",
+        Some(json!({
+            "email": now.enabled,
+            "history": now.history,
+            "signedIn": now.signed_in,
+            "sent": sent,
         })),
     )
 }

@@ -5887,6 +5887,275 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": null
+    },
+    {
+      "name": "list_upcoming",
+      "title": "Upcoming streams",
+      "description": "Lists the scheduled streams on YouTube and X that haven't happened yet, soonest first: their id, platform, account, title, start time, privacy and state. Use the id with edit_upcoming.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "upcoming": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "platform": {
+                  "type": "string"
+                },
+                "account": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "privacy": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "published": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "required": ["upcoming"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "read",
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
+    },
+    {
+      "name": "edit_upcoming",
+      "title": "Change an upcoming stream",
+      "description": "Changes a scheduled stream's title, description or privacy, duplicates it as a draft, or cancels it on the platform, like Upcoming. Cancelling always asks the streamer first; edits and duplicates ask when the agent's Ask first switch is on (the listing is public).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "action": {
+            "enum": ["edit", "duplicate", "cancel"]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 5000
+          },
+          "privacy": {
+            "enum": ["public", "unlisted", "private"]
+          }
+        },
+        "additionalProperties": false,
+        "required": ["id", "action"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "done": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "action", "done"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed an upcoming stream ({action}).",
+      "set": "go-live",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "action": ["cancel"]
+      },
+      "switchWhen": {
+        "action": ["edit", "duplicate"]
+      },
+      "ask": "{agent} wants to {action} an upcoming stream."
+    },
+    {
+      "name": "set_announcements",
+      "title": "Discord go-live post",
+      "description": "Changes Discord's go-live post like Settings: on or off, the ping (none, here, everyone) and the Videorc branding. It is public, so it asks the streamer first when the agent's Ask first switch is on. The webhook and the test post stay the streamer's.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "discord": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "ping": {
+                "enum": ["none", "here", "everyone"]
+              },
+              "branding": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": ["discord"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "discord": {
+            "type": "object",
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "ping": {
+                "type": "string"
+              },
+              "branding": {
+                "type": "boolean"
+              },
+              "webhooks": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": ["discord"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": {
+        "discord": [true]
+      },
+      "ask": "{agent} wants to change Discord's go-live post."
+    },
+    {
+      "name": "set_stream_report",
+      "title": "Stream report email",
+      "description": "Turns the stream report email (sent to the account's own address) and its history on or off, or sends the last report now, which asks the streamer first. The answer never names the address.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "boolean"
+          },
+          "history": {
+            "type": "boolean"
+          },
+          "sendLast": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": ["boolean", "null"]
+          },
+          "history": {
+            "type": ["boolean", "null"]
+          },
+          "signedIn": {
+            "type": "boolean"
+          },
+          "sent": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["signedIn"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "sendLast": [true]
+      },
+      "switchWhen": {
+        "email": [true]
+      },
+      "ask": "{agent} wants to change or send the stream report email."
     }
   ]
 }
