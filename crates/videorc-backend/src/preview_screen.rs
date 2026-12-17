@@ -6258,6 +6258,13 @@ fn matched_protected_window_ids_of(
         .clone()
 }
 
+/// Windows and Linux capture a screen or window at its own size, so the
+/// source's native size is the size of the frames it delivers. macOS may
+/// scale a capture below the display's size (the native size is the
+/// display's, not the frame's) and follows a display resize itself
+/// (`queue_display_resize`).
+const NATIVE_SIZE_IS_FRAME_SIZE: bool = !cfg!(target_os = "macos");
+
 fn apply_screen_snapshot_to_status(
     status: &mut PreviewScreenStatus,
     snapshot: &ScreenSharedSnapshot,
@@ -6274,6 +6281,12 @@ fn apply_screen_snapshot_to_status(
         status.height = Some(frame.height);
         status.actual_width = Some(frame.width);
         status.actual_height = Some(frame.height);
+        if NATIVE_SIZE_IS_FRAME_SIZE {
+            // Sources' size line reads the native size. A display or window
+            // that changes size mid-session changes it here too.
+            status.native_width = Some(frame.width);
+            status.native_height = Some(frame.height);
+        }
         status.iosurface_available =
             Some(frame.source_iosurface.is_some() || frame.source_pixel_buffer.is_some());
         status.d3d11_texture_available = Some(snapshot.latest_d3d11_frame.is_some());
@@ -10120,6 +10133,46 @@ mod tests {
         shared.lock().unwrap().matched_protected_window_ids = None;
         apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
         assert_eq!(status.matched_protected_window_ids, None);
+    }
+
+    /// A display set from 1024x768 to 1280x800 mid-session (the Win11 VM
+    /// check of #3182): the status's size follows the frames, so Sources
+    /// says the new size. On macOS the native size stays the display's
+    /// (the capture may be scaled below it); its resize path updates it.
+    #[test]
+    fn the_status_size_follows_a_display_that_changes_size() {
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::default()));
+        let publish = |sequence: u64, width: u32, height: u32| {
+            shared.lock().unwrap().frame_store.publish(
+                sequence,
+                width,
+                height,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                vec![0; (width * height * 4) as usize],
+            );
+        };
+        let mut status = idle_status(None);
+        status.native_width = Some(1024);
+        status.native_height = Some(768);
+
+        publish(1, 1024, 768);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!((status.width, status.height), (Some(1024), Some(768)));
+        assert_eq!(
+            (status.native_width, status.native_height),
+            (Some(1024), Some(768))
+        );
+
+        publish(2, 1280, 800);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!((status.width, status.height), (Some(1280), Some(800)));
+        let expected_native = if NATIVE_SIZE_IS_FRAME_SIZE {
+            (Some(1280), Some(800))
+        } else {
+            (Some(1024), Some(768))
+        };
+        assert_eq!((status.native_width, status.native_height), expected_native);
     }
 
     /// Plan 210 S3: a frame's screen rectangle attributes it to a target
