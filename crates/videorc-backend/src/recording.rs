@@ -12557,8 +12557,19 @@ fn pipeline_reported_frozen_output(diagnostics: &DiagnosticStats) -> bool {
 /// pipeline's own freeze report and the camera; the held-frame count is
 /// recorded for diagnosis.
 ///
-/// A session whose capture stalled or restarted (`capture_disturbed`) gives
-/// no evidence either.
+/// No evidence either, so the plain rule applies, for a session:
+/// - whose capture stalled or restarted (`capture_disturbed`);
+/// - whose screen held one frame for [`STILL_SCREEN_MAX_HOLD_SECONDS`] or
+///   more in a row: a Windows capture that silently stops delivering (a
+///   locked or sleeping display, a closed window) leaves one long hold and
+///   raises nothing else, while a still desktop with Videorc on it leaves
+///   short ones, because its timer keeps capture delivering. A fully still
+///   desktop with nothing moving for that long keeps the plain rule too;
+/// - whose encoder bridge re-fed one frame for
+///   [`BRIDGE_FREEZE_RUN_SECONDS`] or more in a row: a bridge repeat is the
+///   compositor not producing, never a still screen, and
+///   `pipeline_reported_frozen_output` only reports repeats at 10% of the
+///   take.
 ///
 /// A D3D11 media session counts its own ticks: ticks that drew the captured
 /// screen frame already on air, and camera uploads. The CPU compositor
@@ -12567,38 +12578,58 @@ fn pipeline_reported_frozen_output(diagnostics: &DiagnosticStats) -> bool {
 /// diagnostics were reset. Both totals come from the diagnostics copy the
 /// compositor refreshes every 2 s, so each end can be one window off. A
 /// compositor restarted mid-session counts fewer screen holds than happened,
-/// and any change in the camera's serve total counts as a camera.
+/// and any change in the camera's serve total counts as a camera. The
+/// longest hold is counted per tick by both, from the session's start.
 fn still_source_evidence(
     diagnostics: &DiagnosticStats,
-    baseline: crate::diagnostics::SessionSourceServeBaseline,
-    capture_disturbed: bool,
+    watch: crate::diagnostics::SessionStillSourceWatch,
     on_windows: bool,
 ) -> Option<StillSourceEvidence> {
-    if !on_windows || capture_disturbed {
+    if !on_windows || watch.capture_disturbed {
         return None;
     }
+    let fps = diagnostics
+        .target_fps
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .unwrap_or(30.0);
+    let frames_for = |seconds: f64| (seconds * fps).round().max(1.0) as u64;
+    if watch.longest_screen_hold >= frames_for(STILL_SCREEN_MAX_HOLD_SECONDS)
+        || diagnostics.encoder_bridge_max_repeated_frame_run
+            >= frames_for(BRIDGE_FREEZE_RUN_SECONDS)
+    {
+        return None;
+    }
+    let longest_screen_hold_frames = watch.longest_screen_hold;
     if diagnostics.compositor_backend == Some(CompositorBackend::D3d11) {
         let media = &diagnostics.windows_d3d11_media;
         return Some(StillSourceEvidence {
             camera_in_scene: media.camera_upload_frames > 0,
             screen_held_frames: media.repeated_capture_frames,
+            longest_screen_hold_frames,
         });
     }
     let now = crate::diagnostics::SessionSourceServeBaseline::of(diagnostics);
     Some(StillSourceEvidence {
-        camera_in_scene: now.camera_serves != baseline.camera_serves,
+        camera_in_scene: now.camera_serves != watch.baseline.camera_serves,
         screen_held_frames: now
             .screen_held_serves
-            .saturating_sub(baseline.screen_held_serves),
+            .saturating_sub(watch.baseline.screen_held_serves),
+        longest_screen_hold_frames,
     })
 }
+
+/// B7: a screen held this long in one run is a capture that stopped, not a
+/// still screen (see [`still_source_evidence`]).
+const STILL_SCREEN_MAX_HOLD_SECONDS: f64 = 3.0;
+/// B7: a bridge repeat run this long is a pipeline freeze for the
+/// still-screen decision (normal jitter runs are 1 to 3 frames).
+const BRIDGE_FREEZE_RUN_SECONDS: f64 = 0.5;
 
 /// [`still_source_evidence`] for the session that just stopped, on this OS.
 fn session_still_source_evidence(diagnostics: &DiagnosticStats) -> Option<StillSourceEvidence> {
     still_source_evidence(
         diagnostics,
-        crate::diagnostics::session_source_serve_baseline(),
-        crate::diagnostics::session_capture_disturbed(),
+        crate::diagnostics::session_still_source_watch(),
         cfg!(target_os = "windows"),
     )
 }
@@ -33294,21 +33325,57 @@ mod tests {
         assert!(!pipeline_reported_frozen_output(&stats));
     }
 
+    fn b7_watch(
+        baseline: crate::diagnostics::SessionSourceServeBaseline,
+        capture_disturbed: bool,
+        longest_screen_hold: u64,
+    ) -> crate::diagnostics::SessionStillSourceWatch {
+        crate::diagnostics::SessionStillSourceWatch {
+            baseline,
+            capture_disturbed,
+            longest_screen_hold,
+        }
+    }
+
+    /// A 30 fps screen-only Windows take on the CPU compositor, no camera.
+    fn b7_screen_only_take() -> DiagnosticStats {
+        let mut stats = crate::diagnostics::idle_diagnostics();
+        stats.target_fps = Some(30.0);
+        stats.compositor_backend = Some(CompositorBackend::Cpu);
+        stats
+    }
+
+    /// Whether the gate would let a still screen explain this session's
+    /// identical frames (otherwise they stay a freeze).
+    fn b7_still_screen_explains(
+        stats: &DiagnosticStats,
+        evidence: Option<StillSourceEvidence>,
+    ) -> bool {
+        crate::repair::still_screen_explains_repeats(&QualityExpectations {
+            pipeline_reported_freezes: pipeline_reported_frozen_output(stats),
+            still_source: evidence,
+            ..QualityExpectations::default()
+        })
+    }
+
     #[test]
     fn b7_still_source_evidence_counts_only_this_sessions_serves() {
         use crate::diagnostics::SessionSourceServeBaseline;
 
         // The CPU compositor's totals include the idle Preview before the
         // session: 4000 screen holds and 900 camera serves.
-        let baseline = SessionSourceServeBaseline {
-            screen_held_serves: 4_000,
-            camera_serves: 900,
-        };
+        let watch = b7_watch(
+            SessionSourceServeBaseline {
+                screen_held_serves: 4_000,
+                camera_serves: 900,
+            },
+            false,
+            17,
+        );
         let evidence = |stats: &DiagnosticStats| {
-            still_source_evidence(stats, baseline, false, true).expect("Windows evidence")
+            still_source_evidence(stats, watch, true).expect("Windows evidence")
         };
-        let mut stats = crate::diagnostics::idle_diagnostics();
-        stats.compositor_backend = Some(CompositorBackend::Cpu);
+        let mut stats = b7_screen_only_take();
         stats.compositor_screen_source_fresh_serves = 80;
         stats.compositor_screen_source_held_serves = 4_640;
         stats.compositor_camera_source_fresh_serves = 900;
@@ -33317,6 +33384,7 @@ mod tests {
             StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 640,
+                longest_screen_hold_frames: 17,
             }
         );
 
@@ -33337,25 +33405,30 @@ mod tests {
     fn b7_still_source_evidence_reads_the_d3d11_sessions_own_ticks() {
         use crate::diagnostics::SessionSourceServeBaseline;
 
-        let mut stats = crate::diagnostics::idle_diagnostics();
+        let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::D3d11);
         // The suspended Preview compositor's numbers never count.
         stats.compositor_screen_source_held_serves = 99_999;
         stats.windows_d3d11_media.repeated_capture_frames = 700;
-        let baseline = SessionSourceServeBaseline {
-            screen_held_serves: 3,
-            camera_serves: 3,
-        };
+        let watch = b7_watch(
+            SessionSourceServeBaseline {
+                screen_held_serves: 3,
+                camera_serves: 3,
+            },
+            false,
+            20,
+        );
         assert_eq!(
-            still_source_evidence(&stats, baseline, false, true),
+            still_source_evidence(&stats, watch, true),
             Some(StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 700,
+                longest_screen_hold_frames: 20,
             })
         );
         stats.windows_d3d11_media.camera_upload_frames = 1;
         assert!(
-            still_source_evidence(&stats, baseline, false, true)
+            still_source_evidence(&stats, watch, true)
                 .unwrap()
                 .camera_in_scene
         );
@@ -33366,13 +33439,13 @@ mod tests {
         // Off Windows the gate keeps the plain exact-repeat rule: a Mac
         // ScreenCaptureKit stall with the compositor holding its last frame
         // stays a freeze, whatever the counters say.
-        let mut stats = crate::diagnostics::idle_diagnostics();
+        let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::Metal);
         stats.compositor_screen_source_held_serves = 5_000;
-        let baseline = crate::diagnostics::SessionSourceServeBaseline::default();
-        assert_eq!(still_source_evidence(&stats, baseline, false, false), None);
+        let watch = b7_watch(Default::default(), false, 10);
+        assert_eq!(still_source_evidence(&stats, watch, false), None);
         stats.compositor_backend = Some(CompositorBackend::Gles);
-        assert_eq!(still_source_evidence(&stats, baseline, false, false), None);
+        assert_eq!(still_source_evidence(&stats, watch, false), None);
         // This build's own answer off Windows.
         #[cfg(not(target_os = "windows"))]
         assert_eq!(session_still_source_evidence(&stats), None);
@@ -33380,14 +33453,89 @@ mod tests {
 
     #[test]
     fn b7_a_session_whose_capture_stalled_or_restarted_gives_no_evidence() {
-        let mut stats = crate::diagnostics::idle_diagnostics();
+        let mut stats = b7_screen_only_take();
         stats.compositor_backend = Some(CompositorBackend::D3d11);
         stats.windows_d3d11_media.repeated_capture_frames = 700;
-        let baseline = crate::diagnostics::SessionSourceServeBaseline::default();
-        assert_eq!(still_source_evidence(&stats, baseline, true, true), None);
+        let watch = b7_watch(Default::default(), true, 10);
+        assert_eq!(still_source_evidence(&stats, watch, true), None);
         stats.compositor_backend = Some(CompositorBackend::Cpu);
         stats.compositor_screen_source_held_serves = 700;
-        assert_eq!(still_source_evidence(&stats, baseline, true, true), None);
+        assert_eq!(still_source_evidence(&stats, watch, true), None);
+    }
+
+    #[test]
+    fn b7_a_capture_that_dies_mid_take_stays_a_freeze() {
+        // A 10 min screen-only take; at minute 3 the display locks and
+        // Windows Graphics Capture stops delivering without an error. The
+        // compositor holds the last frame for 7 minutes, so the bridge and
+        // capture health stay quiet; only the hold run shows it.
+        let mut stats = b7_screen_only_take();
+        stats.encoder_bridge_fresh_frames = 18_000;
+        stats.compositor_screen_source_fresh_serves = 5_000;
+        stats.compositor_screen_source_held_serves = 13_000;
+        let dead = b7_watch(Default::default(), false, 7 * 60 * 30);
+        assert!(!pipeline_reported_frozen_output(&stats));
+        let evidence = still_source_evidence(&stats, dead, true);
+        assert_eq!(evidence, None);
+        assert!(!b7_still_screen_explains(&stats, evidence));
+
+        // The boundary: a 3 s hold at 30 fps is a stopped capture, one tick
+        // less is still a still screen.
+        let at_limit = b7_watch(Default::default(), false, 90);
+        assert_eq!(still_source_evidence(&stats, at_limit, true), None);
+        let under = b7_watch(Default::default(), false, 89);
+        assert!(still_source_evidence(&stats, under, true).is_some());
+        // The D3D11 path reads the same session hold.
+        stats.compositor_backend = Some(CompositorBackend::D3d11);
+        assert_eq!(still_source_evidence(&stats, dead, true), None);
+    }
+
+    #[test]
+    fn b7_a_4_s_compositor_stall_in_a_60_s_take_stays_a_freeze() {
+        // 120 of 1800 bridge frames re-fed in one run: 6.7%, under the 10%
+        // the pipeline's own report needs, so only the run length shows it.
+        let mut stats = b7_screen_only_take();
+        stats.encoder_bridge_fresh_frames = 1_680;
+        stats.encoder_bridge_repeated_frames = 120;
+        stats.encoder_bridge_repeated_frame_bursts = 1;
+        stats.encoder_bridge_max_repeated_frame_run = 120;
+        let watch = b7_watch(Default::default(), false, 12);
+        assert!(!pipeline_reported_frozen_output(&stats));
+        let evidence = still_source_evidence(&stats, watch, true);
+        assert_eq!(evidence, None);
+        assert!(!b7_still_screen_explains(&stats, evidence));
+
+        // Half a second (15 frames at 30 fps) is the line; ordinary jitter
+        // runs of a few frames keep the evidence.
+        stats.encoder_bridge_max_repeated_frame_run = 15;
+        assert_eq!(still_source_evidence(&stats, watch, true), None);
+        stats.encoder_bridge_max_repeated_frame_run = 3;
+        assert!(still_source_evidence(&stats, watch, true).is_some());
+    }
+
+    #[test]
+    fn b7_the_vm_still_desktop_take_keeps_its_evidence() {
+        // The Win11 VM take at 6a44ef926: 41.9 s, 1258 frames, the Studio on
+        // the captured screen. Its 1 s timer kept capture delivering, so the
+        // holds were short (161 held ticks, none near 3 s) and the bridge
+        // only jittered.
+        let mut stats = b7_screen_only_take();
+        stats.encoder_bridge_fresh_frames = 1_255;
+        stats.encoder_bridge_repeated_frames = 3;
+        stats.encoder_bridge_max_repeated_frame_run = 1;
+        stats.compositor_screen_source_fresh_serves = 1_097;
+        stats.compositor_screen_source_held_serves = 161;
+        let watch = b7_watch(Default::default(), false, 29);
+        let evidence = still_source_evidence(&stats, watch, true);
+        assert_eq!(
+            evidence,
+            Some(StillSourceEvidence {
+                camera_in_scene: false,
+                screen_held_frames: 161,
+                longest_screen_hold_frames: 29,
+            })
+        );
+        assert!(b7_still_screen_explains(&stats, evidence));
     }
 
     use crate::protocol::EntitlementSource;

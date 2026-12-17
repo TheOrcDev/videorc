@@ -11716,6 +11716,7 @@ mod tests {
         let evidence = crate::repair::StillSourceEvidence {
             camera_in_scene: false,
             screen_held_frames: 640,
+            longest_screen_hold_frames: 0,
         };
         let expected = crate::repair::QualityExpectations {
             still_source: Some(evidence),

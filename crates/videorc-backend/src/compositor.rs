@@ -1549,6 +1549,9 @@ struct LiveSourceFetchState {
     held_serves: u64,
     served_age_max_ms: u64,
     last_served_frame: Option<*const ()>,
+    /// B7: the screen's consecutive held serves this session (unused for
+    /// the camera).
+    hold_streak: crate::diagnostics::ScreenHoldStreak,
 }
 
 // The raw pointer is only ever compared for identity, never dereferenced, so
@@ -1570,14 +1573,17 @@ impl LiveSourceFetchState {
         self.blocking_refreshes = self.blocking_refreshes.saturating_add(1);
     }
 
-    fn record_serve(&mut self, frame_identity: *const (), captured_age_ms: u64) {
-        if self.last_served_frame == Some(frame_identity) {
+    /// Returns whether the serve held the frame served last time.
+    fn record_serve(&mut self, frame_identity: *const (), captured_age_ms: u64) -> bool {
+        let held = self.last_served_frame == Some(frame_identity);
+        if held {
             self.held_serves = self.held_serves.saturating_add(1);
         } else {
             self.fresh_serves = self.fresh_serves.saturating_add(1);
             self.last_served_frame = Some(frame_identity);
         }
         self.served_age_max_ms = self.served_age_max_ms.max(captured_age_ms);
+        held
     }
 }
 
@@ -2047,10 +2053,11 @@ impl CompositorLiveSources {
         if self.screen_frame_is_current()
             && let Some(frame) = self.last_screen_frame.as_ref()
         {
-            self.screen_fetch.record_serve(
+            let held = self.screen_fetch.record_serve(
                 frame.as_ptr().cast::<()>(),
                 frame.captured_at.elapsed().as_millis() as u64,
             );
+            self.screen_fetch.hold_streak.observe(held);
         }
         self.last_screen_frame.clone()
     }

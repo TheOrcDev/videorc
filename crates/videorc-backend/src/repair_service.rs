@@ -331,6 +331,7 @@ mod tests {
         let evidence = StillSourceEvidence {
             camera_in_scene: false,
             screen_held_frames: 700,
+            longest_screen_hold_frames: 0,
         };
         let expectations =
             with_session_evidence(expectations_from(&params), Some((false, Some(evidence))));

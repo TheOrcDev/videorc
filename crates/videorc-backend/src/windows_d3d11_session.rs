@@ -2791,6 +2791,8 @@ mod runtime {
         let mut last_camera_upload: Option<(u64, WindowsD3d11UploadPixels)> = None;
         let mut retained_capture_ticket: Option<WindowsD3d11TextureLeaseTicket> = None;
         let mut cfr = WindowsD3d11CfrSequencer::default();
+        // B7: this session's longest run of ticks holding the screen frame.
+        let mut screen_hold_streak = crate::diagnostics::ScreenHoldStreak::default();
         let mut pending_capture: Option<crate::windows_d3d11_device::WindowsD3d11CapturePoll> =
             None;
         let resuming = live_sources.bootstrap.is_some();
@@ -3550,10 +3552,12 @@ mod runtime {
                 current.composed_frames = current.composed_frames.saturating_add(1);
                 let capture_faulted =
                     current.capture_source_error.is_some() || current.capture_cleanup_pending;
-                if tick_held_screen_frame(&tick, capture_faulted) {
+                let held = tick_held_screen_frame(&tick, capture_faulted);
+                if held {
                     current.repeated_capture_frames =
                         current.repeated_capture_frames.saturating_add(1);
                 }
+                screen_hold_streak.observe(held);
                 current.camera_upload_frames = camera_upload_frames;
                 current.preview_sequence = preview_sequence;
                 current.primary_sequence = Some(primary_sequence);

@@ -339,12 +339,78 @@ static SESSION_SOURCE_SERVE_BASELINE: std::sync::Mutex<SessionSourceServeBaselin
     });
 
 /// Recorded by the recording start path when it resets the diagnostics. A
-/// new session also starts with no capture fault seen.
+/// new session also starts with no capture fault seen and no screen hold.
 pub fn set_session_source_serve_baseline(baseline: SessionSourceServeBaseline) {
     *SESSION_SOURCE_SERVE_BASELINE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = baseline;
     SESSION_CAPTURE_DISTURBED.store(false, std::sync::atomic::Ordering::Release);
+    SESSION_LONGEST_SCREEN_HOLD.store(0, std::sync::atomic::Ordering::Release);
+    SESSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// B7: bumped when a session's diagnostics reset, so a hold streak that
+/// began in the idle Preview restarts with the session.
+static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// B7: the session's longest run of consecutive output ticks that held the
+/// screen frame already on air. A Windows capture that silently stops
+/// delivering (a locked or sleeping display, a closed window) leaves one
+/// long run; a still desktop with Videorc on it leaves short ones, because
+/// its timer keeps capture delivering.
+static SESSION_LONGEST_SCREEN_HOLD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn session_longest_screen_hold() -> u64 {
+    SESSION_LONGEST_SCREEN_HOLD.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// One screen consumer's run of consecutive held ticks (the CPU
+/// compositor's screen serves, or the D3D11 pump's ticks), folded into the
+/// session's longest hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenHoldStreak {
+    epoch: u64,
+    run: u64,
+}
+
+impl ScreenHoldStreak {
+    /// One tick: `held` when it drew the screen frame already on air.
+    pub fn observe(&mut self, held: bool) {
+        let run = self.advance(
+            SESSION_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            held,
+        );
+        if run > 0 {
+            SESSION_LONGEST_SCREEN_HOLD.fetch_max(run, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn advance(&mut self, epoch: u64, held: bool) -> u64 {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.run = 0;
+        }
+        self.run = if held { self.run.saturating_add(1) } else { 0 };
+        self.run
+    }
+}
+
+/// B7: what the recording start and stop paths know about the session's
+/// screen source, for `recording::still_source_evidence`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStillSourceWatch {
+    pub baseline: SessionSourceServeBaseline,
+    pub capture_disturbed: bool,
+    pub longest_screen_hold: u64,
+}
+
+pub fn session_still_source_watch() -> SessionStillSourceWatch {
+    SessionStillSourceWatch {
+        baseline: session_source_serve_baseline(),
+        capture_disturbed: session_capture_disturbed(),
+        longest_screen_hold: session_longest_screen_hold(),
+    }
 }
 
 /// B7: set when the session's capture stalled or was restarted: capture
@@ -373,8 +439,22 @@ fn capture_stage_disturbs_screen(stage: &str) -> bool {
 
 #[cfg(test)]
 mod b7_tests {
-    use super::capture_stage_disturbs_screen;
+    use super::{ScreenHoldStreak, capture_stage_disturbs_screen};
     use crate::capture_health::CaptureStage;
+
+    #[test]
+    fn b7_a_hold_streak_counts_consecutive_held_ticks_per_session() {
+        let mut streak = ScreenHoldStreak::default();
+        assert_eq!(streak.advance(1, true), 1);
+        assert_eq!(streak.advance(1, true), 2);
+        assert_eq!(streak.advance(1, true), 3);
+        // A fresh frame ends the run.
+        assert_eq!(streak.advance(1, false), 0);
+        assert_eq!(streak.advance(1, true), 1);
+        assert_eq!(streak.advance(1, true), 2);
+        // A new session: a hold that began in the idle Preview restarts.
+        assert_eq!(streak.advance(2, true), 1);
+    }
 
     #[test]
     fn b7_screen_and_render_stalls_disturb_the_still_screen_evidence() {

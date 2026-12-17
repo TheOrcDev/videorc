@@ -398,6 +398,11 @@ pub struct StillSourceEvidence {
     /// codes those tiny changes as skip blocks that decode identical (the B7
     /// Win11 VM take: 161 held ticks, 123 repeat bursts).
     pub screen_held_frames: u64,
+    /// The session's longest run of ticks that held one screen frame, for
+    /// diagnosis. Evidence is only stored while it stays under 3 s (see
+    /// `recording::still_source_evidence`).
+    #[serde(default)]
+    pub longest_screen_hold_frames: u64,
 }
 
 /// Win11 grind B7: whether a still screen explains the file's identical
@@ -3357,6 +3362,7 @@ mod tests {
             Some(StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 500,
+                longest_screen_hold_frames: 0,
             }),
             false,
         );
@@ -3378,6 +3384,7 @@ mod tests {
             Some(StillSourceEvidence {
                 camera_in_scene: true,
                 screen_held_frames: 500,
+                longest_screen_hold_frames: 0,
             }),
             false,
         );
@@ -3443,6 +3450,7 @@ mod tests {
             Some(StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 161,
+                longest_screen_hold_frames: 0,
             }),
             false,
         );
@@ -3486,6 +3494,7 @@ mod tests {
             Some(StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 10_000,
+                longest_screen_hold_frames: 0,
             }),
             true,
         );
@@ -3504,6 +3513,7 @@ mod tests {
             still_source: Some(StillSourceEvidence {
                 camera_in_scene: false,
                 screen_held_frames: 321,
+                longest_screen_hold_frames: 0,
             }),
         };
         let job = RepairJob::pending(
