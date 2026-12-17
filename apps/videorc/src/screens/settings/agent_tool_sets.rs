@@ -55,10 +55,10 @@ pub fn tool_set_rows(
         );
     }
     let ask = GroupedList::new().item(
-        SettingsRow::new((prefix, 200), agents::copy::ASK_FIRST)
+        SettingsRow::new((prefix, 200_usize), agents::copy::ASK_FIRST)
             .description(agents::copy::ASK_FIRST_DESCRIPTION)
             .child(
-                Switch::new((prefix, 201))
+                Switch::new((prefix, 201_usize))
                     .accessibility_label(agents::copy::ASK_FIRST)
                     .checked(ask_first)
                     .disabled(disabled)
