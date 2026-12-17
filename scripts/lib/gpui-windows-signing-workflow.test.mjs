@@ -131,7 +131,7 @@ test('W199: the GPUI build job takes the static CRT from .cargo/config.toml and 
   const step = build.steps.find((candidate) =>
     /^Build unsigned GPUI staging payload/.test(candidate.name)
   )
-  assert.match(step.run, /pnpm package:backend/)
+  assert.match(step.run, /pnpm package:backend:gpui:windows/)
   assert.match(step.run, /cargo build --release --locked -p videorc-app --bin Videorc/)
   assert.match(step.run, /pnpm package:gpui:windows -- --stage-only/)
 })

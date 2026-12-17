@@ -592,7 +592,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned FFmpeg fetch failed.' }
           pnpm ffmpeg:build:capture:windows
           if ($LASTEXITCODE -ne 0) { throw 'Capture worker build failed.' }
-          pnpm package:backend
+          # The backend with the talk show's room (windows-room, gaps B4);
+          # package:gpui:windows refuses a staged backend without it.
+          pnpm package:backend:gpui:windows
           if ($LASTEXITCODE -ne 0) { throw 'Release backend build failed.' }
           cargo build --release --locked -p videorc-app --bin Videorc
           if ($LASTEXITCODE -ne 0) { throw 'Release GPUI app build failed.' }
