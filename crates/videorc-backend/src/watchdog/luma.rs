@@ -10,18 +10,24 @@
 //!
 //! - Detail is what stands clearly above the frame's own floor (its median
 //!   luma): 20 levels, or six times the floor's noise when it is noisier.
-//!   A covered camera's sensor noise is everywhere but faint, so it never
-//!   counts; text, edges and small bright areas do.
+//!   The noise is read on the bright side of the floor (upper quartile), so
+//!   a camera's grain clipped at 0 cannot shrink it. Faint grain everywhere
+//!   never counts; text, edges and small bright areas do.
+//! - A bright pixel is detail only inside a cluster of at least 6 touching
+//!   bright pixels (scaled up with the frame). A text stroke is connected;
+//!   a hot pixel or a noise tail stands alone, so a covered camera with a
+//!   few hot pixels stays black.
 //! - The detail is looked for pixel by pixel along 360 rows (every third at
 //!   1080p), because 13 px text is made of 1 px strokes that a sparse grid
 //!   steps over.
 //! - A pointer is one small cluster: it fits in a 48 px box (at 1080p) and a
 //!   row crosses at most four bright runs of it (a hand's fingers). Text
 //!   spreads wider, or crosses many strokes in one row even as one short
-//!   word.
+//!   word. The scan stops as soon as it has seen more than a pointer.
 //! - A dark video has no sharp detail but its shading changes across the
-//!   frame: the means of 16x9 blocks spread more than 6 levels apart, where
-//!   black (noisy or not) stays flat.
+//!   frame: the means of 16x9 blocks spread more than 10 levels apart, where
+//!   black (noisy, or a covered camera's slight vignette) stays flat. A flat
+//!   frame skips the detail scan entirely.
 
 use super::checks::BLACK_LUMA;
 
@@ -33,13 +39,19 @@ pub const GRID_ROWS: u32 = 144;
 /// How far above the frame's floor detail stands, at the least.
 pub const DETAIL_MARGIN: u32 = 20;
 
-/// Six standard deviations of the floor's noise, in median absolute
-/// deviations (one is 1.4826 sigma for Gaussian noise): the margin on a
-/// noisy floor, so a camera's grain never reads as detail.
-const NOISE_MARGIN_PER_MAD: u32 = 9;
+/// Six standard deviations of the floor's noise, in its robust spread (the
+/// median absolute deviation, or the upper quartile's distance from the
+/// median; each is 0.6745 sigma for Gaussian noise): the margin on a noisy
+/// floor, so a camera's grain never reads as detail.
+const NOISE_MARGIN_PER_SPREAD: u32 = 9;
 
 /// Rows the detail scan reads in any frame (every third at 1080p).
 pub const DETAIL_ROWS: u32 = 360;
+
+/// The fewest touching bright pixels that are detail, at 1080p (scaled by
+/// the frame's shorter side). A hot pixel, even smeared to 2x2 by the
+/// camera's scaler, is fewer; the smallest stroke of 12 px text is more.
+pub const MIN_CLUSTER_1080P: u32 = 6;
 
 /// The largest pointer, as a box side at 1080p (scaled by the frame's
 /// shorter side): a 32 pt pointer captured at 2x and scaled into the canvas
@@ -58,18 +70,30 @@ const BLOCK_SAMPLES: u32 = 16;
 
 /// How far apart the darkest and brightest block means of a black frame
 /// may be. Noise averages out inside a block; a dark scene's light does not.
-pub const MAX_BLOCK_RANGE: u32 = 6;
+/// A covered camera's vignette (about 8 levels brighter in the middle) fits.
+pub const MAX_BLOCK_RANGE: u32 = 10;
 
 /// What the detail scan found above the floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Detail {
-    /// Pixels above the detail threshold on the scanned rows.
+    /// Detail pixels (in clusters) on the scanned rows.
     pub pixels: u32,
     /// The box around them, in frame pixels.
     pub box_width: u32,
     pub box_height: u32,
-    /// The most separate bright runs on one scanned row.
+    /// The most separate detail runs on one scanned row.
     pub max_runs: u32,
+}
+
+impl Detail {
+    /// More than a pointer: enough detail spread wider, or crossing more
+    /// runs, than any pointer.
+    fn exceeds_pointer(self, pointer_box: u32) -> bool {
+        self.pixels >= MIN_DETAIL_PIXELS
+            && (self.box_width > pointer_box
+                || self.box_height > pointer_box
+                || self.max_runs > POINTER_MAX_RUNS)
+    }
 }
 
 /// One reading of a frame.
@@ -83,7 +107,8 @@ pub struct PictureReading {
     pub detail_threshold: u8,
     /// Darkest to brightest block mean, without the detail.
     pub block_range: u32,
-    /// The detail scan, run only on a dark frame (`mean < BLACK_LUMA`).
+    /// The detail scan, run only on a dark, flat frame. It stops once it has
+    /// seen more than a pointer, so its counts are then a lower bound.
     pub detail: Option<Detail>,
     pub width: u32,
     pub height: u32,
@@ -96,17 +121,59 @@ impl PictureReading {
         if self.mean >= BLACK_LUMA || self.block_range > MAX_BLOCK_RANGE {
             return false;
         }
-        let Some(detail) = self.detail else {
-            return false;
-        };
-        if detail.pixels < MIN_DETAIL_PIXELS {
-            return true;
-        }
-        let pointer = (POINTER_BOX_1080P * self.width.min(self.height) / 1080).max(8);
-        detail.box_width <= pointer
-            && detail.box_height <= pointer
-            && detail.max_runs <= POINTER_MAX_RUNS
+        self.detail
+            .is_some_and(|detail| !detail.exceeds_pointer(pointer_box(self.width, self.height)))
     }
+}
+
+/// `at_1080p` scaled by the frame's shorter side.
+fn scaled(at_1080p: u32, width: u32, height: u32) -> u32 {
+    at_1080p * width.min(height) / 1080
+}
+
+fn pointer_box(width: u32, height: u32) -> u32 {
+    scaled(POINTER_BOX_1080P, width, height).max(8)
+}
+
+/// The most pixels a cluster check ever needs (a 4K frame needs 12).
+const CLUSTER_CAP: usize = 32;
+
+/// Whether the bright pixel at (x, y) touches at least `need - 1` other
+/// bright pixels through bright neighbours (8-connected). Stops as soon as
+/// it has found `need`, so it reads at most `8 * need` pixels.
+fn in_cluster(x: u32, y: u32, need: usize, bright: &impl Fn(u32, u32) -> bool) -> bool {
+    let mut found = [(0u32, 0u32); CLUSTER_CAP];
+    found[0] = (x, y);
+    let mut count = 1;
+    let mut next = 0;
+    while next < count {
+        let (cx, cy) = found[next];
+        next += 1;
+        for (dx, dy) in [
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+            (-1, 0),
+            (1, 0),
+            (-1, 1),
+            (0, 1),
+            (1, 1),
+        ] {
+            let (Some(nx), Some(ny)) = (cx.checked_add_signed(dx), cy.checked_add_signed(dy))
+            else {
+                continue;
+            };
+            if found[..count].contains(&(nx, ny)) || !bright(nx, ny) {
+                continue;
+            }
+            found[count] = (nx, ny);
+            count += 1;
+            if count >= need {
+                return true;
+            }
+        }
+    }
+    count >= need
 }
 
 /// Reads a `width`×`height` frame through `luma_at(x, y)` (full-range luma).
@@ -130,14 +197,16 @@ fn read_frame(width: u32, height: u32, luma_at: impl Fn(u32, u32) -> u8) -> Pict
     }
     let samples = grid.len() as u32;
     let mean = (total / u64::from(samples)) as u8;
-    let floor = median(&histogram, samples);
+    let floor = percentile(&histogram, samples / 2);
     let mut deviations = [0u32; 256];
     for (luma, count) in histogram.iter().enumerate() {
         deviations[luma.abs_diff(usize::from(floor))] += count;
     }
-    let noise = u32::from(median(&deviations, samples));
-    let detail_threshold =
-        (u32::from(floor) + DETAIL_MARGIN.max(noise * NOISE_MARGIN_PER_MAD)).min(255) as u8;
+    let spread = percentile(&deviations, samples / 2)
+        .max(percentile(&histogram, samples * 3 / 4).saturating_sub(floor));
+    let detail_threshold = (u32::from(floor)
+        + DETAIL_MARGIN.max(u32::from(spread) * NOISE_MARGIN_PER_SPREAD))
+    .min(255) as u8;
 
     // The shading: block means of the grid without its detail.
     let blocks_across = GRID_COLUMNS / BLOCK_SAMPLES;
@@ -164,32 +233,38 @@ fn read_frame(width: u32, height: u32, luma_at: impl Fn(u32, u32) -> u8) -> Pict
         .zip(means.min())
         .map_or(0, |(max, min)| max - min);
 
-    let detail = (mean < BLACK_LUMA).then(|| {
+    // The detail scan, only where its answer matters: a bright or shaded
+    // frame is a picture whatever it holds.
+    let detail = (mean < BLACK_LUMA && block_range <= MAX_BLOCK_RANGE).then(|| {
+        let bright = |x: u32, y: u32| x < width && y < height && luma_at(x, y) > detail_threshold;
+        let need = (scaled(MIN_CLUSTER_1080P, width, height) as usize).clamp(4, CLUSTER_CAP);
+        let pointer = pointer_box(width, height);
         let step = (height / DETAIL_ROWS).max(1);
         let mut detail = Detail::default();
         let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
         let mut y = step / 2;
-        while y < height {
+        while y < height && !detail.exceeds_pointer(pointer) {
             let mut runs = 0;
-            let mut lit = false;
+            let mut kept = false;
             for x in 0..width {
-                let bright = luma_at(x, y) > detail_threshold;
-                if bright {
+                // A bright pixel next to a kept one is in its cluster.
+                let was_kept = kept;
+                kept = bright(x, y) && (was_kept || in_cluster(x, y, need, &bright));
+                if kept {
+                    runs += u32::from(!was_kept);
                     detail.pixels += 1;
                     left = left.min(x);
                     right = right.max(x);
                     top = top.min(y);
                     bottom = bottom.max(y);
-                    runs += u32::from(!lit);
                 }
-                lit = bright;
             }
             detail.max_runs = detail.max_runs.max(runs);
+            if detail.pixels > 0 {
+                detail.box_width = right - left;
+                detail.box_height = bottom - top;
+            }
             y += step;
-        }
-        if detail.pixels > 0 {
-            detail.box_width = right - left;
-            detail.box_height = bottom - top;
         }
         detail
     });
@@ -204,13 +279,12 @@ fn read_frame(width: u32, height: u32, luma_at: impl Fn(u32, u32) -> u8) -> Pict
     }
 }
 
-/// The median of `count` values held as a 256-bin histogram.
-fn median(histogram: &[u32; 256], count: u32) -> u8 {
-    let half = count / 2;
+/// The value at `rank` (0-based) of the values held as a 256-bin histogram.
+fn percentile(histogram: &[u32; 256], rank: u32) -> u8 {
     let mut seen = 0;
     for (value, n) in histogram.iter().enumerate() {
         seen += n;
-        if seen > half {
+        if seen > rank {
             return value as u8;
         }
     }
@@ -370,29 +444,65 @@ mod tests {
             }
         }
 
+        /// Read as BGRA, like the macOS target.
         fn read(&self) -> PictureReading {
             let bgra: Vec<u8> = self.0.iter().flat_map(|&v| [v, v, v, 255]).collect();
             read_rgba(&bgra, W, H, W as usize * 4, true).unwrap()
         }
+
+        /// Read as a video-range Y plane, like the Windows and Linux path:
+        /// the picture quantised to 219 steps from 16.
+        fn read_y(&self) -> PictureReading {
+            let plane: Vec<u8> = self
+                .0
+                .iter()
+                .map(|&v| (16 + (u32::from(v) * 219 + 127) / 255) as u8)
+                .collect();
+            read_y_plane(&plane, W, H, W as usize, true).unwrap()
+        }
+
+        /// Both production readings.
+        fn readings(&self) -> [(&'static str, PictureReading); 2] {
+            [("rgba", self.read()), ("y-plane", self.read_y())]
+        }
     }
 
-    /// Gaussian sensor noise (Irwin-Hall: twelve uniforms) from a fixed seed.
-    fn noise(mean: f64, sigma: f64, seed: u64) -> Frame {
-        let mut state = seed;
-        let mut uniform = move || {
+    /// A seeded xorshift giving uniforms in [0, 1).
+    fn uniforms(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed | 1;
+        move || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        Frame(
-            (0..W * H)
-                .map(|_| {
-                    let z: f64 = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
-                    (mean + sigma * z).round().clamp(0.0, 255.0) as u8
-                })
-                .collect(),
-        )
+        }
+    }
+
+    /// Gaussian sensor noise (Box-Muller, so with its real tails) from a
+    /// fixed seed, clamped to 0..=255 like a camera's output.
+    fn noise(mean: f64, sigma: f64, seed: u64) -> Frame {
+        let mut uniform = uniforms(seed);
+        let mut pixels = Vec::with_capacity((W * H) as usize);
+        while pixels.len() < (W * H) as usize {
+            let radius = (-2.0 * (1.0 - uniform()).ln()).sqrt();
+            let angle = std::f64::consts::TAU * uniform();
+            for z in [radius * angle.cos(), radius * angle.sin()] {
+                pixels.push((mean + sigma * z).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        pixels.truncate((W * H) as usize);
+        Frame(pixels)
+    }
+
+    /// `count` hot pixels, each a 2x2 speck at luma 200 (a scaler smears a
+    /// sensor's hot pixel), scattered over the frame.
+    fn add_hot_pixels(frame: &mut Frame, count: u32, seed: u64) {
+        let mut uniform = uniforms(seed);
+        for _ in 0..count {
+            let x = (uniform() * f64::from(W - 2)) as u32;
+            let y = (uniform() * f64::from(H - 2)) as u32;
+            frame.rect(x, y, 2, 2, 200);
+        }
     }
 
     /// Draws a shape with its top left at (x, y).
@@ -426,9 +536,10 @@ mod tests {
 
     #[test]
     fn true_black_reads_black() {
-        let reading = Frame::filled(0).read();
-        assert_eq!(reading.mean, 0);
-        assert!(reading.is_black(), "{reading:?}");
+        for (path, reading) in Frame::filled(0).readings() {
+            assert_eq!(reading.mean, 0, "{path}");
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
         // Encoder noise on black (a level or two) is still black.
         let mut noisy = Frame::filled(0);
         for y in 0..H {
@@ -436,7 +547,9 @@ mod tests {
                 noisy.set(x, y, ((x * 31 + y * 17) % 3) as u8);
             }
         }
-        assert!(noisy.read().is_black());
+        for (path, reading) in noisy.readings() {
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
     }
 
     #[test]
@@ -445,33 +558,100 @@ mod tests {
             for (x, y) in [(0, 0), (944, 524), (1876, 1036), (3, 500)] {
                 let mut frame = Frame::filled(0);
                 draw(&mut frame, x, y);
-                let reading = frame.read();
-                assert!(
-                    reading.detail.is_some_and(|detail| detail.pixels > 0),
-                    "the {name} at ({x}, {y}) is seen: {reading:?}"
-                );
-                assert!(
-                    reading.is_black(),
-                    "the {name} at ({x}, {y}) keeps the frame black: {reading:?}"
-                );
+                for (path, reading) in frame.readings() {
+                    assert!(
+                        reading.detail.is_some_and(|detail| detail.pixels > 0),
+                        "the {name} at ({x}, {y}) is seen on {path}: {reading:?}"
+                    );
+                    assert!(
+                        reading.is_black(),
+                        "the {name} at ({x}, {y}) keeps {path} black: {reading:?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn a_covered_camera_with_sensor_noise_reads_black() {
-        // Gain turned up behind a lens cap: faint grain everywhere.
-        for (mean, sigma) in [(3.0, 2.0), (4.0, 3.0), (5.0, 3.0), (6.0, 4.0)] {
-            let reading = noise(mean, sigma, 0x9e37_79b9_7f4a_7c15).read();
-            assert!(
-                reading.is_black(),
-                "noise of mean {mean} and sigma {sigma}: {reading:?}"
-            );
+        // Gain turned up behind a lens cap: faint grain everywhere, with
+        // Gaussian tails, on both paths and three seeds.
+        for mean in [3.0, 4.0, 5.0, 6.0] {
+            for sigma in [2.0, 3.0, 4.0, 5.0] {
+                for seed in [0x9e37_79b9_7f4a_7c15, 7, 2026] {
+                    for (path, reading) in noise(mean, sigma, seed).readings() {
+                        assert!(
+                            reading.is_black(),
+                            "noise of mean {mean}, sigma {sigma}, seed {seed} on {path}: {reading:?}"
+                        );
+                    }
+                }
+            }
         }
         // A pointer over that grain is still black.
-        let mut frame = noise(4.0, 3.0, 7);
+        let mut frame = noise(4.0, 5.0, 7);
         (pointers()[1].1)(&mut frame, 900, 500);
-        assert!(frame.read().is_black());
+        for (path, reading) in frame.readings() {
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
+    }
+
+    #[test]
+    fn a_covered_camera_with_hot_pixels_reads_black() {
+        // A hot pixel stands alone; text strokes touch. Scattered specks
+        // far apart are not a picture.
+        for (mean, sigma) in [(4.0, 3.0), (6.0, 5.0)] {
+            for count in [3, 6, 12] {
+                let mut frame = noise(mean, sigma, u64::from(count));
+                add_hot_pixels(&mut frame, count, 0xdead_beef + u64::from(count));
+                for (path, reading) in frame.readings() {
+                    assert!(
+                        reading.is_black(),
+                        "{count} hot pixels on noise of mean {mean}, sigma {sigma} on {path}: {reading:?}"
+                    );
+                }
+            }
+        }
+        // With a pointer too.
+        let mut frame = noise(4.0, 3.0, 11);
+        add_hot_pixels(&mut frame, 12, 12);
+        (pointers()[2].1)(&mut frame, 600, 300);
+        for (path, reading) in frame.readings() {
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
+    }
+
+    /// A covered camera brighter in the middle by `amplitude` levels.
+    fn vignetted(amplitude: f64) -> Frame {
+        let mut frame = noise(4.0, 3.0, 5);
+        let (cx, cy) = (f64::from(W) / 2.0, f64::from(H) / 2.0);
+        let corner = cx * cx + cy * cy;
+        for y in 0..H {
+            for x in 0..W {
+                let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
+                let lift = amplitude * (1.0 - (dx * dx + dy * dy) / corner);
+                let at = (y * W + x) as usize;
+                frame.0[at] = (f64::from(frame.0[at]) + lift).round().min(255.0) as u8;
+            }
+        }
+        frame
+    }
+
+    /// The shading limit, pinned: a covered camera's vignette of about 8
+    /// levels is black; light falling off by 16 levels is a scene.
+    #[test]
+    fn a_slightly_vignetted_covered_camera_reads_black_and_a_lit_middle_does_not() {
+        for (path, reading) in vignetted(8.0).readings() {
+            assert!(
+                reading.block_range <= MAX_BLOCK_RANGE,
+                "{path}: {reading:?}"
+            );
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
+        for (path, reading) in vignetted(16.0).readings() {
+            assert!(reading.mean < BLACK_LUMA, "{path}: {reading:?}");
+            assert!(!reading.is_black(), "{path}: {reading:?}");
+        }
     }
 
     #[test]
@@ -486,10 +666,14 @@ mod tests {
                 "Viewers 12   Chat 3   Bitrate 6000 kbps   Dropped 0   Uptime 01:02:03",
                 MUTED,
             );
-            let reading = frame.read();
-            // The old rule's false alarm: the window averages under 16.
-            assert!(reading.mean < BLACK_LUMA, "{reading:?}");
-            assert!(!reading.is_black(), "one line of text: {reading:?}");
+            for (path, reading) in frame.readings() {
+                // The old rule's false alarm: the window averages under 16.
+                assert!(reading.mean < BLACK_LUMA, "{path}: {reading:?}");
+                assert!(
+                    !reading.is_black(),
+                    "one line of text on {path}: {reading:?}"
+                );
+            }
         }
     }
 
@@ -499,10 +683,23 @@ mod tests {
             for offset in 0..3 {
                 let mut frame = Frame::filled(GROUND);
                 frame.text(96, 14 + offset, word, INK);
-                let reading = frame.read();
-                assert!(reading.mean < BLACK_LUMA, "{word}: {reading:?}");
-                assert!(!reading.is_black(), "{word} at +{offset}: {reading:?}");
+                for (path, reading) in frame.readings() {
+                    assert!(reading.mean < BLACK_LUMA, "{word} on {path}: {reading:?}");
+                    assert!(
+                        !reading.is_black(),
+                        "{word} at +{offset} on {path}: {reading:?}"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn a_title_word_over_sensor_noise_never_reads_black() {
+        let mut frame = noise(5.0, 4.0, 3);
+        frame.text(96, 14, "Videorc", INK);
+        for (path, reading) in frame.readings() {
+            assert!(!reading.is_black(), "{path}: {reading:?}");
         }
     }
 
@@ -513,7 +710,9 @@ mod tests {
     fn a_lone_two_letter_word_reads_like_a_pointer() {
         let mut frame = Frame::filled(0);
         frame.text(940, 536, "OK", INK);
-        assert!(frame.read().is_black());
+        for (path, reading) in frame.readings() {
+            assert!(reading.is_black(), "{path}: {reading:?}");
+        }
     }
 
     #[test]
@@ -521,7 +720,9 @@ mod tests {
         let mut frame = Frame::filled(GROUND);
         frame.text(96, 14, "Stream Manager", INK);
         (pointers()[0].1)(&mut frame, 900, 500);
-        assert!(!frame.read().is_black());
+        for (path, reading) in frame.readings() {
+            assert!(!reading.is_black(), "{path}: {reading:?}");
+        }
     }
 
     #[test]
@@ -531,16 +732,19 @@ mod tests {
         let mut night = Frame::filled(0);
         for y in 0..H {
             for x in 0..W {
-                let base = x * 24 / W + y * 6 / H;
+                let base = x * 32 / W + y * 8 / H;
                 let grain = (x * 7 + y * 13) % 5;
                 night.set(x, y, ((base + grain) * 557 / 1000) as u8);
             }
         }
-        let reading = night.read();
-        assert!(reading.mean < BLACK_LUMA, "{reading:?}");
-        assert!(!reading.is_black(), "a dark video: {reading:?}");
+        for (path, reading) in night.readings() {
+            assert!(reading.mean < BLACK_LUMA, "{path}: {reading:?}");
+            assert!(!reading.is_black(), "a dark video on {path}: {reading:?}");
+        }
         // A dim, flat but lit scene (a dark grey card) is not black either.
-        assert!(!Frame::filled(27).read().is_black());
+        for (path, reading) in Frame::filled(27).readings() {
+            assert!(!reading.is_black(), "{path}: {reading:?}");
+        }
     }
 
     #[test]
