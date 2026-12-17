@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{FontWeight, Role, SharedString, div, prelude::*, px};
+use gpui::{Focusable, FontWeight, Role, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
     noise::{self, NoiseCleanupAction, latest_job_for_session},
@@ -810,9 +810,24 @@ impl Render for LibraryScreen {
                 Dialog::new("library-rename", &self.rename_dialog, copy::RENAME_TITLE)
                     .description(copy::RENAME_DESCRIPTION)
                     .size(DialogSize::Sm)
+                    // The name field takes focus as it opens (Radix's first
+                    // field), so typing renames at once.
+                    .initial_focus(self.rename_input.focus_handle(cx))
                     .child(
-                        Input::new("library-name", &self.rename_input)
-                            .accessibility_label(copy::RECORDING_NAME_LABEL),
+                        // Enter is the field's Confirm: answered here, before
+                        // the Dialog's own Confirm closes it without renaming
+                        // (Win11 VM grind).
+                        div()
+                            .on_action(cx.listener(
+                                |this, _: &gpui_base::actions::Confirm, window, cx| {
+                                    this.rename(window, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(
+                                Input::new("library-name", &self.rename_input)
+                                    .accessibility_label(copy::RECORDING_NAME_LABEL),
+                            ),
                     )
                     .footer(
                         Button::new("library-rename-cancel")

@@ -3,7 +3,7 @@
 //! dialog open with its line. The picker, Set key, Guests in the room and
 //! Resolve scene sources join in their own PR.
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Focusable, Window, div, prelude::*, px};
 use tokio::sync::oneshot;
 use videorc_app_core::scenes::model::scene_name_error;
 use videorc_kit::button::{Button, ButtonVariant};
@@ -103,6 +103,9 @@ impl SceneDialogs {
         };
         Dialog::new("rename-scene-dialog", &self.rename, copy::RENAME_TITLE)
             .size(DialogSize::Sm)
+            // The name field takes focus as it opens (Radix's first field),
+            // so typing renames at once.
+            .initial_focus(self.rename_input.focus_handle(cx))
             .on_open_change(move |open, _, window, cx| {
                 if !open {
                     after_open_change(&page, window, cx, |page, _, cx| {
@@ -124,10 +127,24 @@ impl SceneDialogs {
                             .child(static_text(copy::NAME_LABEL)),
                     )
                     .child(
-                        Input::new("scene-preset-name", &self.rename_input)
-                            .accessibility_label(copy::NAME_LABEL)
-                            .invalid(invalid)
-                            .disabled(renaming.busy),
+                        // Enter submits here. The field passes Enter on as the
+                        // Dialog's Confirm, which closed the dialog before the
+                        // field's PressEnter was heard, so Enter closed Rename
+                        // without renaming (Win11 VM grind). Answering Confirm
+                        // here keeps the dialog open for an inline refusal.
+                        div()
+                            .on_action(cx.listener(
+                                |this, _: &gpui_base::actions::Confirm, window, cx| {
+                                    this.submit_rename(window, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(
+                                Input::new("scene-preset-name", &self.rename_input)
+                                    .accessibility_label(copy::NAME_LABEL)
+                                    .invalid(invalid)
+                                    .disabled(renaming.busy),
+                            ),
                     )
                     .child(
                         div()

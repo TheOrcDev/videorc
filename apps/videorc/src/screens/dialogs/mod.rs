@@ -241,4 +241,130 @@ mod open_change_guard {
             "Dialog on_open_change updates its owner in place (double lease): {offenders:?}"
         );
     }
+
+    /// Win11 VM grind (2026-12-17): a field's Enter is the Dialog's Confirm,
+    /// which closes the dialog before the field's `PressEnter` is heard, so a
+    /// `PressEnter` handler gated on the dialog being open never runs (Enter
+    /// closed Rename scene and Rename recording without renaming). A dialog
+    /// field submits by answering Confirm around the field instead.
+    #[test]
+    fn no_enter_submit_waits_for_an_open_dialog() {
+        let mut files = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        // Split, so this test's own lines never match.
+        let (enter, open) = (concat!("Press", "Enter"), concat!("is_", "open()"));
+        let offenders: Vec<String> = files
+            .iter()
+            .flat_map(|file| {
+                let text = std::fs::read_to_string(file).unwrap();
+                text.lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(enter) && line.contains(open))
+                    .map(|(index, _)| format!("{}:{}", file.display(), index + 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "PressEnter gated on an open dialog never fires: {offenders:?}"
+        );
+    }
+}
+
+/// Enter in a dialog's field, driven through gpui's keymap.
+#[cfg(test)]
+mod enter_in_a_field {
+    use gpui::{Entity, FocusHandle, Focusable, Render, TestAppContext, div, prelude::*};
+    use videorc_kit::dialog::{Dialog, DialogHandle};
+    use videorc_kit::input::{Input, InputState};
+
+    struct RenameDialog {
+        name: Entity<InputState>,
+        handle: DialogHandle,
+        /// Answer Confirm around the field (the fix), or leave it to the Dialog.
+        answers_confirm: bool,
+        submitted: Option<String>,
+    }
+
+    impl RenameDialog {
+        fn submit(&mut self, cx: &mut gpui::Context<Self>) {
+            self.submitted = Some(self.name.read(cx).value().to_string());
+        }
+    }
+
+    impl Render for RenameDialog {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let field = Input::new("name", &self.name).accessibility_label("Name");
+            let field = if self.answers_confirm {
+                div()
+                    .on_action(cx.listener(|this, _: &gpui_base::actions::Confirm, _, cx| {
+                        this.submit(cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(field)
+            } else {
+                div().child(field)
+            };
+            let focus: FocusHandle = self.name.focus_handle(cx);
+            div().size_full().child(
+                Dialog::new("rename", &self.handle, "Rename")
+                    .initial_focus(focus)
+                    .child(field),
+            )
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        answers_confirm: bool,
+    ) -> (Entity<RenameDialog>, &mut gpui::VisualTestContext) {
+        cx.update(videorc_kit::init);
+        let (view, window) = cx.add_window_view(|window, cx| RenameDialog {
+            name: cx.new(|cx| InputState::new(window, cx)),
+            handle: DialogHandle::new(false),
+            answers_confirm,
+            submitted: None,
+        });
+        window.run_until_parked();
+        let handle = view.read_with(window, |view, _| view.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        window.run_until_parked();
+        (view, window)
+    }
+
+    #[gpui::test]
+    fn enter_submits_and_the_dialog_stays_for_its_answer(cx: &mut TestAppContext) {
+        let (view, window) = open(cx, true);
+        // The field took focus as the dialog opened: typing reaches it.
+        window.simulate_input("Grind");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let (submitted, open) = view.read_with(window, |view, _| {
+            (view.submitted.clone(), view.handle.is_open())
+        });
+        assert_eq!(submitted.as_deref(), Some("Grind"));
+        assert!(open, "the owner closes the dialog once the write lands");
+    }
+
+    /// What the VM saw: left to the Dialog, Enter closes it and nothing is
+    /// submitted.
+    #[gpui::test]
+    fn unanswered_enter_closes_the_dialog_without_submitting(cx: &mut TestAppContext) {
+        let (view, window) = open(cx, false);
+        window.simulate_input("Grind");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let (submitted, open) = view.read_with(window, |view, _| {
+            (view.submitted.clone(), view.handle.is_open())
+        });
+        assert_eq!(submitted, None);
+        assert!(!open);
+    }
 }
