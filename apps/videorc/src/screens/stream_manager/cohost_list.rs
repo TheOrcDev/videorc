@@ -645,7 +645,7 @@ impl SidekickPane {
             })
             .children(talking)
             .when(on_stream, |row| {
-                row.child(Badge::new(pane_words::ON_STREAM).variant(BadgeVariant::Chrome))
+                row.child(Badge::new(pane_words::ON_STREAM).variant(BadgeVariant::Success))
             })
             .children(age(&question.updated_at, now).map(|age| {
                 div()

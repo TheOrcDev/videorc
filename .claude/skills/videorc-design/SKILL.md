@@ -196,9 +196,15 @@ for the owner, not a design choice.
   - **Stream Manager's highlights and members are chrome** (2026-10-28,
     plan 0011). The owner asked for the highlights and every member's entry
     to look much stronger, in the Welcome screen's Liquid Chrome.
-    - The row on stream (chat, Studio chat and Activity) is a
-      `chrome-row-live` plate with a polished 2px edge, and its On stream
-      chip is the `chrome` Badge (chrome-fill, the green status dot kept).
+    - The row on stream (chat, Studio chat and Activity) paints the
+      `muted` fill with no edge and no outline, and its On stream chip is
+      the glass `success` Badge (the green status dot), dark like every
+      other chip (owner, 2026-12-17: the outline read badly and the light
+      chrome pill stood out on the dark app; this replaces the 2026-10-28
+      `chrome-row-live` plate and `chrome` chip). The fill goes the moment
+      the card does, however it ends, and a click leaves no focus ring
+      (the ring is the keyboard's). The chip sits just before the 20 px
+      platform mark, so the mark never moves.
     - A member's chat row and a sub or membership in Activity is a
       `chrome-row-member` plate at half strength, with the member hue only
       as its 2px edge. Its Member chip is the `plate` Badge.
@@ -863,7 +869,7 @@ made it chat first: one thin stats bar and fewer words.
   - A row paints at most one background, lowest to highest: a member's own
     message `bg-member/8` (plan 154), Sidekick's "Talking about this"
     `bg-accent`, a paid message `bg-warning/10` with its ring; an on-stream
-    row keeps its button fill. The Member chip stays on every tinted row and
+    row paints `bg-muted` (owner, 2026-12-17). The Member chip stays on every tinted row and
     text stays monochrome.
   - "Remove from chat" (⋯ or ⇧⌫) waits 3 s behind a "Removing {name}'s
     message" toast with Undo (D20) before it runs.
@@ -878,8 +884,8 @@ made it chat first: one thin stats bar and fewer words.
   carry their counts. One tint per row, like chat (plan 177): a channel point
   reward paints `bg-reward/8`, a tip (bits, Power-ups, KICKs, Super Chats
   and Stickers) chat's paid fill `bg-warning/10` without its ring (the rows
-  are flush, split by hairlines); on stream, `bg-accent` wins, and hover
-  paints over either. A long fact truncates and every ⋯ stays in the pane.
+  are flush, split by hairlines); on stream, `bg-muted` wins (owner,
+  2026-12-17), and hover paints over either. A long fact truncates and every ⋯ stays in the pane.
 - **ScrollArea content is a block** (plan 177): the viewport of
   `ui/scroll-area.tsx` holds the rows itself, with no `display: table`
   wrapper (one let a long unbreakable row widen every row past the pane).

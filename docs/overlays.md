@@ -264,6 +264,17 @@ The rect rides with every overlay push:
 - `comments.highlight.set {pngBase64, anchor, rect?, verticalPngBase64?,
 verticalRect?}`: the card, rasterized by `lib/comment-highlight.ts` per
   canvas the session burns (`comments.highlight.canvases`).
+  Without `pngBase64` (the GPUI app) the backend draws the card itself at
+  the highlight size, `comments.highlight.size.get` / `.set {size}`
+  (`small`, `medium` or `large`; Medium when never picked, kept in the
+  `commentHighlightSize` setting, announced as `comments.highlight.size`).
+  Small is the card from before the choice. A bigger size scales the type,
+  the avatar, the marks, the padding and the corner radius together, and
+  widens the rect by the same factor on the edge it hugs, inside the safe
+  area, without changing which corner the compositor anchors it to
+  (`highlight_card_bounds`). A card short of room from its anchored edge to
+  the far safe margin drops lines (at least one stays). The Scene page's
+  highlight inspector has the Small / Medium / Large picker.
 - `captions.overlay.set {pngBase64, position, rect?, target, styleRevision}`:
   the bar, rasterized to at most the rect's width in pixels.
 - `buddy.overlay.set {target, pngBase64, rect}`: the avatar's bubble only,

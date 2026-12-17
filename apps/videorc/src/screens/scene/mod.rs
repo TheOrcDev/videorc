@@ -344,12 +344,14 @@ impl ScenePage {
         self.update_editor(&snapshot, cx);
     }
 
-    /// `banners.list` and `overlays.layout.get`.
+    /// `banners.list`, `overlays.layout.get` and
+    /// `comments.highlight.size.get`.
     fn load_lists(&mut self, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
         let read = self.runtime.spawn(async move {
             let banners = studio.banners().await.ok().and_then(parse_banners);
             let overlay = studio.overlay_layout().await.ok();
+            let highlight_size = studio.highlight_size().await.ok();
             // The avatar's idle picture, for its square on the schematic.
             let persona = studio
                 .backend()
@@ -358,10 +360,10 @@ impl ScenePage {
                 .ok()
                 .and_then(|value| CohostSettingsView::from_json(&value))
                 .map(|settings| settings.persona);
-            (banners, overlay, persona)
+            (banners, overlay, persona, highlight_size)
         });
         cx.spawn(async move |this, cx| {
-            let Ok((banners, overlay, persona)) = read.await else {
+            let Ok((banners, overlay, persona, highlight_size)) = read.await else {
                 return;
             };
             let _ = this.update(cx, |page, cx| {
@@ -376,6 +378,9 @@ impl ScenePage {
                 }
                 if let Some(layout) = overlay {
                     page.editor_state.overlay_layout = Some(layout);
+                }
+                if let Some(size) = highlight_size {
+                    page.editor_state.highlight_size = Some(size);
                 }
                 page.refresh_editor(cx);
             });

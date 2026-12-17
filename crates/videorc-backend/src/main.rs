@@ -6469,6 +6469,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cohost.settings.set"
         | "overlays.layout.set"
         | "overlays.layout.migrate_highlight_anchor"
+        | "comments.highlight.size.set"
         // Plan 169 D9: create and redo answer at once; the web call runs on
         // its own task and reports by event. Discard removes one folder.
         | "cohost.avatar.create"
@@ -6878,6 +6879,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "comments.highlight.canvases"
         | "chat.overlay.canvases"
         | "overlays.layout.get"
+        | "comments.highlight.size.get"
         | "cohost.status"
         | "cohost.settings.get"
         | "cohost.buddy.status"
@@ -12473,6 +12475,31 @@ async fn handle_text_message_with_role(
             command.id,
             overlay_layout::load_overlay_layout(&state.database),
         ),
+        "comments.highlight.size.get" => ServerResponse::ok(
+            command.id,
+            comment_highlight::CommentHighlightSizeSetting {
+                size: comment_highlight::load_comment_highlight_size(&state.database),
+            },
+        ),
+        "comments.highlight.size.set" => {
+            match serde_json::from_value::<comment_highlight::CommentHighlightSizeSetting>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    match comment_highlight::set_comment_highlight_size(state, params.size) {
+                        Ok(saved) => ServerResponse::ok(command.id, saved),
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "comment-highlight-size-storage",
+                            error.to_string(),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "overlays.layout.set" => {
             match serde_json::from_value::<overlay_layout::OverlayLayout>(command.params) {
                 Ok(layout) => match overlay_layout::set_overlay_layout(state, layout).await {

@@ -131,7 +131,9 @@ pub enum OverlayHorizontalGravity {
     Right,
 }
 
-const CENTER_GRAVITY_BAND: f64 = 0.02;
+/// How far from the middle a rect's centre may sit and still hug the middle
+/// (`horizontal_gravity`).
+pub const CENTER_GRAVITY_BAND: f64 = 0.02;
 
 impl OverlayRect {
     pub fn horizontal_gravity(&self) -> OverlayHorizontalGravity {
