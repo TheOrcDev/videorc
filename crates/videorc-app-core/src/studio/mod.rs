@@ -3377,6 +3377,16 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Withdraws the question only while `origin` asked it
+    /// (`Session::cancel_stop_from`); the dialog closes with it.
+    pub fn cancel_stop_from(&self, origin: StopOrigin) -> bool {
+        let withdrawn = self.lock().session.cancel_stop_from(origin);
+        if withdrawn {
+            self.publish();
+        }
+        withdrawn
+    }
+
     /// `stopSession`: waits for a start in flight (which installs the
     /// session's platform owner from its answer, so the stop claims it),
     /// then `session.stop` unless the session already ended. True when the

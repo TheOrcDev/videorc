@@ -139,6 +139,8 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # listener's window class (`platform::windows::contrast`, #2990).
 # `Win32_UI_HiDpi`: the window frame's size at 96 DPI
 # (`platform::windows::window_frame_insets`, W199).
+# `Win32_System_Shutdown`: the sign-out screen's reason while on air
+# (`ShutdownBlockReasonCreate`, `platform::windows::window_hooks`, gap M8).
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
@@ -148,6 +150,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_Xps",
   "Win32_System_LibraryLoader",
   "Win32_System_Power",
+  "Win32_System_Shutdown",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",

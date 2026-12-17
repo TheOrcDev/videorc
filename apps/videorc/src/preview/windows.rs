@@ -144,6 +144,7 @@ fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
         logger,
         native: None,
         frame: None,
+        output: (1920, 1080),
         closed: false,
         closed_from: WindowMode::Docked,
         studio: Some(studio),
@@ -204,13 +205,26 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
     let wakes = attach_image(&mut element, &logger);
     let phase = element.status().phase;
     let mut snapshots = studio.watch();
+    let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
         // A performance check holds the picture: the watchdog stands down.
+        // The floating window follows the output's aspect
+        // (`setPreviewWindowAspectRatio`): a vertical preset makes it
+        // portrait (gap L3).
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while snapshots.changed().await.is_ok() {
-                let held = super::check_holds_preview(&snapshots.borrow_and_update());
+                let (held, next) = {
+                    let snapshot = snapshots.borrow_and_update();
+                    (
+                        super::check_holds_preview(&snapshot),
+                        super::output_size(&snapshot),
+                    )
+                };
                 if this
-                    .update(cx, |preview, _| preview.set_check_hold(held))
+                    .update(cx, |preview, cx| {
+                        preview.set_check_hold(held);
+                        preview.set_output_windows(next, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -225,6 +239,7 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
             logger,
             native: Some(cpu_half(element, wakes, requests_rx, cx)),
             frame: None,
+            output,
             closed: false,
             closed_from: WindowMode::Docked,
             studio: Some(studio),
@@ -480,6 +495,8 @@ impl Preview {
                 // `applyPreviewWindowAspect` on open, as Linux's child window.
                 #[cfg(target_os = "linux")]
                 self.conform_floating_linux(cx);
+                #[cfg(not(target_os = "linux"))]
+                self.conform_floating_windows(cx);
             }
             Err(error) => self.logger.log(
                 Level::Error,
@@ -487,6 +504,104 @@ impl Preview {
             ),
         }
         cx.notify();
+    }
+
+    /// The output's size changed (a vertical preset, a new profile): the
+    /// floating window takes its aspect, as Electron's
+    /// `preview-window:set-aspect-ratio` does.
+    #[cfg(not(target_os = "linux"))]
+    fn set_output_windows(&mut self, output: (u32, u32), cx: &mut Context<Self>) {
+        if self.output == output {
+            return;
+        }
+        self.output = output;
+        self.conform_floating_windows(cx);
+    }
+
+    /// `applyPreviewWindowAspect` on Windows (gap L3): the floating window's
+    /// content takes the output's aspect now (`conformPreviewWindowToAspect`:
+    /// the width kept and the height derived, or the display's height taken
+    /// and the width derived), and its drag-resizes keep it
+    /// (`setAspectRatio`, `WM_SIZING`). The image fills the whole content
+    /// under Windows' own title bar, so no bar counts in the aspect.
+    #[cfg(not(target_os = "linux"))]
+    fn conform_floating_windows(&self, cx: &mut Context<Self>) {
+        use videorc_app_core::desktop::window_frames::{
+            aspect_min_content, conform_content_to_aspect, fit_min_content_to_room,
+            preview_min_content_size,
+        };
+        let Some(handle) = self.cpu_native().and_then(|native| native.floating) else {
+            return;
+        };
+        let (width, height) = self.output;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let ratio = f64::from(width) / f64::from(height);
+        // Electron's least size, kept above the window's own
+        // (`window_min_size`), so the lock never fights it.
+        let electron = preview_min_content_size(ratio, 0.0);
+        let min = aspect_min_content(
+            ratio,
+            (
+                electron.0.max(f64::from(MIN_WIDTH)),
+                electron.1.max(f64::from(MIN_HEIGHT)),
+            ),
+        );
+        let platform = crate::platform::current();
+        let planned = handle.update(cx, |_, window, _| {
+            // The most content height the monitor leaves: its work area less
+            // this window's real frame (GPUI's bounds are the client area).
+            let room = platform.content_room(window);
+            // A minimum taller than the room (9:16 on a small screen at
+            // 125 %) would push the window off it: it fits the room instead.
+            let min = fit_min_content_to_room(min, ratio, *room.as_ref().unwrap_or(&0.0));
+            let locked =
+                platform.lock_content_aspect(window, (f64::from(width), f64::from(height)), min);
+            let viewport = window.viewport_size();
+            let content = (
+                f64::from(f32::from(viewport.width)),
+                f64::from(f32::from(viewport.height)),
+            );
+            let resize = room.and_then(|room| {
+                conform_content_to_aspect(content, ratio, 0.0, room)
+                    .map(|size| platform.content_resize(window, size).map(|run| (size, run)))
+                    .transpose()
+            });
+            (locked, content, resize)
+        });
+        let Ok((locked, content, resize)) = planned else {
+            return;
+        };
+        if let Err(error) = locked {
+            self.logger.log(
+                Level::Warn,
+                &format!("[preview] the Preview window's aspect lock didn't apply: {error}"),
+            );
+        }
+        match resize {
+            Ok(Some((size, run))) => {
+                self.logger.log(
+                    Level::Info,
+                    &format!(
+                        "[preview] the Preview window takes the output's {width}x{height}: \
+                         {:.0}x{:.0} -> {:.0}x{:.0}",
+                        content.0, content.1, size.0, size.1
+                    ),
+                );
+                // Outside this update: Windows tells GPUI the new size at
+                // once, which GPUI can't take while it is borrowed. The
+                // window moves back inside its work area if it would run off.
+                cx.foreground_executor()
+                    .spawn(async move { run() })
+                    .detach();
+            }
+            Ok(None) => {}
+            Err(error) => self.logger.log(
+                Level::Warn,
+                &format!("[preview] the Preview window can't take the output's aspect: {error}"),
+            ),
+        }
     }
 
     /// Docks the preview back and closes its window (the Studio's button).

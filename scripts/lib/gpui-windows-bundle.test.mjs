@@ -11,6 +11,7 @@ import {
   BACKEND,
   BRIDGE,
   DEFAULT_INSTALL_DIR,
+  DESKTOP_SHORTCUT,
   ELECTRON_UNINSTALL_GUID,
   EXECUTABLE,
   INSTALL_REG_KEY,
@@ -28,6 +29,7 @@ import {
   URL_SCHEME,
   URL_SCHEME_REG_KEY,
   WER_HELPER,
+  WER_HELPER_MODULES_KEY,
   bundleCopies,
   formatLatestYml,
   isWindowsPe,
@@ -360,6 +362,7 @@ const NSIS_ARG_COUNTS = {
   WriteRegDWORD: [4, 4],
   ReadRegStr: [4, 4],
   DeleteRegKey: [2, 3],
+  DeleteRegValue: [3, 3],
   Exec: [1, 1],
   ExecWait: [1, 2],
   CreateShortcut: [2, 9],
@@ -546,6 +549,84 @@ test('W199: the prebuilt installer carries the signed uninstaller and compiles n
   const legacy = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
   assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is copied after the app files')
   assert.ok(errors > uninstaller && legacy > errors, 'and checked before anything is deleted')
+})
+
+test('L10: install makes a desktop shortcut (an update keeps a deleted one deleted) and stamps the AUMID on it', () => {
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'prebuilt', file: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.equal(DESKTOP_SHORTCUT, '$DESKTOP\\${APP_NAME}.lnk')
+    const installSection = nsi.slice(
+      nsi.indexOf('Section "Install"'),
+      nsi.indexOf('SectionEnd', nsi.indexOf('Section "Install"'))
+    )
+    const guard = installSection.indexOf('${If} $IsUpdatedRun != "1"')
+    const keepKept = installSection.indexOf(`\${OrIf} \${FileExists} "${DESKTOP_SHORTCUT}"`)
+    const create = installSection.indexOf(
+      `CreateShortcut "${DESKTOP_SHORTCUT}" "$INSTDIR\\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0`
+    )
+    const append = installSection.indexOf(`StrCpy $R2 "$R2|${DESKTOP_SHORTCUT}"`)
+    const end = installSection.indexOf('${EndIf}', create)
+    const stampEnv = installSection.indexOf(
+      'SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$R2")'
+    )
+    const stamp = installSection.indexOf('-EncodedCommand ${STAMP_AUMID_ENC}')
+    assert.ok(guard > 0, 'a fresh install always makes it')
+    assert.ok(keepKept > guard && create > keepKept, 'an update only refreshes a kept one')
+    assert.ok(append > create && end > append, 'the desktop shortcut joins the AUMID list')
+    assert.ok(stampEnv > end && stamp > stampEnv, 'both shortcuts are stamped after they exist')
+    assert.ok(
+      installSection.indexOf('StrCpy $R2 "$SMPROGRAMS\\${APP_NAME}.lnk"') < guard,
+      'the Start Menu shortcut is always stamped'
+    )
+  }
+  // The stamp script takes the `|`-separated list.
+  const encoded = renderMode(undefined).match(/!define STAMP_AUMID_ENC "([^"]+)"/)[1]
+  const stampPs = Buffer.from(encoded, 'base64').toString('utf16le')
+  assert.ok(stampPs.includes("$env:VIDEORC_SHORTCUT_PATH -split '\\|'"))
+  assert.ok(stampPs.includes('[VideorcShortcutAumid]::Set($lnk, $env:VIDEORC_APP_USER_MODEL_ID)'))
+})
+
+test("L10: uninstall removes this install's WER helper values, never the shared key", () => {
+  const werModule = fs.readFileSync(
+    path.join(root, 'crates/videorc-wer-helper/src/windows_module.rs'),
+    'utf8'
+  )
+  const rustKey = werModule.match(/const HELPER_MODULES_KEY: PCWSTR =\s*w!\("([^"]+)"\)/)?.[1]
+  assert.equal(rustKey?.replaceAll('\\\\', '\\'), WER_HELPER_MODULES_KEY)
+  const backend = fs.readFileSync(
+    path.join(root, 'crates/videorc-backend/src/windows_crash_dump.rs'),
+    'utf8'
+  )
+  // The backend lists the helper beside its own executable: `$INSTDIR\videorc_wer_helper.dll`.
+  assert.ok(backend.includes('exe.with_file_name(videorc_wer_helper::HELPER_DLL_NAME)'))
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.ok(nsi.includes(`!define WER_HELPER_MODULES_KEY "${WER_HELPER_MODULES_KEY}"`))
+    const uninstallSection = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+    assert.ok(
+      uninstallSection.includes(
+        `DeleteRegValue HKCU "\${WER_HELPER_MODULES_KEY}" "$INSTDIR\\${WER_HELPER}"`
+      )
+    )
+    assert.ok(
+      uninstallSection.includes(
+        `DeleteRegValue HKCU "\${WER_HELPER_MODULES_KEY}" "$INSTDIR\\resources\\${WER_HELPER}"`
+      )
+    )
+    assert.equal(uninstallSection.includes('DeleteRegKey HKCU "${WER_HELPER_MODULES_KEY}"'), false)
+    assert.ok(uninstallSection.includes(`Delete "${DESKTOP_SHORTCUT}"`))
+    // The install never writes the WER value: the backend does at run time.
+    const installSection = nsi.includes('Section "Install"')
+      ? nsi.slice(nsi.indexOf('Section "Install"'), nsi.indexOf('Section "Uninstall"'))
+      : ''
+    assert.equal(installSection.includes('WER_HELPER_MODULES_KEY'), false)
+  }
 })
 
 test('W199: the uninstaller modes refuse an unknown mode or a missing path', () => {

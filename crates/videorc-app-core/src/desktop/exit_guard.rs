@@ -38,6 +38,15 @@ impl AppExitKind {
     }
 }
 
+/// What Windows shows beside Videorc on its "Videorc is preventing you from
+/// signing out" screen (a sign-out, a shutdown or a restart, Windows Update's
+/// too) while a livestream is on air (gap M8). The app registers it with
+/// `ShutdownBlockReasonCreate`, which takes at most 255 characters
+/// (`MAX_STR_BLOCKREASON` less the NUL), and puts the End livestream
+/// question up behind Windows' screen.
+pub const SESSION_END_BLOCK_REASON: &str =
+    "A livestream is on air. End it in Videorc first, or your viewers lose the stream.";
+
 /// `LiveExitGuard`.
 #[derive(Debug, Clone, Default)]
 pub struct LiveExitGuard {
@@ -226,6 +235,14 @@ mod tests {
         guard.transport_lost();
         assert!(!guard.livestream_on_air());
         assert!(!guard.should_ask(Close, true));
+    }
+
+    #[test]
+    fn the_sign_out_reason_fits_windows_and_names_the_way_out() {
+        // `MAX_STR_BLOCKREASON` is 256 UTF-16 units with the NUL.
+        assert!(SESSION_END_BLOCK_REASON.encode_utf16().count() < 256);
+        assert!(SESSION_END_BLOCK_REASON.is_ascii());
+        assert!(SESSION_END_BLOCK_REASON.contains("End it in Videorc"));
     }
 
     #[test]

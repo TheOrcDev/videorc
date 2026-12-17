@@ -9,6 +9,7 @@ pub mod front_app;
 mod power;
 pub mod spelling;
 pub mod window_capture;
+pub mod window_hooks;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -592,6 +593,29 @@ impl Platform for WindowsOs {
             f64::from(rect.right - rect.left),
             f64::from(rect.bottom - rect.top),
         ))
+    }
+
+    /// `WM_SIZING` keeps the content at `aspect` (gap L3,
+    /// [`window_hooks::lock_aspect`]).
+    fn lock_content_aspect(
+        &self,
+        window: &Window,
+        aspect: (f64, f64),
+        min: (f64, f64),
+    ) -> OsResult<()> {
+        window_hooks::lock_aspect(window, aspect, min)
+    }
+
+    /// The monitor's work area less the window's real frame (gap L3,
+    /// [`window_hooks::content_room`]).
+    fn content_room(&self, window: &Window) -> OsResult<f64> {
+        window_hooks::content_room(window)
+    }
+
+    /// The content resized, the window kept inside its monitor's work area
+    /// (gap L3, [`window_hooks::content_resize`]).
+    fn content_resize(&self, window: &Window, size: (f64, f64)) -> OsResult<Box<dyn FnOnce()>> {
+        window_hooks::content_resize(window, size)
     }
 
     fn window_shown(&self, window: &Window) -> bool {

@@ -755,6 +755,24 @@ fn main() -> Result<()> {
             }),
             cx,
         );
+        // Windows: Cancel on its sign-out screen takes back the quit question
+        // the sign-out raised, only while it is still that question (gap M8).
+        #[cfg(target_os = "windows")]
+        {
+            let withdraw_studio = studio.clone();
+            ExitGuard::set_withdrawer(
+                Rc::new(move |kind, _| {
+                    let origin = match kind {
+                        AppExitKind::Quit => StopOrigin::Quit,
+                        AppExitKind::Close => StopOrigin::CloseWindow,
+                    };
+                    if withdraw_studio.cancel_stop_from(origin) {
+                        eprintln!("[videorc-app] the sign-out was cancelled: question withdrawn");
+                    }
+                }),
+                cx,
+            );
+        }
         menus::install(cx);
         app::updater::install(cx, updater.clone(), studio.clone());
         cx.set_global(screens::settings::connect_agent::AgentBridge(
