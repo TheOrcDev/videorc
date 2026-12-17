@@ -53,9 +53,11 @@ import {
   SMOKE_IMPOSTOR,
   SMOKE_PUBLISHER,
   SMOKE_VERSIONS,
-  TRUST_SCRIPT,
+  MAKE_CERT_SCRIPT,
+  TRUST_CERT_SCRIPT,
   UNTRUST_SCRIPT,
   USAGE,
+  debugBuildRefusal,
   describePlan,
   feedPlan,
   installerName,
@@ -63,8 +65,10 @@ import {
   judgeScenario,
   parseSmokeArgs,
   smokeRefusal,
+  trustCertificates,
   updaterVerdict
 } from './lib/gpui-windows-updater-smoke.mjs'
+import { readPeFile } from './lib/windows-pe-imports.mjs'
 
 const log = (line) => console.log(`[gpui-updater-windows] ${line}`)
 // Only Node's own modules: the VM needs Node and this checkout's scripts/, no pnpm install.
@@ -163,7 +167,20 @@ function stageFromBinaries() {
   return staging
 }
 
+/** Refuses (throws) unless `file` is a build with debug assertions on: see `debugBuildRefusal`. */
+function requireDebugBuild(file) {
+  let pe = null
+  try {
+    pe = readPeFile(file)
+  } catch {
+    // not a PE file: refused below
+  }
+  const refusal = debugBuildRefusal(pe, file)
+  if (refusal) throw new Error(`refused: ${refusal}`)
+}
+
 function buildInstallers() {
+  requireDebugBuild(path.join(path.resolve(options.binaries ?? options.staging), EXECUTABLE))
   const staging = options.binaries ? stageFromBinaries() : path.resolve(options.staging)
   if (!fs.existsSync(path.join(staging, EXECUTABLE))) {
     throw new Error(`${staging} holds no ${EXECUTABLE}: pass a staged package (win-unpacked)`)
@@ -194,7 +211,13 @@ function buildInstallers() {
   return built
 }
 
-const installersDir = options.installers ? path.resolve(options.installers) : buildInstallers()
+let installersDir
+try {
+  installersDir = options.installers ? path.resolve(options.installers) : buildInstallers()
+} catch (error) {
+  console.error(`[gpui-updater-windows] ${error instanceof Error ? error.message : error}`)
+  process.exit(2)
+}
 for (const version of [SMOKE_VERSIONS.from, SMOKE_VERSIONS.to]) {
   if (!fs.existsSync(path.join(installersDir, installerName(version)))) {
     throw new Error(`${installersDir} has no ${installerName(version)}`)
@@ -206,7 +229,8 @@ if (options.buildOnly) {
 }
 
 const install = path.join(out, 'install')
-let thumbprints = null
+/** Every certificate made so far (name -> thumbprint), filled in as each is made. */
+const thumbprints = {}
 let feed = null
 const children = new Set()
 
@@ -223,7 +247,7 @@ async function cleanup() {
       `uninstalled the smoke's copy (${fs.existsSync(path.join(install, EXECUTABLE)) ? 'files left' : 'clean'})`
     )
   }
-  if (thumbprints) {
+  if (Object.keys(thumbprints).length > 0) {
     try {
       powershell(UNTRUST_SCRIPT, {
         VIDEORC_SMOKE_THUMBPRINTS: Object.values(thumbprints).join(',')
@@ -334,12 +358,17 @@ function holdOpen(file) {
 try {
   // 2. Trust and sign.
   fs.mkdirSync(path.join(out, 'certs'), { recursive: true })
-  thumbprints = JSON.parse(
-    powershell(TRUST_SCRIPT, {
-      VIDEORC_SMOKE_PUBLISHER: SMOKE_PUBLISHER,
-      VIDEORC_SMOKE_IMPOSTOR: SMOKE_IMPOSTOR,
-      VIDEORC_SMOKE_OUT: path.join(out, 'certs')
-    })
+  trustCertificates(
+    [SMOKE_PUBLISHER, SMOKE_IMPOSTOR],
+    {
+      make: (name) => powershell(MAKE_CERT_SCRIPT, { VIDEORC_SMOKE_CERT_NAME: name }),
+      trust: (thumbprint) =>
+        powershell(TRUST_CERT_SCRIPT, {
+          VIDEORC_SMOKE_THUMBPRINT: thumbprint,
+          VIDEORC_SMOKE_OUT: path.join(out, 'certs')
+        })
+    },
+    thumbprints
   )
   log(`trusted test certificates ${Object.keys(thumbprints).join(', ')}`)
   const sign = (file, signer) =>
@@ -375,6 +404,8 @@ try {
     throw new Error(`installing N failed: exit ${installed.status}, version.txt ${first.version}`)
   }
   log(`installed ${SMOKE_VERSIONS.from} into ${install}`)
+  // The app the scenarios run must read the loopback feed, never the real one.
+  requireDebugBuild(path.join(install, EXECUTABLE))
 
   // 4. Scenarios.
   feed = await startFakeUpdateFeed()

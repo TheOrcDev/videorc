@@ -269,7 +269,7 @@ test('WC-4.3: NSIS stages beside the installed version, swaps by rename, and cle
   }
   const stop = at('!insertmacro StopInstalledProcesses')
   const recover = at('Call VideorcRecoverInterruptedUpdate', stop)
-  const clearWork = at(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`, recover)
+  const clearWork = at('Call VideorcClearWork', recover)
   const stageOut = at(`SetOutPath "$INSTDIR\\${UPDATE_WORK_DIR}\\new"`, clearWork)
   const fileCopy = at('File /r "${STAGING_DIR}\\*.*"', stageOut)
   const uninstaller = at(
@@ -283,7 +283,7 @@ test('WC-4.3: NSIS stages beside the installed version, swaps by rename, and cle
     stagingCheck
   )
   const swap = at('Call VideorcSwapIn', stagingExit)
-  const rollBack = at('Call VideorcRollBack', swap)
+  const rollBack = at('Call VideorcRestorePrevious', swap)
   const restored = at(`VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} `, rollBack)
   const done = at(
     `Rename "$INSTDIR\\${UPDATE_WORK_DIR}\\previous" "$INSTDIR\\${UPDATE_WORK_DIR}\\done"`,
@@ -292,7 +292,16 @@ test('WC-4.3: NSIS stages beside the installed version, swaps by rename, and cle
   const firstLegacyDelete = at(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`, done)
   const registryWrite = at('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"', done)
 
+  const finalClear = at('Call VideorcClearWork', done)
+
   assert.ok(stop < recover && recover < clearWork && clearWork < stageOut)
+  assert.ok(finalClear > done)
+  // Once a swap began, the work folder goes only through VideorcClearWork
+  // (previous\ first, the swapped mark last), never with one RMDir /r.
+  assert.equal(
+    installSection.slice(swap).includes(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`),
+    false
+  )
   assert.ok(stagingCheck < swap, 'a staging error aborts before one installed item is moved')
   assert.ok(firstLegacyDelete > done, 'Electron leftovers go only after the swap')
   assert.ok(registryWrite > firstLegacyDelete, 'the Uninstall registry is written last')

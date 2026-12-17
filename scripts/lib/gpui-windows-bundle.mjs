@@ -367,101 +367,142 @@ export function formatLatestYml({ version, filename, sha512, size, releaseDate }
 const UPDATE_WORK = `$INSTDIR\\${UPDATE_WORK_DIR}`
 const UPDATE_NEW = `${UPDATE_WORK}\\new`
 const UPDATE_PREVIOUS = `${UPDATE_WORK}\\previous`
+const UPDATE_PLACING = `${UPDATE_WORK}\\placing`
 const UPDATE_DISCARD = `${UPDATE_WORK}\\discard`
 const UPDATE_DONE = `${UPDATE_WORK}\\done`
+/**
+ * Made once every item is in place: from then on the work folder holds only
+ * leftovers, and nothing in it ever goes back over the new version.
+ */
+const UPDATE_SWAPPED = `${UPDATE_WORK}\\swapped`
 
 /**
- * The installer's three swap functions (WC-4.3), all renames inside
- * `$INSTDIR`. Kept to a small set of instructions (`Rename`, `StrCpy`,
- * `ClearErrors`, `CreateDirectory`, `Goto`, LogicLib `${If}` on `${Errors}`,
- * `${FileExists}` and a variable) so `gpui-windows-update-swap.test.mjs` can
- * run the exact text against a model folder, failing every step in turn.
+ * The installer's swap functions (WC-4.3): renames inside `$INSTDIR`, and
+ * marks made with `CreateDirectory`. Kept to a small set of instructions
+ * (`Rename`, `CreateDirectory`, `RMDir`, `StrCpy`, `ClearErrors`, `Goto`,
+ * `Call`, LogicLib `${If}`/`${IfNot}` on `${Errors}`, `${FileExists}` and a
+ * variable) so `gpui-windows-update-swap.test.mjs` runs the exact text
+ * against a model folder, failing and cutting off every step in turn.
  *
- * - `VideorcRecoverInterruptedUpdate`: a `previous\` folder left by a run
- *   that stopped half-way (power loss) holds the installed version's items;
- *   put each back, moving whatever stands in its place into `discard\`.
- * - `VideorcSwapIn`: per item staged in `new\`, move the installed one into
- *   `previous\`, then the new one into place; stop at the first failure.
- * - `VideorcRollBack`: undo `VideorcSwapIn` in reverse: each placed item back
- *   into `new\`, each moved-aside item back into place.
+ * Two marks keep the way back exact from what is on disk alone:
+ * - `placing\<item>`, made after the installed item went into `previous\`
+ *   and before the new one is renamed in: while it stands, `$INSTDIR\<item>`
+ *   is the new one (also an item only the new version has) or nothing.
+ * - `swapped`, made after the last item: the swap finished.
  *
- * Each sets `$SwapFailed` or `$RestoreFailed` to "1" on a failed rename.
+ * - `VideorcSwapIn`: per item staged in `new\`, the installed one into
+ *   `previous\`, the `placing` mark, the new one into place; stops at the
+ *   first failure, and ends with the `swapped` mark.
+ * - `VideorcRestorePrevious`: per item, last first: a marked item standing
+ *   in `$INSTDIR` goes into `discard\`, then its mark goes, then the item in
+ *   `previous\` comes back. Each step is safe to repeat, so a restore cut
+ *   off half-way is finished by the next run.
+ * - `VideorcRecoverInterruptedUpdate`: at the start of a run. With the
+ *   `swapped` mark, nothing goes back; without it, a `previous\` folder is a
+ *   swap that was cut off, and the old version is restored.
+ * - `VideorcClearWork`: `previous\` first; the rest (the `swapped` mark with
+ *   it) only once `previous\` is gone, so leftovers of a finished swap can
+ *   never read as a cut-off one.
+ *
+ * `$SwapFailed` or `$RestoreFailed` is "1" after a step that failed.
  */
 export function renderUpdateSwapFunctions(items = UPDATE_SWAP_ITEMS) {
-  const flag = (index) => `$SwapPlaced${index}`
-  const failed = (variable) => [
-    '    ${If} ${Errors}',
-    `      StrCpy ${variable} "1"`,
-    '    ${EndIf}'
-  ]
   const reversed = items.map((name, index) => ({ name, index })).reverse()
+  const failSwap = ['      StrCpy $SwapFailed "1"', '      Goto videorc_swap_done']
   return [
-    ...items.map((_, index) => `Var SwapPlaced${index}`),
     'Var SwapFailed',
     'Var RestoreFailed',
     '',
-    'Function VideorcRecoverInterruptedUpdate',
-    '  StrCpy $RestoreFailed "0"',
-    `  \${If} \${FileExists} "${UPDATE_PREVIOUS}"`,
-    `    CreateDirectory "${UPDATE_DISCARD}"`,
-    ...reversed.flatMap(({ name }) => [
-      `    \${If} \${FileExists} "${UPDATE_PREVIOUS}\\${name}"`,
-      `      \${If} \${FileExists} "$INSTDIR\\${name}"`,
-      '        ClearErrors',
-      `        Rename "$INSTDIR\\${name}" "${UPDATE_DISCARD}\\${name}"`,
-      '        ${If} ${Errors}',
-      '          StrCpy $RestoreFailed "1"',
-      '        ${EndIf}',
-      '      ${EndIf}',
-      '      ClearErrors',
-      `      Rename "${UPDATE_PREVIOUS}\\${name}" "$INSTDIR\\${name}"`,
-      '      ${If} ${Errors}',
-      '        StrCpy $RestoreFailed "1"',
-      '      ${EndIf}',
-      '    ${EndIf}'
-    ]),
-    '  ${EndIf}',
-    'FunctionEnd',
-    '',
     'Function VideorcSwapIn',
     '  StrCpy $SwapFailed "0"',
-    ...items.map((_, index) => `  StrCpy ${flag(index)} "0"`),
-    ...items.flatMap((name, index) => [
+    '  ClearErrors',
+    `  CreateDirectory "${UPDATE_PLACING}"`,
+    '  ${If} ${Errors}',
+    '    StrCpy $SwapFailed "1"',
+    '    Goto videorc_swap_done',
+    '  ${EndIf}',
+    ...items.flatMap((name) => [
       `  \${If} \${FileExists} "${UPDATE_NEW}\\${name}"`,
       `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
       '      ClearErrors',
       `      Rename "$INSTDIR\\${name}" "${UPDATE_PREVIOUS}\\${name}"`,
       '      ${If} ${Errors}',
-      '        StrCpy $SwapFailed "1"',
-      '        Goto videorc_swap_done',
+      ...failSwap.map((line) => `  ${line}`),
       '      ${EndIf}',
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    CreateDirectory "${UPDATE_PLACING}\\${name}"`,
+      '    ${If} ${Errors}',
+      ...failSwap,
       '    ${EndIf}',
       '    ClearErrors',
       `    Rename "${UPDATE_NEW}\\${name}" "$INSTDIR\\${name}"`,
       '    ${If} ${Errors}',
-      '      StrCpy $SwapFailed "1"',
-      '      Goto videorc_swap_done',
+      ...failSwap,
       '    ${EndIf}',
-      `    StrCpy ${flag(index)} "1"`,
       '  ${EndIf}'
     ]),
+    '  ClearErrors',
+    `  CreateDirectory "${UPDATE_SWAPPED}"`,
+    '  ${If} ${Errors}',
+    '    StrCpy $SwapFailed "1"',
+    '  ${EndIf}',
     '  videorc_swap_done:',
     'FunctionEnd',
     '',
-    'Function VideorcRollBack',
+    'Function VideorcRestorePrevious',
     '  StrCpy $RestoreFailed "0"',
+    `  RMDir /r "${UPDATE_DISCARD}"`,
+    `  CreateDirectory "${UPDATE_DISCARD}"`,
     ...reversed.flatMap(({ name, index }) => [
-      `  \${If} ${flag(index)} == "1"`,
+      `  \${If} \${FileExists} "${UPDATE_PLACING}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ClearErrors',
+      `      Rename "$INSTDIR\\${name}" "${UPDATE_DISCARD}\\${name}"`,
+      '      ${If} ${Errors}',
+      '        StrCpy $RestoreFailed "1"',
+      `        Goto videorc_restore_next_${index}`,
+      '      ${EndIf}',
+      '    ${EndIf}',
       '    ClearErrors',
-      `    Rename "$INSTDIR\\${name}" "${UPDATE_NEW}\\${name}"`,
-      ...failed('$RestoreFailed'),
+      `    RMDir "${UPDATE_PLACING}\\${name}"`,
+      '    ${If} ${Errors}',
+      '      StrCpy $RestoreFailed "1"',
+      `      Goto videorc_restore_next_${index}`,
+      '    ${EndIf}',
       '  ${EndIf}',
       `  \${If} \${FileExists} "${UPDATE_PREVIOUS}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ; Unmarked and in place: not the new one. Leave both and say so.',
+      '      StrCpy $RestoreFailed "1"',
+      `      Goto videorc_restore_next_${index}`,
+      '    ${EndIf}',
       '    ClearErrors',
       `    Rename "${UPDATE_PREVIOUS}\\${name}" "$INSTDIR\\${name}"`,
-      ...failed('$RestoreFailed'),
-      '  ${EndIf}'
+      '    ${If} ${Errors}',
+      '      StrCpy $RestoreFailed "1"',
+      '    ${EndIf}',
+      '  ${EndIf}',
+      `  videorc_restore_next_${index}:`
     ]),
+    'FunctionEnd',
+    '',
+    'Function VideorcRecoverInterruptedUpdate',
+    '  StrCpy $RestoreFailed "0"',
+    `  \${If} \${FileExists} "${UPDATE_SWAPPED}"`,
+    '    Goto videorc_recover_done',
+    '  ${EndIf}',
+    `  \${If} \${FileExists} "${UPDATE_PREVIOUS}"`,
+    '    Call VideorcRestorePrevious',
+    '  ${EndIf}',
+    '  videorc_recover_done:',
+    'FunctionEnd',
+    '',
+    'Function VideorcClearWork',
+    `  RMDir /r "${UPDATE_PREVIOUS}"`,
+    `  \${IfNot} \${FileExists} "${UPDATE_PREVIOUS}"`,
+    `    RMDir /r "${UPDATE_WORK}"`,
+    '  ${EndIf}',
     'FunctionEnd'
   ]
 }
@@ -873,8 +914,8 @@ export function renderNsisScript({
           '',
           '  !insertmacro StopInstalledProcesses',
           '',
-          '  ; WC-4.3, the way back. A run that stopped half-way left the installed',
-          '  ; version in previous\\: put it back before anything else.',
+          '  ; WC-4.3, the way back. A swap that was cut off (power loss) left the',
+          '  ; installed version in previous\\: put it back before anything else.',
           '  Call VideorcRecoverInterruptedUpdate',
           '  ${If} $RestoreFailed == "1"',
           `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "An earlier ${'${APP_NAME}'} update could not be undone in $INSTDIR. Close running programs and run setup again."`,
@@ -882,7 +923,7 @@ export function renderNsisScript({
           '',
           '  ; Stage: write the new files beside the installed version, never over it,',
           '  ; and abort on any error before one installed file is moved.',
-          `  RMDir /r "${UPDATE_WORK}"`,
+          '  Call VideorcClearWork',
           `  \${If} \${FileExists} "${UPDATE_WORK}"`,
           `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Could not clear ${UPDATE_WORK}. Close running programs and try again."`,
           '  ${EndIf}',
@@ -901,7 +942,7 @@ export function renderNsisScript({
           '  ${EndIf}',
           '',
           '  ; Swap: rename each new item into place, the installed one into previous\\.',
-          '  ; A failed rename puts every item back.',
+          '  ; A failed step puts every item back.',
           '  ClearErrors',
           `  CreateDirectory "${UPDATE_PREVIOUS}"`,
           '  ${If} ${Errors}',
@@ -910,23 +951,20 @@ export function renderNsisScript({
           '  ${EndIf}',
           '  Call VideorcSwapIn',
           '  ${If} $SwapFailed == "1"',
-          '    Call VideorcRollBack',
+          '    Call VideorcRestorePrevious',
           '    ${If} $RestoreFailed == "1"',
           '      ; previous\\ stays: the next run puts the rest back first.',
           `      !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR, and not every file could be put back. Close running programs and run setup again."`,
           '    ${EndIf}',
-          `    RMDir /r "${UPDATE_WORK}"`,
+          '    Call VideorcClearWork',
           `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR. Close running programs and try again. Your installed version was kept."`,
           '  ${EndIf}',
           '',
-          '  ; Swapped. previous\\ goes first (a rename, so a cut here never reads as a',
-          '  ; half-done swap), then the whole work folder; what is left goes next run.',
+          '  ; Swapped, and the swapped mark is down. previous\\ goes as one rename when',
+          '  ; it can; the mark goes with the rest only once previous\\ is gone.',
           '  ClearErrors',
           `  Rename "${UPDATE_PREVIOUS}" "${UPDATE_DONE}"`,
-          '  ${If} ${Errors}',
-          `    RMDir /r "${UPDATE_PREVIOUS}"`,
-          '  ${EndIf}',
-          `  RMDir /r "${UPDATE_WORK}"`,
+          '  Call VideorcClearWork',
           '',
           '  ; Only after every new file and the uninstaller are in place: remove stale',
           '  ; Electron-only payloads. Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc.',

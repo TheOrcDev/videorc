@@ -256,22 +256,55 @@ export function judgeScenario(scenario, { lines, feedRequests, install, runsAfte
 // PowerShell snippets. Every path and name reaches PowerShell through the
 // environment, never inside the script text, so no quoting can break out.
 
-/** Makes the two code-signing certificates and trusts them machine-wide. Prints their thumbprints as JSON. */
-export const TRUST_SCRIPT = [
+/**
+ * Makes one self-signed code-signing certificate in CurrentUser\\My and
+ * prints its thumbprint. Trusting it is a separate step (`TRUST_CERT_SCRIPT`),
+ * so the smoke knows every certificate it made before any trust can fail.
+ */
+export const MAKE_CERT_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  '$made = @{}',
-  'foreach ($name in @($env:VIDEORC_SMOKE_PUBLISHER, $env:VIDEORC_SMOKE_IMPOSTOR)) {',
-  '  $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$name" -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(2)',
-  '  $file = Join-Path $env:VIDEORC_SMOKE_OUT ("$($cert.Thumbprint).cer")',
-  '  $null = Export-Certificate -Cert $cert -FilePath $file',
-  '  $null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\Root',
-  '  $null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher',
-  '  $made[$name] = $cert.Thumbprint',
-  '}',
-  '$made | ConvertTo-Json -Compress'
+  '$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$env:VIDEORC_SMOKE_CERT_NAME" -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(2)',
+  '[Console]::Out.Write($cert.Thumbprint)'
 ].join('\n')
 
-/** Removes the certificates `TRUST_SCRIPT` made, from every store it used. */
+/** Trusts one certificate `MAKE_CERT_SCRIPT` made, machine-wide. */
+export const TRUST_CERT_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '$cert = Get-Item -LiteralPath (Join-Path Cert:\\CurrentUser\\My $env:VIDEORC_SMOKE_THUMBPRINT)',
+  '$file = Join-Path $env:VIDEORC_SMOKE_OUT ("$($cert.Thumbprint).cer")',
+  '$null = Export-Certificate -Cert $cert -FilePath $file',
+  '$null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\Root',
+  '$null = Import-Certificate -FilePath $file -CertStoreLocation Cert:\\LocalMachine\\TrustedPublisher'
+].join('\n')
+
+/**
+ * Makes and trusts each certificate in turn, recording each thumbprint in
+ * `made` as soon as it exists: when a later step throws, `made` still names
+ * every certificate to remove.
+ */
+export function trustCertificates(names, { make, trust }, made) {
+  for (const name of names) {
+    made[name] = make(name)
+    trust(made[name])
+  }
+  return made
+}
+
+/**
+ * Only a build with debug assertions honours the loopback feed and the test
+ * publisher; any other build would check the real feed. Such a build is a
+ * console-subsystem Videorc.exe (`apps/videorc/src/main.rs` sets the GUI
+ * subsystem only without debug assertions). `pe` is `readPeFile`'s answer.
+ */
+export function debugBuildRefusal(pe, file) {
+  if (!pe) return `${file} is not a Windows program`
+  if (pe.subsystemName !== 'WINDOWS_CUI') {
+    return `${file} is a ${pe.subsystemName} build: the smoke needs a build with debug assertions on (a console-subsystem Videorc.exe), the only kind that reads the loopback feed instead of the real one`
+  }
+  return null
+}
+
+/** Removes the certificates the smoke made, from every store it used. */
 export const UNTRUST_SCRIPT = [
   "$ErrorActionPreference = 'Continue'",
   "foreach ($thumb in ($env:VIDEORC_SMOKE_THUMBPRINTS -split ',')) {",
@@ -325,6 +358,7 @@ export function describePlan(options, out) {
     options.installers
       ? `installers: ${options.installers}`
       : `build: a staging of ${options.binaries ?? options.staging ?? '<--binaries dir>'}, then two unsigned installers with ${options.makensis ?? 'makensis on PATH'}`,
+    'check: Videorc.exe must be a console-subsystem build (debug assertions on), before building and again once N is installed; any other build is refused',
     `trust: two self-signed code-signing certificates (CN=${SMOKE_PUBLISHER}, CN=${SMOKE_IMPOSTOR}) in CurrentUser\\My, LocalMachine\\Root and LocalMachine\\TrustedPublisher; removed at the end`,
     `sign: N and N+1 by ${SMOKE_PUBLISHER}; a copy of N+1 by ${SMOKE_IMPOSTOR}; a copy left unsigned`,
     `feeds: ${feeds.unsigned.dir}, ${feeds.impostor.dir}, ${feeds.signed.dir} (latest.yml + ${feeds.installer}), served on 127.0.0.1`,

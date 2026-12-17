@@ -1,12 +1,12 @@
 // Plan 260 WC-4.3 (gap B7): a failed Windows update leaves the installed
 // version runnable. The installer's swap functions are read out of the real
 // generated NSIS script and run, line by line, against a model install
-// folder, with every rename failing in turn, every item held open, the
-// staging write failing, and the process cut off after every step. The
-// section around them is mirrored by `runUpdate` below and pinned line by
-// line in gpui-windows-bundle.test.mjs ("stages beside the installed
-// version"). With a makensis on hand (`VIDEORC_MAKENSIS`, or `makensis` on
-// PATH) the script also compiles for real.
+// folder: every step failing in turn, every item held open, the staging
+// write failing, and the process cut off after every step (and again while
+// the next run puts things back). The section around the functions is
+// mirrored by `runUpdate` below and pinned line by line in
+// gpui-windows-bundle.test.mjs ("stages beside the installed version"). With
+// a makensis on hand (`VIDEORC_MAKENSIS`) the script also compiles for real.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -22,6 +22,7 @@ import {
   UPDATE_EXIT_CODES,
   UPDATE_SWAP_ITEMS,
   UPDATE_WORK_DIR,
+  WER_HELPER,
   renderNsisScript
 } from './gpui-windows-bundle.mjs'
 
@@ -31,79 +32,122 @@ const INSTDIR = '$INSTDIR'
 const WORK = `${INSTDIR}\\${UPDATE_WORK_DIR}`
 const NEW = `${WORK}\\new`
 const PREVIOUS = `${WORK}\\previous`
+const PLACING = `${WORK}\\placing`
+const SWAPPED = `${WORK}\\swapped`
 const DONE = `${WORK}\\done`
 
 const parentOf = (p) => p.slice(0, p.lastIndexOf('\\'))
 const isUnder = (p, dir) => p === dir || p.startsWith(`${dir}\\`)
+const full = (p) => (p.startsWith(INSTDIR) ? p : `${INSTDIR}\\${p}`)
 
 class Crash extends Error {}
 
 /**
- * A folder tree of top-level items (each item a file or a whole folder,
- * moved as one, as `Rename` does) plus the work folders. `failRename` fails
- * the n-th rename (1-based), `crashAfterRenames` stops the process once that
- * many renames have succeeded, `locked` holds items open (no rename).
+ * A folder tree: items (a file, or a whole folder moved as one, as `Rename`
+ * does) with a label, and plain folders (the work folders and the marks).
+ * - `failRename`: the n-th rename attempt fails (1-based).
+ * - `failCreate`: creating these folders fails.
+ * - `crashAfter`: the process stops once this many changes were made.
+ * - `locked`: these paths are held open: they cannot be renamed or removed,
+ *   nor can a folder holding one.
  */
 class ModelFolder {
-  constructor(items, { failRename = [], crashAfterRenames = null, locked = [] } = {}) {
-    this.items = new Map(
-      Object.entries(items).map(([name, label]) => [`${INSTDIR}\\${name}`, label])
-    )
+  constructor(
+    items = {},
+    { failRename = [], failCreate = [], crashAfter = null, locked = [] } = {}
+  ) {
+    this.items = new Map(Object.entries(items).map(([name, label]) => [full(name), label]))
     this.dirs = new Set([INSTDIR])
     this.failRename = new Set(failRename)
-    this.crashAfterRenames = crashAfterRenames
-    this.locked = new Set(locked.map((name) => `${INSTDIR}\\${name}`))
-    this.renames = 0
-    this.attempts = 0
+    this.failCreate = new Set(failCreate)
+    this.crashAfter = crashAfter
+    this.locked = new Set(locked.map(full))
+    this.changes = 0
+    this.renameAttempts = 0
+  }
+
+  changed() {
+    this.changes += 1
+    if (this.crashAfter !== null && this.changes >= this.crashAfter) {
+      throw new Crash(`cut off after ${this.changes} changes`)
+    }
   }
 
   exists(p) {
-    return this.items.has(p) || [...this.dirs].some((dir) => dir === p)
+    return (
+      this.items.has(p) ||
+      this.dirs.has(p) ||
+      [...this.items.keys()].some((key) => isUnder(key, p)) ||
+      [...this.dirs].some((dir) => isUnder(dir, p))
+    )
+  }
+
+  /** Whether `p` is held open, or a folder holding something held open. */
+  holdsLock(p) {
+    return [...this.locked].some((lock) => isUnder(lock, p) && this.items.has(lock))
+  }
+
+  hasChildren(dir) {
+    return (
+      [...this.items.keys()].some((key) => key !== dir && isUnder(key, dir)) ||
+      [...this.dirs].some((other) => other !== dir && isUnder(other, dir))
+    )
   }
 
   createDirectory(p) {
-    for (let at = p; at.startsWith(INSTDIR); at = parentOf(at)) {
-      this.dirs.add(at)
-      if (at === INSTDIR) break
-    }
+    if (this.failCreate.has(p)) return false
+    if (this.dirs.has(p)) return true
+    for (let at = p; at !== INSTDIR; at = parentOf(at)) this.dirs.add(at)
+    this.changed()
+    return true
   }
 
+  /** `RMDir /r`: everything under `p` that is not held open goes. */
   removeTree(p) {
-    for (const key of [...this.items.keys()]) if (isUnder(key, p)) this.items.delete(key)
-    for (const dir of [...this.dirs]) if (isUnder(dir, p) && dir !== INSTDIR) this.dirs.delete(dir)
+    let removed = false
+    for (const key of [...this.items.keys()]) {
+      if (isUnder(key, p) && !this.holdsLock(key)) {
+        this.items.delete(key)
+        removed = true
+      }
+    }
+    for (const dir of [...this.dirs].sort((a, b) => b.length - a.length)) {
+      if (dir !== INSTDIR && isUnder(dir, p) && !this.hasChildren(dir)) {
+        this.dirs.delete(dir)
+        removed = true
+      }
+    }
+    if (removed) this.changed()
+    return !this.exists(p)
+  }
+
+  /** `RMDir` (not recursive): an empty folder only. */
+  removeEmptyDir(p) {
+    if (!this.dirs.has(p) || this.hasChildren(p)) return false
+    this.dirs.delete(p)
+    this.changed()
+    return true
   }
 
   rename(from, to) {
-    this.attempts += 1
-    if (this.failRename.has(this.attempts)) return false
-    if (this.locked.has(from)) return false
+    this.renameAttempts += 1
+    if (this.failRename.has(this.renameAttempts)) return false
+    if (this.holdsLock(from)) return false
     if (!this.exists(from) || this.exists(to) || !this.dirs.has(parentOf(to))) return false
-    if (this.items.has(from)) {
-      const label = this.items.get(from)
-      this.items.delete(from)
-      this.items.set(to, label)
-      for (const lock of [...this.locked]) {
-        if (lock === from) throw new Error('a locked item moved')
-      }
-    } else {
-      for (const key of [...this.items.keys()]) {
-        if (isUnder(key, from)) {
-          const label = this.items.get(key)
-          this.items.delete(key)
-          this.items.set(to + key.slice(from.length), label)
-        }
-      }
-      for (const dir of [...this.dirs]) {
-        if (isUnder(dir, from)) {
-          this.dirs.delete(dir)
-          this.dirs.add(to + dir.slice(from.length))
-        }
+    for (const key of [...this.items.keys()]) {
+      if (isUnder(key, from)) {
+        const label = this.items.get(key)
+        this.items.delete(key)
+        this.items.set(to + key.slice(from.length), label)
       }
     }
-    this.renames += 1
-    if (this.crashAfterRenames !== null && this.renames >= this.crashAfterRenames) {
-      throw new Crash(`cut off after ${this.renames} renames`)
+    for (const dir of [...this.dirs]) {
+      if (isUnder(dir, from)) {
+        this.dirs.delete(dir)
+        this.dirs.add(to + dir.slice(from.length))
+      }
     }
+    this.changed()
     return true
   }
 
@@ -114,6 +158,13 @@ class ModelFolder {
       if (parentOf(key) === INSTDIR) out[key.slice(INSTDIR.length + 1)] = label
     }
     return out
+  }
+
+  clone({ locked = [], crashAfter = null } = {}) {
+    const copy = new ModelFolder({}, { locked, crashAfter })
+    copy.items = new Map(this.items)
+    copy.dirs = new Set(this.dirs)
+    return copy
   }
 }
 
@@ -139,54 +190,63 @@ const unquote = (token) => {
 /**
  * Runs one NSIS function against the model. Knows only the instructions the
  * swap functions may use; anything else fails the test, so the functions
- * cannot grow an instruction this model does not run.
+ * cannot grow an instruction this model does not run. `state` carries the
+ * variables and the error flag (both global in NSIS) across `Call`s.
  */
-function runNsisFunction(body, folder, vars) {
-  let errors = false
+function runNsisFunction(functions, name, folder, state) {
+  const body = functions[name]
+  assert.ok(body, `no function ${name}`)
   const jumpPast = (from, stopAtElse) => {
     let depth = 0
     for (let at = from + 1; at < body.length; at += 1) {
       const line = body[at]
-      if (line.startsWith('${If}')) depth += 1
+      if (line.startsWith('${If}') || line.startsWith('${IfNot}')) depth += 1
       else if (line === '${EndIf}') {
         if (depth === 0) return at
         depth -= 1
       } else if (line === '${Else}' && depth === 0 && stopAtElse) return at
     }
-    throw new Error(`unbalanced \${If} at line ${from + 1}`)
+    throw new Error(`unbalanced \${If} at line ${from + 1} of ${name}`)
   }
   const condition = (text) => {
     if (text === '${Errors}') {
       // IfErrors checks and clears the error flag.
-      const was = errors
-      errors = false
+      const was = state.errors
+      state.errors = false
       return was
     }
     let match = text.match(/^\$\{FileExists\} ("[^"]*")$/)
     if (match) return folder.exists(unquote(match[1]))
     match = text.match(/^(\$\w+) == ("[^"]*")$/)
-    if (match) return (vars[match[1]] ?? '') === unquote(match[2])
+    if (match) return (state.vars[match[1]] ?? '') === unquote(match[2])
     throw new Error(`condition the model does not know: ${text}`)
   }
   for (let pc = 0; pc < body.length; pc += 1) {
     const line = body[pc]
     if (line === '' || line.startsWith(';') || /^\w+:$/.test(line) || line === '${EndIf}') continue
     let match
-    if ((match = line.match(/^\$\{If\} (.+)$/))) {
-      if (!condition(match[1])) pc = jumpPast(pc, true)
+    if ((match = line.match(/^\$\{(If|IfNot)\} (.+)$/))) {
+      const holds = condition(match[2])
+      if (match[1] === 'If' ? !holds : holds) pc = jumpPast(pc, true)
     } else if (line === '${Else}') {
       pc = jumpPast(pc, false)
     } else if (line === 'ClearErrors') {
-      errors = false
+      state.errors = false
     } else if ((match = line.match(/^Rename ("[^"]*") ("[^"]*")$/))) {
-      if (!folder.rename(unquote(match[1]), unquote(match[2]))) errors = true
+      if (!folder.rename(unquote(match[1]), unquote(match[2]))) state.errors = true
     } else if ((match = line.match(/^CreateDirectory ("[^"]*")$/))) {
-      folder.createDirectory(unquote(match[1]))
+      if (!folder.createDirectory(unquote(match[1]))) state.errors = true
+    } else if ((match = line.match(/^RMDir \/r ("[^"]*")$/))) {
+      if (!folder.removeTree(unquote(match[1]))) state.errors = true
+    } else if ((match = line.match(/^RMDir ("[^"]*")$/))) {
+      if (!folder.removeEmptyDir(unquote(match[1]))) state.errors = true
     } else if ((match = line.match(/^StrCpy (\$\w+) ("[^"]*")$/))) {
-      vars[match[1]] = unquote(match[2])
+      state.vars[match[1]] = unquote(match[2])
     } else if ((match = line.match(/^Goto (\w+)$/))) {
       pc = body.indexOf(`${match[1]}:`)
-      assert.ok(pc >= 0, `no label ${match[1]}`)
+      assert.ok(pc >= 0, `no label ${match[1]} in ${name}`)
+    } else if ((match = line.match(/^Call (\w+)$/))) {
+      runNsisFunction(functions, match[1], folder, state)
     } else {
       throw new Error(`instruction the model does not know: ${line}`)
     }
@@ -208,90 +268,128 @@ const FUNCTIONS = nsisFunctions(NSI)
  * exit code; a `Crash` is the process cut off.
  */
 function runUpdate(folder, staged, { stagingFails = false } = {}) {
-  const vars = {}
-  const call = (name) => runNsisFunction(FUNCTIONS[name], folder, vars)
+  const state = { vars: {}, errors: false }
+  const call = (name) => runNsisFunction(FUNCTIONS, name, folder, state)
   call('VideorcRecoverInterruptedUpdate')
-  if (vars.$RestoreFailed === '1') return UPDATE_EXIT_CODES.restoreIncomplete
-  folder.removeTree(WORK)
+  if (state.vars.$RestoreFailed === '1') return UPDATE_EXIT_CODES.restoreIncomplete
+  call('VideorcClearWork')
+  if (folder.exists(WORK)) return UPDATE_EXIT_CODES.stagingFailed
   if (stagingFails) {
     folder.removeTree(WORK)
     return UPDATE_EXIT_CODES.stagingFailed
   }
-  folder.createDirectory(NEW)
+  folder.dirs.add(WORK)
+  folder.dirs.add(NEW)
   for (const [name, label] of Object.entries(staged)) folder.items.set(`${NEW}\\${name}`, label)
-  folder.createDirectory(PREVIOUS)
-  call('VideorcSwapIn')
-  if (vars.$SwapFailed === '1') {
-    call('VideorcRollBack')
-    if (vars.$RestoreFailed === '1') return UPDATE_EXIT_CODES.restoreIncomplete
+  if (!folder.createDirectory(PREVIOUS)) {
     folder.removeTree(WORK)
+    return UPDATE_EXIT_CODES.stagingFailed
+  }
+  call('VideorcSwapIn')
+  if (state.vars.$SwapFailed === '1') {
+    call('VideorcRestorePrevious')
+    if (state.vars.$RestoreFailed === '1') return UPDATE_EXIT_CODES.restoreIncomplete
+    call('VideorcClearWork')
     return UPDATE_EXIT_CODES.restored
   }
-  if (!folder.rename(PREVIOUS, DONE)) folder.removeTree(PREVIOUS)
-  folder.removeTree(WORK)
+  folder.rename(PREVIOUS, DONE)
+  call('VideorcClearWork')
   return UPDATE_EXIT_CODES.installed
 }
 
-const versionOf = (label) => Object.fromEntries(UPDATE_SWAP_ITEMS.map((name) => [name, label]))
+const versionOf = (label, names = UPDATE_SWAP_ITEMS) =>
+  Object.fromEntries(names.map((name) => [name, label]))
 const N = versionOf('N')
 const NEXT = versionOf('N+1')
+const AFTER_NEXT = versionOf('N+2')
+const withoutBridge = versionOf(
+  'N',
+  UPDATE_SWAP_ITEMS.filter((name) => name !== BRIDGE)
+)
+const fewest = versionOf(
+  'N',
+  UPDATE_SWAP_ITEMS.filter((name) => name !== BRIDGE && name !== WER_HELPER)
+)
+const electron = { [EXECUTABLE]: 'electron', resources: 'electron', [UNINSTALLER_EXE]: 'electron' }
+/** Installs to start from: every item, one fewer, two fewer, an Electron folder. */
+const STARTS = { full: N, 'no bridge': withoutBridge, 'no bridge or helper': fewest, electron }
 
-/** How many renames a clean update makes (two per item already installed). */
-function cleanRenames(installed, staged) {
-  const folder = new ModelFolder(installed)
-  assert.equal(runUpdate(folder, staged), UPDATE_EXIT_CODES.installed)
-  return folder.attempts
+const sameItems = (a, b) => {
+  const keys = Object.keys(a).sort()
+  return (
+    JSON.stringify(keys) === JSON.stringify(Object.keys(b).sort()) &&
+    keys.every((key) => a[key] === b[key])
+  )
 }
 
-test('the swap functions use only what the model runs, and swap every item', () => {
-  for (const name of ['VideorcRecoverInterruptedUpdate', 'VideorcSwapIn', 'VideorcRollBack']) {
+/** How many changes and renames a clean update makes. */
+function cleanRun(installed, staged) {
+  const folder = new ModelFolder(installed)
+  assert.equal(runUpdate(folder, staged), UPDATE_EXIT_CODES.installed)
+  return { changes: folder.changes, renames: folder.renameAttempts }
+}
+
+test('the swap functions use only what the model runs, and mark each item before placing it', () => {
+  for (const name of [
+    'VideorcSwapIn',
+    'VideorcRestorePrevious',
+    'VideorcRecoverInterruptedUpdate',
+    'VideorcClearWork'
+  ]) {
     assert.ok(FUNCTIONS[name], name)
   }
+  const swap = FUNCTIONS.VideorcSwapIn
   for (const name of UPDATE_SWAP_ITEMS) {
-    assert.ok(
-      FUNCTIONS.VideorcSwapIn.includes(`Rename "${NEW}\\${name}" "${INSTDIR}\\${name}"`),
-      name
-    )
+    const placing = swap.indexOf(`CreateDirectory "${PLACING}\\${name}"`)
+    assert.ok(swap.indexOf(`Rename "${INSTDIR}\\${name}" "${PREVIOUS}\\${name}"`) < placing, name)
+    assert.ok(placing < swap.indexOf(`Rename "${NEW}\\${name}" "${INSTDIR}\\${name}"`), name)
   }
+  assert.ok(
+    swap.indexOf(`CreateDirectory "${SWAPPED}"`) >
+      swap.indexOf(`Rename "${NEW}\\${UNINSTALLER_EXE}" "${INSTDIR}\\${UNINSTALLER_EXE}"`),
+    'the swapped mark comes after the last item'
+  )
   // Videorc.exe first, the uninstaller last (the folder check needs one of them).
   assert.equal(UPDATE_SWAP_ITEMS[0], EXECUTABLE)
   assert.equal(UPDATE_SWAP_ITEMS.at(-1), UNINSTALLER_EXE)
 })
 
-test('N updates to N+1: every item swapped, the work folder gone', () => {
-  const folder = new ModelFolder(N)
-  assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.installed)
-  assert.deepEqual(folder.installed(), NEXT)
-  assert.equal(folder.exists(WORK), false)
-  assert.equal(folder.attempts, UPDATE_SWAP_ITEMS.length * 2 + 1)
-})
-
-test('an Electron install (no backend, bridge or helper beside the app) updates to N+1', () => {
-  const electron = {
-    [EXECUTABLE]: 'electron',
-    resources: 'electron',
-    [UNINSTALLER_EXE]: 'electron'
+test('N updates to N+1 from every kind of install: every item swapped, the work folder gone', () => {
+  for (const [kind, start] of Object.entries(STARTS)) {
+    const folder = new ModelFolder(start)
+    assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.installed, kind)
+    assert.deepEqual(folder.installed(), NEXT, kind)
+    assert.equal(folder.exists(WORK), false, kind)
   }
-  const folder = new ModelFolder(electron)
-  assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.installed)
-  assert.deepEqual(folder.installed(), NEXT)
 })
 
 test('a failed write while staging leaves N exactly as it was, with no rename made', () => {
   const folder = new ModelFolder(N)
   assert.equal(runUpdate(folder, NEXT, { stagingFails: true }), UPDATE_EXIT_CODES.stagingFailed)
   assert.deepEqual(folder.installed(), N)
-  assert.equal(folder.attempts, 0)
+  assert.equal(folder.renameAttempts, 0)
   assert.equal(folder.exists(WORK), false)
 })
 
-test('a rename failing at any step of the swap puts N back, item for item', () => {
-  const swapRenames = UPDATE_SWAP_ITEMS.length * 2
-  for (let step = 1; step <= swapRenames; step += 1) {
-    const folder = new ModelFolder(N, { failRename: [step] })
-    assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.restored, `step ${step}`)
-    assert.deepEqual(folder.installed(), N, `step ${step}`)
-    assert.equal(folder.exists(WORK), false, `step ${step}`)
+test('any rename of the swap failing puts N back, item for item, from every kind of install', () => {
+  for (const [kind, start] of Object.entries(STARTS)) {
+    // The swap's renames come before the section's own rename of previous\.
+    const swapRenames = cleanRun(start, NEXT).renames - 1
+    for (let step = 1; step <= swapRenames; step += 1) {
+      const folder = new ModelFolder(start, { failRename: [step] })
+      assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.restored, `${kind} step ${step}`)
+      assert.ok(sameItems(folder.installed(), start), `${kind} step ${step}`)
+      assert.equal(folder.exists(WORK), false, `${kind} step ${step}`)
+    }
+  }
+})
+
+test('a mark that cannot be made (placing or swapped) puts N back too', () => {
+  const marks = [PLACING, ...UPDATE_SWAP_ITEMS.map((name) => `${PLACING}\\${name}`), SWAPPED]
+  for (const mark of marks) {
+    const folder = new ModelFolder(N, { failCreate: [mark] })
+    assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.restored, mark)
+    assert.deepEqual(folder.installed(), N, mark)
   }
 })
 
@@ -303,83 +401,141 @@ test('any one installed item held open (a locked file) leaves N runnable', () =>
   }
 })
 
-test('items N+1 adds are taken out again when the swap fails after placing them', () => {
-  const withoutBridge = { ...N }
-  delete withoutBridge[BRIDGE]
-  const swapRenames = cleanRenames(withoutBridge, NEXT) - 1
-  for (let step = 1; step <= swapRenames; step += 1) {
-    const folder = new ModelFolder(withoutBridge, { failRename: [step] })
-    assert.equal(runUpdate(folder, NEXT), UPDATE_EXIT_CODES.restored, `step ${step}`)
-    assert.deepEqual(folder.installed(), withoutBridge, `step ${step}`)
-  }
-})
-
 test('when putting an item back fails too, the next run restores N first, then installs N+1', () => {
-  const swapRenames = UPDATE_SWAP_ITEMS.length * 2
-  for (let step = 1; step <= swapRenames; step += 1) {
-    // Fail the swap at `step`, then the first rename of the rollback.
-    const broken = new ModelFolder(N, { failRename: [step, step + 1] })
-    const code = runUpdate(broken, NEXT)
-    if (code === UPDATE_EXIT_CODES.restored) continue // the rollback had nothing to undo at that rename
-    assert.equal(code, UPDATE_EXIT_CODES.restoreIncomplete, `step ${step}`)
-    assert.ok(broken.exists(PREVIOUS), `step ${step}: previous\\ stays for the next run`)
-    const folderOk = broken.installed()
-    assert.ok(EXECUTABLE in folderOk || UNINSTALLER_EXE in folderOk, `step ${step}`)
+  for (const [kind, start] of Object.entries(STARTS)) {
+    const swapRenames = cleanRun(start, NEXT).renames - 1
+    for (let step = 1; step <= swapRenames; step += 1) {
+      // Fail the swap at `step`, then the restore's first rename.
+      const broken = new ModelFolder(start, { failRename: [step, step + 1] })
+      const code = runUpdate(broken, NEXT)
+      if (code === UPDATE_EXIT_CODES.restored) continue // the restore had nothing to rename first
+      assert.equal(code, UPDATE_EXIT_CODES.restoreIncomplete, `${kind} step ${step}`)
+      assert.ok(broken.exists(PREVIOUS), `${kind} step ${step}: previous\\ stays for the next run`)
 
-    // A next run that cannot stage still puts N back.
-    const restoreOnly = cloneFolder(broken)
-    assert.equal(
-      runUpdate(restoreOnly, NEXT, { stagingFails: true }),
-      UPDATE_EXIT_CODES.stagingFailed
-    )
-    assert.deepEqual(restoreOnly.installed(), N, `step ${step}: restore only`)
+      const restoreOnly = broken.clone()
+      assert.equal(
+        runUpdate(restoreOnly, NEXT, { stagingFails: true }),
+        UPDATE_EXIT_CODES.stagingFailed,
+        `${kind} step ${step}`
+      )
+      assert.ok(sameItems(restoreOnly.installed(), start), `${kind} step ${step}: restore only`)
 
-    // A clean next run installs N+1.
-    const retry = cloneFolder(broken)
-    assert.equal(runUpdate(retry, NEXT), UPDATE_EXIT_CODES.installed, `step ${step}`)
-    assert.deepEqual(retry.installed(), NEXT, `step ${step}: retry`)
+      const retry = broken.clone()
+      assert.equal(runUpdate(retry, NEXT), UPDATE_EXIT_CODES.installed, `${kind} step ${step}`)
+      assert.deepEqual(retry.installed(), NEXT, `${kind} step ${step}: retry`)
+    }
   }
 })
 
-const sameItems = (a, b) => {
-  const keys = Object.keys(a).sort()
-  return (
-    JSON.stringify(keys) === JSON.stringify(Object.keys(b).sort()) &&
-    keys.every((key) => a[key] === b[key])
-  )
-}
+test('cut off after any change (power loss), setup run again leaves exactly N or exactly N+1', () => {
+  for (const [kind, start] of Object.entries(STARTS)) {
+    const total = cleanRun(start, NEXT).changes
+    for (let cut = 1; cut <= total; cut += 1) {
+      const folder = new ModelFolder(start, { crashAfter: cut })
+      assert.throws(() => runUpdate(folder, NEXT), Crash, `${kind} cut ${cut}`)
+      const left = folder.installed()
+      // The folder check (ValidateInstallDirCandidate) still accepts it.
+      assert.ok(
+        EXECUTABLE in left || UNINSTALLER_EXE in left,
+        `${kind} cut ${cut}: ${JSON.stringify(left)}`
+      )
 
-function cloneFolder(folder) {
-  const copy = new ModelFolder({})
-  copy.items = new Map(folder.items)
-  copy.dirs = new Set(folder.dirs)
-  return copy
-}
+      // Setup that can only restore: exactly N (items only N+1 has taken
+      // out again) or, once the swapped mark is down, exactly N+1.
+      const restoreOnly = folder.clone()
+      assert.equal(
+        runUpdate(restoreOnly, NEXT, { stagingFails: true }),
+        UPDATE_EXIT_CODES.stagingFailed,
+        `${kind} cut ${cut}`
+      )
+      const after = restoreOnly.installed()
+      assert.ok(
+        sameItems(after, start) || sameItems(after, NEXT),
+        `${kind} cut ${cut}: ${JSON.stringify(after)}`
+      )
 
-test('cut off after any rename (power loss), the folder is never a mix once setup runs again', () => {
-  const total = cleanRenames(N, NEXT)
-  for (let cut = 1; cut <= total; cut += 1) {
-    const folder = new ModelFolder(N, { crashAfterRenames: cut })
-    assert.throws(() => runUpdate(folder, NEXT), Crash, `cut ${cut}`)
-    const left = folder.installed()
-    // The folder check (ValidateInstallDirCandidate) still accepts it.
-    assert.ok(EXECUTABLE in left || UNINSTALLER_EXE in left, `cut ${cut}: ${JSON.stringify(left)}`)
-
-    // Setup that can only restore leaves exactly N or exactly N+1.
-    const restoreOnly = cloneFolder(folder)
-    assert.equal(
-      runUpdate(restoreOnly, NEXT, { stagingFails: true }),
-      UPDATE_EXIT_CODES.stagingFailed
-    )
-    const after = restoreOnly.installed()
-    assert.ok(sameItems(after, N) || sameItems(after, NEXT), `cut ${cut}: ${JSON.stringify(after)}`)
-
-    // Setup run again installs N+1.
-    const retry = cloneFolder(folder)
-    assert.equal(runUpdate(retry, NEXT), UPDATE_EXIT_CODES.installed, `cut ${cut}`)
-    assert.deepEqual(retry.installed(), NEXT, `cut ${cut}`)
-    assert.equal(retry.exists(WORK), false, `cut ${cut}`)
+      // Setup run again installs N+1.
+      const retry = folder.clone()
+      assert.equal(runUpdate(retry, NEXT), UPDATE_EXIT_CODES.installed, `${kind} cut ${cut}`)
+      assert.deepEqual(retry.installed(), NEXT, `${kind} cut ${cut}`)
+      assert.equal(retry.exists(WORK), false, `${kind} cut ${cut}`)
+    }
   }
+})
+
+test('a run that puts things back, cut off in turn, is finished by the run after it', () => {
+  for (const [kind, start] of Object.entries(STARTS)) {
+    const total = cleanRun(start, NEXT).changes
+    for (let cut = 1; cut <= total; cut += 1) {
+      const first = new ModelFolder(start, { crashAfter: cut })
+      assert.throws(() => runUpdate(first, NEXT), Crash)
+      // The second run, restoring only, cut off after each of its own changes.
+      for (let second = 1; ; second += 1) {
+        const folder = first.clone({ crashAfter: second })
+        try {
+          runUpdate(folder, NEXT, { stagingFails: true })
+          break // it finished before this cut
+        } catch (error) {
+          if (!(error instanceof Crash)) throw error
+        }
+        const label = `${kind} cut ${cut}, then ${second}`
+        const third = folder.clone()
+        runUpdate(third, NEXT, { stagingFails: true })
+        const after = third.installed()
+        assert.ok(
+          sameItems(after, start) || sameItems(after, NEXT),
+          `${label}: ${JSON.stringify(after)}`
+        )
+        const retry = folder.clone()
+        assert.equal(runUpdate(retry, NEXT), UPDATE_EXIT_CODES.installed, label)
+        assert.deepEqual(retry.installed(), NEXT, label)
+      }
+    }
+  }
+})
+
+test('leftovers of a finished swap (an old Videorc.exe, part of resources) never go back over N+1', () => {
+  // A finished swap whose previous\ could not be cleared: a held old Videorc.exe.
+  const heldOld = `${PREVIOUS}\\${EXECUTABLE}`
+  const first = new ModelFolder(N, { locked: [heldOld] })
+  assert.equal(runUpdate(first, NEXT), UPDATE_EXIT_CODES.installed)
+  assert.deepEqual(first.installed(), NEXT)
+  assert.ok(first.exists(heldOld), 'the held leftover stays')
+  assert.ok(first.exists(SWAPPED), 'and so does the swapped mark, while previous\\ is there')
+
+  // The next update while it is still held: N+1 untouched, nothing staged.
+  const stillHeld = first.clone({ locked: [heldOld] })
+  assert.equal(runUpdate(stillHeld, AFTER_NEXT), UPDATE_EXIT_CODES.stagingFailed)
+  assert.deepEqual(stillHeld.installed(), NEXT)
+  assert.ok(stillHeld.exists(SWAPPED))
+
+  // Released: the leftovers go and N+2 installs.
+  const released = first.clone()
+  assert.equal(runUpdate(released, AFTER_NEXT), UPDATE_EXIT_CODES.installed)
+  assert.deepEqual(released.installed(), AFTER_NEXT)
+  assert.equal(released.exists(WORK), false)
+
+  // The same leftovers written out: an old Videorc.exe and a partial
+  // resources folder in previous\, with the swapped mark.
+  const leftovers = new ModelFolder(NEXT)
+  for (const dir of [WORK, PREVIOUS, SWAPPED]) leftovers.dirs.add(dir)
+  leftovers.items.set(`${PREVIOUS}\\${EXECUTABLE}`, 'N')
+  leftovers.items.set(`${PREVIOUS}\\resources`, 'N (partial)')
+  const restoreOnly = leftovers.clone()
+  assert.equal(
+    runUpdate(restoreOnly, AFTER_NEXT, { stagingFails: true }),
+    UPDATE_EXIT_CODES.stagingFailed
+  )
+  assert.deepEqual(restoreOnly.installed(), NEXT)
+  const update = leftovers.clone()
+  assert.equal(runUpdate(update, AFTER_NEXT), UPDATE_EXIT_CODES.installed)
+  assert.deepEqual(update.installed(), AFTER_NEXT)
+
+  // Clearing the work folder never drops the mark while previous\ stands.
+  const held = leftovers.clone({ locked: [`${PREVIOUS}\\resources`] })
+  runNsisFunction(FUNCTIONS, 'VideorcClearWork', held, { vars: {}, errors: false })
+  assert.ok(held.exists(`${PREVIOUS}\\resources`))
+  assert.ok(held.exists(SWAPPED))
 })
 
 test('a half-swapped install reads as N (resources and version.txt go after the binaries)', () => {

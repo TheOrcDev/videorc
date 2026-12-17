@@ -15,8 +15,10 @@ import {
   SMOKE_IMPOSTOR,
   SMOKE_PUBLISHER,
   SMOKE_VERSIONS,
-  TRUST_SCRIPT,
+  MAKE_CERT_SCRIPT,
+  TRUST_CERT_SCRIPT,
   UNTRUST_SCRIPT,
+  debugBuildRefusal,
   describePlan,
   feedPlan,
   installerName,
@@ -24,6 +26,7 @@ import {
   judgeScenario,
   parseSmokeArgs,
   smokeRefusal,
+  trustCertificates,
   updaterVerdict
 } from './gpui-windows-updater-smoke.mjs'
 
@@ -250,7 +253,8 @@ test('judging: each scenario passes on what it expects and fails on the B7 regre
 
 test('PowerShell gets every path and name through the environment, and the trust is undone', () => {
   for (const script of [
-    TRUST_SCRIPT,
+    MAKE_CERT_SCRIPT,
+    TRUST_CERT_SCRIPT,
     UNTRUST_SCRIPT,
     SIGN_SCRIPT,
     LOCK_SCRIPT,
@@ -259,20 +263,98 @@ test('PowerShell gets every path and name through the environment, and the trust
     assert.equal(script.includes(SMOKE_PUBLISHER), false)
     assert.equal(script.includes('C:\\'), false)
   }
-  assert.ok(TRUST_SCRIPT.includes('$env:VIDEORC_SMOKE_PUBLISHER'))
-  assert.ok(TRUST_SCRIPT.includes('-Type CodeSigningCert'))
+  assert.ok(MAKE_CERT_SCRIPT.includes('$env:VIDEORC_SMOKE_CERT_NAME'))
+  assert.ok(MAKE_CERT_SCRIPT.includes('-Type CodeSigningCert'))
+  assert.ok(MAKE_CERT_SCRIPT.includes('Cert:\\CurrentUser\\My'))
+  assert.equal(
+    MAKE_CERT_SCRIPT.includes('LocalMachine'),
+    false,
+    'making a certificate trusts nothing'
+  )
+  assert.ok(TRUST_CERT_SCRIPT.includes('$env:VIDEORC_SMOKE_THUMBPRINT'))
   for (const store of [
     'Cert:\\CurrentUser\\My',
     'Cert:\\LocalMachine\\Root',
     'Cert:\\LocalMachine\\TrustedPublisher'
   ]) {
-    assert.ok(TRUST_SCRIPT.includes(store), store)
+    assert.ok(MAKE_CERT_SCRIPT.includes(store) || TRUST_CERT_SCRIPT.includes(store), store)
     assert.ok(UNTRUST_SCRIPT.includes(store), store)
   }
   assert.ok(SIGN_SCRIPT.includes("$sig.Status -ne 'Valid'"))
   // Read share only: a rename (which needs delete access) of the held file fails.
   assert.ok(LOCK_SCRIPT.includes("'Open', 'Read', 'Read'"))
   assert.ok(DISPLAY_VERSION_SCRIPT.includes(ELECTRON_UNINSTALL_GUID))
+})
+
+test('every certificate made is known before any trust can fail, so cleanup removes it', () => {
+  const names = [SMOKE_PUBLISHER, SMOKE_IMPOSTOR]
+  const made = {}
+  let count = 0
+  const make = () => `THUMB${(count += 1)}`
+  // The second certificate's trust fails: both are still recorded.
+  assert.throws(
+    () =>
+      trustCertificates(
+        names,
+        {
+          make,
+          trust: (thumbprint) => {
+            if (thumbprint === 'THUMB2') throw new Error('Import-Certificate failed')
+          }
+        },
+        made
+      ),
+    /Import-Certificate failed/
+  )
+  assert.deepEqual(made, { [SMOKE_PUBLISHER]: 'THUMB1', [SMOKE_IMPOSTOR]: 'THUMB2' })
+  // Making the second fails: the first is still recorded.
+  const partial = {}
+  assert.throws(
+    () =>
+      trustCertificates(
+        names,
+        {
+          make: (name) => {
+            if (name === SMOKE_IMPOSTOR) throw new Error('New-SelfSignedCertificate failed')
+            return 'THUMB1'
+          },
+          trust: () => {}
+        },
+        partial
+      ),
+    /New-SelfSignedCertificate failed/
+  )
+  assert.deepEqual(partial, { [SMOKE_PUBLISHER]: 'THUMB1' })
+  // The runner hands cleanup the same object it fills.
+  const runner = read('scripts/smoke-gpui-updater-windows.mjs')
+  assert.ok(runner.includes('const thumbprints = {}'))
+  assert.ok(runner.includes('Object.keys(thumbprints).length > 0'))
+  assert.match(
+    runner,
+    /trustCertificates\(\s*\[SMOKE_PUBLISHER, SMOKE_IMPOSTOR\][\s\S]*?thumbprints\s*\)/
+  )
+})
+
+test('only a build with debug assertions (a console-subsystem Videorc.exe) is run', () => {
+  // main.rs: the GUI subsystem only without debug assertions.
+  assert.ok(
+    read('apps/videorc/src/main.rs').includes(
+      '#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]'
+    )
+  )
+  assert.equal(debugBuildRefusal({ subsystemName: 'WINDOWS_CUI' }, 'Videorc.exe'), null)
+  assert.match(
+    debugBuildRefusal({ subsystemName: 'WINDOWS_GUI' }, 'Videorc.exe'),
+    /WINDOWS_GUI build: the smoke needs a build with debug assertions/
+  )
+  assert.match(debugBuildRefusal(null, 'Videorc.exe'), /not a Windows program/)
+  const runner = read('scripts/smoke-gpui-updater-windows.mjs')
+  // Before building, and on the installed copy before the first app run.
+  const build = runner.indexOf('function buildInstallers()')
+  assert.ok(runner.indexOf('requireDebugBuild(', build) > build)
+  const installed = runner.indexOf('requireDebugBuild(path.join(install, EXECUTABLE))')
+  assert.ok(installed > 0)
+  assert.ok(installed < runner.indexOf('feed = await startFakeUpdateFeed()'))
 })
 
 test('the plan names every step and never the default install folder', () => {
@@ -284,6 +366,7 @@ test('the plan names every step and never the default install folder', () => {
   assert.ok(text.includes('/S /D='))
   assert.equal(text.includes(DEFAULT_INSTALL_DIR), false)
   assert.ok(text.includes('removed at the end'))
+  assert.ok(text.includes('console-subsystem build'))
   const feeds = feedPlan('C:\\out')
   assert.equal(feeds.signed.signer, SMOKE_PUBLISHER)
   assert.equal(feeds.unsigned.signer, null)
