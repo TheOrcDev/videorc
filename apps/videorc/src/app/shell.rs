@@ -96,6 +96,27 @@ impl StatusLine {
     }
 }
 
+/// How long the placeholder holds blank before it says Videorc is starting.
+const STARTING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartingHint {
+    Unscheduled,
+    Waiting,
+    Shown,
+}
+
+/// The placeholder's line: the backend's own words when it is restarting or
+/// failed, and a plain "Starting Videorc…" while it starts or connects.
+fn starting_copy(status: &StatusLine) -> String {
+    let restarting = status.text.to_lowercase().contains("restart");
+    match status.tone {
+        Tone::Failed | Tone::Stopped => status.text.clone(),
+        Tone::Busy if restarting => status.text.clone(),
+        Tone::Busy | Tone::Ready => "Starting Videorc…".to_string(),
+    }
+}
+
 /// The client's connection, in words.
 pub fn connection_text(state: &ConnectionState) -> String {
     match state {
@@ -366,6 +387,10 @@ pub struct Shell {
     /// Witness for `first-run-state.workspaceBeforeSetup`: true if the
     /// workspace sidebar/body was ever rendered before setup opened.
     workspace_painted_before_setup: bool,
+    /// The placeholder's "Starting…" line (Win11 VM grind B5): a cold first
+    /// start on Windows held a blank window for about a minute while the
+    /// backend started, so the placeholder says so after a short wait.
+    starting_hint: StartingHint,
     /// When the page last changed (`navigate`), until the frame that draws
     /// the new page takes it ([`page_frame_probe`]).
     page_frame_from: Option<std::time::Instant>,
@@ -871,6 +896,7 @@ impl Shell {
             guests_visible,
             preview_replaced,
             workspace_painted_before_setup: false,
+            starting_hint: StartingHint::Unscheduled,
             page_frame_from: None,
             titled: None,
         };
@@ -3054,6 +3080,53 @@ impl Shell {
             )
     }
 
+    /// The placeholder's quiet "Starting…" line, once the placeholder has
+    /// held for [`STARTING_HINT_AFTER`] (a fast start never shows it).
+    fn starting_line(
+        &mut self,
+        surface: ShellSurface,
+        status: &StatusLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if surface != ShellSurface::Placeholder {
+            return None;
+        }
+        if self.starting_hint == StartingHint::Unscheduled {
+            self.starting_hint = StartingHint::Waiting;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STARTING_HINT_AFTER).await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.starting_hint = StartingHint::Shown;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if self.starting_hint != StartingHint::Shown {
+            return None;
+        }
+        let t = theme::current(window, cx).theme();
+        Some(
+            div()
+                .id("shell-starting")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .text_size(px(13.))
+                .text_color(hsla(t.muted_foreground))
+                .child(videorc_kit::spinner::Spinner::new("shell-starting-spinner").size(16.))
+                .child(videorc_kit::label::static_text_with_id(
+                    "shell-starting-line",
+                    starting_copy(status),
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings
             .update(cx, |settings, cx| settings.toggle_theme(window, cx));
@@ -3090,6 +3163,7 @@ impl Render for Shell {
                 .child(self.errors.clone());
         }
         let first_run_surface = self.first_run.read(cx).shell_surface();
+        let starting = self.starting_line(first_run_surface, &status, window, cx);
         if first_run_surface == ShellSurface::Workspace && !self.first_run.read(cx).opened_ever() {
             self.workspace_painted_before_setup = true;
         }
@@ -3242,6 +3316,7 @@ impl Render for Shell {
             .when(first_run_surface == ShellSurface::Setup, |shell| {
                 shell.child(self.first_run.clone())
             })
+            .children(starting)
             // The toasts stay with assistive technology while a dialog leaves
             // the rest of the window out (W193): one answering a press inside
             // the dialog is still announced. The layer covers the root, so
@@ -3438,9 +3513,40 @@ fn docked_preview_shown(
 #[cfg(test)]
 mod tests {
     use super::{
-        PageId, SessionTone, SessionWords, ShellSurface, docked_preview_shown,
-        until_next_clock_tick,
+        PageId, SessionTone, SessionWords, ShellSurface, StatusLine, docked_preview_shown,
+        starting_copy, until_next_clock_tick,
     };
+    use videorc_app_core::BackendState;
+    use videorc_app_core::supervisor::ExitSummary;
+
+    #[test]
+    fn the_placeholder_says_videorc_is_starting_and_names_a_restart_or_failure() {
+        let starting = StatusLine::of(&BackendState::Starting {
+            generation: 1,
+            attempt: None,
+        });
+        assert_eq!(starting_copy(&starting), "Starting Videorc…");
+        let restarting = StatusLine::of(&BackendState::Starting {
+            generation: 2,
+            attempt: Some(1),
+        });
+        assert_eq!(starting_copy(&restarting), restarting.text);
+        let waiting = StatusLine::of(&BackendState::Restarting {
+            generation: 1,
+            attempt: 1,
+            delay: Duration::from_secs(1),
+            exit: ExitSummary {
+                code: Some(1),
+                signal: None,
+            },
+        });
+        assert_eq!(starting_copy(&waiting), waiting.text);
+        let failed = StatusLine::of(&BackendState::Failed {
+            generation: 1,
+            reason: "Videorc couldn't start its engine.".into(),
+        });
+        assert_eq!(starting_copy(&failed), "Videorc couldn't start its engine.");
+    }
     use chrono::TimeZone;
     use std::time::Duration;
 

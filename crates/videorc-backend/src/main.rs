@@ -34,6 +34,7 @@ mod background_effects;
 mod banner_prepare;
 mod banner_timers;
 mod banners;
+mod boot_clock;
 mod buddy_act;
 mod buddy_animator;
 mod buddy_motion;
@@ -640,6 +641,7 @@ fn publish_backend_process_ownership() -> Result<()> {
 }
 
 async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Result<()> {
+    let mut boot = boot_clock::BootClock::start();
     // One JSON line on stderr per panic so the supervisor's crash record
     // (backend-crashes.json) names the cause; see panic_hook.rs.
     panic_hook::install();
@@ -686,6 +688,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // FFmpeg 9.1 refuses `-thread_queue_size` on inputs: ask the FFmpeg this
     // backend runs, once, before the first input is built (it waits for it).
     ffmpeg_input_queue::probe_in_background(default_ffmpeg_path());
+    boot.mark("process setup");
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -699,7 +702,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         .map(|addr| addr.port());
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
+    boot.mark("listeners");
     let database = Database::open_default()?;
+    boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
     // start, so a saved id that drifted still opens its microphone.
@@ -804,7 +809,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         ),
         Err(error) => tracing::warn!("Could not reconcile chat moderation operations: {error:#}"),
     }
+    boot.mark("launch recovery");
     let mut state = AppState::new(token.clone(), port, events, database);
+    boot.mark("app state");
     state.oauth_callback_port = oauth_callback_port;
     tokio::spawn(device_watch::run(device_changes, state.clone()));
     // Plan 181: a crash leaves replay rings behind; nothing can reuse them.
@@ -813,6 +820,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     if let Err(error) = compositor::install_banner_set(&state).await {
         tracing::warn!("Could not install the stored banners into the compositor: {error:#}");
     }
+    boot.mark("banners");
     // Plan 186 S10: "Hide after" and "Show every" for the whole process.
     tokio::spawn(banner_timers::run_banner_timers(state.clone()));
     // Plan 232: which HTML overlays main renders, and where each stands.
@@ -823,6 +831,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     room_host::start(state.clone());
     // Plan 214 D4: Videorc Camera comes back on when it was on.
     virtual_camera_service::start_from_settings(&state).await;
+    boot.mark("Videorc Camera");
     // Plan 255: the SRT input setting, and its changes on the event stream.
     {
         let events = state.clone();
@@ -838,6 +847,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // Plan 260 S1.5b: the stored scheduled thumbnails are previewable again
     // before the first client connects (main's old rehydrate pass).
     register_stored_scheduled_thumbnails(&state).await;
+    boot.mark("scheduled thumbnails");
     let app = Router::new()
         .route("/health", get(health_handler))
         // Plan 260 S1.5a: cached chat avatars, emotes and GIFs, behind this
@@ -921,6 +931,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // or renderer event. Ordinary backend.ready events use BackendConnection
     // below and therefore contain only the renderer-scoped credential.
     let ready = backend_bootstrap(&state);
+    boot.mark("routes");
+    tracing::info!("{}", boot.summary());
     println!("READY {}", serde_json::to_string(&ready)?);
     std::io::stdout().flush()?;
     // S4.M1: where a relaunched app finds this backend if its app dies with
