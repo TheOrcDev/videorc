@@ -1692,7 +1692,7 @@ have a Windows dictionary (at most three; a word right in any of them isn't flag
 
 | | Lines | macOS | Windows | Linux |
 | --- | ---: | ---: | ---: | ---: |
-| Controls (P lines) | 1,534 | 1,487 | 1,428 | 1,417 |
+| Controls (P lines) | 1,534 | 1,479 | 1,420 | 1,409 |
 | Windows-only lines (W lines) | 14 | | 14 | |
 
 Not counted as lines: the backend's own behaviour (recording, streaming,
@@ -2821,7 +2821,7 @@ until the runtime, visual and accessibility checks above can run.
 | P804 | "Loading chat commands…" | Loading state | `renderer/components/streaming/chat-commands-section.tsx:131` | [x] | [x] | [x] |
 | P805 | "Add command…" | Opens add dialog; disabled at max/offline | `renderer/components/streaming/chat-commands-section.tsx:143` | [x] | [x] | [x] |
 | P806 | Dialog "Delete !{name}?" ("Delete command") | Confirms deletion | `renderer/components/streaming/chat-commands-section.tsx:157` | [x] | [x] | [x] |
-| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [x] | [x] |
+| P807 | Reveal from Stream Manager "Chat commands…" | Scrolls/focuses this section *(GPUI: from the composer's "!" list, Edit chat commands…, since the footer's Chat commands… left by the owner's fix list, 17 Dec 2026)* | `renderer/components/streaming/chat-commands-section.tsx:62` | [x] | [x] | [x] |
 
 ### Chat command dialog (chat-command-dialog.tsx)
 
@@ -3128,20 +3128,20 @@ until the runtime, visual and accessibility checks above can run.
 | --- | --- | --- | --- | :-: | :-: | :-: |
 | P1007 | Per-platform chat state (icon, dot, words, hover card) | Chat read/send capability and problems | `renderer/components/stream-manager/stream-manager-status-bar.tsx:457` | [x] | [x] | [x] |
 | P1008 | "Hidden from your stream" footer | Window excluded from capture *(macOS/Windows only (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:517` | [x] | [x] | n/a |
-| P1009 | Hints "Search" ⌘F, "Write" ⌘L, "Sidekick" ⌘J | Clickable shortcut hints | `renderer/components/stream-manager/stream-manager-status-bar.tsx:548` | [x] | [x] | [x] |
+| P1009 | Hints "Search" ⌘F, "Sidekick" ⌘J *(GPUI: "Write" ⌘L left the footer by the owner's fix list, 17 Dec 2026; the key still focuses the composer)* | Clickable shortcut hints | `renderer/components/stream-manager/stream-manager-status-bar.tsx:548` | [x] | [x] | [x] |
 | P1010 | "Hide screen" / "Show screen" | Frosts screen on recording and streams | `renderer/components/stream-manager/stream-manager-status-bar.tsx:561` | [x] | [x] | [x] |
 | P1011 | "Keep on top" pin | Always-on-top window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:575` | [x] | [x] | [x] |
 | P1012 | "Hide from stream" toggle | Keeps window out of capture *(macOS capture filter; Windows content protection; Linux disabled with reason (apps/desktop/src/main/window-capture-protection.ts:57))* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:583` | [x] | [x] | [x] |
 | P1013 | "Highlight position" menu (Top/Bottom left/right) | Highlight card corner | `renderer/components/stream-manager/stream-manager-status-bar.tsx:601` | [x] | [x] | [x] |
-| P1014 | "Clip 30 s" / "1 min" | Save last seconds as clip | `renderer/components/stream-manager/stream-manager-status-bar.tsx:617` | [x] | [x] | [x] |
-| P1015 | "Banners" menu (banner checks, "Hide all banners", "Import banners in Images") | Show/hide banners | `renderer/components/stream-manager/stream-manager-status-bar.tsx:633` | [x] | [x] | [x] |
-| P1016 | "Sounds" | Opens Sounds popover | `renderer/components/stream-manager/stream-manager-status-bar.tsx:651` | [x] | [x] | [x] |
-| P1017 | "Clear" | Asks to clear the view | `renderer/components/stream-manager/stream-manager-status-bar.tsx:663` | [x] | [x] | [x] |
-| P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | [x] | [x] | [x] |
-| P1019 | "Open {Preview}" | Opens preview window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | [x] | [x] | [x] |
-| P1020 | Notification bell | Opens notification list | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | [x] | [x] | [x] |
-| P1021 | ⋯ "More Stream Manager actions" (Narrow): hints, Hide screen, Highlight position, Keep on top, Hide from stream, Clips, Banners, "Sounds…", "Chat commands…", Open Preview, "Notifications (n)", "Show or hide stats", "Clear view" | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [x] | [x] | [x] |
-| P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | [x] | [x] | [x] |
+| P1014 | "Clip 30 s" / "1 min" | Save last seconds as clip *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:617` | n/a | n/a | n/a |
+| P1015 | "Banners" menu (banner checks, "Hide all banners", "Import banners in Images") | Show/hide banners *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:633` | n/a | n/a | n/a |
+| P1016 | "Sounds" | Opens Sounds popover *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:651` | n/a | n/a | n/a |
+| P1017 | "Clear" | Asks to clear the view *(GPUI: removed with the footer's Clear, owner's fix list, 17 Dec 2026; no other home)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:663` | n/a | n/a | n/a |
+| P1018 | "Commands" ("Chat commands…") | Opens Destinations chat commands (≥800 px) *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:674` | n/a | n/a | n/a |
+| P1019 | "Open {Preview}" | Opens preview window *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:684` | n/a | n/a | n/a |
+| P1020 | Notification bell | Opens notification list *(GPUI: left the Stream Manager footer by the owner's fix list, 17 Dec 2026; it lives in the Studio)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:691` | n/a | n/a | n/a |
+| P1021 | ⋯ "More Stream Manager actions" (Narrow): "Search chat", "Sidekick", Hide screen, Highlight position, Keep on top, Hide from stream, "Show or hide stats" *(GPUI: the rest left with the footer's, owner's fix list, 17 Dec 2026)* | Folded controls <640 px | `renderer/components/stream-manager/stream-manager-status-bar.tsx:693` | [x] | [x] | [x] |
+| P1022 | Dialog "Clear the view?" ("Clear view") | Empties chat/Activity for this window *(GPUI: removed with the footer's Clear, owner's fix list, 17 Dec 2026; no other home)* | `renderer/components/stream-manager/stream-manager-status-bar.tsx:921` | n/a | n/a | n/a |
 
 ### Stream Manager — Sounds popover (sounds-popover.tsx)
 

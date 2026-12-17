@@ -810,19 +810,22 @@ made it chat first: one thin stats bar and fewer words.
   - Left: each platform's chat state, its icon and a status dot, and a word
     only when something needs the streamer ("read-only", "reconnect to
     send"). The details open on hover and on focus.
-  - Right, every action labelled: the window's hints ⌘F Search, ⌘L Write and
-    ⌘J Sidekick (clickable; below 1,040 px the key alone, the word kept for
-    screen readers), then Keep on top (`PinWindowButton`), Highlight
-    position (a menu), Mark clip (its icon and the words "Mark clip"),
-    Clear (the word; it asks first, because it cannot be undone) and Open
-    Preview (an icon).
+  - Right, six controls and nothing else (owner fix list, 2026-12-17): the
+    window's hints ⌘F Search and ⌘J Sidekick (clickable; below 1,040 px the
+    key alone, the word kept for screen readers), then Hide screen, Keep on
+    top (`PinWindowButton`), Hide from stream and Highlight position (a
+    menu). Clips, banners, sounds, chat commands, the Preview and the bell
+    live in the Studio; ⌘L still writes in chat. The Electron flavour keeps
+    its older, longer set until it is deleted.
   - Every control and the platforms' icons fit on one line from 640 px up,
-    live (plan 215 C added Hide from stream beside Keep on top): an icon
-    alone is a 22 px chip, and below 800 px Clip keeps its words and drops
-    its icon. A new control pays for its room the same way, never by
-    clipping the last one.
-  - Below 640 px all of them fold into one ⋯ menu, "More Stream Manager
+    live: an icon alone is a 22 px chip. A new control pays for its room,
+    never by clipping the last one.
+  - Below 640 px the six fold into one ⋯ menu, "More Stream Manager
     actions", with the stats bar's show, hide and reset choices.
+  - The chat states' clip leaves each status dot its glow room (no square
+    cut, the last dot included), and every platform mark is its brand
+    colour at full strength: Kick is its green, never the ink meant for its
+    tile.
 - **One thin stats bar** (32 px, `components/stream-manager/stats-bar.tsx`),
   never tiles or cards:
   - The three main slots lead it: by default the ON AIR clock, viewers and
@@ -1224,8 +1227,9 @@ The list behind the bell (plan 250). Everything Videorc notices on its own
 is one entry there, and the rules are code: `lib/notifications/policy.ts`
 (tested as tables) and the registry `lib/notifications/kinds.ts`.
 
-- **The bell** (`NotificationBell`) is the last control of a status bar, in
-  the main window and the Stream Manager: a `StatusBarAction` with
+- **The bell** (`NotificationBell`) is the last control of the main
+  window's status bar (the Stream Manager's left with the owner's fix list,
+  2026-12-17): a `StatusBarAction` with
   `NotificationsIcon` and the unread number. The tone is on the icon only
   (warning amber while a warning is open, the live red while something
   urgent is) and stays while the problem is open, even with nothing unread.

@@ -60,7 +60,7 @@ impl ChatPlatform {
             Self::X | Self::Tiktok => theme.foreground,
             Self::Facebook => fixed::PLATFORM_FACEBOOK,
             Self::Instagram => fixed::PLATFORM_INSTAGRAM,
-            Self::Kick => fixed::PLATFORM_KICK_INK,
+            Self::Kick => fixed::PLATFORM_KICK,
             Self::Custom => theme.muted_foreground,
         }
     }
@@ -68,5 +68,28 @@ impl ChatPlatform {
     /// [`Self::tint`] as an [`Hsla`] for `icon(...)`.
     pub fn tint_hsla(self, theme: &Theme) -> Hsla {
         hsla(self.tint(theme))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{Appearance, contrast_ratio};
+
+    /// Kick's bare mark is Kick's green, as the React twin's
+    /// `text-platform-kick`. Its ink (`PLATFORM_KICK_INK`) is for the K on the
+    /// green tile only; on the dark solid it read as a dimmed mark.
+    #[test]
+    fn the_bare_kick_mark_is_kick_green_and_stands_out_on_dark() {
+        let dark = Appearance::DARK.theme();
+        assert_eq!(ChatPlatform::Kick.tint(dark), fixed::PLATFORM_KICK);
+        assert_eq!(
+            ChatPlatform::Kick.tint(Appearance::LIGHT.theme()),
+            fixed::PLATFORM_KICK
+        );
+        assert!(
+            contrast_ratio(ChatPlatform::Kick.tint(dark), dark.glass_solid) >= 3.0,
+            "Kick's mark reads on the dark solid"
+        );
     }
 }

@@ -10,9 +10,6 @@ use videorc_kit::sound_pad::{SoundPad, SoundPadGrid, SoundPadMode, SoundPadSize}
 /// Most pads in a row (`SoundPadBoard columns={6}`).
 pub const COLUMNS: usize = 6;
 
-/// Most pads in a row in the Stream Manager Sounds popover (`SoundPadBoard columns={4}`).
-pub const POPOVER_COLUMNS: usize = 4;
-
 /// The pad grid: six equal columns, fewer when a pad would be under 5.5rem.
 pub fn grid(
     sounds: &[Sound],
@@ -25,27 +22,6 @@ pub fn grid(
         "sound-pad",
         COLUMNS,
         true,
-        sounds,
-        voices,
-        disabled,
-        entity,
-    )
-}
-
-/// The pad grid for the Stream Manager Sounds popover (`P1024`): four pads per
-/// row, no 1–9 key chips (digits belong to Studio), live playing ring and
-/// progress, and second-press-stops via Studio's `SoundboardSection`.
-pub(crate) fn popover_grid(
-    sounds: &[Sound],
-    voices: &std::collections::BTreeMap<String, SoundVoice>,
-    disabled: bool,
-    entity: gpui::WeakEntity<super::SoundboardSection>,
-) -> AnyElement {
-    grid_with(
-        "stream-manager-sound-pad-board",
-        "stream-manager-sound-pad",
-        POPOVER_COLUMNS,
-        false,
         sounds,
         voices,
         disabled,
