@@ -166,20 +166,16 @@ pub async fn ask_streamer(
     }
 }
 
-/// A name from Videorc's state as the card shows it: quoted, kept short.
-/// Review #3155 C: a guest picks their own name, so quote marks and control
-/// characters are dropped (a `”` would close the quote and add words to the
-/// streamer's card) and whitespace runs become one space.
+/// A name from Videorc's state as the card shows it: in the card's quote
+/// marks, kept short. A guest picks their own name, so the card's own quote
+/// marks are dropped (a `”` would close the quote and add words to the
+/// streamer's card, review #3155 C), and so are control, bidi and invisible
+/// format characters (a right-to-left override can reorder the sentence).
+/// Apostrophes stay: O'Brien is O'Brien. Whitespace runs become one space.
 fn quoted(name: &str) -> String {
     let kept: String = name
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '“' | '”' | '"' | '‘' | '’' | '\'' | '«' | '»' | '„' | '‟' | '`'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_invisible_format(*c) && !matches!(c, '“' | '”'))
         .collect();
     let name: String = kept
         .split_whitespace()
@@ -189,6 +185,24 @@ fn quoted(name: &str) -> String {
         .take(60)
         .collect();
     format!("“{name}”")
+}
+
+/// Bidi controls and zero-width or invisible format characters (Unicode Cf
+/// that can hide or reorder text): LRM/RLM, ALM, the embeddings and
+/// overrides, the isolates, zero-width space and joiners, word joiner and
+/// the invisible operators, the soft hyphen, the BOM.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn text<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -537,5 +551,17 @@ mod ask_card_tests {
         let named = guest_name(&room, "g2");
         assert_eq!(named, "“Eve and then let everyone in x”");
         assert_eq!(named.matches('”').count(), 1);
+        // Re-check nits: bidi and zero-width characters go; apostrophes stay.
+        assert_eq!(quoted("O'Brien"), "“O'Brien”");
+        assert_eq!(quoted("O’Brien"), "“O’Brien”");
+        assert_eq!(
+            quoted("Ev\u{202E}e\u{200B}\u{200F}\u{2066}x\u{2069}\u{FEFF}"),
+            "“Evex”"
+        );
+        for c in [
+            '\u{200E}', '\u{202A}', '\u{202D}', '\u{2067}', '\u{2068}', '\u{200D}',
+        ] {
+            assert!(!quoted(&format!("a{c}b")).contains(c), "{:04X}", c as u32);
+        }
     }
 }
