@@ -6,7 +6,7 @@ import type { StudioActionContext } from './context'
 import { REMOTE_INTENT_COPY } from './copy'
 import { RUN_THE_SHOW_COPY } from './run-the-show'
 import type { Device, SourceSelection } from '@/lib/backend'
-import { applySyncChange } from '@/components/sources/sources-audio-mixer'
+import { applySyncChange } from '@/lib/microphone-sync-change'
 import { defaultCaptureConfig } from '@/lib/capture'
 
 // Plan 209 PR B (S10, S11): the Run the show tools an agent gets beside a

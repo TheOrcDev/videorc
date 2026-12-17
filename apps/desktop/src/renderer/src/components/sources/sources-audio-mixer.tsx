@@ -67,11 +67,10 @@ import {
   MICROPHONE_SYNC_OFFSET_MAX_MS,
   MICROPHONE_SYNC_OFFSET_MIN_MS,
   microphonePickerDevices,
-  normalizeMicrophoneSyncOffsetMs,
   parseAudioSyncRecommendationJson,
-  resetAudioSyncCalibration,
   type AudioSyncRecommendationReport
 } from '@/lib/capture'
+import { applySyncChange } from '@/lib/microphone-sync-change'
 import {
   meterHasNoReading,
   MIC_SESSION_LEVEL_UNAVAILABLE_COPY,
@@ -114,25 +113,6 @@ import { isCoreAudioMicrophoneId } from '@/lib/warm-microphone-gate'
 /** Videorc's slider knob on audiocn's parameter slider thumb (`FADER_THUMB` is the fader's). */
 const PARAMETER_THUMB =
   '[&_[data-slot=parameter-slider-thumb]]:bg-knob [&_[data-slot=parameter-slider-thumb]]:ring-knob-ring'
-
-/**
- * A Sync change from the parameter slider. A reset restores the default
- * (0 ms) and clears the user-set flag, exactly as the old Reset button did;
- * anything else is a manual trim.
- */
-export function applySyncChange(
-  audio: AudioSettings,
-  offsetMs: number,
-  reason: ParameterChangeReason
-): AudioSettings {
-  return reason === 'reset'
-    ? resetAudioSyncCalibration(audio)
-    : {
-        ...audio,
-        microphoneSyncOffsetMs: normalizeMicrophoneSyncOffsetMs(offsetMs),
-        microphoneSyncOffsetUserSet: true
-      }
-}
 
 /**
  * The Microphone header's tag while Sync is not the default, so a setting

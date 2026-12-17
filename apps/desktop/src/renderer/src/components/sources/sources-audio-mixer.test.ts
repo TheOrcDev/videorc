@@ -9,6 +9,7 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { createFrameEmitter } from '@/lib/audio/frame-source'
 import type { MeterFrame } from '@/lib/audio/types'
 import { defaultCaptureConfig } from '@/lib/capture'
+import { applySyncChange } from '@/lib/microphone-sync-change'
 import type { MeterInput } from '@/lib/mic-meter-input'
 import {
   systemAudioRowView,
@@ -16,7 +17,6 @@ import {
   type SystemAudioSwitchInput
 } from '@/lib/system-audio'
 import {
-  applySyncChange,
   keepMicrophoneReadyHint,
   MicrophoneChannel,
   noiseReductionSwitchView,

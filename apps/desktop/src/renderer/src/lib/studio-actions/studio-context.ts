@@ -11,7 +11,6 @@ import type { SceneShows } from '../scenes'
 // built, after the executors loaded, and again where a step reads fresh.
 
 import type { BackendClient } from '@/backendClient'
-import { applySyncChange } from '@/components/sources/sources-audio-mixer'
 import type {
   Banner,
   ClipMarkedEvent,
@@ -53,6 +52,7 @@ import { cloudAiUploadGate, type EntitlementUiGate } from '@/lib/entitlement-ui'
 import { goLiveWithoutDialog, type HeadlessGoLiveStudio } from '@/lib/go-live-headless'
 import type { LiveSourceSelectionState } from '@/lib/live-source-selection'
 import { OFFLINE_LOCK_REASON } from '@/lib/lock-reason'
+import { applySyncChange } from '@/lib/microphone-sync-change'
 import { overlayOrientationForCanvas } from '@/lib/overlay-layout'
 import { clipMarkKeptSomething, clipMarkedToast } from '../../../../shared/clip-marks'
 import { sessionIsLive, sessionOwnsTransport } from '../../../../shared/capture-state'
