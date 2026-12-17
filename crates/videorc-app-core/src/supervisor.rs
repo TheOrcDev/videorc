@@ -27,7 +27,7 @@ use crate::log::Logger;
 use crate::paths::AppPaths;
 use crate::process::{
     BackendBootstrap, BackendLaunch, BackendProcess, BackendStopReport, OwnershipRecorder,
-    SpawnOptions,
+    SLOW_START_LOG_AFTER, SpawnOptions, StartupStep, StartupStepSink,
 };
 use crate::restart::{RestartDecision, RestartPolicy};
 use crate::session_end::{AfterExit, AfterSignal, SessionEndHold, SessionEndSignal};
@@ -638,6 +638,12 @@ async fn run(
             // A quit while the backend starts stops it now, not after the
             // ready timeout (Electron's stopPreBootstrapBackendProcess).
             cancel: Some(stop_rx.clone()),
+            on_step: Some(slow_start_log(
+                logger.clone(),
+                generation,
+                config.launch.ready_timeout,
+                config.launch.ready_ceiling,
+            )),
         };
         let spawned = match adopted.take() {
             Some(process) => Ok(process),
@@ -740,6 +746,9 @@ async fn run(
             bootstrap.port,
             started_at.elapsed().as_secs_f64()
         ));
+        // B10 review: stable uptime counts from here, never from the spawn,
+        // so a start that keeps failing uses up the restart budget.
+        policy.ready(Instant::now());
 
         if *stop_rx.borrow() {
             return stop_generation(process, generation, &config, &ledger, &logger, &set, true)
@@ -1099,6 +1108,41 @@ async fn handle_decision(
     }
 }
 
+/// B10: logs each startup step of a slow start (past
+/// [`SLOW_START_LOG_AFTER`]), so a long first launch says what it was doing
+/// and why it is still waited for.
+fn slow_start_log(
+    logger: Logger,
+    generation: u32,
+    stall: Duration,
+    ceiling: Duration,
+) -> StartupStepSink {
+    Arc::new(move |step: &StartupStep| {
+        if let Some(line) = slow_start_line(generation, step, stall, ceiling) {
+            logger.info(line);
+        }
+    })
+}
+
+/// Pure: the log line for one step, or none while the start is not slow.
+fn slow_start_line(
+    generation: u32,
+    step: &StartupStep,
+    stall: Duration,
+    ceiling: Duration,
+) -> Option<String> {
+    (step.since_spawn >= SLOW_START_LOG_AFTER).then(|| {
+        format!(
+            "Backend generation {generation} is still starting after {:.1} s: {} took {} ms. Waiting for READY while it makes progress (hung after {} s with none, at most {} s in all).",
+            step.since_spawn.as_secs_f64(),
+            step.name,
+            step.took.as_millis(),
+            stall.as_secs(),
+            ceiling.max(stall).as_secs()
+        )
+    })
+}
+
 /// The rustup proxy execs the toolchain cargo after spawn; READY is late
 /// enough to re-stamp the wrapper's recorded path (refreshIdentity).
 fn refresh_wrapper_identity(
@@ -1383,6 +1427,24 @@ mod tests {
                 .iter()
                 .any(|state| matches!(state, BackendState::SessionEnding { .. })),
             "{states:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_slow_start_logs_its_steps() {
+        let step = |secs: u64| StartupStep {
+            name: "database".to_string(),
+            took: Duration::from_millis(19_900),
+            since_spawn: Duration::from_secs(secs),
+        };
+        let stall = Duration::from_secs(90);
+        let ceiling = Duration::from_secs(300);
+        assert_eq!(slow_start_line(1, &step(29), stall, ceiling), None);
+        assert_eq!(
+            slow_start_line(1, &step(95), stall, ceiling).as_deref(),
+            Some(
+                "Backend generation 1 is still starting after 95.0 s: database took 19900 ms. Waiting for READY while it makes progress (hung after 90 s with none, at most 300 s in all)."
+            )
         );
     }
 
