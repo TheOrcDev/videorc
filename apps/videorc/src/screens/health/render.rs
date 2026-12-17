@@ -442,6 +442,7 @@ impl Render for HealthScreen {
                 verdict.title,
                 match verdict.variant {
                     h::VerdictVariant::Success => AlertVariant::Success,
+                    h::VerdictVariant::Pending => AlertVariant::Default,
                     h::VerdictVariant::Warning => AlertVariant::Warning,
                     h::VerdictVariant::Destructive => AlertVariant::Destructive,
                 },

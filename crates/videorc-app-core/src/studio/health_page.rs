@@ -67,6 +67,9 @@ pub mod copy {
         "For local development, install FFmpeg with “brew install ffmpeg”.";
     pub const FFMPEG_MISSING_PACKAGED: &str =
         "It ships with Videorc, so this usually means the install is damaged. Reinstall Videorc.";
+    /// The verdict while the recorder is still being checked and nothing
+    /// else needs a look: never "healthy" before the recorder answers.
+    pub const CHECKING_RECORDER: &str = "Checking the recorder…";
     pub const NOTHING_RECORDING: &str = "Nothing is recording.";
     pub const NO_RECORDINGS: &str = "No recordings yet.";
     pub const LOADING_LOG: &str = "Loading the log…";
@@ -961,6 +964,21 @@ pub fn file_repair_check(stats: Fields) -> CheckWords {
     words("Idle", Tone::Good)
 }
 
+/// The recorder chip's id: neutral only while it is being checked.
+pub const RECORDER_CHECK_ID: &str = "recorder";
+
+/// The recorder (FFmpeg): being checked until the backend answers and while
+/// a timed-out probe is asked again (B11), red once it is missing.
+pub fn recorder_check(summary: &HealthSummary) -> CheckWords {
+    if summary.backend.is_none() || summary.ffmpeg_checking() {
+        words("Checking…", Tone::Neutral)
+    } else if summary.ffmpeg_missing() {
+        words("Missing", Tone::Error)
+    } else {
+        words("Ready", Tone::Good)
+    }
+}
+
 /// `healthChecks`: every check, in the order "Show all checks" lists them.
 pub fn health_checks(
     input: &PreviewInputs,
@@ -1040,6 +1058,8 @@ pub fn health_checks(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictVariant {
     Success,
+    /// Nothing needs a look, but a check is still being made.
+    Pending,
     Warning,
     Destructive,
 }
@@ -1048,6 +1068,7 @@ impl VerdictVariant {
     pub fn as_str(self) -> &'static str {
         match self {
             VerdictVariant::Success => "success",
+            VerdictVariant::Pending => "pending",
             VerdictVariant::Warning => "warning",
             VerdictVariant::Destructive => "destructive",
         }
@@ -1108,7 +1129,8 @@ pub struct HealthVerdict {
 }
 
 /// `healthVerdict`: `warnings` name the actionable warnings and count like
-/// the checks. Red when a check is red, amber otherwise.
+/// the checks. Red when a check is red, amber otherwise. Nothing to look at
+/// while the recorder is still being checked is pending, never healthy.
 pub fn health_verdict(
     checks: &[HealthCheck],
     warnings: &[String],
@@ -1123,6 +1145,16 @@ pub fn health_verdict(
         .map(String::as_str)
         .chain(attention.iter().map(|check| check.label))
         .collect();
+    let recorder_pending = checks
+        .iter()
+        .any(|check| check.id == RECORDER_CHECK_ID && check.tone == Tone::Neutral);
+    if names.is_empty() && recorder_pending {
+        return HealthVerdict {
+            variant: VerdictVariant::Pending,
+            title: copy::CHECKING_RECORDER.to_string(),
+            description: None,
+        };
+    }
     if names.is_empty() {
         return HealthVerdict {
             variant: VerdictVariant::Success,
@@ -1940,6 +1972,22 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
         inputs.platform,
     );
     let mut checks = checks_of(&preview, telemetry, inputs.now);
+    // The recorder sits beside the encoder. It moves with the backend's
+    // health, not the stats, so the per-stats check log leaves it out.
+    let recorder = recorder_check(inputs.summary);
+    let after_encoder = checks
+        .iter()
+        .position(|check| check.id == "encoder")
+        .map_or(checks.len(), |index| index + 1);
+    checks.insert(
+        after_encoder,
+        HealthCheck {
+            id: RECORDER_CHECK_ID,
+            label: "Recorder",
+            value: recorder.value,
+            tone: recorder.tone,
+        },
+    );
     let linux = inputs.platform == "linux";
     if linux {
         checks.extend(
