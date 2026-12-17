@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { FFMPEG_DIR, FFMPEG_REQUIRED_FILES } from './gpui-windows-bundle.mjs'
 import {
@@ -19,6 +19,7 @@ import {
   looksLikePe
 } from './gpui-windows-package-check.mjs'
 import { SUBSYSTEM_WINDOWS_CUI, SUBSYSTEM_WINDOWS_GUI } from './windows-pe-imports.mjs'
+import { defaultAuthenticode } from '../check-gpui-packaged-app-windows.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const VERSION = '0.39.2'
@@ -89,6 +90,31 @@ const runCli = (args) =>
   spawnSync(process.execPath, [path.join(repo, 'scripts/check-gpui-packaged-app.mjs'), ...args], {
     encoding: 'utf8'
   })
+
+/**
+ * The Windows CLI with a stub for Get-AuthenticodeSignature that answers
+ * Valid, by PUBLISHER, timestamped, for every file it is asked about: the
+ * synthetic PEs carry a certificate table Windows can't verify (it answers
+ * UnknownError), so the real check can't pass them. Runs on every OS.
+ */
+const runCliWithAuthenticodeStub = (args) =>
+  spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `const { run } = await import(${JSON.stringify(
+        pathToFileURL(path.join(repo, 'scripts/check-gpui-packaged-app-windows.mjs')).href
+      )})
+run(${JSON.stringify(args)}, {
+  authenticode: (_root, relatives) =>
+    new Map(relatives.map((relative) => [relative, { status: 'Valid', publisher: ${JSON.stringify(
+      PUBLISHER
+    )}, timestamped: true }]))
+})`
+    ],
+    { encoding: 'utf8' }
+  )
 
 test('the synthetic PE images read as signed and unsigned', () => {
   assert.ok(looksLikePe(buildPe()))
@@ -271,9 +297,20 @@ test('the W199 import rules apply: the app must be a GUI binary', (t) => {
 
 test('pnpm check:gpui-packaged-app -- --windows exits 1 without FFmpeg or with an unsigned PE', (t) => {
   const whole = makeStage(t)
-  const ok = runCli(['--windows', '--app', whole, '--version', VERSION, '--publisher', PUBLISHER])
+  const ok = runCliWithAuthenticodeStub([
+    '--windows',
+    '--app',
+    whole,
+    '--version',
+    VERSION,
+    '--publisher',
+    PUBLISHER
+  ])
   assert.equal(ok.status, 0, ok.stderr)
-  assert.match(ok.stdout, /check:gpui-packaged-app: OK \(Windows, 7 PE files/)
+  assert.match(
+    ok.stdout,
+    /check:gpui-packaged-app: OK \(Windows, 7 PE files, embedded \+ Authenticode\)/
+  )
 
   const noFfmpeg = makeStage(t)
   fs.rmSync(path.join(noFfmpeg, ...FFMPEG_DIR.split('/')), { recursive: true })
@@ -283,7 +320,7 @@ test('pnpm check:gpui-packaged-app -- --windows exits 1 without FFmpeg or with a
 
   const oneUnsigned = makeStage(t)
   fs.writeFileSync(path.join(oneUnsigned, 'videorc-backend.exe'), buildPe({ signed: false }))
-  const unsigned = runCli([
+  const unsigned = runCliWithAuthenticodeStub([
     '--windows',
     '--app',
     oneUnsigned,
@@ -294,6 +331,14 @@ test('pnpm check:gpui-packaged-app -- --windows exits 1 without FFmpeg or with a
   ])
   assert.equal(unsigned.status, 1)
   assert.match(unsigned.stderr, /videorc-backend\.exe is not signed/)
+  // The other six are signed: the unsigned one is the only problem.
+  assert.equal(unsigned.stderr.trim().split('\n').length, 1, unsigned.stderr)
+})
+
+test('a run reads Authenticode on Windows only, unless a test passes a stub', () => {
+  assert.equal(defaultAuthenticode('win32'), authenticodeStatuses)
+  assert.equal(defaultAuthenticode('linux'), undefined)
+  assert.equal(defaultAuthenticode('darwin'), undefined)
 })
 
 test('the Authenticode probe asks PowerShell about every file in one call, in order', () => {

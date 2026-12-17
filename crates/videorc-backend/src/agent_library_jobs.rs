@@ -566,9 +566,11 @@ mod tests {
             import_folder_from(&entries),
             ImportFolder::Chosen(here.into())
         );
+        // An absolute path on every platform: `/nowhere` is not absolute on Windows.
+        let gone = std::env::temp_dir().join("videorc-gone-import-folder");
         entries.insert(
             "videorc.recordingsFolder".into(),
-            json!(stored("/nowhere/videorc-gone-folder")),
+            json!(stored(gone.to_str().unwrap())),
         );
         assert_eq!(import_folder_from(&entries), ImportFolder::Missing);
         let mut electron = BTreeMap::new();

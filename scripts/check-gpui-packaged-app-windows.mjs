@@ -43,8 +43,16 @@ function parseArgs(argv) {
   return options
 }
 
-function main() {
-  const options = parseArgs(process.argv.slice(2))
+/**
+ * The signature check a run uses when none is passed: Get-AuthenticodeSignature
+ * on Windows, none elsewhere (the embedded certificate table is still read).
+ */
+export function defaultAuthenticode(platform = process.platform) {
+  return platform === 'win32' ? authenticodeStatuses : undefined
+}
+
+function main(argv, authenticode) {
+  const options = parseArgs(argv)
   if (options.help) {
     console.log(
       'pnpm check:gpui-packaged-app [-- --windows] [--app DIR] [--version X.Y.Z] [--allow-unsigned] [--publisher NAME]'
@@ -61,7 +69,7 @@ function main() {
     version,
     allowUnsigned: options.allowUnsigned,
     publisher: options.publisher,
-    authenticode: process.platform === 'win32' ? authenticodeStatuses : undefined
+    authenticode
   })
   console.log(JSON.stringify(report, null, 2))
   if (problems.length > 0) {
@@ -74,9 +82,21 @@ function main() {
   )
 }
 
-try {
-  main()
-} catch (error) {
-  console.error(`check:gpui-packaged-app: ${error instanceof Error ? error.message : error}`)
-  process.exitCode = 1
+/**
+ * Runs the check and sets the exit code. `authenticode` replaces the OS
+ * signature check; only the tests pass one (a stub, since their synthetic
+ * PEs carry a certificate table Windows can't verify). There is no flag or
+ * environment variable for it, so a release run always gets the default.
+ */
+export function run(argv, { authenticode = defaultAuthenticode() } = {}) {
+  try {
+    main(argv, authenticode)
+  } catch (error) {
+    console.error(`check:gpui-packaged-app: ${error instanceof Error ? error.message : error}`)
+    process.exitCode = 1
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  run(process.argv.slice(2))
 }
