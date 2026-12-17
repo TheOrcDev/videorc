@@ -681,6 +681,12 @@ fn alert_fix_button(
         })
 }
 
+/// The alert card's first fix ("Switch scene"): the chip glass, which is
+/// the dark glass on the dark popover, not the chrome primary's silver slab
+/// (owner fix list 2026-12-17, item 8: a light button on a dark card).
+/// The rest stay outline.
+const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
+
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).
 fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
     let dot_color = match alert.card.tone {
@@ -742,7 +748,7 @@ fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
                 .when(has_fixes, |card| {
                     let mut row = div().flex().flex_wrap().gap(px(6.)).pt(px(6.));
                     if let Some(fix) = &primary_fix {
-                        row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Default));
+                        row = row.child(alert_fix_button(&raw, fix, PRIMARY_FIX_VARIANT));
                     }
                     for fix in &more_fixes {
                         row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Outline));
@@ -1211,6 +1217,27 @@ mod tests {
     use videorc_app_core::stream_manager::dashboard::{
         AudienceSnapshot, PlatformAudience, TipTotal, ViewerPlatformCount, ViewerSample,
     };
+
+    /// Owner fix list 2026-12-17, item 8: "Switch scene" on the dark alert
+    /// card is the dark chip glass, not the chrome primary. In dark the
+    /// primary's ink is dark (its slab is light silver) and the chip glass's
+    /// ink is light (its fill is dark).
+    #[test]
+    fn the_alert_cards_first_fix_is_dark_glass_on_the_dark_card() {
+        use videorc_kit::theme::{Appearance, luminance};
+        assert_eq!(PRIMARY_FIX_VARIANT, ButtonVariant::Secondary);
+        for appearance in [Appearance::DARK, Appearance::DARK_INCREASE_CONTRAST] {
+            let t = appearance.theme();
+            assert!(
+                luminance(t.chrome_fill_ink) < 0.5,
+                "the primary is a light slab"
+            );
+            assert!(
+                luminance(t.secondary_foreground) > 0.5,
+                "the chip glass carries light ink on a dark fill"
+            );
+        }
+    }
 
     #[test]
     fn from_dashboard_populates_chips_cells_sparklines_details_and_alert() {

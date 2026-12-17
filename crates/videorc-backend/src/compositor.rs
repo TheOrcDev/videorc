@@ -47,6 +47,9 @@ use preview_frame_lease::presented_frame_store_unguarded;
 mod scene_switch_tests;
 #[path = "compositor_source_iso_batch.rs"]
 pub(crate) mod source_iso_batch;
+#[cfg(test)]
+#[path = "compositor_takeover_tests.rs"]
+mod takeover_tests;
 #[path = "compositor_unchanged_tick.rs"]
 mod unchanged_tick;
 use crate::diagnostics::{
@@ -9378,7 +9381,10 @@ fn try_gpu_compose_with_chrome(
     {
         renderer.release();
     }
-    let background_active = if let Some(scene) = scene {
+    // A takeover hides the scene, background included: nothing of it is
+    // drawn (or rendered) under the takeover (`takeover_rect_pixels`).
+    let scene_drawn = scene.filter(|_| inputs.active_image_source.is_none());
+    let background_active = if let Some(scene) = scene_drawn {
         if let Some(background) = scene.background.as_ref() {
             // Plan 190: a live background renders its own frame first (its
             // own command buffer on this leg's queue, at the tick's shared
@@ -9518,15 +9524,12 @@ fn try_gpu_compose_with_chrome(
             .map(|(bgra, dimensions)| (bgra, dimensions, source.content_revision))
     }) {
         let (bgra, (image_width, image_height), content_revision) = image;
-        // Screen-image stand-ins are screen-like: contain, never crop.
+        // The takeover covers the whole frame, cropped to its aspect.
         let (dest, crop) = gpu_source_placement(
             image_width,
             image_height,
-            scene_content_rect_pixels(stage_margin, inputs.width, inputs.height),
-            matches!(
-                compositor_scene_source_fit(&SceneSourceKind::Screen, layout),
-                CompositorSceneSourceFit::Contain
-            ),
+            takeover_rect_pixels(inputs.width, inputs.height),
+            TAKEOVER_CONTAIN,
             SceneCrop::none(),
             (0.0, 0.0),
             inputs.width,
@@ -9611,7 +9614,7 @@ fn try_gpu_compose_with_chrome(
         let (dest, crop) = gpu_source_placement(
             placeholder.width as u32,
             placeholder.height as u32,
-            scene_content_rect_pixels(stage_margin, inputs.width, inputs.height),
+            takeover_rect_pixels(inputs.width, inputs.height),
             false,
             SceneCrop::none(),
             (0.0, 0.0),
@@ -12619,6 +12622,14 @@ fn linux_scene_layers(
     {
         return None;
     }
+    // A takeover covers the whole frame with nothing of the scene under it.
+    if let Some(image) = inputs.active_image_source {
+        return Some(vec![linux_layer(
+            linux_image_texture(2, image)?,
+            takeover_rect_pixels(inputs.width, inputs.height),
+            takeover_blit_options(),
+        )?]);
+    }
     let mut layers = Vec::with_capacity(scene.sources.len() + 1);
     let margin = if let Some(background) = &scene.background {
         if background.live.is_some() {
@@ -12636,53 +12647,41 @@ fn linux_scene_layers(
     } else {
         0.0
     };
-    if let Some(image) = inputs.active_image_source {
+    let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+    // Inputs carry one screen/window capture and one camera. Two distinct
+    // devices of the same role cannot both be backed by that one frame.
+    let mut screen_device = None;
+    let mut camera_device = None;
+    for source in scene.sources.iter().filter(|source| {
+        source.visible
+            && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
+    }) {
+        let (previous, texture) = match source.kind {
+            SceneSourceKind::Screen | SceneSourceKind::Window => (
+                &mut screen_device,
+                linux_frame_texture(3, inputs.screen_frame?, false)?,
+            ),
+            SceneSourceKind::Camera => (
+                &mut camera_device,
+                linux_frame_texture(4, inputs.camera_frame?, true)?,
+            ),
+            SceneSourceKind::TestPattern => return None,
+        };
+        let device = (&source.kind, source.device_id.as_deref()?);
+        if *previous.get_or_insert(device) != device {
+            return None;
+        }
+        let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+        let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
         layers.push(linux_layer(
-            linux_image_texture(2, image)?,
-            scene_content_rect_pixels(margin, inputs.width, inputs.height),
+            texture,
+            rect,
             scene_blit_options(
-                &SceneSourceKind::Screen,
+                &source.kind,
                 &snapshot.layout,
-                SceneCrop::none(),
+                scene_crop_from_transform(&transform),
             ),
         )?);
-    } else {
-        let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
-        // Inputs carry one screen/window capture and one camera. Two distinct
-        // devices of the same role cannot both be backed by that one frame.
-        let mut screen_device = None;
-        let mut camera_device = None;
-        for source in scene.sources.iter().filter(|source| {
-            source.visible
-                && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
-        }) {
-            let (previous, texture) = match source.kind {
-                SceneSourceKind::Screen | SceneSourceKind::Window => (
-                    &mut screen_device,
-                    linux_frame_texture(3, inputs.screen_frame?, false)?,
-                ),
-                SceneSourceKind::Camera => (
-                    &mut camera_device,
-                    linux_frame_texture(4, inputs.camera_frame?, true)?,
-                ),
-                SceneSourceKind::TestPattern => return None,
-            };
-            let device = (&source.kind, source.device_id.as_deref()?);
-            if *previous.get_or_insert(device) != device {
-                return None;
-            }
-            let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
-            let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
-            layers.push(linux_layer(
-                texture,
-                rect,
-                scene_blit_options(
-                    &source.kind,
-                    &snapshot.layout,
-                    scene_crop_from_transform(&transform),
-                ),
-            )?);
-        }
     }
     Some(layers)
 }
@@ -13076,6 +13075,37 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         fill_yuv420p(bytes, width, height, 16, 128, 128);
         return;
     };
+    // A takeover covers the whole frame and hides the scene: no background
+    // under it, cover fit over the full canvas (`takeover_rect_pixels`).
+    if let Some(image) = active_image_source {
+        if let Some((pixels, (image_width, image_height), format)) = cached_image_cpu_pixels(image)
+            && blit_rgba_to_yuv420p(
+                &RgbaSource {
+                    bytes: pixels,
+                    width: image_width,
+                    height: image_height,
+                    format,
+                },
+                bytes,
+                width,
+                height,
+                takeover_rect_pixels(width, height),
+                true,
+                takeover_blit_options(),
+            )
+        {
+            return;
+        }
+        fill_yuv420p(bytes, width, height, 16, 128, 128);
+        render_unavailable_source_rect(
+            bytes,
+            width,
+            height,
+            takeover_rect_pixels(width, height),
+            SceneMask::None,
+        );
+        return;
+    }
     let empty_scene = crate::scene::default_scene();
     let scene = snapshot.scene.as_ref().unwrap_or(&empty_scene);
     let background_active = render_scene_background(
@@ -13095,44 +13125,6 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
     };
     // The same rule as the Metal path (plan 235 D9 a).
     let stage = BackgroundStage::for_scene(scene, &snapshot.layout, stage_margin);
-
-    if let Some((pixels, (image_width, image_height), format)) =
-        active_image_source.and_then(cached_image_cpu_pixels)
-        && blit_rgba_to_yuv420p(
-            &RgbaSource {
-                bytes: pixels,
-                width: image_width,
-                height: image_height,
-                format,
-            },
-            bytes,
-            width,
-            height,
-            scene_content_rect_pixels(stage_margin, width, height),
-            needs_base,
-            scene_blit_options(
-                &SceneSourceKind::Screen,
-                &snapshot.layout,
-                SceneCrop::none(),
-            ),
-        )
-    {
-        return;
-    }
-
-    if active_image_source.is_some() {
-        if needs_base {
-            fill_yuv420p(bytes, width, height, 16, 128, 128);
-        }
-        render_unavailable_source_rect(
-            bytes,
-            width,
-            height,
-            scene_content_rect_pixels(stage_margin, width, height),
-            SceneMask::None,
-        );
-        return;
-    }
 
     for source in scene.sources.iter().filter(|source| {
         source.visible
@@ -13959,6 +13951,24 @@ impl BackgroundYuvCache {
     fn len(&self) -> usize {
         self.entries.lock().map_or(0, |entries| entries.len())
     }
+}
+
+/// Where a takeover draws: the whole output frame, edge to edge (owner fix
+/// list 2026-12-17, item 14). Never the background's stage inset: a
+/// takeover hides the scene, background included, on every leg and path
+/// (CPU, Metal, Linux GLES; Windows D3D11 keeps the same rule in
+/// `windows_d3d11_session.rs`).
+fn takeover_rect_pixels(width: u32, height: u32) -> PixelRect {
+    scene_content_rect_pixels(0.0, width, height)
+}
+
+/// How a takeover's picture fills [`takeover_rect_pixels`]: scaled to cover,
+/// so a picture of another aspect is cropped, never letterboxed with the
+/// scene showing beside it.
+const TAKEOVER_CONTAIN: bool = false;
+
+fn takeover_blit_options() -> SourceRenderOptions {
+    image_blit_options(SceneCrop::none(), TAKEOVER_CONTAIN)
 }
 
 fn scene_content_rect_pixels(stage_margin: f64, width: u32, height: u32) -> PixelRect {

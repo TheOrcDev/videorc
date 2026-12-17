@@ -508,15 +508,18 @@ pub fn observe_capture_stage(
     }
 }
 
-/// A 1 Hz mean-luma sample of the stream leg's program frame (A7).
-pub fn observe_program_luma(state: &AppState, luma: u8) {
+/// A 1 Hz reading of the stream leg's program frame (A7). Black only when
+/// it is dark, flat and has no detail but at most a pointer
+/// (`PictureReading::is_black`): a dark window with text, or a dark video,
+/// is a picture; a covered camera's grain is not.
+pub fn observe_program_picture(state: &AppState, reading: luma::PictureReading) {
     let now = Instant::now();
     let mut runtime = lock(&state.watchdog);
     let Some(watch) = runtime.session.as_mut() else {
         return;
     };
     watch.last_luma_at = Some(now);
-    if luma < checks::BLACK_LUMA {
+    if reading.is_black() {
         watch.black_since.get_or_insert(now);
     } else {
         watch.black_since = None;

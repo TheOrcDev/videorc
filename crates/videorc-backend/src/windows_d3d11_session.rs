@@ -247,6 +247,37 @@ fn windows_d3d11_next_render_tick_due(
         .unwrap_or(started_at + interval)
 }
 
+/// The takeover as a D3D11 layer: the whole output frame, edge to edge,
+/// scaled to cover (a picture of another aspect is cropped, never
+/// letterboxed), whatever the scene's background stage inset (owner fix
+/// list 2026-12-17, item 14; the compositor's `takeover_rect_pixels` is the
+/// same rule). The caller draws nothing of the scene under it.
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_takeover_layer(
+    image_size: (u32, u32),
+    output_targets: crate::windows_d3d11_compositor::WindowsD3d11SceneOutputTargets,
+) -> Result<crate::windows_d3d11_compositor::WindowsD3d11SceneLayerInput, String> {
+    use crate::windows_d3d11_compositor::{
+        WindowsD3d11Crop, WindowsD3d11LayerEffects, WindowsD3d11NormalizedTransform,
+        WindowsD3d11OutputDimensions, WindowsD3d11SceneFit, WindowsD3d11SceneLayerInput,
+        WindowsD3d11SceneMask, WindowsD3d11SceneSourceKind,
+    };
+    Ok(WindowsD3d11SceneLayerInput {
+        source_id: 20,
+        source_kind: WindowsD3d11SceneSourceKind::Image,
+        source_dimensions: WindowsD3d11OutputDimensions::new(image_size.0, image_size.1)
+            .map_err(|error| error.to_string())?,
+        transform: WindowsD3d11NormalizedTransform::full_canvas(),
+        crop: WindowsD3d11Crop::none(),
+        fit: WindowsD3d11SceneFit::Cover,
+        mirror_x: false,
+        mask: WindowsD3d11SceneMask::None,
+        effects: WindowsD3d11LayerEffects::default(),
+        z_index: 0,
+        output_targets,
+    })
+}
+
 /// The Buddy's pet as a D3D11 layer (plan 168 S-B4): the untransformed
 /// square (plus the draw's translation) normalized to the leg's output, the
 /// atlas cell as the crop, and the 2x2 turn about the pivot for `SceneVs`.
@@ -3834,6 +3865,19 @@ mod runtime {
                 } else {
                     WindowsD3d11SceneOutputTargets::AUXILIARY
                 };
+                // A takeover covers the whole frame, edge to edge, and hides
+                // the scene: no background and no source under it (owner fix
+                // list 2026-12-17, item 14; the compositor's
+                // `takeover_rect_pixels` is the same rule).
+                if committed.takeover_active {
+                    if let Some(image) = committed.takeover.as_ref() {
+                        layers.push(super::windows_d3d11_takeover_layer(
+                            (image.width, image.height),
+                            targets,
+                        )?);
+                    }
+                    continue;
+                }
                 // Plan 190 S4: the primary leg's live background is a frame
                 // at its Full internal size; every other background is its
                 // prepared picture.
@@ -3887,36 +3931,6 @@ mod runtime {
                 } else {
                     0.0
                 };
-                if committed.takeover_active {
-                    if let Some(image) = committed.takeover.as_ref() {
-                        layers.push(WindowsD3d11SceneLayerInput {
-                            source_id: 20,
-                            source_kind: WindowsD3d11SceneSourceKind::Image,
-                            source_dimensions: WindowsD3d11OutputDimensions::new(
-                                image.width,
-                                image.height,
-                            )
-                            .map_err(|error| error.to_string())?,
-                            transform: WindowsD3d11NormalizedTransform {
-                                x: stage_margin as f32,
-                                y: stage_margin as f32,
-                                width: (1.0 - 2.0 * stage_margin) as f32,
-                                height: (1.0 - 2.0 * stage_margin) as f32,
-                            },
-                            crop: WindowsD3d11Crop::none(),
-                            fit: windows_scene_fit(scene_source_fit(
-                                &SceneSourceKind::Screen,
-                                layout,
-                            )),
-                            mirror_x: false,
-                            mask: WindowsD3d11SceneMask::None,
-                            effects: WindowsD3d11LayerEffects::default(),
-                            z_index: 0,
-                            output_targets: targets,
-                        });
-                    }
-                    continue;
-                }
                 for (order, source) in scene
                     .sources
                     .iter()
@@ -6848,6 +6862,59 @@ mod tests {
         })
         .unwrap()
         .layers[0]
+    }
+
+    /// Owner fix list 2026-12-17, item 14, the D3D11 twin on every host: the
+    /// takeover's planned box is the whole canvas on 16:9 and 9:16 and the
+    /// picture is cut to cover it (cropped, never letterboxed or stretched),
+    /// on every output.
+    #[test]
+    fn windows_d3d11_takeover_covers_the_whole_canvas_at_its_own_aspect() {
+        use crate::windows_d3d11_compositor::{
+            WindowsD3d11SceneOutputTargets, WindowsD3d11SceneSourceKind,
+        };
+        for canvas in [(1280_u32, 720_u32), (720, 1280)] {
+            for image in [(1920_u32, 1080_u32), (1080, 1920), (800, 800), (4000, 600)] {
+                let layer =
+                    windows_d3d11_takeover_layer(image, WindowsD3d11SceneOutputTargets::ALL)
+                        .unwrap();
+                let planned = plan_one_layer(layer, canvas);
+                let what = format!("{image:?} on {canvas:?}");
+                assert_eq!(planned.source_kind, WindowsD3d11SceneSourceKind::Image);
+                assert_eq!(planned.output_targets, WindowsD3d11SceneOutputTargets::ALL);
+                // Cover: the box is the whole canvas and the picture's
+                // middle is cut to the canvas's aspect (one side whole).
+                assert_eq!(
+                    planned.destination,
+                    crate::windows_d3d11_compositor::WindowsD3d11PixelRect {
+                        x: 0,
+                        y: 0,
+                        width: canvas.0,
+                        height: canvas.1,
+                    },
+                    "{what}: edge to edge"
+                );
+                let [u, v, uv_width, uv_height] = planned.source_uv;
+                assert!(
+                    (uv_width - 1.0).abs() < 1e-4 || (uv_height - 1.0).abs() < 1e-4,
+                    "{what}: one side of the picture is whole: {:?}",
+                    planned.source_uv
+                );
+                assert!(
+                    (u - (1.0 - uv_width) / 2.0).abs() < 1e-4
+                        && (v - (1.0 - uv_height) / 2.0).abs() < 1e-4,
+                    "{what}: the cut is centred: {:?}",
+                    planned.source_uv
+                );
+                let shown_aspect = f64::from(uv_width) * f64::from(image.0)
+                    / (f64::from(uv_height) * f64::from(image.1));
+                let canvas_aspect = f64::from(canvas.0) / f64::from(canvas.1);
+                assert!(
+                    (shown_aspect / canvas_aspect - 1.0).abs() < 0.01,
+                    "{what}: the part shown keeps the picture's aspect (no stretch)"
+                );
+            }
+        }
     }
 
     /// Plan 168 S-B4/S-B5, the D3D11 twin on every host: the planned sprite
