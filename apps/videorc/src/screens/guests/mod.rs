@@ -8,7 +8,9 @@ mod program;
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, SharedString, Window, div, prelude::*, px,
+};
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, GUEST_NAME_MAX_CHARS, GuestsAccess, ManagedOutputProfile,
     NEW_LINK_AFTER_BAN, RoomPerson, ScreenShareAction, Tone, ban_guest_copy, close_room_asks_first,
@@ -43,6 +45,7 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 use videorc_kit::tooltip::tooltip;
 
+use crate::screens::dialogs::submit_on_enter;
 use crate::screens::studio::show_stage::PERSON_ROW_PX;
 use crate::screens::studio::talk_show_host::TalkShowRoomHost;
 
@@ -563,6 +566,20 @@ impl GuestsPanel {
         self.confirm.close(window, cx);
         self.pending = None;
         cx.notify();
+    }
+
+    /// Save in Rename guest, from the button or Enter: only what the button
+    /// would take (not while a guest action is in flight, and only a new
+    /// name), so Enter never closes the dialog under a write or on nothing.
+    fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Pending::Rename { name, input, .. }) = &self.pending else {
+            return;
+        };
+        let typed: String = input.read(cx).value().to_string();
+        if self.busy || renamed_guest_name(name, &typed).is_none() {
+            return;
+        }
+        self.run_pending(window, cx);
     }
 
     fn run_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1089,11 +1106,20 @@ fn moderation_dialogs(
                 Dialog::new("guest-rename-dialog", &panel.rename, RENAME_TITLE)
                     .size(DialogSize::Sm)
                     .description(RENAME_DESCRIPTION)
-                    .child(
+                    // Typing renames at once (Win11 VM grind B2).
+                    .initial_focus(input.focus_handle(cx))
+                    // Enter saves, as the button does (B1).
+                    .child(submit_on_enter(
+                        {
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
+                            }
+                        },
                         Input::new("guest-rename-name", input)
                             .accessibility_label(RENAME_NAME)
                             .disabled(panel.busy),
-                    )
+                    ))
                     .footer(
                         Button::new("guest-rename-cancel")
                             .label(CANCEL)
@@ -1105,14 +1131,20 @@ fn moderation_dialogs(
                                 }
                             }),
                     )
-                    .footer(
+                    .footer(submit_on_enter(
+                        {
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
+                            }
+                        },
                         Button::new("guest-rename-save")
                             .label(SAVE)
                             .disabled(panel.busy || next.is_none())
                             .on_click(move |_, window, cx| {
-                                entity.update(cx, |this, cx| this.run_pending(window, cx))
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
                             }),
-                    )
+                    ))
                     .into_any_element(),
             );
         }

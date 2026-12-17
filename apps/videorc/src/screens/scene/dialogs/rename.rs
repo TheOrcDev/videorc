@@ -15,7 +15,7 @@ use videorc_kit::tokens::text;
 
 use super::super::model::copy;
 use super::{Deleting, Renaming, SceneDialogs};
-use crate::screens::dialogs::after_open_change;
+use crate::screens::dialogs::{after_open_change, submit_on_enter};
 
 /// `maxLength={80}` on the name field.
 pub(super) const NAME_MAX_CHARS: usize = 80;
@@ -127,24 +127,15 @@ impl SceneDialogs {
                             .child(static_text(copy::NAME_LABEL)),
                     )
                     .child(
-                        // Enter submits here. The field passes Enter on as the
-                        // Dialog's Confirm, which closed the dialog before the
-                        // field's PressEnter was heard, so Enter closed Rename
-                        // without renaming (Win11 VM grind). Answering Confirm
-                        // here keeps the dialog open for an inline refusal.
-                        div()
-                            .on_action(cx.listener(
-                                |this, _: &gpui_base::actions::Confirm, window, cx| {
-                                    this.submit_rename(window, cx);
-                                    cx.stop_propagation();
-                                },
-                            ))
-                            .child(
-                                Input::new("scene-preset-name", &self.rename_input)
-                                    .accessibility_label(copy::NAME_LABEL)
-                                    .invalid(invalid)
-                                    .disabled(renaming.busy),
-                            ),
+                        // Enter submits here and the dialog stays open for an
+                        // inline refusal (Win11 VM grind B1).
+                        submit_on_enter(
+                            cx.listener(|this, _, window, cx| this.submit_rename(window, cx)),
+                            Input::new("scene-preset-name", &self.rename_input)
+                                .accessibility_label(copy::NAME_LABEL)
+                                .invalid(invalid)
+                                .disabled(renaming.busy),
+                        ),
                     )
                     .child(
                         div()
@@ -163,12 +154,14 @@ impl SceneDialogs {
                         this.rename.close(window, cx);
                     })),
             )
-            .footer(
+            // Enter on the focused button renames too (never Cancel).
+            .footer(submit_on_enter(
+                cx.listener(|this, _, window, cx| this.submit_rename(window, cx)),
                 Button::new("rename-scene-submit")
                     .label(copy::RENAME_BUTTON)
                     .disabled(renaming.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.submit_rename(window, cx))),
-            )
+            ))
             .into_any_element()
     }
 

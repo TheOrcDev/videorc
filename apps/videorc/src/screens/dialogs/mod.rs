@@ -49,6 +49,39 @@ pub fn after_open_change<T: 'static>(
     });
 }
 
+/// Enter submits here (Win11 VM grind B1): `child` answers the kit Dialog's
+/// `Confirm` with `submit` and stops it. Left to the Dialog, `Confirm` (its
+/// `enter` binding, on key down) closes the dialog with nothing submitted:
+/// from a single-line field, which hands Enter on, and from a focused footer
+/// button, which arms its own Enter click for key up, by when the dialog
+/// and the focus are gone.
+///
+/// Wrap a dialog's text field and its primary footer button with the same
+/// `submit`, never Cancel. `submit` keeps the dialog open while it waits for
+/// a save, and returns early while one is in flight, so Enter never closes a
+/// dialog under a write. Answered here, the button's key-down arming never
+/// runs (an action stops the key's dispatch), so one Enter submits once.
+/// Pair with `Dialog::initial_focus(field)`, so typing reaches the field as
+/// the dialog opens (B2); `dialogs_with_a_field_submit_on_enter` guards both.
+pub fn submit_on_enter(
+    submit: impl Fn(&gpui_base::actions::Confirm, &mut Window, &mut gpui::App) + 'static,
+    child: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .on_action(move |action: &gpui_base::actions::Confirm, window, cx| {
+            submit(action, window, cx);
+            cx.stop_propagation();
+        })
+        .child(child)
+}
+
+/// A field in a dialog whose Enter has no one action (a long form that
+/// submits on Ctrl+Enter): Enter in it does nothing, rather than the Dialog's
+/// `Confirm` closing the form with everything typed lost.
+pub fn hold_on_enter(child: impl IntoElement) -> gpui::Div {
+    submit_on_enter(|_, _, _| {}, child)
+}
+
 /// ConfirmDialog's destructive vs consequential (replace) answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmVariant {
@@ -272,25 +305,146 @@ mod open_change_guard {
             "PressEnter gated on an open dialog never fires: {offenders:?}"
         );
     }
+
+    /// Files with a Dialog and a single-line field whose Enter needs nothing
+    /// from the dialog, and why.
+    const ENTER_NOT_NEEDED: &[(&str, &str)] = &[
+        (
+            "screens/destinations/discord.rs",
+            "fields on the page; the dialog is a confirm",
+        ),
+        (
+            "screens/destinations/mod.rs",
+            "fields on the page; the dialog is a confirm",
+        ),
+        (
+            "screens/avatar/persona.rs",
+            "the name is on the page; the dialogs are confirms",
+        ),
+        (
+            "screens/avatar/creator.rs",
+            "the name is on the page; the dialog is a confirm",
+        ),
+        (
+            "screens/sources/srt_camera.rs",
+            "the port is on the page; the dialog is a confirm",
+        ),
+        (
+            "screens/sidekick/clean_cut.rs",
+            "the search is on the page; the dialog is a confirm",
+        ),
+        (
+            "screens/scene/dialogs/picker.rs",
+            "a search: Enter closes the picker, as Escape",
+        ),
+    ];
+
+    /// Files that submit on Enter whose dialog starts somewhere other than
+    /// the field, and why.
+    const FOCUS_NOT_ON_THE_FIELD: &[(&str, &str)] = &[
+        (
+            "screens/settings/connect_agent.rs",
+            "the app choice comes before the name",
+        ),
+        (
+            "screens/destinations/schedule.rs",
+            "only its buttons submit; its fields hold Enter",
+        ),
+    ];
+
+    /// Review of #3162: a dialog with a single-line field and no Enter
+    /// handling at all closes on Enter with nothing saved (Sound, Guest and
+    /// Avatar rename had no `PressEnter`, so the guard above passed them).
+    /// Every file with a Dialog and a single-line field answers the Dialog's
+    /// `Confirm` ([`super::submit_on_enter`], [`super::hold_on_enter`], or its
+    /// own handler), and a file that submits on Enter starts its dialog on
+    /// the field (`initial_focus`), unless listed with a reason.
+    #[test]
+    fn dialogs_with_a_field_submit_on_enter() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        // Split, so this file's own lines never count.
+        let dialog = concat!("Dialog::", "new(");
+        let fields = [concat!("Input::", "new("), concat!("InputGroup::", "new(")];
+        let submits = concat!("submit_on_", "enter(");
+        let answers = [
+            submits,
+            concat!("hold_on_", "enter("),
+            concat!("actions::", "Confirm"),
+            concat!("&", "Confirm"),
+        ];
+        let focus = concat!("initial_", "focus(");
+        let listed = |list: &[(&str, &str)], name: &str| list.iter().any(|(file, _)| *file == name);
+        let (mut checked, mut no_enter, mut no_focus) = (0, Vec::new(), Vec::new());
+        for file in files {
+            let name = file
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if name == "screens/dialogs/mod.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            if !text.contains(dialog) || !fields.iter().any(|field| text.contains(field)) {
+                continue;
+            }
+            checked += 1;
+            if !answers.iter().any(|answer| text.contains(answer))
+                && !listed(ENTER_NOT_NEEDED, &name)
+            {
+                no_enter.push(name.clone());
+            }
+            if text.contains(submits)
+                && !text.contains(focus)
+                && !listed(FOCUS_NOT_ON_THE_FIELD, &name)
+            {
+                no_focus.push(name);
+            }
+        }
+        assert!(
+            checked >= 15,
+            "found only {checked} files with a dialog and a field"
+        );
+        assert!(
+            no_enter.is_empty(),
+            "a dialog field's Enter closes the dialog with nothing saved: {no_enter:?}"
+        );
+        assert!(
+            no_focus.is_empty(),
+            "a dialog that submits on Enter doesn't start on its field: {no_focus:?}"
+        );
+    }
 }
 
-/// Enter in a dialog's field, driven through gpui's keymap.
+/// Enter in a dialog's field, and on its primary button, driven through
+/// gpui's keymap.
 #[cfg(test)]
 mod enter_in_a_field {
     use gpui::{Entity, FocusHandle, Focusable, Render, TestAppContext, div, prelude::*};
+    use videorc_kit::button::Button;
     use videorc_kit::dialog::{Dialog, DialogHandle};
     use videorc_kit::input::{Input, InputState};
 
+    use super::submit_on_enter;
+
     struct RenameDialog {
         name: Entity<InputState>,
+        /// The Rename button's focus (Tab's stop after the field).
+        button: FocusHandle,
         handle: DialogHandle,
-        /// Answer Confirm around the field (the fix), or leave it to the Dialog.
+        /// Answer Confirm with `submit_on_enter` (the fix), or leave Enter to
+        /// the Dialog.
         answers_confirm: bool,
+        /// Each submit, by where it came from, and the name it took.
+        submits: Vec<&'static str>,
         submitted: Option<String>,
     }
 
     impl RenameDialog {
-        fn submit(&mut self, cx: &mut gpui::Context<Self>) {
+        fn submit(&mut self, from: &'static str, cx: &mut gpui::Context<Self>) {
+            self.submits.push(from);
             self.submitted = Some(self.name.read(cx).value().to_string());
         }
     }
@@ -302,21 +456,30 @@ mod enter_in_a_field {
             cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
             let field = Input::new("name", &self.name).accessibility_label("Name");
-            let field = if self.answers_confirm {
-                div()
-                    .on_action(cx.listener(|this, _: &gpui_base::actions::Confirm, _, cx| {
-                        this.submit(cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(field)
+            let rename = Button::new("rename")
+                .label("Rename")
+                .track_focus(&self.button)
+                .on_click(cx.listener(|this, _, _, cx| this.submit("click", cx)));
+            let (field, rename) = if self.answers_confirm {
+                (
+                    submit_on_enter(
+                        cx.listener(|this, _, _, cx| this.submit("field", cx)),
+                        field,
+                    ),
+                    submit_on_enter(
+                        cx.listener(|this, _, _, cx| this.submit("button", cx)),
+                        rename,
+                    ),
+                )
             } else {
-                div().child(field)
+                (div().child(field), div().child(rename))
             };
             let focus: FocusHandle = self.name.focus_handle(cx);
             div().size_full().child(
                 Dialog::new("rename", &self.handle, "Rename")
                     .initial_focus(focus)
-                    .child(field),
+                    .child(field)
+                    .footer(rename),
             )
         }
     }
@@ -328,8 +491,10 @@ mod enter_in_a_field {
         cx.update(videorc_kit::init);
         let (view, window) = cx.add_window_view(|window, cx| RenameDialog {
             name: cx.new(|cx| InputState::new(window, cx)),
+            button: cx.focus_handle().tab_stop(true),
             handle: DialogHandle::new(false),
             answers_confirm,
+            submits: Vec::new(),
             submitted: None,
         });
         window.run_until_parked();
@@ -339,16 +504,52 @@ mod enter_in_a_field {
         (view, window)
     }
 
+    fn state(
+        view: &Entity<RenameDialog>,
+        window: &mut gpui::VisualTestContext,
+    ) -> (Vec<&'static str>, Option<String>, bool) {
+        view.read_with(window, |view, _| {
+            (
+                view.submits.clone(),
+                view.submitted.clone(),
+                view.handle.is_open(),
+            )
+        })
+    }
+
+    /// A whole Enter press: key down (where the Dialog's `enter` binding
+    /// runs) and key up (where a focused button's keyboard click fires).
+    fn press_enter(window: &mut gpui::VisualTestContext) {
+        window.simulate_keystrokes("enter");
+        window.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        window.run_until_parked();
+    }
+
+    /// The focus moves from the name field to the Rename button, as Tab
+    /// takes it in the app (the test window has no Tab binding).
+    fn focus_the_button(view: &Entity<RenameDialog>, window: &mut gpui::VisualTestContext) {
+        let button = view.read_with(window, |view, _| view.button.clone());
+        window.update(|window, cx| button.focus(window, cx));
+        window.run_until_parked();
+        let (on_button, on_field) = window.update(|window, cx| {
+            (
+                button.is_focused(window),
+                view.read(cx).name.focus_handle(cx).is_focused(window),
+            )
+        });
+        assert!(on_button && !on_field, "the Rename button holds the focus");
+    }
+
     #[gpui::test]
-    fn enter_submits_and_the_dialog_stays_for_its_answer(cx: &mut TestAppContext) {
+    fn enter_submits_once_and_the_dialog_stays_for_its_answer(cx: &mut TestAppContext) {
         let (view, window) = open(cx, true);
         // The field took focus as the dialog opened: typing reaches it.
         window.simulate_input("Grind");
-        window.simulate_keystrokes("enter");
-        window.run_until_parked();
-        let (submitted, open) = view.read_with(window, |view, _| {
-            (view.submitted.clone(), view.handle.is_open())
-        });
+        press_enter(window);
+        let (submits, submitted, open) = state(&view, window);
+        assert_eq!(submits, ["field"], "one Enter submits exactly once");
         assert_eq!(submitted.as_deref(), Some("Grind"));
         assert!(open, "the owner closes the dialog once the write lands");
     }
@@ -359,12 +560,44 @@ mod enter_in_a_field {
     fn unanswered_enter_closes_the_dialog_without_submitting(cx: &mut TestAppContext) {
         let (view, window) = open(cx, false);
         window.simulate_input("Grind");
-        window.simulate_keystrokes("enter");
-        window.run_until_parked();
-        let (submitted, open) = view.read_with(window, |view, _| {
-            (view.submitted.clone(), view.handle.is_open())
-        });
-        assert_eq!(submitted, None);
+        press_enter(window);
+        let (submits, _, open) = state(&view, window);
+        assert!(submits.is_empty());
+        assert!(!open);
+    }
+
+    /// Review of #3162: Tab to Rename, then Enter. The Dialog's Confirm runs
+    /// on key down; answered around the button it renames once (the
+    /// button's own key-up click never arms, since the action stopped the
+    /// key), and the dialog stays.
+    #[gpui::test]
+    fn enter_on_the_focused_rename_button_renames_once(cx: &mut TestAppContext) {
+        let (view, window) = open(cx, true);
+        window.simulate_input("Grind");
+        focus_the_button(&view, window);
+        press_enter(window);
+        let (submits, submitted, open) = state(&view, window);
+        // Only the button's Confirm: no second submit from its key-up click.
+        assert_eq!(
+            submits,
+            ["button"],
+            "Enter on the button submits exactly once"
+        );
+        assert_eq!(submitted.as_deref(), Some("Grind"));
+        assert!(open);
+    }
+
+    /// The control: left to the Dialog, Enter on the focused button closes
+    /// the dialog on key down, and the button's key-up click finds the focus
+    /// gone: nothing renamed.
+    #[gpui::test]
+    fn unanswered_enter_on_the_button_closes_without_renaming(cx: &mut TestAppContext) {
+        let (view, window) = open(cx, false);
+        window.simulate_input("Grind");
+        focus_the_button(&view, window);
+        press_enter(window);
+        let (submits, _, open) = state(&view, window);
+        assert!(submits.is_empty(), "{submits:?}");
         assert!(!open);
     }
 }

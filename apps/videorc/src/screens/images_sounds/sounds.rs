@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::screens::dialogs::submit_on_enter;
 use gpui::{
-    Context, Entity, ExternalPaths, PathPromptOptions, SharedString, Window, div, prelude::*, px,
+    Context, Entity, ExternalPaths, Focusable, PathPromptOptions, SharedString, Window, div,
+    prelude::*, px,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -959,10 +961,19 @@ impl Render for SoundsPanel {
 
         let rename_dialog = Dialog::new("sound-rename", &self.rename, soundboard::RENAME_TITLE)
             .size(DialogSize::Sm)
-            .child(
+            // Typing renames at once (Win11 VM grind B2).
+            .initial_focus(self.rename_input.focus_handle(cx))
+            // Enter saves, as the button does (B1).
+            .child(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |panel, cx| panel.save_rename(window, cx))
+                    }
+                },
                 Input::new("sound-rename-name", &self.rename_input)
                     .accessibility_label(soundboard::NAME),
-            )
+            ))
             .footer(
                 Button::new("sound-rename-cancel")
                     .label(soundboard::CANCEL)
@@ -974,7 +985,13 @@ impl Render for SoundsPanel {
                         }
                     }),
             )
-            .footer(
+            .footer(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |panel, cx| panel.save_rename(window, cx))
+                    }
+                },
                 Button::new("sound-rename-save")
                     .label(soundboard::SAVE)
                     .on_click({
@@ -983,7 +1000,7 @@ impl Render for SoundsPanel {
                             entity.update(cx, |panel, cx| panel.save_rename(window, cx))
                         }
                     }),
-            );
+            ));
 
         div()
             .id("sounds-page")

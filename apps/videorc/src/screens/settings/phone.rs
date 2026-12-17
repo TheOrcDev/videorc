@@ -2,8 +2,8 @@
 //! with the kit's [`videorc_kit::qr_code::QrCode`].
 
 use super::*;
-use crate::screens::dialogs::after_open_change;
-use gpui::{AnyElement, AppContext, ClipboardItem};
+use crate::screens::dialogs::{after_open_change, submit_on_enter};
+use gpui::{AnyElement, AppContext, ClipboardItem, Focusable};
 use videorc_app_core::settings_page::remote::{
     PAIRING_TROUBLE_HINT_AFTER_MS, PHONE_NAME_MAX_CHARS, RemoteLanDevice, RemoteLanPairing,
     format_countdown, pairing_seconds_left, renamed_phone_name,
@@ -52,42 +52,60 @@ impl SettingsScreen {
             .take(PHONE_NAME_MAX_CHARS)
             .collect();
         let next = renamed_phone_name(&phone.name, &typed);
-        let id = phone.id.clone();
         Dialog::new("rename-phone-dialog", &self.rename, "Rename phone")
             .size(DialogSize::Sm)
             .description("So you can tell your phones apart.")
-            .child(
+            // Typing renames at once (Win11 VM grind B2).
+            .initial_focus(input.focus_handle(cx))
+            // Enter saves, as the button does (B1).
+            .child(submit_on_enter(
+                cx.listener(|this, _, window, cx| this.save_phone_name(window, cx)),
                 Input::new("phone-name", input)
                     .accessibility_label("Name")
                     .disabled(self.disabled()),
-            )
+            ))
             .footer(
                 Button::new("cancel-rename")
                     .label("Cancel")
                     .variant(ButtonVariant::Ghost)
                     .on_click(cx.listener(|this, _, window, cx| this.rename.close(window, cx))),
             )
-            .footer(
+            .footer(submit_on_enter(
+                cx.listener(|this, _, window, cx| this.save_phone_name(window, cx)),
                 Button::new("save-phone-name")
                     .label("Save")
                     .disabled(self.disabled() || next.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if !this.rename.is_open() {
-                            return;
-                        }
-                        let Some(name) = &next else {
-                            return;
-                        };
-                        this.rename.close(window, cx);
-                        this.request(
-                            "remote.lan.devices.rename",
-                            json!({"id":id, "name":name}),
-                            "Couldn't rename the phone. Try again.",
-                            cx,
-                        );
-                    })),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.save_phone_name(window, cx))),
+            ))
             .into_any_element()
+    }
+
+    /// Save in Rename phone, from the button or Enter: only what the button
+    /// would take (a new name, not while busy).
+    fn save_phone_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rename.is_open() || self.disabled() {
+            return;
+        }
+        let Some((phone, input)) = &self.phone_edit else {
+            return;
+        };
+        let typed: String = input
+            .read(cx)
+            .value()
+            .chars()
+            .take(PHONE_NAME_MAX_CHARS)
+            .collect();
+        let Some(name) = renamed_phone_name(&phone.name, &typed) else {
+            return;
+        };
+        let id = phone.id.clone();
+        self.rename.close(window, cx);
+        self.request(
+            "remote.lan.devices.rename",
+            json!({"id":id, "name":name}),
+            "Couldn't rename the phone. Try again.",
+            cx,
+        );
     }
 
     pub(super) fn begin_phone_pairing(&mut self, address: Option<String>, cx: &mut Context<Self>) {

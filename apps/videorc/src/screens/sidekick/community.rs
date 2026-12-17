@@ -1990,10 +1990,17 @@ fn render_person_card(
     body = body.child(actions);
 
     if state.linking && !blocks_x {
-        let mut link_block = div().flex().flex_col().gap(px(6.)).child(
-            Input::new("community-link-search", &state.link_search)
-                .accessibility_label(SAME_PERSON_AS),
-        );
+        // Enter in the search keeps the person's dialog open (left to the
+        // Dialog's Confirm, it closed the dialog).
+        let mut link_block =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(crate::screens::dialogs::hold_on_enter(
+                    Input::new("community-link-search", &state.link_search)
+                        .accessibility_label(SAME_PERSON_AS),
+                ));
         for hit in &state.link_hits {
             if hit.id == person.id {
                 continue;

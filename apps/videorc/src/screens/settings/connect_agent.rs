@@ -27,6 +27,8 @@ use videorc_app_core::settings_page::agents::{
 use videorc_app_core::supervisor::BackendState;
 use videorc_app_core::user_error::{Failure, UserErrorContext, user_error_message};
 use videorc_app_core::{BackendClient, Studio};
+
+use crate::screens::dialogs::submit_on_enter;
 use videorc_kit::{
     alert::{Alert, AlertVariant},
     badge::{Badge, BadgeVariant},
@@ -112,16 +114,15 @@ impl ConnectAgentDialog {
         cx.subscribe_in(
             &name,
             window,
-            |this, input, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
+            // Enter is the dialog's Confirm, answered around the field.
+            |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
                     let value = input.read(cx).value().to_string();
                     if value != default_agent_name(this.app) {
                         this.typed = true;
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => this.connect(cx),
-                _ => {}
             },
         )
         .detach();
@@ -447,11 +448,14 @@ impl ConnectAgentDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(label(agents::copy::NAME))
-                    .child(
+                    // Enter connects and the dialog stays for the answer (Win11
+                    // VM grind B1: left to the Dialog, Enter closed it first).
+                    .child(submit_on_enter(
+                        cx.listener(|this, _, _, cx| this.connect(cx)),
                         Input::new("connect-agent-name", &self.name)
                             .accessibility_label(agents::copy::NAME)
                             .disabled(self.pending),
-                    )
+                    ))
                     .child(
                         div()
                             .type_scale(text::META)
@@ -520,7 +524,9 @@ impl ConnectAgentDialog {
                     .disabled(self.pending)
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
-            .footer(
+            // Enter on the focused button connects too (never Cancel).
+            .footer(submit_on_enter(
+                cx.listener(|this, _, _, cx| this.connect(cx)),
                 Button::new("connect-agent-create")
                     .label(if self.pending {
                         agents::copy::CONNECTING
@@ -529,7 +535,7 @@ impl ConnectAgentDialog {
                     })
                     .disabled(!self.can_connect(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
-            )
+            ))
     }
 
     fn show_step(&self, shown: &Shown, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
