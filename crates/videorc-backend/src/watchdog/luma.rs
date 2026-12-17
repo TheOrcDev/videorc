@@ -395,10 +395,13 @@ mod tests {
         )
     }
 
+    /// Draws a shape with its top left at (x, y).
+    type DrawAt = fn(&mut Frame, u32, u32);
+
     /// The pointers a capture draws: a filled 44 px square (the worst
     /// case), an arrow, a hand with four fingers and a text I-beam, each in
     /// white with a black rim.
-    fn pointers() -> Vec<(&'static str, fn(&mut Frame, u32, u32))> {
+    fn pointers() -> Vec<(&'static str, DrawAt)> {
         vec![
             ("square", |f, x, y| f.rect(x, y, 44, 44, 255)),
             ("arrow", |f, x, y| {
