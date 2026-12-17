@@ -97,7 +97,8 @@ pub enum BackendPhase {
     Restarting,
     Ready,
     Stopping,
-    /// Failed or stopped: nothing more is coming on its own.
+    /// Failed, stopped, or ended by Windows ending the session: nothing more
+    /// is coming on its own.
     Ended,
 }
 
@@ -110,7 +111,9 @@ impl StatusLine {
             }
             BackendState::Ready { .. } => BackendPhase::Ready,
             BackendState::Stopping { .. } => BackendPhase::Stopping,
-            BackendState::Failed { .. } | BackendState::Stopped { .. } => BackendPhase::Ended,
+            BackendState::Failed { .. }
+            | BackendState::Stopped { .. }
+            | BackendState::SessionEnding { .. } => BackendPhase::Ended,
         };
         Self {
             text: backend.status_text(),
@@ -3700,6 +3703,15 @@ mod tests {
         assert_eq!(
             copy(&failed, &waiting),
             ("Videorc couldn't start its engine.".into(), false)
+        );
+
+        // Windows ending the session ended the backend: nothing restarts on
+        // its own, so no spinner either.
+        let session_ending = StatusLine::of(&BackendState::SessionEnding { generation: 1 });
+        assert_eq!(session_ending.phase, BackendPhase::Ended);
+        assert_eq!(
+            copy(&session_ending, &waiting),
+            (session_ending.text.clone(), false)
         );
     }
 
