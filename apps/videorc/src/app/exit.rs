@@ -6,7 +6,11 @@
 //! - **Held:** the app's Quit (⌘Q and the menu), the main window's close
 //!   button, Close Window (⌘W) on the main window, and on macOS the Dock's
 //!   Quit, a logout and a restart (`NSApplication terminate:`, answered by
-//!   `platform::macos::terminate`).
+//!   `platform::macos::terminate`). On Windows a sign-out, shutdown or
+//!   restart (Windows Update's too) waits while on air: the main window
+//!   carries the reason Windows shows on its "Videorc is preventing you from
+//!   signing out" screen, and the question goes up behind it
+//!   (`platform::windows::window_hooks`, gap M8).
 //! - **Asked by:** whatever shows the End livestream question, registered
 //!   with [`ExitGuard::set_answerer`] (`main.rs`: the Studio's stop
 //!   request, which the shell's End livestream dialog shows). It ends the
@@ -47,6 +51,10 @@ pub fn exit_kind(exit: StopExit) -> AppExitKind {
 /// The guard, the main window and whoever asks.
 pub struct ExitGuard {
     guard: Arc<Mutex<LiveExitGuard>>,
+    /// Windows: whether a livestream is on air, as the guard last read it,
+    /// for the main window's sign-out reason (gap M8).
+    #[cfg(target_os = "windows")]
+    on_air: Arc<tokio::sync::watch::Sender<bool>>,
     answerer: Option<Answerer>,
     main_window: Option<AnyWindowHandle>,
 }
@@ -63,6 +71,10 @@ impl ExitGuard {
     ) {
         let guard = Arc::new(Mutex::new(LiveExitGuard::default()));
         let follower = guard.clone();
+        #[cfg(target_os = "windows")]
+        let on_air = Arc::new(tokio::sync::watch::Sender::new(false));
+        #[cfg(target_os = "windows")]
+        let on_air_follower = on_air.clone();
         runtime.spawn(async move {
             loop {
                 let event = match events.recv().await {
@@ -81,10 +93,14 @@ impl ExitGuard {
                     BackendEvent::ConnectionClosed { .. } => guard.transport_lost(),
                     _ => {}
                 }
+                #[cfg(target_os = "windows")]
+                publish_on_air(&on_air_follower, &guard);
             }
         });
         cx.set_global(Self {
             guard,
+            #[cfg(target_os = "windows")]
+            on_air,
             answerer: None,
             main_window: None,
         });
@@ -109,6 +125,8 @@ impl ExitGuard {
         }
         let main = window.window_handle();
         cx.global_mut::<Self>().main_window = Some(main);
+        #[cfg(target_os = "windows")]
+        Self::hold_session_end(window, cx);
         window.on_window_should_close(cx, move |_, cx| {
             if !Self::may_exit(AppExitKind::Close, cx) {
                 return false;
@@ -127,6 +145,48 @@ impl ExitGuard {
             cx.defer(move |cx| Self::close_others(main, cx));
             true
         });
+    }
+
+    /// Windows (gap M8): while on air the main window holds a sign-out,
+    /// shutdown or restart with the reason Windows shows, and the End
+    /// livestream question goes up behind Windows' screen, as a quit's does.
+    /// Windows asks inside its own message, so the hook only sends; the
+    /// question goes up on the app's next turn.
+    #[cfg(target_os = "windows")]
+    fn hold_session_end(window: &Window, cx: &mut App) {
+        use crate::platform::windows::window_hooks;
+        let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let held = window_hooks::hold_session_end(
+            window,
+            Box::new(move || {
+                let _ = asks.send(());
+            }),
+        );
+        if let Err(error) = held {
+            eprintln!("[videorc-app] a sign-out while live can't ask first: {error}");
+            return;
+        }
+        cx.spawn(async move |cx| {
+            while asked.recv().await.is_some() {
+                cx.update(|cx| Self::may_exit(AppExitKind::Quit, cx));
+            }
+        })
+        .detach();
+        let mut on_air = cx.global::<Self>().on_air.subscribe();
+        cx.spawn(async move |_| {
+            loop {
+                let now = *on_air.borrow_and_update();
+                if let Err(error) = window_hooks::set_on_air(now) {
+                    eprintln!(
+                        "[videorc-app] the sign-out reason didn't follow the livestream: {error}"
+                    );
+                }
+                if on_air.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Every window but the main one closes.
@@ -228,6 +288,8 @@ impl ExitGuard {
             } else {
                 guard.transport_lost();
             }
+            #[cfg(target_os = "windows")]
+            publish_on_air(&this.on_air, &guard);
         }
     }
 
@@ -323,4 +385,11 @@ impl ExitGuard {
         }
         let _ = active.update(cx, |_, window, _| window.remove_window());
     }
+}
+
+/// Windows: the guard's on-air reading, sent only when it changed.
+#[cfg(target_os = "windows")]
+fn publish_on_air(on_air: &tokio::sync::watch::Sender<bool>, guard: &LiveExitGuard) {
+    let now = guard.livestream_on_air();
+    on_air.send_if_modified(|was| std::mem::replace(was, now) != now);
 }

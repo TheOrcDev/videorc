@@ -52,6 +52,16 @@ export const EXECUTABLE = 'Videorc.exe'
 export const BACKEND = 'videorc-backend.exe'
 export const BRIDGE = 'videorc-mcp.exe'
 export const WER_HELPER = 'videorc_wer_helper.dll'
+/**
+ * Where the backend lists the WER helper for Windows Error Reporting
+ * (`HELPER_MODULES_KEY`, `crates/videorc-wer-helper/src/windows_module.rs`),
+ * under HKCU: a value named by the DLL's full path. The uninstaller removes
+ * this install's values (gap L10), never the key.
+ */
+export const WER_HELPER_MODULES_KEY =
+  'Software\\Microsoft\\Windows\\Windows Error Reporting\\RuntimeExceptionHelperModules'
+/** The desktop shortcut, as Electron's installer made one (gap L10). */
+export const DESKTOP_SHORTCUT = '$DESKTOP\\${APP_NAME}.lnk'
 export const UNINSTALLER_EXE = 'Uninstall Videorc.exe'
 export const VERSION_FILE = 'resources/version.txt'
 export const STAGE_DIR = 'win-unpacked'
@@ -401,7 +411,9 @@ export function renderNsisScript({
     '}',
     "'@",
     'Add-Type -TypeDefinition $code',
-    '[VideorcShortcutAumid]::Set($env:VIDEORC_SHORTCUT_PATH, $env:VIDEORC_APP_USER_MODEL_ID)'
+    // One or more shortcuts, `|`-separated (a character no path holds): the
+    // Start Menu's and, when the installer makes it, the desktop's.
+    "foreach ($lnk in ($env:VIDEORC_SHORTCUT_PATH -split '\\|')) { if ($lnk) { [VideorcShortcutAumid]::Set($lnk, $env:VIDEORC_APP_USER_MODEL_ID) } }"
   ].join('\n')
 
   const stampAumidBase64 = Buffer.from(stampAumidPs, 'utf16le').toString('base64')
@@ -443,6 +455,7 @@ export function renderNsisScript({
     `!define UNINSTALL_REG_KEY "${UNINSTALL_REG_KEY}"`,
     `!define INSTALL_REG_KEY "${INSTALL_REG_KEY}"`,
     `!define URL_SCHEME_REG_KEY "${URL_SCHEME_REG_KEY}"`,
+    `!define WER_HELPER_MODULES_KEY "${WER_HELPER_MODULES_KEY}"`,
     `!define STAGING_DIR "${safeStagingDir}"`,
     `!define OUTPUT_EXE "${safeOutputExe}"`,
     `!define ICON_PATH "${safeIconPath}"`,
@@ -711,7 +724,17 @@ export function renderNsisScript({
           '',
           '  ; Start Menu shortcut with Electron AppUserModelID for toasts and taskbar pinning.',
           '  CreateShortcut "$SMPROGRAMS\\${APP_NAME}.lnk" "$INSTDIR\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0',
-          '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$SMPROGRAMS\\${APP_NAME}.lnk")\'',
+          '  StrCpy $R2 "$SMPROGRAMS\\${APP_NAME}.lnk"',
+          '',
+          "  ; Desktop shortcut, as Electron's installer made one (createDesktopShortcut, gap L10).",
+          "  ; An update keeps the person's choice: one they deleted stays deleted; one they",
+          "  ; kept (Electron's too) is pointed at this install again.",
+          '  ${If} $IsUpdatedRun != "1"',
+          `  ${'${OrIf}'} ${'${FileExists}'} "${DESKTOP_SHORTCUT}"`,
+          `    CreateShortcut "${DESKTOP_SHORTCUT}" "$INSTDIR\\${'${APP_EXECUTABLE}'}" "" "$INSTDIR\\resources\\icon.ico" 0`,
+          `    StrCpy $R2 "$R2|${DESKTOP_SHORTCUT}"`,
+          '  ${EndIf}',
+          '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$R2")\'',
           '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_APP_USER_MODEL_ID", w "${APP_ID}")\'',
           '  nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STAMP_AUMID_ENC}\'',
           '  Pop $0',
@@ -785,7 +808,12 @@ export function renderNsisScript({
           '',
           '  ; Remove shortcuts and per-user registry registrations.',
           '  Delete "$SMPROGRAMS\\${APP_NAME}.lnk"',
-          '  Delete "$DESKTOP\\${APP_NAME}.lnk"',
+          `  Delete "${DESKTOP_SHORTCUT}"`,
+          '  ; The backend listed its WER helper by full path (`videorc-wer-helper`); an',
+          '  ; install that came over from Electron listed the one in resources\\ too.',
+          "  ; Only these values go: the key is Windows', shared with other apps.",
+          `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\${WER_HELPER}"`,
+          `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\resources\\${WER_HELPER}"`,
           '  DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"',
           '  DeleteRegKey HKCU "${INSTALL_REG_KEY}"',
           '  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"',

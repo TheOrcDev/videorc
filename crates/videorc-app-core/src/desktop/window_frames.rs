@@ -293,6 +293,119 @@ pub fn preview_min_content_size(ratio: f64, bar: f64) -> (f64, f64) {
     (MIN_WIDTH, (MIN_WIDTH / ratio).round() + bar)
 }
 
+/// The least content at `ratio` that is no smaller than `floor` either way:
+/// the floating Preview's aspect lock on Windows, under the window's own
+/// least size (GPUI's `window_min_size`), so the lock never fights it at the
+/// smallest window (gap L3).
+pub fn aspect_min_content(ratio: f64, floor: (f64, f64)) -> (f64, f64) {
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        16.0 / 9.0
+    };
+    let width = floor.0.max(floor.1 * ratio).round();
+    (width, (width / ratio).round())
+}
+
+/// The edge or corner a drag-resize moves (Windows' `WMSZ_*`, in
+/// `WM_SIZING`'s `wParam`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizingEdge {
+    Left,
+    Right,
+    Top,
+    TopLeft,
+    TopRight,
+    Bottom,
+    BottomLeft,
+    BottomRight,
+}
+
+impl SizingEdge {
+    /// `WMSZ_LEFT` (1) to `WMSZ_BOTTOMRIGHT` (8); anything else is `None`.
+    pub fn from_wmsz(value: usize) -> Option<Self> {
+        Some(match value {
+            1 => Self::Left,
+            2 => Self::Right,
+            3 => Self::Top,
+            4 => Self::TopLeft,
+            5 => Self::TopRight,
+            6 => Self::Bottom,
+            7 => Self::BottomLeft,
+            8 => Self::BottomRight,
+            _ => return None,
+        })
+    }
+
+    fn moves_left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    fn moves_top(self) -> bool {
+        matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+}
+
+/// A window's outer edges in device pixels (Windows' `RECT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edges {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Electron's `setAspectRatio` on Windows (gap L3): the window a drag of
+/// `edge` proposes, conformed so its content keeps `ratio` (width / height)
+/// and is no smaller than `min_content`. `chrome` is the frame around the
+/// content (the title bar and borders), in the same device pixels.
+///
+/// A side drag drives its own dimension; a corner follows whichever
+/// dimension the pointer pulls further. The edges the drag doesn't move
+/// stay where they are. Without a usable ratio the proposal stands.
+pub fn aspect_sizing_edges(
+    edge: SizingEdge,
+    proposed: Edges,
+    chrome: (i32, i32),
+    ratio: f64,
+    min_content: (i32, i32),
+) -> Edges {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return proposed;
+    }
+    let width = f64::from((proposed.right - proposed.left - chrome.0).max(1));
+    let height = f64::from((proposed.bottom - proposed.top - chrome.1).max(1));
+    let (mut width, mut height) = match edge {
+        SizingEdge::Left | SizingEdge::Right => (width, width / ratio),
+        SizingEdge::Top | SizingEdge::Bottom => (height * ratio, height),
+        _ if width / ratio >= height => (width, width / ratio),
+        _ => (height * ratio, height),
+    };
+    let (min_width, min_height) = (f64::from(min_content.0), f64::from(min_content.1));
+    if width < min_width {
+        width = min_width;
+        height = min_width / ratio;
+    }
+    if height < min_height {
+        height = min_height;
+        width = min_height * ratio;
+    }
+    let outer_width = width.round() as i32 + chrome.0;
+    let outer_height = height.round() as i32 + chrome.1;
+    let mut edges = proposed;
+    if edge.moves_left() {
+        edges.left = edges.right - outer_width;
+    } else {
+        edges.right = edges.left + outer_width;
+    }
+    if edge.moves_top() {
+        edges.top = edges.bottom - outer_height;
+    } else {
+        edges.bottom = edges.top + outer_height;
+    }
+    edges
+}
+
 // --- the saved preferences ---
 
 /// The Preview window's file (`previewWindowPrefsPath`).
@@ -576,6 +689,180 @@ mod tests {
         assert_eq!(preview_min_content_size(16.0 / 9.0, 28.0), (320.0, 208.0));
         assert_eq!(preview_min_content_size(9.0 / 16.0, 0.0), (320.0, 569.0));
         assert_eq!(preview_min_content_size(f64::NAN, 0.0), (320.0, 180.0));
+    }
+
+    #[test]
+    fn the_aspect_lock_minimum_stays_above_the_window_minimum() {
+        // Windows' Preview window is never under 320x208: at 16:9 the lock's
+        // least content is as tall as that, wider than 320.
+        assert_eq!(
+            aspect_min_content(16.0 / 9.0, (320.0, 208.0)),
+            (370.0, 208.0)
+        );
+        // Portrait: the 320 width already gives more than 208 of height.
+        assert_eq!(
+            aspect_min_content(9.0 / 16.0, (320.0, 208.0)),
+            (320.0, 569.0)
+        );
+        // No ratio: 16:9.
+        assert_eq!(aspect_min_content(0.0, (320.0, 180.0)), (320.0, 180.0));
+    }
+
+    /// Gap L3: Windows' drag-resize keeps the floating Preview's content at
+    /// the output's aspect, as Electron's `setAspectRatio` does.
+    #[test]
+    fn a_drag_resize_keeps_the_content_at_the_output_aspect() {
+        let landscape = 16.0 / 9.0;
+        let portrait = 9.0 / 16.0;
+        // A 16 px wide frame and a 39 px tall one (borders and title bar).
+        let chrome = (16, 39);
+        let min = (320, 180);
+        let at = |left, top, width, height| Edges {
+            left,
+            top,
+            right: left + width + chrome.0,
+            bottom: top + height + chrome.1,
+        };
+        // The right edge pulled from 960 to 1280: the height follows down.
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::Right,
+                at(100, 50, 1280, 540),
+                chrome,
+                landscape,
+                min
+            ),
+            at(100, 50, 1280, 720)
+        );
+        // The left edge: the right edge stays put.
+        let left = aspect_sizing_edges(
+            SizingEdge::Left,
+            at(0, 50, 1280, 540),
+            chrome,
+            landscape,
+            min,
+        );
+        assert_eq!(left, at(0, 50, 1280, 720));
+        assert_eq!(left.right, at(0, 50, 1280, 540).right);
+        // The bottom edge pulled down: the width follows to the right.
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::Bottom,
+                at(100, 50, 960, 720),
+                chrome,
+                landscape,
+                min
+            ),
+            at(100, 50, 1280, 720)
+        );
+        // The top edge: the bottom stays put.
+        let top = aspect_sizing_edges(
+            SizingEdge::Top,
+            at(100, 0, 960, 720),
+            chrome,
+            landscape,
+            min,
+        );
+        assert_eq!(top.bottom, at(100, 0, 960, 720).bottom);
+        assert_eq!(
+            (
+                top.right - top.left - chrome.0,
+                top.bottom - top.top - chrome.1
+            ),
+            (1280, 720)
+        );
+        // A corner follows the dimension pulled further: straight down from
+        // the bottom-right grows the window, never leaves it as it was.
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::BottomRight,
+                at(100, 50, 960, 900),
+                chrome,
+                landscape,
+                min
+            ),
+            at(100, 50, 1600, 900)
+        );
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::BottomRight,
+                at(100, 50, 1600, 540),
+                chrome,
+                landscape,
+                min
+            ),
+            at(100, 50, 1600, 900)
+        );
+        // The top-left corner keeps the bottom-right corner.
+        let top_left = aspect_sizing_edges(
+            SizingEdge::TopLeft,
+            at(0, 0, 1600, 540),
+            chrome,
+            landscape,
+            min,
+        );
+        let proposed = at(0, 0, 1600, 540);
+        assert_eq!(
+            (top_left.right, top_left.bottom),
+            (proposed.right, proposed.bottom)
+        );
+        assert_eq!(top_left.bottom - top_left.top - chrome.1, 900);
+        // A vertical preset: a portrait window.
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::Bottom,
+                at(0, 0, 400, 960),
+                chrome,
+                portrait,
+                (320, 569)
+            ),
+            at(0, 0, 540, 960)
+        );
+        // Never smaller than the least size, at the aspect.
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::Right,
+                at(0, 0, 100, 540),
+                chrome,
+                landscape,
+                min
+            ),
+            at(0, 0, 320, 180)
+        );
+        assert_eq!(
+            aspect_sizing_edges(
+                SizingEdge::Bottom,
+                at(0, 0, 400, 300),
+                chrome,
+                portrait,
+                (320, 569)
+            ),
+            at(0, 0, 320, 569)
+        );
+        // No ratio: the drag stands.
+        let free = at(0, 0, 700, 300);
+        assert_eq!(
+            aspect_sizing_edges(SizingEdge::Right, free, chrome, 0.0, min),
+            free
+        );
+        assert_eq!(
+            aspect_sizing_edges(SizingEdge::Right, free, chrome, f64::NAN, min),
+            free
+        );
+    }
+
+    #[test]
+    fn the_sizing_edge_reads_windows_wmsz_values() {
+        assert_eq!(SizingEdge::from_wmsz(1), Some(SizingEdge::Left));
+        assert_eq!(SizingEdge::from_wmsz(2), Some(SizingEdge::Right));
+        assert_eq!(SizingEdge::from_wmsz(3), Some(SizingEdge::Top));
+        assert_eq!(SizingEdge::from_wmsz(4), Some(SizingEdge::TopLeft));
+        assert_eq!(SizingEdge::from_wmsz(5), Some(SizingEdge::TopRight));
+        assert_eq!(SizingEdge::from_wmsz(6), Some(SizingEdge::Bottom));
+        assert_eq!(SizingEdge::from_wmsz(7), Some(SizingEdge::BottomLeft));
+        assert_eq!(SizingEdge::from_wmsz(8), Some(SizingEdge::BottomRight));
+        assert_eq!(SizingEdge::from_wmsz(0), None);
+        assert_eq!(SizingEdge::from_wmsz(9), None);
     }
 
     #[test]
