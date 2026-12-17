@@ -13,6 +13,7 @@ mod agent_config;
 mod agent_confirm;
 mod agent_health;
 mod agent_library;
+mod agent_library_jobs;
 mod agent_look;
 mod agent_mcp;
 mod agent_prepare;

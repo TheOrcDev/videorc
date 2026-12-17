@@ -288,6 +288,25 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "edit_marker" => Some(|state, agent, args| {
             Box::pin(crate::agent_assets::edit_marker(state, agent, args))
         }),
+        // Plan 266 M4 (agent_library_jobs.rs).
+        "manage_clean_cut" => Some(|state, agent, args| {
+            Box::pin(crate::agent_library_jobs::manage_clean_cut(
+                state, agent, args,
+            ))
+        }),
+        "duplicate_recording" => Some(|state, agent, args| {
+            Box::pin(crate::agent_library_jobs::duplicate_recording(
+                state, agent, args,
+            ))
+        }),
+        "reduce_noise" => Some(|state, agent, args| {
+            Box::pin(crate::agent_library_jobs::reduce_noise(state, agent, args))
+        }),
+        "read_recording_chat" => Some(|state, agent, args| {
+            Box::pin(crate::agent_library_jobs::read_recording_chat(
+                state, agent, args,
+            ))
+        }),
         _ => None,
     }
 }
