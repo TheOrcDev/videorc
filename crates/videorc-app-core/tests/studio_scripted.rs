@@ -1823,7 +1823,7 @@ async fn the_background_recheck_unblocks_record_when_ffmpeg_answers() {
     assert_eq!(transport(&studio).record_blocked, None);
 }
 
-/// B11: a binary that isn't there is missing at once, is never rescheduled,
+/// B11: a binary that isn't there is missing at once (never "checking"),
 /// and a Record that asks again still finds it missing.
 #[tokio::test]
 async fn a_missing_ffmpeg_stays_missing() {
@@ -1837,7 +1837,7 @@ async fn a_missing_ffmpeg_stays_missing() {
     studio.set_test_pattern(true).await.unwrap();
     let snapshot = studio.snapshot();
     assert!(snapshot.health.ffmpeg_missing());
-    assert_eq!(snapshot.health.ffmpeg_recheck_due, None, "no rechecks");
+    assert!(!snapshot.health.ffmpeg_checking());
 
     let message = "Videorc's recorder isn't available. Export a support bundle from Health.";
     assert_eq!(
@@ -1849,6 +1849,38 @@ async fn a_missing_ffmpeg_stays_missing() {
     assert_eq!(backend.count("health.ping"), 2);
     assert!(studio.snapshot().health.ffmpeg_missing());
     assert_eq!(backend.count("session.start"), 0);
+}
+
+/// B11 (#3174's VM pass): a backend started again after Windows' session
+/// end was called off read FFmpeg as missing, and Record and Go Live stayed
+/// blocked until a relaunch. The new connection's bootstrap schedules a
+/// recheck from the first wait, and the recheck unblocks Record.
+#[tokio::test]
+async fn a_restarted_backend_that_reads_ffmpeg_missing_is_asked_again() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    assert!(studio.snapshot().health.ffmpeg_available());
+
+    // The backend dies and a fresh one comes up; its probe fails.
+    let mut failed = health_ffmpeg_missing();
+    failed.ffmpeg.message = Some("exit code: 0x40010004".to_string());
+    backend.with(|script| script.health_answers.push_back(failed));
+    studio.handle_event(ready()).await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_missing());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "the restarted backend's probe is asked again"
+    );
+
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+    assert_eq!(transport(&studio).record_blocked, None);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
 }
 
 #[tokio::test]
