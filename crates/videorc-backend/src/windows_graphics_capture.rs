@@ -550,59 +550,77 @@ fn winrt_device(device: &ID3D11Device) -> windows::core::Result<IDirect3DDevice>
 /// B9: the pool's buffers keep the size they were created at. When the
 /// captured display changes size, the frame that says so still sits in an
 /// old buffer (clipped when the display grew), so the pool is recreated at
-/// the new content size and that one frame is dropped; the next arrives at
-/// the new size. `Recreate` keeps the session and this callback, so the
-/// capture never stops.
+/// the new content size and the frame is dropped. `Recreate` keeps the
+/// session and this callback, so the capture never stops.
+///
+/// Two rules keep a stale buffer from ever being published:
+/// - the decision reads the texture the frame really sits in, so a frame
+///   captured into an old buffer before the recreate and handed out after
+///   it is dropped, not published at a size its texture does not have;
+/// - the pool lock is held from `TryGetNextFrame` to the copy, so two
+///   callbacks on the free-threaded pool decide one after the other and the
+///   pool is recreated once per size.
 fn capture_next_frame(
     frame_pool: &Direct3D11CaptureFramePool,
     pool_size: &Mutex<PoolSize>,
     owned_frames: &Mutex<OwnedFrameSlots>,
 ) -> windows::core::Result<Option<WindowsCaptureFrame>> {
+    let mut pool = pool_size
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let frame = frame_pool.TryGetNextFrame()?;
     let size = frame.ContentSize()?;
-    {
-        let mut pool = pool_size
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let action = pool_frame_action(
-            (size.Width, size.Height),
-            (pool.size.Width, pool.size.Height),
-        );
-        match action {
-            PoolFrame::Use => {}
-            PoolFrame::Skip => {
-                frame.Close()?;
-                return Ok(None);
-            }
-            PoolFrame::RecreateAndSkip { width, height } => {
-                tracing::info!(
-                    "[videorc-capture-sizing] wgc pool {}x{} -> content {width}x{height}: recreating the frame pool",
-                    pool.size.Width,
-                    pool.size.Height,
-                );
-                frame.Close()?;
-                frame_pool.Recreate(
-                    &winrt_device(&pool.device)?,
-                    CAPTURE_PIXEL_FORMAT,
-                    CAPTURE_QUEUE_DEPTH as i32,
-                    size,
-                )?;
-                pool.size = size;
-                return Ok(None);
-            }
+    let surface = frame.Surface()?;
+    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+    let pool_texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }?;
+    let mut buffer_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { pool_texture.GetDesc(&mut buffer_desc) };
+    let buffer = (
+        i32::try_from(buffer_desc.Width).unwrap_or(i32::MAX),
+        i32::try_from(buffer_desc.Height).unwrap_or(i32::MAX),
+    );
+    let action = pool_frame_action(
+        (size.Width, size.Height),
+        buffer,
+        (pool.size.Width, pool.size.Height),
+    );
+    match action {
+        PoolFrame::Use => {}
+        PoolFrame::Skip => {
+            // Let go of the buffer's texture before handing the buffer back.
+            drop((pool_texture, access, surface));
+            frame.Close()?;
+            return Ok(None);
+        }
+        PoolFrame::RecreateAndSkip { width, height } => {
+            drop((pool_texture, access, surface));
+            tracing::info!(
+                "[videorc-capture-sizing] wgc pool {}x{} (buffer {}x{}) -> content {width}x{height}: recreating the frame pool",
+                pool.size.Width,
+                pool.size.Height,
+                buffer.0,
+                buffer.1,
+            );
+            frame.Close()?;
+            frame_pool.Recreate(
+                &winrt_device(&pool.device)?,
+                CAPTURE_PIXEL_FORMAT,
+                CAPTURE_QUEUE_DEPTH as i32,
+                size,
+            )?;
+            // Only after a recreate that worked: a failed one is reported
+            // and the next frame asks again.
+            pool.size = size;
+            return Ok(None);
         }
     }
     let timestamp_100ns = frame.SystemRelativeTime()?.Duration;
-    let copied = {
-        let surface = frame.Surface()?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-        let pool_texture = unsafe { access.GetInterface::<ID3D11Texture2D>() }?;
-        owned_frames
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .copy_from(&pool_texture)?
-    };
+    let copied = owned_frames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .copy_from(&pool_texture)?;
     frame.Close()?;
+    drop(pool);
     Ok(copied.map(|texture| WindowsCaptureFrame {
         texture,
         width: size.Width.max(0) as u32,

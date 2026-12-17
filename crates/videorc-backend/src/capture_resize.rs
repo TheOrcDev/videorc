@@ -6,10 +6,15 @@
 //! 1024x768 buffer with a 1280x800 `ContentSize`, the CPU readback refused it
 //! ("content 1280x800 exceeded texture 1024x768"), the source went to Failed
 //! and nothing restarted it. The standard WGC answer is to recreate the pool
-//! at the new content size from the frame callback and drop the one frame
-//! that arrived in the old buffer: the next frame comes at the new size, so
-//! the Preview, the compositor (which fits each frame by its own size) and a
-//! running take carry on with no Failed state and no cut.
+//! at the new content size from the frame callback and drop every frame
+//! whose buffer is not its content's size: the frames after the recreate come
+//! at the new size, so the Preview, the compositor (which fits each frame by
+//! its own size) and a running take carry on with no Failed state and no cut.
+//!
+//! The decision reads the buffer the frame really sits in, not only the size
+//! the pool was last recreated at: a frame captured into an old buffer before
+//! the recreate can still be handed out after it, already reporting the new
+//! content size.
 //!
 //! A direct D3D11 recording (the WGC texture straight into Media Foundation)
 //! needs two more answers when its source texture changes size mid-take: new
@@ -23,28 +28,40 @@
 
 use crate::scene_geometry::{PixelRect, SignedPixelRect, contain_rect_pixels};
 
-/// What the frame callback does with a frame, given its content size and the
-/// size the frame pool was created (or last recreated) at.
+/// What the frame callback does with a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolFrame {
-    /// The frame fills its buffer: copy it and publish it.
+    /// The frame fills its buffer exactly: copy it and publish it.
     Use,
     /// The display changed size: recreate the pool at this size and drop
     /// this frame, whose buffer is still the old size (clipped when the
     /// display grew, padded when it shrank).
     RecreateAndSkip { width: i32, height: i32 },
-    /// No content to show (a zero size while the display mode switches):
-    /// drop the frame and keep the pool as it is.
+    /// Drop the frame and keep the pool: no content (a zero size while the
+    /// display mode switches), or an old buffer queued before a recreate
+    /// that already asked for this content size.
     Skip,
 }
 
-pub(crate) fn pool_frame_action(content: (i32, i32), pool: (i32, i32)) -> PoolFrame {
+/// `content` is the frame's `ContentSize`, `buffer` the size of the texture
+/// it was captured into, and `pool` the size the pool was created or last
+/// recreated at. Only a frame whose buffer is exactly its content is used,
+/// so a published frame never claims more pixels than its texture holds
+/// (B9's "content exceeded texture") nor carries padding.
+pub(crate) fn pool_frame_action(
+    content: (i32, i32),
+    buffer: (i32, i32),
+    pool: (i32, i32),
+) -> PoolFrame {
     let (width, height) = content;
     if width <= 0 || height <= 0 {
         return PoolFrame::Skip;
     }
-    if content == pool {
+    if buffer == content {
         PoolFrame::Use
+    } else if pool == content {
+        // The recreate already happened; this buffer predates it.
+        PoolFrame::Skip
     } else {
         PoolFrame::RecreateAndSkip { width, height }
     }
@@ -68,13 +85,27 @@ pub(crate) fn fitted_source_rect(
         height: output_height,
     };
     let fitted = contain_rect_pixels(f64::from(source_width), f64::from(source_height), output);
-    PixelRect {
+    let mut rect = PixelRect {
         x: u32::try_from(fitted.x).unwrap_or(0),
         y: u32::try_from(fitted.y).unwrap_or(0),
         width: fitted.width,
         height: fitted.height,
+    };
+    // A source a hair off the output's shape (1366x768 into 1920x1080 fits
+    // as 1920x1079) would leave a 1 px black row: fill that axis instead.
+    if output_width.saturating_sub(rect.width) <= FIT_SNAP_PX {
+        rect.x = 0;
+        rect.width = output_width;
     }
+    if output_height.saturating_sub(rect.height) <= FIT_SNAP_PX {
+        rect.y = 0;
+        rect.height = output_height;
+    }
+    rect
 }
+
+/// A bar this thin or thinner is rounding, not a different shape.
+const FIT_SNAP_PX: u32 = 1;
 
 /// A fixed set of reusable slots (encoder surfaces) that can be swapped for a
 /// new set while some old ones are still in flight. Slot indices are stable
@@ -202,10 +233,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_grown_or_shrunk_display_recreates_the_pool_and_drops_the_one_old_frame() {
-        // The Win11 VM shape: the pool was made at 1024x768, the display grew.
+    fn a_grown_or_shrunk_display_recreates_the_pool_and_drops_the_old_frame() {
+        // The Win11 VM shape: pool and buffers at 1024x768, the display grew.
         assert_eq!(
-            pool_frame_action((1280, 800), (1024, 768)),
+            pool_frame_action((1280, 800), (1024, 768), (1024, 768)),
             PoolFrame::RecreateAndSkip {
                 width: 1280,
                 height: 800
@@ -213,7 +244,7 @@ mod tests {
         );
         // Shrinking recreates too: a padded buffer is not the picture.
         assert_eq!(
-            pool_frame_action((800, 600), (1024, 768)),
+            pool_frame_action((800, 600), (1024, 768), (1024, 768)),
             PoolFrame::RecreateAndSkip {
                 width: 800,
                 height: 600
@@ -221,17 +252,87 @@ mod tests {
         );
         // Only one dimension changed (a rotation to a same-width mode).
         assert_eq!(
-            pool_frame_action((1024, 1280), (1024, 768)),
+            pool_frame_action((1024, 1280), (1024, 768), (1024, 768)),
             PoolFrame::RecreateAndSkip {
                 width: 1024,
                 height: 1280
             }
         );
-        // After the recreate the pool matches and frames publish again.
-        assert_eq!(pool_frame_action((1280, 800), (1280, 800)), PoolFrame::Use);
+        // A buffer of the new size publishes again.
+        assert_eq!(
+            pool_frame_action((1280, 800), (1280, 800), (1280, 800)),
+            PoolFrame::Use
+        );
         // A zero size mid mode switch is never a pool size.
-        assert_eq!(pool_frame_action((0, 800), (1280, 800)), PoolFrame::Skip);
-        assert_eq!(pool_frame_action((1280, -1), (1280, 800)), PoolFrame::Skip);
+        assert_eq!(
+            pool_frame_action((0, 800), (1280, 800), (1280, 800)),
+            PoolFrame::Skip
+        );
+        assert_eq!(
+            pool_frame_action((1280, -1), (1280, 800), (1280, 800)),
+            PoolFrame::Skip
+        );
+    }
+
+    /// The pool as the frame callback drives it, under its lock: what it
+    /// publishes and how many times it recreates.
+    struct SimulatedPool {
+        size: (i32, i32),
+        recreates: usize,
+    }
+
+    impl SimulatedPool {
+        fn frame(&mut self, content: (i32, i32), buffer: (i32, i32)) -> PoolFrame {
+            let action = pool_frame_action(content, buffer, self.size);
+            if let PoolFrame::RecreateAndSkip { width, height } = action {
+                self.size = (width, height);
+                self.recreates += 1;
+            }
+            action
+        }
+    }
+
+    #[test]
+    fn a_frame_queued_in_an_old_buffer_after_the_recreate_is_dropped_not_published() {
+        let mut pool = SimulatedPool {
+            size: (1024, 768),
+            recreates: 0,
+        };
+        assert_eq!(pool.frame((1024, 768), (1024, 768)), PoolFrame::Use);
+        // The display grows. Frame A recreates; frame B was already captured
+        // into the other old buffer and arrives (or runs in a second callback
+        // at once) after the recreate, reporting the new content size.
+        assert_eq!(
+            pool.frame((1280, 800), (1024, 768)),
+            PoolFrame::RecreateAndSkip {
+                width: 1280,
+                height: 800
+            }
+        );
+        assert_eq!(pool.frame((1280, 800), (1024, 768)), PoolFrame::Skip);
+        // No second recreate for the same size.
+        assert_eq!(pool.recreates, 1);
+        // The first frame in a new buffer publishes.
+        assert_eq!(pool.frame((1280, 800), (1280, 800)), PoolFrame::Use);
+
+        // An old buffer reporting the OLD size after the recreate fills its
+        // buffer exactly: a true picture, published as it is.
+        assert_eq!(pool.frame((1024, 768), (1024, 768)), PoolFrame::Use);
+        assert_eq!(pool.recreates, 1);
+
+        // Grow again before the first recreate's frames arrive: one recreate
+        // per size, and nothing published from a buffer of another size.
+        assert_eq!(
+            pool.frame((1920, 1080), (1280, 800)),
+            PoolFrame::RecreateAndSkip {
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(pool.frame((1920, 1080), (1280, 800)), PoolFrame::Skip);
+        assert_eq!(pool.frame((1920, 1080), (1024, 768)), PoolFrame::Skip);
+        assert_eq!(pool.frame((1920, 1080), (1920, 1080)), PoolFrame::Use);
+        assert_eq!(pool.recreates, 2);
     }
 
     #[test]
@@ -267,6 +368,18 @@ mod tests {
         );
         // A degenerate source keeps the whole output.
         assert_eq!(fitted_source_rect(0, 0, 1920, 1080), full);
+        // A near-16:9 display (1366x768 fits as 1920x1079) fills the output
+        // instead of leaving a 1 px black row; the same in portrait.
+        assert_eq!(fitted_source_rect(1366, 768, 1920, 1080), full);
+        assert_eq!(
+            fitted_source_rect(768, 1366, 1080, 1920),
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1080,
+                height: 1920
+            }
+        );
     }
 
     #[test]
