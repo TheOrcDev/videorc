@@ -8668,3 +8668,88 @@ async fn the_srt_input_is_read_until_it_lands_and_again_after_lost_events() {
     assert_eq!(backend.count("srtInput.get"), 3);
     driver.abort();
 }
+
+/// B8: the supervisor's `SessionEnding` (Windows ended the engine as it
+/// began to sign out) reaches the Studio through `follow_session_end`, the
+/// way `main.rs` wires it. After Cancel, the reconnect's recovery reports
+/// the session Windows ended as Windows' doing, once: the bootstrap clears
+/// the mark, so the next real failure is "stopped unexpectedly" again.
+#[tokio::test]
+async fn a_session_a_windows_sign_out_ended_is_reported_as_windows_doing_once() {
+    use videorc_app_core::BackendState;
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    let mut effects = studio.effects();
+    studio.handle_event(ready()).await;
+    let (supervisor_state, supervisor) = tokio::sync::watch::channel(BackendState::Starting {
+        generation: 1,
+        attempt: None,
+    });
+    let follower = tokio::spawn(studio.clone().follow_session_end(supervisor));
+
+    let lose_while_live = |session: &'static str| {
+        let studio = studio.clone();
+        let backend = backend.clone();
+        async move {
+            studio
+                .handle_event(BackendEvent::RecordingStatus(Box::new(live(session))))
+                .await;
+            studio
+                .handle_event(BackendEvent::ConnectionClosed {
+                    reason: "the backend was ended".to_string(),
+                })
+                .await;
+            backend.with(|script| {
+                script
+                    .status_answers
+                    .push_back(status(RecordingState::Failed, Some(session)));
+            });
+        }
+    };
+
+    // Windows ends the engine, then asks; the person presses Cancel.
+    lose_while_live("w1").await;
+    supervisor_state
+        .send(BackendState::SessionEnding { generation: 1 })
+        .unwrap();
+    // The follower runs on this runtime: let it see the state.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    supervisor_state
+        .send(BackendState::Starting {
+            generation: 2,
+            attempt: None,
+        })
+        .unwrap();
+    drain(&mut effects);
+    studio.handle_event(ready()).await;
+    let notice = studio
+        .snapshot()
+        .session
+        .notice
+        .expect("the recovered notice");
+    assert_eq!(notice.session_id.as_deref(), Some("w1"));
+    assert_eq!(notice.title(), "Windows ended the livestream");
+    assert!(
+        notice.message.contains("before you can press Cancel"),
+        "{}",
+        notice.message
+    );
+    studio.dismiss_notice();
+
+    // A later, real failure is Videorc's own again.
+    lose_while_live("w2").await;
+    studio.handle_event(ready()).await;
+    let notice = studio
+        .snapshot()
+        .session
+        .notice
+        .expect("the recovered notice");
+    assert_eq!(notice.session_id.as_deref(), Some("w2"));
+    assert_eq!(notice.title(), "Livestream stopped unexpectedly");
+
+    drop(supervisor_state);
+    tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+        .await
+        .expect("the follower ends with the supervisor")
+        .unwrap();
+}

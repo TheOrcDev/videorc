@@ -1983,8 +1983,12 @@ mod tests {
         let notice =
             notice_of(back.recover_failure(&failed("w1"), SessionActivity::LiveStream, now));
         assert!(notice.ended_by_windows);
-        assert_eq!(notice.title(), "Windows sign-out ended the livestream");
-        assert!(notice.message.contains("as soon as a sign-out starts"));
+        assert_eq!(notice.title(), "Windows ended the livestream");
+        assert!(
+            notice
+                .message
+                .contains("as soon as you start to sign out or shut down")
+        );
         assert!(
             !notice.message.contains("Library"),
             "a livestream saved no file"
@@ -2002,7 +2006,7 @@ mod tests {
             SessionActivity::RecordAndStream,
             now,
         ));
-        assert_eq!(notice.title(), "Windows sign-out ended the livestream");
+        assert_eq!(notice.title(), "Windows ended the livestream");
         assert!(notice.message.contains("Library"));
 
         // A mark the backend's return found no session for never reaches a

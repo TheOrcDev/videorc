@@ -17,6 +17,9 @@ impl Hub {
                 attempt: Some(attempt),
             },
             BackendState::Failed { .. } => B::Failed,
+            // B8: Windows ended the engine for a sign-out or shutdown; it
+            // is not recovering, and Cancel brings it back fresh.
+            BackendState::SessionEnding { .. } => B::EndedByWindows,
             _ => return,
         };
         sources::app::publish_backend_lifecycle(&mut self.store, state, now());
@@ -592,6 +595,76 @@ mod tests {
             rig.behind_the_bell(cx),
             0,
             "the answer is not filed behind the bell"
+        );
+    }
+
+    /// B8: Windows ends the engine about 100 ms before it asks Videorc
+    /// whether it may sign out, so "Videorc is recovering" is up when the
+    /// state becomes `SessionEnding`. The real Hub withdraws it, and the
+    /// fresh start after Cancel never says "Videorc recovered".
+    #[gpui::test]
+    fn a_windows_sign_out_withdraws_the_recovering_card(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+        use videorc_app_core::supervisor::ExitSummary;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+        let titles = |cx: &mut gpui::TestAppContext| {
+            rig.hub.read_with(cx, |hub, _| {
+                hub.store
+                    .snapshot()
+                    .iter()
+                    .map(|entry| entry.title.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let feed = |state: BackendState, cx: &mut gpui::TestAppContext| {
+            rig.hub.update(cx, |hub, _| hub.backend(state));
+        };
+
+        feed(
+            BackendState::Restarting {
+                generation: 1,
+                attempt: 1,
+                delay: Duration::from_millis(500),
+                exit: ExitSummary {
+                    code: Some(1_073_807_364),
+                    signal: None,
+                },
+            },
+            cx,
+        );
+        assert_eq!(titles(cx), ["Videorc is recovering"]);
+        feed(BackendState::SessionEnding { generation: 1 }, cx);
+        assert!(titles(cx).is_empty(), "{:?}", titles(cx));
+        // Cancel: a fresh start, then ready.
+        feed(
+            BackendState::Starting {
+                generation: 2,
+                attempt: None,
+            },
+            cx,
+        );
+        feed(
+            BackendState::Ready {
+                generation: 2,
+                bootstrap: videorc_app_core::BackendBootstrap {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    token: "t".into(),
+                    admin_token: "a".into(),
+                    pid: 2,
+                    start: None,
+                    parent_pid: None,
+                    managed_asset_roots: None,
+                },
+            },
+            cx,
+        );
+        assert!(
+            titles(cx).is_empty(),
+            "no \"Videorc recovered\": {:?}",
+            titles(cx)
         );
     }
 

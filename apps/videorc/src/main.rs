@@ -496,22 +496,7 @@ fn main() -> Result<()> {
     });
     // B8: Windows ended the backend for a sign-out. If the person cancels,
     // the session it ended is reported as Windows' doing, not a surprise.
-    let mut session_ending = supervisor.state();
-    let session_ending_studio = studio.clone();
-    runtime.spawn(async move {
-        loop {
-            let ended_by_windows = matches!(
-                &*session_ending.borrow_and_update(),
-                videorc_app_core::BackendState::SessionEnding { .. }
-            );
-            if ended_by_windows {
-                session_ending_studio.note_backend_ended_by_windows();
-            }
-            if session_ending.changed().await.is_err() {
-                break;
-            }
-        }
-    });
+    runtime.spawn(studio.clone().follow_session_end(supervisor.state()));
     let mut connection_lines = client.state();
     runtime.spawn(async move {
         loop {

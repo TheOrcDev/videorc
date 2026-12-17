@@ -95,9 +95,15 @@ pub fn global_shortcuts_registered() -> Resolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendLifecycle {
     Running,
-    Restarting { attempt: Option<u32> },
+    Restarting {
+        attempt: Option<u32>,
+    },
     Failed,
     Lost,
+    /// B8: Windows ended the engine as it began to sign out or shut down.
+    /// Not a crash: the recovering card goes, and no "Videorc recovered"
+    /// follows (the session it ended has its own notice after Cancel).
+    EndedByWindows,
 }
 
 /// `publishBackendLifecycle` (F-014): a backend crash is said, never a
@@ -126,6 +132,7 @@ pub fn publish_backend_lifecycle(store: &mut Store, state: BackendLifecycle, now
             },
             now,
         ),
+        BackendLifecycle::EndedByWindows => store.withdraw(BACKEND_KEY, None, now),
         BackendLifecycle::Failed | BackendLifecycle::Lost => store.publish(
             Input {
                 key: BACKEND_KEY.into(),
@@ -518,6 +525,29 @@ mod tests {
         publish_backend_lifecycle(&mut lost, BackendLifecycle::Lost, 1_000);
         assert_eq!(lost.snapshot()[0].tone, Tone::Urgent);
         assert_eq!(lost.snapshot()[0].title, "Videorc needs a restart");
+    }
+
+    /// B8: Windows ends the engine about 100 ms before it asks Videorc, so
+    /// the recovering card is up when the sign-out screen comes. It goes,
+    /// and the fresh start after Cancel never reads "Videorc recovered".
+    #[test]
+    fn a_windows_sign_out_withdraws_the_recovering_card() {
+        let mut store = Store::new(0, 0);
+        publish_backend_lifecycle(
+            &mut store,
+            BackendLifecycle::Restarting { attempt: Some(1) },
+            1_000,
+        );
+        assert_eq!(store.snapshot().len(), 1);
+        publish_backend_lifecycle(&mut store, BackendLifecycle::EndedByWindows, 1_100);
+        assert!(store.snapshot().is_empty(), "{:?}", store.snapshot());
+        publish_backend_lifecycle(&mut store, BackendLifecycle::Running, 9_000);
+        assert!(store.snapshot().is_empty(), "no \"Videorc recovered\"");
+        // Restarts that gave up during the screen go too.
+        let mut gave_up = Store::new(0, 0);
+        publish_backend_lifecycle(&mut gave_up, BackendLifecycle::Failed, 1_000);
+        publish_backend_lifecycle(&mut gave_up, BackendLifecycle::EndedByWindows, 1_100);
+        assert!(gave_up.snapshot().is_empty());
     }
 
     #[test]

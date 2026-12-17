@@ -50,8 +50,7 @@ impl AppExitKind {
 /// its FFmpeg) as the sign-out starts, before it asks any window, and
 /// Cancel can't bring them back. So the reason says so, and what Cancel
 /// still gives: Videorc, ready to go live again.
-pub const SESSION_END_BLOCK_REASON: &str =
-    "Signing out already ended your livestream. Press Cancel to stay and go live again in Videorc.";
+pub const SESSION_END_BLOCK_REASON: &str = "Windows already ended your livestream when it started closing apps. Press Cancel to stay and go live again in Videorc.";
 
 /// `LiveExitGuard`.
 #[derive(Debug, Clone, Default)]

@@ -244,12 +244,12 @@ pub mod copy {
     /// `sessionRuntimeNoticeTitle` for a session that died.
     pub const LIVESTREAM_STOPPED_UNEXPECTEDLY: &str = "Livestream stopped unexpectedly";
     pub const RECORDING_STOPPED_UNEXPECTEDLY: &str = "Recording stopped unexpectedly";
-    /// B8: a session Windows ended when the person began to sign out (and
-    /// then pressed Cancel). Windows ends Videorc's engine before it shows
-    /// its sign-out screen, so Cancel can't save the session.
-    pub const WINDOWS_SIGN_OUT_ENDED_LIVESTREAM: &str = "Windows sign-out ended the livestream";
-    pub const WINDOWS_SIGN_OUT_ENDED_RECORDING: &str = "Windows sign-out ended the recording";
-    pub const WINDOWS_SIGN_OUT_ENDED_DETAIL: &str = "Windows closes Videorc's engine as soon as a sign-out starts, before you can press Cancel. Videorc is ready again.";
+    /// B8: a session Windows ended when the person began to sign out, shut
+    /// down or restart (and then pressed Cancel). Windows ends Videorc's
+    /// engine before it shows its screen, so Cancel can't save the session.
+    pub const WINDOWS_SIGN_OUT_ENDED_LIVESTREAM: &str = "Windows ended the livestream";
+    pub const WINDOWS_SIGN_OUT_ENDED_RECORDING: &str = "Windows ended the recording";
+    pub const WINDOWS_SIGN_OUT_ENDED_DETAIL: &str = "Windows closes Videorc's engine as soon as you start to sign out or shut down, before you can press Cancel. Videorc is ready again.";
     pub const WINDOWS_SIGN_OUT_RECORDING_RECOVERED: &str =
         "Videorc recovers what it recorded up to then into the Library.";
     /// `recordingFailurePresentation`'s message when the backend gave none.

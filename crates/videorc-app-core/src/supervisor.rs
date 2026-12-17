@@ -111,13 +111,14 @@ fn signal_name(_status: ExitStatus) -> Option<String> {
 pub const GAVE_UP_REASON: &str =
     "Backend crashed repeatedly; automatic restarts stopped. Restart Videorc to recover.";
 
-/// B8: the status line while Windows ends the session.
+/// B8: the status line while Windows ends the session (a sign-out, a
+/// shutdown or a restart).
 pub const SESSION_ENDING_STATUS: &str =
-    "Windows is signing out, so the backend stopped. It starts again if you cancel.";
+    "Windows is closing apps, so Videorc's engine stopped. It starts again if you press Cancel.";
 
 /// B8: a restart asked for while Windows ends the session is refused.
 pub const RESTART_REFUSED_SESSION_ENDING: &str =
-    "Windows is signing out. The backend starts again if you cancel.";
+    "Windows is closing apps. Videorc's engine starts again if you press Cancel.";
 
 /// The backend as the app sees it. `status_text` is the status bar's copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1263,6 +1264,126 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// The parts `handle_decision` waits on, with the states it publishes.
+    struct DecisionRig {
+        stop_tx: watch::Sender<bool>,
+        stop_rx: watch::Receiver<bool>,
+        _restart_tx: mpsc::UnboundedSender<RestartRequest>,
+        restart_rx: mpsc::UnboundedReceiver<RestartRequest>,
+        signals: mpsc::UnboundedSender<SessionEndSignal>,
+        session: SessionEndWatch,
+        policy: RestartPolicy,
+        logger: Logger,
+        states: std::sync::Mutex<Vec<BackendState>>,
+    }
+
+    impl DecisionRig {
+        fn new() -> Self {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (restart_tx, restart_rx) = mpsc::unbounded_channel();
+            let (signals, rx) = mpsc::unbounded_channel();
+            Self {
+                stop_tx,
+                stop_rx,
+                _restart_tx: restart_tx,
+                restart_rx,
+                signals,
+                session: SessionEndWatch {
+                    hold: SessionEndHold::new(),
+                    rx,
+                },
+                policy: RestartPolicy::new(),
+                logger: Logger::silent(),
+                states: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Spends the ladder: the next decision gives up.
+        fn spend_the_budget(&mut self) -> RestartDecision {
+            let now = Instant::now();
+            loop {
+                let decision = self.policy.on_crash(now);
+                if matches!(decision, RestartDecision::GiveUp { .. }) {
+                    return decision;
+                }
+            }
+        }
+
+        async fn decide(&mut self, decision: RestartDecision) -> Flow {
+            let states = &self.states;
+            let set = |state: BackendState| states.lock().unwrap().push(state);
+            let mut waits = Waits {
+                logger: &self.logger,
+                stop_rx: &mut self.stop_rx,
+                restart_rx: &mut self.restart_rx,
+                session: &mut self.session,
+                policy: &mut self.policy,
+            };
+            let exit = ExitSummary {
+                code: Some(1_073_807_364),
+                signal: None,
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_decision(decision, 3, exit, &set, &mut waits),
+            )
+            .await
+            .expect("the decision settles")
+        }
+    }
+
+    /// B8, review: the restarts the sign-out screen spent gave up ("Restart
+    /// Videorc to recover"), then Windows asked and the person pressed
+    /// Cancel: the backend comes back once, fresh, with a full budget.
+    #[tokio::test]
+    async fn restarts_that_gave_up_come_back_once_after_a_cancelled_sign_out() {
+        let mut rig = DecisionRig::new();
+        let gave_up = rig.spend_the_budget();
+        rig.signals.send(SessionEndSignal::Query).unwrap();
+        rig.signals
+            .send(SessionEndSignal::End { ending: false })
+            .unwrap();
+        let flow = rig.decide(gave_up).await;
+        assert!(matches!(flow, Flow::Restart(None)), "a fresh start");
+        let states = rig.states.lock().unwrap().clone();
+        assert!(
+            matches!(
+                &states[..],
+                [
+                    BackendState::Failed { reason, .. },
+                    BackendState::SessionEnding { generation: 3 }
+                ] if reason == GAVE_UP_REASON
+            ),
+            "{states:?}"
+        );
+        assert_eq!(
+            rig.policy.on_crash(Instant::now()).attempt(),
+            1,
+            "the budget is reset"
+        );
+    }
+
+    /// A Cancel with no query before it (never a sign-out this app saw)
+    /// leaves a ladder that gave up as it was, until the quit.
+    #[tokio::test]
+    async fn restarts_that_gave_up_stay_down_without_a_sign_out() {
+        let mut rig = DecisionRig::new();
+        let gave_up = rig.spend_the_budget();
+        rig.signals
+            .send(SessionEndSignal::End { ending: false })
+            .unwrap();
+        rig.stop_tx.send(true).unwrap();
+        let flow = rig.decide(gave_up).await;
+        assert!(matches!(flow, Flow::Stopped(_)));
+        let states = rig.states.lock().unwrap().clone();
+        assert!(
+            !states
+                .iter()
+                .any(|state| matches!(state, BackendState::SessionEnding { .. })),
+            "{states:?}"
+        );
     }
 
     #[test]

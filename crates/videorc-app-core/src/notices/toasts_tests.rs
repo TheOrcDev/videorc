@@ -392,7 +392,7 @@ fn a_failed_session_is_one_persistent_error_with_its_file() {
     };
     let commands = recording_failure(&signed_out);
     let toast = shown(&commands)[0];
-    assert_eq!(toast.title, "Windows sign-out ended the livestream");
+    assert_eq!(toast.title, "Windows ended the livestream");
 }
 
 #[test]

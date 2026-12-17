@@ -3569,6 +3569,28 @@ impl<B: StudioBackend> Studio<B> {
         self.lock().session.note_ended_by_windows();
     }
 
+    /// B8: follows the supervisor's state for as long as it runs: each
+    /// `SessionEnding` marks the session Windows ended
+    /// ([`Self::note_backend_ended_by_windows`]). Off Windows nothing ever
+    /// publishes that state.
+    pub async fn follow_session_end(
+        self: Arc<Self>,
+        mut state: watch::Receiver<crate::supervisor::BackendState>,
+    ) {
+        loop {
+            let ending = matches!(
+                &*state.borrow_and_update(),
+                crate::supervisor::BackendState::SessionEnding { .. }
+            );
+            if ending {
+                self.note_backend_ended_by_windows();
+            }
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// A read straight from the cache.
     pub fn setting(&self, key: &str) -> Option<Value> {
         self.lock().settings.get(key).cloned()
