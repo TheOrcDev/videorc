@@ -13,6 +13,7 @@ import {
   MACOS_BRIDGE_FLOOR_VERSION,
   WINDOWS_BRIDGE_FLOOR_VERSION,
   evaluateWindowsBridgeFeedPreflight,
+  isStorageNotFound,
   isWindowsBridgeVersion,
   windowsBridgeMarkerProblem,
   windowsDesktopPackageScript,
@@ -292,6 +293,12 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
   })
 })
 
+/** What release storage answers for a missing feed file (2026-12-17, the GPUI Windows feed). */
+const STORAGE_404 =
+  '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchKey</Code>' +
+  '<Message>The specified key does not exist.</Message>' +
+  '<Resource>/releases/updates/gpui/windows/latest.yml</Resource></Error>'
+
 describe('the Windows bridge build (Windows gaps B2, B3)', () => {
   const neverCalled = async () => {
     throw new Error('the GPUI feed must not be read')
@@ -350,11 +357,12 @@ describe('the Windows bridge build (Windows gaps B2, B3)', () => {
       'https://www.videorc.com/api/updates/gpui/latest.yml',
       'https://www.videorc.com/api/updates/gpui/latest.yml'
     ])
-    // A dark Windows feed (404) lets the bridge ship, as on macOS (Q4).
+    // A dark Windows feed (storage's NoSuchKey behind the route's redirect)
+    // lets the bridge ship, as on macOS (Q4).
     const dark = await evaluateWindowsBridgeFeedPreflight({
       version: '0.41.0',
       floorVersion: '0.41.0',
-      fetchImpl: async () => ({ ok: false, status: 404, text: async () => '' })
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => STORAGE_404 })
     })
     assert.equal(dark.ok, true)
     assert.equal(dark.feedDark, true)
@@ -390,5 +398,32 @@ describe('the Windows bridge build (Windows gaps B2, B3)', () => {
       windowsBridgeMarkerProblem({ version: 'x', markerPresent: false, floorVersion: floor }),
       /could not read/
     )
+  })
+
+  it('fails closed on a 404 from the website itself: only storage NoSuchKey is a dark feed', async () => {
+    for (const body of [
+      '',
+      '<!DOCTYPE html><title>404: This page could not be found.</title>',
+      'Not Found'
+    ]) {
+      const result = await evaluateWindowsBridgeFeedPreflight({
+        version: '0.41.0',
+        floorVersion: '0.41.0',
+        fetchImpl: async () => ({ ok: false, status: 404, text: async () => body })
+      })
+      assert.equal(result.ok, false, JSON.stringify(body))
+      assert.equal(result.feedDark, undefined)
+      assert.match(result.problems.join(' '), /from the website, not release storage's NoSuchKey/)
+    }
+    assert.equal(isStorageNotFound(STORAGE_404), true)
+    assert.equal(isStorageNotFound('<Error><Code>AccessDenied</Code></Error>'), false)
+    assert.equal(isStorageNotFound(null), false)
+    // The macOS check keeps its rule: any 404 is a dark feed there.
+    const mac = await evaluateMacosBridgeFeedPreflight({
+      version: '0.39.0',
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => '' })
+    })
+    assert.equal(mac.ok, true)
+    assert.equal(mac.feedDark, true)
   })
 })

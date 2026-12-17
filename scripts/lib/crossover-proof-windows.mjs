@@ -96,8 +96,9 @@ export function parseWindowsArgs(argv) {
   if (!has('--ack-clean-machine')) {
     fail(
       'The Windows proof installs Videorc for this Windows account (HKCU, the Start menu, ' +
-        '%LOCALAPPDATA%\\Programs\\Videorc). Run it only in a clean Windows account or a VM reverted ' +
-        'to a clean snapshot, and say so with --ack-clean-machine.'
+        '%LOCALAPPDATA%\\Programs\\Videorc), and --electron-installed updates the Videorc installed there. ' +
+        'Never run it on a Windows account someone uses day to day: only in a VM reverted to a clean ' +
+        'snapshot or a Windows account made for this run, and say so with --ack-clean-machine.'
     )
   }
   const electronInstaller = flag('--electron-installer')
@@ -158,8 +159,9 @@ export function installerVersionFromName(fileName) {
  * The version the loopback GPUI feed serves. The GPUI installer's own version
  * when the Electron build would be offered it (plain x.y.z, strictly above).
  * `--feed-version` lets a dry run hand over a GPUI installer that is not above
- * the Electron build (today's signed GPUI artifacts are 0.38.x, the public
- * Electron Alpha 0.39.x): electron-updater compares the feed's version, not
+ * the Electron build (a GPUI build of the same commit has the same version;
+ * no public Windows Electron Alpha can start the run, the newest, 0.38.0-alpha.1,
+ * predates the bridge code): electron-updater compares the feed's version, not
  * the installer's, so the hand-over still runs, and the run is labelled.
  */
 export function windowsFeedPlan({ electronVersion, gpuiVersion, feedVersion = null }) {
@@ -517,6 +519,11 @@ export function windowsQualification({
 export function windowsSteps() {
   return [
     'Windows crossover proof (Windows gaps B2/B3). Nothing is published; the feed is on 127.0.0.1.',
+    '',
+    'NEVER run it on a Windows account someone uses day to day. It installs Videorc for the account it runs in,',
+    'and --electron-installed updates the Videorc already installed there into the GPUI app. --ack-clean-machine',
+    'is only your word that the machine is clean; nothing checks it. Use a VM reverted to a clean snapshot, or a',
+    'Windows account made for this run and deleted afterwards.',
     '',
     'What it needs:',
     '  - A clean Windows 11 x64 account or VM snapshot with no Videorc installed (no Videorc in Settings > Apps,',

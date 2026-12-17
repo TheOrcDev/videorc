@@ -137,6 +137,15 @@ export function windowsBridgeMarkerProblem({
   return null
 }
 
+/**
+ * Whether a 404 body is release storage saying the feed file does not exist
+ * (S3-compatible storage's `<Code>NoSuchKey</Code>`, which the web route's
+ * redirect lands on while a feed is dark), not a 404 page from the website.
+ */
+export function isStorageNotFound(body) {
+  return /<Code>\s*NoSuchKey\s*<\/Code>/.test(String(body ?? ''))
+}
+
 /** Extracts the top-level `version:` scalar from an electron-builder `latest-mac.yml`. */
 export function parseFeedVersion(yamlText) {
   const match = /^version:\s*(['"]?)([^'"#\r\n]+?)\1\s*(?:#.*)?$/m.exec(String(yamlText ?? ''))
@@ -183,11 +192,18 @@ export function bridgeAboveLiveGpuiProblems({ bridgeVersion, liveGpuiVersion }) 
  * fail closed. `fetchImpl` is injectable for tests. `feedFile` is
  * `latest-mac.yml` for the macOS bridge and `latest.yml` for the Windows one
  * (Windows gaps B2): the same feed folder serves both.
+ *
+ * `storageNotFoundOnly` (the Windows check): a 404 counts as a dark feed only
+ * when it comes from release storage (`isStorageNotFound`: the S3-style
+ * `NoSuchKey` error the web route redirects to). A 404 from the website itself
+ * (a deploy that dropped the route) fails closed, so it can never pass as
+ * "nothing published". The macOS check keeps its rule (any 404 is dark).
  */
 export async function checkBridgeVersionAgainstLiveGpuiFeed({
   bridgeVersion,
   feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
   feedFile = GPUI_MACOS_FEED_FILE,
+  storageNotFoundOnly = false,
   fetchImpl = globalThis.fetch,
   timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
 }) {
@@ -215,6 +231,21 @@ export async function checkBridgeVersionAgainstLiveGpuiFeed({
       bridgeVersion,
       liveGpuiVersion: null,
       problems: [`could not read ${url}: ${error instanceof Error ? error.message : String(error)}`]
+    }
+  }
+  if (response?.status === 404 && storageNotFoundOnly) {
+    const body = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
+    if (!isStorageNotFound(body)) {
+      return {
+        ok: false,
+        url,
+        bridgeVersion,
+        liveGpuiVersion: null,
+        problems: [
+          `${url} answered HTTP 404 from the website, not release storage's NoSuchKey: ` +
+            'the feed route itself may be gone, so this is not a dark feed'
+        ]
+      }
     }
   }
   if (response?.status === 404) {
@@ -322,6 +353,7 @@ export async function evaluateWindowsBridgeFeedPreflight({
     bridgeVersion: version,
     feedBaseUrl,
     feedFile: GPUI_WINDOWS_FEED_FILE,
+    storageNotFoundOnly: true,
     fetchImpl,
     timeoutMs
   })

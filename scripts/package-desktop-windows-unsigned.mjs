@@ -57,11 +57,12 @@ if (dryRun) {
   process.exit(0)
 }
 
-const pnpmCommand = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-const result = spawnSync(pnpmCommand, ['--filter', '@videorc/desktop', script], {
+// Plain `pnpm` through the shell on Windows, as smoke-windows-encoded-bridge.mjs
+// does: the shell finds pnpm.cmd (npm, Corepack) or a standalone pnpm.exe. The
+// arguments are fixed words, so the shell adds no quoting risk.
+const result = spawnSync('pnpm', ['--filter', '@videorc/desktop', script], {
   cwd: repoRoot,
   stdio: 'inherit',
-  // pnpm.cmd is a batch file: Node refuses to spawn one without a shell.
   shell: process.platform === 'win32'
 })
 if (result.error) {

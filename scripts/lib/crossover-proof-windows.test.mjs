@@ -34,7 +34,7 @@ const BASE = ['--ack-clean-machine', '--electron-installer', 'e.exe', '--gpui-in
 
 describe('the Windows crossover proof: options', () => {
   it('runs only on a machine said to be clean, from exactly one Electron install', () => {
-    assert.throws(() => parseWindowsArgs(BASE.slice(1)), /--ack-clean-machine/)
+    assert.throws(() => parseWindowsArgs(BASE.slice(1)), /day to day/)
     assert.throws(
       () => parseWindowsArgs([...BASE, '--electron-installed']),
       /exactly one of --electron-installer/
@@ -432,6 +432,8 @@ describe('the Windows crossover proof: when a run is the proof', () => {
   it('prints the steps the VM lane and the owner run', () => {
     const text = windowsSteps().join('\n')
     assert.match(text, /--ack-clean-machine/)
+    assert.match(text, /NEVER run it on a Windows account someone uses day to day/)
+    assert.match(text, /--electron-installed updates the Videorc already installed there/)
     assert.match(text, /d93d3ad58/)
     assert.match(text, /--feed-version/)
     assert.match(text, /--path installer/)
