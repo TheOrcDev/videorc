@@ -389,6 +389,16 @@ impl CohostSettingsView {
             raw: value.clone(),
         })
     }
+
+    /// The Flag sensitivity the Sidekick page saves (`cohost.settings`
+    /// `sensitivity`): a known step, else Balanced.
+    pub fn sensitivity(&self) -> &'static str {
+        match self.raw.get("sensitivity").and_then(Value::as_str) {
+            Some("relaxed") => "relaxed",
+            Some("strict") => "strict",
+            _ => "balanced",
+        }
+    }
 }
 
 // --- The window's one value (`CohostWindowState`) ------------------------

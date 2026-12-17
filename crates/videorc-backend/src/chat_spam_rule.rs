@@ -34,16 +34,13 @@ pub const REASON_HIDDEN_LINK: &str = "Ad with a hidden link, caught by Videorc's
 const SERVICE_NAMES: &[&str] = &["streamboo", "dogehype", "bigfollows"];
 
 /// Phrases that sell viewers: an ad beside any link. Each word also matches
-/// its plural ("viewer" matches "viewers").
+/// its plural ("viewer" matches "viewers"). Subs are left out: "buy subs on
+/// twitch.tv" is how viewers support a streamer.
 const SELLING_PHRASES: &[&[&str]] = &[
     &["cheap", "viewer"],
     &["cheap", "follower"],
-    &["cheap", "sub"],
-    &["cheap", "subscriber"],
     &["buy", "viewer"],
     &["buy", "follower"],
-    &["buy", "sub"],
-    &["buy", "subscriber"],
     &["free", "viewer"],
     &["free", "follower"],
     &["viewbot"],
@@ -74,6 +71,23 @@ const GROWTH_PHRASES: &[&[&str]] = &[
 const TLDS: &[&str] = &[
     "com", "net", "org", "io", "co", "ru", "xyz", "shop", "store", "top", "live", "tv", "gg", "me",
     "biz", "info", "site", "online", "pro", "club", "app", "cc", "su", "fun", "vip", "icu",
+];
+
+/// Sites viewers name in normal chat, never a link an ad hides: the stream
+/// platforms' own ("see you on twitch.tv", "on kick .com") and a search
+/// ("ask google dot com"). Subdomains count too ("help.twitch.tv").
+const KNOWN_SITES: &[(&str, &str)] = &[
+    ("twitch", "tv"),
+    ("youtube", "com"),
+    ("kick", "com"),
+    ("x", "com"),
+    ("twitter", "com"),
+    ("tiktok", "com"),
+    ("facebook", "com"),
+    ("instagram", "com"),
+    ("discord", "com"),
+    ("discord", "gg"),
+    ("google", "com"),
 ];
 
 /// Words that never name a site before a hidden ending ("the .net
@@ -256,7 +270,7 @@ fn has_phrase(words: &[&str], phrases: &[&[&str]]) -> bool {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Links {
-    /// A plain link: `name.com`, `https://…`, `www.…`.
+    /// A plain link: `name.com`, `https://name.com/…`, `www.name.com`.
     plain: bool,
     /// A link written to dodge filters, after a real name: `name .com`,
     /// `name dot com`, `name(.)com`, `name [dot] com`.
@@ -275,12 +289,6 @@ fn names_a_site(piece: &Piece) -> bool {
 fn links(pieces: &[Piece]) -> Links {
     let mut found = Links::default();
     for (index, piece) in pieces.iter().enumerate() {
-        if piece.is_word() && matches!(piece.text.as_str(), "http" | "https" | "www") {
-            let next = pieces.get(index + 1).map(|next| next.text.as_str());
-            if matches!(next, Some(":" | ".")) {
-                found.plain = true;
-            }
-        }
         if !piece.is_word() || !piece.text.chars().any(char::is_alphanumeric) {
             continue;
         }
@@ -310,6 +318,9 @@ fn links(pieces: &[Piece]) -> Links {
             continue;
         };
         if !tld.is_word() || !TLDS.contains(&tld.text.as_str()) {
+            continue;
+        }
+        if KNOWN_SITES.contains(&(piece.text.as_str(), tld.text.as_str())) {
             continue;
         }
         let bracketed = opener.is_some() || closer.is_some();
@@ -387,6 +398,10 @@ mod tests {
             "streamboo．com",
             "streamboo。com",
             "stream\u{200B}boo .com",
+            "streamboo dot c o m",
+            "@dogehype",
+            "streamboo's viewers",
+            "best viewers on twitch.tv with streamboo .com",
         ] {
             assert_eq!(reason(text), Some(REASON_VIEWER_BOT_AD), "{text:?}");
         }
@@ -463,6 +478,17 @@ mod tests {
             "best viewers ever on this channel, see you on twitch.tv",
             "more viewers than yesterday! twitch.tv/orc rising",
             "go to videorc.com to get more viewers lol",
+            // Subs and bots talked about beside the platforms' own sites.
+            "just buy subs on twitch.tv/orc to support him",
+            "cheap subs with prime on twitch.tv",
+            "on kick .com, he gets more viewers",
+            "my brother's stream is on kick .com, he gets more viewers there",
+            "how to get viewers? ask google dot com lol",
+            "ask google dot com",
+            "viewer bots are banned, see help.twitch.tv",
+            "buy followers and you get banned, read twitch.tv/p/legal",
+            "Free followers? lol no. see you on twitch.tv",
+            "buy viewers? see www.youtube.com for the rules",
             // A word that only starts like a service.
             "lol streambooth",
             "upstream boost is real",
@@ -500,6 +526,12 @@ mod tests {
         assert!(found.plain && !found.hidden);
         assert_eq!(links(&pieces("so. me")), Links::default());
         assert!(links(&pieces("www.example.org/path")).plain);
+        // The platforms' own sites are no link, plain or hidden.
+        assert_eq!(links(&pieces("twitch.tv/orc")), Links::default());
+        assert_eq!(links(&pieces("help.twitch.tv")), Links::default());
+        assert_eq!(links(&pieces("www.youtube.com")), Links::default());
+        assert_eq!(links(&pieces("kick .com")), Links::default());
+        assert_eq!(links(&pieces("google dot com")), Links::default());
         // A technology is no hidden link: the word before names nothing.
         assert_eq!(links(&pieces("in .net")), Links::default());
         assert_eq!(links(&pieces("the .app domain")), Links::default());

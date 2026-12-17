@@ -408,11 +408,7 @@ impl SidekickPane {
             self.cohost.last_question_messages = question_ids.clone();
             cx.emit(SidekickEvent::QuestionMessages(question_ids));
         }
-        let flag_marks = flag_marks(&self.listed());
-        if self.cohost.last_flag_marks != flag_marks {
-            self.cohost.last_flag_marks = flag_marks.clone();
-            cx.emit(SidekickEvent::FlagMarks(flag_marks));
-        }
+        self.sync_flag_marks(cx);
         cx.notify();
     }
 
@@ -506,10 +502,19 @@ impl SidekickPane {
     }
 
     /// The state the pane lists and the chat rows mark: the flags the
-    /// Sensitivity setting shows (`cohostStateForSensitivity`).
+    /// Sidekick page's Flag sensitivity shows (`cohostStateForSensitivity`).
     pub(super) fn listed(&self) -> CohostState {
-        let sensitivity = self.studio.read_ui_settings(families::cohost_sensitivity);
-        state_for_sensitivity(&self.state, sensitivity.as_str())
+        state_for_sensitivity(&self.state, self.settings.sensitivity())
+    }
+
+    /// The chat rows' chips, sent again when what they show changed: a new
+    /// state, or a new Flag sensitivity.
+    pub(super) fn sync_flag_marks(&mut self, cx: &mut Context<Self>) {
+        let flag_marks = flag_marks(&self.listed());
+        if self.cohost.last_flag_marks != flag_marks {
+            self.cohost.last_flag_marks = flag_marks.clone();
+            cx.emit(SidekickEvent::FlagMarks(flag_marks));
+        }
     }
 
     /// The worn pack's reactions; `None` while an Alive pack is unread.
