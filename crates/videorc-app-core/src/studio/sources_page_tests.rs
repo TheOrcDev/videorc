@@ -300,6 +300,16 @@ fn facts_say_only_what_was_measured() {
         screen_facts(Some(&json!({"state": "starting", "width": 1}))),
         None
     );
+    // A display that changes size mid-session: the next status says the new
+    // size, and the line follows it (the Win11 VM check of #3182).
+    let before = json!({
+        "state": "live", "nativeWidth": 1024, "nativeHeight": 768, "width": 1024, "height": 768,
+    });
+    let after = json!({
+        "state": "live", "nativeWidth": 1280, "nativeHeight": 800, "width": 1280, "height": 800,
+    });
+    assert_eq!(screen_facts(Some(&before)).as_deref(), Some("1024 × 768"));
+    assert_eq!(screen_facts(Some(&after)).as_deref(), Some("1280 × 800"));
     let camera = json!({
         "state": "live", "targetFps": 30, "selectedFormatWidth": 1920,
         "selectedFormatHeight": 1080, "selectedFormatMaxFps": 60,
