@@ -10,6 +10,7 @@ mod agent_call;
 mod agent_chat;
 mod agent_config;
 mod agent_confirm;
+mod agent_health;
 mod agent_library;
 mod agent_look;
 mod agent_mcp;

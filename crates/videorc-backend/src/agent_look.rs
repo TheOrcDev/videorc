@@ -218,7 +218,112 @@ pub async fn is_live(state: &AppState) -> bool {
     facts.live || session_word(&status).0 == "live"
 }
 
-pub async fn get_status(state: &AppState, _agent: &AgentIdentity, _args: Value) -> ToolOutcome {
+/// Plan 266 M1 (D9 step 1): how often a waiting `get_status` looks again.
+const STATUS_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// The longest `get_status` waits for a change, like `read_chat`.
+pub const STATUS_WAIT_MAX_SECONDS: u64 = 25;
+
+/// `get_status`: what's happening. With `since` (a `version` it answered
+/// before) and `waitSeconds`, it waits up to that long for something to
+/// change, so an agent never has to poll in a loop.
+pub async fn get_status(state: &AppState, agent: &AgentIdentity, args: Value) -> ToolOutcome {
+    let since = args
+        .get("since")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let wait = args
+        .get("waitSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(STATUS_WAIT_MAX_SECONDS);
+    let mut outcome = status_with_extras(state, agent).await;
+    let mut version = status_version(&outcome);
+    if let Some(since) = since
+        && since == version
+        && wait > 0
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(STATUS_POLL).await;
+            outcome = status_with_extras(state, agent).await;
+            version = status_version(&outcome);
+            if version != since {
+                break;
+            }
+        }
+    }
+    if let Some(Value::Object(fields)) = outcome.structured.as_mut() {
+        fields.insert("version".into(), json!(version));
+    }
+    outcome
+}
+
+/// A short id for what `get_status` says, without what moves on its own
+/// (the clock, the viewer count, the meters): equal versions mean nothing
+/// an agent acts on changed.
+pub fn status_version(outcome: &ToolOutcome) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut fields = outcome.structured.clone().unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut fields {
+        for moving in ["elapsedSeconds", "viewers", "levels", "version"] {
+            map.remove(moving);
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    fields.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Plan 266 M1: `get_status` plus the open watchdog alerts, the app's
+/// version, the plan and the microphone's last meter reading.
+async fn status_with_extras(state: &AppState, agent: &AgentIdentity) -> ToolOutcome {
+    let mut outcome = status_once(state, agent, Value::Null).await;
+    let Some(Value::Object(fields)) = outcome.structured.as_mut() else {
+        return outcome;
+    };
+    let alerts = crate::watchdog::alerts_view(state);
+    fields.insert(
+        "alerts".into(),
+        json!(
+            alerts
+                .alerts
+                .iter()
+                .map(|alert| json!({
+                    "id": alert.id,
+                    "title": alert.title,
+                    "severity": alert.severity,
+                    "state": alert.state,
+                }))
+                .collect::<Vec<_>>()
+        ),
+    );
+    fields.insert(
+        "app".into(),
+        json!({ "version": crate::performance_check::desktop_app_version() }),
+    );
+    let entitlements = crate::entitlements::current_entitlements();
+    let mut plan = json!({ "tier": entitlements.tier });
+    if let Some(name) = entitlements.plan {
+        plan["plan"] = json!(name);
+    }
+    fields.insert("plan".into(), plan);
+    if let Some(meter) = state.last_audio_meter.lock().await.clone() {
+        let mut microphone = json!({
+            "status": meter.result.status,
+            "sampledAt": meter.sampled_at,
+        });
+        if let Some(level) = meter.result.level {
+            microphone["level"] = json!(level);
+        }
+        if let Some(peak) = meter.result.peak_db {
+            microphone["peakDb"] = json!(peak);
+        }
+        fields.insert("levels".into(), json!({ "microphone": microphone }));
+    }
+    outcome
+}
+
+async fn status_once(state: &AppState, _agent: &AgentIdentity, _args: Value) -> ToolOutcome {
     let status = crate::current_recording_status(state).await;
     let studio_open = state.agents.studio_open();
     let surface = studio_surface(state);
@@ -354,7 +459,14 @@ pub async fn get_status(state: &AppState, _agent: &AgentIdentity, _args: Value) 
             // a room's included, so a cloud owner sees it too.
             let mut projected = pick(
                 microphone,
-                &["muted", "name", "syncOffsetMs", "syncOffsetUserSet"],
+                &[
+                    "muted",
+                    "name",
+                    "syncOffsetMs",
+                    "syncOffsetUserSet",
+                    "noiseReduction",
+                    "keepReady",
+                ],
             );
             if cloud_owner {
                 projected.insert("muted".into(), json!(facts.microphone_muted));
@@ -370,7 +482,7 @@ pub async fn get_status(state: &AppState, _agent: &AgentIdentity, _args: Value) 
         {
             out.insert(
                 "systemAudio".into(),
-                Value::Object(pick(system_audio, &["on", "available"])),
+                Value::Object(pick(system_audio, &["on", "available", "echoGuard"])),
             );
         }
         if let Some(takeover_id) = text_of(surface, "takeoverId") {
@@ -1474,6 +1586,64 @@ mod tests {
 
     fn structured(outcome: &ToolOutcome) -> &Value {
         outcome.structured.as_ref().expect("structured content")
+    }
+
+    /// Plan 266 M1: `get_status` answers a version; with `since` and
+    /// `waitSeconds` it waits, and a scene switch wakes it.
+    #[tokio::test]
+    async fn get_status_waits_for_a_change_and_wakes_on_a_scene_switch() {
+        let state = test_state();
+        let agent = agent(&state);
+        state
+            .agents
+            .studio_sockets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::agent_call::publish_surface(&state, sample_surface());
+        let first = get_status(&state, &agent, json!({})).await;
+        let version = structured(&first)["version"].as_str().unwrap().to_string();
+        assert_eq!(version.len(), 16);
+        assert!(structured(&first)["app"]["version"].is_string());
+        assert!(structured(&first)["alerts"].is_array());
+        assert!(structured(&first)["plan"]["tier"].is_string());
+
+        // Nothing changes: it waits the whole second and answers the same.
+        let started = std::time::Instant::now();
+        let same = get_status(
+            &state,
+            &agent,
+            json!({ "since": version, "waitSeconds": 1 }),
+        )
+        .await;
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        assert_eq!(structured(&same)["version"], version.as_str());
+
+        // A scene switch while it waits wakes it.
+        let switcher = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut surface = sample_surface();
+            surface["scene"] = json!({ "id": "s-new", "name": "Just chatting", "kind": "saved" });
+            crate::agent_call::publish_surface(&switcher, surface);
+        });
+        let started = std::time::Instant::now();
+        let woke = get_status(
+            &state,
+            &agent,
+            json!({ "since": version, "waitSeconds": 10 }),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_ne!(structured(&woke)["version"], version.as_str());
+        assert_eq!(structured(&woke)["scene"]["name"], "Just chatting");
+        // A version from somewhere else answers at once.
+        let started = std::time::Instant::now();
+        get_status(
+            &state,
+            &agent,
+            json!({ "since": "nope", "waitSeconds": 10 }),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[tokio::test]

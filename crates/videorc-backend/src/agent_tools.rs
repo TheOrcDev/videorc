@@ -1617,7 +1617,19 @@ mod tests {
     fn the_tool_sets_hold_what_the_plan_says() {
         let catalog = catalog();
         let look = catalog.mcp_tools_for(&AgentGrant::sets(&[AgentToolSet::Look]), None);
-        assert_eq!(look.len(), 11, "Look is every read tool");
+        let reads = catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.annotations.read_only_hint)
+            .count();
+        assert_eq!(look.len(), reads, "Look is every read tool");
+        // Plan 209's eleven reads are Look's first eleven.
+        let plan_209_look = catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.set == AgentToolSet::Look && tool.since == 209)
+            .count();
+        assert_eq!(plan_209_look, 11);
         assert!(
             look.iter()
                 .all(|tool| tool["annotations"]["readOnlyHint"] == true)

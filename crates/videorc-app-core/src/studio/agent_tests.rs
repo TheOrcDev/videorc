@@ -1301,3 +1301,36 @@ async fn hide_all_banners_asks_banners_hide_with_no_id() {
         .collect();
     assert_eq!(hides, [json!({}), json!({ "id": "banner-logo" })]);
 }
+
+/// Plan 266 M1, R3: `open_window` reaches the pages, never Settings.
+#[test]
+fn open_window_names_the_pages_but_never_settings() {
+    use crate::nav::PageId;
+    use crate::studio::agent_tools::agent_window_page;
+    assert_eq!(agent_window_page("library"), Some(PageId::Library));
+    assert_eq!(agent_window_page("health"), Some(PageId::Diagnostics));
+    assert_eq!(agent_window_page("scene"), Some(PageId::Layouts));
+    assert_eq!(agent_window_page("settings"), None);
+    assert_eq!(agent_window_page("remote"), None);
+    let catalog: Value = serde_json::from_str(include_str!(
+        "../../../../protocol-fixtures/agent-tools.json"
+    ))
+    .unwrap();
+    let open_window = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "open_window")
+        .unwrap();
+    for name in open_window["inputSchema"]["properties"]["window"]["enum"]
+        .as_array()
+        .unwrap()
+    {
+        let name = name.as_str().unwrap();
+        assert!(
+            matches!(name, "stream-manager" | "notes" | "preview")
+                || agent_window_page(name).is_some(),
+            "{name}"
+        );
+    }
+}

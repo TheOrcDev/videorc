@@ -59,6 +59,9 @@ pub enum RemoteWindow {
     Notes,
     Comments,
     Preview,
+    /// Plan 266 M1: a page of the main window, for an agent's `open_window`
+    /// only (no Stream Deck key names one; `from_name` never answers it).
+    Page(crate::nav::PageId),
 }
 
 impl RemoteWindow {

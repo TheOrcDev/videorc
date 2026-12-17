@@ -93,6 +93,9 @@ pub struct AgentSurfaceMicrophone {
     pub sync_offset_ms: i32,
     /// The streamer or an agent chose that offset (false: the default).
     pub sync_offset_user_set: bool,
+    /// Plan 266 M1: Noise reduction and Keep microphone ready.
+    pub noise_reduction: bool,
+    pub keep_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,6 +103,8 @@ pub struct AgentSurfaceMicrophone {
 pub struct AgentSurfaceSystemAudio {
     pub on: bool,
     pub available: bool,
+    /// Plan 266 M1: Pause if your stream echoes back.
+    pub echo_guard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -445,10 +450,14 @@ pub fn build_agent_surface(
             sync_offset_user_set: super::sources_audio::microphone_sync_user_set(
                 &snapshot.settings.capture_doc,
             ),
+            noise_reduction: snapshot.settings.capture.audio.microphone_noise_suppression
+                == videorc_protocol::MicrophoneNoiseSuppression::Rnnoise,
+            keep_ready: snapshot.settings.studio.keep_microphone_warm(),
         },
         system_audio: AgentSurfaceSystemAudio {
             on: system_audio_available && system_audio_shown,
             available: system_audio_available,
+            echo_guard: snapshot.settings.capture.audio.system_audio_echo_guard,
         },
         takeover_id: extras.active_takeover_id.clone(),
         takeovers: extras

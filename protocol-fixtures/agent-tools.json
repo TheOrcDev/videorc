@@ -7,10 +7,22 @@
     {
       "name": "get_status",
       "title": "What's happening",
-      "description": "What Videorc is doing now: idle, recording or live and for how long, each destination with its health and viewers, the scene, the microphone and its sync, System audio, banners, the takeover, the comment on stream, Clips, captions, Sidekick and warnings. Call it first, and again after acting.",
+      "description": "What Videorc is doing now: idle, recording or live and for how long, each destination with its health and viewers, the scene, the microphone and its sync, System audio, banners, the takeover, the comment on stream, Clips, captions, Sidekick, open alerts, the mic level and warnings. Call it first; to follow along, pass its version as since with waitSeconds and it answers when something changes.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "since": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "A version an earlier get_status answered: wait for something to change."
+          },
+          "waitSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "With since, how long to wait for a change, 0 to 25 s."
+          }
+        },
         "additionalProperties": false
       },
       "outputSchema": {
@@ -89,6 +101,12 @@
               },
               "syncOffsetUserSet": {
                 "type": "boolean"
+              },
+              "noiseReduction": {
+                "type": "boolean"
+              },
+              "keepReady": {
+                "type": "boolean"
               }
             },
             "required": ["muted"]
@@ -100,6 +118,9 @@
                 "type": "boolean"
               },
               "available": {
+                "type": "boolean"
+              },
+              "echoGuard": {
                 "type": "boolean"
               }
             },
@@ -184,9 +205,83 @@
             "items": {
               "type": "string"
             }
+          },
+          "version": {
+            "type": "string",
+            "description": "Pass it back as since to wait for the next change."
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": ["id", "title"]
+            }
+          },
+          "app": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "plan": {
+            "type": "object",
+            "properties": {
+              "tier": {
+                "type": "string"
+              },
+              "plan": {
+                "type": "string"
+              }
+            }
+          },
+          "levels": {
+            "type": "object",
+            "properties": {
+              "microphone": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string"
+                  },
+                  "level": {
+                    "type": "number"
+                  },
+                  "peakDb": {
+                    "type": "number"
+                  },
+                  "sampledAt": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
           }
         },
-        "required": ["state", "studioOpen", "destinations", "banners", "clips", "warnings"]
+        "required": [
+          "state",
+          "studioOpen",
+          "destinations",
+          "banners",
+          "clips",
+          "warnings",
+          "version"
+        ]
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1344,7 +1439,7 @@
     {
       "name": "set_audio",
       "title": "Set the microphone or System audio",
-      "description": "Change the microphone (mute, gain, which microphone, Microphone sync) and System audio, the computer's own sound (on or off, gain), like the Studio's switches, Gain faders, microphone picker and Sync slider. Pass only what should change. Works while recording or live; a microphone switch then switches the running session. A sync change applies from the next recording or stream.",
+      "description": "Change the microphone (mute, gain, which one, Microphone sync, Noise reduction, Keep ready) and System audio, the computer's own sound (on or off, gain, the echo guard), like the Studio's Audio controls. Pass only what should change. Works while recording or live; a microphone switch then switches the running session. A sync change applies from the next recording or stream.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1386,6 +1481,14 @@
                   }
                 ],
                 "description": "Microphone sync in whole ms, -1000 to 1000, like the Sync slider: positive delays the microphone (voice later), negative moves it earlier. null is Reset: back to the default, 0 ms."
+              },
+              "noiseReduction": {
+                "type": "boolean",
+                "description": "Noise reduction on the microphone (needs a microphone)."
+              },
+              "keepReady": {
+                "type": "boolean",
+                "description": "Keep the microphone ready while the Studio is open, for an instant start."
               }
             },
             "additionalProperties": false
@@ -1402,6 +1505,10 @@
                 "description": "System audio gain in dB, -24 to 12, in whole steps like the fader.",
                 "minimum": -24,
                 "maximum": 12
+              },
+              "echoGuard": {
+                "type": "boolean",
+                "description": "Pause System audio if the stream echoes back."
               }
             },
             "additionalProperties": false
@@ -1442,6 +1549,12 @@
               },
               "previousSyncOffsetMs": {
                 "type": "integer"
+              },
+              "noiseReduction": {
+                "type": "boolean"
+              },
+              "keepReady": {
+                "type": "boolean"
               }
             }
           },
@@ -1453,6 +1566,9 @@
               },
               "gainDb": {
                 "type": "number"
+              },
+              "echoGuard": {
+                "type": "boolean"
               }
             }
           }
@@ -1471,7 +1587,7 @@
       "notice": null,
       "set": "run-the-show",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": ["microphone.noiseReduction", "microphone.keepReady", "systemAudio.echoGuard"],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -2746,14 +2862,31 @@
     {
       "name": "open_window",
       "title": "Bring a window forward",
-      "description": "Bring a Videorc window to the front of the streamer's screen: the Stream Manager (chat and activity), Notes, or the detached Preview. Use it when the streamer should look at something.",
+      "description": "Bring a Videorc window to the front of the streamer's screen: the Stream Manager (chat and activity), Notes or the detached Preview, or a page of the main window (studio, scene, library, health and the rest; never Settings). Use it when the streamer should look at something.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "window": {
             "type": "string",
-            "description": "Which window.",
-            "enum": ["stream-manager", "notes", "preview"]
+            "description": "Which window, or which page of the main window (Mac and Linux app).",
+            "enum": [
+              "stream-manager",
+              "notes",
+              "preview",
+              "studio",
+              "sources",
+              "scene",
+              "captions",
+              "output",
+              "destinations",
+              "guests",
+              "avatar",
+              "sidekick",
+              "images",
+              "sounds",
+              "library",
+              "health"
+            ]
           }
         },
         "required": ["window"],
@@ -3744,6 +3877,194 @@
       "apps": ["gpui", "electron"],
       "gpuiOnly": [],
       "since": 209,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "handle_alert",
+      "title": "Answer a watchdog alert",
+      "description": "Answers a stream watchdog alert the way its card in the Studio does: Got it (acknowledge), or snooze it for ten minutes or for the rest of the stream. Use get_status for the open alerts and their ids. The alert stays in Activity.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alertId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The alert's id from get_status."
+          },
+          "action": {
+            "enum": ["acknowledge", "snooze"],
+            "description": "Got it, or snooze. Default acknowledge."
+          },
+          "until": {
+            "enum": ["ten-minutes", "end-of-stream"],
+            "description": "How long a snooze lasts. Default ten-minutes."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["alertId"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "alerts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "since": {
+                  "type": "string"
+                },
+                "snoozedUntil": {
+                  "type": "string"
+                }
+              },
+              "required": ["id", "title", "state"]
+            }
+          }
+        },
+        "required": ["alerts"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "retry_capture",
+      "title": "Retry a stalled capture",
+      "description": "Retries the screen or camera capture after it stalled, like the Studio's Retry. Use it when get_status reports a capture problem. Answers the recovery's phase, whether another retry can help, and how many attempts ran.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "phase": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["phase", "retryable", "attempts"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "get_activity",
+      "title": "My recent calls",
+      "description": "Lists this agent's own recent calls in Videorc's Activity, newest first: when, which tool and how it ended (ok, refused, failed, timeout) with Videorc's sentence. Never another agent's calls.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "How many calls, 1 to 50. Default 20."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "calls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "enum": ["ok", "refused", "failed", "timeout"]
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": ["at", "tool", "outcome"]
+            }
+          }
+        },
+        "required": ["calls"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "read",
+      "notice": null,
+      "set": "look",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
       "confirm": "never",
       "askWhen": null,
       "ask": null

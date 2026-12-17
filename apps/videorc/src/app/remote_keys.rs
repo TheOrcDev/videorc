@@ -119,6 +119,21 @@ fn window_front(window: RemoteWindow, cx: &mut App) -> bool {
             stream_manager::window::show(cx);
             stream_manager::window::handle(cx).is_some()
         }
+        // Plan 266 M1: an agent's open_window on a page, as its sidebar row
+        // opens it; the main window comes up.
+        RemoteWindow::Page(page) => {
+            crate::app::exit::ExitGuard::show_main_window(cx);
+            let Some(main) = crate::app::exit::ExitGuard::main_window(cx)
+                .and_then(|handle| handle.downcast::<crate::app::shell::Shell>())
+            else {
+                return false;
+            };
+            main.update(cx, |shell, window, cx| {
+                shell.open_page(page, window, cx);
+                window.activate_window();
+            })
+            .is_ok()
+        }
         RemoteWindow::Preview => {
             let preview = cx
                 .try_global::<RemoteKeys>()

@@ -347,7 +347,15 @@ describe('the agent tool catalog (plan 209 S1)', () => {
       'muted',
       'gainDb',
       'deviceId',
-      'syncOffsetMs'
+      'syncOffsetMs',
+      // Plan 266 M1 (GPUI only: `gpuiOnly`, refused on Electron).
+      'noiseReduction',
+      'keepReady'
+    ])
+    expect(agentTool('set_audio')!.gpuiOnly).toEqual([
+      'microphone.noiseReduction',
+      'microphone.keepReady',
+      'systemAudio.echoGuard'
     ])
     const sync = { microphone: { syncOffsetMs: 0 } }
     for (const ok of [-1000, 0, 1000, null]) {
@@ -362,7 +370,11 @@ describe('the agent tool catalog (plan 209 S1)', () => {
         validateAgentToolValue(agentTool('set_audio')!.inputSchema, sync, 'arguments')
       ).not.toBe(null)
     }
-    expect(Object.keys(audio.properties.systemAudio!.properties)).toEqual(['on', 'gainDb'])
+    expect(Object.keys(audio.properties.systemAudio!.properties)).toEqual([
+      'on',
+      'gainDb',
+      'echoGuard'
+    ])
   })
 
   // Plan 211 D12: Buddy's tools follow the talk mode. `set_buddy` takes and
@@ -418,7 +430,10 @@ describe('the agent tool catalog (plan 209 S1)', () => {
 describe('plan 266 tool sets, apps and ask first', () => {
   it('puts every read in Look, keeps the 44 plan 209 tools in Electron and names every set', () => {
     const look = AGENT_TOOL_CATALOG.tools.filter((tool) => tool.set === 'look')
-    expect(look.length).toBe(11)
+    expect(look.length).toBe(
+      AGENT_TOOL_CATALOG.tools.filter((tool) => tool.annotations.readOnlyHint).length
+    )
+    expect(look.filter((tool) => tool.since === 209).length).toBe(11)
     expect(look.every((tool) => tool.annotations.readOnlyHint)).toBe(true)
     const plan209 = AGENT_TOOL_CATALOG.tools.filter((tool) => tool.since === 209)
     expect(plan209.length).toBe(44)

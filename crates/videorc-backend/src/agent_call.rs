@@ -265,6 +265,16 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "start_clean_cut" => Some(|state, agent, args| {
             Box::pin(crate::agent_library::start_clean_cut(state, agent, args))
         }),
+        // Plan 266 M1 (agent_health.rs).
+        "handle_alert" => Some(|state, agent, args| {
+            Box::pin(crate::agent_health::handle_alert(state, agent, args))
+        }),
+        "retry_capture" => Some(|state, agent, args| {
+            Box::pin(crate::agent_health::retry_capture(state, agent, args))
+        }),
+        "get_activity" => Some(|state, agent, args| {
+            Box::pin(crate::agent_health::get_activity(state, agent, args))
+        }),
         _ => None,
     }
 }
@@ -1817,7 +1827,13 @@ mod plan_266_tests {
             AgentPermissions::new(vec![AgentToolSet::Look], false),
         );
         let names = tool_names(address, &token).await;
-        assert_eq!(names.len(), 11, "{names:?}");
+        let reads = agent_tools::catalog()
+            .tools
+            .iter()
+            .filter(|tool| tool.annotations.read_only_hint)
+            .count();
+        assert_eq!(names.len(), reads, "{names:?}");
+        assert!(names.len() >= 11, "plan 209's eleven reads at least");
         assert!(names.contains(&"get_status".to_string()));
         assert!(!names.contains(&"switch_scene".to_string()));
         let answer: Value = post(
