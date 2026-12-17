@@ -171,15 +171,24 @@ impl Player {
     }
 
     /// Windows: the mailbox's newest frame becomes the slot's image; only
-    /// the image's entity redraws.
+    /// the image's entity redraws. A wake that lands after the player closed
+    /// or hid (one queued before `stop_playback`) takes nothing: the frame
+    /// stays in the mailbox, where latest-wins and the show's kick handle it,
+    /// instead of the image holding a frame no one shows (#3160 review).
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn paint_latest(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         let Some(native) = self.native.as_ref() else {
             return;
         };
         let Some(element) = native.element.as_ref() else {
             return;
         };
+        if !element.visible() {
+            return;
+        }
         let image = native.image.clone();
         let Some(frame) = element.image_presenter().take_latest() else {
             // A kick with nothing new: draw the image held again.
@@ -216,6 +225,20 @@ impl Player {
     /// macOS and Linux: the presenter draws the picture outside GPUI.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn sync_picture(&mut self, _cx: &mut Context<Self>) {}
+
+    /// Windows: the player entity's release lets its last frame leave
+    /// GPUI's atlas, as `stop` does through `stop_playback`, for a player
+    /// released while still open (#3160 review).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn release_picture(&mut self, cx: &mut gpui::App) {
+        if let Some(native) = self.native.as_ref() {
+            native.image.update(cx, |image, cx| image.show(None, cx));
+        }
+    }
+
+    /// macOS and Linux: GPUI holds no frame of the recording.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn release_picture(&mut self, _cx: &mut gpui::App) {}
 
     pub(super) fn open_native(&mut self) {
         if !self.active || !self.playable || !self.need_open {

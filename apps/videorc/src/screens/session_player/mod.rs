@@ -218,7 +218,12 @@ impl Player {
             }
         })
         .detach();
-        cx.on_release(|this, cx| this.flush_deletes(cx)).detach();
+        cx.on_release(|this, cx| {
+            this.flush_deletes(cx);
+            // Windows: the held frame leaves GPUI's atlas (Drop has no cx).
+            this.release_picture(cx);
+        })
+        .detach();
         // Kept, not detached: a detached quit handler stayed in the app's
         // list after its player was gone, one per player ever made.
         let quit = cx.on_app_quit(move |this, cx| {
