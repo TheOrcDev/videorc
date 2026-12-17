@@ -454,6 +454,82 @@ mod tests {
         assert_eq!(off.request, HighlightRequest::Clear);
     }
 
+    /// The row's surface as a list draws it from the surface's highlight.
+    fn surface(highlight: &ChatHighlight, id: &str) -> highlight::RowSurface {
+        highlight::row_surface(&highlight::presentation(
+            id,
+            &highlight.state,
+            highlight.applying_id.as_deref(),
+            highlight.failure.as_ref(),
+        ))
+    }
+
+    /// Owner fix list, 2026-12-17: the on-stream fill leaves the row the
+    /// moment its card does, however the card ends, and the row is back to
+    /// its normal style.
+    #[test]
+    fn the_on_stream_fill_leaves_the_row_whenever_the_card_ends() {
+        use highlight::RowSurface::{OnStream, Plain};
+        let idle = || CommentHighlightState {
+            generation: 4,
+            ..CommentHighlightState::default()
+        };
+
+        // Taken off by hand: on, then the click on the live row clears it.
+        let mut highlight = ChatHighlight::default();
+        assert_eq!(surface(&highlight, "m1"), Plain);
+        let on = highlight
+            .click(&message("m1", "s"), Some("s"), &canvas(), "bottom-left")
+            .unwrap();
+        assert_eq!(
+            surface(&highlight, "m1"),
+            Plain,
+            "applying is not on stream"
+        );
+        highlight.settle(on.intent, "m1", Ok(live("m1")));
+        assert_eq!(surface(&highlight, "m1"), OnStream);
+        let off = highlight
+            .click(&message("m1", "s"), Some("s"), &canvas(), "bottom-left")
+            .unwrap();
+        highlight.settle(off.intent, "m1", Ok(idle()));
+        assert_eq!(surface(&highlight, "m1"), Plain);
+
+        // Replaced by another message: only the new row is filled.
+        let mut highlight = ChatHighlight::default();
+        highlight.status(live("m1"));
+        let next = highlight
+            .click(&message("m2", "s"), Some("s"), &canvas(), "bottom-left")
+            .unwrap();
+        highlight.settle(next.intent, "m2", Ok(live("m2")));
+        assert_eq!(surface(&highlight, "m1"), Plain);
+        assert_eq!(surface(&highlight, "m2"), OnStream);
+
+        // Timed out, or the message removed: the backend says idle, with
+        // its reason.
+        let removed = CommentHighlightState {
+            reason: Some("message-deleted".into()),
+            ..idle()
+        };
+        for ended in [idle(), removed, CommentHighlightState::default()] {
+            let mut highlight = ChatHighlight::default();
+            highlight.status(live("m1"));
+            highlight.status(ended);
+            assert_eq!(surface(&highlight, "m1"), Plain);
+        }
+
+        // A failed action on the row on stream keeps the fill only while
+        // the card is still on; once it ends the row is plain.
+        let mut highlight = ChatHighlight::default();
+        highlight.status(live("m1"));
+        let off = highlight
+            .click(&message("m1", "s"), Some("s"), &canvas(), "bottom-left")
+            .unwrap();
+        highlight.settle(off.intent, "m1", Err("Couldn't clear the comment.".into()));
+        assert_eq!(surface(&highlight, "m1"), OnStream);
+        highlight.authoritative(idle());
+        assert_eq!(surface(&highlight, "m1"), Plain);
+    }
+
     #[test]
     fn a_milestone_card_sets_with_its_milestone_even_for_the_row_on_stream() {
         let mut highlight = ChatHighlight::default();

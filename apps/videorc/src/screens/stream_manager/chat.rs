@@ -3146,8 +3146,11 @@ impl Render for ChatPane {
                                 );
                                 let operation = latest.get(message.id.as_str());
                                 let in_flight = requesting.iter().any(|id| id == &message.id);
-                                let active_focused = list_focused
-                                    && active_id.as_deref() == Some(message.id.as_str());
+                                let active_focused = videorc_app_core::chat::view::row_focus_ring(
+                                    list_focused,
+                                    window.last_input_was_keyboard(),
+                                    active_id.as_deref() == Some(message.id.as_str()),
+                                );
                                 // The old column's 2 px gap, above every row but the first.
                                 div()
                                     .w_full()

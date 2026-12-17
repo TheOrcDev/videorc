@@ -13,9 +13,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use videorc_app_core::assets::LOADING_BANNERS;
 use videorc_app_core::editor::inspector::{
-    BANNER_SNAPS, InspectorSelection, InspectorView, OVERLAY_SNAPS, banner_order_after_move,
-    banner_snap_rect, copy as inspector_copy, overlay_snap_rect, with_overlay_rect,
-    with_overlay_switches,
+    BANNER_SNAPS, HIGHLIGHT_SIZE_DEFAULT, HIGHLIGHT_SIZES, InspectorSelection, InspectorView,
+    OVERLAY_SNAPS, banner_order_after_move, banner_snap_rect, copy as inspector_copy,
+    overlay_snap_rect, with_overlay_rect, with_overlay_switches,
 };
 use videorc_app_core::editor::stage::{StageRect, overlay_orientation_key};
 use videorc_app_core::nav::PageId;
@@ -29,6 +29,7 @@ use videorc_kit::label::Label;
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
+use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::switch::Switch;
@@ -136,6 +137,32 @@ impl ScenePage {
                     );
                 }
             }
+        }
+
+        // The highlight card's size (owner fix list, 2026-12-17): every
+        // output draws the next card at it.
+        if item == "highlight" {
+            let page = cx.entity().downgrade();
+            let label = inspector_copy::HIGHLIGHT_SIZE;
+            let mut sizes = SegmentedControl::new("scene-overlay-highlight-size")
+                .accessibility_label(label)
+                .fit(true)
+                .disabled(blocked)
+                .value(Some(
+                    self.editor_state
+                        .highlight_size
+                        .unwrap_or(HIGHLIGHT_SIZE_DEFAULT),
+                ))
+                .on_change(move |value, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.set_highlight_size(&value, cx));
+                });
+            if let Some(reason) = overlay.blocked {
+                sizes = sizes.disabled_reason(reason);
+            }
+            for (value, words) in HIGHLIGHT_SIZES {
+                sizes = sizes.option(Segment::new(value, words));
+            }
+            section = section.child(labelled(label, sizes));
         }
 
         // P595: the item's default size at a place.
@@ -635,6 +662,37 @@ impl ScenePage {
         };
         let next = with_overlay_switches(layout, item, key, on);
         self.write_overlay_layout(next, cx);
+    }
+
+    /// The highlight card's size: shown at once, then the saved one (the
+    /// old one back when the save fails; the failure toasts).
+    fn set_highlight_size(&mut self, size: &str, cx: &mut Context<Self>) {
+        let Some(size) = HIGHLIGHT_SIZES
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| *id == size)
+        else {
+            return;
+        };
+        let before = self.editor_state.highlight_size;
+        self.editor_state.highlight_size = Some(size);
+        cx.notify();
+        let studio = self.studio.clone();
+        let (done, answer) = oneshot::channel();
+        self.run(async move {
+            let _ = done.send(studio.set_highlight_size(size).await);
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = answer.await.ok().flatten();
+            let _ = this.update(cx, |page, cx| {
+                // A newer pick already showing wins.
+                if page.editor_state.highlight_size == Some(size) {
+                    page.editor_state.highlight_size = saved.or(before);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// P595 (`withOverlayRect(..., overlaySnapRect(...))`).

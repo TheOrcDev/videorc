@@ -215,6 +215,8 @@ pub struct EditorState {
     /// `overlays.layout.get` (the saved layout; display goes through
     /// `overlay_layout_for_display`).
     pub overlay_layout: Option<Value>,
+    /// `comments.highlight.size.get`: the highlight card's size, once read.
+    pub highlight_size: Option<&'static str>,
     /// The per-source aspect preference (`aspectPreferences`, default on).
     pub aspect_locks: HashMap<String, bool>,
     /// "Overlays on" Vertical (P513); back to Horizontal when the leg goes.

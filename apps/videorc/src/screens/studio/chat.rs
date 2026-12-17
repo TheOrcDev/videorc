@@ -733,11 +733,14 @@ impl ChatSection {
             let rows = self.rows.clone();
             let avatars = self.avatars.clone();
             let section = cx.entity().downgrade();
-            let active = self
-                .focus
-                .is_focused(window)
-                .then(|| self.active.clone())
-                .flatten();
+            // The keyboard's ring only: a click selects without one.
+            let active = view::row_focus_ring(
+                self.focus.is_focused(window),
+                window.last_input_was_keyboard(),
+                true,
+            )
+            .then(|| self.active.clone())
+            .flatten();
             list(self.list.clone(), move |index, window, cx| {
                 let t = theme::resolve(None, window, cx);
                 match rows.get(index) {
@@ -967,7 +970,7 @@ fn chat_row(
     let chips = row.chips.iter().map(|(label, chip)| {
         Badge::new(*label).variant(match chip {
             StatusChip::Neutral => BadgeVariant::Default,
-            StatusChip::Chrome => BadgeVariant::Chrome,
+            StatusChip::OnStream => BadgeVariant::Success,
             StatusChip::Destructive => BadgeVariant::Destructive,
         })
     });
@@ -1021,11 +1024,10 @@ fn chat_row(
         .child(avatar)
         .child(words)
         .child(trailing);
-    // One background per row: on stream, then paid, then member.
+    // One background per row: on stream, then paid, then member. On stream
+    // is the kit's muted fill with no edge (owner fix list, 2026-12-17).
     plate = if live {
-        plate
-            .bg(hsla(t.chrome_row_live_top))
-            .border_color(hsla(t.chrome_row_rim))
+        plate.bg(hsla(t.muted))
     } else {
         match tint {
             Some(RowTint::Paid) => plate

@@ -37,6 +37,9 @@ pub(crate) struct MilestoneCardState {
     /// The placed highlight rect (plan 164): the card wraps to its width.
     #[serde(default)]
     pub rect: Option<OverlayRect>,
+    /// The highlight size's scale over Small (`CommentHighlightSize`).
+    #[serde(default = "highlight::unit_scale")]
+    pub scale: f64,
 }
 
 /// The milestone line is a little larger than a message line.
@@ -77,6 +80,7 @@ fn layout(state: &MilestoneCardState) -> Option<Layout> {
         state
             .rect
             .map(|rect| (rect.w * f64::from(state.canvas_width)).floor()),
+        state.scale,
     );
     let avatar_px = js_round(metrics.avatar_px * AVATAR_SCALE);
     let label_font_px = js_round(metrics.text_font_px * LABEL_SCALE);
@@ -266,6 +270,7 @@ mod tests {
             canvas_width: 1920,
             canvas_height: 1080,
             rect: None,
+            scale: 1.0,
         }
     }
 
@@ -286,5 +291,18 @@ mod tests {
         assert_eq!(with.avatar_px, 96.0);
         assert_eq!(with.card_height_px, 32.0 * 2.0 + 150.0);
         assert!(with.card_height_px > without.card_height_px);
+    }
+
+    #[test]
+    fn the_milestone_card_grows_with_the_highlight_size() {
+        let small = layout(&state("10th stream", Some("Buddy"))).unwrap();
+        let large = layout(&MilestoneCardState {
+            scale: 1.5,
+            ..state("10th stream", Some("Buddy"))
+        })
+        .unwrap();
+        assert_eq!(large.avatar_px, 144.0);
+        assert!(large.card_width_px > small.card_width_px * 1.4);
+        assert!(large.card_height_px > small.card_height_px * 1.4);
     }
 }

@@ -931,6 +931,7 @@ fn activity_row(
     now_ms: i64,
     muted: gpui::Hsla,
     border: gpui::Hsla,
+    on_stream_fill: gpui::Hsla,
 ) -> AnyElement {
     let short = if item.short.is_empty() {
         None
@@ -983,7 +984,7 @@ fn activity_row(
     let status_badge: Option<AnyElement> = match phase {
         RowPhase::Live => Some(
             Badge::new(hl_copy::ON_STREAM)
-                .variant(BadgeVariant::Chrome)
+                .variant(BadgeVariant::Success)
                 .into_any_element(),
         ),
         RowPhase::Applying => Some(
@@ -1016,6 +1017,9 @@ fn activity_row(
         .border_b_1()
         .border_color(border)
         .aria_label(row_words(item, &time))
+        // On stream: the kit's muted fill, as in chat (owner fix list,
+        // 2026-12-17).
+        .when(phase == RowPhase::Live, |row| row.bg(on_stream_fill))
         .child(
             div()
                 .flex_1()
@@ -1236,6 +1240,7 @@ impl Render for ActivityPane {
                                 now_ms,
                                 muted,
                                 border,
+                                hsla(t.muted),
                             ));
                         }
                         body.child(list)

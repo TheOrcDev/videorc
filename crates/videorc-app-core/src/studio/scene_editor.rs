@@ -44,6 +44,9 @@ pub const DRAFT_SET_METHOD: &str = "scene.editor.draft.set";
 pub const DRAFT_CLEAR_METHOD: &str = "scene.editor.draft.clear";
 pub const OVERLAY_LAYOUT_GET_METHOD: &str = "overlays.layout.get";
 pub const OVERLAY_LAYOUT_SET_METHOD: &str = "overlays.layout.set";
+/// The highlight card's size (owner fix list, 2026-12-17).
+pub const HIGHLIGHT_SIZE_GET_METHOD: &str = "comments.highlight.size.get";
+pub const HIGHLIGHT_SIZE_SET_METHOD: &str = "comments.highlight.size.set";
 pub const BANNERS_LIST_METHOD: &str = "banners.list";
 pub const BANNERS_UPDATE_METHOD: &str = "banners.update";
 pub const BANNERS_SHOW_METHOD: &str = "banners.show";
@@ -62,6 +65,10 @@ pub const CHANGE_THE_SCENE: UserErrorContext = UserErrorContext {
 pub const MOVE_THE_OVERLAY: UserErrorContext = UserErrorContext {
     action: "move",
     object: "the overlay",
+};
+pub const RESIZE_THE_HIGHLIGHT: UserErrorContext = UserErrorContext {
+    action: "resize",
+    object: "the highlight",
 };
 pub const MOVE_THE_BANNER: UserErrorContext = UserErrorContext {
     action: "move",
@@ -703,6 +710,37 @@ impl<B: StudioBackend> Studio<B> {
         self.backend
             .scene_request(OVERLAY_LAYOUT_GET_METHOD, Value::Null)
             .await
+    }
+
+    /// The highlight card's size (`comments.highlight.size.get`).
+    pub async fn highlight_size(&self) -> Result<&'static str, RpcError> {
+        self.backend
+            .scene_request(HIGHLIGHT_SIZE_GET_METHOD, Value::Null)
+            .await
+            .map(|value| crate::editor::inspector::highlight_size_from(&value))
+    }
+
+    /// `comments.highlight.size.set`: answers the saved size; a failure is
+    /// reported and answers None.
+    pub async fn set_highlight_size(&self, size: &str) -> Option<&'static str> {
+        match self
+            .backend
+            .scene_request(
+                HIGHLIGHT_SIZE_SET_METHOD,
+                serde_json::json!({ "size": size }),
+            )
+            .await
+        {
+            Ok(saved) => Some(crate::editor::inspector::highlight_size_from(&saved)),
+            Err(error) => {
+                if let Some(command) =
+                    toast_user_error(Failure::Rpc(&error), RESIZE_THE_HIGHLIGHT, "highlight-size")
+                {
+                    self.post(vec![command]);
+                }
+                None
+            }
+        }
     }
 
     /// `overlays.layout.set` (an overlay item's released gesture): answers

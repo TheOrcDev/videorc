@@ -18,7 +18,7 @@ use super::model::{CommentHighlightPhase, CommentHighlightState, LiveChatMessage
 pub mod copy {
     /// `HighlightStatus`: the click is on its way.
     pub const APPLYING: &str = "Applying…";
-    /// The `chrome` chip on the row on stream.
+    /// The chip on the row on stream (the kit's green-dot status Badge).
     pub const ON_STREAM: &str = "On stream";
     /// Beside On stream when the action on it failed.
     pub const ACTION_FAILED: &str = "Action failed";
@@ -170,7 +170,7 @@ pub fn status_chips(highlight: &RowHighlight) -> Vec<(&'static str, StatusChip)>
         RowPhase::Idle => Vec::new(),
         RowPhase::Applying => vec![(copy::APPLYING, StatusChip::Neutral)],
         RowPhase::Live => {
-            let mut chips = vec![(copy::ON_STREAM, StatusChip::Chrome)];
+            let mut chips = vec![(copy::ON_STREAM, StatusChip::OnStream)];
             if highlight.command_error.is_some() {
                 chips.push((copy::ACTION_FAILED, StatusChip::Destructive));
             }
@@ -184,8 +184,34 @@ pub fn status_chips(highlight: &RowHighlight) -> Vec<(&'static str, StatusChip)>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusChip {
     Neutral,
-    Chrome,
+    /// On stream: the glass status Badge with the green dot, dark on the dark
+    /// app like every other chip (owner fix list, 2026-12-17; it was the
+    /// polished chrome chip, a light pill on the dark window).
+    OnStream,
     Destructive,
+}
+
+/// What a row's highlight paints on the row itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSurface {
+    /// The row's own look: no fill and no edge from the highlight.
+    Plain,
+    /// On stream: the kit's muted fill, no outline (owner fix list,
+    /// 2026-12-17: an outline around the row read badly and outlived the
+    /// card).
+    OnStream,
+}
+
+/// The row's surface: the muted fill exactly while the backend says the
+/// message is on stream. It follows [`presentation`], so the fill leaves the
+/// moment the card does, however it ends (taken off, replaced, timed out,
+/// the message removed).
+pub fn row_surface(highlight: &RowHighlight) -> RowSurface {
+    if highlight.phase == RowPhase::Live {
+        RowSurface::OnStream
+    } else {
+        RowSurface::Plain
+    }
 }
 
 /// `commentHighlightExpiryDelay` and `expireCommentHighlightState`: the
@@ -377,7 +403,7 @@ mod tests {
         assert_eq!(
             status_chips(&live),
             [
-                ("On stream", StatusChip::Chrome),
+                ("On stream", StatusChip::OnStream),
                 ("Action failed", StatusChip::Destructive)
             ]
         );
