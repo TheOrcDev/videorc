@@ -87,9 +87,12 @@ export async function runGpuiPreviewLifecycleProbe() {
   // smoke run can't switch on yet).
   const togglePreview = () => command('preview-toggle-open')
   const framesAdvance = async (what) => {
-    const { advance, last } = await presentedAdvance(command, sampleMs)
+    const { advance, last, restarted } = await presentedAdvance(command, sampleMs)
     if (!(advance > 0)) {
-      throw new Error(`${what}: no frames presented in ${sampleMs} ms (${JSON.stringify(last)})`)
+      const run = restarted ? ' on the restarted compositor run' : ''
+      throw new Error(
+        `${what}: no frames presented in ${sampleMs} ms${run} (${JSON.stringify(last)})`
+      )
     }
     return advance
   }

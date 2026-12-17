@@ -110,15 +110,30 @@ export async function waitUntil(what, read, holds, { budgetMs, everyMs = 50, lab
 
 /**
  * How far the preview's `presentedFrameId` moved over `ms`: frames the layer
- * showed. Null ids (no native surface) count as zero.
+ * showed. Null ids (no native surface) count as zero. When the compositor
+ * run started again inside the window (the id went back), the count is a
+ * second whole window on the new run (`restarted: true`).
  */
-export async function presentedAdvance(command, ms) {
-  const first = await command('native-preview-surface-status')
-  await sleep(ms)
-  const last = await command('native-preview-surface-status')
+export async function presentedAdvance(command, ms, { wait = sleep } = {}) {
   const id = (status) =>
     typeof status?.presentedFrameId === 'number' ? status.presentedFrameId : 0
-  return { advance: id(last) - id(first), first, last }
+  const read = () => command('native-preview-surface-status')
+  let first = await read()
+  await wait(ms)
+  let last = await read()
+  // `presentedFrameId` is the compositor run's frame sequence. A run that
+  // starts again inside the window counts from 0: a Retry or a recreated
+  // surface with nothing else holding the compositor (no Clips ring, as on
+  // a devices-Off profile) stops it and starts a new one. Old run minus new
+  // run is negative, not "no frames", so measure a whole window on the new
+  // run instead.
+  const restarted = id(last) < id(first)
+  if (restarted) {
+    first = last
+    await wait(ms)
+    last = await read()
+  }
+  return { advance: id(last) - id(first), first, last, restarted }
 }
 
 /** The log lines after `mark` that match `pattern`. */
