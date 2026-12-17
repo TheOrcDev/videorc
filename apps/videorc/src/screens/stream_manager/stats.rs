@@ -684,8 +684,8 @@ fn alert_fix_button(
 /// The alert card's first fix ("Switch scene"): the chip glass, which is
 /// the dark glass on the dark popover, not the chrome primary's silver slab
 /// (owner fix list 2026-12-17, item 8: a light button on a dark card).
-/// The rest stay outline.
-const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
+/// The rest stay outline. The Studio's alert cards wear the same.
+pub(crate) const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
 
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).
 fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
@@ -1120,13 +1120,19 @@ impl RenderOnce for StatsBarElement {
                                 )
                                 .children(details.iter().enumerate().map(
                                     |(ix, (row_label, row_value))| {
+                                        // The label keeps its width and the
+                                        // value takes the rest, wrapping on
+                                        // the right rather than running past
+                                        // the card's edge ("Kick followers ·
+                                        // 1 new follower this stream"), as
+                                        // the Ready rows do.
                                         div()
                                             .flex()
-                                            .items_center()
+                                            .items_start()
                                             .justify_between()
                                             .gap(px(8.))
                                             .text_size(px(12.))
-                                            .child(div().text_color(muted).child(
+                                            .child(div().flex_none().text_color(muted).child(
                                                 static_text_with_id(
                                                     SharedString::from(format!(
                                                         "stat-detail-k-{stat_id}-{ix}"
@@ -1136,6 +1142,9 @@ impl RenderOnce for StatsBarElement {
                                             ))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_right()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .tabular_nums()
                                                     .child(static_text_with_id(
