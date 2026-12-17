@@ -241,3 +241,54 @@ test('the signed upload names the exact installer, and no GPUI run block holds a
     }
   }
 })
+
+// Gaps B1: the GPUI candidate files are written from the signed bytes after the
+// updater's check, checked as the publish scripts check them, and uploaded with
+// the installer in the same workflow artifact. Nothing reaches release storage.
+test('B1: the signing job writes and checks latest.yml, release.json and the .sha256 before the upload', () => {
+  const names = gpuiSign.steps.map((step) => step.name)
+  const write = gpuiSign.steps.find((step) =>
+    /^Write and check the GPUI candidate files/.test(step.name)
+  )
+  assert.ok(write, 'missing the GPUI candidate-files step')
+  const at = names.indexOf(write.name)
+  assert.ok(at > names.findIndex((name) => /the way the GPUI updater will/.test(name)))
+  assert.ok(at < names.findIndex((name) => /^Upload the signed GPUI installer/.test(name)))
+  assert.deepEqual(write.env, {
+    RELEASE_ID: '${{ inputs.release_id }}',
+    SOURCE_SHA: '${{ needs.gpui-build.outputs.source_sha }}',
+    VIDEORC_WINDOWS_PUBLISHER_NAME: '${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}'
+  })
+  assert.match(
+    write.run,
+    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+  )
+  assert.match(
+    write.run,
+    /node scripts\/validate-gpui-windows-release\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+  )
+  const upload = gpuiSign.steps.find((step) => /^Upload the signed GPUI installer/.test(step.name))
+  assert.deepEqual(upload.with.path.trim().split('\n'), [
+    'target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe',
+    'target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe.sha256',
+    'target/gpui-package/windows/latest.yml',
+    'target/gpui-package/windows/release.json',
+    'target/gpui-package/windows/gpui-signed-installer.json',
+    'target/gpui-package/windows/gpui-unsigned-staging.json'
+  ])
+  assert.equal(upload.with['if-no-files-found'], 'error')
+})
+
+test('B1: a GPUI dispatch names a Beta release id (X.Y.Z-beta.N), checked before the build', () => {
+  const step = sign.jobs['gpui-build'].steps.find((candidate) =>
+    /^Verify the source is on protected main/.test(candidate.name)
+  )
+  assert.ok(step.run.includes('-notmatch "^$escaped-beta\\.[1-9][0-9]*$"'))
+  assert.doesNotMatch(step.run, /alpha/)
+  const pattern = (version, id) =>
+    new RegExp(`^${version.replaceAll('.', '\\.')}-beta\\.[1-9][0-9]*$`).test(id)
+  assert.ok(pattern('0.39.4', '0.39.4-beta.1'))
+  for (const id of ['0.39.4', '0.39.4-alpha.1', '0.39.4-beta.0', '0.39.5-beta.1']) {
+    assert.ok(!pattern('0.39.4', id), id)
+  }
+})

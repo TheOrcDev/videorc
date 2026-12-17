@@ -485,8 +485,12 @@ jobs:
   # never compiles, signs that exact payload with the same Trusted Signing
   # profile, builds the NSIS installer from it, signs the installer, and
   # checks it the way videorc-updater's verify_installer_signature_and_version
-  # will. The signed installer is a workflow artifact only: nothing here
-  # uploads to release storage, writes a feed, or registers a candidate.
+  # will. Gaps B1: beside it the job writes the GPUI candidate files
+  # (latest.yml, release.json and the installer's .sha256, from
+  # scripts/write-gpui-windows-candidate.mjs) and checks them together. The
+  # candidate is a workflow artifact only: nothing here sends anything to
+  # release storage or registers a candidate. The owner publishes it from the
+  # downloaded artifact (the GPUI release guide, "Windows").
   gpui-build:
     name: Build unsigned GPUI staging payload
     if: ${{ inputs.app == 'gpui' && github.ref == 'refs/heads/main' }}
@@ -528,8 +532,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$actual is not on protected main." }
           $version = (Get-Content -Raw apps/desktop/package.json | ConvertFrom-Json).version
           $escaped = [regex]::Escape($version)
-          if ($env:VIDEORC_RELEASE_ID -notmatch "^$escaped(-(alpha|beta)\.[0-9]+)?$") {
-            throw "release_id $env:VIDEORC_RELEASE_ID does not name version $version (use $version or $version-alpha.N)."
+          # Gaps B1: the GPUI Windows app ships as a Beta, X.Y.Z-beta.N, which
+          # its release.json and the GPUI publish scripts require.
+          if ($env:VIDEORC_RELEASE_ID -notmatch "^$escaped-beta\.[1-9][0-9]*$") {
+            throw "release_id $env:VIDEORC_RELEASE_ID does not name version $version as a GPUI Beta (use $version-beta.N)."
           }
           "source_sha=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -1207,12 +1213,32 @@ jobs:
           }
           $record | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:GPUI_PACKAGE_ROOT 'gpui-signed-installer.json')
           Get-Content -Raw (Join-Path $env:GPUI_PACKAGE_ROOT 'gpui-signed-installer.json')
+      - name: Write and check the GPUI candidate files (latest.yml, release.json, .sha256)
+        # Gaps B1: the feed file the GPUI updater reads, the download manifest
+        # and the installer's .sha256, all from the signed bytes, then the whole
+        # folder checked as the GPUI publish scripts will check it (manifest,
+        # .sha256, the feed's SHA-512 and size, this job's signing record, the
+        # build job's staging manifest, Authenticode re-read). Never overwrites.
+        shell: pwsh
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          SOURCE_SHA: ${{ needs.gpui-build.outputs.source_sha }}
+          VIDEORC_WINDOWS_PUBLISHER_NAME: ${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/write-gpui-windows-candidate.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'Writing the GPUI candidate files failed.' }
+          node scripts/validate-gpui-windows-release.mjs --dir $env:GPUI_PACKAGE_ROOT --release-id $env:RELEASE_ID --source-commit $env:SOURCE_SHA --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'The GPUI candidate failed release:validate:gpui:windows.' }
       - name: Upload the signed GPUI installer (workflow artifact only)
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: gpui-windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe
+            target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe.sha256
+            target/gpui-package/windows/latest.yml
+            target/gpui-package/windows/release.json
             target/gpui-package/windows/gpui-signed-installer.json
             target/gpui-package/windows/gpui-unsigned-staging.json
           if-no-files-found: error
