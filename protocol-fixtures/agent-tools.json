@@ -2175,7 +2175,7 @@
     {
       "name": "update_stream_info",
       "title": "Set the stream details",
-      "description": "Set the next livestream's details, like Stream details in Videorc: the title, description and privacy shared by every destination, a category for Twitch and Kick (by name), and per platform its own title, description, privacy or category. Saved only when Go Live would accept them. Waits while a session runs.",
+      "description": "Set the next livestream's details, like Stream details: the shared title, description and privacy, a category for Twitch and Kick (by name), per platform its own title, description, privacy or category, YouTube's made for kids, Twitch's language and X's announce post. Saved only when Go Live would accept them. Waits while a session runs.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2235,6 +2235,37 @@
               "required": ["platform"],
               "additionalProperties": false
             }
+          },
+          "youtube": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "madeForKids": {
+                "type": "boolean"
+              }
+            }
+          },
+          "twitch": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "language": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 12,
+                "description": "Twitch's stream language code, such as en."
+              }
+            }
+          },
+          "x": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "announce": {
+                "type": "boolean",
+                "description": "Post an announcement on X when going live."
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -2293,7 +2324,7 @@
       "notice": null,
       "set": "go-live",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": ["youtube", "twitch", "x"],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -2303,7 +2334,7 @@
     {
       "name": "set_destinations",
       "title": "Choose destinations",
-      "description": "Turn destinations on or off for the next livestream, like their switches in Videorc → Destinations. Use the ids list_destinations gives. Turning one on respects the plan's destination limit; nothing changes while a session runs.",
+      "description": "Turn destinations on or off for the next livestream, and set each one's quality preset or make it the vertical (9:16) stream, like Videorc → Destinations. Use the ids list_destinations gives. Turning one on respects the plan's destination limit; nothing changes while a session runs.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2323,9 +2354,33 @@
                 "on": {
                   "type": "boolean",
                   "description": "On for the next stream."
+                },
+                "quality": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "enum": [
+                        "tutorial-720p30",
+                        "tutorial-1080p30",
+                        "stream-safe-1080p30",
+                        "stream-safe-1080p60",
+                        "stream-youtube-1080p30",
+                        "stream-youtube-1080p60",
+                        "stream-youtube-4k30",
+                        "stream-1080p60"
+                      ]
+                    }
+                  ],
+                  "description": "The destination's own quality preset, or null for the stream's."
+                },
+                "orientation": {
+                  "enum": ["horizontal", "vertical"],
+                  "description": "vertical: this destination gets the vertical (9:16) stream."
                 }
               },
-              "required": ["id", "on"],
+              "required": ["id"],
               "additionalProperties": false
             }
           }
@@ -2378,7 +2433,7 @@
       "notice": null,
       "set": "go-live",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": ["destinations.quality", "destinations.orientation"],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -2529,6 +2584,12 @@
           },
           "videorcCamera": {
             "type": "boolean"
+          },
+          "saveRecording": {
+            "type": "boolean"
+          },
+          "openStreamManagerOnLive": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2616,6 +2677,14 @@
           "videorcCamera": {
             "type": "boolean",
             "description": "Show the program as Videorc Camera, the camera Meet, Zoom and other apps can choose."
+          },
+          "saveRecording": {
+            "type": "boolean",
+            "description": "Going live also saves a local recording."
+          },
+          "openStreamManagerOnLive": {
+            "type": "boolean",
+            "description": "Open the Stream Manager when a livestream goes live."
           }
         },
         "additionalProperties": false
@@ -2658,6 +2727,12 @@
               }
             },
             "additionalProperties": false
+          },
+          "saveRecording": {
+            "type": "boolean"
+          },
+          "openStreamManagerOnLive": {
+            "type": "boolean"
           }
         },
         "required": ["changed"],
@@ -2676,7 +2751,7 @@
       "notice": null,
       "set": "setup",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": ["saveRecording", "openStreamManagerOnLive"],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -5709,6 +5784,109 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": "{agent} wants to change the SRT Camera."
+    },
+    {
+      "name": "set_live_title",
+      "title": "Change the live title on X",
+      "description": "Changes the title of the livestream running on X, after the streamer allows it in Videorc (it is public at once). Refused when X isn't one of this stream's destinations or isn't live yet; the next stream's title is update_stream_info. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false,
+        "required": ["title"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": ["title"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed the title on X: {title}",
+      "set": "go-live",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": "{agent} wants to change the title on X to: {title}"
+    },
+    {
+      "name": "run_performance_check",
+      "title": "Check this computer",
+      "description": "Runs the Output page's performance check at the selected output: it measures what this computer can record and stream smoothly, in about a minute, and the Output page shows the result. Refused while recording or live. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "running": {
+            "type": "boolean"
+          },
+          "ceiling": {
+            "type": "object",
+            "properties": {
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "fps": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": ["running"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
     }
   ]
 }

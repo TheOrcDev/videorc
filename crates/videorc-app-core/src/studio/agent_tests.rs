@@ -1394,10 +1394,17 @@ async fn the_camera_tools_refuse_in_words_without_a_camera_or_the_app() {
         let outcome = studio
             .dispatch_agent_intent(&intent("i", "agent-1", tool, args), &cancelled)
             .await;
-        assert_eq!(outcome.message.as_deref(), Some(camera_copy::NO_CAMERA), "{tool}");
+        assert_eq!(
+            outcome.message.as_deref(),
+            Some(camera_copy::NO_CAMERA),
+            "{tool}"
+        );
     }
     let outcome = studio
-        .dispatch_agent_intent(&intent("i", "agent-1", "set_ring_light", json!({})), &cancelled)
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_ring_light", json!({})),
+            &cancelled,
+        )
         .await;
     assert_eq!(outcome.message.as_deref(), Some(camera_copy::RING_EMPTY));
     let outcome = studio

@@ -261,11 +261,17 @@ pub fn parse_catalog(json: &str) -> Result<AgentToolCatalog, String> {
     Ok(catalog)
 }
 
-/// `a.b` names `properties.a.properties.b` in an object schema.
+/// The object schema under a list schema's `items`, or the schema itself.
+fn through_items(schema: &Value) -> &Value {
+    schema.get("items").unwrap_or(schema)
+}
+
+/// `a.b` names `properties.a.properties.b` in an object schema; a list on
+/// the way is stepped through (`destinations.quality`: each item's).
 fn schema_has_path(schema: &Value, path: &str) -> bool {
     let mut at = schema;
     for part in path.split('.') {
-        match at
+        match through_items(at)
             .get("properties")
             .and_then(|properties| properties.get(part))
         {
@@ -276,7 +282,8 @@ fn schema_has_path(schema: &Value, path: &str) -> bool {
     true
 }
 
-/// Remove `a.b` from an object schema (and from its `required`).
+/// Remove `a.b` from an object schema (and from its `required`), stepping
+/// through lists.
 fn strip_schema_path(schema: &mut Value, path: &str) {
     let mut parts: Vec<&str> = path.split('.').collect();
     let Some(last) = parts.pop() else {
@@ -284,6 +291,9 @@ fn strip_schema_path(schema: &mut Value, path: &str) {
     };
     let mut at = schema;
     for part in parts {
+        if at.get("items").is_some() {
+            at = &mut at["items"];
+        }
         match at
             .get_mut("properties")
             .and_then(|properties| properties.get_mut(part))
@@ -291,6 +301,9 @@ fn strip_schema_path(schema: &mut Value, path: &str) {
             Some(next) => at = next,
             None => return,
         }
+    }
+    if at.get("items").is_some() {
+        at = &mut at["items"];
     }
     if let Some(properties) = at.get_mut("properties").and_then(Value::as_object_mut) {
         properties.remove(last);
@@ -300,16 +313,18 @@ fn strip_schema_path(schema: &mut Value, path: &str) {
     }
 }
 
-/// Whether `a.b` is present (and not null) in a call's arguments.
+/// Whether `a.b` is present (and not null) in a call's arguments; through
+/// a list, in any of its items.
 fn arguments_have_path(arguments: &Value, path: &str) -> bool {
-    let mut at = arguments;
-    for part in path.split('.') {
-        match at.get(part) {
-            Some(next) => at = next,
-            None => return false,
-        }
+    if let Some(items) = arguments.as_array() {
+        return items.iter().any(|item| arguments_have_path(item, path));
     }
-    !at.is_null()
+    match path.split_once('.') {
+        None => arguments.get(path).is_some_and(|value| !value.is_null()),
+        Some((first, rest)) => arguments
+            .get(first)
+            .is_some_and(|next| arguments_have_path(next, rest)),
+    }
 }
 
 /// Plan 266: `apps`, `confirm`, `askWhen` and `ask` agree with each other
@@ -1549,8 +1564,10 @@ mod tests {
                 "clips",
                 "frameRate",
                 "keepOriginalRecording",
+                "openStreamManagerOnLive",
                 "recordingFolder",
                 "resolution",
+                "saveRecording",
                 "separateSourceRecordings",
                 "theme",
                 "videorcCamera",
@@ -2002,6 +2019,28 @@ mod tests {
             None
         );
         set_audio_bad_path(raw);
+        // Through a list: each destination's quality and orientation.
+        let destinations = super::catalog().tool("set_destinations").unwrap();
+        assert!(
+            destinations
+                .gpui_only_argument(&serde_json::json!({
+                    "destinations": [{ "id": "a", "on": true }, { "id": "b", "quality": null }]
+                }))
+                .is_none(),
+            "null is no argument"
+        );
+        assert_eq!(
+            destinations.gpui_only_argument(&serde_json::json!({
+                "destinations": [{ "id": "a", "on": true }, { "id": "b", "orientation": "vertical" }]
+            })),
+            Some("destinations.orientation")
+        );
+        let electron = destinations.mcp_tool_for(Some(AgentApp::Electron));
+        assert!(
+            electron["inputSchema"]["properties"]["destinations"]["items"]["properties"]
+                .get("quality")
+                .is_none()
+        );
     }
 
     fn set_audio_bad_path(mut raw: Value) {

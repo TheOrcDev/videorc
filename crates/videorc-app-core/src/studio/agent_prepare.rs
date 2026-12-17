@@ -15,12 +15,20 @@ use crate::livestream::targets::{TargetPatch, targets as stream_targets};
 
 pub mod copy {
     pub const LOCKED: &str = "Destinations, stream quality and stream details are locked while you're recording or live.";
+    /// Plan 266 M6.
+    pub const QUALITY_UNKNOWN: &str =
+        "That quality isn't one of Videorc's stream presets. Use null for the stream's own.";
     pub const UNAVAILABLE: &str = "Stream details aren't available in this Studio.";
     pub const LOADING: &str = "Stream details are still loading. Try again in a moment.";
     pub const INFO_EMPTY: &str =
         "Say what to change: title, description, privacy, category or destinations.";
     pub const CATEGORY_PLATFORMS: &str = "Only Twitch and Kick take a category.";
     pub const DESTINATIONS_EMPTY: &str = "Say which destinations to turn on or off: destinations.";
+    pub const LIVE_TITLE_MISSING: &str = "Say the new title.";
+    pub const NO_X: &str =
+        "X isn't one of this stream's destinations, so there's no live title to change there.";
+    pub const X_NOT_LIVE: &str =
+        "X isn't live yet. Change the next stream's title with update_stream_info.";
 }
 
 fn parse_privacy(value: Option<&Value>) -> Option<Privacy> {
@@ -162,11 +170,25 @@ impl<B: StudioBackend> Studio<B> {
             .cloned()
             .unwrap_or_default();
 
+        // Plan 266 M6: YouTube's made for kids, Twitch's language, X's
+        // announce post.
+        let made_for_kids = args
+            .pointer("/youtube/madeForKids")
+            .and_then(Value::as_bool);
+        let twitch_language = args
+            .pointer("/twitch/language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|language| !language.is_empty());
+        let x_announce = args.pointer("/x/announce").and_then(Value::as_bool);
         if title.is_none()
             && description.is_none()
             && privacy.is_none()
             && category.is_none()
             && destinations.is_empty()
+            && made_for_kids.is_none()
+            && twitch_language.is_none()
+            && x_announce.is_none()
         {
             return AgentIntentOutcome::refused(copy::INFO_EMPTY);
         }
@@ -267,6 +289,32 @@ impl<B: StudioBackend> Studio<B> {
             next.target_overrides[index] = entry;
         }
 
+        for platform in ["youtube", "twitch", "x"] {
+            let wanted = match platform {
+                "youtube" => made_for_kids.is_some(),
+                "twitch" => twitch_language.is_some(),
+                _ => x_announce.is_some(),
+            };
+            if !wanted {
+                continue;
+            }
+            let Some(entry) = next
+                .target_overrides
+                .iter_mut()
+                .find(|entry| entry.platform == platform)
+            else {
+                return AgentIntentOutcome::refused(format!(
+                    "{} has no stream details in Videorc.",
+                    metadata_platform_label(platform)
+                ));
+            };
+            match platform {
+                "youtube" => entry.youtube_made_for_kids = made_for_kids,
+                "twitch" => entry.twitch_language = twitch_language.map(str::to_string),
+                _ => entry.x_announce = x_announce,
+            }
+        }
+
         let payload = serde_json::to_value(&next).unwrap_or(Value::Null);
         let validation_raw = match self
             .backend
@@ -336,16 +384,61 @@ impl<B: StudioBackend> Studio<B> {
             .collect();
 
         let mut changes: Vec<(String, bool)> = Vec::new();
+        let mut outputs: Vec<(String, TargetPatch)> = Vec::new();
         for entry in asked {
             let id = entry.get("id").and_then(Value::as_str);
             let on = entry.get("on").and_then(Value::as_bool);
-            let (Some(id), Some(on)) = (id, on) else {
-                return AgentIntentOutcome::refused("Each destination needs its id and on.");
+            // Plan 266 M6: the destination's quality (its output preset, or
+            // null for the stream's own) and its orientation (vertical makes
+            // it the vertical stream's leg).
+            let quality = entry.get("quality");
+            let orientation = entry.get("orientation").and_then(Value::as_str);
+            let Some(id) = id else {
+                return AgentIntentOutcome::refused("Each destination needs its id.");
             };
+            if on.is_none() && quality.is_none() && orientation.is_none() {
+                return AgentIntentOutcome::refused(
+                    "Say what to change for each destination: on, quality or orientation.",
+                );
+            }
             let Some(pos) = targets.iter().position(|t| t.id == id) else {
                 return AgentIntentOutcome::refused(format!(
                     "No destination has the id \"{id}\". list_destinations gives the ids."
                 ));
+            };
+            let mut output = TargetPatch::default();
+            let mut has_output = false;
+            if let Some(quality) = quality {
+                match quality {
+                    Value::Null => {
+                        output = output.set("outputPreset", Value::Null);
+                        output = output.set("outputBitrateKbps", Value::Null);
+                    }
+                    Value::String(preset)
+                        if super::capture_config::video_preset(preset).is_some() =>
+                    {
+                        output = output.set("outputPreset", json!(preset));
+                    }
+                    _ => return AgentIntentOutcome::refused(copy::QUALITY_UNKNOWN),
+                }
+                has_output = true;
+            }
+            if let Some(orientation) = orientation {
+                output = output.set(
+                    "outputOrientation",
+                    if orientation == "vertical" {
+                        json!("vertical")
+                    } else {
+                        Value::Null
+                    },
+                );
+                has_output = true;
+            }
+            if has_output {
+                outputs.push((id.to_string(), output));
+            }
+            let Some(on) = on else {
+                continue;
             };
             if on && !targets[pos].enabled {
                 let gate = streaming_destination_enable_gate(entitlements, &enabled_ids, id);
@@ -372,6 +465,9 @@ impl<B: StudioBackend> Studio<B> {
             self.patch_stream_target(&id, TargetPatch::default().set("enabled", json!(on)))
                 .await;
         }
+        for (id, patch) in outputs {
+            self.patch_stream_target(&id, patch).await;
+        }
 
         let destinations: Vec<Value> = targets
             .iter()
@@ -396,5 +492,75 @@ impl<B: StudioBackend> Studio<B> {
             format!("On for the next stream: {}.", on_labels.join(", "))
         };
         AgentIntentOutcome::ok(message, json!({ "destinations": destinations }))
+    }
+
+    /// Plan 266 M6: "Check this computer" on the Output page: the check
+    /// runs at the selected output (the agent has no window, so no display
+    /// size). Its result comes in `get_settings`; applying it stays the
+    /// streamer's on the Output page.
+    pub(super) async fn agent_run_performance_check(&self) -> AgentIntentOutcome {
+        if self.session_owns_transport() {
+            return AgentIntentOutcome::refused(copy::LOCKED);
+        }
+        let snapshot = self.snapshot();
+        let separate = snapshot
+            .settings
+            .capture_doc
+            .get("separateSourceRecordings")
+            .and_then(|settings| settings.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let params =
+            super::performance_check::ceiling(&snapshot.settings.capture.video, None, separate);
+        let ceiling = json!({
+            "width": params.ceiling_width,
+            "height": params.ceiling_height,
+            "fps": params.ceiling_fps,
+        });
+        match self.run_performance_check(params).await {
+            Ok(()) => AgentIntentOutcome::ok(
+                "The performance check is running. It takes about a minute; Videorc shows the result on the Output page.",
+                json!({ "running": true, "ceiling": ceiling }),
+            ),
+            Err(message) => AgentIntentOutcome::refused(message),
+        }
+    }
+
+    /// Plan 266 M6: the X live title while live (always asks first): the X
+    /// destination's broadcast, as Go Live prepared it.
+    pub(super) async fn agent_set_live_title(&self, args: &Value) -> AgentIntentOutcome {
+        let Some(title) = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        else {
+            return AgentIntentOutcome::refused(copy::LIVE_TITLE_MISSING);
+        };
+        let snapshot = self.snapshot();
+        let x = stream_targets(&snapshot.settings.capture_doc)
+            .into_iter()
+            .find(|target| target.platform == "x" && target.enabled);
+        let Some(x) = x else {
+            return AgentIntentOutcome::refused(copy::NO_X);
+        };
+        let Some(broadcast_id) = x.platform_broadcast_id.clone() else {
+            return AgentIntentOutcome::refused(copy::X_NOT_LIVE);
+        };
+        let mut params = json!({ "broadcastId": broadcast_id, "title": title });
+        if let Some(account) = &x.account_id {
+            params["accountId"] = json!(account);
+        }
+        match self
+            .backend
+            .livestream_request("streamTargets.x.updateBroadcast", params)
+            .await
+        {
+            Ok(_) => AgentIntentOutcome::ok(
+                "The title on X is updated.",
+                json!({ "title": title, "destinations": ["x"] }),
+            ),
+            Err(error) => AgentIntentOutcome::refused(error.message),
+        }
     }
 }

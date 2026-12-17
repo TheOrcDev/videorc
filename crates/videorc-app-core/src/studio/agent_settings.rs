@@ -16,7 +16,7 @@ use crate::account::entitlements::{ProfileKind, video_profile_entitlement_gate};
 use crate::captions;
 
 /// D16: every name `update_settings` takes. Matches `protocol-fixtures/agent-tools.json`.
-pub const CURATED_SETTINGS: [&str; 10] = [
+pub const CURATED_SETTINGS: [&str; 12] = [
     "resolution",
     "frameRate",
     "keepOriginalRecording",
@@ -27,6 +27,9 @@ pub const CURATED_SETTINGS: [&str; 10] = [
     "chatInStudio",
     "theme",
     "videorcCamera",
+    // Plan 266 M6 (GPUI only).
+    "saveRecording",
+    "openStreamManagerOnLive",
 ];
 
 const THEMES: [&str; 3] = ["light", "dark", "system"];
@@ -144,6 +147,8 @@ pub fn curated_settings_json(
         "chatInStudio": snapshot.settings.studio.studio_chat(),
         "theme": theme,
         "videorcCamera": videorc_camera,
+        "saveRecording": snapshot.settings.capture.record_enabled,
+        "openStreamManagerOnLive": snapshot.settings.studio.open_stream_manager_on_live(),
     })
 }
 
@@ -372,6 +377,40 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
 
+        // Plan 266 M6: Save a local recording (whether Go Live records too),
+        // locked while a session runs; Open the Stream Manager on going live.
+        let mut save_recording_patch: Option<bool> = None;
+        if let Some(val) = map.get("saveRecording") {
+            let Some(on) = val.as_bool() else {
+                return AgentIntentOutcome::refused("saveRecording must be true or false.");
+            };
+            if session_active {
+                return AgentIntentOutcome::refused(copy::SESSION_LOCK_REASON);
+            }
+            save_recording_patch = Some(on);
+            said.push(
+                if on {
+                    "Going live also saves a recording."
+                } else {
+                    "Going live doesn't save a recording."
+                }
+                .to_string(),
+            );
+        }
+        let mut open_manager_patch: Option<bool> = None;
+        if let Some(val) = map.get("openStreamManagerOnLive") {
+            let Some(on) = val.as_bool() else {
+                return AgentIntentOutcome::refused(
+                    "openStreamManagerOnLive must be true or false.",
+                );
+            };
+            open_manager_patch = Some(on);
+            said.push(format!(
+                "Open the Stream Manager on going live {}.",
+                if on { "on" } else { "off" }
+            ));
+        }
+
         let mut theme_patch: Option<&'static str> = None;
         if let Some(val) = map.get("theme") {
             let Some(&theme) = val
@@ -430,9 +469,16 @@ impl<B: StudioBackend> Studio<B> {
             // performance check moves an output an agent picked.
             let _ = self.stage_settings(&[super::families::mark_output_chosen_by_user()]);
         }
-        if video_patch.is_some() || separate_patch.is_some() || captions_lang_patch.is_some() {
+        if video_patch.is_some()
+            || separate_patch.is_some()
+            || captions_lang_patch.is_some()
+            || save_recording_patch.is_some()
+        {
             let _ = self
                 .update_capture_config(move |config| {
+                    if let Some(on) = save_recording_patch {
+                        config["recordEnabled"] = json!(on);
+                    }
                     if let Some(video) = video_patch {
                         capture_config::set_path(config, &["video"], Some(video));
                     }
@@ -458,9 +504,15 @@ impl<B: StudioBackend> Studio<B> {
             self.use_default_recordings_folder().await;
         }
 
-        if keep_original_patch.is_some() || chat_in_studio_patch.is_some() {
+        if keep_original_patch.is_some()
+            || chat_in_studio_patch.is_some()
+            || open_manager_patch.is_some()
+        {
             let _ = self
                 .update_studio_settings(move |settings| {
+                    if let Some(on) = open_manager_patch {
+                        settings.set("openStreamManagerOnLive", json!(on));
+                    }
                     if let Some(on) = keep_original_patch {
                         settings.set("keepOriginalRecording", json!(on));
                     }

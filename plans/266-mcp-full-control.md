@@ -943,6 +943,18 @@ On #3155 (one draft PR, plan order):
   camera's state rides the agent surface for `get_status`. Not done:
   background pictures as the camera's background (agents have no picture
   list), green-screen tuning, the Ring light's screen choice and edges.
+- **M6**: `update_stream_info` gains YouTube's made for kids, Twitch's
+  language and X's announce post; `set_destinations` gains each
+  destination's quality (its output preset, or null) and orientation
+  (vertical makes it the vertical stream's leg); `update_settings` gains
+  `saveRecording` and `openStreamManagerOnLive` (all GPUI only:
+  `gpuiOnly`, which now steps through lists); `set_live_title` (X, asks;
+  the broadcast id Go Live saved on the X destination);
+  `run_performance_check` (at the selected output; the agent has no
+  window for the display's size). Not done: the stream thumbnail (the
+  import takes a picked file's capability, not a path), applying the
+  check's result (the Output page's button), the fallback encoder
+  (Windows only), the captions outputs and style.
 - **M7** (started): `manage_chat_commands` (delete always asks, save under
   the switch), `set_alerts` (each watchdog check, the muted-mic wait,
   notifications and pushes; "AI reads chat" stays the streamer's). Not

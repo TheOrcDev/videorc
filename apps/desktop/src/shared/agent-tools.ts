@@ -417,6 +417,7 @@ const ANNOTATION_KEYS = [
 function schemaHasPath(schema: AgentToolSchema, path: string): boolean {
   let at: unknown = schema
   for (const part of path.split('.')) {
+    if (isRecord(at) && isRecord(at.items)) at = at.items
     if (!isRecord(at) || !isRecord(at.properties) || !(part in at.properties)) return false
     at = at.properties[part]
   }
