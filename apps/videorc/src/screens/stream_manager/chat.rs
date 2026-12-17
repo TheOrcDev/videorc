@@ -1223,7 +1223,8 @@ impl ChatPane {
 
     /// Cache images drawn by the chat rows, newest first, strictly capped at
     /// `MEDIA_CACHE`. Evicted entries release their GPU textures through
-    /// `cx.drop_image` (`Picture::release`).
+    /// `Picture::release` (`chat_media::release_render_image` for decoded
+    /// pictures, `release_image` for cached ones; both deferred).
     fn warm_media(&mut self, cx: &mut Context<Self>) {
         let mut wanted: Vec<(String, bool)> = Vec::new();
         for message in self.messages.iter().rev() {
@@ -3695,7 +3696,7 @@ fn command_failure_rows(
 /// Reconcile `pictures` against `wanted_newest_first` under a hard `cap`:
 /// - keeps at most `cap` unique URLs (prioritizing newest messages first),
 /// - extracts every evicted entry so the caller can release its GPU texture
-///   with `cx.drop_image` (`Picture::release`),
+///   with `Picture::release` (the deferred `chat_media` release helpers),
 /// - reserves `Picture::Loading` for each missing URL in the kept set and
 ///   returns the list of URLs to fetch.
 fn plan_media_cache(
