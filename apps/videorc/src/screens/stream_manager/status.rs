@@ -422,10 +422,11 @@ fn provider_inline_words(provider: &LiveChatProviderState, tier: Tier) -> Option
 /// provider's problem), with a hover card on each platform (`P1007`).
 fn chat_states(t: &Theme, providers: &[LiveChatProviderState], tier: Tier) -> AnyElement {
     let muted = hsla(t.muted_foreground);
-    // Never shrunk or clipped here: the leading clip around it leaves each
-    // dot its glow room, and the footer words truncate first.
+    // Not clipped here: the leading clip around it leaves each dot its glow
+    // room. Short of room, each provider's words truncate; its mark and dot
+    // never shrink.
     div()
-        .flex_none()
+        .min_w(px(0.))
         .flex()
         .items_center()
         .gap(px(12.))
@@ -444,7 +445,7 @@ fn chat_states(t: &Theme, providers: &[LiveChatProviderState], tier: Tier) -> An
                 .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(PROVIDER_GAP))
                 .child(
                     PlatformMark::new(super::rows::chat_platform(&provider.platform))
                         .id(SharedString::from(format!("chat-state-mark-{provider_id}"))),
@@ -462,39 +463,65 @@ fn chat_states(t: &Theme, providers: &[LiveChatProviderState], tier: Tier) -> An
                         ),
                 )
                 .children(words.map(|words| {
-                    div().truncate().child(static_text_with_id(
+                    div().min_w(px(0.)).truncate().child(static_text_with_id(
                         SharedString::from(format!("chat-state-label-{provider_id}")),
                         words,
                     ))
                 }));
-            HoverCard::new(SharedString::from(format!("chat-state-card-{provider_id}")))
-                .anchor(Anchor::BottomLeft)
-                .width(256.0)
-                .padding(8.0)
-                .trigger(trigger)
-                .content(move |_, _| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .children(lines.iter().enumerate().map(|(ix, line)| {
-                            let id =
-                                SharedString::from(format!("chat-state-card-{provider_id}-{ix}"));
-                            if ix == 0 {
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(static_text_with_id(id, line.clone()))
-                            } else {
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(muted)
-                                    .child(static_text_with_id(id, line.clone()))
-                            }
-                        }))
-                })
+            let floor = provider_floor(super::rows::chat_platform(&provider.platform));
+            // A block that can shrink to its mark and dot: the hover card's
+            // own trigger box keeps the words' full width as its minimum, so
+            // without it the words could never truncate (review of #3176).
+            div().min_w(px(floor)).child(
+                HoverCard::new(SharedString::from(format!("chat-state-card-{provider_id}")))
+                    .anchor(Anchor::BottomLeft)
+                    .width(256.0)
+                    .padding(8.0)
+                    .trigger(trigger)
+                    .content(move |_, _| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(lines.iter().enumerate().map(|(ix, line)| {
+                                let id = SharedString::from(format!(
+                                    "chat-state-card-{provider_id}-{ix}"
+                                ));
+                                if ix == 0 {
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(static_text_with_id(id, line.clone()))
+                                } else {
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(muted)
+                                        .child(static_text_with_id(id, line.clone()))
+                                }
+                            }))
+                    }),
+            )
         }))
         .into_any_element()
+}
+
+/// Gap between a provider's mark, dot and words.
+const PROVIDER_GAP: f32 = 6.0;
+/// The status dot's side (kit `StatusDot`).
+const DOT_SIDE: f32 = 6.0;
+/// YouTube's mark at the status bar's 20 px floor, its width from the
+/// official mark's aspect (kit `PlatformMark`); every other mark is 16 px.
+const YOUTUBE_MARK_WIDTH: f32 = 28.6;
+const MARK_SIDE: f32 = 16.0;
+
+/// The narrowest a provider gets: its mark, the gap and its dot, whole.
+fn provider_floor(platform: videorc_kit::chat_platform::ChatPlatform) -> f32 {
+    let mark = if platform == videorc_kit::chat_platform::ChatPlatform::Youtube {
+        YOUTUBE_MARK_WIDTH
+    } else {
+        MARK_SIDE
+    };
+    mark + PROVIDER_GAP + DOT_SIDE
 }
 
 #[cfg(test)]
@@ -695,6 +722,72 @@ mod tests {
             assert!(
                 room(clip.right(), dot.right()) >= GLOW_ROOM,
                 "{id}: room on the right"
+            );
+        }
+    }
+
+    /// Review of #3176: at 640 px (the Medium tier's narrowest) five
+    /// providers with words truncate their words, never their marks or dots,
+    /// and the last dot keeps its glow room inside the clip, which stays
+    /// inside the bar.
+    #[gpui::test]
+    fn at_640_px_worded_providers_truncate_and_every_dot_stays_whole(cx: &mut TestAppContext) {
+        assert_eq!(Tier::of(640.), Tier::Medium);
+        let ids = ["yt", "tw", "kk", "x", "fb"];
+        let providers = vec![
+            provider("yt", "youtube", "connected", "read-only", ""),
+            provider("tw", "twitch", "connected", "read-only", ""),
+            provider("kk", "kick", "connected", "read-only", ""),
+            provider("x", "x", "connected", "read-only", ""),
+            provider("fb", "facebook", "connected", "read-only", ""),
+        ];
+        let window = footer(cx, 640., providers);
+        let bar = window.debug_bounds("footer").expect("the footer");
+        let clip = window
+            .debug_bounds("stream-manager-chat-states-clip")
+            .expect("the chat states' clip");
+        assert_eq!(
+            f32::from(bar.size.height),
+            size::STATUS_BAR,
+            "the bar's height"
+        );
+        assert!(
+            clip.right() <= bar.right(),
+            "the clip stays inside the bar: {clip:?} in {bar:?}"
+        );
+        let room = |a: gpui::Pixels, b: gpui::Pixels| f32::from(a - b);
+        let mut last_right = clip.left();
+        for id in ids {
+            let selector: &'static str = Box::leak(format!("chat-state-dot-{id}").into_boxed_str());
+            let dot = window.debug_bounds(selector).expect(selector);
+            assert_eq!(f32::from(dot.size.width), 6., "{id}: the dot is whole");
+            assert!(dot.left() > last_right, "{id}: dots stay in order");
+            last_right = dot.right();
+            assert!(room(dot.top(), clip.top()) >= GLOW_ROOM, "{id}: room above");
+            assert!(
+                room(clip.bottom(), dot.bottom()) >= GLOW_ROOM,
+                "{id}: room below"
+            );
+            assert!(
+                room(clip.right(), dot.right()) >= GLOW_ROOM,
+                "{id}: dot ends {} px from the clip's right edge, under its glow room",
+                room(clip.right(), dot.right())
+            );
+        }
+        // Every provider is still named, and the controls are all there.
+        let labels = labels(window);
+        for platform in ["YouTube", "Twitch", "Kick", "X", "Facebook"] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.starts_with(&format!("{platform}: "))),
+                "{platform} is named: {labels:?}"
+            );
+        }
+        for kept in KEPT {
+            assert!(
+                labels.iter().any(|label| label == kept),
+                "{kept:?}: {labels:?}"
             );
         }
     }
