@@ -190,20 +190,33 @@ impl LiveTracker {
 
     /// Once a session is live, and again whenever its platforms grow: the
     /// row to arm, so a report survives an end this observer never sees (a
-    /// lagged event bus, the app quitting before the end was handled).
-    pub(crate) fn take_arm(&mut self) -> Option<LiveToArm> {
-        let session = self.active.as_mut().filter(|session| session.live)?;
+    /// lagged event bus, the app quitting before the end was handled). Asked
+    /// again on every event until [`Self::armed`] says the row was written.
+    pub(crate) fn to_arm(&self) -> Option<LiveToArm> {
+        let session = self.active.as_ref().filter(|session| session.live)?;
         let mut platforms = session.platforms.clone();
         platforms.sort_by_key(|platform| *platform as u8);
         platforms.dedup();
         if session.armed.as_ref() == Some(&platforms) {
             return None;
         }
-        session.armed = Some(platforms.clone());
         Some(LiveToArm {
             session_id: session.session_id.clone(),
             platforms,
         })
+    }
+
+    /// The row for `live` was written: no more arming until its platforms
+    /// grow. A write that failed (signed out, the session's row not there
+    /// yet) is not marked, so the next event tries again.
+    pub(crate) fn armed(&mut self, live: &LiveToArm) {
+        if let Some(session) = self
+            .active
+            .as_mut()
+            .filter(|session| session.session_id == live.session_id)
+        {
+            session.armed = Some(live.platforms.clone());
+        }
     }
 
     pub(crate) fn observe(&mut self, event: &ServerEvent, now: DateTime<Utc>) -> Option<EndedLive> {
@@ -621,7 +634,9 @@ fn recover_one(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Recovered> {
     let Some(facts) = crate::stream_report::session_facts(database, session_id)? else {
-        // Deleted: the cascade took the row too.
+        // Deleted (the cascade took the row too), or a start time that
+        // can't be read: never a report, and never armed forever.
+        disarm(database, session_id)?;
         return Ok(Recovered::NotAReport);
     };
     let status = session_status(database, session_id)?;
@@ -1290,7 +1305,7 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
             Err(broadcast::error::RecvError::Lagged(missed)) => {
                 // The end of a live session may be among the missed events:
                 // the sender's recovery finishes it from the session's row.
-                tracing::info!(
+                tracing::debug!(
                     "Stream report: the observer missed {missed} event(s); checking armed reports."
                 );
                 state.stream_report.wake.notify_one();
@@ -1319,11 +1334,13 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
         }
         let ended = tracker.observe(&event, Utc::now());
         // Armed at go-live, so the report survives an end never seen here.
-        if let Some(live) = tracker.take_arm()
+        if let Some(live) = tracker.to_arm()
             && let Some(email) = signed_in_email(&state).await
-            && let Err(error) = arm(&state.database, &live, &email, Utc::now())
         {
-            tracing::warn!("Stream report: could not arm the report: {error:#}");
+            match arm(&state.database, &live, &email, Utc::now()) {
+                Ok(_) => tracker.armed(&live),
+                Err(error) => tracing::warn!("Stream report: could not arm the report: {error:#}"),
+            }
         }
         let Some(ended) = ended else {
             continue;
@@ -2877,5 +2894,92 @@ mod tests {
             .map(|(_, body)| body["reportId"].clone())
             .collect();
         assert_eq!(ids, vec![json!(report.report_id), json!(report.report_id)]);
+    }
+
+    /// A failed arm is not remembered: signed out at go-live, or the
+    /// session's row not written yet, the next event arms it.
+    #[tokio::test]
+    async fn a_failed_arm_is_tried_again_on_the_next_event() {
+        let mut tracker = LiveTracker::default();
+        tracker.observe(&status("streaming", "s1", json!({})), at(0));
+        let live = tracker.to_arm().unwrap();
+        assert_eq!(
+            tracker.to_arm(),
+            Some(live.clone()),
+            "not armed until written"
+        );
+        tracker.armed(&live);
+        assert_eq!(tracker.to_arm(), None);
+        tracker.observe(&targets("s1", &[StreamPlatform::Kick]), at(1));
+        assert_eq!(
+            tracker.to_arm().unwrap().platforms,
+            vec![StreamPlatform::Kick],
+            "the platforms grew"
+        );
+
+        let state = test_state();
+        *state.account_session.lock().await = Some(crate::account::signed_out_account());
+        let observer = spawn_observer(&state);
+        // Live before the session's row exists and while signed out.
+        send(
+            &state,
+            status(
+                "streaming",
+                "live-late",
+                json!({ "startedAt": "2026-12-17T18:00:00Z" }),
+            ),
+        );
+        let_observer_run().await;
+        assert_eq!(row_status(&state.database, "live-late"), None);
+        // Signed in, but the row is still missing: the write fails.
+        signed_in_as(&state, "ada@example.com").await;
+        send(&state, targets("live-late", &[StreamPlatform::Youtube]));
+        let_observer_run().await;
+        assert_eq!(row_status(&state.database, "live-late"), None);
+        // The row is there now: the next event arms it.
+        start_session_row(
+            &state.database,
+            "live-late",
+            "stream",
+            "2026-12-17T18:00:00Z",
+        );
+        send(&state, status("streaming", "live-late", json!({})));
+        let_observer_run().await;
+        observer.abort();
+        assert_eq!(
+            row_status(&state.database, "live-late").unwrap().0,
+            STATUS_LIVE
+        );
+        assert_eq!(
+            saved_platforms(&state.database, "live-late"),
+            vec![StreamPlatform::Youtube]
+        );
+    }
+
+    /// A session whose start time can't be read is never a report, and its
+    /// row is not left armed (the sender would look every two minutes).
+    #[test]
+    fn an_unreadable_session_is_disarmed_not_left_armed() {
+        let database = Database::open_in_memory_for_tests();
+        start_session_row(&database, "garbled", "stream", "not a time");
+        assert!(
+            arm(
+                &database,
+                &LiveToArm {
+                    session_id: "garbled".to_string(),
+                    platforms: vec![StreamPlatform::Twitch],
+                },
+                "ada@example.com",
+                at(0),
+            )
+            .unwrap()
+        );
+        assert!(any_armed(&database));
+        assert_eq!(
+            recover_missed_ends(&database, at(60)).unwrap(),
+            vec![("garbled".to_string(), Recovered::NotAReport)]
+        );
+        assert_eq!(row_status(&database, "garbled"), None);
+        assert!(!any_armed(&database));
     }
 }
