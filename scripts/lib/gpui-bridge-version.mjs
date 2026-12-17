@@ -19,6 +19,8 @@
 // electron-updater to that tag's channel file, and build metadata is ignored by
 // the comparison, so neither may carry the difference.
 
+import { isNeonStorageHostname } from './release-upload-s3.mjs'
+
 const PLAIN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
 /** Plan 262 B2: the live macOS GPUI update feed the Electron bridge checks. */
@@ -49,6 +51,13 @@ export const WINDOWS_BRIDGE_FLOOR_VERSION = null
 
 /** Windows gaps B2: the GPUI Windows feed file the Windows bridge build reads. */
 export const GPUI_WINDOWS_FEED_FILE = 'latest.yml'
+
+/**
+ * Windows gaps B2: the end of the storage key the web route redirects
+ * `/api/updates/gpui/latest.yml` to (`<bucket>/updates/gpui/windows/latest.yml`,
+ * measured 2026-12-17). Only storage saying THIS key is missing is a dark feed.
+ */
+export const GPUI_WINDOWS_FEED_STORAGE_SUFFIX = '/updates/gpui/windows/latest.yml'
 
 /** `[major, minor, patch]` for a plain `x.y.z`, else `null`. */
 export function plainVersion(version) {
@@ -138,12 +147,53 @@ export function windowsBridgeMarkerProblem({
 }
 
 /**
- * Whether a 404 body is release storage saying the feed file does not exist
- * (S3-compatible storage's `<Code>NoSuchKey</Code>`, which the web route's
- * redirect lands on while a feed is dark), not a 404 page from the website.
+ * A release storage origin, as `release-upload-s3.mjs` knows them: a Neon
+ * branch endpoint (the target origin), a Cloudflare R2 account host, or a
+ * Hetzner object storage host. Anchored, so a lookalike never matches.
  */
-export function isStorageNotFound(body) {
-  return /<Code>\s*NoSuchKey\s*<\/Code>/.test(String(body ?? ''))
+export function isReleaseStorageHostname(hostname) {
+  const host = typeof hostname === 'string' ? hostname.toLowerCase() : ''
+  return (
+    isNeonStorageHostname(host) ||
+    /^[a-z0-9-]+\.r2\.cloudflarestorage\.com$/.test(host) ||
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.your-objectstorage\.com$/.test(host)
+  )
+}
+
+/**
+ * Why a 404 is not release storage saying the feed file itself is missing, or
+ * null when it is (Windows gaps B2). All of these must hold: the web route
+ * redirected (`response.redirected`), the request ended on a release storage
+ * host over https (`response.url`), the body is S3's `NoSuchKey`, and its
+ * `<Resource>` names the key ending in `resourceSuffix`. Anything else (a 404
+ * page from the website, a route pointed at the wrong key) is not a dark feed.
+ * Only the host of the final address is ever named: its query is a signature.
+ */
+export function storageNotFoundProblem({ response, body, resourceSuffix }) {
+  if (response?.redirected !== true) {
+    return 'the website answered the 404 itself (no redirect to release storage): the feed route may be gone'
+  }
+  let finalUrl = null
+  try {
+    finalUrl = new URL(String(response.url ?? ''))
+  } catch {
+    finalUrl = null
+  }
+  if (!finalUrl || finalUrl.protocol !== 'https:' || !isReleaseStorageHostname(finalUrl.hostname)) {
+    return `the 404 came from ${finalUrl ? finalUrl.hostname || 'an unknown host' : 'an unreadable address'}, not a release storage host`
+  }
+  const text = String(body ?? '')
+  if (!/<Code>\s*NoSuchKey\s*<\/Code>/.test(text)) {
+    return `${finalUrl.hostname} answered 404 without NoSuchKey`
+  }
+  const resource = /<Resource>\s*([^<]*?)\s*<\/Resource>/.exec(text)?.[1]?.split('?')[0] ?? null
+  if (!resource || !resource.endsWith(resourceSuffix)) {
+    return (
+      `storage said NoSuchKey for ${resource ?? 'no named key'}, not a key ending in ${resourceSuffix}: ` +
+      'the route may point at the wrong file'
+    )
+  }
+  return null
 }
 
 /** Extracts the top-level `version:` scalar from an electron-builder `latest-mac.yml`. */
@@ -193,17 +243,17 @@ export function bridgeAboveLiveGpuiProblems({ bridgeVersion, liveGpuiVersion }) 
  * `latest-mac.yml` for the macOS bridge and `latest.yml` for the Windows one
  * (Windows gaps B2): the same feed folder serves both.
  *
- * `storageNotFoundOnly` (the Windows check): a 404 counts as a dark feed only
- * when it comes from release storage (`isStorageNotFound`: the S3-style
- * `NoSuchKey` error the web route redirects to). A 404 from the website itself
- * (a deploy that dropped the route) fails closed, so it can never pass as
- * "nothing published". The macOS check keeps its rule (any 404 is dark).
+ * `darkStorageSuffix` (the Windows check): a 404 counts as a dark feed only
+ * when release storage, reached through the route's redirect, says that very
+ * key is missing (`storageNotFoundProblem`). A 404 from the website itself or
+ * for another key fails closed, so neither can pass as "nothing published".
+ * The macOS check keeps its rule (any 404 is dark).
  */
 export async function checkBridgeVersionAgainstLiveGpuiFeed({
   bridgeVersion,
   feedBaseUrl = GPUI_MACOS_FEED_BASE_URL,
   feedFile = GPUI_MACOS_FEED_FILE,
-  storageNotFoundOnly = false,
+  darkStorageSuffix = null,
   fetchImpl = globalThis.fetch,
   timeoutMs = GPUI_MACOS_FEED_TIMEOUT_MS
 }) {
@@ -233,18 +283,16 @@ export async function checkBridgeVersionAgainstLiveGpuiFeed({
       problems: [`could not read ${url}: ${error instanceof Error ? error.message : String(error)}`]
     }
   }
-  if (response?.status === 404 && storageNotFoundOnly) {
+  if (response?.status === 404 && darkStorageSuffix !== null) {
     const body = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
-    if (!isStorageNotFound(body)) {
+    const problem = storageNotFoundProblem({ response, body, resourceSuffix: darkStorageSuffix })
+    if (problem) {
       return {
         ok: false,
         url,
         bridgeVersion,
         liveGpuiVersion: null,
-        problems: [
-          `${url} answered HTTP 404 from the website, not release storage's NoSuchKey: ` +
-            'the feed route itself may be gone, so this is not a dark feed'
-        ]
+        problems: [`${url} answered HTTP 404, but not as a dark feed: ${problem}`]
       }
     }
   }
@@ -353,7 +401,7 @@ export async function evaluateWindowsBridgeFeedPreflight({
     bridgeVersion: version,
     feedBaseUrl,
     feedFile: GPUI_WINDOWS_FEED_FILE,
-    storageNotFoundOnly: true,
+    darkStorageSuffix: GPUI_WINDOWS_FEED_STORAGE_SUFFIX,
     fetchImpl,
     timeoutMs
   })
