@@ -216,6 +216,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::runtime::windows_live_startup_scene_holds_the_committed_scene_before_the_coordinator',
     'windows_d3d11_session::runtime::windows_overlay_frames_stack_the_buddy_between_captions_and_the_card',
     'windows_d3d11_session::runtime::windows_preview_composition_draws_the_program_while_each_leg_keeps_its_plan',
+    'windows_d3d11_session::tests::b7_only_ticks_that_hold_a_captured_screen_frame_count_as_held',
     'windows_d3d11_session::tests::render_ticks_stay_on_the_wall_clock_grid_despite_sleep_overshoot',
     'windows_d3d11_session::tests::the_buddy_clock_is_the_output_sequence_over_the_fps',
     'windows_d3d11_session::tests::the_preview_bit_follows_program_shows_over_every_d3d11_session_shape',
