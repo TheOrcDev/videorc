@@ -294,7 +294,7 @@ pub(crate) struct WindowsD3d11CpuReadback {
     /// Present while the ring halves this program and the GPU pass could be
     /// made; the staging textures then hold the halved frame.
     half: Option<HalfPass>,
-    staging: [ID3D11Texture2D; STAGING_TEXTURES],
+    staging: Vec<ID3D11Texture2D>,
     pending: [Option<Pending>; STAGING_TEXTURES],
     /// The texture the next copy goes into when it is free.
     next: usize,
@@ -330,25 +330,41 @@ fn free_slot(taken: [bool; STAGING_TEXTURES], next: usize) -> Option<usize> {
 fn staging_textures(
     device: &ID3D11Device,
     mut descriptor: D3D11_TEXTURE2D_DESC,
-) -> windows::core::Result<[ID3D11Texture2D; STAGING_TEXTURES]> {
+) -> windows::core::Result<Vec<ID3D11Texture2D>> {
     descriptor.MipLevels = 1;
     descriptor.ArraySize = 1;
     descriptor.Usage = D3D11_USAGE_STAGING;
     descriptor.BindFlags = 0;
     descriptor.MiscFlags = 0;
     descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    let make = || -> windows::core::Result<ID3D11Texture2D> {
+    allocate_staging(|| {
         let mut staging = None;
         // SAFETY: a valid descriptor and out pointer on the media thread.
         unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
         staging.ok_or_else(|| windows::core::Error::from(E_POINTER))
-    };
-    let staging = (0..STAGING_TEXTURES)
-        .map(|_| make())
-        .collect::<windows::core::Result<Vec<_>>>()?;
-    Ok(staging
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("one texture was made per slot")))
+    })
+}
+
+/// Extra slots absorb GPU latency. Keep the usable prefix on a memory-limited
+/// device instead of dropping it and retrying the whole allocation every frame.
+fn allocate_staging<T>(
+    mut make: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<Vec<T>> {
+    let mut staging = Vec::with_capacity(STAGING_TEXTURES);
+    staging.push(make()?);
+    while staging.len() < STAGING_TEXTURES {
+        match make() {
+            Ok(texture) => staging.push(texture),
+            Err(error) => {
+                tracing::warn!(
+                    "CPU preview read-back: using {} of {STAGING_TEXTURES} staging textures ({error})",
+                    staging.len()
+                );
+                break;
+            }
+        }
+    }
+    Ok(staging)
 }
 
 /// A BGRA texture's size, or `None` for any other format.
@@ -502,7 +518,7 @@ impl WindowsD3d11CpuReadback {
             frame: None,
         });
         self.last_copy = Some(now);
-        self.next = (slot + 1) % STAGING_TEXTURES;
+        self.next = (slot + 1) % self.staging.len();
         timings.submit_micros = Some(micros_since(submit_started));
         self.last_copy_step = timings;
         Ok(())
@@ -617,7 +633,7 @@ impl WindowsD3d11CpuReadback {
     }
 
     fn taken(&self) -> [bool; STAGING_TEXTURES] {
-        self.pending.each_ref().map(Option::is_some)
+        std::array::from_fn(|i| i >= self.staging.len() || self.pending[i].is_some())
     }
 
     /// The copy in `slot` as tight BGRA rows, or `None` while the GPU is
@@ -695,6 +711,35 @@ impl WindowsD3d11CpuReadback {
 mod tests {
     //! On a real (or WARP) device: a frame drawn red comes back red at a
     //! later step, and a still-drawing copy is never waited for.
+
+    #[test]
+    fn a_failed_extra_allocation_keeps_the_usable_preview_slots() {
+        let (device, context) = device();
+        let red = filled(&device, &context, (16, 16), [1.0, 0.0, 0.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &red, 16, 16).unwrap();
+        let mut available = readback.staging.into_iter().take(3);
+        readback.staging = allocate_staging(|| {
+            available
+                .next()
+                .ok_or_else(|| windows::core::Error::from(E_POINTER))
+        })
+        .unwrap();
+        assert_eq!(readback.staging.len(), 3);
+        let start = Instant::now();
+        for frame in 1..=4 {
+            readback
+                .copy(&context, &red, frame, (16, 16), due(start, frame))
+                .unwrap();
+        }
+        assert!(readback.last_copy_step().staging_full);
+        hand_over(&context);
+        readback.step(&context, offered(3, None, true)).unwrap();
+        readback
+            .copy(&context, &red, 5, (16, 16), due(start, 5))
+            .unwrap();
+        assert_eq!(readback.copies, 4);
+        assert!(readback.pending[0].is_some());
+    }
 
     #[test]
     fn a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one() {

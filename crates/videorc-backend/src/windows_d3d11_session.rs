@@ -3114,6 +3114,9 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // This iteration already reads the BGRA store below.
+                    // Restore its full copy rate before taking that frame.
+                    slowed_store_copies = None;
                     update_snapshot(&snapshot, |current| current.capture_route_bgra = true);
                     native_retire_required = true;
                     retained_capture_ticket = None;

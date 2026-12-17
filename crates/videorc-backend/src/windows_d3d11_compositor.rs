@@ -562,6 +562,19 @@ pub(crate) struct WindowsD3d11ScenePlan {
     pub(crate) encoded_outputs: Vec<WindowsD3d11EncodedOutputPlan>,
 }
 
+impl WindowsD3d11ScenePlan {
+    /// Both passes walk this same ordered plan. Only the raster size and
+    /// layer selection can differ (e.g. a Preview-only caption).
+    fn matches_preview(&self, output: WindowsD3d11EncodedOutputPlan) -> bool {
+        let encoded = WindowsD3d11SceneOutputTarget::Encoded(output.role);
+        output.dimensions == self.canvas_dimensions
+            && self.layers.iter().all(|layer| {
+                layer.applies_to(encoded)
+                    == layer.applies_to(WindowsD3d11SceneOutputTarget::Preview)
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WindowsD3d11CompositorDiagnostics {
     pub(crate) composed_frames: u64,
@@ -1791,20 +1804,30 @@ mod runtime {
                     .iter()
                     .find(|target| target.role == output.role)
                     .expect("preflight established encoded target role");
-                let (scene_render_target, scene_shader_resource) =
-                    self.resolve_encoded_scene_surface(device, *output)?;
-                render_scene_target(
-                    context,
-                    &self.shaders,
-                    &self.sampler,
-                    &self.alpha_blend,
-                    &self.constant_buffer,
-                    plan,
-                    &resolved_sources,
-                    WindowsD3d11SceneOutputTarget::Encoded(output.role),
-                    output.dimensions,
-                    &scene_render_target,
-                );
+                // The full-resolution BGRA pass above has unbound its RTV.
+                // Sample it here, before the same submission's fence, without
+                // retaining the pool slot or touching the CPU preview copy.
+                let scene_shader_resource = if let Some(preview) = targets
+                    .preview_bgra
+                    .filter(|_| plan.matches_preview(*output))
+                {
+                    create_shader_resource(raw_device, preview, "shared BGRA scene")?
+                } else {
+                    let (rtv, srv) = self.resolve_encoded_scene_surface(device, *output)?;
+                    render_scene_target(
+                        context,
+                        &self.shaders,
+                        &self.sampler,
+                        &self.alpha_blend,
+                        &self.constant_buffer,
+                        plan,
+                        &resolved_sources,
+                        WindowsD3d11SceneOutputTarget::Encoded(output.role),
+                        output.dimensions,
+                        &rtv,
+                    );
+                    srv
+                };
                 self.stamp_gpu(gpu_set);
                 cpu_timings.encoded_pass_micros += micros_since(pass_started_at);
                 let nv12_started_at = Instant::now();
@@ -3636,6 +3659,43 @@ mod tests {
                 .code,
             WindowsD3d11CompositorErrorCode::UnsupportedSceneFeature
         );
+    }
+
+    #[test]
+    fn windows_d3d11_compositor_shares_only_identical_preview_passes() {
+        use WindowsD3d11SceneOutputTargets as Targets;
+        let canvas = dimensions(1920, 1080);
+        let primary = WindowsD3d11EncodedOutputPlan {
+            role: WindowsD3d11EncodedOutputRole::Primary,
+            dimensions: canvas,
+        };
+        let auxiliary = WindowsD3d11EncodedOutputPlan {
+            role: WindowsD3d11EncodedOutputRole::Auxiliary,
+            ..primary
+        };
+        let mut plan = build_windows_d3d11_scene_plan(request(
+            WindowsD3d11CanvasOrientation::Horizontal,
+            canvas,
+            vec![
+                layer(1, WindowsD3d11SceneSourceKind::Display, canvas),
+                layer(2, WindowsD3d11SceneSourceKind::CaptionOverlay, canvas),
+            ],
+        ))
+        .unwrap();
+        assert!(plan.matches_preview(primary));
+        assert!(!plan.matches_preview(WindowsD3d11EncodedOutputPlan {
+            dimensions: dimensions(1280, 720),
+            ..primary
+        }));
+        plan.layers[1].output_targets = Targets::PREVIEW.union(Targets::PRIMARY);
+        assert!(plan.matches_preview(primary));
+        assert!(!plan.matches_preview(auxiliary));
+        plan.layers[1].output_targets = Targets::AUXILIARY;
+        assert!(plan.matches_preview(primary));
+        assert!(!plan.matches_preview(auxiliary));
+        plan.layers[1].output_targets = Targets::PREVIEW;
+        assert!(!plan.matches_preview(primary));
+        assert!(!plan.matches_preview(auxiliary));
     }
 
     #[test]
