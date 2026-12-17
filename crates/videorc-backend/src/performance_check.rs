@@ -303,6 +303,13 @@ pub(crate) struct D3d11RungMeasurement {
     pub finalized_cleanly: bool,
     /// A failure that ended the rung early.
     pub error: Option<String>,
+    /// Display frames the rung captured over the measured window, as a take
+    /// does (#3117: the load the first rung left out). Logged only: a still
+    /// desktop gives few, and that is the take's load too.
+    pub captured_frames: u64,
+    /// Preview frames read back to the CPU over the measured window, as the
+    /// GPUI Preview reads a take's. Logged only.
+    pub preview_read_back_frames: u64,
 }
 
 /// The D3D11 rung's verdict, with the CPU rung's codes where the meaning is
@@ -969,7 +976,7 @@ async fn run_ladder_under_hold(
                     d3d11: None,
                 };
                 if plan == RungPlan::SkipCpuOnly
-                    && let Some(screen_id) = d3d11_screen.as_deref()
+                    && let Some(screen) = d3d11_screen.as_ref()
                     && takes_d3d11_path(params, &video, &directory).await
                 {
                     state.emit_log(
@@ -981,7 +988,7 @@ async fn run_ladder_under_hold(
                     );
                     state.emit_event("performance.check.progress", progress);
                     rung.d3d11 =
-                        measure_take_on_d3d11(state, screen_id, &video, &sample_pressure).await?;
+                        measure_take_on_d3d11(state, screen, &video, &sample_pressure).await?;
                     any_started |= rung.d3d11.is_some();
                     take_passed |= take_verdict(&rung) == PerformanceCheckRungVerdict::Passed;
                 }
@@ -1089,16 +1096,14 @@ async fn run_ladder_under_hold(
         };
         // Once the take's verdict passed, a lower rung only finishes the CPU
         // ladder: the D3D11 path is not measured again.
-        let d3d11_screen_for_rung = match d3d11_screen.as_deref() {
-            Some(screen_id)
-                if !take_passed && takes_d3d11_path(params, &video, &directory).await =>
-            {
-                Some(screen_id)
+        let d3d11_screen_for_rung = match d3d11_screen.as_ref() {
+            Some(screen) if !take_passed && takes_d3d11_path(params, &video, &directory).await => {
+                Some(screen)
             }
             _ => None,
         };
-        if let Some(screen_id) = d3d11_screen_for_rung {
-            rung.d3d11 = measure_take_on_d3d11(state, screen_id, &video, &sample_pressure).await?;
+        if let Some(screen) = d3d11_screen_for_rung {
+            rung.d3d11 = measure_take_on_d3d11(state, screen, &video, &sample_pressure).await?;
         }
         cpu_passed |= passed;
         take_passed |= take_verdict(&rung) == PerformanceCheckRungVerdict::Passed;
@@ -1138,12 +1143,12 @@ async fn run_ladder_under_hold(
 /// and says so, and that rung's own verdict stands.
 async fn measure_take_on_d3d11(
     state: &AppState,
-    screen_id: &str,
+    screen: &D3d11BenchmarkScreen,
     video: &VideoSettings,
     sample_pressure: &impl Fn() -> Option<crate::host_pressure::HostPressureSample>,
 ) -> Result<Option<Box<PerformanceCheckRung>>> {
     let pressure_start = sample_pressure();
-    let d3d11 = measure_d3d11_rung(state, screen_id, video).await;
+    let d3d11 = measure_d3d11_rung(state, screen, video).await;
     let pressure_end = sample_pressure();
     if state.performance_check.cancelled() {
         bail!("cancelled");
@@ -1237,10 +1242,18 @@ async fn takes_d3d11_path(
 /// The first available DXGI monitor, when the D3D11 path is on: its adapter
 /// is the one a take on it composes and encodes on. Nothing is captured from
 /// it. `None` everywhere but Windows.
+/// #3117: the monitor a take would capture, and its size: the D3D11 rung
+/// captures it as a take does.
+#[derive(Debug, Clone)]
+struct D3d11BenchmarkScreen {
+    id: String,
+    size: (u32, u32),
+}
+
 async fn d3d11_benchmark_screen(
     state: &AppState,
     params: &PerformanceCheckRunParams,
-) -> Option<String> {
+) -> Option<D3d11BenchmarkScreen> {
     #[cfg(target_os = "windows")]
     {
         let _ = state;
@@ -1264,7 +1277,13 @@ async fn d3d11_benchmark_screen(
                     && crate::windows_d3d11_device::WindowsDxgiOutputSelection::parse(&device.id)
                         .is_ok()
             })
-            .map(|device| device.id)
+            .and_then(|device| {
+                let size = (device.width?, device.height?);
+                (size.0 > 0 && size.1 > 0).then_some(D3d11BenchmarkScreen {
+                    id: device.id,
+                    size,
+                })
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1276,13 +1295,14 @@ async fn d3d11_benchmark_screen(
 /// Runs the D3D11 rung off the async runtime. Off Windows it never runs.
 async fn measure_d3d11_rung(
     state: &AppState,
-    screen_id: &str,
+    screen: &D3d11BenchmarkScreen,
     video: &VideoSettings,
 ) -> D3d11RungMeasurement {
     #[cfg(target_os = "windows")]
     {
         let request = crate::windows_d3d11_session::benchmark::D3d11RungRequest {
-            screen_id: screen_id.to_string(),
+            screen_id: screen.id.clone(),
+            screen_size: screen.size,
             video: video.clone(),
             warmup: RUNG_WARMUP,
             measure: RUNG_MEASURE,
@@ -1308,7 +1328,7 @@ async fn measure_d3d11_rung(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (state, screen_id);
+        let _ = (state, screen);
         D3d11RungMeasurement {
             target_fps: video.fps,
             start_error: Some("the D3D11 path runs only on Windows".to_string()),
@@ -2438,6 +2458,8 @@ mod tests {
             drain_after_stop_ms: Some(120),
             finalized_cleanly: true,
             error: None,
+            captured_frames: 300,
+            preview_read_back_frames: 330,
         }
     }
 

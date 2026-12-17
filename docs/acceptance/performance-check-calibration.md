@@ -34,8 +34,14 @@ files), the same rung runs again on the D3D11 path
 (so a Record pressed during the check never waits on it), the take's
 compositor, NV12 pool and Media Foundation encoder, on the first DXGI monitor's
 adapter. It uploads the same noise where the captured screen would be, and
-drops the encoded frames. It never touches the Preview or the shared
-compositor.
+drops the encoded frames. Beside that it carries a take's load: it captures
+that monitor at the take's poll cadence (each frame stays on the GPU and is
+released unused), and each tick it composes the Preview and reads it back to
+the CPU as the GPUI Preview reads a take's, into staging of its own that is
+counted and dropped. If the capture cannot open, the rung does not start and
+the CPU verdict stands. It never touches the Preview the user sees or the
+shared compositor. The app's own drawing of the Preview is not in it: the
+check holds the Preview still.
 
 The rung keeps its CPU verdict, which the software encoder cap and CPU Go
 Live headroom read. The D3D11 measurement rides beside it as `d3d11`, and the
@@ -201,9 +207,12 @@ skipped-slot budgets are the ones expected to fail the rung.
 
 ## Still to calibrate
 
-- The D3D11 rung on the Iris Xe tester's laptop. The rung uploads noise at the
-  output size and captures no screen, so a failure that comes from capturing a
-  larger display (or a second one) would not show in it.
+- The D3D11 rung on the Iris Xe tester's laptop. Its first version captured
+  no screen and read back no Preview, and passed 1080p30 there while real
+  1080p30 takes recorded 11 to 12 fps. The rung now carries both; it still
+  misses the app's drawing, and Desktop Duplication delivers a frame only when
+  the screen changes, so a still desktop during the check captures less than
+  a busy take.
 
 - A real run on the UHD 600 tester's machine (expected: 720p30 or 1080p30).
 - The Windows CI runner and one mid-range Windows laptop (D3D11 + Media

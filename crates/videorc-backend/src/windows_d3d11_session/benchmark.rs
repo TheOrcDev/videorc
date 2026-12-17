@@ -8,18 +8,32 @@
 //! held each NV12 input 266 ms, which emptied the pool.
 //!
 //! This rung drives the same media thread, compositor, NV12 pool and encoder
-//! a take uses, through the media client, at the rung's size and frame rate.
+//! a take uses, through the media client, at the rung's size and frame rate,
+//! with the load a take puts beside them:
+//!
+//! - It captures the monitor a take would (Desktop Duplication, or WGC where
+//!   a take falls back to it) at the take's poll cadence. The first version
+//!   captured nothing, and an Iris Xe laptop passed 1080p30 here (compose
+//!   p95 2.2 ms) and then recorded 11 to 12 fps at 1080p30 (#3117).
+//! - Each tick also composes the Preview and reads it back to the CPU, as
+//!   the GPUI Preview reads a take's (`windows_d3d11_cpu_readback.rs`).
+//!
 //! What differs from a take, on purpose:
 //!
-//! - The source is the benchmark scene's noise (the CPU rung's pixels,
-//!   plan 212 S3), uploaded where the captured screen would be. Nothing is
-//!   captured, so no screen content is read, and Hide screen has nothing to
-//!   cover.
+//! - The program is the benchmark scene's noise (the CPU rung's pixels,
+//!   plan 212 S3), uploaded where the captured screen would be: the hardest
+//!   picture for the encoder. A captured frame stays on the GPU and is
+//!   released unused, so no screen content is read, encoded or kept, and
+//!   Hide screen has nothing to cover.
 //! - It never touches the shared compositor, the source authority or the
-//!   Preview: no Preview role, no presenter, no suspension of the CPU
-//!   Preview's compositor. The check's Preview hold covers the whole ladder
-//!   anyway (plan 212 S2).
+//!   Preview the user sees: the read-back goes to staging of the rung's own
+//!   media thread and is counted and dropped, never the CPU preview ring
+//!   (`keep_preview_read_back_private`). No presenter, no suspension of the
+//!   CPU Preview's compositor. The check's Preview hold covers the whole
+//!   ladder anyway (plan 212 S2).
 //! - The encoded frames are counted and dropped: no FFmpeg, no file.
+//! - The app's own drawing of the Preview is not in it: the check holds the
+//!   Preview still while it runs.
 //!
 //! The writer half mirrors `encoder_bridge`'s D3D11 writer: one slot per
 //! output frame, the newest composed frame per slot, and a refused submit
@@ -41,9 +55,10 @@ use std::time::{Duration, Instant};
 use crate::performance_check::D3d11RungMeasurement;
 use crate::protocol::VideoSettings;
 use crate::state::{WindowsD3d11MediaCoordinatorSlot, acquire_windows_d3d11_media};
+use crate::windows_d3d11_capture::{WindowsD3d11CapturePlan, WindowsD3d11WgcCursorExclusionProbe};
 use crate::windows_d3d11_compositor::{WindowsD3d11OutputDimensions, WindowsD3d11UploadPixelOrder};
 use crate::windows_d3d11_device::{
-    WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
+    WindowsD3d11BgraTextureDescriptor, WindowsD3d11CapturePoll, WindowsD3d11ComposedTextureKind,
     WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11ErrorCode,
     WindowsD3d11MediaClient, WindowsD3d11MediaRole, WindowsD3d11Nv12TextureDescriptor,
     WindowsD3d11TextureFormat, WindowsD3d11TextureLeaseTicket, WindowsD3d11TexturePoolConfig,
@@ -66,11 +81,12 @@ const SHUTDOWN_TIMEOUT_MS: u32 = 2_000;
 /// as `WINDOWS_D3D11_ENCODER_DRAIN_POLL_INTERVAL` in the bridge.
 const RETRY_POLL: Duration = Duration::from_millis(1);
 
-/// What a D3D11 rung needs to run: a DXGI monitor to pick the adapter (the
-/// one a take on that monitor would use; nothing is captured from it), the
-/// rung's output, and its timing.
+/// What a D3D11 rung needs to run: the DXGI monitor a take would capture
+/// (it picks the adapter too) and its size, the rung's output, and its
+/// timing.
 pub(crate) struct D3d11RungRequest {
     pub(crate) screen_id: String,
+    pub(crate) screen_size: (u32, u32),
     pub(crate) video: VideoSettings,
     pub(crate) warmup: Duration,
     pub(crate) measure: Duration,
@@ -122,6 +138,8 @@ struct ComposeCounters {
     error: StdMutex<Option<String>>,
     compose_times_ms: StdMutex<Vec<f64>>,
     measuring: AtomicBool,
+    /// Display frames captured while measuring.
+    captured: AtomicU64,
 }
 
 /// Runs one rung on the D3D11 path and returns what it measured. Blocking:
@@ -166,8 +184,12 @@ fn start(
         fps: video.fps,
         bitrate_kbps: video.bitrate_kbps,
     };
+    // The scene's source is the noise at the output size; the capture pool
+    // is sized for the monitor, as a take's (the noise is uploaded through
+    // the compositor's own texture, not the pool).
     let (_, source_width, source_height) =
         crate::compositor::benchmark_noise_bgra(0, video.width, video.height);
+    let (screen_width, screen_height) = request.screen_size;
     let plan = WindowsD3d11SessionPlan {
         screen_id: request.screen_id.clone(),
         source_width,
@@ -179,6 +201,7 @@ fn start(
         primary_role: WindowsD3d11MediaRole::Record,
         roles: [
             WindowsD3d11MediaRole::Compositor,
+            WindowsD3d11MediaRole::Preview,
             WindowsD3d11MediaRole::Record,
         ]
         .into_iter()
@@ -188,7 +211,7 @@ fn start(
     // start`): its NV12 slots are the encoder's in-flight budget plus two.
     let encoder_plan = windows_d3d11_primary_encoder_plan(true, false, video.fps);
     let pool = WindowsD3d11TexturePoolConfig::dimension_keyed(
-        WindowsD3d11BgraTextureDescriptor::new(source_width, source_height)
+        WindowsD3d11BgraTextureDescriptor::new(screen_width, screen_height)
             .map_err(|error| error.to_string())?,
         WINDOWS_D3D11_RENDER_POOL_SLOTS,
         WindowsD3d11BgraTextureDescriptor::new(video.width, video.height)
@@ -239,6 +262,38 @@ fn start(
             "the Media Foundation encoder did not confirm the D3D11/DXGI authority".to_string(),
         );
     }
+    // The capture a take opens (`WindowsD3d11SessionPump::start`). If it
+    // cannot open, the rung does not start and the CPU rung's verdict
+    // stands: a D3D11 verdict without it over-promised (#3117).
+    let capture = WindowsD3d11CapturePlan::resolve(
+        &plan.screen_id,
+        true,
+        status.adapter_luid,
+        status.generation,
+        WindowsD3d11WgcCursorExclusionProbe::default(),
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|capture_plan| {
+        client
+            .start_capture(capture_plan)
+            .map_err(|error| format!("could not start the display capture: {error}"))
+    });
+    match capture {
+        Ok(capture) if capture.diagnostics.adapter_luid == status.adapter_luid.as_u64() => {}
+        Ok(capture) => {
+            shutdown(&client);
+            return Err(format!(
+                "the display capture's adapter {:016x} is not the compositor's {:016x}",
+                capture.diagnostics.adapter_luid,
+                status.adapter_luid.as_u64()
+            ));
+        }
+        Err(error) => {
+            let _ = client.shutdown_encoder(WindowsD3d11MediaRole::Record, SHUTDOWN_TIMEOUT_MS);
+            return Err(error);
+        }
+    }
+    client.keep_preview_read_back_private();
     Ok(Started {
         _roles: roles,
         client,
@@ -301,6 +356,7 @@ fn run(
     let mut skipped: u64 = 0;
     let mut window_start: Option<(Instant, u64, u64)> = None;
     let mut window_end: Option<(Instant, u64, u64)> = None;
+    let mut read_back_from = 0;
     let mut failure: Option<String> = None;
     while !cancelled() && window_end.is_none() {
         let wait = next_slot.saturating_duration_since(Instant::now());
@@ -311,9 +367,14 @@ fn run(
         if window_start.is_none() && now >= measure_from {
             counters.measuring.store(true, Ordering::Release);
             window_start = Some((now, encoded, skipped));
+            read_back_from = client.private_preview_read_back_frames();
         }
         if now >= measure_until {
             window_end = Some((now, encoded, skipped));
+            counters.measuring.store(false, Ordering::Release);
+            measurement.preview_read_back_frames = client
+                .private_preview_read_back_frames()
+                .saturating_sub(read_back_from);
             break;
         }
         next_slot += frame_interval;
@@ -415,6 +476,7 @@ fn run(
         measurement.skipped_frames = skipped_until - skipped_from;
     }
     measurement.compose_pressure_skips = compose_skips;
+    measurement.captured_frames = counters.captured.load(Ordering::Acquire);
     measurement.compose_p95_ms = counters
         .compose_times_ms
         .lock()
@@ -431,6 +493,7 @@ fn run(
     let drained = client.drain_encoder(role, DRAIN_TIMEOUT_MS);
     measurement.drain_after_stop_ms = Some(drain_started.elapsed().as_millis() as u64);
     let shut = client.shutdown_encoder(role, SHUTDOWN_TIMEOUT_MS);
+    let _ = client.stop_capture();
     measurement.finalized_cleanly = measurement.error.is_none() && drained.is_ok() && shut.is_ok();
 }
 
@@ -445,6 +508,7 @@ fn compose_loop(
 ) {
     let mut sequence: u64 = 0;
     let mut next_tick = Instant::now();
+    let mut pending_capture: Option<WindowsD3d11CapturePoll> = None;
     while !stop.load(Ordering::Acquire) {
         let wait = next_tick.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
@@ -452,6 +516,10 @@ fn compose_loop(
         }
         next_tick += frame_interval;
         sequence += 1;
+        if let Err(error) = poll_capture(client, &mut pending_capture, counters) {
+            fail(counters, error);
+            return;
+        }
         let (bytes, width, height) = crate::compositor::benchmark_noise_bgra(
             sequence,
             plan.primary.width,
@@ -484,7 +552,7 @@ fn compose_loop(
             immutable: true,
         }];
         let consumers = WindowsD3d11CompositionConsumers {
-            preview: Vec::new(),
+            preview: vec![WindowsD3d11MediaRole::Preview],
             primary: vec![WindowsD3d11MediaRole::Record],
             auxiliary: Vec::new(),
         };
@@ -507,8 +575,33 @@ fn compose_loop(
         {
             times.push(compose_started.elapsed().as_secs_f64() * 1000.0);
         }
-        let Some(texture) = composition
-            .textures
+        let mut textures = composition.textures;
+        // The Preview goes to the rung's private read-back, as a take's goes
+        // to the CPU preview ring (`offer_preview` in the session pump).
+        if let Some(index) = textures
+            .iter()
+            .position(|texture| texture.kind == WindowsD3d11ComposedTextureKind::PreviewBgra)
+        {
+            let offered = ticket_for_role(
+                textures.swap_remove(index),
+                WindowsD3d11MediaRole::Preview,
+                WindowsD3d11ComposedTextureKind::PreviewBgra,
+                WindowsD3d11TextureFormat::Bgra8Unorm,
+            )
+            .and_then(|ticket| {
+                client
+                    .offer_preview(ticket, 0, true, None)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = offered {
+                fail(
+                    counters,
+                    format!("the Preview read-back was refused: {error}"),
+                );
+                return;
+            }
+        }
+        let Some(texture) = textures
             .into_iter()
             .find(|texture| texture.kind == WindowsD3d11ComposedTextureKind::PrimaryNv12)
         else {
@@ -536,6 +629,39 @@ fn compose_loop(
     }
 }
 
+/// One step of the take's capture poll (`begin_capture_poll` with no wait,
+/// answered on a later tick). A captured frame is counted and its lease
+/// released: the copy into the pool is the load the rung wants.
+fn poll_capture(
+    client: &WindowsD3d11MediaClient,
+    pending: &mut Option<WindowsD3d11CapturePoll>,
+    counters: &ComposeCounters,
+) -> Result<(), String> {
+    if pending.is_none() {
+        match client.begin_capture_poll(0, vec![WindowsD3d11MediaRole::Compositor]) {
+            Ok(poll) => *pending = Some(poll),
+            Err(error) if is_transient_pressure(&error) => return Ok(()),
+            Err(error) => return Err(format!("the display capture stopped: {error}")),
+        }
+    }
+    let Some(answer) = pending.as_mut().and_then(WindowsD3d11CapturePoll::poll) else {
+        return Ok(());
+    };
+    *pending = None;
+    match answer {
+        Ok(Some(frame)) => {
+            drop(frame);
+            if counters.measuring.load(Ordering::Acquire) {
+                counters.captured.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) if is_transient_pressure(&error) => Ok(()),
+        Err(error) => Err(format!("the display capture stopped: {error}")),
+    }
+}
+
 fn fail(counters: &ComposeCounters, error: String) {
     if let Ok(mut slot) = counters.error.lock() {
         slot.get_or_insert(error);
@@ -544,6 +670,7 @@ fn fail(counters: &ComposeCounters, error: String) {
 
 fn shutdown(client: &WindowsD3d11MediaClient) {
     let _ = client.shutdown_encoder(WindowsD3d11MediaRole::Record, SHUTDOWN_TIMEOUT_MS);
+    let _ = client.stop_capture();
 }
 
 fn scheduled_time_100ns(frame_index: u64, fps: u32) -> i64 {
