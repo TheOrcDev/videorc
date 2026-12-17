@@ -276,6 +276,19 @@ export const SCENARIOS = [
       ...openStreamManager(WIDE_BOUNDS, LIVE_SEED),
       { cmd: ['comments-window-set-hidden-from-stream', { hidden: true }], wait: 400 }
     ],
+    // The footer holds only Search, Sidekick, Hide screen, Keep on top, Hide from stream and
+    // Highlight position (owner fix list, 2026-12-17); the rest live in the Studio.
+    absent: [
+      'Write',
+      'Save a 30-second clip',
+      'Save a 1-minute clip',
+      'Banners',
+      'Sounds',
+      'Clear view',
+      'Chat commands…',
+      'Open Preview',
+      /^Notifications/
+    ],
     // Focus a unique control so walkKeys does not stop early at the second "All" button (Chat + Activity filters).
     windowSteps: [
       { cmd: ['ui-focus', { label: 'Activity', role: 'tab', window: 'stream-manager' }], wait: 300 }
@@ -370,52 +383,14 @@ export const SCENARIOS = [
     close: [{ key: 'Escape' }, ...closeStreamManager],
     finally: finallyStreamManager
   },
-  // 8. Banners menu (P1015) with seeded banners.
-  {
-    id: 'sm-banners-menu',
-    window: 'stream-manager',
-    steps: openStreamManager(WIDE_BOUNDS, LIVE_SEED),
-    windowSteps: [{ click: { name: 'Banners', role: 'button' }, wait: 600 }],
-    menuWalk: 4,
-    close: [{ key: 'Escape' }, ...closeStreamManager],
-    finally: finallyStreamManager
-  },
-  // 9. Sounds trigger menu (P1016).
-  {
-    id: 'sm-sounds-menu',
-    window: 'stream-manager',
-    steps: openStreamManager(WIDE_BOUNDS, LIVE_SEED),
-    windowSteps: [{ click: { name: 'Sounds', role: 'button' }, wait: 600 }],
-    menuWalk: 2,
-    close: [{ key: 'Escape' }, ...closeStreamManager],
-    finally: finallyStreamManager
-  },
-  // 10. Clear the view? confirmation dialog (P1017, P1022).
-  {
-    id: 'sm-clear-dialog',
-    window: 'stream-manager',
-    steps: openStreamManager(WIDE_BOUNDS, LIVE_SEED),
-    windowSteps: [{ click: { name: 'Clear view', role: 'button' }, wait: 600 }],
-    close: [{ key: 'Escape' }, ...closeStreamManager],
-    finally: finallyStreamManager
-  },
-  // 11. Notification bell popover in Stream Manager (P1020).
-  {
-    id: 'sm-notifications-open',
-    window: 'stream-manager',
-    steps: openStreamManager(WIDE_BOUNDS, LIVE_SEED),
-    windowSteps: [{ click: { name: 'Notifications', role: 'button' }, wait: 600 }],
-    close: [{ key: 'Escape' }, ...closeStreamManager],
-    finally: finallyStreamManager
-  },
-  // 12. Narrow (<640 px) ⋯ "More Stream Manager actions" menu (P1021) + sparklines hidden below Wide (P948).
+  // 8. Narrow (<640 px) ⋯ "More Stream Manager actions" menu (P1021) + sparklines hidden below Wide (P948).
   {
     id: 'sm-narrow-more-menu',
     window: 'stream-manager',
     steps: openStreamManager(NARROW_BOUNDS, LIVE_SEED),
     windowSteps: [{ click: { name: 'More Stream Manager actions', role: 'button' }, wait: 600 }],
-    // 16 items on Windows (Hide screen and Keep on top are there too): walk past the last, Clear view.
-    menuWalk: 18,
+    // The six controls and Show or hide stats: walk past the last.
+    menuWalk: 9,
     close: [{ key: 'Escape' }, ...closeStreamManager],
     finally: finallyStreamManager
   }
@@ -655,7 +630,7 @@ export const ROWS = [
     label: '^Nothing matches this filter\\.$'
   },
 
-  // Status bar (P1007-P1022)
+  // Status bar (P1007-P1013, P1021)
   {
     row: 'P1007',
     title: 'Per-platform chat state (Twitch connected)',
@@ -690,14 +665,6 @@ export const ROWS = [
     kind: 'control',
     states: ['sm-live-wide'],
     label: '^Search$',
-    role: 'button'
-  },
-  {
-    row: 'P1009',
-    title: 'Hint "Write"',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Write$',
     role: 'button'
   },
   {
@@ -758,114 +725,11 @@ export const ROWS = [
     trigger: { state: 'sm-live-wide', label: 'Highlight position' }
   },
   {
-    row: 'P1014',
-    title: '"Clip 30 s" button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Save a 30-second clip$',
-    role: 'button'
-  },
-  {
-    row: 'P1014',
-    title: '"1 min" clip button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Save a 1-minute clip$',
-    role: 'button'
-  },
-  {
-    row: 'P1015',
-    title: '"Banners" trigger',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Banners$',
-    role: 'button'
-  },
-  {
-    row: 'P1015',
-    title: '"Banners" seeded checkbox item',
-    kind: 'menu-item',
-    states: ['sm-banners-menu'],
-    label: 'banner-lower-third',
-    role: 'menu-item-check-box',
-    trigger: { state: 'sm-live-wide', label: 'Banners' }
-  },
-  {
-    row: 'P1016',
-    title: '"Sounds" trigger',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Sounds$',
-    role: 'button'
-  },
-  {
-    row: 'P1017',
-    title: '"Clear" ("Clear view") button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Clear view$',
-    role: 'button'
-  },
-  {
-    row: 'P1018',
-    title: '"Commands" ("Chat commands…") button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Chat commands…$',
-    role: 'button'
-  },
-  {
-    row: 'P1019',
-    title: '"Open Preview" button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Open Preview$',
-    role: 'button'
-  },
-  {
-    row: 'P1020',
-    title: 'Notification bell button',
-    kind: 'control',
-    states: ['sm-live-wide'],
-    label: '^Notifications',
-    role: 'button'
-  },
-  {
-    row: 'P1020',
-    title: 'Notifications popover heading',
-    kind: 'text',
-    states: ['sm-notifications-open'],
-    label: '^Notifications$'
-  },
-  {
     row: 'P1021',
-    title: 'Narrow ⋯ "More Stream Manager actions" item',
+    title: 'Narrow ⋯ "Search chat" item',
     kind: 'menu-item',
     states: ['sm-narrow-more-menu'],
-    label: '^Chat commands…$',
+    label: '^Search chat$',
     role: 'menu-item'
-  },
-  {
-    row: 'P1021',
-    title: 'Narrow ⋯ "Clear view" item',
-    kind: 'menu-item',
-    states: ['sm-narrow-more-menu'],
-    label: '^Clear view$',
-    role: 'menu-item'
-  },
-  {
-    row: 'P1022',
-    title: 'Dialog "Clear the view?" title',
-    kind: 'text',
-    states: ['sm-clear-dialog'],
-    label: '^Clear the view\\?$'
-  },
-  {
-    row: 'P1022',
-    title: 'Dialog "Clear view" confirm button',
-    kind: 'control',
-    states: ['sm-clear-dialog'],
-    label: '^Clear view$',
-    role: 'button'
   }
 ]

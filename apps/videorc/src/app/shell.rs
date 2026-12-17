@@ -1029,13 +1029,6 @@ impl Shell {
             .update(cx, |destinations, cx| destinations.open_chat_commands(cx));
     }
 
-    /// The Stream Manager's "Open Preview" (P1019): opens the Preview window
-    /// if closed or shows it when already open.
-    pub fn open_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview
-            .update(cx, |preview, cx| preview.open_or_show(cx));
-    }
-
     /// The Stream Manager's "Use Sign in" (P962): Destinations → Setup with
     /// that destination open, in this window.
     pub fn open_destination(
@@ -3313,20 +3306,6 @@ pub fn open_buddy_behaviour_in_main(behaviour_id: &'static str, cx: &mut gpui::A
         window.activate_window();
     });
     cx.activate(true);
-}
-
-/// The Stream Manager's "Open Preview" (P1019), from any window: opens or
-/// shows the Preview window.
-pub fn open_preview_in_main(cx: &mut gpui::App) {
-    let Some(main) = super::exit::ExitGuard::main_window(cx) else {
-        return;
-    };
-    let Some(main) = main.downcast::<Shell>() else {
-        return;
-    };
-    let _ = main.update(cx, |shell, _, cx| {
-        shell.open_preview(cx);
-    });
 }
 
 /// A watchdog fix clicked from the Stream Manager's stats-bar alert chip

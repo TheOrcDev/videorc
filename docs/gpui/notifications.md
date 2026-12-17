@@ -1,9 +1,11 @@
 # Notification centre and toasts
 
 Phase 3 uses one app-core `notices::Store`, shared by the main window and
-Stream Manager. Each window has the kit's bell, a controlled 380 px Popover,
-and a Toaster. Search's Open notifications command opens the main list;
-Shift+Command+B toggles the list in the focused window.
+Stream Manager. The main window has the kit's bell, a controlled 380 px
+Popover; each window has a Toaster. The Stream Manager's bell left its
+footer with the owner's fix list (17 Dec 2026): notifications live in the
+Studio. Search's Open notifications command opens the main list;
+Shift+Command+B toggles it in the main window.
 
 The list uses Electron's strings and grouping: Notifications, Clear all,
 Now, Earlier, and the empty state. Entries show their tone on the icon only,

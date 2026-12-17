@@ -477,14 +477,22 @@ made it chat first: one thin stats bar and fewer words.
   - Left: each platform's chat state, its icon and a status dot, and a word
     only when something needs the streamer ("read-only", "reconnect to
     send"). The details open on hover and on focus.
-  - Right, every action labelled: the window's hints ⌘F Search, ⌘L Write and
-    ⌘J Sidekick (clickable; below 800 px the key alone, the word kept for
-    screen readers), then Keep on top (`PinWindowButton`), Highlight
-    position (a menu), Mark clip (its icon and the words "Mark clip"),
-    Clear (the word; it asks first, because it cannot be undone) and Open
-    Preview (an icon).
-  - Below 640 px all of them fold into one ⋯ menu, "More Stream Manager
+  - Right, six controls and nothing else (owner fix list, 2026-12-17): the
+    window's hints ⌘F Search and ⌘J Sidekick (clickable; below 1,040 px the
+    key alone, the word kept for screen readers), then Hide screen, Keep on
+    top (`PinWindowButton`), Hide from stream and Highlight position (a
+    menu). Clips, banners, sounds, chat commands, the Preview and the bell
+    live in the Studio; ⌘L still writes in chat. The Electron flavour keeps
+    its older, longer set until it is deleted.
+  - Every control and the platforms' icons fit on one line from 640 px up,
+    live: an icon alone is a 22 px chip. A new control pays for its room,
+    never by clipping the last one.
+  - Below 640 px the six fold into one ⋯ menu, "More Stream Manager
     actions", with the stats bar's show, hide and reset choices.
+  - The chat states' clip leaves each status dot its glow room (no square
+    cut, the last dot included), and every platform mark is its brand
+    colour at full strength: Kick is its green, never the ink meant for its
+    tile.
 - **One thin stats bar** (32 px, `components/stream-manager/stats-bar.tsx`),
   never tiles or cards:
   - The three main slots lead it: by default the ON AIR clock, viewers and
