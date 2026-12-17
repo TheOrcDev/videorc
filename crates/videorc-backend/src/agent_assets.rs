@@ -2,7 +2,7 @@
 //! backgrounds, and a recording's markers. Each calls the same Rust
 //! functions the asset pages' RPCs call (`banners::import_banner`,
 //! `Database::import_screen_image`, `sound_store::import_sound`,
-//! `import_background`, the rename, update and delete functions,
+//! the rename, update and delete functions,
 //! `session_markers::dispatch`) and answers from an allowlist. Paths are
 //! the agent's, full paths on this computer (D11); Videorc's own asset
 //! folders never appear in an answer.
@@ -18,6 +18,7 @@ pub mod copy {
     pub const NO_FILE: &str = "There's no file at that path.";
     pub const HTML_NOT_HERE: &str = "An HTML banner comes from a folder the streamer picks in Videorc; an agent can import images only.";
     pub const IMPORT_FAILED: &str = "Videorc couldn't import that file.";
+    pub const BACKGROUND_HERE: &str = "Import background pictures on Videorc's Images page: each goes into one of its slots. Live backgrounds are set with set_background.";
     pub const NOT_FOUND: &str = "There's no such asset. Call list_assets for the ids.";
     pub const NOTHING_TO_CHANGE: &str =
         "Say what to change: name, position, or the kind's own settings.";
@@ -61,11 +62,14 @@ fn takeover_projection(screen: &videorc_protocol::StreamScreen) -> Value {
     json!({ "id": screen.id, "name": screen.name })
 }
 
-/// `import_asset`: an image as a banner, takeover or live background, or an
-/// audio file as a sound. It stays hidden or silent until used.
+/// `import_asset`: an image as a banner or takeover, or an audio file as a
+/// sound. It stays hidden or silent until used.
 pub async fn import_asset(state: &AppState, _agent: &AgentIdentity, args: Value) -> ToolOutcome {
     if args.get("html").and_then(Value::as_bool) == Some(true) {
         return ToolOutcome::refused_with(codes::NEEDS_STREAMER, copy::HTML_NOT_HERE);
+    }
+    if args.get("kind").and_then(Value::as_str) == Some("background") {
+        return ToolOutcome::refused_with(codes::NEEDS_STREAMER, copy::BACKGROUND_HERE);
     }
     let path = match file_path(&args) {
         Ok(path) => path,
@@ -128,18 +132,10 @@ pub async fn import_asset(state: &AppState, _agent: &AgentIdentity, args: Value)
                 Some(json!({ "kind": "sound", "asset": sound_projection(&sound) })),
             )
         }
-        "background" => {
-            let params = crate::thumbnails::ImportImageParams {
-                path: path.to_string_lossy().to_string(),
-            };
-            match crate::import_background(state, params).await {
-                Ok(imported) => ToolOutcome::ok(
-                    "Imported the image as a live background.",
-                    Some(json!({ "kind": "background", "asset": { "id": imported.id } })),
-                ),
-                Err(_) => ToolOutcome::refused(copy::IMPORT_FAILED),
-            }
-        }
+        // Plan 266 M3 call: a background picture goes into one of the
+        // Images page's slots, the streamer's choice, and lives in the GPUI
+        // app's registry (D4); the backend never imports one for an agent.
+        "background" => ToolOutcome::refused_with(codes::NEEDS_STREAMER, copy::BACKGROUND_HERE),
         _ => ToolOutcome::refused_with(codes::INVALID, copy::NOT_FOUND),
     }
 }

@@ -4438,12 +4438,12 @@
     {
       "name": "import_asset",
       "title": "Import an asset",
-      "description": "Imports a file on this computer (its full path) as a banner, takeover or live background (an image) or a sound (an audio file), named as given. Nothing shows or plays until used: set_banner, set_takeover, set_background, play_sound. HTML banners come only from the streamer.",
+      "description": "Imports a file on this computer (its full path) as a banner or takeover (an image) or a sound (an audio file), named as given. Nothing shows or plays until used: set_banner, set_takeover, play_sound. HTML banners and background pictures stay the streamer's (the Images page).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "kind": {
-            "enum": ["banner", "takeover", "sound", "background"],
+            "enum": ["banner", "takeover", "sound"],
             "description": "What the file becomes."
           },
           "path": {
