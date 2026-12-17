@@ -431,10 +431,12 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.text, copy::RELATIVE);
+        // An absolute path on every platform: `/no/such` is not absolute on Windows.
+        let missing = std::env::temp_dir().join("videorc-no-such-asset-file.png");
         let outcome = import_asset(
             &state,
             &agent,
-            json!({ "kind": "takeover", "path": "/no/such/file.png" }),
+            json!({ "kind": "takeover", "path": missing.to_str().unwrap() }),
         )
         .await;
         assert_eq!(outcome.text, copy::NO_FILE);

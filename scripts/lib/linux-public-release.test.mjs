@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -209,7 +209,7 @@ async function preparedPlan({ fake, root, target }) {
     prefix,
     source,
     transport: fake.transport,
-    workDir: join(root, '..', `${root.split('/').at(-1)}-work`)
+    workDir: join(root, '..', `${basename(root)}-work`)
   })
   return planLinuxPublicRelease({ acceptanceStatus, appImagePath: appImage.path, manifest })
 }
