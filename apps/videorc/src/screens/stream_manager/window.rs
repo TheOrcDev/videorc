@@ -55,6 +55,9 @@ use super::layout::{
 use super::panes::{PaneKey, Panes, composer_available, key_runs};
 use super::person_card::PersonCardHost;
 use super::rows::OnPerson;
+use videorc_app_core::stream_manager::activity::{
+    ActivityItem, activity_items, follows_this_stream, with_live_follows,
+};
 use videorc_app_core::stream_manager::cards::KeyFocus;
 
 use super::sidekick::SidekickPane;
@@ -66,6 +69,27 @@ use crate::platform;
 use crate::screens::stream_manager::SharedStudio;
 
 actions!(stream_manager, [ShowSidekick, SearchChat, WriteInChat]);
+
+/// The dashboard with the named follows that arrived after each platform's
+/// last read already in its total (`withLiveFollows`), and the Activity rows
+/// read from it and the chat.
+fn board_and_activity(
+    board: &LiveDashboard,
+    studio: &SharedStudio,
+) -> (LiveDashboard, Vec<ActivityItem>) {
+    let chat = studio.live_chat_now();
+    let messages: Vec<_> = chat.messages.iter().cloned().collect();
+    let mut board = board.clone();
+    if let Some(audience) = board.audience.as_ref() {
+        board.audience = Some(with_live_follows(audience, &messages));
+    }
+    let items = activity_items(
+        &messages,
+        &board.destination_events,
+        board.audience.as_ref(),
+    );
+    (board, items)
+}
 
 pub const KEY_CONTEXT: &str = "StreamManager";
 /// `WINDOW_NAMES.streamManager`.
@@ -632,7 +656,11 @@ impl StreamManager {
         }
         note_hidden_from_viewers(hidden, hide_method, cx);
         let now = chrono::Utc::now().timestamp_millis();
-        let stats = StatsView::from_dashboard(&dashboard.borrow(), now);
+        let stats = {
+            let (board, items) = board_and_activity(&dashboard.borrow(), &studio);
+            let follows = follows_this_stream(&items, board.started_at.as_deref());
+            StatsView::from_dashboard(&board, &follows, now)
+        };
         let stats_layout = studio.read_ui_settings(families::stats_layout);
         cx.spawn(async move |this, cx| {
             loop {
@@ -646,22 +674,18 @@ impl StreamManager {
                 }
                 let board = dashboard.borrow().clone();
                 let now = chrono::Utc::now().timestamp_millis();
-                let next = StatsView::from_dashboard(&board, now);
                 let live = matches!(board.session, SessionState::Live);
                 let alive = this.update(cx, |sm, cx| {
+                    // One Activity read feeds both the tab's count and the
+                    // followers' "+N", so they always agree (item 7).
+                    let (board, items) = board_and_activity(&board, &sm.studio);
+                    let follows = follows_this_stream(&items, board.started_at.as_deref());
+                    let next = StatsView::from_dashboard(&board, &follows, now);
                     let changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
                     sm.facts.marker = !sm.facts.in_history;
-                    let chat_now = sm.studio.live_chat_now();
-                    let msgs: Vec<_> = chat_now.messages.iter().cloned().collect();
-                    let activity_total =
-                        videorc_app_core::stream_manager::activity::activity_items(
-                            &msgs,
-                            &board.destination_events,
-                            board.audience.as_ref(),
-                        )
-                        .len();
+                    let activity_total = items.len();
                     if activity_total != sm.activity_total {
                         sm.activity_total = activity_total;
                         if activity_total > sm.activity_seen_count {

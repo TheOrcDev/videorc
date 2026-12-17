@@ -4,10 +4,11 @@
 //! overflow menu, and empty states with Twitch reconnect.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, EventEmitter, FontWeight, IntoElement, SharedString,
-    WeakEntity, Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, EventEmitter, FontWeight, IntoElement, SharedString, Task,
+    WeakEntity, Window, div, prelude::*, px, relative,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -28,6 +29,7 @@ use videorc_app_core::stream_manager::activity::{
 use videorc_app_core::stream_manager::dashboard::{
     AudienceSnapshot, DestinationEvent, LiveDashboard,
 };
+use videorc_app_core::stream_manager::format::{relative_time, relative_time_changes_in};
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -39,8 +41,10 @@ use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal}
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::platform_glyph::PlatformMark;
 use videorc_kit::switch::Switch;
+use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::theme::{self, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
+use videorc_kit::tooltip::tooltip;
 
 use super::chat::HighlightAnchor;
 use super::layout::MEDIUM_MIN;
@@ -111,6 +115,8 @@ pub struct ActivityPane {
     auto_show: bool,
     highlight: ChatHighlight,
     overlay_layout: Option<Value>,
+    /// The rows' relative-time timer ([`ActivityPane::schedule_time_tick`]).
+    time_tick: Option<Task<()>>,
 }
 
 impl EventEmitter<ActivityEvent> for ActivityPane {}
@@ -230,8 +236,10 @@ impl ActivityPane {
             auto_show: false,
             highlight: ChatHighlight::default(),
             overlay_layout: None,
+            time_tick: None,
         };
         pane.read_backend(cx);
+        pane.schedule_time_tick(cx);
         pane
     }
 
@@ -420,7 +428,32 @@ impl ActivityPane {
             &self.destination_events,
             self.audience.as_ref(),
         );
+        self.schedule_time_tick(cx);
         cx.notify();
+    }
+
+    /// One timer for the rows' "N min ago": it sleeps until the soonest
+    /// row's words change (never sooner than [`TIME_TICK_FLOOR`]), redraws
+    /// this pane, and sleeps again. With no row whose words can change it
+    /// doesn't run at all, so the window is never redrawn on a clock.
+    fn schedule_time_tick(&mut self, cx: &mut Context<Self>) {
+        // Replacing the task drops (cancels) the one for the old rows.
+        self.time_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |pane, _| {
+                    next_time_tick_ms(&pane.items, chrono::Utc::now().timestamp_millis())
+                });
+                let Ok(Some(next)) = next else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(next))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Clear view: empty the activity list in this window.
@@ -674,6 +707,22 @@ impl ActivityPane {
     }
 }
 
+/// The time tick never wakes more often than this, however many rows cross
+/// a minute at different moments: a label is at most this late.
+const TIME_TICK_FLOOR: Duration = Duration::from_secs(5);
+
+/// Milliseconds until the soonest row's relative time changes (a little
+/// after, so the new words are already true), floored at
+/// [`TIME_TICK_FLOOR`]; none when no row's words will change.
+fn next_time_tick_ms(items: &[ActivityItem], now_ms: i64) -> Option<u64> {
+    let soonest = items
+        .iter()
+        .filter_map(|item| relative_time_changes_in(&item.at, now_ms))
+        .min()?;
+    let floor = TIME_TICK_FLOOR.as_millis() as u64;
+    Some((soonest.max(0) as u64 + 50).max(floor))
+}
+
 /// Twitch counts followers without naming them until the account allows the
 /// follow permission (plan 071, S2).
 fn twitch_needs_follow_names(platforms: &[&str], audience: Option<&AudienceSnapshot>) -> bool {
@@ -825,14 +874,64 @@ fn parse_filter(id: &str) -> Option<ActivityFilter> {
     }
 }
 
+/// Where a row's sentence goes. The short fact ("Hydrate the Orc · 500 Orc
+/// Gold") is the row's one line; its sentence ("Redeemed Hydrate the Orc ·
+/// 500 Orc Gold") says the same thing again, so it is the fact's tooltip
+/// and never a second line (coordinator call, owner list item 5). A row
+/// with no short fact (a count of followers nobody named) shows what its
+/// sentence adds to the name under it ("X didn't say who followed."),
+/// because that is where its reason lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowTextLayout {
+    body: Option<String>,
+    hint: Option<String>,
+}
+
+fn row_text_layout(item: &ActivityItem) -> RowTextLayout {
+    if item.short.is_empty() {
+        // A count row's sentence opens with its count ("1 new follower.",
+        // "3 new followers."), which the name already says.
+        let rest = match item.line.strip_prefix(item.name.as_str()) {
+            Some(rest) => rest.trim_start_matches(['.', ' ']),
+            None if item.unnamed => item
+                .line
+                .split_once(". ")
+                .map_or(item.line.as_str(), |(_, reason)| reason),
+            None => item.line.as_str(),
+        };
+        return RowTextLayout {
+            body: (!rest.is_empty()).then(|| rest.to_string()),
+            hint: None,
+        };
+    }
+    RowTextLayout {
+        body: None,
+        hint: (item.line != item.short && !item.line.is_empty()).then(|| item.line.clone()),
+    }
+}
+
+/// The row's words for assistive tech: who, the whole sentence, when, and
+/// where.
+fn row_words(item: &ActivityItem, time: &str) -> String {
+    let mut words = vec![item.name.as_str()];
+    if !item.line.is_empty() {
+        words.push(item.line.as_str());
+    }
+    if !time.is_empty() {
+        words.push(time);
+    }
+    words.push(platform_label(&item.platform));
+    words.join(", ")
+}
+
 fn activity_row(
     item: &ActivityItem,
     highlight: &RowHighlight,
     pane: WeakEntity<ActivityPane>,
+    now_ms: i64,
     muted: gpui::Hsla,
     border: gpui::Hsla,
 ) -> AnyElement {
-    let platform = platform_label(&item.platform);
     let short = if item.short.is_empty() {
         None
     } else {
@@ -903,6 +1002,8 @@ fn activity_row(
         .then(|| highlight.reason.clone())
         .flatten();
     let row_id = item.id.clone();
+    let layout = row_text_layout(item);
+    let time = relative_time(&item.at, now_ms);
     div()
         .id(SharedString::from(format!("activity-{row_id}")))
         .group(KEBAB_HOST)
@@ -914,6 +1015,7 @@ fn activity_row(
         .py(px(8.))
         .border_b_1()
         .border_color(border)
+        .aria_label(row_words(item, &time))
         .child(
             div()
                 .flex_1()
@@ -922,13 +1024,19 @@ fn activity_row(
                 .flex_col()
                 .gap(px(2.))
                 .child(
+                    // Facts, not sentences (`ActivityRow`): who and the short
+                    // fact on one line, the time, then the platform mark
+                    // closing the line on the far right (plan 165).
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
+                        .min_w(px(0.))
                         .child(
                             div()
+                                .flex_none()
+                                .max_w(relative(0.6))
+                                .truncate()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(static_text_with_id(
@@ -936,23 +1044,51 @@ fn activity_row(
                                     item.name.clone(),
                                 )),
                         )
-                        .child(div().text_size(px(11.)).text_color(muted).child(platform))
                         .children(short.map(|short| {
+                            let hint = layout.hint.clone();
                             div()
-                                .text_size(px(11.))
+                                .id(SharedString::from(format!("activity-fact-{row_id}")))
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(12.))
                                 .text_color(muted)
+                                .when_some(hint, |fact, hint| fact.tooltip(tooltip(hint)))
                                 .child(static_text_with_id(
                                     SharedString::from(format!("activity-short-{row_id}")),
                                     short,
                                 ))
                                 .into_any_element()
                         }))
-                        .children(status_badge),
+                        .children(status_badge)
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(muted)
+                                .tabular_nums()
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("activity-time-{row_id}")),
+                                    time,
+                                )),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                PlatformMark::new(chat_platform(&item.platform))
+                                    .id(SharedString::from(format!("activity-mark-{row_id}")))
+                                    .size(20.),
+                            ),
+                        ),
                 )
-                .child(div().text_size(px(12.)).child(static_text_with_id(
-                    SharedString::from(format!("activity-line-{row_id}")),
-                    item.line.clone(),
-                )))
+                .children(layout.body.map(|line| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(static_text_with_id(
+                            SharedString::from(format!("activity-line-{row_id}")),
+                            line,
+                        ))
+                }))
                 .children(item.message.as_ref().map(|message| {
                     div()
                         .text_size(px(12.))
@@ -1084,6 +1220,7 @@ impl Render for ActivityPane {
                     })
                     .when(!shown.is_empty(), |body| {
                         let pane = cx.entity().downgrade();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
                         let mut list = div()
                             .id(ACTIVITY_LIST)
                             .flex()
@@ -1096,6 +1233,7 @@ impl Render for ActivityPane {
                                 item,
                                 &highlight,
                                 pane.clone(),
+                                now_ms,
                                 muted,
                                 border,
                             ));
@@ -1127,7 +1265,88 @@ mod tests {
             message_id: Some("msg-1".into()),
             gift: false,
             unnamed,
+            follows: 0,
         }
+    }
+
+    /// Item 5: a redeem says its reward and cost once; the sentence that
+    /// repeats them is the fact's tooltip. A count nobody named keeps its
+    /// reason under the name, without saying the count twice.
+    #[test]
+    fn a_row_says_its_fact_once() {
+        let redeem = ActivityItem {
+            kind: ActivityKind::Redemption,
+            short: "Hydrate the Orc · 500 Orc Gold".into(),
+            line: "Redeemed Hydrate the Orc · 500 Orc Gold".into(),
+            ..sample_item(ActivityKind::Redemption, "twitch", false)
+        };
+        assert_eq!(
+            row_text_layout(&redeem),
+            RowTextLayout {
+                body: None,
+                hint: Some("Redeemed Hydrate the Orc · 500 Orc Gold".into()),
+            }
+        );
+        let same = ActivityItem {
+            short: "Announcement".into(),
+            line: "Announcement".into(),
+            ..sample_item(ActivityKind::Announcement, "twitch", false)
+        };
+        assert_eq!(row_text_layout(&same).hint, None);
+        let unnamed = ActivityItem {
+            name: "3 new followers".into(),
+            short: String::new(),
+            line: "3 new followers. X didn't say who followed.".into(),
+            ..sample_item(ActivityKind::Follow, "x", true)
+        };
+        assert_eq!(
+            row_text_layout(&unnamed),
+            RowTextLayout {
+                body: Some("X didn't say who followed.".into()),
+                hint: None,
+            }
+        );
+        let one = ActivityItem {
+            name: "New follower".into(),
+            line: "1 new follower. X didn't say who followed.".into(),
+            ..unnamed.clone()
+        };
+        assert_eq!(
+            row_text_layout(&one).body.as_deref(),
+            Some("X didn't say who followed.")
+        );
+        assert_eq!(
+            row_words(&redeem, "2 min ago"),
+            "ViewerOne, Redeemed Hydrate the Orc · 500 Orc Gold, 2 min ago, Twitch"
+        );
+    }
+
+    /// The relative-time timer sleeps until the soonest row's words change,
+    /// never sooner than its floor, and not at all with no rows.
+    #[test]
+    fn the_time_tick_sleeps_until_the_soonest_label_changes() {
+        let at = |at: &str| ActivityItem {
+            at: at.into(),
+            ..sample_item(ActivityKind::Follow, "twitch", false)
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:30Z")
+            .unwrap()
+            .timestamp_millis();
+        // 30 s old: "just now" turns into "1 min ago" in 30 s.
+        assert_eq!(
+            next_time_tick_ms(&[at("2026-12-17T10:00:00Z")], now),
+            Some(30_050)
+        );
+        // A row about to cross is floored, so many rows can't spin the timer.
+        assert_eq!(
+            next_time_tick_ms(
+                &[at("2026-12-17T09:59:31Z"), at("2026-12-17T10:00:00Z")],
+                now
+            ),
+            Some(5_000)
+        );
+        assert_eq!(next_time_tick_ms(&[], now), None);
+        assert_eq!(next_time_tick_ms(&[at("not a time")], now), None);
     }
 
     #[test]

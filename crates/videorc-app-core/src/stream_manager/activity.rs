@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::chat::model::LiveChatMessage;
 use crate::chat::view::notice_viewer_words;
 
-use super::dashboard::{AudienceSnapshot, DestinationEvent};
+use super::dashboard::{AudienceSnapshot, DestinationEvent, PlatformAudience};
 use super::format::{group_thousands, plural};
 
 /// `ActivityKind`.
@@ -61,6 +61,10 @@ pub struct ActivityItem {
     pub message_id: Option<String>,
     pub gift: bool,
     pub unnamed: bool,
+    /// New followers this row stands for: 1 for a named follow, the read's
+    /// count for followers a platform never named, 0 for anything else. The
+    /// stats bar's "+N" is the sum of these, so it always matches Activity.
+    pub follows: u64,
 }
 
 const TIER_LABELS: &[(&str, &str)] = &[("1000", "Tier 1"), ("2000", "Tier 2"), ("3000", "Tier 3")];
@@ -375,15 +379,20 @@ fn item_from_message(message: &LiveChatMessage) -> Option<ActivityItem> {
             message_id: Some(message.id.clone()),
             gift: false,
             unnamed: false,
+            follows: 0,
         }
     };
     Some(match kind {
-        "follow" => base(
-            ActivityKind::Follow,
-            Some(ActivityFilter::Follows),
-            "Followed".into(),
-            "Follow".into(),
-        ),
+        "follow" => {
+            let mut item = base(
+                ActivityKind::Follow,
+                Some(ActivityFilter::Follows),
+                "Followed".into(),
+                "Follow".into(),
+            );
+            item.follows = 1;
+            item
+        }
         "subscription" => {
             let gift = matches!(
                 str_field(details, "subscription"),
@@ -567,6 +576,7 @@ fn item_from_destination(event: &DestinationEvent) -> ActivityItem {
         message_id: None,
         gift: false,
         unnamed: false,
+        follows: 0,
     }
 }
 
@@ -591,32 +601,108 @@ fn gain_is_named(at: &str, since: Option<&str>, until: Option<&str>) -> bool {
     }
 }
 
-fn items_from_follower_gains(audience: Option<&AudienceSnapshot>) -> Vec<ActivityItem> {
+/// A live, named follow row (`details.kind == "follow"`).
+fn is_follow_row(message: &LiveChatMessage) -> bool {
+    !message.is_deleted
+        && message
+            .details
+            .as_ref()
+            .is_some_and(|details| str_field(details, "kind") == Some("follow"))
+}
+
+/// How many of each read's new followers no follow row named.
+///
+/// A gain read while a follow subscription names followers (plan 071) is
+/// meant to arrive as named rows. When some never come (X's follow events
+/// are not guaranteed, and a Twitch notification can be lost), the counter
+/// would read "+4" over an Activity that shows none, so whatever the named
+/// rows don't cover is still listed as a count. Each named follow covers
+/// one follower of the first read at or after it; one that arrived after its
+/// read covers the latest read still uncovered. Gains read outside the
+/// window are never named and stay whole. Nobody is counted twice: the rows
+/// add up to `max(named rows, followers read)` inside the window.
+fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage>]) -> Vec<u64> {
+    let gains = &entry.follower_gains;
+    let named_window: Vec<bool> = gains
+        .iter()
+        .map(|gain| {
+            gain_is_named(
+                &gain.at,
+                entry.named_follows_since.as_deref(),
+                entry.named_follows_until.as_deref(),
+            )
+        })
+        .collect();
+    let mut uncovered: Vec<u64> = gains.iter().map(|gain| gain.count).collect();
+    if !named_window.iter().any(|named| *named) {
+        return uncovered;
+    }
+    let read_at: Vec<i64> = gains.iter().map(|gain| parse_at(&gain.at)).collect();
+    let mut follows: Vec<i64> = messages
+        .iter()
+        .filter(|message| message.platform == entry.platform && is_follow_row(message))
+        .map(|message| parse_at(&message.received_at))
+        .collect();
+    follows.sort_unstable();
+    let mut late = 0u64;
+    let mut index = 0;
+    for follow in follows {
+        while index < gains.len()
+            && (read_at[index] < follow || !named_window[index] || uncovered[index] == 0)
+        {
+            index += 1;
+        }
+        if index < gains.len() {
+            uncovered[index] -= 1;
+        } else {
+            late += 1;
+        }
+    }
+    for index in (0..gains.len()).rev() {
+        if late == 0 {
+            break;
+        }
+        if named_window[index] {
+            let covered = uncovered[index].min(late);
+            uncovered[index] -= covered;
+            late -= covered;
+        }
+    }
+    uncovered
+}
+
+fn items_from_follower_gains(
+    audience: Option<&AudienceSnapshot>,
+    messages: &[Arc<LiveChatMessage>],
+) -> Vec<ActivityItem> {
     let Some(audience) = audience else {
         return Vec::new();
     };
     let mut items = Vec::new();
     for entry in &audience.platforms {
+        // Kick sends named follow rows and never a total, so it has no gains.
         if entry.platform == "kick" || entry.metric != "followers" {
             continue;
         }
-        for gain in &entry.follower_gains {
-            if gain_is_named(
+        let uncovered = unnamed_gain_counts(entry, messages);
+        for (gain, count) in entry.follower_gains.iter().zip(uncovered) {
+            if count == 0 {
+                continue;
+            }
+            let named_window = gain_is_named(
                 &gain.at,
                 entry.named_follows_since.as_deref(),
                 entry.named_follows_until.as_deref(),
-            ) {
-                continue;
-            }
-            let name = if gain.count == 1 {
+            );
+            let name = if count == 1 {
                 "New follower".into()
             } else {
-                format!("{} new followers", group_thousands(gain.count as i64))
+                format!("{} new followers", group_thousands(count as i64))
             };
-            let why = if entry.platform == "twitch" {
-                "Reconnect Twitch to name them from now on."
-            } else {
-                "X didn't say who followed."
+            let why = match (entry.platform.as_str(), named_window) {
+                ("twitch", false) => "Reconnect Twitch to name them from now on.",
+                ("twitch", true) => "Twitch didn't say who followed.",
+                _ => "X didn't say who followed.",
             };
             items.push(ActivityItem {
                 id: format!("follower-gain:{}:{}", entry.platform, gain.at),
@@ -628,7 +714,7 @@ fn items_from_follower_gains(audience: Option<&AudienceSnapshot>) -> Vec<Activit
                 streak: None,
                 line: format!(
                     "{}. {why}",
-                    plural(gain.count as i64, "new follower", "new followers")
+                    plural(count as i64, "new follower", "new followers")
                 ),
                 short: String::new(),
                 message: None,
@@ -636,6 +722,7 @@ fn items_from_follower_gains(audience: Option<&AudienceSnapshot>) -> Vec<Activit
                 message_id: None,
                 gift: false,
                 unnamed: true,
+                follows: count,
             });
         }
     }
@@ -646,6 +733,116 @@ fn parse_at(at: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(at)
         .map(|at| at.timestamp_millis())
         .unwrap_or(0)
+}
+
+/// Followers gained this stream, as Activity lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamFollows {
+    pub total: u64,
+    /// Per platform, in the order Activity first shows them.
+    pub by_platform: Vec<(String, u64)>,
+}
+
+impl StreamFollows {
+    pub fn for_platform(&self, platform: &str) -> u64 {
+        self.by_platform
+            .iter()
+            .find(|(held, _)| held == platform)
+            .map_or(0, |(_, count)| *count)
+    }
+}
+
+/// The stats bar's "+N": the follows Activity lists from the stream's start
+/// (`started_at`), so "+4" is always the follow rows the streamer can read.
+/// Without a readable start every follow row counts.
+pub fn follows_this_stream(items: &[ActivityItem], started_at: Option<&str>) -> StreamFollows {
+    let since = started_at
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.timestamp_millis());
+    let mut follows = StreamFollows::default();
+    for item in items {
+        if item.kind != ActivityKind::Follow || item.follows == 0 {
+            continue;
+        }
+        if let (Some(since), Ok(at)) = (since, chrono::DateTime::parse_from_rfc3339(&item.at))
+            && at.timestamp_millis() < since
+        {
+            continue;
+        }
+        follows.total += item.follows;
+        match follows
+            .by_platform
+            .iter_mut()
+            .find(|(held, _)| *held == item.platform)
+        {
+            Some((_, count)) => *count += item.follows,
+            None => follows
+                .by_platform
+                .push((item.platform.clone(), item.follows)),
+        }
+    }
+    follows
+}
+
+/// `withLiveFollows`: the polled follower totals with the named follows
+/// that arrived after each platform's read, so the total moves with the
+/// follow row instead of on the next poll. The next read already includes
+/// them and wins. Kick has no total; its follows reach the snapshot as a
+/// delta.
+pub fn with_live_follows(
+    audience: &AudienceSnapshot,
+    messages: &[Arc<LiveChatMessage>],
+) -> AudienceSnapshot {
+    let mut counted = std::collections::HashSet::new();
+    let mut pending: Vec<(String, i64)> = Vec::new();
+    for message in messages {
+        if !is_follow_row(message) || !counted.insert(message.id.as_str()) {
+            continue;
+        }
+        let Some(entry) = audience
+            .platforms
+            .iter()
+            .find(|entry| entry.platform == message.platform)
+        else {
+            continue;
+        };
+        if entry.metric != "followers" || entry.capability != "available" || entry.total.is_none() {
+            continue;
+        }
+        let (Some(read), Ok(received)) = (
+            entry
+                .at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()),
+            chrono::DateTime::parse_from_rfc3339(&message.received_at),
+        ) else {
+            continue;
+        };
+        if received <= read {
+            continue;
+        }
+        match pending
+            .iter_mut()
+            .find(|(platform, _)| *platform == message.platform)
+        {
+            Some((_, count)) => *count += 1,
+            None => pending.push((message.platform.clone(), 1)),
+        }
+    }
+    let mut next = audience.clone();
+    for entry in &mut next.platforms {
+        let Some((_, follows)) = pending
+            .iter()
+            .find(|(platform, _)| *platform == entry.platform)
+        else {
+            continue;
+        };
+        if let Some(total) = entry.total.as_mut() {
+            *total += *follows as u64;
+            entry.delta = Some(entry.delta.unwrap_or(0) + follows);
+        }
+    }
+    next
 }
 
 /// Activity rows, newest first (`activityItems`).
@@ -683,7 +880,9 @@ pub fn activity_items(
     for event in destination_events {
         items.push(item_from_destination(event));
     }
-    items.extend(items_from_follower_gains(audience));
+    items.extend(items_from_follower_gains(audience, messages));
+    // Newest first; of two rows at the same moment, the one that came later.
+    items.reverse();
     items.sort_by_key(|item| std::cmp::Reverse(parse_at(&item.at)));
     items
 }
@@ -793,6 +992,264 @@ mod tests {
             thank_you_draft(&items[0]),
             "Thanks for the follows, and welcome in!"
         );
+    }
+
+    fn on(platform: &str, message: Arc<LiveChatMessage>, at: &str) -> Arc<LiveChatMessage> {
+        let mut message = (*message).clone();
+        message.platform = platform.into();
+        message.received_at = at.into();
+        Arc::new(message)
+    }
+
+    fn x_audience(gains: &[(&str, u64)], since: Option<&str>) -> AudienceSnapshot {
+        AudienceSnapshot {
+            session_id: "s".into(),
+            updated_at: "2026-12-17T10:30:00Z".into(),
+            platforms: vec![crate::stream_manager::dashboard::PlatformAudience {
+                platform: "x".into(),
+                metric: "followers".into(),
+                capability: "available".into(),
+                total: Some(1_204),
+                delta: Some(gains.iter().map(|(_, count)| *count as i64).sum()),
+                at: Some("2026-12-17T10:30:00Z".into()),
+                follower_gains: gains
+                    .iter()
+                    .map(|(at, count)| FollowerGain {
+                        at: (*at).into(),
+                        count: *count,
+                    })
+                    .collect(),
+                named_follows_since: since.map(str::to_string),
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// Every kind of audience event Electron lists becomes a row of its own
+    /// kind and filter (`itemFromMessage`).
+    #[test]
+    fn every_audience_event_kind_maps_to_its_row() {
+        let cases: Vec<(&str, Value, ActivityKind, Option<ActivityFilter>)> = vec![
+            (
+                "follow",
+                serde_json::json!({}),
+                ActivityKind::Follow,
+                Some(ActivityFilter::Follows),
+            ),
+            (
+                "subscription",
+                serde_json::json!({"subscription": "community-sub-gift", "giftCount": 5}),
+                ActivityKind::Subscription,
+                Some(ActivityFilter::Support),
+            ),
+            (
+                "membership",
+                serde_json::json!({"membership": "new", "levelName": "Orc"}),
+                ActivityKind::Membership,
+                Some(ActivityFilter::Support),
+            ),
+            (
+                "kicks",
+                serde_json::json!({"amount": 100}),
+                ActivityKind::Kicks,
+                Some(ActivityFilter::Tips),
+            ),
+            (
+                "cheer",
+                serde_json::json!({"bits": 100}),
+                ActivityKind::Cheer,
+                Some(ActivityFilter::Tips),
+            ),
+            (
+                "super-chat",
+                serde_json::json!({"amountDisplay": "$5.00"}),
+                ActivityKind::SuperChat,
+                Some(ActivityFilter::Tips),
+            ),
+            (
+                "super-sticker",
+                serde_json::json!({"amountDisplay": "$2.00"}),
+                ActivityKind::SuperSticker,
+                Some(ActivityFilter::Tips),
+            ),
+            (
+                "raid",
+                serde_json::json!({"viewerCount": 12}),
+                ActivityKind::Raid,
+                Some(ActivityFilter::Raids),
+            ),
+            (
+                "watch-streak",
+                serde_json::json!({"streakCount": 3}),
+                ActivityKind::WatchStreak,
+                Some(ActivityFilter::Streaks),
+            ),
+            (
+                "announcement",
+                serde_json::json!({}),
+                ActivityKind::Announcement,
+                None,
+            ),
+            (
+                "power-up",
+                serde_json::json!({"powerUp": "celebration", "bits": 50}),
+                ActivityKind::PowerUp,
+                Some(ActivityFilter::Tips),
+            ),
+            (
+                "redemption",
+                serde_json::json!({"reward": "custom", "title": "Hydrate the Orc", "channelPoints": 500, "pointsName": "Orc Gold"}),
+                ActivityKind::Redemption,
+                Some(ActivityFilter::Rewards),
+            ),
+        ];
+        for (index, (kind, details, want_kind, want_filter)) in cases.into_iter().enumerate() {
+            let row = message(&format!("{:02}", index + 10), kind, details);
+            let items = activity_items(&[row], &[], None);
+            assert_eq!(items.len(), 1, "{kind} becomes one row");
+            assert_eq!(items[0].kind, want_kind, "{kind}");
+            assert_eq!(items[0].filter, want_filter, "{kind}");
+            assert_eq!(items[0].follows, u64::from(kind == "follow"), "{kind}");
+        }
+        let redeem = message(
+            "30",
+            "redemption",
+            serde_json::json!({"reward": "custom", "title": "Hydrate the Orc", "channelPoints": 500, "pointsName": "Orc Gold"}),
+        );
+        let items = activity_items(&[redeem], &[], None);
+        assert_eq!(items[0].short, "Hydrate the Orc · 500 Orc Gold");
+        assert_eq!(items[0].line, "Redeemed Hydrate the Orc · 500 Orc Gold");
+    }
+
+    /// The owner's 17 Dec stream: the counter read "+4" new X followers while
+    /// X's follow subscription was live, no named follow arrived, and
+    /// Activity showed nothing. The followers no row named are listed.
+    #[test]
+    fn follows_the_counter_read_but_no_row_named_are_still_listed() {
+        let audience = x_audience(
+            &[("2026-12-17T10:05:00Z", 3), ("2026-12-17T10:20:00Z", 1)],
+            Some("2026-12-17T10:00:00Z"),
+        );
+        let items = activity_items(&[], &[], Some(&audience));
+        let counts: Vec<u64> = items.iter().map(|item| item.follows).collect();
+        assert_eq!(counts, vec![1, 3], "newest first");
+        assert!(items.iter().all(|item| item.unnamed));
+        assert_eq!(items[1].name, "3 new followers");
+        assert_eq!(items[1].line, "3 new followers. X didn't say who followed.");
+        let follows = follows_this_stream(&items, Some("2026-12-17T10:00:00Z"));
+        assert_eq!(follows.total, 4);
+        assert_eq!(follows.for_platform("x"), 4);
+    }
+
+    #[test]
+    fn named_follows_cover_their_reads_and_nobody_is_counted_twice() {
+        let audience = x_audience(
+            &[("2026-12-17T10:05:00Z", 3), ("2026-12-17T10:20:00Z", 1)],
+            Some("2026-12-17T10:00:00Z"),
+        );
+        let follow = |id: &str, at: &str| on("x", message(id, "follow", serde_json::json!({})), at);
+        // Two named before the first read, and one that arrived just after
+        // the second read: only one of the first read's three stays unnamed.
+        let messages = vec![
+            follow("01", "2026-12-17T10:02:00Z"),
+            follow("02", "2026-12-17T10:04:00Z"),
+            follow("03", "2026-12-17T10:20:05Z"),
+        ];
+        let items = activity_items(&messages, &[], Some(&audience));
+        let unnamed: Vec<(String, u64)> = items
+            .iter()
+            .filter(|item| item.unnamed)
+            .map(|item| (item.at.clone(), item.follows))
+            .collect();
+        assert_eq!(unnamed, vec![("2026-12-17T10:05:00Z".to_string(), 1)]);
+        let follows = follows_this_stream(&items, Some("2026-12-17T10:00:00Z"));
+        assert_eq!(follows.total, 4, "three named rows and one count");
+
+        // More named rows than the reads saw (a read not taken yet): every
+        // row counts, and no count row is added.
+        let more = vec![
+            follow("01", "2026-12-17T10:02:00Z"),
+            follow("02", "2026-12-17T10:04:00Z"),
+            follow("04", "2026-12-17T10:04:30Z"),
+            follow("05", "2026-12-17T10:10:00Z"),
+            follow("06", "2026-12-17T10:25:00Z"),
+        ];
+        let items = activity_items(&more, &[], Some(&audience));
+        assert!(items.iter().all(|item| !item.unnamed));
+        assert_eq!(follows_this_stream(&items, None).total, 5);
+
+        // A read outside the window is never named and stays whole.
+        let outside = x_audience(&[("2026-12-17T09:55:00Z", 2)], Some("2026-12-17T10:00:00Z"));
+        let items = activity_items(&[follow("07", "2026-12-17T09:54:00Z")], &[], Some(&outside));
+        assert_eq!(follows_this_stream(&items, None).total, 3);
+    }
+
+    #[test]
+    fn plus_n_counts_only_this_streams_follows_per_platform() {
+        let twitch = on(
+            "twitch",
+            message("01", "follow", serde_json::json!({})),
+            "2026-12-17T09:59:00Z",
+        );
+        let kick = on(
+            "kick",
+            message("02", "follow", serde_json::json!({})),
+            "2026-12-17T10:01:00Z",
+        );
+        let raid = on(
+            "twitch",
+            message("03", "raid", serde_json::json!({"viewerCount": 9})),
+            "2026-12-17T10:02:00Z",
+        );
+        let audience = x_audience(&[("2026-12-17T10:03:00Z", 2)], None);
+        let items = activity_items(&[twitch, kick, raid], &[], Some(&audience));
+        let follows = follows_this_stream(&items, Some("2026-12-17T10:00:00Z"));
+        assert_eq!(
+            follows.total, 3,
+            "the follow before the stream started is left out"
+        );
+        assert_eq!(follows.for_platform("x"), 2);
+        assert_eq!(follows.for_platform("kick"), 1);
+        assert_eq!(follows.for_platform("twitch"), 0);
+        assert_eq!(follows_this_stream(&items, None).total, 4);
+    }
+
+    #[test]
+    fn rows_are_newest_first_and_a_tie_puts_the_later_row_first() {
+        let first = on(
+            "twitch",
+            message("01", "follow", serde_json::json!({})),
+            "2026-12-17T10:00:00Z",
+        );
+        let second = on(
+            "twitch",
+            message("02", "raid", serde_json::json!({"viewerCount": 3})),
+            "2026-12-17T10:00:00Z",
+        );
+        let newest = on(
+            "twitch",
+            message("03", "cheer", serde_json::json!({"bits": 5})),
+            "2026-12-17T10:05:00Z",
+        );
+        let items = activity_items(&[first, second, newest], &[], None);
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["03", "02", "01"]);
+    }
+
+    #[test]
+    fn named_follows_newer_than_the_read_move_the_total() {
+        let audience = x_audience(&[], Some("2026-12-17T10:00:00Z"));
+        let follow = |id: &str, at: &str| on("x", message(id, "follow", serde_json::json!({})), at);
+        let messages = vec![
+            follow("01", "2026-12-17T10:29:00Z"),
+            follow("02", "2026-12-17T10:31:00Z"),
+            follow("02", "2026-12-17T10:31:00Z"),
+            follow("03", "2026-12-17T10:32:00Z"),
+        ];
+        let live = with_live_follows(&audience, &messages);
+        assert_eq!(live.platforms[0].total, Some(1_206));
+        assert_eq!(live.platforms[0].delta, Some(2));
+        assert_eq!(with_live_follows(&audience, &[]), audience);
     }
 
     #[test]
