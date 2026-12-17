@@ -6,6 +6,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod account;
+mod agent_assets;
 mod agent_call;
 mod agent_chat;
 mod agent_config;

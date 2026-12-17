@@ -275,6 +275,19 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "get_activity" => Some(|state, agent, args| {
             Box::pin(crate::agent_health::get_activity(state, agent, args))
         }),
+        // Plan 266 M3 (agent_assets.rs).
+        "import_asset" => Some(|state, agent, args| {
+            Box::pin(crate::agent_assets::import_asset(state, agent, args))
+        }),
+        "edit_asset" => {
+            Some(|state, agent, args| Box::pin(crate::agent_assets::edit_asset(state, agent, args)))
+        }
+        "delete_asset" => Some(|state, agent, args| {
+            Box::pin(crate::agent_assets::delete_asset(state, agent, args))
+        }),
+        "edit_marker" => Some(|state, agent, args| {
+            Box::pin(crate::agent_assets::edit_marker(state, agent, args))
+        }),
         _ => None,
     }
 }
@@ -745,7 +758,7 @@ pub const EDIT_BANNER_NO_FILE: &str = "There's no image file at that path.";
 pub const EDIT_BANNER_SAVE_FAILED: &str = "Videorc couldn't save that banner.";
 
 /// A banner as an agent reads it (D9): never its files or where they live.
-fn banner_projection(banner: &crate::protocol::Banner) -> Value {
+pub(crate) fn banner_projection(banner: &crate::protocol::Banner) -> Value {
     json!({
         "id": banner.id,
         "name": banner.name,
@@ -818,7 +831,7 @@ fn rename_banner(
     state.database.update_banner(banner_id, update)
 }
 
-async fn import_banner_image(
+pub(crate) async fn import_banner_image(
     state: &AppState,
     source: std::path::PathBuf,
     name: Option<&str>,

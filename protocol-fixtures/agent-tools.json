@@ -4302,6 +4302,303 @@
       "confirm": "never",
       "askWhen": null,
       "ask": null
+    },
+    {
+      "name": "import_asset",
+      "title": "Import an asset",
+      "description": "Imports a file on this computer (its full path) as a banner, takeover or live background (an image) or a sound (an audio file), named as given. Nothing shows or plays until used: set_banner, set_takeover, set_background, play_sound. HTML banners come only from the streamer.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": ["banner", "takeover", "sound", "background"],
+            "description": "What the file becomes."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "The file's full path on this computer."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "html": {
+            "type": "boolean",
+            "description": "An HTML banner from a folder: refused, the streamer imports those."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["kind", "path"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "asset": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "volumeDb": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": ["kind", "asset"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "edit_asset",
+      "title": "Change an asset",
+      "description": "Renames or reorders a banner, takeover or sound (position 1 is first), and sets a banner's hide-after and repeat or a sound's mode (play once, play/stop, loop, while held) and volume in dB, like the asset pages. Pass only what should change. Ids come from list_assets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": ["banner", "takeover", "sound"]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 999
+          },
+          "banner": {
+            "type": "object",
+            "properties": {
+              "hideAfterSeconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600
+              },
+              "repeatEveryMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 240
+              }
+            },
+            "additionalProperties": false
+          },
+          "sound": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "enum": ["oneShot", "toggle", "loop", "hold"]
+              },
+              "volumeDb": {
+                "type": "integer",
+                "minimum": -24,
+                "maximum": 6
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": ["kind", "id"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "asset": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "volumeDb": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": ["kind", "asset"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "delete_asset",
+      "title": "Delete an asset",
+      "description": "Deletes a banner, takeover or sound after the streamer allows it in Videorc. A banner showing in a running recording or stream can't be deleted until it is hidden. Ids come from list_assets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": ["banner", "takeover", "sound"]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false,
+        "required": ["kind", "id"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": ["kind", "id", "name"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} deleted {name}.",
+      "set": "setup",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "ask": "{agent} wants to delete a {kind}."
+    },
+    {
+      "name": "edit_marker",
+      "title": "Change a marker",
+      "description": "Renames one of a recording's markers, or deletes it (delete: true, after the streamer allows it in Videorc). Markers and their ids come from get_recording.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "recordingId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "markerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "delete": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": ["recordingId", "markerId"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "markerId": {
+            "type": "string"
+          },
+          "title": {
+            "type": ["string", "null"]
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": ["markerId"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "delete": [true]
+      },
+      "ask": "{agent} wants to delete a marker."
     }
   ]
 }
