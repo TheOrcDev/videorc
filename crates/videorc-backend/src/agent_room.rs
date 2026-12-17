@@ -588,4 +588,20 @@ mod tests {
             Some((codes::NOT_FOUND, copy::NO_ROOM))
         );
     }
+    /// G94qp (6386576820): `ROOM_ONLY` plus `set_room` is exactly the
+    /// catalog's Cloud room set, so a new room tool can't skip the check
+    /// before the card.
+    #[test]
+    fn room_only_matches_the_catalogs_cloud_room_set() {
+        let mut in_catalog: Vec<&str> = crate::agent_tools::catalog()
+            .tools
+            .iter()
+            .filter(|tool| tool.set == crate::agent_tools::AgentToolSet::CloudRoom)
+            .map(|tool| tool.name.as_str())
+            .collect();
+        in_catalog.sort_unstable();
+        let mut checked: Vec<&str> = ROOM_ONLY.iter().copied().chain(["set_room"]).collect();
+        checked.sort_unstable();
+        assert_eq!(checked, in_catalog);
+    }
 }
