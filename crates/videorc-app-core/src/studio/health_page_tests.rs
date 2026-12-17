@@ -1332,3 +1332,33 @@ fn judging_the_checks_for_the_log_costs_microseconds() {
     let per_call = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
     eprintln!("page_checks + observe: {per_call:.2} µs per stats ({lines} lines built)");
 }
+
+/// B11: "brew install ffmpeg" only on a macOS development build.
+#[test]
+fn the_brew_hint_is_for_macos_development_builds_only() {
+    assert_eq!(ffmpeg_missing_copy(true, true), copy::FFMPEG_MISSING_DEV);
+    assert_eq!(
+        ffmpeg_missing_copy(true, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, true),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+}
+
+/// B11: a timed-out probe still being asked again reads as checking.
+#[test]
+fn a_timed_out_ffmpeg_probe_reads_as_checking() {
+    let mut summary = summary(false);
+    let mut health = summary.backend.clone().unwrap();
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    summary.set_backend(health);
+    assert_eq!(format_ffmpeg_status(&summary), "Checking…");
+    assert!(!summary.ffmpeg_missing());
+    assert_eq!(format_ffmpeg_status(&self::summary(false)), "Missing");
+}

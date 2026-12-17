@@ -20998,7 +20998,7 @@ async fn ffmpeg_status_within(
             path: ffmpeg_path.to_string(),
             available: false,
             version: None,
-            message: Some("Timed out while checking FFmpeg.".to_string()),
+            message: Some(protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string()),
         },
     }
 }
@@ -21016,6 +21016,8 @@ mod tests {
         let (command, pid_file) = hung_child::command("version");
         let status = ffmpeg_status_within("ffmpeg", command, Duration::from_millis(400)).await;
         assert!(!status.available);
+        // B11: a timeout is not a final "missing"; the apps ask again.
+        assert!(status.timed_out());
         let pid = hung_child::pid(&pid_file);
         assert!(
             hung_child::gone_within(pid, Duration::from_secs(3)).await,

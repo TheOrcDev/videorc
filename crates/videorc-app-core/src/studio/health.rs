@@ -250,22 +250,83 @@ pub enum HealthTone {
     Error,
 }
 
+/// B11: the waits before each `health.ping` asked again after the FFmpeg
+/// probe timed out. On a cold first launch Windows Defender scans the newly
+/// installed `ffmpeg.exe` and the backend's 4 s `-version` probe runs out of
+/// time; the same probe answers once the scan is done. About 150 s in all,
+/// then the timeout reads as missing until Record or Health asks again.
+pub const FFMPEG_RECHECK_DELAYS: [Duration; 8] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct HealthSummary {
     /// `health.ping`'s last answer on this connection.
     pub backend: Option<BackendHealth>,
     /// Newest first, at most [`HEALTH_EVENT_LIMIT`].
     pub events: Vec<HealthEvent>,
+    /// B11: when the timed-out FFmpeg probe is asked again, if it is.
+    pub ffmpeg_recheck_due: Option<Instant>,
+    /// B11: rechecks scheduled since the probe last answered; past the end
+    /// of [`FFMPEG_RECHECK_DELAYS`] the timeout reads as missing.
+    ffmpeg_recheck_step: usize,
 }
 
 impl HealthSummary {
     pub fn set_backend(&mut self, health: BackendHealth) {
+        self.set_backend_at(health, Instant::now());
+    }
+
+    /// A `health.ping` answer at `now`. A timed-out FFmpeg probe schedules
+    /// the next recheck (B11); any real answer, there or missing, ends them.
+    pub fn set_backend_at(&mut self, health: BackendHealth, now: Instant) {
+        if health.ffmpeg.timed_out() {
+            self.ffmpeg_recheck_due = FFMPEG_RECHECK_DELAYS
+                .get(self.ffmpeg_recheck_step)
+                .map(|wait| now + *wait);
+            self.ffmpeg_recheck_step =
+                (self.ffmpeg_recheck_step + 1).min(FFMPEG_RECHECK_DELAYS.len() + 1);
+        } else {
+            self.ffmpeg_recheck_due = None;
+            self.ffmpeg_recheck_step = 0;
+        }
         self.backend = Some(health);
     }
 
     /// The backend is gone: its health is unknown until the next ping.
     pub fn clear_backend(&mut self) {
         self.backend = None;
+    }
+
+    /// B11: a new connection's rechecks start again from the first wait.
+    pub fn reset_ffmpeg_recheck(&mut self) {
+        self.ffmpeg_recheck_due = None;
+        self.ffmpeg_recheck_step = 0;
+    }
+
+    /// B11: the FFmpeg probe timed out and is still being asked again, so
+    /// the recorder reads as being checked, not missing.
+    pub fn ffmpeg_checking(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|health| health.ffmpeg.timed_out())
+            && self.ffmpeg_recheck_step <= FFMPEG_RECHECK_DELAYS.len()
+    }
+
+    /// The backend answered and FFmpeg is not there: a real miss, or a
+    /// timeout that stopped being asked again.
+    pub fn ffmpeg_missing(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|health| !health.ffmpeg.available)
+            && !self.ffmpeg_checking()
     }
 
     /// One `health.event`. Returns true when it is the stop overrun.
@@ -306,13 +367,17 @@ impl HealthSummary {
     }
 
     /// Unknown without a ping; Error when the backend says so or FFmpeg is
-    /// missing or an error event arrived; Warning on a warning event.
+    /// missing or an error event arrived; Warning on a warning event. A
+    /// timed-out FFmpeg probe still being asked again is Unknown (B11).
     pub fn tone(&self) -> HealthTone {
         let Some(backend) = &self.backend else {
             return HealthTone::Unknown;
         };
-        if backend.status != "ok" || !backend.ffmpeg.available {
+        if backend.status != "ok" || self.ffmpeg_missing() {
             return HealthTone::Error;
+        }
+        if self.ffmpeg_checking() {
+            return HealthTone::Unknown;
         }
         match self.worst_level() {
             Some(HealthLevel::Error) => HealthTone::Error,
@@ -404,6 +469,79 @@ mod tests {
         assert_eq!(summary.tone(), HealthTone::Error);
         summary.clear_backend();
         assert_eq!(summary.tone(), HealthTone::Unknown);
+    }
+
+    fn timed_out() -> BackendHealth {
+        let mut health = health(true, false);
+        health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+        health
+    }
+
+    /// B11: a timed-out probe is asked again with backoff and reads as
+    /// being checked; the first real answer ends the rechecks.
+    #[test]
+    fn a_timed_out_ffmpeg_probe_is_asked_again_until_it_answers() {
+        let mut summary = HealthSummary::default();
+        let start = Instant::now();
+        summary.set_backend_at(timed_out(), start);
+        assert!(summary.ffmpeg_checking());
+        assert!(!summary.ffmpeg_missing(), "a timeout is not a final miss");
+        assert_eq!(summary.tone(), HealthTone::Unknown);
+        assert_eq!(
+            summary.ffmpeg_recheck_due,
+            Some(start + FFMPEG_RECHECK_DELAYS[0])
+        );
+        summary.set_backend_at(timed_out(), start);
+        assert_eq!(
+            summary.ffmpeg_recheck_due,
+            Some(start + FFMPEG_RECHECK_DELAYS[1]),
+            "the wait grows"
+        );
+        summary.set_backend_at(health(true, true), start);
+        assert!(summary.ffmpeg_available());
+        assert!(!summary.ffmpeg_checking() && !summary.ffmpeg_missing());
+        assert_eq!(summary.ffmpeg_recheck_due, None);
+        assert_eq!(summary.tone(), HealthTone::Ok);
+        // A later timeout starts again from the first wait.
+        summary.set_backend_at(timed_out(), start);
+        assert_eq!(
+            summary.ffmpeg_recheck_due,
+            Some(start + FFMPEG_RECHECK_DELAYS[0])
+        );
+    }
+
+    /// B11: a timeout that never answers reads as missing once the
+    /// rechecks run out.
+    #[test]
+    fn a_probe_that_keeps_timing_out_reads_as_missing_once_the_rechecks_run_out() {
+        let mut summary = HealthSummary::default();
+        let start = Instant::now();
+        for _ in 0..FFMPEG_RECHECK_DELAYS.len() {
+            summary.set_backend_at(timed_out(), start);
+            assert!(summary.ffmpeg_checking());
+            assert!(summary.ffmpeg_recheck_due.is_some());
+        }
+        summary.set_backend_at(timed_out(), start);
+        assert_eq!(summary.ffmpeg_recheck_due, None);
+        assert!(!summary.ffmpeg_checking());
+        assert!(summary.ffmpeg_missing());
+        assert_eq!(summary.tone(), HealthTone::Error);
+    }
+
+    /// B11: a binary that isn't there answers at once and stays missing,
+    /// with no rechecks.
+    #[test]
+    fn a_missing_ffmpeg_is_missing_at_once_and_not_asked_again() {
+        let mut summary = HealthSummary::default();
+        let mut missing = health(true, false);
+        missing.ffmpeg.message = Some("program not found".to_string());
+        summary.set_backend_at(missing.clone(), Instant::now());
+        assert!(summary.ffmpeg_missing());
+        assert!(!summary.ffmpeg_checking());
+        assert_eq!(summary.ffmpeg_recheck_due, None);
+        summary.set_backend_at(missing, Instant::now());
+        assert!(summary.ffmpeg_missing(), "missing stays missing");
+        assert_eq!(summary.ffmpeg_recheck_due, None);
     }
 
     #[test]

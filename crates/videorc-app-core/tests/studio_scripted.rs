@@ -37,6 +37,8 @@ const WRITER: &str = "studio:test";
 
 #[derive(Default)]
 struct Script {
+    /// B11: `health.ping`'s next answers; empty answers `health_ok()`.
+    health_answers: VecDeque<BackendHealth>,
     start_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
@@ -205,7 +207,8 @@ impl StudioBackend for Scripted {
 
     async fn health(&self) -> Result<BackendHealth, RpcError> {
         self.note("health.ping");
-        Ok(health_ok())
+        let next = self.script.lock().unwrap().health_answers.pop_front();
+        Ok(next.unwrap_or_else(health_ok))
     }
 
     async fn devices(&self) -> Result<DeviceList, RpcError> {
@@ -1750,6 +1753,102 @@ async fn a_second_stop_while_one_runs_gets_its_answer() {
 /// The transport as the Studio tab draws it, with no start gates.
 fn transport(studio: &Studio<Scripted>) -> TransportView {
     TransportView::from_snapshot(&studio.snapshot(), &StartGates::default(), false)
+}
+
+/// `health.ping` with the FFmpeg probe out of time (B11).
+fn health_ffmpeg_timed_out() -> BackendHealth {
+    let mut health = health_ok();
+    health.ffmpeg.available = false;
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    health
+}
+
+/// `health.ping` with no FFmpeg binary at all.
+fn health_ffmpeg_missing() -> BackendHealth {
+    let mut health = health_ok();
+    health.ffmpeg.available = false;
+    health.ffmpeg.message = Some("program not found".to_string());
+    health
+}
+
+/// B11: on a cold first launch the FFmpeg probe times out (Defender scans
+/// the new ffmpeg.exe). Record reads as checking, not missing; Record asks
+/// again, FFmpeg answers, and the take starts.
+#[tokio::test]
+async fn a_timed_out_ffmpeg_probe_is_asked_again_and_record_starts() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_checking(), "a timeout is not a miss");
+    assert!(!snapshot.health.ffmpeg_missing());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "a background recheck is scheduled"
+    );
+    assert_eq!(
+        transport(&studio).record_blocked.as_deref(),
+        Some("Checking the recorder…")
+    );
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("health.ping"), 2, "Record asked again");
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+}
+
+/// B11: the scheduled recheck alone unblocks Record once FFmpeg answers.
+#[tokio::test]
+async fn the_background_recheck_unblocks_record_when_ffmpeg_answers() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+
+    studio.recheck_ffmpeg().await;
+    assert!(studio.snapshot().health.ffmpeg_checking(), "still scanning");
+    assert!(studio.snapshot().health.ffmpeg_recheck_due.is_some());
+
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+    assert_eq!(transport(&studio).record_blocked, None);
+}
+
+/// B11: a binary that isn't there is missing at once, is never rescheduled,
+/// and a Record that asks again still finds it missing.
+#[tokio::test]
+async fn a_missing_ffmpeg_stays_missing() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.health_answers.push_back(health_ffmpeg_missing());
+        script.health_answers.push_back(health_ffmpeg_missing());
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_missing());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None, "no rechecks");
+
+    let message = "Videorc's recorder isn't available. Export a support bundle from Health.";
+    assert_eq!(
+        studio.start_recording().await,
+        StartOutcome::Refused {
+            message: message.to_string()
+        }
+    );
+    assert_eq!(backend.count("health.ping"), 2);
+    assert!(studio.snapshot().health.ffmpeg_missing());
+    assert_eq!(backend.count("session.start"), 0);
 }
 
 #[tokio::test]
