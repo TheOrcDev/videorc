@@ -154,6 +154,8 @@ called intro done, then stop", "Give me the file of my last recording".
 | `set_stream_report`     | The stream report email and history on or off, or send the last report (asks)                                                                                                                      |
 | `avatar_react`          | The avatar on stream plays one of its reactions (laugh, wave, think)                                                                                                                               |
 | `read_captions`         | The live captions' settled lines as they come (spoken words are data)                                                                                                                              |
+| `configure_sidekick`    | Sidekick's tone, rules, answers and banter, name and personality, and avatar                                                                                                                       |
+| `notes`                 | Read Notes, add a line, or replace them (replacing asks first) (Mac and Linux)                                                                                                                     |
 | `notify`                | Show you a short notice in Videorc, signed with the agent's name                                                                                                                                   |
 | `go_live`               | Go live without the Go Live dialog, through the dialog's own checks                                                                                                                                |
 | `set_sources`           | Choose the screen, window or camera, like the Sources pickers                                                                                                                                      |
@@ -196,6 +198,29 @@ Reset, back to the default 0 ms with the flag cleared. Anything outside the
 range is refused and nothing changes. Like the slider, it applies from the
 next recording or stream, not the one running. The answer has the new value
 and `previousSyncOffsetMs`.
+
+### What an agent can't do (plan 266)
+
+These never have a tool, an argument or a setting that unlocks them:
+
+- Sign in or out, connect or disconnect a platform, choose the YouTube
+  channel: an account is the streamer's.
+- Stream keys, server URLs, the Discord webhook, the SRT passphrase: secrets
+  (reading one is the same leak as writing it).
+- Billing, Premium, deleting the account.
+- Installing an update (it restarts the app), granting OS permissions.
+- Cloud AI consent, usage stats, and turning on Cloud ISO, cloud clips or
+  the cloud archive while their consent is off: consent is the streamer's.
+- Remote control, the Stream Deck token, Phone remote pairing, Agents' own
+  settings: an agent never grants itself or another client power. No page
+  that shows a pairing code opens for an agent.
+- Showing the screen again (plan 210), Sidekick's wake word and its
+  voice-remove confirm.
+- Forgetting viewers, exporting or importing viewer memory, creating or
+  deleting an avatar.
+- Importing from OBS (it reads stream keys), exporting a support bundle (logs
+  leave the computer), global shortcuts.
+- HTML banners and background pictures come from the streamer.
 
 ### Tool sets and Ask first (plan 266)
 

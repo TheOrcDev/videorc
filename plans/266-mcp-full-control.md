@@ -965,11 +965,28 @@ On #3155 (one draft PR, plan order):
   last report always asks; the address is never answered). Not done: the
   Discord test post (needs the webhook choice), 7TV and Twitch GIFs, using
   an upcoming stream for Go Live (Go Live's confirmation owns that step).
-- **M8** (started): `avatar_react` (Sidekick may use it), `read_captions`
+- **M8**: `avatar_react` (Sidekick may use it), `read_captions`
   (settled lines as they come; the backend keeps no caption history, so
-  it reads forward from the call, up to 25 s). Not yet:
-  `configure_sidekick`, `sidekick_inbox`, `get_viewer`, `notes`, the
-  `get_settings` extensions.
+  it reads forward from the call, up to 25 s), `configure_sidekick` (tone,
+  rules, answers, banter, name and personality, avatar from the library;
+  never the wake word or the voice-remove confirm), `notes` (read and
+  append open, write asks; the app changes the open window's text, else
+  its file, on its own thread). Not done: `sidekick_inbox`, `get_viewer`,
+  the `get_settings` extensions (the password-manager list, the
+  notification list).
+- **M11 spike: no, for now.** The listener is stateless by design
+  (`NeverSessionManager`, JSON answers, POST only: plan 209's DNS-rebinding
+  and Origin guards refuse GET and SSE), so a `resources/subscribe` has no
+  session to live in, and the bridge forwards each request on its own.
+  Resources with subscriptions need a stateful session through the bridge
+  and a guard for the SSE GET; that is its own plan. What ships instead:
+  D9 step 1 (`get_status` `since`/`waitSeconds`, M1) and the bridge's
+  `notifications/tools/list_changed` (M0a), which is the one notification
+  clients refresh on today.
+- **M12** (started): two prompts, "Set up my stream" (names the Setup and
+  Go live sets it needs) and "After the stream" (Library); the MCPB
+  manifest follows the catalog and prompts. Owner acceptance steps 1 to 8
+  need the packaged GPUI build (not run: no app runs in this lane).
 
 ## Coverage matrix
 
