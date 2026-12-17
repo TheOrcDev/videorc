@@ -387,6 +387,11 @@ pub struct SidekickScreen {
     /// accounts' own watch: a connect, disconnect or token expiry redraws
     /// Voice (and only Voice, on screen) once its rows actually change.
     voice_rows: Vec<voice::RemoveMessagesRow>,
+    /// The live chat's session, which Sidekick starts with.
+    chat_session: Option<String>,
+    /// Sends `cohost.start` (owner fix list item 13); the Stream Manager's
+    /// pane reads it too.
+    starter: gpui::Entity<crate::app::sidekick_start::SidekickStarter>,
 }
 
 /// Whether a backend event requires re-reading Sidekick settings, account
@@ -439,6 +444,7 @@ impl SidekickScreen {
         if let Some(posters) = posters.as_ref() {
             cx.observe(posters, |_, _, cx| cx.notify()).detach();
         }
+        let starter = crate::app::sidekick_start::install(studio.clone(), runtime.clone(), cx);
         let mut screen = Self {
             studio: studio.clone(),
             runtime: runtime.clone(),
@@ -462,9 +468,12 @@ impl SidekickScreen {
             reports: None,
             clean_cut: None,
             posters,
+            chat_session: None,
+            starter,
         };
         screen.follow_account(cx);
         screen.follow_platforms(cx);
+        screen.follow_chat_session(cx);
         // Subscribed before the first read (W187): a `Ready` that lands
         // between a read refused before the connection and a later
         // subscription was lost, and Sidekick stayed on what it read then.
@@ -525,6 +534,46 @@ impl SidekickScreen {
             }
         })
         .detach();
+    }
+
+    /// The live chat's session as it changes: Sidekick starts with it.
+    fn follow_chat_session(&mut self, cx: &mut Context<Self>) {
+        let mut chat = self.studio.live_chat();
+        self.chat_session = chat.borrow_and_update().session_id.clone();
+        cx.spawn(async move |this, cx| {
+            while chat.changed().await.is_ok() {
+                let session = chat.borrow_and_update().session_id.clone();
+                let alive = this.update(cx, |screen, cx| {
+                    if screen.chat_session != session {
+                        screen.chat_session = session;
+                        screen.sync_start(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What decides Sidekick's start, as this page knows it now
+    /// (`use-studio.tsx`'s start effect: live chat, Sidekick Live on,
+    /// Premium, connected; consent rides along).
+    fn start_inputs(&self) -> videorc_app_core::stream_manager::sidekick_start::StartInputs {
+        videorc_app_core::stream_manager::sidekick_start::StartInputs {
+            connected: matches!(*self.backend_state.borrow(), BackendState::Ready { .. }),
+            chat_session: self.chat_session.clone(),
+            enabled: self.settings.as_ref().is_some_and(|s| s.enabled),
+            entitled: self.entitled,
+            consented: self.consented,
+        }
+    }
+
+    fn sync_start(&mut self, cx: &mut Context<Self>) {
+        let inputs = self.start_inputs();
+        self.starter
+            .update(cx, |starter, cx| starter.set_inputs(inputs, cx));
     }
 
     /// Keeps the Voice rows and redraws only when they changed while the
@@ -599,6 +648,7 @@ impl SidekickScreen {
                             if screen.live != live || screen.consented != consented {
                                 screen.live = live;
                                 screen.consented = consented;
+                                screen.sync_start(cx);
                                 cx.notify();
                             }
                         });
@@ -608,11 +658,24 @@ impl SidekickScreen {
                             Ok(ref incoming) => {
                                 let refresh = backend_event_triggers_refresh(incoming);
                                 let invalidate_tabs = backend_event_invalidates_tabs(incoming);
+                                if matches!(incoming, BackendEvent::Ready(_)) {
+                                    // A new backend runs nothing: Sidekick
+                                    // starts again (Electron's `wsStatus`).
+                                    let _ = this.update(cx, |screen, cx| {
+                                        let inputs = screen.start_inputs();
+                                        screen.starter.update(cx, |starter, cx| {
+                                            starter.reconnected(inputs, cx)
+                                        });
+                                    });
+                                }
                                 if let BackendEvent::Untyped { event, payload } = incoming {
                                     if event == "cohost.state"
                                         && let Ok(state) = serde_json::from_value::<CohostState>(payload.clone())
                                     {
                                         let _ = this.update(cx, |screen, cx| {
+                                            screen
+                                                .starter
+                                                .update(cx, |starter, cx| starter.observe(&state, cx));
                                             if screen.state != state {
                                                 screen.state = state;
                                                 cx.notify();
@@ -749,6 +812,7 @@ impl SidekickScreen {
                 screen.entitled = entitled;
                 screen.live = screen.studio.snapshot().session.phase == SessionPhase::Live;
                 screen.consented = screen.studio.read_ui_settings(families::ai_consent);
+                screen.sync_start(cx);
                 cx.notify();
             });
         })

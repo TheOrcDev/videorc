@@ -1866,6 +1866,9 @@ struct CohostSession {
     known_set: HashSet<String>,
     dismissed_questions: HashSet<String>,
     dismissed_flags: HashSet<String>,
+    /// Flags Videorc's own spam check raised (`chat_spam_rule`). A tick's
+    /// flag for the same message replaces it: the model knows more.
+    local_flag_ids: HashSet<String>,
     backoff_index: usize,
     next_attempt_at: Option<Instant>,
     in_flight: bool,
@@ -2867,6 +2870,7 @@ impl CohostSession {
             known_set: HashSet::new(),
             dismissed_questions: HashSet::new(),
             dismissed_flags: HashSet::new(),
+            local_flag_ids: HashSet::new(),
             backoff_index: 0,
             next_attempt_at: None,
             in_flight: false,
@@ -3606,14 +3610,24 @@ impl CohostSession {
         }
 
         for flag in response.flags {
+            // The model's flag replaces the local spam check's for the same
+            // message (it knows the kind, the target, what else scored);
+            // the report counted that message once already.
+            let replaces_local = self.local_flag_ids.contains(&flag.message_id);
             if !self.known_set.contains(&flag.message_id)
                 || self.dismissed_flags.contains(&flag.message_id)
-                || self
-                    .flags
-                    .iter()
-                    .any(|existing| existing.message_id == flag.message_id)
+                || (!replaces_local
+                    && self
+                        .flags
+                        .iter()
+                        .any(|existing| existing.message_id == flag.message_id))
             {
                 continue;
+            }
+            if replaces_local {
+                self.local_flag_ids.remove(&flag.message_id);
+                self.flags
+                    .retain(|existing| existing.message_id != flag.message_id);
             }
             let mut also_kinds: Vec<CohostFlagKind> = Vec::new();
             for kind in flag.also_kinds {
@@ -3628,7 +3642,9 @@ impl CohostSession {
                 CohostFlagSeverity::Unknown => CohostFlagSeverity::Medium,
                 known => known,
             };
-            self.report.flag_raised(flag.kind, severity);
+            if !replaces_local {
+                self.report.flag_raised(flag.kind, severity);
+            }
             self.flags.push(CohostFlag {
                 message_id: flag.message_id,
                 kind: flag.kind,
@@ -4134,11 +4150,34 @@ impl CohostSession {
         self.close_question(question_id, CohostReportQuestionOutcome::Dismissed)
     }
 
+    /// A flag from Videorc's own spam check (`chat_spam_rule`), through the
+    /// same list the model's flags use: counted once, never over a flag the
+    /// streamer dismissed or one already there, and never suggested or
+    /// spotlit after.
+    fn note_local_flag(&mut self, flag: CohostFlag) -> bool {
+        let id = flag.message_id.clone();
+        if self.dismissed_flags.contains(&id) || self.flags.iter().any(|f| f.message_id == id) {
+            return false;
+        }
+        self.report.flag_raised(flag.kind, flag.severity);
+        self.flags.push(flag);
+        while self.flags.len() > FLAGS_CAP {
+            let evicted = self.flags.remove(0);
+            self.local_flag_ids.remove(&evicted.message_id);
+        }
+        self.local_flag_ids.insert(id.clone());
+        self.highlights
+            .retain(|highlight| highlight.message_id != id);
+        self.drop_spotlight_for(&id);
+        true
+    }
+
     fn dismiss_flag(&mut self, message_id: &str) -> bool {
         let before = self.flags.len();
         self.highlights
             .retain(|highlight| highlight.message_id != message_id);
         self.flags.retain(|flag| flag.message_id != message_id);
+        self.local_flag_ids.remove(message_id);
         self.dismissed_flags.insert(message_id.to_string());
         self.drop_spotlight_for(message_id);
         let changed = before != self.flags.len();
@@ -4156,6 +4195,7 @@ impl CohostSession {
         self.highlights
             .retain(|highlight| highlight.message_id != message_id);
         self.flags.retain(|flag| flag.message_id != message_id);
+        self.local_flag_ids.remove(message_id);
         self.dismissed_flags.insert(message_id.to_string());
         self.drop_spotlight_for(message_id);
         before != self.flags.len()
@@ -6434,10 +6474,75 @@ fn normalize_role(role: &str) -> Option<String> {
         .then(|| normalized.to_string())
 }
 
+/// Owner fix list item 12: what Videorc's own spam check flagged in the live
+/// chat session, kept whether Sidekick runs or not. With Sidekick off (or
+/// never started) the off state carries these flags, so the chat rows still
+/// mark the ad; a session that starts for the same chat takes them in.
+#[derive(Debug, Default)]
+struct LocalSpamFlags {
+    /// The live-chat session the flags belong to.
+    session_id: Option<String>,
+    flags: Vec<CohostFlag>,
+    /// Flags the streamer dismissed: never raised again this chat session.
+    dismissed: HashSet<String>,
+}
+
+impl LocalSpamFlags {
+    /// Forget a finished chat session's flags. True when any were shown.
+    fn reset(&mut self, session_id: Option<String>) -> bool {
+        let had = !self.flags.is_empty();
+        self.session_id = session_id;
+        self.flags.clear();
+        self.dismissed.clear();
+        had
+    }
+
+    fn remove(&mut self, message_id: &str) -> bool {
+        let before = self.flags.len();
+        self.flags.retain(|flag| flag.message_id != message_id);
+        before != self.flags.len()
+    }
+}
+
+/// A local spam flag: Spam at low severity, never a suggested action (the
+/// check only marks; removal stays the streamer's own call).
+fn local_spam_flag(
+    message: &LiveChatMessage,
+    verdict: crate::chat_spam_rule::SpamVerdict,
+    now_iso: &str,
+) -> CohostFlag {
+    CohostFlag {
+        message_id: message.id.clone(),
+        kind: CohostFlagKind::Spam,
+        severity: CohostFlagSeverity::Low,
+        reason: verdict.reason.to_string(),
+        at: now_iso.to_string(),
+        confidence: unit_interval(verdict.confidence),
+        target: None,
+        action: None,
+        also_kinds: Vec::new(),
+        rule: None,
+    }
+}
+
+/// The channel's own people are never checked: the streamer and moderators
+/// post links on purpose.
+fn spam_check_applies(message: &LiveChatMessage) -> bool {
+    message.event_type == LiveChatEventType::Message
+        && !message.is_deleted
+        && message.platform != StreamPlatform::Custom
+        && !message
+            .author_roles
+            .iter()
+            .any(|role| matches!(normalize_role(role).as_deref(), Some("owner") | Some("mod")))
+}
+
 pub struct CohostEngine {
     settings: CohostSettings,
     generation: u64,
     session: Option<CohostSession>,
+    /// Videorc's own spam check (owner fix list item 12).
+    local_spam: LocalSpamFlags,
     scheduler: Option<JoinHandle<()>>,
     /// The spotlight lane's own poll loop (plan 060 S3): it shares the engine
     /// lock but never the tick's await, so a slow tick cannot delay it.
@@ -6477,6 +6582,7 @@ impl CohostEngine {
             settings: settings.normalized(),
             generation: 0,
             session: None,
+            local_spam: LocalSpamFlags::default(),
             scheduler: None,
             spotlight_scheduler: None,
             auto_highlight_generation: 0,
@@ -6707,7 +6813,11 @@ impl CohostEngine {
             .session
             .as_ref()
             .map(|session| session.snapshot_at(now))
-            .unwrap_or_else(CohostState::off);
+            .unwrap_or_else(|| CohostState {
+                // Sidekick off: Videorc's own spam check still marks chat.
+                flags: self.local_spam.flags.clone(),
+                ..CohostState::off()
+            });
         state.command_availability = self.command_availability;
         // Plan 164 D7: the lane rides every state, tick session or not.
         state.utterances = self.auto_chat.snapshot(now);
@@ -6905,6 +7015,13 @@ impl CohostEngine {
         let mut session =
             CohostSession::new(session_id, self.generation, consent, stream_title, now);
         session.prompt_version = prompt_version;
+        // What the local spam check flagged before Sidekick started (or
+        // while it was off) stays flagged in the session.
+        if self.local_spam.session_id.as_deref() == Some(session.session_id.as_str()) {
+            for flag in &self.local_spam.flags {
+                session.note_local_flag(flag.clone());
+            }
+        }
         self.session = Some(session);
         // Plan 209: a planner the web refused gets a new chance per session.
         self.buddy_act.refused = false;
@@ -6958,6 +7075,60 @@ impl CohostEngine {
             .as_mut()
             .map(|session| session.note_messages(messages, now, is_chat_command))
             .unwrap_or(0)
+    }
+
+    /// Owner fix list item 12: Videorc's own spam check over delivered chat,
+    /// Sidekick running or not. A flag lands in the engine's local list and,
+    /// while a session runs for that chat, in the session's flags (the list
+    /// the Sidekick pane and the chat rows read). True when what a state
+    /// shows changed.
+    pub(crate) fn note_local_spam(&mut self, messages: &[LiveChatMessage], now_iso: &str) -> bool {
+        let mut changed = false;
+        for message in messages {
+            if self.local_spam.session_id.as_deref() != Some(message.session_id.as_str()) {
+                changed |= self.local_spam.reset(Some(message.session_id.clone()));
+            }
+            if message.is_deleted || message.event_type == LiveChatEventType::Deleted {
+                changed |= self.local_spam.remove(&message.id);
+                continue;
+            }
+            if !spam_check_applies(message)
+                || self.local_spam.dismissed.contains(&message.id)
+                || self
+                    .local_spam
+                    .flags
+                    .iter()
+                    .any(|flag| flag.message_id == message.id)
+            {
+                continue;
+            }
+            let Some(verdict) =
+                crate::chat_spam_rule::classify(&message.message_text, message.first_message)
+            else {
+                continue;
+            };
+            let flag = local_spam_flag(message, verdict, now_iso);
+            self.local_spam.flags.push(flag.clone());
+            while self.local_spam.flags.len() > FLAGS_CAP {
+                self.local_spam.flags.remove(0);
+            }
+            match self.session.as_mut() {
+                Some(session) if session.session_id == message.session_id => {
+                    changed |= session.note_local_flag(flag);
+                }
+                Some(_) => {}
+                None => changed = true,
+            }
+        }
+        changed
+    }
+
+    /// The chat session ended: its local spam flags go. True when the off
+    /// state showed any.
+    pub(crate) fn forget_local_spam(&mut self) -> bool {
+        let shown = self.session.is_none() && !self.local_spam.flags.is_empty();
+        self.local_spam.reset(None);
+        shown
     }
 
     /// One scheduler pass of the automatic-card policy (plan 060 S1). The
@@ -7698,18 +7869,36 @@ impl CohostEngine {
     }
 
     fn dismiss_flag(&mut self, session_id: &str, message_id: &str) -> Result<bool, CohostError> {
+        let local_chat = self.local_spam.session_id.as_deref() == Some(session_id);
         let Some(session) = self.session.as_mut() else {
+            // Sidekick off: the pane can still dismiss a local spam mark.
+            if local_chat {
+                self.local_spam.dismissed.insert(message_id.to_string());
+                return Ok(self.local_spam.remove(message_id));
+            }
             return Err(CohostError::SessionMismatch);
         };
         if session.session_id != session_id {
             return Err(CohostError::SessionMismatch);
         }
+        // Dismissed stays dismissed after Sidekick stops, too.
+        if local_chat {
+            self.local_spam.dismissed.insert(message_id.to_string());
+        }
+        self.local_spam.remove(message_id);
         Ok(session.dismiss_flag(message_id))
     }
 
     fn resolve_flag(&mut self, session_id: &str, message_id: &str) -> Result<bool, CohostError> {
+        let local_removed = self.local_spam.session_id.as_deref() == Some(session_id)
+            && self.local_spam.remove(message_id);
         let Some(session) = self.session.as_mut() else {
-            return Err(CohostError::SessionMismatch);
+            // Sidekick off: a removed message takes its local spam mark.
+            return if local_removed {
+                Ok(true)
+            } else {
+                Err(CohostError::SessionMismatch)
+            };
         };
         if session.session_id != session_id {
             return Err(CohostError::SessionMismatch);
@@ -11131,6 +11320,22 @@ pub(crate) async fn stop_cohost_for_session_end_under_lifecycle_fence(
         None,
     )
     .await;
+    forget_local_spam_under_lifecycle_fence(state, lifecycle_delivery).await;
+}
+
+/// The chat session is over: the local spam check's marks go with it.
+pub(crate) async fn forget_local_spam_under_lifecycle_fence(
+    state: &AppState,
+    lifecycle_delivery: &OwnedMutexGuard<()>,
+) {
+    let snapshot = {
+        let mut engine = state.cohost.lock().await;
+        if !engine.forget_local_spam() {
+            return;
+        }
+        engine.snapshot()
+    };
+    emit_state(state, &snapshot, lifecycle_delivery);
 }
 
 /// Recording monitors are generation-late by construction: final media work
@@ -11330,28 +11535,39 @@ pub(crate) async fn note_messages_under_lifecycle_fence(
     // Buddy, so the bubble never answers the same thing twice. Read from
     // memory before the engine lock.
     let chat_commands = state.chat_commands.snapshot();
+    let now_iso = chrono::Utc::now().to_rfc3339();
     let snapshot = {
         let mut engine = state.cohost.lock().await;
         if engine.session.is_none() {
-            return;
+            // Owner fix list item 12: with Sidekick off, Videorc's own spam
+            // check still marks viewer-bot ads.
+            if !engine.note_local_spam(messages, &now_iso) {
+                return;
+            }
+            engine.snapshot()
+        } else {
+            let bucket_before = pending_bucket(engine.pending_len());
+            let highlights_before = engine.highlights_len();
+            let spotlight_before = engine.has_spotlight();
+            engine.note_messages_skipping_chat_commands(messages, &|text| {
+                crate::chat_commands::answers(&chat_commands, text)
+            });
+            // After the session knows the rows, so a flag lands on a known
+            // message.
+            let flagged = engine.note_local_spam(messages, &now_iso);
+            let bucket_after = pending_bucket(engine.pending_len());
+            // A tombstone that pulled a suggested comment (or the spotlight)
+            // is also news: the renderer must stop offering it now, not at
+            // the next tick.
+            if !flagged
+                && bucket_before == bucket_after
+                && highlights_before == engine.highlights_len()
+                && spotlight_before == engine.has_spotlight()
+            {
+                return;
+            }
+            engine.snapshot()
         }
-        let bucket_before = pending_bucket(engine.pending_len());
-        let highlights_before = engine.highlights_len();
-        let spotlight_before = engine.has_spotlight();
-        engine.note_messages_skipping_chat_commands(messages, &|text| {
-            crate::chat_commands::answers(&chat_commands, text)
-        });
-        let bucket_after = pending_bucket(engine.pending_len());
-        // A tombstone that pulled a suggested comment (or the spotlight) is
-        // also news: the renderer must stop offering it now, not at the
-        // next tick.
-        if bucket_before == bucket_after
-            && highlights_before == engine.highlights_len()
-            && spotlight_before == engine.has_spotlight()
-        {
-            return;
-        }
-        engine.snapshot()
     };
     emit_state(state, &snapshot, lifecycle_delivery);
 }
@@ -15008,6 +15224,123 @@ mod tests {
         assert_eq!(wire["target"], "streamer");
         assert_eq!(wire["action"], "timeout");
         assert_eq!(wire["alsoKinds"], serde_json::json!(["scam"]));
+    }
+
+    /// Owner fix list item 12: the ad from the owner's stream, as a first
+    /// chat from a plain viewer.
+    fn bot_ad(session_id: &str, seq: u32) -> LiveChatMessage {
+        LiveChatMessage {
+            author_roles: Vec::new(),
+            first_message: true,
+            message_text: "Best viewers with streamboo .com".to_string(),
+            ..chat_message(
+                session_id,
+                seq,
+                &format!("2026-08-22T11:00:{:02}Z", seq % 60),
+            )
+        }
+    }
+
+    #[test]
+    fn the_local_spam_check_flags_a_bot_ad_with_sidekick_off() {
+        let mut engine = CohostEngine::new(enabled_settings());
+        let ad = bot_ad("session-1", 100);
+        let mut normal = chat_message("session-1", 101, "2026-08-22T11:01:00Z");
+        normal.author_roles.clear();
+        normal.first_message = true;
+        normal.message_text = "best stream ever, found you on youtube.com".to_string();
+        assert!(engine.note_local_spam(&[ad.clone(), normal], "t1"));
+        let state = engine.snapshot();
+        assert_eq!(state.status, CohostStatus::Off);
+        assert_eq!(state.flags.len(), 1, "{:?}", state.flags);
+        let flag = &state.flags[0];
+        assert_eq!(flag.message_id, ad.id);
+        assert_eq!(flag.kind, CohostFlagKind::Spam);
+        assert_eq!(flag.severity, CohostFlagSeverity::Low);
+        // A mark only: never a suggested removal.
+        assert_eq!(flag.action, None);
+        assert_eq!(flag.reason, crate::chat_spam_rule::REASON_VIEWER_BOT_AD);
+        // The same delivery again changes nothing.
+        assert!(!engine.note_local_spam(std::slice::from_ref(&ad), "t2"));
+        // The channel's own moderators post links on purpose.
+        let mut from_a_mod = bot_ad("session-1", 102);
+        from_a_mod.author_roles = vec!["moderator".to_string()];
+        assert!(!engine.note_local_spam(&[from_a_mod], "t3"));
+        // A deletion takes its flag.
+        let deleted = LiveChatMessage {
+            is_deleted: true,
+            ..ad.clone()
+        };
+        assert!(engine.note_local_spam(&[deleted], "t4"));
+        assert!(engine.snapshot().flags.is_empty());
+    }
+
+    #[test]
+    fn local_spam_flags_join_a_session_and_a_tick_flag_replaces_them() {
+        let start = Instant::now();
+        let mut engine = CohostEngine::new(enabled_settings());
+        let early = bot_ad("session-1", 100);
+        // Before Sidekick started: flagged locally.
+        assert!(engine.note_local_spam(std::slice::from_ref(&early), "t0"));
+        let generation = engine.start_session("session-1".to_string(), true, None, start);
+        assert_eq!(engine.snapshot().flags.len(), 1, "the session takes it");
+        // While Sidekick runs, a new ad lands in the session's flags.
+        let mut rows = messages("session-1", 0..5);
+        let later = bot_ad("session-1", 101);
+        rows.push(later.clone());
+        engine.note_messages(&rows);
+        assert!(engine.note_local_spam(&rows, "t1"));
+        assert_eq!(engine.snapshot().flags.len(), 2);
+        // The model's flag for the same message replaces the local one.
+        engine
+            .prepare_tick(generation, true, true, start + secs(1))
+            .unwrap();
+        let mut tick = response(Vec::new());
+        tick.flags = vec![flag(
+            &later.id,
+            CohostFlagKind::Scam,
+            CohostFlagSeverity::High,
+        )];
+        assert!(engine.apply_tick_result(generation, 0, Ok(tick), start + secs(2), "t2"));
+        let flags = engine.snapshot().flags;
+        assert_eq!(flags.len(), 2);
+        let replaced = flags
+            .iter()
+            .find(|flag| flag.message_id == later.id)
+            .expect("the model's flag");
+        assert_eq!(replaced.kind, CohostFlagKind::Scam);
+        assert_eq!(replaced.severity, CohostFlagSeverity::High);
+        // Dismissed in the pane stays dismissed after Sidekick stops.
+        engine.dismiss_flag("session-1", &early.id).unwrap();
+        let report = engine.stop_session().expect("a report");
+        assert_eq!(report.flags.raised, 2, "the replaced flag counted once");
+        let off = engine.snapshot();
+        assert_eq!(off.status, CohostStatus::Off);
+        assert!(off.flags.iter().all(|flag| flag.message_id != early.id));
+        assert!(off.flags.iter().any(|flag| flag.message_id == later.id));
+    }
+
+    #[test]
+    fn local_spam_flags_end_with_their_chat_session() {
+        let mut engine = CohostEngine::new(enabled_settings());
+        engine.note_local_spam(&[bot_ad("session-1", 100)], "t0");
+        assert!(engine.forget_local_spam());
+        assert!(engine.snapshot().flags.is_empty());
+        assert!(!engine.forget_local_spam());
+        // With Sidekick off the pane can still dismiss a mark, for good.
+        let ad = bot_ad("session-1", 100);
+        engine.note_local_spam(std::slice::from_ref(&ad), "t0");
+        assert_eq!(engine.dismiss_flag("session-1", &ad.id), Ok(true));
+        assert!(engine.snapshot().flags.is_empty());
+        assert!(!engine.note_local_spam(std::slice::from_ref(&ad), "t0"));
+        assert!(engine.dismiss_flag("session-9", &ad.id).is_err());
+        // A new chat session's first row starts a clean list.
+        engine.note_local_spam(&[bot_ad("session-1", 100)], "t1");
+        let next = bot_ad("session-2", 100);
+        assert!(engine.note_local_spam(std::slice::from_ref(&next), "t2"));
+        let flags = engine.snapshot().flags;
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].message_id, next.id);
     }
 
     #[test]

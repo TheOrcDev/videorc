@@ -22,7 +22,7 @@ use videorc_app_core::stream_manager::pane::{
 use videorc_app_core::stream_manager::removal::{
     ModerationOperation, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
-use videorc_app_core::stream_manager::rows::ManagerRow;
+use videorc_app_core::stream_manager::rows::{ManagerRow, RowMark};
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     ChatPlatform,
@@ -36,6 +36,7 @@ use videorc_kit::{
     platform_glyph::{PlatformMark, VerifiedCheck, VerifiedKind},
     theme::hsla,
     tokens::{Theme, radius},
+    tooltip::tooltip,
 };
 
 use super::person_card::PersonCardTarget;
@@ -106,9 +107,11 @@ pub(super) fn chat_row(
     pictures: &HashMap<String, Picture>,
     painted_images: &super::image_proof::PaintedImages,
     callbacks: &RowCallbacks,
+    mark: Option<RowMark>,
 ) -> AnyElement {
     let surface = row_surface(&highlight);
-    let view = ManagerRow::new(message, highlight, live, mention_names);
+    let mut view = ManagerRow::new(message, highlight, live, mention_names);
+    view.mark = mark;
     let highlightable = view.row.highlightable;
     let person = chat_row_person(message);
     let person_target = person.as_ref().map(|p| PersonCardTarget {
@@ -276,6 +279,43 @@ fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: On
         }))
 }
 
+/// `CohostMarks`' flag chip (`comment-row.tsx`): the flag's kind in a
+/// badge, destructive when high and outlined otherwise, its reason on hover,
+/// and a suggested action's words beside it. Only flags reach the rows.
+fn flag_chip(row_id: &str, mark: &RowMark) -> AnyElement {
+    let chip = div()
+        .id(SharedString::from(format!("chat-row-flag-{row_id}")))
+        .flex_none()
+        .max_w(px(160.))
+        .aria_label(format!("{}: {}", mark.text, mark.hint))
+        .child(Badge::new(mark.text.clone()).variant(if mark.high {
+            BadgeVariant::Destructive
+        } else {
+            BadgeVariant::Outline
+        }));
+    let chip = if mark.hint.is_empty() {
+        chip
+    } else {
+        chip.tooltip(tooltip(mark.hint.clone()))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .child(chip)
+        .when(!mark.action.is_empty(), |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .opacity(0.7)
+                    .child(mark.action.clone()),
+            )
+        })
+        .into_any_element()
+}
+
 /// `CommentContent` at the Stream Manager's comfortable density: the 40 px
 /// avatar (picture, else the monogram), then the name line closed by the
 /// 20 px platform mark on the far right, then the words at 15 px.
@@ -361,6 +401,7 @@ fn row_body(
             line.child(Badge::new("First chat").variant(BadgeVariant::Outline))
         })
         .when(view.mentioned, |line| line.child(Badge::new("@you")))
+        .children(view.mark.as_ref().map(|mark| flag_chip(&view.row.id, mark)))
         .child(div().flex_1())
         .when(!view.time.is_empty(), |line| {
             line.child(

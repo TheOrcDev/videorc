@@ -25,15 +25,17 @@ use videorc_app_core::chat::model::{CommentHighlightPhase, CommentHighlightState
 use videorc_app_core::desktop::accelerator::accelerator_label;
 use videorc_app_core::shortcuts::shortcut_accelerator;
 use videorc_app_core::stream_manager::buddy::{
-    BuddyOverlaySnapshot, CohostSettingsView, CohostState, PaneGate, PaneMode, RowCommand, RowKey,
-    SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs, draft_for_question,
-    enable_patch, grouped_delta_flash, move_selection, pane_mode, pane_rows, resolve_selection,
-    row_command, say_text, sidekick_toasts, with_buddy_on_stream, words as pane_words,
+    BuddyOverlaySnapshot, CohostSettingsView, CohostState, CommentMarks, PaneGate, PaneMode,
+    RowCommand, RowKey, SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs,
+    comment_marks, draft_for_question, enable_patch, grouped_delta_flash, move_selection,
+    pane_mode, pane_rows, resolve_selection, row_command, say_text, sidekick_toasts,
+    with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
 use videorc_app_core::stream_manager::send::writable_providers;
+use videorc_app_core::stream_manager::sidekick_start::StartPresence;
 use videorc_app_core::studio::families;
 use videorc_app_core::studio::health_page::current_platform;
 use videorc_app_core::user_error::{Failure, UserErrorContext, toast_user_error};
@@ -43,6 +45,16 @@ use videorc_protocol::buddy_pet::BuddyAvatar;
 use videorc_protocol::cohost::CohostUtteranceState;
 
 use super::sidekick::SidekickPane;
+
+/// Only the flags reach the chat rows: Suggested and Talking about this stay
+/// in the Sidekick pane.
+fn flag_marks(state: &CohostState) -> CommentMarks {
+    let marks = comment_marks(state, chrono::Utc::now());
+    CommentMarks {
+        flags: marks.flags,
+        ..CommentMarks::default()
+    }
+}
 
 /// Every untyped event the Sidekick pane reads: its own loop's three, and
 /// [`SidekickPane::cohost_event`]'s. The loop hands the UI thread only
@@ -134,7 +146,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// What the Sidekick pane asks of the window's other panes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SidekickEvent {
     /// Words for the chat composer: Reply's draft, a recap (`setPrefill`).
     Prefill(String),
@@ -150,6 +162,10 @@ pub enum SidekickEvent {
     /// Open question message ids currently held by Sidekick (P958: Chat's
     /// `Questions` filter chip + menu item).
     QuestionMessages(Vec<String>),
+    /// The flags the chat rows mark (`CohostMarks`' flag chip): Sidekick's
+    /// and, with Sidekick off too, Videorc's own spam check's (owner fix
+    /// list item 12).
+    FlagMarks(CommentMarks),
     /// Sidekick's private nudges (P944): the question, the promise
     /// reminder and the dead air, each a keyed plain toast in this window.
     Toasts(Vec<SidekickToast>),
@@ -185,6 +201,8 @@ pub struct Cohost {
     pub(super) flash: Option<String>,
     /// Last question message ids emitted to Chat (P958).
     last_question_messages: Vec<String>,
+    /// Last flag marks emitted to Chat.
+    last_flag_marks: CommentMarks,
     flash_mark: u64,
     /// "+2" under Answered on air is open.
     pub(super) answered_open: bool,
@@ -226,6 +244,7 @@ impl Cohost {
             highlighted: None,
             flash: None,
             last_question_messages: Vec::new(),
+            last_flag_marks: CommentMarks::default(),
             flash_mark: 0,
             answered_open: false,
             nudge_dismissed_session: None,
@@ -264,6 +283,10 @@ impl SidekickPane {
     pub(super) fn cohost_start(&mut self, cx: &mut Context<Self>) {
         self.read_gate(cx);
         self.read_packs(cx);
+        // The start lives with the main window; its news redraws the pane.
+        if let Some(starter) = crate::app::sidekick_start::shared(cx) {
+            cx.observe(&starter, |_, _, cx| cx.notify()).detach();
+        }
         let studio = self.studio.clone();
         let job = self.runtime.spawn(async move {
             let backend = studio.backend().clone();
@@ -385,6 +408,11 @@ impl SidekickPane {
             self.cohost.last_question_messages = question_ids.clone();
             cx.emit(SidekickEvent::QuestionMessages(question_ids));
         }
+        let flag_marks = flag_marks(&self.state);
+        if self.cohost.last_flag_marks != flag_marks {
+            self.cohost.last_flag_marks = flag_marks.clone();
+            cx.emit(SidekickEvent::FlagMarks(flag_marks));
+        }
         cx.notify();
     }
 
@@ -458,16 +486,23 @@ impl SidekickPane {
         self.studio.watch().borrow().session.owns_transport()
     }
 
-    /// Asked to start, not reading yet (`cohostStarting`).
-    pub(super) fn cohost_starting(&self, live: bool) -> bool {
-        live && self.settings.enabled
-            && self
-                .cohost
-                .gate
-                .as_ref()
-                .is_some_and(EntitlementGate::allowed)
-            && self.consented
-            && self.state.status == "off"
+    /// Where Sidekick's start stands (owner fix list item 13): "Starting…"
+    /// only while a `cohost.start` is out, a failure with its reason after.
+    /// Off air, or before the main window made the starter, nothing.
+    pub(super) fn start_presence(&self, live: bool, cx: &App) -> StartPresence {
+        if !live {
+            return StartPresence::None;
+        }
+        crate::app::sidekick_start::shared(cx)
+            .map(|starter| starter.read(cx).presence())
+            .unwrap_or(StartPresence::None)
+    }
+
+    /// Retry on the start failure's alert.
+    pub(super) fn retry_start(&mut self, cx: &mut Context<Self>) {
+        if let Some(starter) = crate::app::sidekick_start::shared(cx) {
+            starter.update(cx, |starter, cx| starter.retry(cx));
+        }
     }
 
     /// The worn pack's reactions; `None` while an Alive pack is unread.

@@ -19,3 +19,4 @@ pub mod pane;
 pub mod removal;
 pub mod rows;
 pub mod send;
+pub mod sidekick_start;
