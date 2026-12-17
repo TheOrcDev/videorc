@@ -1408,6 +1408,9 @@ mod runtime {
         constant_buffer: ID3D11Buffer,
         uploads: Vec<UploadCacheEntry>,
         encoded_scene_surfaces: Vec<EncodedSceneSurface>,
+        warned_preview_srv: bool,
+        #[cfg(test)]
+        pub(crate) fail_next_preview_srv: bool,
         pointer_desktop: Option<PointerDesktopCache>,
         pointer_shape: Option<PointerShapeCache>,
         diagnostics: WindowsD3d11CompositorDiagnostics,
@@ -1443,6 +1446,9 @@ mod runtime {
                 constant_buffer,
                 uploads: Vec::with_capacity(MAX_UPLOAD_CACHE_ENTRIES),
                 encoded_scene_surfaces: Vec::with_capacity(MAX_ENCODED_OUTPUTS),
+                warned_preview_srv: false,
+                #[cfg(test)]
+                fail_next_preview_srv: false,
                 pointer_desktop: None,
                 pointer_shape: None,
                 diagnostics: WindowsD3d11CompositorDiagnostics::default(),
@@ -1807,11 +1813,26 @@ mod runtime {
                 // The full-resolution BGRA pass above has unbound its RTV.
                 // Sample it here, before the same submission's fence, without
                 // retaining the pool slot or touching the CPU preview copy.
-                let scene_shader_resource = if let Some(preview) = targets
+                // Sharing is optional. If the driver refuses this view, draw
+                // the current frame independently as for a different size.
+                let shared = targets
                     .preview_bgra
                     .filter(|_| plan.matches_preview(*output))
-                {
-                    create_shader_resource(raw_device, preview, "shared BGRA scene")?
+                    .and_then(|preview| {
+                        self.preview_srv(device, preview)
+                            .inspect_err(|error| {
+                                if !self.warned_preview_srv {
+                                    self.warned_preview_srv = true;
+                                    tracing::warn!(
+                                        "Drawing D3D11 output independently: {}",
+                                        error.detail
+                                    );
+                                }
+                            })
+                            .ok()
+                    });
+                let scene_shader_resource = if let Some(srv) = shared {
+                    srv
                 } else {
                     let (rtv, srv) = self.resolve_encoded_scene_surface(device, *output)?;
                     render_scene_target(
@@ -1858,6 +1879,21 @@ mod runtime {
                 encoded_outputs: plan.encoded_outputs.clone(),
                 cpu_timings,
             })
+        }
+
+        fn preview_srv(
+            &mut self,
+            device: &WindowsD3d11Device,
+            preview: &ID3D11Texture2D,
+        ) -> Result<ID3D11ShaderResourceView, WindowsD3d11CompositorError> {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_preview_srv) {
+                return Err(WindowsD3d11CompositorError::new(
+                    WindowsD3d11CompositorErrorCode::GpuOperationFailed,
+                    "injected Preview shader-resource view failure",
+                ));
+            }
+            create_shader_resource(device.raw_device(), preview, "shared BGRA scene")
         }
 
         fn stamp_gpu(&mut self, set: Option<usize>) {

@@ -2286,6 +2286,25 @@ mod tests {
                     texture: &stream_target,
                 },
             ];
+            // Fail the optional Preview view before drawing the reference.
+            // On tick two the cached surfaces still contain the previous
+            // picture, so returning success without redrawing cannot pass.
+            let read = |target| read_nv12(&raw_device, &raw_context, target);
+            compositor.fail_next_preview_srv = true;
+            compositor
+                .compose(
+                    &device,
+                    &plan,
+                    &sources,
+                    WindowsD3d11GpuTargets {
+                        preview_bgra: Some(&preview),
+                        encoded_nv12: &targets,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("Preview SRV fallback: {}", error.detail));
+            assert!(!compositor.fail_next_preview_srv, "no sharing attempted");
+            let fallback_primary = read(&primary_target);
+            let fallback_stream = read(&stream_target);
             compositor
                 .compose(
                     &device,
@@ -2297,9 +2316,16 @@ mod tests {
                     },
                 )
                 .unwrap_or_else(|error| panic!("compose: {}", error.detail));
-            let read = |target| read_nv12(&raw_device, &raw_context, target);
             let primary = read(&primary_target);
             let stream_frame = read(&stream_target);
+            assert!(
+                fallback_primary == primary,
+                "stale primary after SRV failure"
+            );
+            assert!(
+                fallback_stream == stream_frame,
+                "stale stream after SRV failure"
+            );
             // Repeat the same tick with Preview. The matching primary can
             // reuse it, while the smaller stream needs its own scene pass.
             compositor
