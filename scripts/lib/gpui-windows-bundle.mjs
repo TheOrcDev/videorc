@@ -23,9 +23,11 @@
 //     refuses drive roots, home/AppData/Windows/Program Files roots, and any non-empty
 //     folder that lacks `Videorc.exe` and `Uninstall Videorc.exe`.
 //   - Scoped process termination runs ONLY when `$INSTDIR\Videorc.exe` exists.
-//   - Copy-then-clean: writes new GPUI files and uninstaller FIRST, checks `IfErrors`
-//     (aborting before deleting Electron leftovers or updating registry on any error),
-//     and deletes stale Electron-only payloads + updates Uninstall registry ONLY on success.
+//   - Stage-then-swap (WC-4.3, the way back): writes the new files and uninstaller into
+//     `$INSTDIR\.videorc-update\new` FIRST (a write error aborts with the installed version
+//     untouched), then renames each top-level item into place, the installed one into
+//     `previous\`; a failed rename puts every item back. Stale Electron-only payloads are
+//     deleted and the Uninstall registry updated ONLY after the swap succeeded.
 //   - Never touches user data in `%APPDATA%\Videorc` or `%LOCALAPPDATA%\Videorc`.
 //
 // Signing, promotion and release workflows are NOT here: those remain the owner's.
@@ -128,6 +130,59 @@ export const LEGACY_ELECTRON_FILES = [
   'LICENSES.chromium.html',
   'uninstallerIcon.ico'
 ]
+
+/**
+ * Plan 260 WC-4.3 (gap B7), the way back: an update never writes over the
+ * installed version. The installer stages the new files in this folder inside
+ * `$INSTDIR` (`new\`), then swaps each top-level item in by renaming, moving
+ * the installed one into `previous\`. A rename that fails (a file held open,
+ * say) puts every item back, so the installed version stays runnable; a
+ * staging write that fails (a full disk) never touched it. Renames inside
+ * one folder need no free space and no write access to the parent folder.
+ */
+export const UPDATE_WORK_DIR = '.videorc-update'
+
+/**
+ * Every top-level item an install holds, in swap order. `Videorc.exe` goes
+ * first and the uninstaller last, so a swap cut short (power loss) always
+ * leaves one of the two in `$INSTDIR` and `ValidateInstallDirCandidate` still
+ * accepts the folder for the next run's recovery. `resources` (with
+ * `version.txt`) goes after the binaries: a half-swapped install then reads
+ * as the old version, so the app offers the update again and the installer's
+ * recovery puts the old version back before installing.
+ */
+export const UPDATE_SWAP_ITEMS = Object.freeze([
+  EXECUTABLE,
+  BACKEND,
+  BRIDGE,
+  WER_HELPER,
+  'resources',
+  UNINSTALLER_EXE
+])
+
+/**
+ * How a silent update run ends (its exit code). 2 is NSIS's own "aborted by
+ * script" (a refused folder, another setup running).
+ */
+export const UPDATE_EXIT_CODES = Object.freeze({
+  installed: 0,
+  /** Writing the new files failed; the installed version was never touched. */
+  stagingFailed: 3,
+  /** A swap step failed and every item was put back: the installed version runs. */
+  restored: 4,
+  /** Putting an item back failed too: the next run of the installer retries the restore first. */
+  restoreIncomplete: 5
+})
+
+/**
+ * Top-level entries of a staging folder the update swap would not carry: the
+ * swap moves only `UPDATE_SWAP_ITEMS`, so anything else staged would be
+ * dropped with the work folder. The packager refuses such a folder.
+ */
+export function unswappedStagedEntries(entries) {
+  const known = new Set(UPDATE_SWAP_ITEMS.map((name) => name.toLowerCase()))
+  return entries.filter((name) => !known.has(name.toLowerCase())).sort()
+}
 
 /** Protected roots that `.onVerifyInstDir` and registry lookup always refuse. */
 export const PROTECTED_INSTALL_ROOTS = [
@@ -307,6 +362,108 @@ export function formatLatestYml({ version, filename, sha512, size, releaseDate }
     `releaseDate: '${releaseDate}'`,
     ''
   ].join('\n')
+}
+
+const UPDATE_WORK = `$INSTDIR\\${UPDATE_WORK_DIR}`
+const UPDATE_NEW = `${UPDATE_WORK}\\new`
+const UPDATE_PREVIOUS = `${UPDATE_WORK}\\previous`
+const UPDATE_DISCARD = `${UPDATE_WORK}\\discard`
+const UPDATE_DONE = `${UPDATE_WORK}\\done`
+
+/**
+ * The installer's three swap functions (WC-4.3), all renames inside
+ * `$INSTDIR`. Kept to a small set of instructions (`Rename`, `StrCpy`,
+ * `ClearErrors`, `CreateDirectory`, `Goto`, LogicLib `${If}` on `${Errors}`,
+ * `${FileExists}` and a variable) so `gpui-windows-update-swap.test.mjs` can
+ * run the exact text against a model folder, failing every step in turn.
+ *
+ * - `VideorcRecoverInterruptedUpdate`: a `previous\` folder left by a run
+ *   that stopped half-way (power loss) holds the installed version's items;
+ *   put each back, moving whatever stands in its place into `discard\`.
+ * - `VideorcSwapIn`: per item staged in `new\`, move the installed one into
+ *   `previous\`, then the new one into place; stop at the first failure.
+ * - `VideorcRollBack`: undo `VideorcSwapIn` in reverse: each placed item back
+ *   into `new\`, each moved-aside item back into place.
+ *
+ * Each sets `$SwapFailed` or `$RestoreFailed` to "1" on a failed rename.
+ */
+export function renderUpdateSwapFunctions(items = UPDATE_SWAP_ITEMS) {
+  const flag = (index) => `$SwapPlaced${index}`
+  const failed = (variable) => [
+    '    ${If} ${Errors}',
+    `      StrCpy ${variable} "1"`,
+    '    ${EndIf}'
+  ]
+  const reversed = items.map((name, index) => ({ name, index })).reverse()
+  return [
+    ...items.map((_, index) => `Var SwapPlaced${index}`),
+    'Var SwapFailed',
+    'Var RestoreFailed',
+    '',
+    'Function VideorcRecoverInterruptedUpdate',
+    '  StrCpy $RestoreFailed "0"',
+    `  \${If} \${FileExists} "${UPDATE_PREVIOUS}"`,
+    `    CreateDirectory "${UPDATE_DISCARD}"`,
+    ...reversed.flatMap(({ name }) => [
+      `    \${If} \${FileExists} "${UPDATE_PREVIOUS}\\${name}"`,
+      `      \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '        ClearErrors',
+      `        Rename "$INSTDIR\\${name}" "${UPDATE_DISCARD}\\${name}"`,
+      '        ${If} ${Errors}',
+      '          StrCpy $RestoreFailed "1"',
+      '        ${EndIf}',
+      '      ${EndIf}',
+      '      ClearErrors',
+      `      Rename "${UPDATE_PREVIOUS}\\${name}" "$INSTDIR\\${name}"`,
+      '      ${If} ${Errors}',
+      '        StrCpy $RestoreFailed "1"',
+      '      ${EndIf}',
+      '    ${EndIf}'
+    ]),
+    '  ${EndIf}',
+    'FunctionEnd',
+    '',
+    'Function VideorcSwapIn',
+    '  StrCpy $SwapFailed "0"',
+    ...items.map((_, index) => `  StrCpy ${flag(index)} "0"`),
+    ...items.flatMap((name, index) => [
+      `  \${If} \${FileExists} "${UPDATE_NEW}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ClearErrors',
+      `      Rename "$INSTDIR\\${name}" "${UPDATE_PREVIOUS}\\${name}"`,
+      '      ${If} ${Errors}',
+      '        StrCpy $SwapFailed "1"',
+      '        Goto videorc_swap_done',
+      '      ${EndIf}',
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    Rename "${UPDATE_NEW}\\${name}" "$INSTDIR\\${name}"`,
+      '    ${If} ${Errors}',
+      '      StrCpy $SwapFailed "1"',
+      '      Goto videorc_swap_done',
+      '    ${EndIf}',
+      `    StrCpy ${flag(index)} "1"`,
+      '  ${EndIf}'
+    ]),
+    '  videorc_swap_done:',
+    'FunctionEnd',
+    '',
+    'Function VideorcRollBack',
+    '  StrCpy $RestoreFailed "0"',
+    ...reversed.flatMap(({ name, index }) => [
+      `  \${If} ${flag(index)} == "1"`,
+      '    ClearErrors',
+      `    Rename "$INSTDIR\\${name}" "${UPDATE_NEW}\\${name}"`,
+      ...failed('$RestoreFailed'),
+      '  ${EndIf}',
+      `  \${If} \${FileExists} "${UPDATE_PREVIOUS}\\${name}"`,
+      '    ClearErrors',
+      `    Rename "${UPDATE_PREVIOUS}\\${name}" "$INSTDIR\\${name}"`,
+      ...failed('$RestoreFailed'),
+      '  ${EndIf}'
+    ]),
+    'FunctionEnd'
+  ]
 }
 
 /** The UTF-8 byte order mark: without it makensis reads the script as ANSI (`Â©`). */
@@ -604,6 +761,29 @@ export function renderNsisScript({
     ...(generate
       ? []
       : [
+          ...renderUpdateSwapFunctions(),
+          '',
+          '; An update that cannot finish keeps the installed version: when the',
+          '; streamer clicked Restart & install, that version opens again, and the',
+          '; exit code says what happened (UPDATE_EXIT_CODES).',
+          '!macro VideorcKeepInstalledVersion CODE MESSAGE',
+          '  ${If} ${Silent}',
+          '    ${If} $LaunchAfterInstall == "1"',
+          '      ${If} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"',
+          '        ${If} $IsUpdatedRun == "1"',
+          '          Exec \'"$INSTDIR\\${APP_EXECUTABLE}" --relaunched\'',
+          '        ${Else}',
+          '          Exec \'"$INSTDIR\\${APP_EXECUTABLE}"\'',
+          '        ${EndIf}',
+          '      ${EndIf}',
+          '    ${EndIf}',
+          '  ${Else}',
+          '    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"',
+          '  ${EndIf}',
+          '  SetErrorLevel ${CODE}',
+          '  Abort',
+          '!macroend',
+          '',
           'Function .onInit',
           '  SetShellVarContext current',
           '  StrCpy $LaunchAfterInstall "0"',
@@ -693,31 +873,62 @@ export function renderNsisScript({
           '',
           '  !insertmacro StopInstalledProcesses',
           '',
-          '  ; Copy new GPUI files FIRST and abort on any error before deleting legacy',
-          '  ; Electron leftovers or touching the Uninstall registry.',
+          '  ; WC-4.3, the way back. A run that stopped half-way left the installed',
+          '  ; version in previous\\: put it back before anything else.',
+          '  Call VideorcRecoverInterruptedUpdate',
+          '  ${If} $RestoreFailed == "1"',
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "An earlier ${'${APP_NAME}'} update could not be undone in $INSTDIR. Close running programs and run setup again."`,
+          '  ${EndIf}',
+          '',
+          '  ; Stage: write the new files beside the installed version, never over it,',
+          '  ; and abort on any error before one installed file is moved.',
+          `  RMDir /r "${UPDATE_WORK}"`,
+          `  \${If} \${FileExists} "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Could not clear ${UPDATE_WORK}. Close running programs and try again."`,
+          '  ${EndIf}',
           '  ClearErrors',
           '  SetOverwrite on',
-          '  SetOutPath "$INSTDIR"',
+          `  SetOutPath "${UPDATE_NEW}"`,
           '  File /r "${STAGING_DIR}\\*.*"',
-          '  ${If} ${Errors}',
-          '    ${IfNot} ${Silent}',
-          '      MessageBox MB_OK|MB_ICONSTOP "Failed to copy ${APP_NAME} files into $INSTDIR. Close running programs or check disk space and try again."',
-          '    ${EndIf}',
-          '    Abort',
-          '  ${EndIf}',
-          '',
-          '  ClearErrors',
           prebuilt
-            ? '  File "/oname=$INSTDIR\\${UNINSTALLER_EXE}" "${SIGNED_UNINSTALLER}"'
-            : '  WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"',
+            ? `  File "/oname=${UPDATE_NEW}\\\${UNINSTALLER_EXE}" "\${SIGNED_UNINSTALLER}"`
+            : `  WriteUninstaller "${UPDATE_NEW}\\\${UNINSTALLER_EXE}"`,
+          '  ; Leave new\\ before it can be removed (SetOutPath is the working folder).',
+          '  SetOutPath "$INSTDIR"',
           '  ${If} ${Errors}',
-          '    ${IfNot} ${Silent}',
-          '      MessageBox MB_OK|MB_ICONSTOP "Failed to write ${APP_NAME} uninstaller."',
-          '    ${EndIf}',
-          '    Abort',
+          `    RMDir /r "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Failed to copy ${'${APP_NAME}'} files. Check disk space and try again. Your installed version was kept."`,
           '  ${EndIf}',
           '',
-          '  ; Only after every new file and the uninstaller succeeded: remove stale',
+          '  ; Swap: rename each new item into place, the installed one into previous\\.',
+          '  ; A failed rename puts every item back.',
+          '  ClearErrors',
+          `  CreateDirectory "${UPDATE_PREVIOUS}"`,
+          '  ${If} ${Errors}',
+          `    RMDir /r "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Failed to prepare the ${'${APP_NAME}'} update in $INSTDIR. Your installed version was kept."`,
+          '  ${EndIf}',
+          '  Call VideorcSwapIn',
+          '  ${If} $SwapFailed == "1"',
+          '    Call VideorcRollBack',
+          '    ${If} $RestoreFailed == "1"',
+          '      ; previous\\ stays: the next run puts the rest back first.',
+          `      !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR, and not every file could be put back. Close running programs and run setup again."`,
+          '    ${EndIf}',
+          `    RMDir /r "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR. Close running programs and try again. Your installed version was kept."`,
+          '  ${EndIf}',
+          '',
+          '  ; Swapped. previous\\ goes first (a rename, so a cut here never reads as a',
+          '  ; half-done swap), then the whole work folder; what is left goes next run.',
+          '  ClearErrors',
+          `  Rename "${UPDATE_PREVIOUS}" "${UPDATE_DONE}"`,
+          '  ${If} ${Errors}',
+          `    RMDir /r "${UPDATE_PREVIOUS}"`,
+          '  ${EndIf}',
+          `  RMDir /r "${UPDATE_WORK}"`,
+          '',
+          '  ; Only after every new file and the uninstaller are in place: remove stale',
           '  ; Electron-only payloads. Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc.',
           ...cleanLegacyDirLines,
           ...cleanLegacyFileLines,
@@ -804,6 +1015,8 @@ export function renderNsisScript({
           '  ; of its files may still hold some: clear them, or the folder stays behind.',
           ...cleanLegacyDirLines,
           ...cleanLegacyFileLines,
+          "  ; An update's work folder (WC-4.3), when one was left behind.",
+          `  RMDir /r "${UPDATE_WORK}"`,
           '  RMDir "$INSTDIR"',
           '',
           '  ; Remove shortcuts and per-user registry registrations.',

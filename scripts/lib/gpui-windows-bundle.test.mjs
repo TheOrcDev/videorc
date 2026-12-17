@@ -34,7 +34,11 @@ import {
   formatLatestYml,
   isWindowsPe,
   isWindowsVersion,
+  UPDATE_EXIT_CODES,
+  UPDATE_SWAP_ITEMS,
+  UPDATE_WORK_DIR,
   renderNsisScript,
+  unswappedStagedEntries,
   windowsInstallerFilename,
   windowsViProductVersion
 } from './gpui-windows-bundle.mjs'
@@ -247,7 +251,7 @@ test('NSIS validates install dir in .onVerifyInstDir, .onInit registry lookup, i
   )
 })
 
-test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers and writes registry only on success', () => {
+test('WC-4.3: NSIS stages beside the installed version, swaps by rename, and cleans or writes registry only after the swap', () => {
   const nsi = renderNsisScript({
     version: '0.38.0',
     stagingDir: 'C:\\build\\win-unpacked',
@@ -256,41 +260,123 @@ test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers a
     year: 2026
   })
 
-  const installSection = nsi.slice(nsi.indexOf('Section "Install"'), nsi.indexOf('SectionEnd'))
-  const fileCopyIndex = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
-  const firstIfErrorsIndex = installSection.indexOf('${If} ${Errors}', fileCopyIndex)
-  const writeUninstallerIndex = installSection.indexOf(
-    'WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"'
+  const sectionStart = nsi.indexOf('Section "Install"')
+  const installSection = nsi.slice(sectionStart, nsi.indexOf('SectionEnd', sectionStart))
+  const at = (needle, from = 0) => {
+    const index = installSection.indexOf(needle, from)
+    assert.ok(index >= 0, `missing ${needle}`)
+    return index
+  }
+  const stop = at('!insertmacro StopInstalledProcesses')
+  const recover = at('Call VideorcRecoverInterruptedUpdate', stop)
+  const clearWork = at(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`, recover)
+  const stageOut = at(`SetOutPath "$INSTDIR\\${UPDATE_WORK_DIR}\\new"`, clearWork)
+  const fileCopy = at('File /r "${STAGING_DIR}\\*.*"', stageOut)
+  const uninstaller = at(
+    `WriteUninstaller "$INSTDIR\\${UPDATE_WORK_DIR}\\new\\\${UNINSTALLER_EXE}"`,
+    fileCopy
   )
-  const secondIfErrorsIndex = installSection.indexOf('${If} ${Errors}', writeUninstallerIndex)
-  const firstLegacyDeleteIndex = installSection.indexOf(
-    `RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`
+  const leaveStage = at('SetOutPath "$INSTDIR"', uninstaller)
+  const stagingCheck = at('${If} ${Errors}', leaveStage)
+  const stagingExit = at(
+    `VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} `,
+    stagingCheck
   )
-  const registryWriteIndex = installSection.indexOf(
-    'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"'
+  const swap = at('Call VideorcSwapIn', stagingExit)
+  const rollBack = at('Call VideorcRollBack', swap)
+  const restored = at(`VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} `, rollBack)
+  const done = at(
+    `Rename "$INSTDIR\\${UPDATE_WORK_DIR}\\previous" "$INSTDIR\\${UPDATE_WORK_DIR}\\done"`,
+    restored
   )
+  const firstLegacyDelete = at(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`, done)
+  const registryWrite = at('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"', done)
 
-  assert.ok(fileCopyIndex > 0)
-  assert.ok(firstIfErrorsIndex > fileCopyIndex, 'must check IfErrors right after File /r')
-  assert.ok(writeUninstallerIndex > firstIfErrorsIndex)
-  assert.ok(
-    secondIfErrorsIndex > writeUninstallerIndex,
-    'must check IfErrors after WriteUninstaller'
+  assert.ok(stop < recover && recover < clearWork && clearWork < stageOut)
+  assert.ok(stagingCheck < swap, 'a staging error aborts before one installed item is moved')
+  assert.ok(firstLegacyDelete > done, 'Electron leftovers go only after the swap')
+  assert.ok(registryWrite > firstLegacyDelete, 'the Uninstall registry is written last')
+  // Nothing is ever written straight into the installed folder.
+  assert.equal(installSection.includes('SetOutPath "$INSTDIR"\n  File /r'), false)
+  assert.equal(
+    (installSection.match(/File \/r/g) ?? []).length,
+    1,
+    'one payload extraction, into new\\'
   )
-  assert.ok(
-    firstLegacyDeleteIndex > secondIfErrorsIndex,
-    'must delete Electron leftovers ONLY after File /r and WriteUninstaller succeed'
-  )
-  assert.ok(
-    registryWriteIndex > firstLegacyDeleteIndex,
-    'must write Uninstall registry ONLY after copy and cleanup succeed'
-  )
+  assert.equal(installSection.includes('WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"'), false)
   for (const dir of LEGACY_ELECTRON_DIRS) {
     assert.ok(installSection.includes(`RMDir /r "$INSTDIR\\${dir}"`), dir)
   }
   for (const file of LEGACY_ELECTRON_FILES) {
     assert.ok(installSection.includes(`Delete "$INSTDIR\\${file}"`), file)
   }
+  // The uninstaller removes a work folder left behind.
+  const uninstall = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+  assert.ok(
+    uninstall.indexOf(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`) <
+      uninstall.indexOf('RMDir "$INSTDIR"')
+  )
+  assert.ok(uninstall.includes(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`))
+})
+
+test('WC-4.3: a failed update reopens the installed version on Restart & install and exits with its own code', () => {
+  const nsi = renderNsisScript({
+    version: '0.38.0',
+    stagingDir: 'C:\\build\\win-unpacked',
+    outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+    iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+    year: 2026
+  })
+  const macro = nsi.slice(
+    nsi.indexOf('!macro VideorcKeepInstalledVersion'),
+    nsi.indexOf('!macroend', nsi.indexOf('!macro VideorcKeepInstalledVersion'))
+  )
+  assert.ok(macro.includes('${If} $LaunchAfterInstall == "1"'))
+  assert.ok(macro.includes(`Exec '"$INSTDIR\\\${APP_EXECUTABLE}" --relaunched'`))
+  assert.ok(macro.indexOf('SetErrorLevel ${CODE}') < macro.indexOf('Abort'))
+  assert.deepEqual(UPDATE_EXIT_CODES, {
+    installed: 0,
+    stagingFailed: 3,
+    restored: 4,
+    restoreIncomplete: 5
+  })
+  // The generator compiles no install section, so none of the swap code.
+  const generator = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  assert.equal(generator.includes('VideorcSwapIn'), false)
+  assert.equal(generator.includes('VideorcKeepInstalledVersion'), false)
+})
+
+test('WC-4.3: the swap carries every top-level item a package stages, and the packager refuses others', () => {
+  assert.deepEqual(UPDATE_SWAP_ITEMS, [
+    EXECUTABLE,
+    BACKEND,
+    BRIDGE,
+    WER_HELPER,
+    'resources',
+    UNINSTALLER_EXE
+  ])
+  assert.deepEqual(
+    unswappedStagedEntries([EXECUTABLE, BACKEND, 'resources', BRIDGE, WER_HELPER]),
+    []
+  )
+  assert.deepEqual(unswappedStagedEntries(['Videorc.EXE', 'Resources']), [])
+  assert.deepEqual(unswappedStagedEntries([EXECUTABLE, 'new-helper.dll', 'locales']), [
+    'locales',
+    'new-helper.dll'
+  ])
+  // Every staged copy lands under one of the swapped items.
+  const binaries = path.resolve('/build')
+  for (const copy of bundleCopies({
+    root: '/repo',
+    binaries,
+    bridge: path.join(binaries, BRIDGE),
+    werHelper: path.join(binaries, WER_HELPER),
+    ffmpeg: '/repo/vendor/ffmpeg/windows-x64'
+  })) {
+    assert.deepEqual(unswappedStagedEntries([copy.to.split('/')[0]]), [], copy.to)
+  }
+  const packager = fs.readFileSync(path.join(root, 'scripts/package-gpui-windows.mjs'), 'utf8')
+  assert.ok(packager.includes('unswappedStagedEntries(fs.readdirSync(partial))'))
 })
 
 test('NSIS script rejects unsafe control characters and escapes dollar signs in paths', () => {
@@ -543,12 +629,14 @@ test('W199: the prebuilt installer carries the signed uninstaller and compiles n
   )
   const fileCopy = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
   const uninstaller = installSection.indexOf(
-    'File "/oname=$INSTDIR\\${UNINSTALLER_EXE}" "${SIGNED_UNINSTALLER}"'
+    `File "/oname=$INSTDIR\\${UPDATE_WORK_DIR}\\new\\\${UNINSTALLER_EXE}" "\${SIGNED_UNINSTALLER}"`
   )
   const errors = installSection.indexOf('${If} ${Errors}', uninstaller)
+  const swap = installSection.indexOf('Call VideorcSwapIn', errors)
   const legacy = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
-  assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is copied after the app files')
-  assert.ok(errors > uninstaller && legacy > errors, 'and checked before anything is deleted')
+  assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is staged after the app files')
+  assert.ok(errors > uninstaller && swap > errors, 'and checked before anything is swapped')
+  assert.ok(legacy > swap, 'and nothing is deleted before the swap')
 })
 
 test('L10: install makes a desktop shortcut (an update keeps a deleted one deleted) and stamps the AUMID on it', () => {
