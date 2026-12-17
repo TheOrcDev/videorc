@@ -919,17 +919,20 @@ On #3155 (one draft PR, plan order):
   `switch_orientation` are thin spawns of `Studio::move_scene` and
   `Studio::switch_orientation`, already in app-core. `create_scene` (from
   the look on stream, or a copy), `edit_scene` (name, position,
-  followApp), `delete_scene` (asks; the core's D16 words), `set_layout`
-  (preset, orientation). Not yet: `move_on_scene` crop and order, screen
-  framing, the transition, the vertical stream's layout, save audio with
-  scene.
-- **M3**: `import_asset`, `edit_asset`, `delete_asset` (asks),
-  `edit_marker` (delete asks). HTML banners stay the streamer's (refused
-  with `needs-streamer`). Not yet: background rename and style, the chat
-  box item.
+  followApp, saveAudio), `delete_scene` (asks; the core's D16 words),
+  `set_layout` (preset, orientation, screenFraming, animateChanges, the
+  vertical stream's layout and framing), `move_on_scene` crop (the box
+  stays) and banner order. Not done: `list_scenes`' new options.
+- **M3**: `import_asset` (banner, takeover, sound), `edit_asset`,
+  `delete_asset` (asks), `edit_marker` (delete asks), the chat box via
+  `set_scene_item {item: chat, shown}`. HTML banners and background
+  pictures stay the streamer's (`needs-streamer`): a picture goes into one
+  of the Images page's slots in the GPUI registry. Not done: background
+  rename and style (agents have no list of background pictures yet).
 - **M4**: `manage_clean_cut`, `duplicate_recording`, `reduce_noise`,
-  `read_recording_chat`. Not yet: `import_recording` (needs the recordings
-  folder the GPUI app owns) and `repair_recording`.
+  `read_recording_chat`, `import_recording` (into the chosen recordings
+  folder, read from `videorc.recordingsFolder`, never written),
+  `repair_recording` (check, repair, restore).
 - **M7** (started): `manage_chat_commands` (delete always asks, save under
   the switch), `set_alerts` (each watchdog check, the muted-mic wait,
   notifications and pushes; "AI reads chat" stays the streamer's). Not

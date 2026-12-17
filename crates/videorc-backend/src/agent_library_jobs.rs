@@ -24,6 +24,8 @@ pub mod copy {
         "Noise reduction is working on that recording. Wait until it's done.";
     pub const FAILED: &str = "Videorc couldn't do that to the recording.";
     pub const HISTORY_FAILED: &str = "Videorc couldn't read that recording's chat.";
+    pub const RELATIVE: &str = "Give the file's full path on this computer.";
+    pub const NO_FILE: &str = "There's no file at that path.";
 }
 
 /// `read_recording_chat`: at most this many messages per page.
@@ -246,6 +248,149 @@ pub async fn read_recording_chat(
         ),
         Some(out),
     )
+}
+
+/// The recordings folder the streamer chose (`videorc.recordingsFolder`,
+/// the GPUI app's key: read, never written here, D4), or "" for the
+/// default folder.
+fn chosen_recordings_folder(state: &AppState) -> String {
+    let Ok(snapshot) = state.database.ui_settings_snapshot() else {
+        return String::new();
+    };
+    let Some(stored) = snapshot.entries.get("videorc.recordingsFolder") else {
+        return String::new();
+    };
+    let text = match stored {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+        other => Some(other.clone()),
+    };
+    text.and_then(|folder| {
+        folder
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+    .filter(|path| std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_dir())
+    .unwrap_or_default()
+}
+
+/// `import_recording`: a video file on this computer into the Library, in
+/// the recordings folder, like the Library's Import (D11: a full path).
+pub async fn import_recording(
+    state: &AppState,
+    _agent: &AgentIdentity,
+    args: Value,
+) -> ToolOutcome {
+    let source = args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let path = std::path::Path::new(source);
+    if !path.is_absolute() {
+        return ToolOutcome::refused_with(codes::INVALID, copy::RELATIVE);
+    }
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return ToolOutcome::refused_with(codes::NOT_FOUND, copy::NO_FILE);
+    }
+    let folder = chosen_recordings_folder(state);
+    let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+    match crate::session_ops::import_recording(state, source, &folder, &ffmpeg).await {
+        Ok(id) => {
+            if let Some(title) = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                let _ = crate::agent_library::rename_recording(
+                    state,
+                    _agent,
+                    json!({ "recordingId": id, "title": title }),
+                )
+                .await;
+            }
+            ToolOutcome::ok(
+                "Imported the file into the Library.",
+                Some(json!({ "recordingId": id })),
+            )
+        }
+        Err(error) => ToolOutcome::refused(format!("Videorc couldn't import that file: {error}")),
+    }
+}
+
+/// `repair_recording`: check a take's file, repair it (a backup is kept),
+/// or put the original back, like the Library's Check and repair.
+pub async fn repair_recording(
+    state: &AppState,
+    _agent: &AgentIdentity,
+    args: Value,
+) -> ToolOutcome {
+    let Some(id) = recording_id(&args) else {
+        return ToolOutcome::refused_with(codes::INVALID, copy::RECORDING_MISSING);
+    };
+    let session = json!({ "sessionId": id });
+    let role = crate::backend_authority::BackendRole::Renderer;
+    match args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("check")
+    {
+        "repair" => {
+            if let Some(sentence) = mutation_blocked(state, id) {
+                return ToolOutcome::refused_with(codes::BUSY, sentence);
+            }
+            let Ok(params) = crate::resolve_repair_file_params(state, session, role) else {
+                return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FAILED);
+            };
+            match crate::repair_service::repair_file(state.clone(), params).await {
+                Ok(_) => ToolOutcome::ok(
+                    "Repairing the file. The original is kept until you restore or delete it.",
+                    Some(json!({ "recordingId": id, "action": "repair" })),
+                ),
+                Err(sentence) => ToolOutcome::refused(sentence),
+            }
+        }
+        "restore" => {
+            let Ok(params) = crate::resolve_repair_restore_params(state, session, role) else {
+                return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FAILED);
+            };
+            match crate::repair_service::restore_file(state.clone(), params).await {
+                Ok(restored) => ToolOutcome::ok(
+                    if restored {
+                        "The original file is back."
+                    } else {
+                        "There was no original to put back."
+                    },
+                    Some(json!({ "recordingId": id, "action": "restore", "restored": restored })),
+                ),
+                Err(sentence) => ToolOutcome::refused(sentence),
+            }
+        }
+        _ => {
+            let Ok(params) = crate::resolve_repair_file_params(state, session, role) else {
+                return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FAILED);
+            };
+            match crate::repair_service::assess_file(state.clone(), params).await {
+                Ok(assessment) => ToolOutcome::ok(
+                    if assessment.reasons.is_empty() {
+                        "The file looks fine.".to_string()
+                    } else {
+                        assessment.reasons.join(" ")
+                    },
+                    Some(json!({
+                        "recordingId": id,
+                        "action": "check",
+                        "verdict": assessment.verdict,
+                        "reasons": assessment.reasons,
+                        "repairable": assessment.repairable,
+                        "hasBackup": assessment.has_backup,
+                    })),
+                ),
+                Err(sentence) => ToolOutcome::refused(sentence),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

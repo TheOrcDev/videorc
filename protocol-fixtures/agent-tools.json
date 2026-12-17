@@ -5285,6 +5285,127 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": null
+    },
+    {
+      "name": "import_recording",
+      "title": "Import a video into the Library",
+      "description": "Imports a video file on this computer (its full path) into the Library, in the streamer's recordings folder, like the Library's Import. An optional title renames it. Find it afterwards with list_recordings.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "additionalProperties": false,
+        "required": ["path"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "recordingId": {
+            "type": "string"
+          }
+        },
+        "required": ["recordingId"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
+    },
+    {
+      "name": "repair_recording",
+      "title": "Check or repair a recording",
+      "description": "Checks a recording's file (what's wrong, whether it can be repaired), repairs it (the original is kept as a backup), or puts the original back, like the Library's Check and repair. Repair is refused while Clean cut or Noise reduction works on it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "recordingId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The recording, from list_recordings."
+          },
+          "action": {
+            "enum": ["check", "repair", "restore"],
+            "description": "Default check."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["recordingId"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "recordingId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "repairable": {
+            "type": "boolean"
+          },
+          "hasBackup": {
+            "type": "boolean"
+          },
+          "restored": {
+            "type": "boolean"
+          }
+        },
+        "required": ["recordingId", "action"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "library",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
     }
   ]
 }
