@@ -693,6 +693,9 @@ async fn run(
             bootstrap.port,
             started_at.elapsed().as_secs_f64()
         ));
+        // B10 review: stable uptime counts from here, never from the spawn,
+        // so a start that keeps failing uses up the restart budget.
+        policy.ready(Instant::now());
 
         if *stop_rx.borrow() {
             return stop_generation(process, generation, &config, &ledger, &logger, &set, true)

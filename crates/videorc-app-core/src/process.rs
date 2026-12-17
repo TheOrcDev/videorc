@@ -26,7 +26,7 @@
 //! Moved here from `videorc-dev-client` in plan 220 S2.1a; the supervisor
 //! ([`crate::supervisor`]) drives one of these per backend generation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -526,6 +526,9 @@ pub struct ReadyDeadline {
     stall: Duration,
     ceiling: Duration,
     last_progress: Duration,
+    /// Any sign of progress came: only then may the ceiling's words say the
+    /// start was still making progress.
+    progressed: bool,
 }
 
 impl ReadyDeadline {
@@ -534,12 +537,14 @@ impl ReadyDeadline {
             stall,
             ceiling: ceiling.max(stall),
             last_progress: Duration::ZERO,
+            progressed: false,
         }
     }
 
     /// The backend showed progress `since_spawn` after the spawn.
     pub fn progress(&mut self, since_spawn: Duration) {
         self.last_progress = self.last_progress.max(since_spawn);
+        self.progressed = true;
     }
 
     /// When (after the spawn) the start is given up on, and why.
@@ -575,8 +580,12 @@ impl ReadyDeadline {
                 self.stall.as_secs(),
                 since_spawn.as_secs_f64()
             ),
-            ReadyExpiry::Ceiling => format!(
+            ReadyExpiry::Ceiling if self.progressed => format!(
                 "the backend did not print READY within the {} s startup ceiling, though it was still making progress ({step})",
+                self.ceiling.as_secs()
+            ),
+            ReadyExpiry::Ceiling => format!(
+                "the backend did not print READY within the {} s startup ceiling and showed no startup progress ({step})",
                 self.ceiling.as_secs()
             ),
         }
@@ -764,6 +773,10 @@ impl Startup {
     ) -> Result<BackendBootstrap> {
         let mut deadline = ReadyDeadline::new(launch.ready_timeout, launch.ready_ceiling);
         let mut last_step: Option<String> = None;
+        // B10 review: only a step not seen before is progress, as only the
+        // first OWNERSHIP line is; a start stuck printing one step again
+        // and again is hung at the stall limit, not alive until the ceiling.
+        let mut steps_seen: HashSet<String> = HashSet::new();
         let bootstrap = loop {
             let since_spawn = spawned_at.elapsed();
             if let Some(why) = deadline.expired(since_spawn) {
@@ -832,7 +845,9 @@ impl Startup {
                 continue;
             }
             if let Some(json) = trimmed.strip_prefix(BOOT_PREFIX) {
-                if let Some((name, took)) = parse_boot_step(json) {
+                if let Some((name, took)) = parse_boot_step(json)
+                    && steps_seen.insert(name.clone())
+                {
                     let since_spawn = spawned_at.elapsed();
                     deadline.progress(since_spawn);
                     if let Some(on_step) = on_step {
@@ -1816,6 +1831,14 @@ mod tests {
         // A ceiling shorter than the stall limit is the stall limit.
         let short = ReadyDeadline::new(secs(20), secs(5));
         assert_eq!(short.ends_at(), (secs(20), ReadyExpiry::Ceiling));
+        // B10 review: with no progress seen, the ceiling never claims any.
+        let words = short.describe(ReadyExpiry::Ceiling, None, secs(20));
+        assert!(
+            words
+                .contains("20 s startup ceiling and showed no startup progress (no step reported)"),
+            "{words}"
+        );
+        assert!(!words.contains("still making progress"), "{words}");
         assert!(
             ReadyDeadline::new(secs(90), secs(300))
                 .describe(ReadyExpiry::Stalled, None, secs(90))

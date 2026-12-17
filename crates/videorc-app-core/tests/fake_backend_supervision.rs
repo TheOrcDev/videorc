@@ -42,9 +42,14 @@ case "$1" in
     printf 'BOOT {"step":"database","ms":5}\n'
     while :; do sleep 0.1; done
     ;;
-  # B10: keeps reporting steps and never says READY.
+  # B10: keeps reporting new steps and never says READY.
   progress-forever)
-    while :; do sleep 0.2; printf 'BOOT {"step":"forever","ms":200}\n'; done
+    n=0
+    while :; do sleep 0.2; n=$((n + 1)); printf 'BOOT {"step":"step %s","ms":200}\n' "$n"; done
+    ;;
+  # B10 review: stuck printing the same step again and again.
+  repeat-step)
+    while :; do sleep 0.2; printf 'BOOT {"step":"database","ms":200}\n'; done
     ;;
 esac
 # The pid its token-free proofs answer for (S4.M1 follow-up).
@@ -468,12 +473,70 @@ async fn a_start_that_progresses_forever_is_ended_at_the_ceiling() {
     );
     let text = error.to_string();
     assert!(
-        text.contains("within the 3 s startup ceiling, though it was still making progress (last step: forever)"),
+        text.contains(
+            "within the 3 s startup ceiling, though it was still making progress (last step: step "
+        ),
         "{text}"
     );
     assert_eq!(error.reaped_pids.len(), 2, "{error:?}");
     assert!(error.stray_pids.is_empty(), "{error:?}");
     assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_repeating_one_step_is_ended_at_the_stall_limit() {
+    // B10 review: the same step again is no progress, so a start stuck
+    // printing it dies at the stall limit, long before the ceiling.
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "repeat-step", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a start repeating one step must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= STALL && took < Duration::from_secs(8),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("no startup progress for 1 s (last step: database"),
+        "{text}"
+    );
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_failed_starts_exhaust_the_restart_budget() {
+    // B10 review: a backend that never says READY is restarted down the
+    // ladder and then given up on, never restarted forever. (The 60 s
+    // stable uptime that used to reset it is proved against a fake clock in
+    // `restart.rs`; here the supervisor wires READY into the policy.)
+    let fake = Fake::new().await;
+    let supervisor =
+        Supervisor::start(fake.config(fake.launch("wrapper.sh", "step-then-hang", STALL)));
+    // Six starts of about 1 s each and 15.5 s of backoff.
+    let failed = wait_for_state(&supervisor, Duration::from_secs(60), "the give-up", |s| {
+        matches!(s, BackendState::Failed { .. })
+    })
+    .await;
+    let BackendState::Failed { generation, reason } = failed else {
+        unreachable!()
+    };
+    assert_eq!(generation, 6);
+    assert_eq!(reason, videorc_app_core::supervisor::GAVE_UP_REASON);
+    let crashes = read_crash_log(&fake.paths().backend_crash_log_file());
+    // The log keeps the newest five (`CRASH_LOG_LIMIT`); the newest is the
+    // sixth failed start, the one that spent the budget.
+    assert_eq!(crashes.len(), 5, "{crashes:?}");
+    assert_eq!(crashes[0].generation, 6, "{crashes:?}");
+    assert_eq!(crashes[0].attempt, Some(6), "{crashes:?}");
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+    let left = fake.ledger_pids();
+    assert!(all_gone(&left), "{left:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
