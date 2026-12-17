@@ -610,11 +610,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $packageRoot = (Resolve-Path 'target/gpui-package/windows').Path
           $stageRoot = Join-Path $packageRoot 'win-unpacked'
-          foreach ($name in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'videorc_wer_helper.dll')) {
+          # Gaps B6: FFmpeg is part of the payload (no recording without it).
+          foreach ($name in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'videorc_wer_helper.dll', 'resources/ffmpeg/bin/ffmpeg.exe', 'resources/ffmpeg/bin/ffprobe.exe', 'resources/ffmpeg/bin/ffmpeg-capture.exe')) {
             if (-not (Test-Path -LiteralPath (Join-Path $stageRoot $name))) { throw "Staging is missing $name." }
           }
           $staged = (Get-Content -Raw -LiteralPath (Join-Path $stageRoot 'resources/version.txt')).Trim()
           if ($staged -ne $env:VERSION) { throw "Staged version $staged, expected $env:VERSION." }
+          # The whole package check (required files, FFmpeg, version, PE
+          # imports); unsigned by design until the signing job.
+          node scripts/check-gpui-packaged-app.mjs --windows --app $stageRoot --version $env:VERSION --allow-unsigned
+          if ($LASTEXITCODE -ne 0) { throw 'The unsigned GPUI staging failed check:gpui-packaged-app.' }
           $files = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force | Sort-Object FullName | ForEach-Object {
             $relative = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
             if ($_.Extension -in @('.exe', '.dll')) {
@@ -1090,6 +1095,20 @@ jobs:
           if ($cleanupFailures.Count -gt 0) {
             throw "Azure CLI cleanup failed: $($cleanupFailures -join '; ')."
           }
+      - name: Check the signed GPUI staging folder (every PE signed, FFmpeg, version)
+        # Gaps B6: the installer was built from this folder. Every PE in it
+        # (found by content, so a .dll or a renamed binary counts) must be
+        # Authenticode Valid, timestamped and by the expected publisher, the
+        # bundled FFmpeg must be there, and the version must be this one.
+        # Fails the run before anything is uploaded.
+        shell: pwsh
+        env:
+          VIDEORC_WINDOWS_PUBLISHER_NAME: ${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = Join-Path $env:GPUI_PACKAGE_ROOT 'win-unpacked'
+          node scripts/check-gpui-packaged-app.mjs --windows --app $stageRoot --version $env:VERSION --publisher $env:VIDEORC_WINDOWS_PUBLISHER_NAME
+          if ($LASTEXITCODE -ne 0) { throw 'The signed GPUI staging failed check:gpui-packaged-app.' }
       - name: Check the signed installer the way the GPUI updater will
         # videorc-updater's verify_installer_signature_and_version runs this
         # exact script (SIGNATURE_CHECK_SCRIPT) in Windows PowerShell 5.1 with

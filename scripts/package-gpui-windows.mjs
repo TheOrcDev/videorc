@@ -229,6 +229,12 @@ function main() {
     if (taken.length === 0 && copy.required) {
       throw new Error(`nothing to copy from ${copy.from} (for ${copy.to})`)
     }
+    const absent = (copy.requiredFiles ?? []).filter((file) => !taken.includes(file))
+    if (absent.length > 0) {
+      throw new Error(
+        `missing ${absent.map((file) => `${copy.to}/${file}`).join(', ')} (from ${copy.from})`
+      )
+    }
     for (const relative of taken) {
       copyFile(
         path.join(copy.from, ...relative.split('/')),

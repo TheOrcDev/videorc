@@ -126,10 +126,12 @@ glow = "0.16"
 windows = { version = "0.62.2", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Wdk_System_SystemServices", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
 # The talk show's room on Windows, behind the `windows-room` feature (off by
-# default, so the shipped Windows backend does not change). libwebrtc's MSVC
-# build is /MT, so a build with the feature must use the static CRT for the
-# whole binary: `RUSTFLAGS="-C target-feature=+crt-static"` (S0.8, issue
-# #2464). Without it the link stops with LNK2038 (`MT_StaticRelease` vs
+# default; the GPUI Windows release backend turns it on through
+# `pnpm package:backend:gpui:windows`, gaps B4). libwebrtc's MSVC build is
+# /MT, so the whole binary must use the static CRT (S0.8, issue #2464):
+# `.cargo/config.toml` sets `-C target-feature=+crt-static` for every
+# x86_64-pc-windows-msvc build (W199). Do not set RUSTFLAGS: it replaces the
+# config's flags, and the link stops with LNK2038 (`MT_StaticRelease` vs
 # `MD_DynamicRelease`).
 livekit = { version = "=0.12.0", default-features = false, features = ["tokio", "rustls-tls-native-roots"], optional = true }
 # Registered at startup so WER dumps crashes the in-process filter never sees.
@@ -145,7 +147,8 @@ buddy-pack-example = []
 # (`cargo check --features live-background-gl-check`). Linux always builds it.
 live-background-gl-check = ["dep:khronos-egl", "dep:glow"]
 # The talk show's room from the Windows backend (plan 260 S1.8, D9). Needs
-# `-C target-feature=+crt-static` (see the livekit dependency above).
+# the static CRT, which `.cargo/config.toml` gives every Windows build (see
+# the livekit dependency above).
 windows-room = ["dep:livekit"]
 
 # Plan 209 S4: the stdio bridge agent apps run. Named with a hyphen so the

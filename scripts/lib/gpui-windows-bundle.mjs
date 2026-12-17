@@ -182,9 +182,25 @@ export function isWindowsPe(file) {
 }
 
 /**
+ * The FFmpeg files every GPUI Windows package must carry, relative to the
+ * bundled FFmpeg folder (`resources/ffmpeg` in the install): the encoder and
+ * prober the backend runs (ffmpeg.rs resolves ffprobe beside ffmpeg), the
+ * DirectShow capture worker, and the license the GPL build ships under.
+ */
+export const FFMPEG_DIR = 'resources/ffmpeg'
+export const FFMPEG_REQUIRED_FILES = Object.freeze([
+  'bin/ffmpeg.exe',
+  'bin/ffprobe.exe',
+  'bin/ffmpeg-capture.exe',
+  'LICENSE.txt'
+])
+
+/**
  * What goes into the Windows staging directory, as copies from the checkout
  * and the binaries folder. Each entry: `from` (absolute), `to` (relative to
- * the install root), `files` (glob patterns under `from`, for a folder), `required`.
+ * the install root), `files` (glob patterns under `from`, for a folder),
+ * `required`, and for a folder `requiredFiles` (each must be among the files
+ * copied, not just one of them).
  */
 export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
   const desktop = path.join(root, 'apps/desktop')
@@ -243,7 +259,10 @@ export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
         'licenses/**',
         'source-patches/**'
       ],
-      required: false
+      // Gaps B6: without FFmpeg the app cannot record, probe or repair a
+      // take, so a package without it is refused, file by file.
+      required: true,
+      requiredFiles: FFMPEG_REQUIRED_FILES
     }
   ]
 }
