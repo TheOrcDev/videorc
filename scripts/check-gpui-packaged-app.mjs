@@ -372,7 +372,8 @@ function main() {
 }
 
 if (process.platform === 'win32' || process.argv.includes('--windows')) {
-  await import('./check-gpui-packaged-app-windows.mjs')
+  const { run } = await import('./check-gpui-packaged-app-windows.mjs')
+  run(process.argv.slice(2))
 } else if (process.platform === 'linux') {
   await import('./check-gpui-packaged-app-linux.mjs')
 } else {
