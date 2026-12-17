@@ -1334,3 +1334,47 @@ fn open_window_names_the_pages_but_never_settings() {
         );
     }
 }
+
+/// Plan 266 M2: the scene tools run through the dispatch and refuse in
+/// words until the scene library is read; set_layout says what it needs.
+#[tokio::test]
+async fn the_scene_tools_dispatch_and_refuse_in_words_before_the_library_loads() {
+    use crate::studio::agent_scene_edit::copy as scene_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (tool, args) in [
+        ("create_scene", json!({ "name": "Coding" })),
+        ("edit_scene", json!({ "sceneId": "s1", "name": "Coding" })),
+        ("delete_scene", json!({ "sceneId": "s1" })),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", tool, args), &cancelled)
+            .await;
+        assert!(!outcome.ok, "{tool}");
+        assert_eq!(
+            outcome.message.as_deref(),
+            Some(scene_copy::NOT_LOADED),
+            "{tool}"
+        );
+    }
+    let outcome = studio
+        .dispatch_agent_intent(&intent("i", "agent-1", "set_layout", json!({})), &cancelled)
+        .await;
+    assert_eq!(outcome.message.as_deref(), Some(scene_copy::LAYOUT_EMPTY));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent(
+                "i",
+                "agent-1",
+                "set_layout",
+                json!({ "preset": "screen-camera", "orientation": "vertical" }),
+            ),
+            &cancelled,
+        )
+        .await;
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some(scene_copy::LAYOUT_MISMATCH)
+    );
+}

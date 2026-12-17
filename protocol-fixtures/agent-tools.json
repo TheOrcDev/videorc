@@ -4068,6 +4068,240 @@
       "confirm": "never",
       "askWhen": null,
       "ask": null
+    },
+    {
+      "name": "create_scene",
+      "title": "Make a scene",
+      "description": "Makes a new scene at the end of the list, named as given: from the look on stream now (what the picture shows, like saving the arrangement as a scene), or as a copy of a scene (from: scene with sceneId). It does not switch to it; use switch_scene. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "The scene's name, unique in the list."
+          },
+          "from": {
+            "enum": ["current", "scene"],
+            "description": "current (default): the look on stream; scene: a copy of sceneId."
+          },
+          "sceneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "With from: scene, the scene to copy (from list_scenes)."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["name"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "sceneId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "position": {
+            "type": ["integer", "null"]
+          }
+        },
+        "required": ["sceneId", "name"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "edit_scene",
+      "title": "Change a scene",
+      "description": "Renames a scene, moves it in the list (position 1 is first; its key moves with it) or makes a scene made for an app follow the app in front, like the Scenes section's menu. Pass only what should change. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sceneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The scene, from list_scenes."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99,
+            "description": "Its place in the list, 1 first."
+          },
+          "followApp": {
+            "type": "boolean",
+            "description": "An app scene follows the app in front."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["sceneId"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "sceneId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "position": {
+            "type": ["integer", "null"]
+          }
+        },
+        "required": ["sceneId", "name"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
+    },
+    {
+      "name": "delete_scene",
+      "title": "Delete a scene",
+      "description": "Deletes a scene from the list after the streamer allows it in Videorc. The last scene can't be deleted, and while recording or live the scene on stream can't either; off air, deleting the scene on stream first switches to the one before it. Its key goes with it. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sceneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The scene, from list_scenes."
+          }
+        },
+        "additionalProperties": false,
+        "required": ["sceneId"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "sceneId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": ["sceneId", "name"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} deleted the scene {name}.",
+      "set": "setup",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": null,
+      "ask": "{agent} wants to delete a scene."
+    },
+    {
+      "name": "set_layout",
+      "title": "Change the layout",
+      "description": "Changes the scene on stream's layout (screen and camera, screen only, camera only, side by side, and the vertical ones) or turns the picture vertical (9:16) or horizontal (16:9), like the Scenes section's Layout and orientation. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "preset": {
+            "enum": [
+              "screen-camera",
+              "screen-only",
+              "camera-only",
+              "side-by-side",
+              "vertical-camera-top",
+              "vertical-camera-bottom",
+              "vertical-split",
+              "vertical-screen-camera",
+              "vertical-screen-only",
+              "vertical-camera-only"
+            ],
+            "description": "The layout."
+          },
+          "orientation": {
+            "enum": ["horizontal", "vertical"],
+            "description": "16:9 or 9:16."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "preset": {
+            "type": "string"
+          },
+          "orientation": {
+            "type": "string"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "arrange",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "ask": null
     }
   ]
 }

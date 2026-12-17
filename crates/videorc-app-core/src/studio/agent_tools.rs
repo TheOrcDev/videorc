@@ -179,6 +179,11 @@ impl<B: StudioBackend> Studio<B> {
             "update_settings" => self.agent_update_settings(args).await,
             "delete_recording" => self.agent_delete_recording(args).await,
             "export_recording" => self.agent_export_recording(args).await,
+            // Plan 266 M2 (agent_scene_edit.rs), GPUI only.
+            "create_scene" => self.agent_create_scene(args).await,
+            "edit_scene" => self.agent_edit_scene(args).await,
+            "delete_scene" => self.agent_delete_scene(args).await,
+            "set_layout" => self.agent_set_layout(args).await,
             _ => AgentIntentOutcome::refused(super::agent::copy::UNKNOWN_TOOL),
         }
     }
