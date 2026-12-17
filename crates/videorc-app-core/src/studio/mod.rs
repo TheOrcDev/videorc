@@ -627,6 +627,10 @@ pub struct StudioSnapshot {
     pub settings: SettingsView,
     /// `lastError`: the last request that failed, as a sentence.
     pub last_error: Option<String>,
+    /// A settings read or write failed and its retry is scheduled
+    /// (`scheduleRetry`). Before the first read lands this is the settings
+    /// read itself failing, unlike `last_error`, which any request sets.
+    pub settings_retry_pending: bool,
     /// Hide from stream through the backend's capture filter.
     pub capture_exclusion: CaptureExclusionView,
     /// The last click-to-status samples (Health's Start and stop).
@@ -4271,6 +4275,7 @@ impl<B: StudioBackend> Studio<B> {
             health: inner.health.clone(),
             settings,
             last_error: inner.last_error.clone(),
+            settings_retry_pending: inner.settings_retry_due.is_some(),
             capture_exclusion: CaptureExclusionView {
                 wanted: inner.exclusion.wanted.clone(),
                 last: inner.exclusion.last.clone(),
