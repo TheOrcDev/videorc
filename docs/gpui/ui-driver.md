@@ -252,6 +252,14 @@ nothing; a layout the backend refuses without a real device makes the scene phas
 player through the UI driver (the row's Session actions, then Markers), and holds the player's layer to its slot, then
 again after main-window resizes.
 
+`session-player-sample` (gap B5) captures the main window, crops it to the open player's slot (the Markers dialog's, else
+the newest player's: a Clean cut review, a Sidekick report) and reads it: `{ player, capturedAt, width, height,
+litFraction, meanLuma, grid }`, where `litFraction` is the share of pixels brighter than Rec. 709 luma 32 (black and the
+video ground are not) and `grid` the mean luma of an 8 × 6 grid, row by row. Errors: `no-player`, `slot-not-on-screen`,
+`empty-capture`. The parity proof's P1353 (`library-player-picture`) reads it twice while a recording plays and fails a
+black slot or a picture that did not move (`playerPictureProblem` in `scripts/lib/parity-proof.mjs`). It captures where
+`capture-page` does (macOS and Windows).
+
 Wait for a GPUI product path or new commands first:
 
 | Smoke                                                                                                                                            | Missing on GPUI                                                                                                                                                                                                |

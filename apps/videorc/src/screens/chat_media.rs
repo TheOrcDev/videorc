@@ -74,6 +74,20 @@ pub fn release_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
     });
 }
 
+/// Drops a `RenderImage` shown with `img(..)` (a video frame the app built
+/// itself, never in the asset cache) from every window's sprite atlas.
+/// Deferred, because `App::drop_image` only reaches the windows in the
+/// app's map, and the window being updated right now is leased out of it: a
+/// release from inside a window update (a click closing the player, a
+/// dialog's dismiss) skipped that very window and kept the frame in its
+/// atlas, about 6 MB per open on the Windows VM (#3160). The deferred drop
+/// runs once every window is back.
+// macOS's players draw on Metal layers: only the CPU routes call it.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn release_render_image(image: Arc<gpui::RenderImage>, cx: &mut gpui::App) {
+    cx.defer(move |cx| cx.drop_image(image, None));
+}
+
 /// A small PNG `img(..)` can decode, for release tests.
 #[cfg(test)]
 pub(crate) fn test_png() -> Vec<u8> {
@@ -505,6 +519,95 @@ mod tests {
         window.run_until_parked();
         assert!(!window.update(|window, _| window.has_image_atlas_entry(&render)));
         assert!(!window.update(|_, cx| image.is_asset_cached(cx)));
+    }
+
+    /// A view showing a frame the app built itself (the players' path).
+    struct ShownFrame(Option<Arc<gpui::RenderImage>>);
+
+    impl gpui::Render for ShownFrame {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div().children(
+                self.0
+                    .clone()
+                    .map(|frame| gpui::img(frame).size(gpui::px(8.0))),
+            )
+        }
+    }
+
+    fn frame(seed: u8) -> Arc<gpui::RenderImage> {
+        let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([seed, 0, 0, 255]));
+        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+    }
+
+    /// #3160: a frame released from inside its own window's update (where
+    /// the player's close runs) must still leave that window's atlas. The
+    /// direct `drop_image(_, None)` misses it; the deferred release does not.
+    #[gpui::test]
+    fn a_frame_released_inside_its_windows_update_leaves_the_atlas(cx: &mut gpui::TestAppContext) {
+        let first = frame(1);
+        let (view, window) = cx.add_window_view(|_, _| ShownFrame(Some(first.clone())));
+        window.run_until_parked();
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&first)));
+        view.update(window, |shown, cx| {
+            shown.0 = None;
+            cx.notify();
+        });
+        window.run_until_parked();
+        // The old way: inside the window's update, the window is leased.
+        window.update(|_, cx| cx.drop_image(first.clone(), None));
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _| window.has_image_atlas_entry(&first)),
+            "drop_image(None) inside the update skipped the leased window"
+        );
+        window.update(|_, cx| release_render_image(first.clone(), cx));
+        window.run_until_parked();
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&first)));
+    }
+
+    /// Open, play, close, many times: each frame shown and then replaced or
+    /// released inside the window's update leaves nothing in the atlas.
+    #[gpui::test]
+    fn open_and_close_cycles_leave_no_frame_in_the_atlas(cx: &mut gpui::TestAppContext) {
+        let (view, window) = cx.add_window_view(|_, _| ShownFrame(None));
+        let mut shown = Vec::new();
+        for cycle in 0..12_u8 {
+            // Open and play: three frames, each replacing the last.
+            for step in 0..3_u8 {
+                let next = frame(cycle.wrapping_mul(3).wrapping_add(step).wrapping_add(10));
+                let before = view.update(window, |view, cx| {
+                    cx.notify();
+                    view.0.replace(next.clone())
+                });
+                window.run_until_parked();
+                assert!(window.update(|window, _| window.has_image_atlas_entry(&next)));
+                if let Some(before) = before {
+                    window.update(|_, cx| release_render_image(before, cx));
+                }
+                shown.push(next);
+            }
+            // Close: the last frame goes, from inside the window's update.
+            let last = view.update(window, |view, cx| {
+                cx.notify();
+                view.0.take()
+            });
+            window.update(|_, cx| release_render_image(last.unwrap(), cx));
+            window.run_until_parked();
+        }
+        let kept = window.update(|window, _| {
+            shown
+                .iter()
+                .filter(|frame| window.has_image_atlas_entry(frame))
+                .count()
+        });
+        assert_eq!(
+            kept, 0,
+            "frames left in the atlas after 12 open/close cycles"
+        );
     }
 
     #[gpui::test]

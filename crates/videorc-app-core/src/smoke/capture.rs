@@ -21,6 +21,12 @@
 //!   `{capturedAt, width, height, samples: [{r, g, b}]}`, or `{error}` with
 //!   `no-preview`, `preview-hidden`, `stage-not-on-screen` or
 //!   `empty-capture`, as Electron answers. `rects` are canvas fractions.
+//! - `session-player-sample` (GPUI only, gap B5) → the Library's player
+//!   slot (the dialog's, else the newest live player's) captured and read
+//!   by [`picture_stats`]: `{capturedAt, slot, width, height, litFraction,
+//!   meanLuma, grid}`, or `{error}` with `no-player`, `slot-not-on-screen` or
+//!   `empty-capture`. Two reads a moment apart prove a picture that moves;
+//!   the parity proof judges them (`scripts/lib/parity-proof.mjs`).
 
 use serde_json::{Map, Value};
 
@@ -29,7 +35,72 @@ pub const CAPTURE_COMMANDS: &[&str] = &[
     "capture-page",
     "comments-window-capture-page",
     "preview-surface-sample",
+    "session-player-sample",
 ];
+
+/// The grid [`picture_stats`] reads a slot in (columns, rows).
+pub const PICTURE_GRID: (usize, usize) = (8, 6);
+/// Rec. 709 luma (0 to 255) above which a pixel is lit. The video ground
+/// (#070707) and a black frame are below it; any recording's picture has
+/// most of its pixels above it.
+pub const LIT_LUMA: f64 = 32.0;
+
+/// What a capture of a video slot shows: how much of it is lit, its mean
+/// luma, and each grid cell's mean luma (row by row), which two reads are
+/// compared by to see the picture move.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureStats {
+    pub lit_fraction: f64,
+    pub mean_luma: f64,
+    pub grid: Vec<f64>,
+}
+
+/// Reads a cropped slot (top-down BGRA). `None` for an empty bitmap.
+pub fn picture_stats(bitmap: &Bitmap) -> Option<PictureStats> {
+    let (width, height) = (bitmap.width, bitmap.height);
+    if width == 0 || height == 0 || bitmap.bgra.len() < width * height * 4 {
+        return None;
+    }
+    let (columns, rows) = PICTURE_GRID;
+    let mut sums = vec![0.0_f64; columns * rows];
+    let mut counts = vec![0_u64; columns * rows];
+    let (mut lit, mut total) = (0_u64, 0.0_f64);
+    for y in 0..height {
+        let row = (y * rows / height).min(rows - 1);
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            let [b, g, r] = [
+                f64::from(bitmap.bgra[at]),
+                f64::from(bitmap.bgra[at + 1]),
+                f64::from(bitmap.bgra[at + 2]),
+            ];
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if luma > LIT_LUMA {
+                lit += 1;
+            }
+            total += luma;
+            let cell = row * columns + (x * columns / width).min(columns - 1);
+            sums[cell] += luma;
+            counts[cell] += 1;
+        }
+    }
+    let pixels = (width * height) as f64;
+    Some(PictureStats {
+        lit_fraction: lit as f64 / pixels,
+        mean_luma: total / pixels,
+        grid: sums
+            .iter()
+            .zip(&counts)
+            .map(|(sum, count)| {
+                if *count == 0 {
+                    0.0
+                } else {
+                    sum / *count as f64
+                }
+            })
+            .collect(),
+    })
+}
 
 /// At most this many rects per read: the strip's 16 cells plus a few banners
 /// (`PREVIEW_SURFACE_SAMPLE_MAX_RECTS`).
@@ -353,6 +424,63 @@ mod tests {
             assert!(super::super::security::is_smoke_command(name), "{name}");
             assert!(super::super::APP_WINDOW_COMMANDS.contains(name), "{name}");
         }
+    }
+
+    fn solid(width: usize, height: usize, bgra: [u8; 4]) -> Bitmap {
+        Bitmap {
+            width,
+            height,
+            bgra: bgra.repeat(width * height),
+        }
+    }
+
+    #[test]
+    fn a_black_or_ground_slot_reads_as_unlit() {
+        for colour in [[0, 0, 0, 255], [7, 7, 7, 255]] {
+            let stats = picture_stats(&solid(32, 18, colour)).unwrap();
+            assert_eq!(stats.lit_fraction, 0.0, "{colour:?}");
+            assert!(stats.mean_luma < LIT_LUMA);
+            assert_eq!(stats.grid.len(), PICTURE_GRID.0 * PICTURE_GRID.1);
+        }
+        assert_eq!(picture_stats(&solid(0, 0, [0; 4])), None);
+        assert_eq!(
+            picture_stats(&Bitmap {
+                width: 4,
+                height: 4,
+                bgra: vec![0; 8]
+            }),
+            None,
+            "short pixels are refused"
+        );
+    }
+
+    #[test]
+    fn a_picture_is_lit_and_its_grid_follows_where_it_is_bright() {
+        // Left half white, right half black, in BGRA.
+        let (width, height) = (16, 12);
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for _ in 0..height {
+            for x in 0..width {
+                bgra.extend_from_slice(if x < width / 2 {
+                    &[255, 255, 255, 255]
+                } else {
+                    &[0, 0, 0, 255]
+                });
+            }
+        }
+        let stats = picture_stats(&Bitmap {
+            width,
+            height,
+            bgra,
+        })
+        .unwrap();
+        assert!((stats.lit_fraction - 0.5).abs() < 1e-9);
+        let (columns, _) = PICTURE_GRID;
+        assert!(stats.grid[0] > 250.0, "top left is lit");
+        assert!(stats.grid[columns - 1] < 1.0, "top right is black");
+        // Pure green weighs most in Rec. 709 luma.
+        let green = picture_stats(&solid(4, 4, [0, 255, 0, 255])).unwrap();
+        assert!((green.mean_luma - 0.7152 * 255.0).abs() < 1e-6);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! UI driver gap 3, window capture (plan 260 Phase 3, L6): `capture-page`,
-//! `comments-window-capture-page` and `preview-surface-sample` on the GPUI
-//! app. The commands, their parameters and their answers are
+//! `comments-window-capture-page`, `preview-surface-sample` and (gap B5)
+//! `session-player-sample` on the GPUI app. The commands, their parameters and their answers are
 //! `videorc_app_core::smoke::capture`'s; `main-window-id` is the shell's
 //! (C1's #2133).
 //!
@@ -18,7 +18,7 @@ use gpui::{AnyWindowHandle, App};
 use serde_json::{Map, Value, json};
 use videorc_app_core::smoke::capture::{
     Bitmap, CAPTURE_COMMANDS, COMMENTS_CAPTURE_SIZE, PixelOrder, contain, mean_rects,
-    parse_normalized_rects, stage_capture_rect,
+    parse_normalized_rects, picture_stats, stage_capture_rect,
 };
 #[cfg(target_os = "macos")]
 use videorc_app_core::smoke::capture::{SIPS, srgb_match_args};
@@ -56,6 +56,7 @@ impl SmokeCommandHandler for CaptureCommands {
                 "capture-page" => self.capture_page(&params).await,
                 "comments-window-capture-page" => self.capture_comments(&params).await,
                 "preview-surface-sample" => self.sample_preview(&params).await,
+                "session-player-sample" => self.sample_player().await,
                 other => Err(format!("{other} is not a capture command.")),
             }
         })
@@ -169,9 +170,70 @@ impl CaptureCommands {
         let Some(target) = seen.target else {
             return Ok(base);
         };
+        let stage_bitmap = match self.capture_stage(&target, "preview").await? {
+            Cropped::Stage { bitmap, title_bar } => {
+                base["titleBar"] = json!(title_bar);
+                bitmap
+            }
+            Cropped::Missing(error) => {
+                base["error"] = json!(error);
+                return Ok(base);
+            }
+        };
+        let samples = mean_rects(
+            &stage_bitmap.bgra,
+            stage_bitmap.width,
+            stage_bitmap.height,
+            PixelOrder::Bgra,
+            &rects,
+        )?;
+        base["capturedAt"] = json!(now_ms());
+        base["width"] = json!(stage_bitmap.width);
+        base["height"] = json!(stage_bitmap.height);
+        base["liveLayers"] = json!([]);
+        base["samples"] = Value::Array(
+            samples
+                .into_iter()
+                .map(|mean| json!({ "r": mean.r, "g": mean.g, "b": mean.b }))
+                .collect(),
+        );
+        Ok(base)
+    }
+
+    /// `session-player-sample` (gap B5): the player's slot captured and read
+    /// for a picture ([`picture_stats`]); the proof compares two reads.
+    async fn sample_player(&self) -> Result<Value, String> {
+        let seen = self.ui.run(read_player).await??;
+        let mut base = seen.base;
+        let Some(target) = seen.target else {
+            return Ok(base);
+        };
+        let slot = match self.capture_stage(&target, "player").await? {
+            Cropped::Stage { bitmap, .. } => bitmap,
+            Cropped::Missing(error) => {
+                base["error"] = json!(error);
+                return Ok(base);
+            }
+        };
+        let Some(stats) = picture_stats(&slot) else {
+            base["error"] = json!("empty-capture");
+            return Ok(base);
+        };
+        base["capturedAt"] = json!(now_ms());
+        base["width"] = json!(slot.width);
+        base["height"] = json!(slot.height);
+        base["litFraction"] = json!(stats.lit_fraction);
+        base["meanLuma"] = json!(stats.mean_luma);
+        base["grid"] = json!(stats.grid);
+        Ok(base)
+    }
+
+    /// The window `target` names, captured, matched to sRGB, and cropped to
+    /// its stage (window points to the capture's device pixels).
+    async fn capture_stage(&self, target: &Target, what: &str) -> Result<Cropped, String> {
         let file = self
             .output_dir
-            .join(format!("videorc-preview-sample-{}.png", std::process::id()));
+            .join(format!("videorc-{what}-sample-{}.png", std::process::id()));
         // PNG, never BMP: a BMP carries no colour profile, so ImageIO
         // converts the display's values on the way (about +60 per channel on
         // bca6ce49b), while a PNG keeps what the screen shows, with the
@@ -203,33 +265,20 @@ impl CaptureCommands {
             stage.3 * scale,
             (bitmap.width as f64, bitmap.height as f64),
         ) else {
-            base["error"] = json!("stage-not-on-screen");
-            return Ok(base);
+            return Ok(Cropped::Missing("stage-not-on-screen"));
         };
-        base["titleBar"] = json!(title_bar);
-        let Some(stage_bitmap) = bitmap.crop(pixels) else {
-            base["error"] = json!("empty-capture");
-            return Ok(base);
-        };
-        let samples = mean_rects(
-            &stage_bitmap.bgra,
-            stage_bitmap.width,
-            stage_bitmap.height,
-            PixelOrder::Bgra,
-            &rects,
-        )?;
-        base["capturedAt"] = json!(now_ms());
-        base["width"] = json!(stage_bitmap.width);
-        base["height"] = json!(stage_bitmap.height);
-        base["liveLayers"] = json!([]);
-        base["samples"] = Value::Array(
-            samples
-                .into_iter()
-                .map(|mean| json!({ "r": mean.r, "g": mean.g, "b": mean.b }))
-                .collect(),
-        );
-        Ok(base)
+        Ok(match bitmap.crop(pixels) {
+            Some(bitmap) => Cropped::Stage { bitmap, title_bar },
+            None => Cropped::Missing("empty-capture"),
+        })
     }
+}
+
+/// A capture cropped to its stage, or the reason (Electron's error words)
+/// there is none.
+enum Cropped {
+    Stage { bitmap: Bitmap, title_bar: f64 },
+    Missing(&'static str),
 }
 
 /// A PNG capture as top-down BGRA (the core's [`Bitmap`]).
@@ -329,6 +378,71 @@ fn read_preview(cx: &mut App) -> Result<PreviewSeen, String> {
     base["stage"] = json!({ "left": stage.0, "top": stage.1, "width": stage.2, "height": stage.3 });
     Ok(PreviewSeen {
         base,
+        target: Some(Target {
+            id,
+            viewport,
+            stage,
+        }),
+    })
+}
+
+/// The Library's player to read: the Markers dialog's, else the newest live
+/// player's that has a slot on screen (a Clean cut review, a Sidekick
+/// report). Players are in the main window.
+fn read_player(cx: &mut App) -> Result<PreviewSeen, String> {
+    let players: Vec<_> = cx
+        .try_global::<crate::screens::session_player::SmokePlayers>()
+        .map(|players| {
+            players
+                .0
+                .iter()
+                .filter_map(|player| player.upgrade())
+                .collect()
+        })
+        .unwrap_or_default();
+    let placed = |player: &&gpui::Entity<crate::screens::session_player::Player>| {
+        player.read(cx).smoke_active_slot().is_some()
+    };
+    let chosen = players
+        .iter()
+        .filter(placed)
+        .find(|player| player.read(cx).smoke_is_dialog())
+        .or_else(|| players.iter().rev().find(placed));
+    let Some(player) = chosen else {
+        return Ok(PreviewSeen {
+            base: json!({ "error": "no-player" }),
+            target: None,
+        });
+    };
+    let reader = player.read(cx);
+    let geometry = reader.smoke_geometry();
+    let Some(slot) = reader.smoke_active_slot() else {
+        return Ok(PreviewSeen {
+            base: json!({ "error": "slot-not-on-screen" }),
+            target: None,
+        });
+    };
+    let handle = shell(cx)?
+        .window(UiWindow::Main, cx)
+        .ok_or(MAIN_WINDOW_NOT_READY)?;
+    let id = window_number(handle, cx)?;
+    let viewport = handle
+        .update(cx, |_, window, _| {
+            let size = window.viewport_size();
+            (
+                f64::from(f32::from(size.width)),
+                f64::from(f32::from(size.height)),
+            )
+        })
+        .map_err(|_| MAIN_WINDOW_NOT_READY.to_string())?;
+    let stage = (
+        f64::from(f32::from(slot.origin.x)),
+        f64::from(f32::from(slot.origin.y)),
+        f64::from(f32::from(slot.size.width)),
+        f64::from(f32::from(slot.size.height)),
+    );
+    Ok(PreviewSeen {
+        base: json!({ "player": geometry }),
         target: Some(Target {
             id,
             viewport,

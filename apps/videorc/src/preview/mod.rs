@@ -31,6 +31,10 @@ mod scene;
 mod scene_follower;
 #[cfg(not(target_os = "macos"))]
 mod windows;
+// The Library's player paints its recording the way the Windows Preview
+// paints the program (gap B5).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) use windows::{PreviewImage, WakeGate, render_image};
 
 #[cfg(target_os = "macos")]
 use gpui::AppContext;
