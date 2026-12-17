@@ -622,9 +622,11 @@ fn is_follow_row(message: &LiveChatMessage) -> bool {
 /// subscription that closed and reopened (an X refresh that failed then
 /// worked, a sign-in pause, a Twitch reconnect) leaves earlier reads outside
 /// it although a named row already showed their follower. One that arrived
-/// after every read covers the latest read in the current window still
-/// uncovered. Nobody is counted twice: a named row never leaves the read it
-/// fell before uncovered.
+/// after every read (named after the counter saw it) covers the latest read
+/// still uncovered, in any window too. Nobody is counted twice: a named row
+/// never leaves a read uncovered while one is left. The cost is a brief
+/// count one too low when a late named row is a different follower than the
+/// read it covers, until the next read.
 fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage>]) -> Vec<u64> {
     let gains = &entry.follower_gains;
     let mut uncovered: Vec<u64> = gains.iter().map(|gain| gain.count).collect();
@@ -636,16 +638,6 @@ fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage
     if follows.is_empty() || gains.is_empty() {
         return uncovered;
     }
-    let named_window: Vec<bool> = gains
-        .iter()
-        .map(|gain| {
-            gain_is_named(
-                &gain.at,
-                entry.named_follows_since.as_deref(),
-                entry.named_follows_until.as_deref(),
-            )
-        })
-        .collect();
     let read_at: Vec<i64> = gains.iter().map(|gain| parse_at(&gain.at)).collect();
     follows.sort_unstable();
     let mut late = 0u64;
@@ -664,11 +656,9 @@ fn unnamed_gain_counts(entry: &PlatformAudience, messages: &[Arc<LiveChatMessage
         if late == 0 {
             break;
         }
-        if named_window[index] {
-            let covered = uncovered[index].min(late);
-            uncovered[index] -= covered;
-            late -= covered;
-        }
+        let covered = uncovered[index].min(late);
+        uncovered[index] -= covered;
+        late -= covered;
     }
     uncovered
 }
@@ -1230,6 +1220,47 @@ mod tests {
         let items = activity_items(&[named], &[], Some(&audience));
         assert_eq!(follows_this_stream(&items, None).total, 1);
         assert!(items.iter().all(|item| !item.unnamed));
+    }
+
+    /// Delta review of PR #3180: the counter read the follow at 10:06, its
+    /// named row came late at 10:08, then the subscription closed at 10:10
+    /// and reopened at 12:12. The late row still covers the 10:06 read,
+    /// though that read is outside the window now, and the follower shows once.
+    #[test]
+    fn a_late_named_row_covers_its_read_after_a_reopen() {
+        let audience = x_audience(&[("2026-12-17T10:06:00Z", 1)], Some("2026-12-17T12:12:00Z"));
+        let named = on(
+            "x",
+            message("01", "follow", serde_json::json!({})),
+            "2026-12-17T10:08:00Z",
+        );
+        let items = activity_items(&[named], &[], Some(&audience));
+        let follows: Vec<(bool, u64)> = items
+            .iter()
+            .filter(|item| item.kind == ActivityKind::Follow)
+            .map(|item| (item.unnamed, item.follows))
+            .collect();
+        assert_eq!(follows, vec![(false, 1)], "one row, the named one");
+        let plus = follows_this_stream(&items, Some("2026-12-17T10:00:00Z"));
+        assert_eq!(plus.total, 1);
+        assert_eq!(plus.for_platform("x"), 1);
+
+        // Two late rows over one read: both rows stay, no count row is added.
+        let two = vec![
+            on(
+                "x",
+                message("01", "follow", serde_json::json!({})),
+                "2026-12-17T10:08:00Z",
+            ),
+            on(
+                "x",
+                message("02", "follow", serde_json::json!({})),
+                "2026-12-17T10:09:00Z",
+            ),
+        ];
+        let items = activity_items(&two, &[], Some(&audience));
+        assert!(items.iter().all(|item| !item.unnamed));
+        assert_eq!(follows_this_stream(&items, None).total, 2);
     }
 
     #[test]
