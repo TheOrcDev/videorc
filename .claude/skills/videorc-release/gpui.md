@@ -553,8 +553,13 @@ public Windows app until its own switch.
   The version shares `apps/desktop/package.json` with every other release, so it
   takes the next number.
 - **The candidate. OWNER ONLY** (the dispatch signs with the protected
-  environment): `gh workflow run sign-windows-alpha.yml --ref main -f app=gpui
--f release_id=<V>-beta.<N> -f source_commit=<sha> -f request_id=... -f correlation=...`.
+  environment):
+
+  ```sh
+  gh workflow run sign-windows-alpha.yml --ref main -f app=gpui \
+    -f release_id=<V>-beta.<N> -f source_commit=<sha> -f request_id=... -f correlation=...
+  ```
+
   After signing and the updater's own signature check, the job writes beside the
   installer, from the signed bytes: `latest.yml` (the same generator as
   `feed:gpui`), `release.json` (Electron's Windows shape with `app: gpui`,
@@ -598,6 +603,19 @@ public Windows app until its own switch.
   `releases/windows/gpui/latest/release.json`, then the changelog entry, which
   must list `windows`. `releases/windows/latest/release.json` and
   `releases/windows/pilot/release.json` are refused by name.
+- **Publish order: the feed first, then the download and changelog.** Upload
+  the feed (`release:upload:gpui:windows`) and check it before running
+  `release:publish:gpui:windows`, so the download pointer and the changelog
+  never name a release the feed does not serve. **A new beta number needs a new
+  version.** The feed's installer key is named by the version only
+  (`updates/gpui/windows/Videorc-<V>-win-x64.exe`, immutable), while the
+  download folder is named by the release id. So a re-signed `<V>-beta.2` of a
+  version already on the feed is refused at the feed upload as an immutable
+  collision; had the download been published first, its pointer and the
+  changelog would name `beta.2` while the feed kept `beta.1`'s bytes. A fix is a
+  new version (`apps/desktop/package.json`) and `<V'>-beta.1`, never a second
+  beta of the same version. The macOS lane has the same shape (the zip is keyed
+  by version, the DMG folder by release id).
 - **Not done yet (each needs the owner):** videorc-web serves Windows downloads
   only for `-alpha.1` ids from `releases/windows/latest/` or the pilot pointer,
   so the web download needs a change before it can serve the GPUI pointer; there

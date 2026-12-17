@@ -533,8 +533,10 @@ jobs:
           $version = (Get-Content -Raw apps/desktop/package.json | ConvertFrom-Json).version
           $escaped = [regex]::Escape($version)
           # Gaps B1: the GPUI Windows app ships as a Beta, X.Y.Z-beta.N, which
-          # its release.json and the GPUI publish scripts require.
-          if ($env:VIDEORC_RELEASE_ID -notmatch "^$escaped-beta\.[1-9][0-9]*$") {
+          # its release.json and the GPUI publish scripts require. -cnotmatch:
+          # case-sensitive, as those scripts are, so -BETA.1 stops here, not
+          # after a signing run.
+          if ($env:VIDEORC_RELEASE_ID -cnotmatch "^$escaped-beta\.[1-9][0-9]*$") {
             throw "release_id $env:VIDEORC_RELEASE_ID does not name version $version as a GPUI Beta (use $version-beta.N)."
           }
           "source_sha=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

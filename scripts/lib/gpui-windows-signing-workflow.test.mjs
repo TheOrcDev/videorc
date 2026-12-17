@@ -4,8 +4,11 @@
 // names, and never upload, register or promote anything.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { load } from 'js-yaml'
+
+import { GPUI_WINDOWS_RELEASE_ID } from './gpui-windows-release.mjs'
 
 const repo = new URL('../../', import.meta.url)
 const read = (file) => readFile(new URL(file, repo), 'utf8')
@@ -283,12 +286,53 @@ test('B1: a GPUI dispatch names a Beta release id (X.Y.Z-beta.N), checked before
   const step = sign.jobs['gpui-build'].steps.find((candidate) =>
     /^Verify the source is on protected main/.test(candidate.name)
   )
-  assert.ok(step.run.includes('-notmatch "^$escaped-beta\\.[1-9][0-9]*$"'))
+  // -cnotmatch: PowerShell's -notmatch ignores case, and the publish scripts do
+  // not, so -BETA.1 must stop here rather than after a signing run (#3177 review).
+  assert.ok(step.run.includes('-cnotmatch "^$escaped-beta\\.[1-9][0-9]*$"'))
+  assert.doesNotMatch(step.run, /VIDEORC_RELEASE_ID -i?notmatch/)
   assert.doesNotMatch(step.run, /alpha/)
+  // The gate's pattern, matched case-sensitively as -cnotmatch does.
   const pattern = (version, id) =>
     new RegExp(`^${version.replaceAll('.', '\\.')}-beta\\.[1-9][0-9]*$`).test(id)
   assert.ok(pattern('0.39.4', '0.39.4-beta.1'))
-  for (const id of ['0.39.4', '0.39.4-alpha.1', '0.39.4-beta.0', '0.39.5-beta.1']) {
+  for (const id of [
+    '0.39.4',
+    '0.39.4-alpha.1',
+    '0.39.4-beta.0',
+    '0.39.5-beta.1',
+    '0.39.4-BETA.1',
+    '0.39.4-Beta.1'
+  ]) {
     assert.ok(!pattern('0.39.4', id), id)
   }
+  // Every id the gate lets through, the publish scripts take, and the other way.
+  for (const id of ['0.39.4-beta.1', '0.39.4-beta.12', '0.39.4-BETA.1', '0.39.4-Beta.1']) {
+    assert.equal(pattern('0.39.4', id), GPUI_WINDOWS_RELEASE_ID.test(id), id)
+  }
 })
+
+const pwsh = ['pwsh', 'powershell'].find(
+  (shell) => spawnSync(shell, ['-NoProfile', '-Command', 'exit 0']).status === 0
+)
+
+test(
+  'B1: PowerShell itself refuses -BETA.1 with the gate as written',
+  { skip: pwsh ? false : 'no PowerShell on this host' },
+  () => {
+    const step = sign.jobs['gpui-build'].steps.find((candidate) =>
+      /^Verify the source is on protected main/.test(candidate.name)
+    )
+    const condition = /if \((\$env:VIDEORC_RELEASE_ID -cnotmatch "[^"]+")\)/.exec(step.run)[1]
+    const script = `$escaped = [regex]::Escape('0.39.4'); foreach ($id in @('0.39.4-beta.1', '0.39.4-BETA.1', '0.39.4-Beta.1', '0.39.4-alpha.1')) { $env:VIDEORC_RELEASE_ID = $id; if (${condition}) { "$id refused" } else { "$id accepted" } }`
+    const result = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+      '0.39.4-beta.1 accepted',
+      '0.39.4-BETA.1 refused',
+      '0.39.4-Beta.1 refused',
+      '0.39.4-alpha.1 refused'
+    ])
+  }
+)
