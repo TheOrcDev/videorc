@@ -931,7 +931,15 @@ On #3155 (one draft PR, plan order):
   `read_recording_chat`. Not yet: `import_recording` (needs the recordings
   folder the GPUI app owns) and `repair_recording`.
 - **M7** (started): `manage_chat_commands` (delete always asks, save under
-  the switch).
+  the switch), `set_alerts` (each watchdog check, the muted-mic wait,
+  notifications and pushes; "AI reads chat" stays the streamer's). Not
+  yet: `list_upcoming`, `edit_upcoming`, `set_announcements`,
+  `set_stream_report`.
+- **M8** (started): `avatar_react` (Sidekick may use it), `read_captions`
+  (settled lines as they come; the backend keeps no caption history, so
+  it reads forward from the call, up to 25 s). Not yet:
+  `configure_sidekick`, `sidekick_inbox`, `get_viewer`, `notes`, the
+  `get_settings` extensions.
 
 ## Coverage matrix
 

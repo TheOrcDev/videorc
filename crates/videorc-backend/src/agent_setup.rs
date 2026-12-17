@@ -16,6 +16,8 @@ pub mod copy {
         "There's no chat command by that name. Call manage_chat_commands with action list.";
     pub const SAVE_NEEDS: &str = "Say the command and its reply.";
     pub const FAILED: &str = "Videorc couldn't save the chat commands.";
+    pub const ALERTS_EMPTY: &str =
+        "Say what to change: checks, micMutedAfterSeconds, systemNotifications or phonePush.";
 }
 
 fn command_projection(command: &ChatCommand) -> Value {
@@ -120,6 +122,62 @@ pub async fn manage_chat_commands(
     }
 }
 
+/// `set_alerts`: the stream watchdog's settings, as Settings shows them:
+/// each check on or off, how long a muted microphone waits, system
+/// notifications and phone pushes. "AI reads chat" stays the streamer's
+/// (it sends chat to Cloud AI).
+pub async fn set_alerts(state: &AppState, _agent: &AgentIdentity, args: Value) -> ToolOutcome {
+    let checks = args.get("checks").and_then(Value::as_object).map(|checks| {
+        checks
+            .iter()
+            .filter_map(|(id, on)| {
+                on.as_bool().map(|enabled| {
+                    (
+                        id.clone(),
+                        crate::watchdog::settings::CheckSetting { enabled },
+                    )
+                })
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    let patch = crate::watchdog::settings::WatchdogSettingsPatch {
+        checks,
+        mic_muted_after_seconds: args
+            .get("micMutedAfterSeconds")
+            .and_then(Value::as_u64)
+            .map(|seconds| seconds as u32),
+        system_notifications: args.get("systemNotifications").and_then(Value::as_bool),
+        phone_push: args.get("phonePush").and_then(Value::as_bool),
+        ai_chat_read: None,
+    };
+    if patch.checks.is_none()
+        && patch.mic_muted_after_seconds.is_none()
+        && patch.system_notifications.is_none()
+        && patch.phone_push.is_none()
+    {
+        return ToolOutcome::refused_with(codes::INVALID, copy::ALERTS_EMPTY);
+    }
+    match crate::watchdog::set_settings(state, patch) {
+        Ok(settings) => {
+            let checks: serde_json::Map<String, Value> = settings
+                .checks
+                .iter()
+                .map(|(id, setting)| (id.clone(), json!(setting.enabled)))
+                .collect();
+            ToolOutcome::ok(
+                "The watchdog's settings are saved.",
+                Some(json!({
+                    "checks": checks,
+                    "micMutedAfterSeconds": settings.mic_muted_after_seconds,
+                    "systemNotifications": settings.system_notifications,
+                    "phonePush": settings.phone_push,
+                })),
+            )
+        }
+        Err(sentence) => ToolOutcome::refused_with(codes::INVALID, sentence),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,7 +190,12 @@ mod tests {
         let saved = manage_chat_commands(
             &state,
             &agent,
-            json!({ "action": "save", "command": "!Discord", "reply": "Join us: discord.gg/videorc" }),
+            json!({
+                "action": "save",
+                "command": "!Discord",
+                "reply": "Join us: discord.gg/videorc",
+                "description": "Our Discord"
+            }),
         )
         .await;
         assert_eq!(
@@ -141,6 +204,14 @@ mod tests {
             "{}",
             saved.text
         );
+        // The page's own rule: a new command needs a description.
+        let undescribed = manage_chat_commands(
+            &state,
+            &agent,
+            json!({ "action": "save", "command": "!yt", "reply": "youtube.com/@videorc" }),
+        )
+        .await;
+        assert_eq!(undescribed.text, "Add a short description.");
         let listed = manage_chat_commands(&state, &agent, json!({ "action": "list" })).await;
         let commands = listed.structured.unwrap()["commands"].clone();
         assert_eq!(commands[0]["command"], "!discord");
@@ -162,5 +233,25 @@ mod tests {
         let empty =
             manage_chat_commands(&state, &agent, json!({ "action": "save", "command": "x" })).await;
         assert_eq!(empty.text, copy::SAVE_NEEDS);
+    }
+
+    #[tokio::test]
+    async fn set_alerts_turns_a_check_off_and_reads_it_back() {
+        let state = test_state();
+        let (agent, _) = connect_agent(&state, "Cursor");
+        let outcome = set_alerts(&state, &agent, json!({ "checks": { "brb-long": false } })).await;
+        assert_eq!(
+            outcome.outcome,
+            crate::storage::AgentActivityOutcome::Ok,
+            "{}",
+            outcome.text
+        );
+        assert_eq!(outcome.structured.unwrap()["checks"]["brb-long"], false);
+        assert!(
+            !crate::watchdog::get_settings(&state)
+                .enabled(crate::watchdog::alerts::WatchdogCheck::BrbLong)
+        );
+        let empty = set_alerts(&state, &agent, json!({})).await;
+        assert_eq!(empty.text, copy::ALERTS_EMPTY);
     }
 }
