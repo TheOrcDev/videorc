@@ -3348,7 +3348,7 @@ pub(crate) async fn camera_connection_changed(
     event: &crate::device_watch::CameraConnectionEvent,
 ) {
     let mut slot = state.preview_camera.lock().await;
-    if slot.status.device_unique_id.as_deref() != Some(&event.unique_id)
+    if !crate::device_watch::camera_event_matches(slot.status.device_unique_id.as_deref(), event)
         || slot.starting.is_some()
         || slot.pending_stop_generation.is_some()
         || state.process_shutdown_requested()
@@ -3362,7 +3362,7 @@ pub(crate) async fn camera_connection_changed(
         let mutation = state.begin_capture_recovery_explicit_camera_mutation();
         slot.disconnected = Some(snapshot);
         slot.status.state = PreviewCameraState::Disconnected;
-        slot.status.message = Some(format!("{} disconnected", event.name));
+        slot.status.message = Some(format!("{} disconnected", camera_event_label(&slot, event)));
         slot.status.updated_at = Utc::now().to_rfc3339();
         let status = slot.status.clone();
         drop(slot);
@@ -3379,6 +3379,23 @@ pub(crate) async fn camera_connection_changed(
     queue_registered_preview_camera(state.clone(), prepared, Some(mutation));
 }
 
+/// The camera's name for a connection message. A Windows edge names only a
+/// device interface, so the running camera's DirectShow name stands in.
+fn camera_event_label(
+    slot: &PreviewCameraRuntime,
+    event: &crate::device_watch::CameraConnectionEvent,
+) -> String {
+    let dshow_name = if crate::device_watch::is_windows_device_interface(event) {
+        slot.status
+            .camera_id
+            .as_deref()
+            .and_then(parse_windows_dshow_camera_id)
+    } else {
+        None
+    };
+    dshow_name.unwrap_or_else(|| event.name.clone())
+}
+
 fn prepare_camera_reconnect(
     state: &AppState,
     slot: &mut PreviewCameraRuntime,
@@ -3387,10 +3404,15 @@ fn prepare_camera_reconnect(
     PreparedCameraStart,
     CaptureRecoveryExplicitCameraMutationLease,
 )> {
-    if !event.connected || slot.status.device_unique_id.as_deref() != Some(event.unique_id.as_str())
+    if !event.connected
+        || !crate::device_watch::camera_event_matches(
+            slot.status.device_unique_id.as_deref(),
+            event,
+        )
     {
         return None;
     }
+    let label = camera_event_label(slot, event);
     let expected = slot.disconnected.take()?;
     if *slot.active_generation != Some(expected.generation)
         || slot.source_key.as_ref() != Some(&expected.source_key)
@@ -3407,7 +3429,7 @@ fn prepare_camera_reconnect(
     let lease = PreviewCameraStartLease::new(key.clone(), slot.start_generation);
     slot.starting_transition_completion = Some(Arc::clone(&lease.transition_completion));
     slot.status.state = PreviewCameraState::Starting;
-    slot.status.message = Some(format!("Reconnecting {}", event.name));
+    slot.status.message = Some(format!("Reconnecting {label}"));
     slot.run_id = None;
     slot.starting = Some(key);
     slot.starting_recovery_epoch = None;
@@ -11654,6 +11676,58 @@ mod tests {
             "reconnect spends no recovery restart attempt"
         );
         assert!(prepare_camera_reconnect(&state, &mut slot, &event).is_none());
+        drop(mutation);
+    }
+
+    #[tokio::test]
+    async fn a_windows_interface_edge_finds_the_dshow_camera_it_names() {
+        let state = test_state();
+        let layout = test_layout(true);
+        let video = test_video();
+        install_restartable_camera(&state, 7, &layout, &video).await;
+        let camera_id = crate::camera_capture::windows_dshow_camera_device_id("Logitech C920");
+        let moniker = r"@device_pnp_\\?\usb#vid_046d&pid_0825&mi_00#6&2d1c4f5&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c91eb3a3}\global";
+        {
+            let mut slot = state.preview_camera.lock().await;
+            *slot.source_key = Some(SourceKey::camera(camera_id.clone()));
+            slot.status.camera_id = Some(camera_id.clone());
+            slot.status.device_unique_id = Some(moniker.to_string());
+            let active = slot.active.as_mut().unwrap();
+            active.camera_id = camera_id.clone();
+            active.device_unique_id = moniker.to_string();
+        }
+        let mut event = crate::device_watch::CameraConnectionEvent {
+            // The same model in another USB port: another device instance.
+            unique_id: r"\\?\USB#VID_046D&PID_0825&MI_00#6&2D1C4F5&0&0001#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL".to_string(),
+            name: "Camera".to_string(),
+            connected: false,
+            timestamp: Utc::now().to_rfc3339(),
+            device_type: "windows-device-interface".to_string(),
+            transport: 0,
+        };
+        camera_connection_changed(&state, &event).await;
+        assert_eq!(
+            preview_camera_status(&state).await.state,
+            PreviewCameraState::Live
+        );
+        event.unique_id = r"\\?\USB#VID_046D&PID_0825&MI_00#6&2D1C4F5&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL".to_string();
+        camera_connection_changed(&state, &event).await;
+        let status = preview_camera_status(&state).await;
+        assert_eq!(status.state, PreviewCameraState::Disconnected);
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Logitech C920 disconnected")
+        );
+        // The replug in the same port reconnects with the moniker it opened.
+        event.connected = true;
+        let mut slot = state.preview_camera.lock().await;
+        let (prepared, mutation) = prepare_camera_reconnect(&state, &mut slot, &event).unwrap();
+        assert_eq!(prepared.device_unique_id, moniker);
+        assert_eq!(prepared.camera_id, camera_id);
+        assert_eq!(
+            slot.status.message.as_deref(),
+            Some("Reconnecting Logitech C920")
+        );
         drop(mutation);
     }
 
