@@ -2697,6 +2697,16 @@
           "openStreamManagerOnLive": {
             "type": "boolean",
             "description": "Open the Stream Manager when a livestream goes live."
+          },
+          "captionsOutputs": {
+            "enum": ["stream", "both"],
+            "description": "Captions on the live stream only, or the recording too."
+          },
+          "captionsStyle": {
+            "enum": ["classic", "glass", "lower-third", "high-contrast"]
+          },
+          "captionsTextSize": {
+            "enum": ["s", "m", "l"]
           }
         },
         "additionalProperties": false
@@ -2745,6 +2755,15 @@
           },
           "openStreamManagerOnLive": {
             "type": "boolean"
+          },
+          "captionsOutputs": {
+            "type": "string"
+          },
+          "captionsStyle": {
+            "type": "string"
+          },
+          "captionsTextSize": {
+            "type": "string"
           }
         },
         "required": ["changed"],
@@ -2763,7 +2782,13 @@
       "notice": null,
       "set": "setup",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": ["saveRecording", "openStreamManagerOnLive"],
+      "gpuiOnly": [
+        "saveRecording",
+        "openStreamManagerOnLive",
+        "captionsOutputs",
+        "captionsStyle",
+        "captionsTextSize"
+      ],
       "since": 209,
       "confirm": "never",
       "askWhen": null,

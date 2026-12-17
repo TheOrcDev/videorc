@@ -16,7 +16,7 @@ use crate::account::entitlements::{ProfileKind, video_profile_entitlement_gate};
 use crate::captions;
 
 /// D16: every name `update_settings` takes. Matches `protocol-fixtures/agent-tools.json`.
-pub const CURATED_SETTINGS: [&str; 12] = [
+pub const CURATED_SETTINGS: [&str; 15] = [
     "resolution",
     "frameRate",
     "keepOriginalRecording",
@@ -30,6 +30,9 @@ pub const CURATED_SETTINGS: [&str; 12] = [
     // Plan 266 M6 (GPUI only).
     "saveRecording",
     "openStreamManagerOnLive",
+    "captionsOutputs",
+    "captionsStyle",
+    "captionsTextSize",
 ];
 
 const THEMES: [&str; 3] = ["light", "dark", "system"];
@@ -148,6 +151,9 @@ pub fn curated_settings_json(
         "theme": theme,
         "videorcCamera": videorc_camera,
         "saveRecording": snapshot.settings.capture.record_enabled,
+        "captionsOutputs": snapshot.settings.capture_doc["captions"]["burnTarget"].as_str().unwrap_or("stream"),
+        "captionsStyle": snapshot.settings.capture_doc["captions"]["styleId"].as_str().unwrap_or("classic"),
+        "captionsTextSize": snapshot.settings.capture_doc["captions"]["textSize"].as_str().unwrap_or("m"),
         "openStreamManagerOnLive": snapshot.settings.studio.open_stream_manager_on_live(),
     })
 }
@@ -411,6 +417,55 @@ impl<B: StudioBackend> Studio<B> {
             ));
         }
 
+        // Plan 266 M6: the Captions page's outputs (locked while a session
+        // runs), style and text size (they apply live).
+        let mut captions_outputs: Option<&'static str> = None;
+        if let Some(val) = map.get("captionsOutputs") {
+            let Some(&(id, label)) = val.as_str().and_then(|value| {
+                crate::captions::OUTPUT_OPTIONS
+                    .iter()
+                    .find(|(id, _)| *id == value)
+            }) else {
+                return AgentIntentOutcome::refused("captionsOutputs must be stream or both.");
+            };
+            if session_active {
+                return AgentIntentOutcome::refused(copy::SESSION_LOCK_REASON);
+            }
+            captions_outputs = Some(id);
+            said.push(format!("Captions show on: {}.", label.to_lowercase()));
+        }
+        let mut captions_style: Option<&'static str> = None;
+        if let Some(val) = map.get("captionsStyle") {
+            let Some(style) = val.as_str().and_then(|value| {
+                crate::captions::STYLES
+                    .iter()
+                    .find(|style| style.id == value)
+            }) else {
+                let ids: Vec<&str> = crate::captions::STYLES
+                    .iter()
+                    .map(|style| style.id)
+                    .collect();
+                return AgentIntentOutcome::refused(format!(
+                    "captionsStyle must be one of {}.",
+                    ids.join(", ")
+                ));
+            };
+            captions_style = Some(style.id);
+            said.push(format!("Caption style: {}.", style.id));
+        }
+        let mut captions_size: Option<&'static str> = None;
+        if let Some(val) = map.get("captionsTextSize") {
+            let Some(&(id, label)) = val.as_str().and_then(|value| {
+                crate::captions::TEXT_SIZES
+                    .iter()
+                    .find(|(id, _)| *id == value)
+            }) else {
+                return AgentIntentOutcome::refused("captionsTextSize must be s, m or l.");
+            };
+            captions_size = Some(id);
+            said.push(format!("Caption text: {}.", label.to_lowercase()));
+        }
+
         let mut theme_patch: Option<&'static str> = None;
         if let Some(val) = map.get("theme") {
             let Some(&theme) = val
@@ -473,11 +528,44 @@ impl<B: StudioBackend> Studio<B> {
             || separate_patch.is_some()
             || captions_lang_patch.is_some()
             || save_recording_patch.is_some()
+            || captions_outputs.is_some()
+            || captions_style.is_some()
+            || captions_size.is_some()
         {
             let _ = self
                 .update_capture_config(move |config| {
                     if let Some(on) = save_recording_patch {
                         config["recordEnabled"] = json!(on);
+                    }
+                    if let Some(outputs) = captions_outputs {
+                        capture_config::set_path(
+                            config,
+                            &["captions", "burnTarget"],
+                            Some(json!(outputs)),
+                        );
+                    }
+                    let restyled = captions_style.is_some() || captions_size.is_some();
+                    if let Some(style) = captions_style {
+                        capture_config::set_path(
+                            config,
+                            &["captions", "styleId"],
+                            Some(json!(style)),
+                        );
+                    }
+                    if let Some(size) = captions_size {
+                        capture_config::set_path(
+                            config,
+                            &["captions", "textSize"],
+                            Some(json!(size)),
+                        );
+                    }
+                    if restyled {
+                        let revision = config["captions"]["styleRevision"].as_u64().unwrap_or(0);
+                        capture_config::set_path(
+                            config,
+                            &["captions", "styleRevision"],
+                            Some(json!(revision + 1)),
+                        );
                     }
                     if let Some(video) = video_patch {
                         capture_config::set_path(config, &["video"], Some(video));

@@ -1560,6 +1560,9 @@ mod tests {
             curated,
             [
                 "captionsLanguage",
+                "captionsOutputs",
+                "captionsStyle",
+                "captionsTextSize",
                 "chatInStudio",
                 "clips",
                 "frameRate",
