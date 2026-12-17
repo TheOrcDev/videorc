@@ -1,5 +1,5 @@
 use crate::protocol::Device;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 use crate::protocol::DeviceKind;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use crate::protocol::DeviceStatus;
@@ -239,13 +239,12 @@ pub fn list_native_cameras() -> NativeCameraDevices {
 pub fn list_native_cameras() -> NativeCameraDevices {
     use crate::linux_v4l2_camera::{V4l2Roots, list_v4l2_cameras, node_access};
 
-    let devices = list_v4l2_cameras(&V4l2Roots::default(), node_access);
-    let warnings = if devices.is_empty() {
-        vec!["No V4L2 camera found under /sys/class/video4linux.".to_string()]
-    } else {
-        Vec::new()
-    };
-    NativeCameraDevices { devices, warnings }
+    // No camera found is no warning (see `media_foundation_camera_list`):
+    // Sources would say it couldn't check every device.
+    NativeCameraDevices {
+        devices: list_v4l2_cameras(&V4l2Roots::default(), node_access),
+        warnings: Vec::new(),
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -668,19 +667,7 @@ mod windows_native {
 
     pub fn list_native_cameras() -> NativeCameraDevices {
         match list_media_foundation_cameras() {
-            Ok(mut devices) => {
-                let mut warnings = Vec::new();
-                if devices.is_empty() {
-                    warnings.push(
-                        "MediaFoundation did not report any video capture devices.".to_string(),
-                    );
-                    devices.push(unavailable_camera(
-                        "camera:windows-mediafoundation-missing",
-                        "MediaFoundation did not report any video capture devices.",
-                    ));
-                }
-                NativeCameraDevices { devices, warnings }
-            }
+            Ok(devices) => super::media_foundation_camera_list(devices),
             Err(error) => NativeCameraDevices {
                 devices: vec![unavailable_camera(
                     "camera:windows-mediafoundation-unavailable",
@@ -807,6 +794,38 @@ mod windows_native {
             width: None,
             height: None,
         }
+    }
+}
+
+/// Media Foundation's answer when the search itself worked. Finding no camera
+/// (a desktop PC with no webcam, a VM) is not a device problem: the Camera
+/// row says so and no warning is raised. Any device-list warning reads as
+/// "Videorc couldn't check every device." on Sources, which a camera-less
+/// Win11 VM showed beside a green Health (2026-12-17). A failed search keeps
+/// its warning.
+#[cfg(any(test, target_os = "windows"))]
+fn media_foundation_camera_list(found: Vec<Device>) -> NativeCameraDevices {
+    if !found.is_empty() {
+        return NativeCameraDevices {
+            devices: found,
+            warnings: Vec::new(),
+        };
+    }
+    NativeCameraDevices {
+        devices: vec![Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            id: "camera:windows-mediafoundation-missing".to_string(),
+            name: "Camera".to_string(),
+            kind: DeviceKind::Camera,
+            status: DeviceStatus::Unavailable,
+            detail: Some("MediaFoundation did not report any video capture devices.".to_string()),
+            width: None,
+            height: None,
+        }],
+        warnings: Vec::new(),
     }
 }
 
@@ -1175,6 +1194,22 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pc_with_no_camera_has_a_camera_row_and_no_warning() {
+        let none = media_foundation_camera_list(Vec::new());
+        assert!(none.warnings.is_empty(), "{:?}", none.warnings);
+        assert_eq!(none.devices.len(), 1);
+        assert_eq!(none.devices[0].kind, DeviceKind::Camera);
+        assert_eq!(none.devices[0].status, DeviceStatus::Unavailable);
+
+        let mut camera = none.devices[0].clone();
+        camera.id = "camera:dshow:USB".to_string();
+        camera.status = DeviceStatus::Available;
+        let found = media_foundation_camera_list(vec![camera.clone()]);
+        assert!(found.warnings.is_empty());
+        assert_eq!(found.devices, vec![camera]);
+    }
 
     #[test]
     fn continuity_camera_label_only_adds_the_tag_when_iphone_is_absent() {
