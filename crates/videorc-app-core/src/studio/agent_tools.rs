@@ -192,6 +192,8 @@ impl<B: StudioBackend> Studio<B> {
             "set_live_title" => self.agent_set_live_title(args).await,
             // Plan 266 M8, GPUI only.
             "notes" => self.agent_notes_tool(args).await,
+            // Plan 266 M10, GPUI only.
+            "set_room_media" => self.agent_set_room_media(args).await,
             "run_performance_check" => self.agent_run_performance_check().await,
             _ => AgentIntentOutcome::refused(super::agent::copy::UNKNOWN_TOOL),
         }
@@ -220,10 +222,14 @@ impl<B: StudioBackend> Studio<B> {
 
     async fn agent_stop(&self) -> AgentIntentOutcome {
         let snapshot = self.snapshot();
-        if !self.session_owns_transport() {
+        // M10: a talk show's livestream runs in the Cloud room, not in a local
+        // session; `stop` ends it the way the Stop button does.
+        let room_live =
+            super::cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some();
+        if !self.session_owns_transport() && !room_live {
             return AgentIntentOutcome::refused(remote_copy::NOT_RUNNING);
         }
-        let live = session_is_live(&snapshot.session.status);
+        let live = room_live || session_is_live(&snapshot.session.status);
         let stopped = if live { "livestream" } else { "recording" };
         if !self.stop().await {
             return AgentIntentOutcome::refused(remote_copy::DID_NOT_STOP);

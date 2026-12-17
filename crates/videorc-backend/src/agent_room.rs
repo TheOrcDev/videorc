@@ -54,6 +54,20 @@ pub fn room_projection(status: &crate::cloud_show::CloudStatus) -> Value {
     })
 }
 
+/// Plan 266 M10 (R1): whether a Cloud room is open, so `go_live` and
+/// `stop` ask first there whatever the agent's switch says: in a room they
+/// put guests on air or take them off.
+pub fn room_is_open(state: &AppState) -> bool {
+    room_open_in(&crate::cloud_show_status(state))
+}
+
+fn room_open_in(status: &crate::cloud_show::CloudStatus) -> bool {
+    status
+        .room
+        .as_ref()
+        .is_some_and(|room| room.phase == crate::cloud_talk::CloudRoomPhase::Open)
+}
+
 fn answer(
     result: Option<Result<crate::cloud_show::CloudStatus, (&'static str, String)>>,
     said: &str,
@@ -379,5 +393,7 @@ mod tests {
                 .get("inviteLink")
                 .is_none()
         );
+        // M10 (R1): no room, so go_live and stop follow the switch.
+        assert!(!room_is_open(&state));
     }
 }

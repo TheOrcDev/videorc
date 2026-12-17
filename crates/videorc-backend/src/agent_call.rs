@@ -481,7 +481,9 @@ pub async fn run_tool(
     if let Some(permissions) = &permissions {
         let live =
             tool.name == "stop" && permissions.ask_first && crate::agent_look::is_live(state).await;
-        if tool.asks_for(&arguments, permissions.ask_first, live)
+        let in_room = crate::agent_tools::ROOM_ALWAYS_ASKS.contains(&tool.name.as_str())
+            && crate::agent_room::room_is_open(state);
+        if tool.asks_for_in(&arguments, permissions.ask_first, live, in_room)
             && let Err(refusal) =
                 crate::agent_confirm::ask_streamer(state, agent, tool, &arguments).await
         {

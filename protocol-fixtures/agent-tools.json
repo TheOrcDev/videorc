@@ -1212,7 +1212,7 @@
     {
       "name": "stop",
       "title": "Stop recording or livestream",
-      "description": "Stop whatever runs now, the recording or the livestream, at once and without a question; a livestream that also records stops both. Viewers see the stream end. Refused when nothing is running.",
+      "description": "Stop whatever runs now, the recording or the livestream, without the Stop dialog; a livestream that also records stops both. Viewers see the stream end. In the Mac and Linux app it also ends a Cloud room's livestream. With a Cloud room open it always asks the streamer first. Refused when nothing is running.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -3189,7 +3189,7 @@
     {
       "name": "go_live",
       "title": "Go live",
-      "description": "Start the livestream without the Go Live dialog, on the destinations that are on or those named. Viewers see it start. Refused in Videorc's words when something isn't ready: allowPartial goes live on the ready ones, withoutCaptions skips captions that can't start, allowNonPublic accepts YouTube Unlisted or Private, allowNoSignal an SRT Camera with no signal. Records if Output's recording is on.",
+      "description": "Start the livestream without the Go Live dialog, on the destinations that are on or those named; with a Cloud room open the room's show goes live and it always asks first. Refused when something isn't ready: allowPartial goes live on the ready ones, withoutCaptions skips failed captions, allowNonPublic accepts YouTube Unlisted or Private, allowNoSignal an SRT Camera with no signal.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6972,6 +6972,66 @@
       "askWhen": null,
       "switchWhen": null,
       "ask": null
+    },
+    {
+      "name": "set_room_media",
+      "title": "Your media in the Cloud room",
+      "description": "Changes what you send into the open Cloud room, like the room's own buttons: your microphone (on or muted), your camera (on or off) and your screen share (a screen or window source id from list_sources, or null to stop). Pass only what should change; get_room reads the room. Turning the microphone or camera on, or sharing a screen, asks first when the agent's ask switch is on. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "microphone": {
+            "type": "boolean",
+            "description": "true: on in the room; false: muted."
+          },
+          "camera": {
+            "type": "boolean",
+            "description": "true: your camera shows in the room; false: off."
+          },
+          "shareScreen": {
+            "type": ["string", "null"],
+            "description": "A screen or window source id to share, or null to stop sharing."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "microphone": {
+            "type": "boolean"
+          },
+          "camera": {
+            "type": "boolean"
+          },
+          "shareScreen": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": true,
+      "rateFamily": "action",
+      "notice": "{agent} changed what you send to the Cloud room.",
+      "set": "cloud-room",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": {
+        "microphone": [true],
+        "camera": [true],
+        "shareScreen": [true]
+      },
+      "ask": "{agent} wants to change what you send to the Cloud room."
     }
   ]
 }

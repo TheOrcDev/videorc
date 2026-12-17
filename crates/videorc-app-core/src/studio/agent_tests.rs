@@ -1415,3 +1415,46 @@ async fn the_camera_tools_refuse_in_words_without_a_camera_or_the_app() {
         .await;
     assert!(!outcome.ok);
 }
+
+/// Plan 266 M10: `set_room_media` says what it needs and refuses with no
+/// Cloud room open, before touching the microphone or camera.
+#[tokio::test]
+async fn set_room_media_needs_a_change_and_an_open_room() {
+    use crate::studio::agent_camera::copy as camera_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_room_media", json!({})),
+            &cancelled,
+        )
+        .await;
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some(camera_copy::ROOM_MEDIA_EMPTY)
+    );
+    for args in [
+        json!({ "microphone": true }),
+        json!({ "camera": false }),
+        json!({ "shareScreen": null }),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", "set_room_media", args), &cancelled)
+            .await;
+        assert_eq!(outcome.message.as_deref(), Some(camera_copy::ROOM_NOT_OPEN));
+    }
+}
+
+/// Plan 266 M10: with nothing local running and no live room, `stop` still
+/// refuses in words.
+#[tokio::test]
+async fn stop_with_no_session_and_no_live_room_refuses() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = studio
+        .dispatch_agent_intent(&intent("i", "agent-1", "stop", json!({})), &cancelled)
+        .await;
+    assert!(!outcome.ok);
+}

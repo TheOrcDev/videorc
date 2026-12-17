@@ -486,6 +486,9 @@ impl AgentGrant {
     }
 }
 
+/// Plan 266 M10 (R1): the tools that always ask while a Cloud room is open.
+pub const ROOM_ALWAYS_ASKS: [&str; 2] = ["go_live", "stop"];
+
 impl AgentTool {
     /// Plan 266 D3, R5: whether an agent with this grant may call it.
     pub fn granted(&self, grant: &AgentGrant) -> bool {
@@ -520,7 +523,23 @@ impl AgentTool {
     /// Plan 266 D2: whether this call waits for the streamer's Allow.
     /// `ask_first` is the agent's "Ask before public or hard-to-undo
     /// actions" switch; `live` says a livestream runs (only `stop` reads it).
+    #[cfg(test)]
     pub fn asks_for(&self, arguments: &Value, ask_first: bool, live: bool) -> bool {
+        self.asks_for_in(arguments, ask_first, live, false)
+    }
+
+    /// `asks_for` with the Cloud room's state: M10 (R1) — with a room open,
+    /// `go_live` and `stop` always ask, switch or not.
+    pub fn asks_for_in(
+        &self,
+        arguments: &Value,
+        ask_first: bool,
+        live: bool,
+        in_room: bool,
+    ) -> bool {
+        if in_room && ROOM_ALWAYS_ASKS.contains(&self.name.as_str()) {
+            return true;
+        }
         let covered = match self.confirm {
             AgentToolConfirm::Never => false,
             AgentToolConfirm::Ask => true,
@@ -1784,6 +1803,15 @@ mod tests {
         let stop = catalog.tool("stop").unwrap();
         assert!(!stop.asks_for(&serde_json::json!({}), true, false));
         assert!(stop.asks_for(&serde_json::json!({}), true, true));
+        // M10 (R1): with a Cloud room open both always ask, switch or not.
+        assert!(go_live.asks_for_in(&serde_json::json!({}), false, false, true));
+        assert!(stop.asks_for_in(&serde_json::json!({}), false, false, true));
+        assert!(!catalog.tool("get_status").unwrap().asks_for_in(
+            &serde_json::json!({}),
+            true,
+            true,
+            true
+        ));
         assert_eq!(
             catalog
                 .tool("send_chat_message")

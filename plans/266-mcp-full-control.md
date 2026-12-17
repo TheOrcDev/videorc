@@ -922,7 +922,8 @@ On #3155 (one draft PR, plan order):
   followApp, saveAudio), `delete_scene` (asks; the core's D16 words),
   `set_layout` (preset, orientation, screenFraming, animateChanges, the
   vertical stream's layout and framing), `move_on_scene` crop (the box
-  stays) and banner order. Not done: `list_scenes`' new options.
+  stays) and banner order. `list_scenes` also answers each scene's app
+  (`appScene`), `followsApp`, `savesAudio` and `layout` in the GPUI app.
 - **M3**: `import_asset` (banner, takeover, sound), `edit_asset`,
   `delete_asset` (asks), `edit_marker` (delete asks), the chat box via
   `set_scene_item {item: chat, shown}`. HTML banners and background
@@ -954,7 +955,9 @@ On #3155 (one draft PR, plan order):
   window for the display's size). Not done: the stream thumbnail (the
   import takes a picked file's capability, not a path), applying the
   check's result (the Output page's button), the fallback encoder
-  (Windows only), the captions outputs and style.
+  (Windows only). `update_settings` also takes the captions' outputs
+  (`captionsOutputs`: stream or both, locked while a session runs), style
+  and text size (GPUI only), and `get_settings` reads them back.
 - **M7**: `manage_chat_commands` (delete always asks, save under the
   switch), `set_alerts` (each watchdog check, the muted-mic wait,
   notifications and pushes; "AI reads chat" stays the streamer's),
@@ -971,9 +974,13 @@ On #3155 (one draft PR, plan order):
   rules, answers, banter, name and personality, avatar from the library;
   never the wake word or the voice-remove confirm), `notes` (read and
   append open, write asks; the app changes the open window's text, else
-  its file, on its own thread). Not done: `sidekick_inbox`, `get_viewer`,
-  the `get_settings` extensions (the password-manager list, the
-  notification list).
+  its file, on its own thread). `sidekick_inbox` (questions, promises,
+  flags; answered, dismiss, restore, done through the cohost's own
+  writes; question text under `viewerText`), `get_viewer` (by name or id;
+  accounts, counts, dates and the streamer's note, never memories or
+  messages), and `get_settings` gains the password managers the screen
+  hides and the bell's notifications (newest 50; GPUI, through an app
+  action).
 - **M9**: the fake Cloud room already served waiting requests, let in
   and decline, and mute, unmute, rename, remove and ban
   (`scripts/lib/fake-cloud-web.mjs`), so R8's first step needed no
@@ -984,9 +991,13 @@ On #3155 (one draft PR, plan order):
   and `cloud_guest_act` in `main.rs`, which the RPCs and the tools share.
 - **M10**: `set_stage` (asks), `set_cloud_recording` (on or off; asks;
   ISO, clips and archive stay the streamer's under R2),
-  `list_cloud_recordings` (read, allowlisted, never a download link). Not
-  done: `set_room_media` (the host's microphone, camera and screen share
-  in the room, a GPUI Studio tool), `go_live`/`stop` in a room.
+  `list_cloud_recordings` (read, allowlisted, never a download link),
+  `set_room_media` (the host's microphone, camera and screen share in the
+  open room, a GPUI Studio tool; turning one on asks under the switch,
+  R3). `go_live` and `stop` in a room: the Studio's go-live path already
+  lets the room compose the stream, and `stop` now ends a talk show's
+  livestream the way the Stop button does; with a room open both always
+  ask (R1), whatever the agent's switch says (`ROOM_ALWAYS_ASKS`).
 - **M11 spike: no, for now.** The listener is stateless by design
   (`NeverSessionManager`, JSON answers, POST only: plan 209's DNS-rebinding
   and Origin guards refuse GET and SSE), so a `resources/subscribe` has no

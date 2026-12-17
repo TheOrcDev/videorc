@@ -88,7 +88,9 @@ menu (Claude Desktop's "+"):
   markers, chat and viewers, with a title and description for posting it.
 
 `list_scenes` returns `id`, `name`, 1-based `position`, display `key`,
-`shows` (screen words) and `onStream` for each scene. `switch_scene` returns
+`shows` (screen words) and `onStream` for each scene; in the Mac and Linux
+app also `appScene` (the app it belongs to), `followsApp`, `savesAudio` and
+`layout`. `switch_scene` returns
 the scene's `id` and `name`. A legacy layout id still switches to the first
 scene using that layout in the studio's current orientation; with no match,
 it is refused with "No scene uses {Layout}". Sidekick reads this same scene
@@ -112,7 +114,7 @@ called intro done, then stop", "Give me the file of my last recording".
 | `list_recordings`       | The Library: takes, livestreams and clips, with their file paths                                                                                                                                   |
 | `get_recording`         | One take's files, markers, chat totals, peak viewers and Sidekick's reports                                                                                                                        |
 | `start_recording`       | Record, exactly like the Record button                                                                                                                                                             |
-| `stop`                  | Stop the recording or end the livestream, at once                                                                                                                                                  |
+| `stop`                  | Stop the recording or end the livestream, also a Cloud room's (with a room open it always asks first)                                                                                              |
 | `save_clip`             | Save the last 30 or 60 seconds, like the Clip button                                                                                                                                               |
 | `add_marker`            | A named marker on the running recording or livestream                                                                                                                                              |
 | `switch_scene`          | Switch to a scene by its id from list_scenes                                                                                                                                                       |
@@ -160,10 +162,11 @@ called intro done, then stop", "Give me the file of my last recording".
 | `set_room`              | Open or close the room, its door, or a new invite link (asks first)                                                                                                                                |
 | `handle_guest`          | Let a guest in or decline; mute, unmute, rename, remove or ban (asks first)                                                                                                                        |
 | `set_stage`             | The room's stage: layout, who is on stage, the spotlight (asks first)                                                                                                                              |
+| `set_room_media`        | Your microphone, camera and screen share in the open room (turning one on asks with Ask first on) (Mac and Linux)                                                                                  |
 | `set_cloud_recording`   | Start or stop the cloud recording (asks first)                                                                                                                                                     |
 | `list_cloud_recordings` | The show's cloud recordings (never a download link)                                                                                                                                                |
 | `notify`                | Show you a short notice in Videorc, signed with the agent's name                                                                                                                                   |
-| `go_live`               | Go live without the Go Live dialog, through the dialog's own checks                                                                                                                                |
+| `go_live`               | Go live without the Go Live dialog, through the dialog's own checks (with a Cloud room open it always asks first)                                                                                  |
 | `set_sources`           | Choose the screen, window or camera, like the Sources pickers                                                                                                                                      |
 | `set_captions`          | Live captions on or off                                                                                                                                                                            |
 | `set_background`        | Put a live background on, or take the background off                                                                                                                                               |
@@ -174,21 +177,23 @@ called intro done, then stop", "Give me the file of my last recording".
 
 Chat, Sidekick and the avatar, the next stream, settings and the Library:
 
-| Tool                  | What it does                                                                                                   |
-| --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `send_chat_message`   | Post in chat as you, on every chat that takes posts or the ones named                                          |
-| `remove_chat_message` | Remove a viewer's message; on YouTube it waits for your click on the card                                      |
-| `buddy_say`           | The avatar says a line in its speech bubble on the picture, never in chat; refused while it is off the picture |
-| `set_buddy`           | Sidekick Live on or off, how the avatar talks (off, bubble or suggest), and whether the avatar is on stream    |
-| `update_stream_info`  | The next stream's title, description, privacy and category, shared or per platform                             |
-| `set_destinations`    | Turn destinations on or off for the next stream                                                                |
-| `schedule_stream`     | Schedule an upcoming livestream on YouTube or X                                                                |
-| `get_settings`        | The settings agents may change, as they stand                                                                  |
-| `update_settings`     | Change those settings (resolution, frame rate, Clips, theme and a few more)                                    |
-| `rename_recording`    | Give a recording a new title                                                                                   |
-| `delete_recording`    | Move a recording's files to the Trash, where you can put them back                                             |
-| `export_recording`    | Make the MP4 of a finished recording, like Export MP4 in the Library                                           |
-| `start_clean_cut`     | Start a Clean cut (Premium); its progress and transcript show in `get_recording`                               |
+| Tool                  | What it does                                                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `send_chat_message`   | Post in chat as you, on every chat that takes posts or the ones named                                                                            |
+| `remove_chat_message` | Remove a viewer's message; on YouTube it waits for your click on the card                                                                        |
+| `buddy_say`           | The avatar says a line in its speech bubble on the picture, never in chat; refused while it is off the picture                                   |
+| `set_buddy`           | Sidekick Live on or off, how the avatar talks (off, bubble or suggest), and whether the avatar is on stream                                      |
+| `update_stream_info`  | The next stream's title, description, privacy and category, shared or per platform                                                               |
+| `set_destinations`    | Turn destinations on or off for the next stream                                                                                                  |
+| `schedule_stream`     | Schedule an upcoming livestream on YouTube or X                                                                                                  |
+| `get_settings`        | The settings agents may change, as they stand; in the Mac and Linux app also the password managers the screen hides and the bell's notifications |
+| `sidekick_inbox`      | Sidekick's inbox: viewers' questions, promises and flags; mark answered, dismiss, restore or done                                                |
+| `get_viewer`          | One viewer by name or id: accounts, streams, messages, first and last seen, your note (never memories or messages)                               |
+| `update_settings`     | Change those settings (resolution, frame rate, Clips, theme, the captions' outputs, style and text size, and a few more)                         |
+| `rename_recording`    | Give a recording a new title                                                                                                                     |
+| `delete_recording`    | Move a recording's files to the Trash, where you can put them back                                                                               |
+| `export_recording`    | Make the MP4 of a finished recording, like Export MP4 in the Library                                                                             |
+| `start_clean_cut`     | Start a Clean cut (Premium); its progress and transcript show in `get_recording`                                                                 |
 
 Every action goes through the same code as the button you would press, so
 an agent can't start anything the Studio would refuse; it gets Videorc's own

@@ -28,6 +28,10 @@ pub mod copy {
     pub const BACKGROUND_FAILED: &str = "Videorc couldn't change the camera's background.";
     pub const RING_EMPTY: &str = "Say what to change: on, brightness, width or warmth.";
     pub const RING_FAILED: &str = "Videorc couldn't change the Ring light.";
+    pub const ROOM_MEDIA_EMPTY: &str = "Say what to change: microphone, camera or shareScreen.";
+    pub const ROOM_MEDIA_FAILED: &str = "Videorc couldn't change what you send to the room.";
+    pub const SCREEN_NOT_SHAREABLE: &str = "This screen can't be shared into the room here. Use a screen or window id from list_sources.";
+    pub const ROOM_NOT_OPEN: &str = "The room is not open.";
 }
 
 impl<B: StudioBackend> Studio<B> {
@@ -225,5 +229,88 @@ impl<B: StudioBackend> Studio<B> {
             },
             result,
         )
+    }
+}
+
+impl<B: StudioBackend> Studio<B> {
+    /// Plan 266 M10 `set_room_media`: the host's microphone, camera and
+    /// screen share in the Cloud room. The room host publishes the Studio's
+    /// own microphone (muted or not) and camera (shown or not), so those go
+    /// through the Studio's switches; the screen share is the same backend
+    /// call the room host sends. Camera on and a screen share ask under the
+    /// switch (catalog, R3).
+    pub(super) async fn agent_set_room_media(self: &Arc<Self>, args: &Value) -> AgentIntentOutcome {
+        let microphone = args.get("microphone").and_then(Value::as_bool);
+        let camera = args.get("camera").and_then(Value::as_bool);
+        let screen = args.get("shareScreen");
+        if microphone.is_none() && camera.is_none() && screen.is_none() {
+            return AgentIntentOutcome::refused(copy::ROOM_MEDIA_EMPTY);
+        }
+        if !self.talk_show_room_open() {
+            return AgentIntentOutcome::refused(copy::ROOM_NOT_OPEN);
+        }
+        let mut said = Vec::new();
+        let mut result = json!({});
+        if let Some(on) = microphone {
+            let mode = if on {
+                super::MicrophoneMode::Unmute
+            } else {
+                super::MicrophoneMode::Mute
+            };
+            if !self.set_microphone_muted(mode).await {
+                return AgentIntentOutcome::refused(copy::ROOM_MEDIA_FAILED);
+            }
+            result["microphone"] = json!(on);
+            said.push(if on {
+                "Your microphone is on in the room."
+            } else {
+                "Your microphone is muted in the room."
+            });
+        }
+        if let Some(on) = camera {
+            let camera_source = self.snapshot().sources.scene.and_then(|scene| {
+                scene
+                    .sources
+                    .into_iter()
+                    .find(|source| source.kind == videorc_protocol::SceneSourceKind::Camera)
+            });
+            let Some(source) = camera_source else {
+                return AgentIntentOutcome::refused(copy::NO_CAMERA);
+            };
+            if !self.set_source_visible(&source.id, on).await {
+                return AgentIntentOutcome::refused(copy::ROOM_MEDIA_FAILED);
+            }
+            result["camera"] = json!(on);
+            said.push(if on {
+                "Your camera is on in the room."
+            } else {
+                "Your camera is off in the room."
+            });
+        }
+        if let Some(screen) = screen {
+            let params = match screen.as_str() {
+                Some(source_id) => match super::room_media::screen_params(source_id) {
+                    Some(params) => params,
+                    None => return AgentIntentOutcome::refused(copy::SCREEN_NOT_SHAREABLE),
+                },
+                None => super::room_media::stop_screen_params(),
+            };
+            match self
+                .backend
+                .livestream_request(super::room_media::SCREEN_SET, params)
+                .await
+            {
+                Ok(answer) if screen.is_null() || super::room_media::held(&answer) => {}
+                Ok(_) => return AgentIntentOutcome::refused(copy::ROOM_NOT_OPEN),
+                Err(error) => return AgentIntentOutcome::refused(error.message),
+            }
+            result["shareScreen"] = screen.clone();
+            said.push(if screen.is_null() {
+                "Your screen share stopped."
+            } else {
+                "Your screen is shared into the room."
+            });
+        }
+        AgentIntentOutcome::ok(said.join(" "), result)
     }
 }
