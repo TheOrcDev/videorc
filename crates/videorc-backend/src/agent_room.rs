@@ -71,6 +71,70 @@ fn room_open_in(status: &crate::cloud_show::CloudStatus) -> bool {
         .is_some_and(|room| room.phase != crate::cloud_talk::CloudRoomPhase::Closed)
 }
 
+/// Plan 266 R1 (app by-eye of #3155): the tools that only work in an open
+/// Cloud room. They're refused before any card, so the streamer is never
+/// asked to allow what can't run.
+pub const ROOM_ONLY: [&str; 4] = [
+    "handle_guest",
+    "set_stage",
+    "set_cloud_recording",
+    "set_room_media",
+];
+
+/// Why a room call can't run, said before any card: no open room, or a
+/// guest id that isn't in it (`handle_guest`). `set_room` without `open`
+/// needs a room too. `None`: ask (or run) as usual.
+pub fn refuse_before_ask(
+    state: &AppState,
+    tool: &str,
+    args: &Value,
+) -> Option<(&'static str, &'static str)> {
+    let room_tool = ROOM_ONLY.contains(&tool)
+        || (tool == "set_room" && args.get("open").and_then(Value::as_bool) != Some(true));
+    if !room_tool {
+        return None;
+    }
+    refusal_in(&crate::cloud_show_status(state), tool, args)
+}
+
+fn refusal_in(
+    status: &crate::cloud_show::CloudStatus,
+    tool: &str,
+    args: &Value,
+) -> Option<(&'static str, &'static str)> {
+    let open = status
+        .room
+        .as_ref()
+        .filter(|room| room.phase == crate::cloud_talk::CloudRoomPhase::Open);
+    let Some(room) = open else {
+        // Closing a room that is on its way up or down still runs.
+        let closing = tool == "set_room"
+            && args.get("close").and_then(Value::as_bool) == Some(true)
+            && room_open_in(status);
+        return (!closing).then_some((codes::NOT_FOUND, copy::NO_ROOM));
+    };
+    if tool == "handle_guest" {
+        let id = args
+            .get("guestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let known = if matches!(action, "let-in" | "decline") {
+            room.requests.iter().any(|request| request.request_id == id)
+        } else {
+            room.guests.iter().any(|guest| guest.guest_id == id)
+        };
+        if !known {
+            return Some((codes::NOT_FOUND, copy::GUEST_MISSING));
+        }
+    }
+    None
+}
+
 fn answer(
     result: Option<Result<crate::cloud_show::CloudStatus, (&'static str, String)>>,
     said: &str,
@@ -451,5 +515,77 @@ mod tests {
             status.room = Some(room);
             assert_eq!(room_open_in(&status), open, "{phase:?}");
         }
+    }
+    /// App by-eye of #3155: with no open room the room tools are refused
+    /// before any card; an unknown guest id too; a known one goes on.
+    #[test]
+    fn room_calls_are_refused_before_any_card() {
+        use crate::cloud_talk::CloudRoomPhase;
+        let closed = crate::cloud_show::CloudShowRuntime::default().status();
+        for (tool, args) in [
+            (
+                "handle_guest",
+                json!({ "guestId": "guest-test-1", "action": "ban" }),
+            ),
+            ("set_stage", json!({ "layout": "solo" })),
+            ("set_cloud_recording", json!({ "recording": true })),
+            ("set_room_media", json!({ "camera": true })),
+            ("set_room", json!({ "door": true })),
+            ("set_room", json!({ "newInvite": true })),
+        ] {
+            assert_eq!(
+                refusal_in(&closed, tool, &args),
+                Some((codes::NOT_FOUND, copy::NO_ROOM)),
+                "{tool} {args}"
+            );
+        }
+        let mut open = closed.clone();
+        let mut room: crate::cloud_talk::CloudRoomStatus = serde_json::from_value(json!({
+            "phase": "open", "doorOpen": false, "declinedCount": 0,
+            "stage": {"layout": "solo", "onStage": []}, "hostAway": false,
+            "connected": true, "client": "connected", "returnEnabled": false,
+            "stageSet": true, "live": false,
+            "guests": [{ "guestId": "g1", "name": "Ada", "muted": false, "screenShareAllowed": false }],
+            "requests": [{ "requestId": "q1", "name": "Linus", "askedAt": "2026-12-17T10:00:00Z" }]
+        }))
+        .unwrap();
+        open.room = Some(room.clone());
+        let ban = |id: &str| json!({ "guestId": id, "action": "ban" });
+        assert_eq!(
+            refusal_in(&open, "handle_guest", &ban("guest-test-1")),
+            Some((codes::NOT_FOUND, copy::GUEST_MISSING))
+        );
+        assert_eq!(refusal_in(&open, "handle_guest", &ban("g1")), None);
+        assert_eq!(
+            refusal_in(
+                &open,
+                "handle_guest",
+                &json!({ "guestId": "g1", "action": "let-in" })
+            ),
+            Some((codes::NOT_FOUND, copy::GUEST_MISSING))
+        );
+        assert_eq!(
+            refusal_in(
+                &open,
+                "handle_guest",
+                &json!({ "guestId": "q1", "action": "let-in" })
+            ),
+            None
+        );
+        assert_eq!(
+            refusal_in(&open, "set_stage", &json!({ "layout": "solo" })),
+            None
+        );
+        // Closing a room on its way up still runs; nothing else does.
+        room.phase = CloudRoomPhase::Opening;
+        open.room = Some(room);
+        assert_eq!(
+            refusal_in(&open, "set_room", &json!({ "close": true })),
+            None
+        );
+        assert_eq!(
+            refusal_in(&open, "set_stage", &json!({ "layout": "solo" })),
+            Some((codes::NOT_FOUND, copy::NO_ROOM))
+        );
     }
 }

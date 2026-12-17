@@ -468,6 +468,14 @@ pub async fn run_tool(
     if let Err(sentence) = tool.validate_arguments(&arguments) {
         return ToolOutcome::refused_with(codes::INVALID, sentence);
     }
+    // A room call with no open room, or for a guest who isn't there, is
+    // refused before any card: the streamer is never asked to allow what
+    // can't run (app by-eye of #3155).
+    if let Some((code, sentence)) =
+        crate::agent_room::refuse_before_ask(state, &tool.name, &arguments)
+    {
+        return ToolOutcome::refused_with(code, sentence);
+    }
     let admitted_at = Instant::now();
     let admitted = state
         .agents
