@@ -2297,6 +2297,9 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => {}
             }
+            // B8: a session a Windows sign-out ended was reported above;
+            // a later failure is Videorc's own again.
+            inner.session.forget_ended_by_windows();
             commands.extend(inner.take_settings_hold_notice());
             inner.bootstrapped = true;
             (effects, commands)
@@ -3556,6 +3559,14 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.publish();
         self.post(commands);
+    }
+
+    /// B8: Windows ended the backend because the person began to sign out
+    /// (`BackendState::SessionEnding`). If they press Cancel, the session it
+    /// ended is reported as Windows' doing once the backend is back, not as
+    /// "stopped unexpectedly".
+    pub fn note_backend_ended_by_windows(&self) {
+        self.lock().session.note_ended_by_windows();
     }
 
     /// A read straight from the cache.
@@ -4839,6 +4850,7 @@ mod tests {
                 session_id: Some("rec-1".to_string()),
                 output_path: Some("/tmp/rec.mp4".to_string()),
                 at: Instant::now(),
+                ended_by_windows: false,
             })),
             microphone_notice: Some(Some(MicrophoneNotice {
                 audio_issues: vec![AudioIssue {

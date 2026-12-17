@@ -15,6 +15,12 @@
 //!   `WM_ENDSESSION(FALSE)`: the app withdraws the question the sign-out
 //!   raised ([`SessionEnd::Cancelled`]).
 //!
+//!   B8: Windows ends the backend and its FFmpeg (they own no window) about
+//!   100 ms before it asks the main window, on air or not. So every query
+//!   and the answer that follows it go to the app ([`SessionEnd::Query`],
+//!   [`SessionEnd::End`]), which holds the backend's restarts until Windows
+//!   answers (`videorc_app_core::session_end`).
+//!
 //! Beside the hook, [`content_room`] and [`content_resize`] are the floating
 //! Preview's `Platform::content_room` / `content_resize` (gap L3): measured
 //! from the window's real frame (`GetWindowRect` less its client area) and
@@ -77,6 +83,12 @@ struct Hook {
 /// What the main window's hook tells the app about a session end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEnd {
+    /// B8: Windows asks whether the session may end (every query, on air
+    /// or not): the backend's restarts wait for the answer.
+    Query,
+    /// B8: Windows' answer to that query: `ending` false when the sign-out
+    /// was called off (Cancel on its screen, or another app refused).
+    End { ending: bool },
     /// Windows asked while on air: the sign-out waits; put the question up.
     Asked,
     /// The person pressed Cancel on Windows' screen after the question went
@@ -98,6 +110,8 @@ thread_local! {
     static REASON_SET: Cell<bool> = const { Cell::new(false) };
     /// The question went up for this session end (a cancel withdraws it).
     static ASKED: Cell<bool> = const { Cell::new(false) };
+    /// B8: Windows asked; its `WM_ENDSESSION` answer is passed on once.
+    static QUERIED: Cell<bool> = const { Cell::new(false) };
     /// The main window, once it holds the session end.
     static SESSION_WINDOW: Cell<Option<isize>> = const { Cell::new(None) };
     /// Tells the app: sends on a channel, never touches GPUI.
@@ -170,13 +184,20 @@ unsafe extern "system" fn hooked(
             }
         }
         WM_QUERYENDSESSION if hook.holds_session_end => {
+            QUERIED.set(true);
+            notify(SessionEnd::Query);
             if let Some(answer) = query_end_session() {
                 return answer;
             }
         }
-        // The session end was cancelled (Cancel on Windows' screen).
-        WM_ENDSESSION if hook.holds_session_end && wparam == 0 => {
-            if ASKED.replace(false) {
+        WM_ENDSESSION if hook.holds_session_end => {
+            if QUERIED.replace(false) {
+                notify(SessionEnd::End {
+                    ending: wparam != 0,
+                });
+            }
+            // The session end was cancelled (Cancel on Windows' screen).
+            if wparam == 0 && ASKED.replace(false) {
                 notify(SessionEnd::Cancelled);
             }
         }
@@ -186,6 +207,7 @@ unsafe extern "system" fn hooked(
                 SESSION_WINDOW.set(None);
                 REASON_SET.set(false);
                 ASKED.set(false);
+                QUERIED.set(false);
             }
             // SAFETY: puts GPUI's procedure back on its own window.
             unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, hook.previous) };
@@ -559,19 +581,26 @@ mod tests {
         let (events, notify) = recorder();
         hold_session_end_hwnd(window.0, notify).expect("the main window holds the session end");
 
-        // Off air: Windows' answer (the system class says yes).
+        // Off air: Windows' answer (the system class says yes), and the
+        // query still reaches the app (B8: restarts wait for the answer).
         assert_ne!(query(window.0), 0);
-        assert!(events.borrow().is_empty());
+        assert_eq!(*events.borrow(), [SessionEnd::Query]);
         assert_eq!(block_reason(window.0), None);
-        // A cancelled session end that never asked withdraws nothing.
+        // A cancelled session end that never asked withdraws nothing, but
+        // its answer is passed on once.
         end_session(window.0, false);
-        assert!(events.borrow().is_empty());
+        end_session(window.0, false);
+        assert_eq!(
+            *events.borrow(),
+            [SessionEnd::Query, SessionEnd::End { ending: false }]
+        );
+        events.borrow_mut().clear();
 
         set_on_air(true).expect("the reason is set");
         assert_eq!(query(window.0), 0, "a sign-out waits");
         assert_eq!(
             *events.borrow(),
-            [SessionEnd::Asked],
+            [SessionEnd::Query, SessionEnd::Asked],
             "the question goes up"
         );
         assert_eq!(
@@ -583,14 +612,28 @@ mod tests {
         end_session(window.0, false);
         assert_eq!(
             *events.borrow(),
-            [SessionEnd::Asked, SessionEnd::Cancelled],
+            [
+                SessionEnd::Query,
+                SessionEnd::Asked,
+                SessionEnd::End { ending: false },
+                SessionEnd::Cancelled
+            ],
             "withdrawn once"
         );
+        events.borrow_mut().clear();
 
         set_on_air(false).expect("the reason is cleared");
         assert_ne!(query(window.0), 0, "off air again: a sign-out goes");
-        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(*events.borrow(), [SessionEnd::Query]);
         assert_eq!(block_reason(window.0), None);
+        // The session ends: its answer is passed on once, and nothing is
+        // withdrawn.
+        end_session(window.0, true);
+        end_session(window.0, true);
+        assert_eq!(
+            *events.borrow(),
+            [SessionEnd::Query, SessionEnd::End { ending: true }]
+        );
     }
 
     /// Review I2: a reason Windows refused is tried again, and the sign-out
@@ -628,7 +671,7 @@ mod tests {
             block_reason(window.0).as_deref(),
             Some(SESSION_END_BLOCK_REASON)
         );
-        assert_eq!(*events.borrow(), [SessionEnd::Asked]);
+        assert_eq!(*events.borrow(), [SessionEnd::Query, SessionEnd::Asked]);
         set_on_air(false).expect("cleared");
     }
 

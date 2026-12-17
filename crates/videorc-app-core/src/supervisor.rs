@@ -30,6 +30,7 @@ use crate::process::{
     SpawnOptions,
 };
 use crate::restart::{RestartDecision, RestartPolicy};
+use crate::session_end::{AfterExit, AfterSignal, SessionEndHold, SessionEndSignal};
 
 /// Electron: 30 s for the backend to finish its ordered shutdown after the
 /// prepare handshake, then a hard kill.
@@ -110,6 +111,14 @@ fn signal_name(_status: ExitStatus) -> Option<String> {
 pub const GAVE_UP_REASON: &str =
     "Backend crashed repeatedly; automatic restarts stopped. Restart Videorc to recover.";
 
+/// B8: the status line while Windows ends the session.
+pub const SESSION_ENDING_STATUS: &str =
+    "Windows is signing out, so the backend stopped. It starts again if you cancel.";
+
+/// B8: a restart asked for while Windows ends the session is refused.
+pub const RESTART_REFUSED_SESSION_ENDING: &str =
+    "Windows is signing out. The backend starts again if you cancel.";
+
 /// The backend as the app sees it. `status_text` is the status bar's copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendState {
@@ -139,6 +148,12 @@ pub enum BackendState {
     },
     Stopped {
         stray_pids: Vec<u32>,
+    },
+    /// B8: Windows is ending the session (a sign-out, shutdown or restart)
+    /// and has already ended the backend. Nothing restarts until Windows
+    /// answers: Cancel starts it once, fresh ([`crate::session_end`]).
+    SessionEnding {
+        generation: u32,
     },
 }
 
@@ -178,7 +193,8 @@ impl BackendState {
         match self {
             BackendState::Starting { .. }
             | BackendState::Restarting { .. }
-            | BackendState::Stopping { .. } => Tone::Busy,
+            | BackendState::Stopping { .. }
+            | BackendState::SessionEnding { .. } => Tone::Busy,
             BackendState::Ready { .. } => Tone::Ready,
             BackendState::Failed { .. } => Tone::Failed,
             BackendState::Stopped { stray_pids } if stray_pids.is_empty() => Tone::Stopped,
@@ -212,6 +228,7 @@ impl BackendState {
             ),
             BackendState::Failed { reason, .. } => reason.clone(),
             BackendState::Stopping { .. } => "Stopping the backend…".to_string(),
+            BackendState::SessionEnding { .. } => SESSION_ENDING_STATUS.to_string(),
             BackendState::Stopped { stray_pids } if stray_pids.is_empty() => {
                 "Backend stopped".to_string()
             }
@@ -263,7 +280,23 @@ pub struct Supervisor {
     state: watch::Receiver<BackendState>,
     stop_tx: watch::Sender<bool>,
     restart_tx: mpsc::UnboundedSender<RestartRequest>,
+    session_end_tx: mpsc::UnboundedSender<SessionEndSignal>,
     task: JoinHandle<StopOutcome>,
+}
+
+/// B8: what the main window hears from Windows about a session end, for
+/// the supervisor's hold ([`crate::session_end`]). Cloneable and `Send`; a
+/// send never blocks, so a window procedure may call it.
+#[derive(Clone)]
+pub struct SupervisorSessionEnd {
+    tx: mpsc::UnboundedSender<SessionEndSignal>,
+}
+
+impl SupervisorSessionEnd {
+    pub fn signal(&self, signal: SessionEndSignal) {
+        // A supervisor that has stopped has nothing left to hold.
+        let _ = self.tx.send(signal);
+    }
 }
 
 /// One restart asked for, answered when the new generation is spawning (or
@@ -321,12 +354,21 @@ impl Supervisor {
         });
         let (stop_tx, stop_rx) = watch::channel(false);
         let (restart_tx, restart_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(config, state_tx, stop_rx, restart_rx));
+        let (session_end_tx, session_end_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(config, state_tx, stop_rx, restart_rx, session_end_rx));
         Self {
             state: state_rx,
             stop_tx,
             restart_tx,
+            session_end_tx,
             task,
+        }
+    }
+
+    /// B8: the handle the main window tells about Windows' session end.
+    pub fn session_end(&self) -> SupervisorSessionEnd {
+        SupervisorSessionEnd {
+            tx: self.session_end_tx.clone(),
         }
     }
 
@@ -429,7 +471,12 @@ async fn run(
     state_tx: watch::Sender<BackendState>,
     mut stop_rx: watch::Receiver<bool>,
     mut restart_rx: mpsc::UnboundedReceiver<RestartRequest>,
+    session_end_rx: mpsc::UnboundedReceiver<SessionEndSignal>,
 ) -> StopOutcome {
+    let mut session = SessionEndWatch {
+        hold: SessionEndHold::new(),
+        rx: session_end_rx,
+    };
     let logger = config.logger.clone();
     let set = |state: BackendState| {
         let _ = state_tx.send(state);
@@ -565,7 +612,7 @@ async fn run(
     let mut policy = RestartPolicy::new();
     let mut generation: u32 = 0;
     let mut attempt: Option<u32> = None;
-    loop {
+    'generations: loop {
         generation += 1;
         set(BackendState::Starting {
             generation,
@@ -628,7 +675,7 @@ async fn run(
                 logger.error(format!(
                     "Backend generation {generation} exited before READY: {error}"
                 ));
-                let decision = policy.on_crash(Instant::now());
+                let decision = crash_decision(&mut session, &mut policy);
                 let tail: Vec<String> = error.to_string().lines().map(str::to_string).collect();
                 evidence.record(
                     &logger,
@@ -637,29 +684,34 @@ async fn run(
                         generation,
                         code: None,
                         signal: None,
-                        attempt: Some(decision.attempt()),
+                        attempt: decision.as_ref().map(RestartDecision::attempt),
                         uptime_ms: started_at.elapsed().as_millis() as u64,
                         intentional: false,
                         windows_status: None,
                         stderr_tail: stderr_tail_for_record(&tail),
                     },
                 );
-                match handle_decision(
+                let mut waits = Waits {
+                    logger: &logger,
+                    stop_rx: &mut stop_rx,
+                    restart_rx: &mut restart_rx,
+                    session: &mut session,
+                    policy: &mut policy,
+                };
+                match after_exit(
                     decision,
                     generation,
                     ExitSummary {
                         code: None,
                         signal: None,
                     },
-                    &logger,
                     &set,
-                    &mut stop_rx,
-                    &mut restart_rx,
+                    &mut waits,
                 )
                 .await
                 {
                     Flow::Restart(next_attempt) => {
-                        attempt = Some(next_attempt);
+                        attempt = next_attempt;
                         continue;
                     }
                     Flow::Stopped(outcome) => return outcome,
@@ -698,56 +750,71 @@ async fn run(
         });
 
         let mut process = process;
-        let exit = tokio::select! {
-            status = process.wait_exit() => status.ok(),
-            _ = wait_stop(&mut stop_rx) => {
-                return stop_generation(process, generation, &config, &ledger, &logger, &set, true)
-                    .await;
-            }
-            Some(request) = restart_rx.recv() => {
-                // S2.6b: a permission grant's restart. Every request waiting
-                // now shares this one (Electron's `backendRestartInProgress`).
-                let mut replies = vec![request.reply];
-                while let Ok(also) = restart_rx.try_recv() {
-                    replies.push(also.reply);
-                }
-                logger.info(&request.reason);
-                // Not `Stopped`: a fresh generation follows, and `wait_ready`
-                // takes `Stopped` as final.
-                let outcome =
-                    stop_generation(process, generation, &config, &ledger, &logger, &set, false)
+        let exit = loop {
+            tokio::select! {
+                status = process.wait_exit() => break status.ok(),
+                _ = wait_stop(&mut stop_rx) => {
+                    return stop_generation(process, generation, &config, &ledger, &logger, &set, true)
                         .await;
-                if !outcome.stray_pids.is_empty() || outcome.report.is_none() {
-                    for reply in replies {
-                        let _ = reply.send(Err(RESTART_REFUSED_UNCONFIRMED.to_string()));
+                }
+                Some(request) = restart_rx.recv() => {
+                    // B8: no new backend while Windows ends the session; it
+                    // would be ended within milliseconds.
+                    if session.hold.holding() {
+                        let _ = request
+                            .reply
+                            .send(Err(RESTART_REFUSED_SESSION_ENDING.to_string()));
+                        continue;
                     }
-                    logger.error(RESTART_REFUSED_UNCONFIRMED);
-                    set(BackendState::Failed {
-                        generation,
-                        reason: RESTART_REFUSED_UNCONFIRMED.to_string(),
-                    });
-                    wait_stop_refusing(&mut stop_rx, &mut restart_rx, RESTART_REFUSED_UNCONFIRMED)
-                        .await;
-                    set(BackendState::Stopped {
-                        stray_pids: outcome.stray_pids.clone(),
-                    });
-                    return outcome;
-                }
-                if *stop_rx.borrow() {
-                    for reply in replies {
-                        let _ = reply.send(Err("Videorc is quitting.".to_string()));
+                    // S2.6b: a permission grant's restart. Every request waiting
+                    // now shares this one (Electron's `backendRestartInProgress`).
+                    let mut replies = vec![request.reply];
+                    while let Ok(also) = restart_rx.try_recv() {
+                        replies.push(also.reply);
                     }
-                    set(BackendState::Stopped {
-                        stray_pids: outcome.stray_pids.clone(),
-                    });
-                    return outcome;
+                    logger.info(&request.reason);
+                    // Not `Stopped`: a fresh generation follows, and `wait_ready`
+                    // takes `Stopped` as final.
+                    let outcome =
+                        stop_generation(process, generation, &config, &ledger, &logger, &set, false)
+                            .await;
+                    if !outcome.stray_pids.is_empty() || outcome.report.is_none() {
+                        for reply in replies {
+                            let _ = reply.send(Err(RESTART_REFUSED_UNCONFIRMED.to_string()));
+                        }
+                        logger.error(RESTART_REFUSED_UNCONFIRMED);
+                        set(BackendState::Failed {
+                            generation,
+                            reason: RESTART_REFUSED_UNCONFIRMED.to_string(),
+                        });
+                        wait_stop_refusing(&mut stop_rx, &mut restart_rx, RESTART_REFUSED_UNCONFIRMED)
+                            .await;
+                        set(BackendState::Stopped {
+                            stray_pids: outcome.stray_pids.clone(),
+                        });
+                        return outcome;
+                    }
+                    if *stop_rx.borrow() {
+                        for reply in replies {
+                            let _ = reply.send(Err("Videorc is quitting.".to_string()));
+                        }
+                        set(BackendState::Stopped {
+                            stray_pids: outcome.stray_pids.clone(),
+                        });
+                        return outcome;
+                    }
+                    for reply in replies {
+                        let _ = reply.send(Ok(()));
+                    }
+                    // A fresh start, never a crash: the ladder is untouched.
+                    attempt = None;
+                    continue 'generations;
                 }
-                for reply in replies {
-                    let _ = reply.send(Ok(()));
+                // B8: Windows asks to end the session, or answered. The backend
+                // still runs here; if Windows ends it, the exit above holds.
+                Some(signal) = session.rx.recv() => {
+                    let _ = session.hold.signal(signal);
                 }
-                // A fresh start, never a crash: the ladder is untouched.
-                attempt = None;
-                continue;
             }
         };
 
@@ -811,7 +878,7 @@ async fn run(
             summary.signal.as_deref(),
             cfg!(windows),
         );
-        let decision = policy.on_crash(Instant::now());
+        let decision = crash_decision(&mut session, &mut policy);
         if should_record_exit(classification.cause, summary.code) {
             evidence.record(
                 &logger,
@@ -820,7 +887,7 @@ async fn run(
                     generation,
                     code: summary.code,
                     signal: summary.signal.clone(),
-                    attempt: Some(decision.attempt()),
+                    attempt: decision.as_ref().map(RestartDecision::attempt),
                     uptime_ms: uptime.as_millis() as u64,
                     intentional: classification.intentional,
                     windows_status: classification.windows_status,
@@ -828,18 +895,15 @@ async fn run(
                 },
             );
         }
-        match handle_decision(
-            decision,
-            generation,
-            summary,
-            &logger,
-            &set,
-            &mut stop_rx,
-            &mut restart_rx,
-        )
-        .await
-        {
-            Flow::Restart(next_attempt) => attempt = Some(next_attempt),
+        let mut waits = Waits {
+            logger: &logger,
+            stop_rx: &mut stop_rx,
+            restart_rx: &mut restart_rx,
+            session: &mut session,
+            policy: &mut policy,
+        };
+        match after_exit(decision, generation, summary, &set, &mut waits).await {
+            Flow::Restart(next_attempt) => attempt = next_attempt,
             Flow::Stopped(outcome) => return outcome,
         }
     }
@@ -847,23 +911,126 @@ async fn run(
 
 #[allow(clippy::large_enum_variant)] // one per backend exit; not worth a Box
 enum Flow {
-    Restart(u32),
+    /// Start the next generation: the ladder's attempt, or `None` for a
+    /// fresh start (B8: after Windows' session end was called off).
+    Restart(Option<u32>),
     Stopped(StopOutcome),
 }
 
-#[allow(clippy::too_many_arguments)]
+/// B8: the hold while Windows ends the session, and the main window's
+/// signals that move it.
+struct SessionEndWatch {
+    hold: SessionEndHold,
+    rx: mpsc::UnboundedReceiver<SessionEndSignal>,
+}
+
+impl SessionEndWatch {
+    /// The signals that queued while the supervisor was busy (a spawn, a
+    /// reap). None of them can restart anything: the backend is only noted
+    /// as lost after this.
+    fn drain(&mut self) {
+        while let Ok(signal) = self.rx.try_recv() {
+            let _ = self.hold.signal(signal);
+        }
+    }
+
+    /// A signal while the backend is down: `true` when it should start
+    /// again, fresh.
+    fn signal_while_down(&mut self, signal: SessionEndSignal) -> bool {
+        let restart = self.hold.signal(signal) == AfterSignal::RestartFresh;
+        // A query while the backend is already gone (Windows ends it before
+        // it asks the window): it is lost to this session end.
+        if !restart && self.hold.holding() {
+            let _ = self.hold.backend_exited();
+        }
+        restart
+    }
+}
+
+/// What the waits between generations listen to.
+struct Waits<'a> {
+    logger: &'a Logger,
+    stop_rx: &'a mut watch::Receiver<bool>,
+    restart_rx: &'a mut mpsc::UnboundedReceiver<RestartRequest>,
+    session: &'a mut SessionEndWatch,
+    policy: &'a mut RestartPolicy,
+}
+
+/// The ladder's decision for a backend that just ended, or `None` while
+/// Windows ends the session (B8): such an exit is no crash and spends none
+/// of the budget.
+fn crash_decision(
+    session: &mut SessionEndWatch,
+    policy: &mut RestartPolicy,
+) -> Option<RestartDecision> {
+    session.drain();
+    match session.hold.backend_exited() {
+        AfterExit::Restart => Some(policy.on_crash(Instant::now())),
+        AfterExit::Hold | AfterExit::StayDown => None,
+    }
+}
+
+/// After an exit: the ladder's decision, or the session end's hold.
+async fn after_exit(
+    decision: Option<RestartDecision>,
+    generation: u32,
+    exit: ExitSummary,
+    set: &impl Fn(BackendState),
+    waits: &mut Waits<'_>,
+) -> Flow {
+    match decision {
+        Some(decision) => handle_decision(decision, generation, exit, set, waits).await,
+        None => wait_session_end(generation, set, waits).await,
+    }
+}
+
+/// B8: Windows is ending the session and the backend is gone. Nothing
+/// restarts (a backend started now is ended within milliseconds) until
+/// Windows answers: Cancel starts one, fresh, with the crash budget reset;
+/// a session that ends takes the app with it, so this waits for the quit.
+async fn wait_session_end(
+    generation: u32,
+    set: &impl Fn(BackendState),
+    waits: &mut Waits<'_>,
+) -> Flow {
+    waits.logger.warn(format!(
+        "Windows is ending the session: backend generation {generation} is not restarted until it answers."
+    ));
+    set(BackendState::SessionEnding { generation });
+    loop {
+        tokio::select! {
+            _ = wait_stop(waits.stop_rx) => {
+                set(BackendState::Stopped { stray_pids: Vec::new() });
+                return Flow::Stopped(StopOutcome::default());
+            }
+            Some(request) = waits.restart_rx.recv() => {
+                let _ = request
+                    .reply
+                    .send(Err(RESTART_REFUSED_SESSION_ENDING.to_string()));
+            }
+            Some(signal) = waits.session.rx.recv() => {
+                if waits.session.signal_while_down(signal) {
+                    *waits.policy = RestartPolicy::new();
+                    waits.logger.info(
+                        "Windows' session end was called off: starting the backend again, fresh.",
+                    );
+                    return Flow::Restart(None);
+                }
+            }
+        }
+    }
+}
+
 async fn handle_decision(
     decision: RestartDecision,
     generation: u32,
     exit: ExitSummary,
-    logger: &Logger,
     set: &impl Fn(BackendState),
-    stop_rx: &mut watch::Receiver<bool>,
-    restart_rx: &mut mpsc::UnboundedReceiver<RestartRequest>,
+    waits: &mut Waits<'_>,
 ) -> Flow {
     match decision {
         RestartDecision::Restart { attempt, delay } => {
-            logger.warn(format!(
+            waits.logger.warn(format!(
                 "Restarting backend in {}ms (attempt {attempt}/{}).",
                 delay.as_millis(),
                 RestartPolicy::ladder_len()
@@ -874,22 +1041,55 @@ async fn handle_decision(
                 delay,
                 exit,
             });
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => Flow::Restart(attempt),
-                _ = wait_stop(stop_rx) => {
-                    set(BackendState::Stopped { stray_pids: Vec::new() });
-                    Flow::Stopped(StopOutcome::default())
+            let sleep = tokio::time::sleep(delay);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => return Flow::Restart(Some(attempt)),
+                    _ = wait_stop(waits.stop_rx) => {
+                        set(BackendState::Stopped { stray_pids: Vec::new() });
+                        return Flow::Stopped(StopOutcome::default());
+                    }
+                    // B8: Windows ends the backend about 100 ms before it
+                    // asks the main window, so the query usually lands here.
+                    Some(signal) = waits.session.rx.recv() => {
+                        if waits.session.signal_while_down(signal) {
+                            *waits.policy = RestartPolicy::new();
+                            return Flow::Restart(None);
+                        }
+                        if waits.session.hold.holding() {
+                            return wait_session_end(generation, set, waits).await;
+                        }
+                    }
                 }
             }
         }
         RestartDecision::GiveUp { .. } => {
             let reason = GAVE_UP_REASON.to_string();
-            logger.error(&reason);
+            waits.logger.error(&reason);
             set(BackendState::Failed {
                 generation,
                 reason: reason.clone(),
             });
-            wait_stop_refusing(stop_rx, restart_rx, &reason).await;
+            // B8: restarts the sign-out screen spent can still come back
+            // when the person presses Cancel.
+            loop {
+                tokio::select! {
+                    _ = wait_stop(waits.stop_rx) => break,
+                    Some(request) = waits.restart_rx.recv() => {
+                        let _ = request.reply.send(Err(reason.clone()));
+                    }
+                    Some(signal) = waits.session.rx.recv() => {
+                        if waits.session.signal_while_down(signal) {
+                            *waits.policy = RestartPolicy::new();
+                            return Flow::Restart(None);
+                        }
+                        if waits.session.hold.holding() {
+                            return wait_session_end(generation, set, waits).await;
+                        }
+                    }
+                }
+            }
             set(BackendState::Stopped {
                 stray_pids: Vec::new(),
             });

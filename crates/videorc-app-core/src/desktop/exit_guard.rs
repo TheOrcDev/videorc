@@ -44,8 +44,14 @@ impl AppExitKind {
 /// `ShutdownBlockReasonCreate`, which takes at most 255 characters
 /// (`MAX_STR_BLOCKREASON` less the NUL), and puts the End livestream
 /// question up behind Windows' screen.
+///
+/// B8: by the time Windows shows its screen, the livestream has already
+/// ended. Windows ends every process that owns no window (the backend and
+/// its FFmpeg) as the sign-out starts, before it asks any window, and
+/// Cancel can't bring them back. So the reason says so, and what Cancel
+/// still gives: Videorc, ready to go live again.
 pub const SESSION_END_BLOCK_REASON: &str =
-    "A livestream is on air. End it in Videorc first, or your viewers lose the stream.";
+    "Signing out already ended your livestream. Press Cancel to stay and go live again in Videorc.";
 
 /// `LiveExitGuard`.
 #[derive(Debug, Clone, Default)]
@@ -238,11 +244,15 @@ mod tests {
     }
 
     #[test]
-    fn the_sign_out_reason_fits_windows_and_names_the_way_out() {
+    fn the_sign_out_reason_fits_windows_and_tells_the_truth() {
         // `MAX_STR_BLOCKREASON` is 256 UTF-16 units with the NUL.
         assert!(SESSION_END_BLOCK_REASON.encode_utf16().count() < 256);
         assert!(SESSION_END_BLOCK_REASON.is_ascii());
-        assert!(SESSION_END_BLOCK_REASON.contains("End it in Videorc"));
+        // B8: the stream has already ended when Windows shows its screen;
+        // the reason never promises that ending it in Videorc saves it.
+        assert!(SESSION_END_BLOCK_REASON.contains("already ended"));
+        assert!(SESSION_END_BLOCK_REASON.contains("Cancel"));
+        assert!(!SESSION_END_BLOCK_REASON.contains("End it in Videorc"));
     }
 
     #[test]

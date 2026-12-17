@@ -491,17 +491,36 @@ pub struct RecordingFailedNotice {
     pub session_id: Option<String>,
     pub output_path: Option<String>,
     pub at: Instant,
+    /// B8: Windows ended the session's engine when it began to sign out
+    /// (the person then pressed Cancel): no surprise, so the notice says so.
+    pub ended_by_windows: bool,
 }
 
 impl RecordingFailedNotice {
     /// `sessionRuntimeNoticeTitle` for this kind.
     pub fn title(&self) -> &'static str {
-        if self.activity.is_live() {
+        if self.ended_by_windows {
+            if self.activity.is_live() {
+                crate::notices::copy::WINDOWS_SIGN_OUT_ENDED_LIVESTREAM
+            } else {
+                crate::notices::copy::WINDOWS_SIGN_OUT_ENDED_RECORDING
+            }
+        } else if self.activity.is_live() {
             crate::notices::copy::LIVESTREAM_STOPPED_UNEXPECTEDLY
         } else {
             crate::notices::copy::RECORDING_STOPPED_UNEXPECTEDLY
         }
     }
+}
+
+/// B8: what a session Windows ended at sign-out says, by what it did.
+fn windows_sign_out_message(activity: SessionActivity) -> String {
+    let mut message = crate::notices::copy::WINDOWS_SIGN_OUT_ENDED_DETAIL.to_string();
+    if activity.saves_recording() {
+        message.push(' ');
+        message.push_str(crate::notices::copy::WINDOWS_SIGN_OUT_RECORDING_RECOVERED);
+    }
+    message
 }
 
 /// What the UI does about a status change. None of these is state: the
@@ -567,6 +586,9 @@ pub struct SessionState {
     runtime_notice: Option<RecordingFailedNotice>,
     /// `recordingFailureSessionRef`: one failure notice per session.
     failure_dedupe_key: Option<String>,
+    /// B8: Windows ended the backend for a sign-out the person may still
+    /// cancel; the next failure notice (the session it ended) says so.
+    ended_by_windows: bool,
     start_lifecycle: Option<StartLifecycle>,
     /// The start in flight is the cloud's Resume (`rpc ===
     /// 'cloud.show.resume'`, plan 184 C5b): its failure reads "Couldn't
@@ -617,6 +639,7 @@ impl SessionState {
             start_failure: None,
             runtime_notice: None,
             failure_dedupe_key: None,
+            ended_by_windows: false,
             start_lifecycle: None,
             start_resumes: false,
             start_pending: false,
@@ -851,19 +874,25 @@ impl SessionState {
             return None;
         }
         let activity = self.last_activity;
-        let message = status.message.clone().unwrap_or_else(|| {
-            if activity.is_live() {
-                crate::notices::copy::COULDNT_FINISH_LIVESTREAM.to_string()
-            } else {
-                crate::notices::copy::COULDNT_FINISH_RECORDING.to_string()
-            }
-        });
+        let ended_by_windows = std::mem::take(&mut self.ended_by_windows);
+        let message = if ended_by_windows {
+            windows_sign_out_message(activity)
+        } else {
+            status.message.clone().unwrap_or_else(|| {
+                if activity.is_live() {
+                    crate::notices::copy::COULDNT_FINISH_LIVESTREAM.to_string()
+                } else {
+                    crate::notices::copy::COULDNT_FINISH_RECORDING.to_string()
+                }
+            })
+        };
         let notice = RecordingFailedNotice {
             activity,
             message,
             session_id,
             output_path: status.output_path.clone(),
             at: now,
+            ended_by_windows,
         };
         self.failure_dedupe_key = Some(dedupe_key);
         self.runtime_notice = Some(notice.clone());
@@ -881,6 +910,19 @@ impl SessionState {
         self.last_activity = activity;
         self.raise_failure(status, now)
             .map(SessionEffect::RecordingFailed)
+    }
+
+    /// B8: Windows ended the backend because the person began to sign out
+    /// (`BackendState::SessionEnding`). A session it ended is reported, once
+    /// the backend is back after a Cancel, as Windows' doing.
+    pub fn note_ended_by_windows(&mut self) {
+        self.ended_by_windows = true;
+    }
+
+    /// B8: the backend is back and its recovery was read: a later failure
+    /// is Videorc's own again.
+    pub fn forget_ended_by_windows(&mut self) {
+        self.ended_by_windows = false;
     }
 
     /// `dismissSessionRuntimeNotice`.
@@ -1922,5 +1964,54 @@ mod tests {
             effect,
             Some(SessionEffect::RecordingFailed(notice)) if notice.activity == SessionActivity::LiveStream
         ));
+    }
+
+    /// B8: a session a Windows sign-out ended (the person then pressed
+    /// Cancel and the backend came back) is reported as Windows' doing,
+    /// once; the next failure is "stopped unexpectedly" again.
+    #[test]
+    fn a_session_windows_ended_at_sign_out_says_so_once() {
+        let now = Instant::now();
+        let failed = |id: &str| status(RecordingState::Failed, Some(id));
+        let notice_of = |effect: Option<SessionEffect>| match effect {
+            Some(SessionEffect::RecordingFailed(notice)) => notice,
+            other => panic!("a failure notice, not {other:?}"),
+        };
+
+        let mut back = SessionState::new();
+        back.note_ended_by_windows();
+        let notice =
+            notice_of(back.recover_failure(&failed("w1"), SessionActivity::LiveStream, now));
+        assert!(notice.ended_by_windows);
+        assert_eq!(notice.title(), "Windows sign-out ended the livestream");
+        assert!(notice.message.contains("as soon as a sign-out starts"));
+        assert!(
+            !notice.message.contains("Library"),
+            "a livestream saved no file"
+        );
+        let notice =
+            notice_of(back.recover_failure(&failed("w2"), SessionActivity::Recording, now));
+        assert!(!notice.ended_by_windows, "spent by the first notice");
+        assert_eq!(notice.title(), "Recording stopped unexpectedly");
+
+        // A recording says where its media goes.
+        let mut recording = SessionState::new();
+        recording.note_ended_by_windows();
+        let notice = notice_of(recording.recover_failure(
+            &failed("w3"),
+            SessionActivity::RecordAndStream,
+            now,
+        ));
+        assert_eq!(notice.title(), "Windows sign-out ended the livestream");
+        assert!(notice.message.contains("Library"));
+
+        // A mark the backend's return found no session for never reaches a
+        // later, real failure.
+        let mut idle = SessionState::new();
+        idle.note_ended_by_windows();
+        idle.forget_ended_by_windows();
+        let notice =
+            notice_of(idle.recover_failure(&failed("w4"), SessionActivity::Recording, now));
+        assert_eq!(notice.title(), "Recording stopped unexpectedly");
     }
 }
