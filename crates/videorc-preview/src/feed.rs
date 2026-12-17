@@ -2040,6 +2040,10 @@ struct ScenePolicy {
     /// still held its slot (`scene-reload-superseded`): each is tried again
     /// after `scene_reload_retry_delay`, as the renderer's reload effect does.
     superseded: u32,
+    /// Win11 VM grind: the commits refused in a row because they named a
+    /// picture the backend hasn't registered yet (see
+    /// `scene_waits_for_a_background`).
+    background_waits: u32,
 }
 
 impl ScenePolicy {
@@ -2077,6 +2081,15 @@ impl ScenePolicy {
         self.committed = Some(params);
         self.held = false;
         self.superseded = 0;
+        self.background_waits = 0;
+    }
+
+    /// The commit named a picture still being registered: the same scene is
+    /// tried again after [`BACKGROUND_WAIT`], as a change would be.
+    fn background_wait(&mut self) -> Duration {
+        self.background_waits = self.background_waits.saturating_add(1);
+        self.due = Some(tokio::time::Instant::now() + BACKGROUND_WAIT);
+        BACKGROUND_WAIT
     }
 
     /// #1639: the engine refused the commit because a session still held its
@@ -2115,6 +2128,46 @@ fn retry_superseded_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
         Level::Info,
         &format!(
             "[preview] the Studio's scene waits: a session still holds the engine (scene-reload-superseded); trying again in {} ms",
+            wait.as_millis()
+        ),
+    );
+}
+
+/// How soon a commit naming a picture the backend doesn't know yet is tried
+/// again, and how many times (10 s in all) before it is the warning it was.
+/// Registering every bundled picture took about 4.6 s on the Win11 VM, so the
+/// retry is short and steady, not the superseded backoff (1, 3, 7 s).
+const BACKGROUND_WAIT: Duration = Duration::from_millis(250);
+const BACKGROUND_WAITS: u32 = 40;
+
+/// Win11 VM grind (2026-12-17): at each READY the app registers its pictures
+/// one by one (`bundled_backgrounds`), and the first commit can name one (a
+/// live background's still) before it is registered. The backend refuses it
+/// (`managed-background-rejected`, "... is not registered.") and the Preview
+/// waited about 5 s for the watchdog's resync on every launch with a live
+/// background. Such a commit is tried again every [`BACKGROUND_WAIT`]; a
+/// picture that never registers is a warning after [`BACKGROUND_WAITS`].
+fn scene_waits_for_a_background(error: &anyhow::Error, policy: &ScenePolicy) -> bool {
+    policy.background_waits < BACKGROUND_WAITS
+        && error.chain().any(|cause| {
+            cause.downcast_ref::<RpcError>().is_some_and(|error| {
+                error.code == "managed-background-rejected"
+                    && error.message.contains("is not registered")
+            })
+        })
+}
+
+/// The commit named a picture still being registered: try again soon, and
+/// say so once per streak.
+fn retry_background_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
+    let wait = policy.background_wait();
+    if policy.background_waits > 1 {
+        return;
+    }
+    config.logger.log(
+        Level::Info,
+        &format!(
+            "[preview] the Studio's scene waits: its background picture is still being registered; trying again in {} ms",
             wait.as_millis()
         ),
     );
@@ -2399,6 +2452,7 @@ async fn session_body(
         Some(params) => match commit_scene(control, &params, config, telemetry, "connected").await {
             Ok(_) => policy.committed(params),
             Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+            Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
             Err(error) => config.logger.log(
                 Level::Warn,
                 &format!("[preview] the Studio's scene was not committed: {error:#}"),
@@ -2611,6 +2665,7 @@ async fn session_body(
                     match commit_scene(control, &params, config, telemetry, "the Studio's scene changed").await {
                         Ok(_) => policy.committed(params),
                         Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+                        Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
                         Err(error) => config.logger.log(Level::Warn, &format!("[preview] the Studio's scene was not committed: {error:#}")),
                     }
                 }
@@ -3829,6 +3884,40 @@ mod tests {
         assert!(!scene_reload_was_superseded(&anyhow!(
             "the scene was not applied: idle"
         )));
+    }
+
+    /// Win11 VM grind: a commit naming a picture still being registered is
+    /// tried again every 250 ms for 10 s; other refusals stay warnings.
+    #[test]
+    fn a_picture_still_being_registered_is_waited_for_ten_seconds() {
+        let unregistered = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "managed-background-rejected",
+            "scene.load_from_capture_config failed: Managed background asset live-silk-satin is not registered.",
+        ))
+        .context("scene.load_from_capture_config");
+        let mut policy = ScenePolicy::default();
+        for _ in 0..40 {
+            assert!(scene_waits_for_a_background(&unregistered, &policy));
+            assert_eq!(policy.background_wait(), Duration::from_millis(250));
+        }
+        assert!(!scene_waits_for_a_background(&unregistered, &policy));
+        // These waits leave the superseded backoff alone, and a commit that
+        // lands starts the count again.
+        assert_eq!(policy.superseded, 0);
+        policy.committed(scene(videorc_protocol::LayoutPreset::ScreenOnly));
+        assert!(scene_waits_for_a_background(&unregistered, &policy));
+
+        let other = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "managed-background-rejected",
+            "Background path is outside the managed folder.",
+        ));
+        assert!(!scene_waits_for_a_background(
+            &other,
+            &ScenePolicy::default()
+        ));
+        assert!(!scene_reload_was_superseded(&unregistered));
     }
 
     /// S3.1b: the renderer's reload effect: a change commits once its wait
