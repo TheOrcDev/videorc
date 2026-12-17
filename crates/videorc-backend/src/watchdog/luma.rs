@@ -13,10 +13,11 @@
 //!   The noise is read on the bright side of the floor (upper quartile), so
 //!   a camera's grain clipped at 0 cannot shrink it. Faint grain everywhere
 //!   never counts; text, edges and small bright areas do.
-//! - A bright pixel is detail only inside a cluster of at least 6 touching
-//!   bright pixels (scaled up with the frame). A text stroke is connected;
-//!   a hot pixel or a noise tail stands alone, so a covered camera with a
-//!   few hot pixels stays black.
+//! - A bright pixel is detail only inside a cluster of at least 10 touching
+//!   bright pixels (more on a frame over 1080p, never fewer). A text stroke
+//!   is connected and long; a hot pixel (even smeared to 3x3 by a camera's
+//!   scaler) or a noise tail is small, so a covered camera with a few hot
+//!   pixels stays black.
 //! - The detail is looked for pixel by pixel along 360 rows (every third at
 //!   1080p), because 13 px text is made of 1 px strokes that a sparse grid
 //!   steps over.
@@ -26,8 +27,9 @@
 //!   word. The scan stops as soon as it has seen more than a pointer.
 //! - A dark video has no sharp detail but its shading changes across the
 //!   frame: the means of 16x9 blocks spread more than 10 levels apart, where
-//!   black (noisy, or a covered camera's slight vignette) stays flat. A flat
-//!   frame skips the detail scan entirely.
+//!   black (noisy, or a covered camera's slight vignette) stays flat. A
+//!   shaded frame is a picture whatever it holds, so it skips the detail
+//!   scan entirely.
 
 use super::checks::BLACK_LUMA;
 
@@ -48,10 +50,12 @@ const NOISE_MARGIN_PER_SPREAD: u32 = 9;
 /// Rows the detail scan reads in any frame (every third at 1080p).
 pub const DETAIL_ROWS: u32 = 360;
 
-/// The fewest touching bright pixels that are detail, at 1080p (scaled by
-/// the frame's shorter side). A hot pixel, even smeared to 2x2 by the
-/// camera's scaler, is fewer; the smallest stroke of 12 px text is more.
-pub const MIN_CLUSTER_1080P: u32 = 6;
+/// The fewest touching bright pixels that are detail, at 1080p and below
+/// (scaled up by the frame's shorter side above it, never down). A hot
+/// pixel's size comes from how the camera is scaled onto the canvas, not
+/// from the canvas: smeared to 3x3 it is 9, fewer than this; the smallest
+/// stroke of 12 px text is more.
+pub const MIN_CLUSTER_1080P: u32 = 10;
 
 /// The largest pointer, as a box side at 1080p (scaled by the frame's
 /// shorter side): a 32 pt pointer captured at 2x and scaled into the canvas
@@ -135,7 +139,7 @@ fn pointer_box(width: u32, height: u32) -> u32 {
     scaled(POINTER_BOX_1080P, width, height).max(8)
 }
 
-/// The most pixels a cluster check ever needs (a 4K frame needs 12).
+/// The most pixels a cluster check ever needs (a 4K frame needs 20).
 const CLUSTER_CAP: usize = 32;
 
 /// Whether the bright pixel at (x, y) touches at least `need - 1` other
@@ -237,7 +241,8 @@ fn read_frame(width: u32, height: u32, luma_at: impl Fn(u32, u32) -> u8) -> Pict
     // frame is a picture whatever it holds.
     let detail = (mean < BLACK_LUMA && block_range <= MAX_BLOCK_RANGE).then(|| {
         let bright = |x: u32, y: u32| x < width && y < height && luma_at(x, y) > detail_threshold;
-        let need = (scaled(MIN_CLUSTER_1080P, width, height) as usize).clamp(4, CLUSTER_CAP);
+        let need = (scaled(MIN_CLUSTER_1080P, width, height) as usize)
+            .clamp(MIN_CLUSTER_1080P as usize, CLUSTER_CAP);
         let pointer = pointer_box(width, height);
         let step = (height / DETAIL_ROWS).max(1);
         let mut detail = Detail::default();
@@ -381,18 +386,30 @@ mod tests {
     const INK: u8 = 245;
     const MUTED: u8 = 161;
 
-    /// A 1080p grey frame (one luma byte a pixel) the tests draw into, read
-    /// as BGRA like the macOS target.
-    struct Frame(Vec<u8>);
+    /// A grey frame (one luma byte a pixel), 1080p unless sized, that the
+    /// tests draw into and read on both production paths.
+    struct Frame {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    }
 
     impl Frame {
         fn filled(luma: u8) -> Self {
-            Self(vec![luma; (W * H) as usize])
+            Self::sized(W, H, luma)
+        }
+
+        fn sized(width: u32, height: u32, luma: u8) -> Self {
+            Self {
+                width,
+                height,
+                pixels: vec![luma; (width * height) as usize],
+            }
         }
 
         fn set(&mut self, x: u32, y: u32, luma: u8) {
-            if x < W && y < H {
-                self.0[(y * W + x) as usize] = luma;
+            if x < self.width && y < self.height {
+                self.pixels[(y * self.width + x) as usize] = luma;
             }
         }
 
@@ -416,7 +433,7 @@ mod tests {
                     ".....", ".....", ".###.", "#...#", "#...#", "#...#", "#...#", ".###.",
                 ],
                 [
-                    "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+                    ".##..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..##.",
                 ],
                 [
                     ".....", ".....", ".###.", "#...#", "#####", "#....", "#...#", ".###.",
@@ -446,19 +463,26 @@ mod tests {
 
         /// Read as BGRA, like the macOS target.
         fn read(&self) -> PictureReading {
-            let bgra: Vec<u8> = self.0.iter().flat_map(|&v| [v, v, v, 255]).collect();
-            read_rgba(&bgra, W, H, W as usize * 4, true).unwrap()
+            let bgra: Vec<u8> = self.pixels.iter().flat_map(|&v| [v, v, v, 255]).collect();
+            read_rgba(
+                &bgra,
+                self.width,
+                self.height,
+                self.width as usize * 4,
+                true,
+            )
+            .unwrap()
         }
 
         /// Read as a video-range Y plane, like the Windows and Linux path:
         /// the picture quantised to 219 steps from 16.
         fn read_y(&self) -> PictureReading {
             let plane: Vec<u8> = self
-                .0
+                .pixels
                 .iter()
                 .map(|&v| (16 + (u32::from(v) * 219 + 127) / 255) as u8)
                 .collect();
-            read_y_plane(&plane, W, H, W as usize, true).unwrap()
+            read_y_plane(&plane, self.width, self.height, self.width as usize, true).unwrap()
         }
 
         /// Both production readings.
@@ -481,27 +505,37 @@ mod tests {
     /// Gaussian sensor noise (Box-Muller, so with its real tails) from a
     /// fixed seed, clamped to 0..=255 like a camera's output.
     fn noise(mean: f64, sigma: f64, seed: u64) -> Frame {
+        noise_sized(W, H, mean, sigma, seed)
+    }
+
+    fn noise_sized(width: u32, height: u32, mean: f64, sigma: f64, seed: u64) -> Frame {
         let mut uniform = uniforms(seed);
-        let mut pixels = Vec::with_capacity((W * H) as usize);
-        while pixels.len() < (W * H) as usize {
+        let size = (width * height) as usize;
+        let mut pixels = Vec::with_capacity(size);
+        while pixels.len() < size {
             let radius = (-2.0 * (1.0 - uniform()).ln()).sqrt();
             let angle = std::f64::consts::TAU * uniform();
             for z in [radius * angle.cos(), radius * angle.sin()] {
                 pixels.push((mean + sigma * z).round().clamp(0.0, 255.0) as u8);
             }
         }
-        pixels.truncate((W * H) as usize);
-        Frame(pixels)
+        pixels.truncate(size);
+        Frame {
+            width,
+            height,
+            pixels,
+        }
     }
 
-    /// `count` hot pixels, each a 2x2 speck at luma 200 (a scaler smears a
-    /// sensor's hot pixel), scattered over the frame.
-    fn add_hot_pixels(frame: &mut Frame, count: u32, seed: u64) {
+    /// `count` hot pixels, each a `size`x`size` speck at luma 200 (a
+    /// camera's scaler smears a sensor's hot pixel), scattered over the
+    /// frame.
+    fn add_hot_pixels(frame: &mut Frame, count: u32, size: u32, seed: u64) {
         let mut uniform = uniforms(seed);
         for _ in 0..count {
-            let x = (uniform() * f64::from(W - 2)) as u32;
-            let y = (uniform() * f64::from(H - 2)) as u32;
-            frame.rect(x, y, 2, 2, 200);
+            let x = (uniform() * f64::from(frame.width - size)) as u32;
+            let y = (uniform() * f64::from(frame.height - size)) as u32;
+            frame.rect(x, y, size, size, 200);
         }
     }
 
@@ -598,23 +632,29 @@ mod tests {
 
     #[test]
     fn a_covered_camera_with_hot_pixels_reads_black() {
-        // A hot pixel stands alone; text strokes touch. Scattered specks
-        // far apart are not a picture.
-        for (mean, sigma) in [(4.0, 3.0), (6.0, 5.0)] {
-            for count in [3, 6, 12] {
-                let mut frame = noise(mean, sigma, u64::from(count));
-                add_hot_pixels(&mut frame, count, 0xdead_beef + u64::from(count));
-                for (path, reading) in frame.readings() {
-                    assert!(
-                        reading.is_black(),
-                        "{count} hot pixels on noise of mean {mean}, sigma {sigma} on {path}: {reading:?}"
-                    );
+        // A hot pixel is a small speck; text strokes are long and touch.
+        // Scattered specks far apart are not a picture, on a 720p canvas
+        // too, and smeared to 3x3.
+        for (width, height) in [(1280, 720), (W, H)] {
+            for size in [1, 2, 3] {
+                for (mean, sigma) in [(4.0, 3.0), (6.0, 5.0)] {
+                    for count in [3, 6, 12] {
+                        let seed = u64::from(count * 10 + size);
+                        let mut frame = noise_sized(width, height, mean, sigma, seed);
+                        add_hot_pixels(&mut frame, count, size, 0xdead_beef + seed);
+                        for (path, reading) in frame.readings() {
+                            assert!(
+                                reading.is_black(),
+                                "{count} hot pixels of {size}x{size} at {width}x{height} on noise of mean {mean}, sigma {sigma} on {path}: {reading:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
         // With a pointer too.
         let mut frame = noise(4.0, 3.0, 11);
-        add_hot_pixels(&mut frame, 12, 12);
+        add_hot_pixels(&mut frame, 12, 3, 12);
         (pointers()[2].1)(&mut frame, 600, 300);
         for (path, reading) in frame.readings() {
             assert!(reading.is_black(), "{path}: {reading:?}");
@@ -631,7 +671,7 @@ mod tests {
                 let (dx, dy) = (f64::from(x) - cx, f64::from(y) - cy);
                 let lift = amplitude * (1.0 - (dx * dx + dy * dy) / corner);
                 let at = (y * W + x) as usize;
-                frame.0[at] = (f64::from(frame.0[at]) + lift).round().min(255.0) as u8;
+                frame.pixels[at] = (f64::from(frame.pixels[at]) + lift).round().min(255.0) as u8;
             }
         }
         frame
@@ -688,6 +728,28 @@ mod tests {
                     assert!(
                         !reading.is_black(),
                         "{word} at +{offset} on {path}: {reading:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_a_720p_canvas_never_reads_black() {
+        let status = "Viewers 12   Chat 3   Bitrate 6000 kbps   Dropped 0   Uptime 01:02:03";
+        for (text, y, ink) in [
+            (status, 700, MUTED),
+            ("Videorc", 10, INK),
+            ("Stream Manager", 10, INK),
+        ] {
+            for offset in 0..3 {
+                let mut frame = Frame::sized(1280, 720, GROUND);
+                frame.text(64, y + offset, text, ink);
+                for (path, reading) in frame.readings() {
+                    assert!(reading.mean < BLACK_LUMA, "{text} on {path}: {reading:?}");
+                    assert!(
+                        !reading.is_black(),
+                        "{text} at +{offset} at 720p on {path}: {reading:?}"
                     );
                 }
             }
@@ -766,7 +828,7 @@ mod tests {
         let mut strided = vec![16u8; 2048 * H as usize];
         for y in 0..H {
             for x in 0..W {
-                let v = ui.0[(y * W + x) as usize];
+                let v = ui.pixels[(y * W + x) as usize];
                 strided[(y * 2048 + x) as usize] = (16 + u32::from(v) * 219 / 255) as u8;
             }
         }
