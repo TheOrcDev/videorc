@@ -1458,3 +1458,22 @@ async fn stop_with_no_session_and_no_live_room_refuses() {
         .await;
     assert!(!outcome.ok);
 }
+
+/// Review #3155 (6): sharing puts the host's screen on stage, stopping takes
+/// the tile off, and a stop with nothing on stage changes nothing.
+#[test]
+fn room_media_share_puts_the_host_screen_on_stage_and_stop_takes_it_off() {
+    use crate::guests::stage_screens::screens_of;
+    use crate::guests::wire::{Stage, StageLayout};
+    use crate::studio::agent_camera::room_media_stage_for;
+    let stage = Stage {
+        layout: StageLayout::SideBySide,
+        on_stage: vec!["host:s1".into(), "g1".into()],
+        ..Stage::default()
+    };
+    let shared = room_media_stage_for(&stage, "host:s1", true).expect("a new stage");
+    assert_eq!(screens_of(&shared), vec!["host:s1".to_string()]);
+    let stopped = room_media_stage_for(&shared, "host:s1", false).expect("a new stage");
+    assert!(screens_of(&stopped).is_empty());
+    assert_eq!(room_media_stage_for(&stage, "host:s1", false), None);
+}

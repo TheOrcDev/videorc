@@ -269,22 +269,32 @@ fn through_items(schema: &Value) -> &Value {
 /// `a.b` names `properties.a.properties.b` in an object schema; a list on
 /// the way is stepped through (`destinations.quality`: each item's).
 fn schema_has_path(schema: &Value, path: &str) -> bool {
+    // `a.b=value`: one value of an enum argument is GPUI only (R7).
+    if let Some((path, value)) = path.split_once('=') {
+        return schema_at(schema, path).is_some_and(|at| {
+            at.get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(value)))
+        });
+    }
+    schema_at(schema, path).is_some()
+}
+
+fn schema_at<'a>(schema: &'a Value, path: &str) -> Option<&'a Value> {
     let mut at = schema;
     for part in path.split('.') {
-        match through_items(at)
-            .get("properties")
-            .and_then(|properties| properties.get(part))
-        {
-            Some(next) => at = next,
-            None => return false,
-        }
+        at = through_items(at).get("properties")?.get(part)?;
     }
-    true
+    Some(at)
 }
 
 /// Remove `a.b` from an object schema (and from its `required`), stepping
 /// through lists.
 fn strip_schema_path(schema: &mut Value, path: &str) {
+    if let Some((path, value)) = path.split_once('=') {
+        strip_enum_value(schema, path, value);
+        return;
+    }
     let mut parts: Vec<&str> = path.split('.').collect();
     let Some(last) = parts.pop() else {
         return;
@@ -315,7 +325,30 @@ fn strip_schema_path(schema: &mut Value, path: &str) {
 
 /// Whether `a.b` is present (and not null) in a call's arguments; through
 /// a list, in any of its items.
+/// Remove one value from the enum at `a.b`, stepping through lists.
+fn strip_enum_value(schema: &mut Value, path: &str, value: &str) {
+    let mut at = schema;
+    for part in path.split('.') {
+        if at.get("items").is_some() {
+            at = &mut at["items"];
+        }
+        match at
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut(part))
+        {
+            Some(next) => at = next,
+            None => return,
+        }
+    }
+    if let Some(values) = at.get_mut("enum").and_then(Value::as_array_mut) {
+        values.retain(|v| v.as_str() != Some(value));
+    }
+}
+
 fn arguments_have_path(arguments: &Value, path: &str) -> bool {
+    if let Some((path, value)) = path.split_once('=') {
+        return arguments_have_value(arguments, path, value);
+    }
     if let Some(items) = arguments.as_array() {
         return items.iter().any(|item| arguments_have_path(item, path));
     }
@@ -324,6 +357,20 @@ fn arguments_have_path(arguments: &Value, path: &str) -> bool {
         Some((first, rest)) => arguments
             .get(first)
             .is_some_and(|next| arguments_have_path(next, rest)),
+    }
+}
+
+fn arguments_have_value(arguments: &Value, path: &str, value: &str) -> bool {
+    if let Some(items) = arguments.as_array() {
+        return items
+            .iter()
+            .any(|item| arguments_have_value(item, path, value));
+    }
+    match path.split_once('.') {
+        None => arguments.get(path).and_then(Value::as_str) == Some(value),
+        Some((first, rest)) => arguments
+            .get(first)
+            .is_some_and(|next| arguments_have_value(next, rest, value)),
     }
 }
 
@@ -559,9 +606,17 @@ impl AgentTool {
     }
 
     /// The ask card's sentence, filled like the notice (`fill_notice`).
+    #[cfg(test)]
     pub fn fill_ask(&self, agent: &str, arguments: &Value) -> Option<String> {
         let text = self.ask.as_ref()?;
         Some(fill_placeholders(text, agent, arguments, None))
+    }
+
+    /// `fill_ask` with the facts the card reads from Videorc's state
+    /// (`agent_confirm::ask_facts`): the arguments first, then the facts.
+    pub fn fill_ask_with(&self, agent: &str, arguments: &Value, facts: &Value) -> Option<String> {
+        let text = self.ask.as_ref()?;
+        Some(fill_placeholders(text, agent, arguments, Some(facts)))
     }
 
     /// The MCP `Tool` wire shape: name, title, description, both schemas and
@@ -2010,6 +2065,36 @@ mod tests {
 
     /// Plan 266 R7: an Electron Studio never sees a GPUI-only argument, and
     /// a call that gives one is caught before the relay.
+    /// Review #3155 (14): `open_window`'s Mac and Linux pages are GPUI-only
+    /// values: Electron's list keeps only its three windows, and a call for
+    /// a page is a GPUI-only argument there (`not-in-this-app`).
+    #[test]
+    fn open_window_pages_are_gpui_only_values() {
+        let catalog = super::catalog();
+        let tool = catalog.tool("open_window").unwrap();
+        let electron = tool.mcp_tool_for(Some(AgentApp::Electron));
+        assert_eq!(
+            electron["inputSchema"]["properties"]["window"]["enum"],
+            serde_json::json!(["stream-manager", "notes", "preview"])
+        );
+        let gpui = tool.mcp_tool_for(Some(AgentApp::Gpui));
+        assert_eq!(
+            gpui["inputSchema"]["properties"]["window"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(
+            tool.gpui_only_argument(&serde_json::json!({ "window": "library" })),
+            Some("window=library")
+        );
+        assert_eq!(
+            tool.gpui_only_argument(&serde_json::json!({ "window": "notes" })),
+            None
+        );
+    }
+
     #[test]
     fn gpui_only_arguments_are_stripped_for_electron_and_found_in_calls() {
         let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();

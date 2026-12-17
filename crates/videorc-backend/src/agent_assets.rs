@@ -219,6 +219,14 @@ pub async fn edit_asset(state: &AppState, _agent: &AgentIdentity, args: Value) -
                 let _ = state.database.reorder_stream_screens(&ids);
             }
             let _ = crate::publish_stream_screen_list(state);
+            // `screens.rename`'s own event: the takeover on air shows its new
+            // name in the Studio.
+            if name.is_some()
+                && let Ok(Some(active)) = state.database.active_stream_screen()
+                && active.id == screen.id
+            {
+                state.emit_event("screens.active.changed", active);
+            }
             ToolOutcome::ok(
                 format!("{} is saved.", screen.name),
                 Some(json!({ "kind": "takeover", "asset": takeover_projection(&screen) })),

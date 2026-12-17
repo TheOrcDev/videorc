@@ -211,8 +211,18 @@ pub fn create_params(name: &str, client: &str, sets: &[String], ask_first: bool)
 }
 
 /// `agents.update`'s params from an agent's Tool sets sheet.
-pub fn update_params(id: &str, sets: &[String], ask_first: bool) -> Value {
-    serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
+/// `agents.update`'s params. `toolSets` goes only when the sets differ from
+/// what the sheet opened with (`opened`): R5 widens a pre-266 agent's grant
+/// only when the streamer changes its sets, never on a Save that only
+/// flips the switch.
+pub fn update_params(id: &str, sets: &[String], opened: &[String], ask_first: bool) -> Value {
+    let chosen: std::collections::BTreeSet<&String> = sets.iter().collect();
+    let before: std::collections::BTreeSet<&String> = opened.iter().collect();
+    if chosen == before {
+        serde_json::json!({ "id": id, "askFirst": ask_first })
+    } else {
+        serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
+    }
 }
 
 /// The row's line: its sets' names, and "Asks first" when the switch is on.
@@ -830,8 +840,19 @@ mod tests {
             json!({ "name": "Claude Desktop", "client": "claude-desktop", "toolSets": ["look"], "askFirst": true })
         );
         assert_eq!(
-            update_params("a", &["setup".to_string()], false),
+            update_params("a", &["setup".to_string()], &["look".to_string()], false),
             json!({ "id": "a", "toolSets": ["setup"], "askFirst": false })
+        );
+        // Review #3155 (8): only the switch changed, so no `toolSets`: a
+        // pre-266 agent keeps its plan 209 grant (R5).
+        assert_eq!(
+            update_params(
+                "a",
+                &["look".to_string(), "setup".to_string()],
+                &["setup".to_string(), "look".to_string()],
+                true
+            ),
+            json!({ "id": "a", "askFirst": true })
         );
         let agent: AgentSummary = serde_json::from_value(json!({
             "id": "a", "name": "Cursor", "toolSets": ["arrange", "look"], "askFirst": true,

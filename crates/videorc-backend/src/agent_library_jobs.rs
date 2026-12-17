@@ -26,6 +26,9 @@ pub mod copy {
     pub const HISTORY_FAILED: &str = "Videorc couldn't read that recording's chat.";
     pub const RELATIVE: &str = "Give the file's full path on this computer.";
     pub const NO_FILE: &str = "There's no file at that path.";
+    pub const FOLDER_MISSING: &str = "Your recordings folder isn't there any more. Choose it again on the Output page, then import.";
+    pub const FOLDER_LEFT_BEHIND: &str = "Your recordings folder didn't come over from the old app. Choose it again on the Output page, then import.";
+    pub const IMPORT_FAILED: &str = "Videorc couldn't import that file";
 }
 
 /// `read_recording_chat`: at most this many messages per page.
@@ -91,7 +94,7 @@ pub async fn manage_clean_cut(
                 "The Clean cut is cancelled.",
                 Some(clean_cut_projection(&job)),
             ),
-            Err(sentence) => ToolOutcome::refused(sentence),
+            Err(sentence) => ToolOutcome::refused(without_paths(&sentence)),
         },
         _ => {
             if job.state != videorc_protocol::CleanCutJobState::Ready {
@@ -176,7 +179,7 @@ pub async fn reduce_noise(state: &AppState, _agent: &AgentIdentity, args: Value)
                 "Noise reduction is cancelled.",
                 Some(json!({ "recordingId": id, "status": "cancelled" })),
             ),
-            Err(sentence) => ToolOutcome::refused(sentence),
+            Err(sentence) => ToolOutcome::refused(without_paths(&sentence)),
         };
     }
     match crate::noise_cleanup::start(
@@ -250,28 +253,83 @@ pub async fn read_recording_chat(
     )
 }
 
-/// The recordings folder the streamer chose (`videorc.recordingsFolder`,
-/// the GPUI app's key: read, never written here, D4), or "" for the
-/// default folder.
-fn chosen_recordings_folder(state: &AppState) -> String {
-    let Ok(snapshot) = state.database.ui_settings_snapshot() else {
-        return String::new();
-    };
-    let Some(stored) = snapshot.entries.get("videorc.recordingsFolder") else {
-        return String::new();
-    };
-    let text = match stored {
+/// Where an import goes: the folder the streamer chose, as the app reads it
+/// (`StoredFolder::read`: `videorc.recordingsFolder`, else a path Electron's
+/// own settings still hold; read, never written here, D4).
+#[derive(Debug, PartialEq, Eq)]
+enum ImportFolder {
+    /// No folder chosen: the default folder.
+    Default,
+    Chosen(String),
+    /// Chosen, but gone: `sessions.import` would refuse, so this does too.
+    Missing,
+    /// Electron's folder handle, which this app can't follow.
+    LeftBehind,
+}
+
+fn stored_json(entries: &std::collections::BTreeMap<String, Value>, key: &str) -> Option<Value> {
+    match entries.get(key)? {
         Value::String(text) => serde_json::from_str::<Value>(text).ok(),
         other => Some(other.clone()),
+    }
+}
+
+fn import_folder_from(entries: &std::collections::BTreeMap<String, Value>) -> ImportFolder {
+    let checked = |path: &str| {
+        if std::path::Path::new(path).is_dir() {
+            ImportFolder::Chosen(path.to_string())
+        } else {
+            ImportFolder::Missing
+        }
     };
-    text.and_then(|folder| {
-        folder
-            .get("path")
+    let absolute = |path: &&str| std::path::Path::new(path).is_absolute();
+    if let Some(folder) = stored_json(entries, "videorc.recordingsFolder")
+        && let Some(path) = folder.get("path").and_then(Value::as_str).filter(absolute)
+    {
+        return checked(path);
+    }
+    let Some(electron) = stored_json(entries, "videorc.settings") else {
+        return ImportFolder::Default;
+    };
+    let text = |key: &str| {
+        electron
+            .get(key)
             .and_then(Value::as_str)
-            .map(str::to_string)
-    })
-    .filter(|path| std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_dir())
-    .unwrap_or_default()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(path) = text("outputDirectory").filter(absolute) {
+        return checked(path);
+    }
+    if text("outputDirectoryHandle").is_some() {
+        return ImportFolder::LeftBehind;
+    }
+    ImportFolder::Default
+}
+
+fn import_folder(state: &AppState) -> ImportFolder {
+    match state.database.ui_settings_snapshot() {
+        Ok(snapshot) => import_folder_from(&snapshot.entries),
+        Err(_) => ImportFolder::Default,
+    }
+}
+
+/// D11: a sentence for an agent with no path in it (ffprobe's stderr and
+/// "Could not create {dir}" name folders and files on this computer).
+fn without_paths(sentence: &str) -> String {
+    let words: Vec<&str> = sentence
+        .split_whitespace()
+        .map(|word| {
+            let bare = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ':'));
+            // Any slash: a path with spaces leaves its later parts as words.
+            if bare.contains('/') || bare.starts_with('~') || bare.contains(":\\") {
+                "[path]"
+            } else {
+                word
+            }
+        })
+        .collect();
+    words.join(" ")
 }
 
 /// `import_recording`: a video file on this computer into the Library, in
@@ -293,7 +351,16 @@ pub async fn import_recording(
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return ToolOutcome::refused_with(codes::NOT_FOUND, copy::NO_FILE);
     }
-    let folder = chosen_recordings_folder(state);
+    let folder = match import_folder(state) {
+        ImportFolder::Default => String::new(),
+        ImportFolder::Chosen(path) => path,
+        ImportFolder::Missing => {
+            return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FOLDER_MISSING);
+        }
+        ImportFolder::LeftBehind => {
+            return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FOLDER_LEFT_BEHIND);
+        }
+    };
     let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
     match crate::session_ops::import_recording(state, source, &folder, &ffmpeg).await {
         Ok(id) => {
@@ -315,7 +382,11 @@ pub async fn import_recording(
                 Some(json!({ "recordingId": id })),
             )
         }
-        Err(error) => ToolOutcome::refused(format!("Videorc couldn't import that file: {error}")),
+        Err(error) => ToolOutcome::refused(format!(
+            "{}: {}",
+            copy::IMPORT_FAILED,
+            without_paths(&error.to_string())
+        )),
     }
 }
 
@@ -348,10 +419,14 @@ pub async fn repair_recording(
                     "Repairing the file. The original is kept until you restore or delete it.",
                     Some(json!({ "recordingId": id, "action": "repair" })),
                 ),
-                Err(sentence) => ToolOutcome::refused(sentence),
+                Err(sentence) => ToolOutcome::refused(without_paths(&sentence)),
             }
         }
         "restore" => {
+            // `repair.restore_file`'s own guard: never under a running job.
+            if let Some(sentence) = mutation_blocked(state, id) {
+                return ToolOutcome::refused_with(codes::BUSY, sentence);
+            }
             let Ok(params) = crate::resolve_repair_restore_params(state, session, role) else {
                 return ToolOutcome::refused_with(codes::NOT_FOUND, copy::FAILED);
             };
@@ -364,7 +439,7 @@ pub async fn repair_recording(
                     },
                     Some(json!({ "recordingId": id, "action": "restore", "restored": restored })),
                 ),
-                Err(sentence) => ToolOutcome::refused(sentence),
+                Err(sentence) => ToolOutcome::refused(without_paths(&sentence)),
             }
         }
         _ => {
@@ -376,18 +451,18 @@ pub async fn repair_recording(
                     if assessment.reasons.is_empty() {
                         "The file looks fine.".to_string()
                     } else {
-                        assessment.reasons.join(" ")
+                        without_paths(&assessment.reasons.join(" "))
                     },
                     Some(json!({
                         "recordingId": id,
                         "action": "check",
                         "verdict": assessment.verdict,
-                        "reasons": assessment.reasons,
+                        "reasons": assessment.reasons.iter().map(|reason| without_paths(reason)).collect::<Vec<_>>(),
                         "repairable": assessment.repairable,
                         "hasBackup": assessment.has_backup,
                     })),
                 ),
-                Err(sentence) => ToolOutcome::refused(sentence),
+                Err(sentence) => ToolOutcome::refused(without_paths(&sentence)),
             }
         }
     }
@@ -425,5 +500,57 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.text, copy::NO_NOISE_JOB);
+    }
+
+    /// Review #3155 (10): no path in a refusal, a path with spaces too.
+    #[test]
+    fn refusals_carry_no_path() {
+        let said = without_paths(
+            "Could not create /Users/me/My Movies/Videorc: Permission denied (\"/tmp/x.mp4\")",
+        );
+        assert!(!said.contains('/'), "{said}");
+        assert!(!said.contains("Users"), "{said}");
+        assert!(said.starts_with("Could not create [path]"), "{said}");
+        assert_eq!(
+            without_paths("The file looks fine."),
+            "The file looks fine."
+        );
+    }
+
+    /// Review #3155 (13): a chosen folder that's gone refuses, as
+    /// `sessions.import` would; Electron's handle refuses; a path Electron
+    /// still holds is used; nothing chosen is the default folder.
+    #[test]
+    fn the_import_folder_reads_like_the_app() {
+        use std::collections::BTreeMap;
+        let here = std::env::temp_dir();
+        let here = here.to_str().unwrap();
+        let stored = |path: &str| json!({ "path": path, "displayName": "X" }).to_string();
+        let mut entries = BTreeMap::new();
+        assert_eq!(import_folder_from(&entries), ImportFolder::Default);
+        entries.insert("videorc.recordingsFolder".into(), json!(stored(here)));
+        assert_eq!(
+            import_folder_from(&entries),
+            ImportFolder::Chosen(here.into())
+        );
+        entries.insert(
+            "videorc.recordingsFolder".into(),
+            json!(stored("/nowhere/videorc-gone-folder")),
+        );
+        assert_eq!(import_folder_from(&entries), ImportFolder::Missing);
+        let mut electron = BTreeMap::new();
+        electron.insert(
+            "videorc.settings".into(),
+            json!(json!({ "outputDirectory": here }).to_string()),
+        );
+        assert_eq!(
+            import_folder_from(&electron),
+            ImportFolder::Chosen(here.into())
+        );
+        electron.insert(
+            "videorc.settings".into(),
+            json!(json!({ "outputDirectory": "Clips", "outputDirectoryHandle": "h1" }).to_string()),
+        );
+        assert_eq!(import_folder_from(&electron), ImportFolder::LeftBehind);
     }
 }

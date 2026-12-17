@@ -181,6 +181,23 @@ impl<B: StudioBackend> Studio<B> {
         {
             return AgentIntentOutcome::refused(copy::name_taken(name));
         }
+        // Review #3155 (9): everything is checked before anything is written,
+        // and a move to the scene's own place is no move (`moved_scenes`
+        // refuses it), so the call stays idempotent.
+        let from_index = library.scenes.iter().position(|scene| scene.id == id);
+        let move_to = position
+            .map(|position| move_target(position, library.scenes.len()))
+            .filter(|to_index| Some(*to_index) != from_index);
+        if follow.is_some()
+            && !self
+                .snapshot()
+                .scenes
+                .scenes
+                .iter()
+                .any(|scene| scene.id == id && scene.app().is_some())
+        {
+            return AgentIntentOutcome::refused(copy::FOLLOW_ONLY_APPS);
+        }
         if let Some(follow) = follow {
             let listed = self
                 .snapshot()
@@ -227,12 +244,10 @@ impl<B: StudioBackend> Studio<B> {
         {
             return AgentIntentOutcome::refused(copy::NOT_SAVED);
         }
-        if let Some(position) = position {
-            let last = library.scenes.len().saturating_sub(1);
-            let to_index = (position.max(1) as usize - 1).min(last);
-            if !self.move_scene(id, to_index).await {
-                return AgentIntentOutcome::refused(copy::NOT_SAVED);
-            }
+        if let Some(to_index) = move_to
+            && !self.move_scene(id, to_index).await
+        {
+            return AgentIntentOutcome::refused(copy::NOT_SAVED);
         }
         let after = self.snapshot().scenes.library;
         let scene = after.as_ref().and_then(|library| {
@@ -406,8 +421,25 @@ impl<B: StudioBackend> Studio<B> {
     }
 }
 
+/// `edit_scene`'s 1-based `position` as the list index it moves to.
+fn move_target(position: u64, count: usize) -> usize {
+    let last = count.saturating_sub(1);
+    (usize::try_from(position.max(1)).unwrap_or(usize::MAX) - 1).min(last)
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// Review #3155 (9): a position past the end is the last place; a
+    /// position is 1-based.
+    #[test]
+    fn a_position_is_the_list_index_it_moves_to() {
+        assert_eq!(super::move_target(1, 3), 0);
+        assert_eq!(super::move_target(3, 3), 2);
+        assert_eq!(super::move_target(9, 3), 2);
+        assert_eq!(super::move_target(0, 3), 0);
+    }
+
     use super::*;
 
     #[test]

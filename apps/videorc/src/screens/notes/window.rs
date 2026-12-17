@@ -110,6 +110,9 @@ pub fn smoke_reset_flush_state(cx: &mut App) {
     }
 }
 
+const NOTES_NOT_LOADED: &str =
+    "Notes couldn't load its text. Ask the streamer to press Retry in the Notes window.";
+
 /// Plan 266 M8: an agent reads Notes, appends a line, or replaces the text.
 /// The open window's text changes as typing would (and is saved); with the
 /// window closed, the file. Answers the text as it now is.
@@ -136,6 +139,12 @@ pub fn agent_notes(
     if let Some(window) = open.window {
         return window
             .update(cx, |this, window, cx| {
+                // Review #3155 (16): after a failed load the window holds no
+                // text of the file; reading or writing it would answer the
+                // wrong words or hide the file behind the agent's.
+                if this.load_failed {
+                    return Err(NOTES_NOT_LOADED.to_string());
+                }
                 let current = this.text.read(cx).value().to_string();
                 let Some(next) = next_text(&current) else {
                     return Ok(current);

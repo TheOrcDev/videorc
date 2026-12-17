@@ -76,6 +76,8 @@ pub struct AgentToolSetsDialog {
     agent_id: String,
     agent_name: String,
     sets: Vec<String>,
+    /// The sets the sheet opened with (R5: unchanged sets aren't sent).
+    opened_sets: Vec<String>,
     ask_first: bool,
     plan_209_only: bool,
     pending: bool,
@@ -93,6 +95,7 @@ impl AgentToolSetsDialog {
             agent_id: String::new(),
             agent_name: String::new(),
             sets: Vec::new(),
+            opened_sets: Vec::new(),
             ask_first: false,
             plan_209_only: false,
             pending: false,
@@ -106,6 +109,7 @@ impl AgentToolSetsDialog {
         self.agent_id = agent.id.clone();
         self.agent_name = agent.name.clone();
         self.sets = agent.tool_sets.clone();
+        self.opened_sets = agent.tool_sets.clone();
         self.ask_first = agent.ask_first;
         self.plan_209_only = agent.plan_209_only;
         self.pending = false;
@@ -125,7 +129,12 @@ impl AgentToolSetsDialog {
         }
         self.pending = true;
         self.error = None;
-        let params = update_params(&self.agent_id, &self.sets, self.ask_first);
+        let params = update_params(
+            &self.agent_id,
+            &self.sets,
+            &self.opened_sets,
+            self.ask_first,
+        );
         let backend = self.studio.backend().clone();
         let epoch = self.epoch;
         let job = self.runtime.spawn(async move {

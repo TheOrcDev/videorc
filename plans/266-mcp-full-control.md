@@ -538,8 +538,9 @@ desktop parity tests. Extra gates: `pnpm smoke:remote-control` and
 Route: Claude Hub Opus (UI; videorc-design skill).
 
 - The ask card in the GPUI Studio: Liquid Chrome card naming the agent and
-  the action, Allow and Deny kit Buttons, a countdown; it goes when the
-  backend closes it.
+  the action, Allow and Deny kit Buttons, and how long Videorc waits (a
+  fixed line, not a ticking countdown: review #3155 finding 18); it goes
+  when the backend closes it.
 - Settings, Remote, Agents: tool sets on Connect (Q2's four on by default)
   and on each agent's row, and the switch (on for new agents).
 

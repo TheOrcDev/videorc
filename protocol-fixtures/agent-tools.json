@@ -3132,7 +3132,21 @@
       "notice": null,
       "set": "run-the-show",
       "apps": ["gpui", "electron"],
-      "gpuiOnly": [],
+      "gpuiOnly": [
+        "window=studio",
+        "window=sources",
+        "window=scene",
+        "window=captions",
+        "window=output",
+        "window=destinations",
+        "window=guests",
+        "window=avatar",
+        "window=sidekick",
+        "window=images",
+        "window=sounds",
+        "window=library",
+        "window=health"
+      ],
       "since": 209,
       "confirm": "never",
       "askWhen": null,
@@ -4520,7 +4534,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to delete a scene."
+      "ask": "{agent} wants to delete the scene {sceneName}."
     },
     {
       "name": "set_layout",
@@ -4852,7 +4866,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to delete a {kind}."
+      "ask": "{agent} wants to delete the {kind} {assetName}."
     },
     {
       "name": "edit_marker",
@@ -4918,7 +4932,7 @@
         "delete": [true]
       },
       "switchWhen": null,
-      "ask": "{agent} wants to delete a marker."
+      "ask": "{agent} wants to delete the marker {markerName}."
     },
     {
       "name": "manage_clean_cut",
@@ -5321,8 +5335,8 @@
           },
           "micMutedAfterSeconds": {
             "type": "integer",
-            "minimum": 5,
-            "maximum": 600
+            "enum": [15, 30, 60, 120],
+            "description": "How long the microphone stays muted on air before the watchdog says so: 15, 30, 60 or 120 seconds."
           },
           "systemNotifications": {
             "type": "boolean"
@@ -5863,7 +5877,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to change the SRT Camera."
+      "ask": "{agent} wants to {what}."
     },
     {
       "name": "set_live_title",
@@ -6473,7 +6487,7 @@
     {
       "name": "set_room",
       "title": "Open, close or set up the Cloud room",
-      "description": "Opens or closes the Cloud talk show's room, opens or closes its door, or makes a new invite link (the old one stops working; the new link is in the answer). Every one asks the streamer first.",
+      "description": "Opens or closes the Cloud talk show's room, opens or closes its door, or makes a new invite link (the old one stops working; the new link is in the answer). One of them per call: each asks the streamer first with a card that says exactly that.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6581,7 +6595,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to change the Cloud room (open, close, the door or a new invite link)."
+      "ask": "{agent} wants to {what}."
     },
     {
       "name": "handle_guest",
@@ -6686,7 +6700,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to {action} a guest in the Cloud room."
+      "ask": "{agent} wants to {what}."
     },
     {
       "name": "set_stage",
@@ -6751,7 +6765,7 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to change who is on the Cloud room's stage."
+      "ask": "{agent} wants to {what}."
     },
     {
       "name": "set_cloud_recording",
@@ -6803,12 +6817,12 @@
       "confirm": "ask",
       "askWhen": null,
       "switchWhen": null,
-      "ask": "{agent} wants to start or stop the Cloud recording (it records the guests)."
+      "ask": "{agent} wants to {what}."
     },
     {
       "name": "list_cloud_recordings",
       "title": "Cloud recordings",
-      "description": "Lists the Cloud talk show's recordings: id, title, when and how long, and their state. Never a download link.",
+      "description": "Lists the Cloud talk show's recordings: id, show and take, when it started, how long (seconds), its size (bytes), horizontal or vertical, its availability and when it expires. Never a download link.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -6820,11 +6834,46 @@
           "recordings": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "showId": {
+                  "type": "string"
+                },
+                "takeId": {
+                  "type": "string"
+                },
+                "startedAt": {
+                  "type": "string"
+                },
+                "seconds": {
+                  "type": "number"
+                },
+                "bytes": {
+                  "type": "number"
+                },
+                "orientation": {
+                  "enum": ["horizontal", "vertical"]
+                },
+                "availability": {
+                  "type": "string"
+                },
+                "expiresAt": {
+                  "type": "string"
+                },
+                "format": {
+                  "type": "string"
+                }
+              },
+              "required": ["id", "showId", "startedAt", "seconds", "bytes", "orientation"],
+              "additionalProperties": false
             }
           }
         },
-        "required": ["recordings"]
+        "required": ["recordings"],
+        "additionalProperties": false
       },
       "annotations": {
         "readOnlyHint": true,

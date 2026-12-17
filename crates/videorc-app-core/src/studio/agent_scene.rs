@@ -933,6 +933,12 @@ impl<B: StudioBackend> Studio<B> {
     /// Plan 266 M2: the screen's or the camera's crop, each side a share of
     /// the picture (0 to 0.95), clamped like the inspector's fields so some
     /// picture always stays. The box stays where it is.
+    ///
+    /// Review #3155 (17): the inspector's `commit_crop_to` also moves the
+    /// frame only when the box is the picture (`screen_box_is_picture`),
+    /// which needs the source's pixel size; the app knows it only for the
+    /// debug smoke screen (`scene/editor.rs`, `picture_size`), so a shipped
+    /// inspector commits the crop sides alone, as this does.
     async fn agent_crop(
         &self,
         arrange: &ArrangeSnapshot,

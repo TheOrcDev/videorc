@@ -406,36 +406,10 @@ impl<B: StudioBackend> Studio<B> {
                     "No destination has the id \"{id}\". list_destinations gives the ids."
                 ));
             };
-            let mut output = TargetPatch::default();
-            let mut has_output = false;
-            if let Some(quality) = quality {
-                match quality {
-                    Value::Null => {
-                        output = output.set("outputPreset", Value::Null);
-                        output = output.set("outputBitrateKbps", Value::Null);
-                    }
-                    Value::String(preset)
-                        if super::capture_config::video_preset(preset).is_some() =>
-                    {
-                        output = output.set("outputPreset", json!(preset));
-                    }
-                    _ => return AgentIntentOutcome::refused(copy::QUALITY_UNKNOWN),
-                }
-                has_output = true;
-            }
-            if let Some(orientation) = orientation {
-                output = output.set(
-                    "outputOrientation",
-                    if orientation == "vertical" {
-                        json!("vertical")
-                    } else {
-                        Value::Null
-                    },
-                );
-                has_output = true;
-            }
-            if has_output {
-                outputs.push((id.to_string(), output));
+            match destination_output(quality, orientation) {
+                Ok(Some(output)) => outputs.push((id.to_string(), output)),
+                Ok(None) => {}
+                Err(reason) => return AgentIntentOutcome::refused(reason),
             }
             let Some(on) = on else {
                 continue;
@@ -538,15 +512,22 @@ impl<B: StudioBackend> Studio<B> {
             return AgentIntentOutcome::refused(copy::LIVE_TITLE_MISSING);
         };
         let snapshot = self.snapshot();
-        let x = stream_targets(&snapshot.settings.capture_doc)
-            .into_iter()
-            .find(|target| target.platform == "x" && target.enabled);
-        let Some(x) = x else {
+        let targets = stream_targets(&snapshot.settings.capture_doc);
+        if !targets
+            .iter()
+            .any(|target| target.platform == "x" && target.enabled)
+        {
             return AgentIntentOutcome::refused(copy::NO_X);
-        };
-        let Some(broadcast_id) = x.platform_broadcast_id.clone() else {
+        }
+        // The Destinations panel's `liveXTarget`: on air (its status or the
+        // session's runtime row) with a broadcast id. Go Live's id outlives
+        // the stream, so an id alone is not enough.
+        let runtimes =
+            crate::livestream::setup::Runtime::read(&self.telemetry_now().stream_targets);
+        let Some(x) = crate::livestream::x_live_edit::live_x_target(&targets, &runtimes) else {
             return AgentIntentOutcome::refused(copy::X_NOT_LIVE);
         };
+        let broadcast_id = x.platform_broadcast_id.clone().unwrap_or_default();
         let mut params = json!({ "broadcastId": broadcast_id, "title": title });
         if let Some(account) = &x.account_id {
             params["accountId"] = json!(account);
@@ -562,5 +543,80 @@ impl<B: StudioBackend> Studio<B> {
             ),
             Err(error) => AgentIntentOutcome::refused(error.message),
         }
+    }
+}
+
+/// `set_destinations`' quality and orientation as the destination's patch.
+/// A quality is `TargetPatch::quality`'s: the preset with its bitrate, so a
+/// new size never streams at the old rate. An orientation is written out
+/// either way: a null falls back to the base target's, vertical for TikTok,
+/// Instagram and YouTube Vertical.
+fn destination_output(
+    quality: Option<&Value>,
+    orientation: Option<&str>,
+) -> Result<Option<TargetPatch>, &'static str> {
+    if quality.is_none() && orientation.is_none() {
+        return Ok(None);
+    }
+    let mut output = TargetPatch::default();
+    match quality {
+        None => {}
+        Some(Value::Null) => {
+            output = output
+                .set("outputPreset", Value::Null)
+                .set("outputBitrateKbps", Value::Null);
+        }
+        Some(Value::String(preset)) => {
+            let Some(spec) = super::capture_config::video_preset(preset) else {
+                return Err(copy::QUALITY_UNKNOWN);
+            };
+            let kbps = crate::livestream::targets::preset_spec(preset)
+                .map(|(.., kbps)| json!(kbps))
+                .unwrap_or_else(|| spec["bitrateKbps"].clone());
+            output = output
+                .set("outputPreset", json!(preset))
+                .set("outputBitrateKbps", kbps);
+        }
+        Some(_) => return Err(copy::QUALITY_UNKNOWN),
+    }
+    if let Some(orientation) = orientation {
+        output = output.set(
+            "outputOrientation",
+            json!(if orientation == "vertical" {
+                "vertical"
+            } else {
+                "horizontal"
+            }),
+        );
+    }
+    Ok(Some(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::livestream::targets::patch_target;
+
+    /// Review #3155 (4, 5): a new quality brings its bitrate, and horizontal
+    /// sticks on a destination whose base is vertical.
+    #[test]
+    fn a_destination_quality_brings_its_bitrate_and_horizontal_sticks() {
+        let mut config = json!({ "streaming": { "targets": [{
+            "id": "tiktok", "platform": "tiktok", "label": "TikTok", "enabled": true,
+            "authMode": "manual-rtmp", "outputPreset": "tutorial-720p30",
+            "outputBitrateKbps": 3000, "outputOrientation": "vertical"
+        }] } });
+        let patch = destination_output(Some(&json!("stream-1080p60")), Some("horizontal"))
+            .unwrap()
+            .unwrap();
+        patch_target(&mut config, "tiktok", &patch, "2026-12-17T00:00:00Z");
+        let target = &stream_targets(&config)[0];
+        assert_eq!(target.output_preset.as_deref(), Some("stream-1080p60"));
+        let (.., kbps) = crate::livestream::targets::preset_spec("stream-1080p60").unwrap();
+        assert_eq!(target.output_bitrate_kbps, Some(kbps));
+        assert_ne!(Some(kbps), Some(3000));
+        assert_eq!(target.output_orientation.as_deref(), Some("horizontal"));
+        assert_eq!(destination_output(None, None).unwrap().map(|_| ()), None);
+        assert!(destination_output(Some(&json!("nope")), None).is_err());
     }
 }

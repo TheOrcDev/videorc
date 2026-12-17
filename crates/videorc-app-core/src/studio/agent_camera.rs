@@ -304,6 +304,26 @@ impl<B: StudioBackend> Studio<B> {
                 Ok(_) => return AgentIntentOutcome::refused(copy::ROOM_NOT_OPEN),
                 Err(error) => return AgentIntentOutcome::refused(error.message),
             }
+            // The Show stage's Share and Stop: a held share goes on stage
+            // (in place of a screen already there, as with one screen
+            // picked); a stopped one comes off.
+            if let Some(next) = self.room_media_stage(!screen.is_null()) {
+                let shape = match self.snapshot().settings.capture.layout.camera_shape {
+                    videorc_protocol::CameraShape::Circle => Some("circle"),
+                    _ => Some("rounded"),
+                };
+                let params = super::room_media::stage_set_params(
+                    &next,
+                    super::room_media::host_shape_for_camera(shape),
+                );
+                if let Err(error) = self
+                    .backend
+                    .livestream_request(super::room_media::STAGE_SET, params)
+                    .await
+                {
+                    return AgentIntentOutcome::refused(error.message);
+                }
+            }
             result["shareScreen"] = screen.clone();
             said.push(if screen.is_null() {
                 "Your screen share stopped."
@@ -312,5 +332,32 @@ impl<B: StudioBackend> Studio<B> {
             });
         }
         AgentIntentOutcome::ok(said.join(" "), result)
+    }
+
+    /// The stage after the host's screen share starts or stops, when it
+    /// changes: `add_screen` / `remove_screen` for `host:{show}`.
+    fn room_media_stage(&self, sharing: bool) -> Option<crate::guests::wire::Stage> {
+        let status = self.cloud_now().status?;
+        let show = status.show.as_ref().map(|show| show.id.clone())?;
+        let room = status
+            .room
+            .as_ref()
+            .and_then(crate::guests::wire::RoomStatus::from_value)?;
+        room_media_stage_for(&room.stage, &format!("host:{show}"), sharing)
+    }
+}
+
+/// Review #3155 (6): the Show stage's rule for the host's screen.
+pub(super) fn room_media_stage_for(
+    stage: &crate::guests::wire::Stage,
+    host: &str,
+    sharing: bool,
+) -> Option<crate::guests::wire::Stage> {
+    use crate::guests::stage_screens::{add_screen, remove_screen, screens_of};
+    let on_stage = screens_of(stage).iter().any(|id| id == host);
+    match (sharing, on_stage) {
+        (true, _) => Some(add_screen(stage, host, 1)),
+        (false, true) => Some(remove_screen(stage, host)),
+        (false, false) => None,
     }
 }

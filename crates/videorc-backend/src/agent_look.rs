@@ -69,7 +69,7 @@ fn pick(source: &Value, fields: &[&str]) -> Map<String, Value> {
 }
 
 /// The Studio's projection, only while a Studio is attached.
-fn studio_surface(state: &AppState) -> Option<Value> {
+pub(crate) fn studio_surface(state: &AppState) -> Option<Value> {
     if !state.agents.studio_open() {
         return None;
     }

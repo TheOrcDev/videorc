@@ -414,14 +414,22 @@ const ANNOTATION_KEYS = [
   'openWorldHint'
 ] as const
 
-function schemaHasPath(schema: AgentToolSchema, path: string): boolean {
+function schemaAt(schema: AgentToolSchema, path: string): unknown {
   let at: unknown = schema
   for (const part of path.split('.')) {
     if (isRecord(at) && isRecord(at.items)) at = at.items
-    if (!isRecord(at) || !isRecord(at.properties) || !(part in at.properties)) return false
+    if (!isRecord(at) || !isRecord(at.properties) || !(part in at.properties)) return undefined
     at = at.properties[part]
   }
-  return true
+  return at
+}
+
+/** `a.b`, or `a.b=value` (one value of an enum argument is GPUI only, R7). */
+function schemaHasPath(schema: AgentToolSchema, path: string): boolean {
+  const [argument, value] = path.split('=', 2)
+  const at = schemaAt(schema, argument)
+  if (value === undefined) return at !== undefined
+  return isRecord(at) && Array.isArray(at.enum) && at.enum.includes(value)
 }
 
 /** Plan 266: `set`, `apps`, `gpuiOnly`, `since`, `confirm`, `askWhen` and

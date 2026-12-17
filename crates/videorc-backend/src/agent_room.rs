@@ -54,18 +54,21 @@ pub fn room_projection(status: &crate::cloud_show::CloudStatus) -> Value {
     })
 }
 
-/// Plan 266 M10 (R1): whether a Cloud room is open, so `go_live` and
+/// Plan 266 M10 (R1): whether a Cloud room is open (or opening, or
+/// closing), so `go_live` and
 /// `stop` ask first there whatever the agent's switch says: in a room they
 /// put guests on air or take them off.
 pub fn room_is_open(state: &AppState) -> bool {
     room_open_in(&crate::cloud_show_status(state))
 }
 
+/// Opening and Closing count (`output_session::project`'s rule): a room on
+/// its way up or down still decides who is on air.
 fn room_open_in(status: &crate::cloud_show::CloudStatus) -> bool {
     status
         .room
         .as_ref()
-        .is_some_and(|room| room.phase == crate::cloud_talk::CloudRoomPhase::Open)
+        .is_some_and(|room| room.phase != crate::cloud_talk::CloudRoomPhase::Closed)
 }
 
 fn answer(
@@ -326,6 +329,30 @@ pub async fn set_cloud_recording(
 
 /// Plan 266 M10 `list_cloud_recordings`: the show's cloud recordings, as the
 /// Library lists them; never a download link.
+/// One cloud recording as an agent sees it: `CloudRecordingItem`'s own
+/// facts (it holds no URL), never a download link.
+fn recording_projection(item: &crate::cloud_control_web::CloudRecordingItem) -> Value {
+    let mut out = json!({
+        "id": item.id,
+        "showId": item.show_id,
+        "startedAt": item.started_at,
+        "seconds": item.seconds,
+        "bytes": item.bytes,
+        "orientation": if item.orientation == "v" { "vertical" } else { "horizontal" },
+    });
+    for (key, value) in [
+        ("takeId", Some(item.take_id.as_str())),
+        ("expiresAt", Some(item.expires_at.as_str())),
+        ("availability", item.availability.as_deref()),
+        ("format", item.format.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            out[key] = json!(value);
+        }
+    }
+    out
+}
+
 pub async fn list_cloud_recordings(
     state: &AppState,
     _agent: &AgentIdentity,
@@ -341,30 +368,7 @@ pub async fn list_cloud_recordings(
         Ok(recordings) => recordings,
         Err(error) => return ToolOutcome::refused(format!("{error:#}")),
     };
-    let listed: Vec<Value> = recordings
-        .iter()
-        .filter_map(|recording| serde_json::to_value(recording).ok())
-        .map(|recording| {
-            let mut out = serde_json::Map::new();
-            for key in [
-                "id",
-                "title",
-                "showId",
-                "startedAt",
-                "endedAt",
-                "durationSeconds",
-                "durationMs",
-                "status",
-                "state",
-                "sizeBytes",
-            ] {
-                if let Some(value) = recording.get(key).filter(|value| !value.is_null()) {
-                    out.insert(key.into(), value.clone());
-                }
-            }
-            Value::Object(out)
-        })
-        .collect();
+    let listed: Vec<Value> = recordings.iter().map(recording_projection).collect();
     ToolOutcome::ok(
         format!("{} cloud recordings.", listed.len()),
         Some(json!({ "recordings": listed })),
@@ -395,5 +399,57 @@ mod tests {
         );
         // M10 (R1): no room, so go_live and stop follow the switch.
         assert!(!room_is_open(&state));
+    }
+
+    /// Review #3155 (7): the recording's real fields, never a link.
+    #[test]
+    fn a_cloud_recording_reads_its_real_fields() {
+        let item = crate::cloud_control_web::CloudRecordingItem {
+            id: "r1".into(),
+            show_id: "s1".into(),
+            take_id: "t1".into(),
+            availability: Some("ready".into()),
+            orientation: "v".into(),
+            started_at: "2026-12-17T10:00:00Z".into(),
+            expires_at: "2027-01-17T10:00:00Z".into(),
+            seconds: 61.5,
+            bytes: 1024.0,
+            format: Some("mp4".into()),
+            ..Default::default()
+        };
+        let seen = recording_projection(&item);
+        assert_eq!(seen["seconds"], 61.5);
+        assert_eq!(seen["bytes"], 1024.0);
+        assert_eq!(seen["availability"], "ready");
+        assert_eq!(seen["expiresAt"], "2027-01-17T10:00:00Z");
+        assert_eq!(seen["orientation"], "vertical");
+        assert_eq!(seen["format"], "mp4");
+        assert_eq!(seen["takeId"], "t1");
+        assert!(!seen.to_string().contains("http"));
+    }
+
+    /// Review #3155 (15): a room opening or closing counts as open.
+    #[test]
+    fn opening_and_closing_rooms_count_as_open() {
+        use crate::cloud_talk::CloudRoomPhase;
+        let mut status = crate::cloud_show::CloudShowRuntime::default().status();
+        assert!(!room_open_in(&status));
+        for (phase, open) in [
+            (CloudRoomPhase::Opening, true),
+            (CloudRoomPhase::Open, true),
+            (CloudRoomPhase::Closing, true),
+            (CloudRoomPhase::Closed, false),
+        ] {
+            let mut room: crate::cloud_talk::CloudRoomStatus = serde_json::from_value(json!({
+                "phase": "open", "doorOpen": false, "declinedCount": 0,
+                "stage": {"layout": "solo", "onStage": []}, "hostAway": false,
+                "connected": true, "client": "connected", "returnEnabled": false,
+                "stageSet": true, "live": false
+            }))
+            .unwrap();
+            room.phase = phase;
+            status.room = Some(room);
+            assert_eq!(room_open_in(&status), open, "{phase:?}");
+        }
     }
 }

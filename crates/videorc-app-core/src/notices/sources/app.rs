@@ -331,12 +331,16 @@ pub mod agent_ask_copy {
     pub const ALLOW: &str = "Allow";
     pub const DENY: &str = "Deny";
 
-    /// The line under the agent's sentence.
+    /// The line under the agent's sentence. Review #3155 (18): a fixed
+    /// line, not a countdown (a toast pushed again every second replays its
+    /// entrance), so it says how long Videorc waits, not how long is left.
     pub fn description(seconds_left: u64) -> String {
         if seconds_left == 0 {
             "It runs only if you allow it.".to_string()
         } else {
-            format!("It runs only if you allow it. No answer in {seconds_left} s counts as no.")
+            format!(
+                "It runs only if you allow it. Videorc waits {seconds_left} s for your answer, then counts it as no."
+            )
         }
     }
 }
@@ -661,7 +665,7 @@ mod tests {
         assert_eq!(ask.seconds_left(20_000), 0);
         assert_eq!(
             agent_ask_copy::description(9),
-            "It runs only if you allow it. No answer in 9 s counts as no."
+            "It runs only if you allow it. Videorc waits 9 s for your answer, then counts it as no."
         );
         assert!(agent_ask(&serde_json::json!({ "confirmId": "x" })).is_none());
         assert!(agent_ask(&serde_json::json!({ "sentence": "x" })).is_none());
