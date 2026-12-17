@@ -19,6 +19,7 @@ mod agent_mcp;
 mod agent_prepare;
 mod agent_prompts;
 mod agent_registry;
+mod agent_room;
 mod agent_setup;
 mod agent_sidekick;
 mod agent_tools;
@@ -14208,48 +14209,15 @@ async fn handle_text_message_with_role(
                     return ServerResponse::error(command.id, "invalid-params", error.to_string());
                 }
             };
-            let session_active = !matches!(
-                current_recording_status(state).await.state,
-                RecordingState::Idle
-            );
-            match cloud_context(state) {
-                Some(context) => match context
-                    .open_room(account::stored_session_token(), params, session_active)
-                    .await
-                {
-                    Ok(status) => {
-                        spawn_active_takeover_push(state);
-                        // Plan 249 S24: the computer that opens the room
-                        // controls it (a plain claim never takes a show).
-                        // Awaited: once the show has a controller, a command
-                        // without this process's epoch would be refused.
-                        if let Some(show) = status.show.as_ref() {
-                            note_claim(claim_cloud_controller(state, &show.id, false).await);
-                        }
-                        ServerResponse::ok(command.id, status)
-                    }
-                    Err(error) => ServerResponse::error(
-                        command.id,
-                        cloud_talk_error_code(&error, "cloud-room-open-failed"),
-                        format!("{error:#}"),
-                    ),
-                },
+            match cloud_room_open(state, params).await {
+                Some(Ok(status)) => ServerResponse::ok(command.id, status),
+                Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
                 None => cloud_unavailable(command.id),
             }
         }
-        "cloud.room.close" => match cloud_context(state) {
-            Some(context) => match context.close_room(account::stored_session_token()).await {
-                Ok(status) => {
-                    live_chat::stop_live_chat(state).await;
-                    forget_cloud_show_services_if_confirmed(state, &status);
-                    ServerResponse::ok(command.id, status)
-                }
-                Err(error) => ServerResponse::error(
-                    command.id,
-                    "cloud-room-close-failed",
-                    format!("{error:#}"),
-                ),
-            },
+        "cloud.room.close" => match cloud_room_close(state).await {
+            Some(Ok(status)) => ServerResponse::ok(command.id, status),
+            Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
             None => cloud_unavailable(command.id),
         },
         "cloud.room.resume" => match cloud_context(state) {
@@ -14720,55 +14688,9 @@ async fn handle_text_message_with_role(
         }
         "cloud.guest.act" => {
             match serde_json::from_value::<cloud_talk::GuestActParams>(command.params) {
-                Ok(params) => match cloud_context(state) {
-                    Some(context) => {
-                        // Plan 260 S1.8 (#1895): a removed or banned guest's
-                        // grant goes before the web takes them out, and stays
-                        // gone until the host lets them in again.
-                        let removes = matches!(
-                            params.action,
-                            cloud_talk::GuestAction::Remove | cloud_talk::GuestAction::Ban
-                        );
-                        let guest_id = params.guest_id.clone();
-                        // The deny's permissions update goes out first.
-                        #[cfg(backend_room)]
-                        {
-                            if removes {
-                                let applied = room_routing::deny(&guest_id);
-                                if tokio::time::timeout(Duration::from_secs(3), applied)
-                                    .await
-                                    .is_err()
-                                {
-                                    tracing::warn!(
-                                        "The removed guest's subscriptions were not confirmed revoked in 3 s; removing anyway (the deny stays)."
-                                    );
-                                }
-                            }
-                        }
-                        match context
-                            .act_on_guest(account::stored_session_token(), params)
-                            .await
-                        {
-                            Ok(status) => ServerResponse::ok(command.id, status),
-                            Err(error) => {
-                                // Only an explicit refusal lifts the deny:
-                                // after a timeout or a server error the
-                                // removal may have happened.
-                                #[cfg(backend_room)]
-                                {
-                                    if removes && cloud_talk::guest_action_refused(&error) {
-                                        room_routing::undeny(&guest_id);
-                                    }
-                                }
-                                let _ = (removes, &guest_id);
-                                ServerResponse::error(
-                                    command.id,
-                                    "cloud-guest-action-failed",
-                                    format!("{error:#}"),
-                                )
-                            }
-                        }
-                    }
+                Ok(params) => match cloud_guest_act(state, params).await {
+                    Some(Ok(status)) => ServerResponse::ok(command.id, status),
+                    Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
                     None => cloud_unavailable(command.id),
                 },
                 Err(error) => {
@@ -20052,6 +19974,110 @@ fn cloud_talk_show_open(state: &AppState) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .talk_show_open()
+}
+
+/// `cloud.room.open`'s work (plan 266 M9: shared with an agent's
+/// `set_room`): open the room, push the takeover, and take the show's
+/// controller (plan 249 S24). `None` when Cloud isn't in this build.
+pub(crate) async fn cloud_room_open(
+    state: &AppState,
+    params: cloud_talk::RoomOpenParams,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let session_active = !matches!(
+        current_recording_status(state).await.state,
+        RecordingState::Idle
+    );
+    let context = cloud_context(state)?;
+    Some(
+        match context
+            .open_room(account::stored_session_token(), params, session_active)
+            .await
+        {
+            Ok(status) => {
+                spawn_active_takeover_push(state);
+                // Plan 249 S24: the computer that opens the room
+                // controls it (a plain claim never takes a show).
+                // Awaited: once the show has a controller, a command
+                // without this process's epoch would be refused.
+                if let Some(show) = status.show.as_ref() {
+                    note_claim(claim_cloud_controller(state, &show.id, false).await);
+                }
+                Ok(status)
+            }
+            Err(error) => Err((
+                cloud_talk_error_code(&error, "cloud-room-open-failed"),
+                format!("{error:#}"),
+            )),
+        },
+    )
+}
+
+/// `cloud.room.close`'s work (shared with an agent's `set_room`): close the
+/// room, stop its live chat, and let the show's services go once confirmed.
+pub(crate) async fn cloud_room_close(
+    state: &AppState,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let context = cloud_context(state)?;
+    Some(
+        match context.close_room(account::stored_session_token()).await {
+            Ok(status) => {
+                live_chat::stop_live_chat(state).await;
+                forget_cloud_show_services_if_confirmed(state, &status);
+                Ok(status)
+            }
+            Err(error) => Err(("cloud-room-close-failed", format!("{error:#}"))),
+        },
+    )
+}
+
+/// `cloud.guest.act`'s work (shared with an agent's `handle_guest`): a
+/// removed or banned guest's grant goes before the web takes them out
+/// (plan 260 S1.8), and comes back only after an explicit refusal.
+pub(crate) async fn cloud_guest_act(
+    state: &AppState,
+    params: cloud_talk::GuestActParams,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let context = cloud_context(state)?;
+    let removes = matches!(
+        params.action,
+        cloud_talk::GuestAction::Remove | cloud_talk::GuestAction::Ban
+    );
+    let guest_id = params.guest_id.clone();
+    // The deny's permissions update goes out first.
+    #[cfg(backend_room)]
+    {
+        if removes {
+            let applied = room_routing::deny(&guest_id);
+            if tokio::time::timeout(Duration::from_secs(3), applied)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "The removed guest's subscriptions were not confirmed revoked in 3 s; removing anyway (the deny stays)."
+                );
+            }
+        }
+    }
+    Some(
+        match context
+            .act_on_guest(account::stored_session_token(), params)
+            .await
+        {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                // Only an explicit refusal lifts the deny: after a timeout
+                // or a server error the removal may have happened.
+                #[cfg(backend_room)]
+                {
+                    if removes && cloud_talk::guest_action_refused(&error) {
+                        room_routing::undeny(&guest_id);
+                    }
+                }
+                let _ = (removes, &guest_id);
+                Err(("cloud-guest-action-failed", format!("{error:#}")))
+            }
+        },
+    )
 }
 
 fn cloud_unavailable(id: String) -> ServerResponse {

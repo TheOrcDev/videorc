@@ -333,6 +333,16 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "edit_upcoming" => Some(|state, agent, args| {
             Box::pin(crate::agent_prepare::edit_upcoming(state, agent, args))
         }),
+        // Plan 266 M9 (agent_room.rs).
+        "get_room" => {
+            Some(|state, agent, args| Box::pin(crate::agent_room::get_room(state, agent, args)))
+        }
+        "set_room" => {
+            Some(|state, agent, args| Box::pin(crate::agent_room::set_room(state, agent, args)))
+        }
+        "handle_guest" => {
+            Some(|state, agent, args| Box::pin(crate::agent_room::handle_guest(state, agent, args)))
+        }
         // Plan 266 M5.
         "set_srt_camera" => Some(|state, agent, args| {
             Box::pin(crate::agent_setup::set_srt_camera(state, agent, args))
