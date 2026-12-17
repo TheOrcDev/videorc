@@ -30,6 +30,22 @@ printf 'OWNERSHIP {"token":"%s","pid":%s,"parentPid":%s}\n' "$VIDEORC_BACKEND_OW
 case "$1" in
   hang) while :; do sleep 0.1; done ;;
   malformed) printf 'READY {not json}\n'; while :; do sleep 0.1; done ;;
+  # B10: a slow start that reports a step every 0.4 s, READY after ~2.4 s.
+  slow-progress)
+    for step in one two three four five six; do
+      sleep 0.4
+      printf 'BOOT {"step":"%s","ms":400}\n' "$step"
+    done
+    ;;
+  # B10: reports one step, then hangs.
+  step-then-hang)
+    printf 'BOOT {"step":"database","ms":5}\n'
+    while :; do sleep 0.1; done
+    ;;
+  # B10: keeps reporting steps and never says READY.
+  progress-forever)
+    while :; do sleep 0.2; printf 'BOOT {"step":"forever","ms":200}\n'; done
+    ;;
 esac
 # The pid its token-free proofs answer for (S4.M1 follow-up).
 echo "$$" > "$FAKE_STATE/backend.pid"
@@ -338,6 +354,124 @@ async fn a_malformed_ready_behind_a_wrapper_kills_the_real_backend_too() {
         2,
         "the wrapper and the backend behind it: {error:?}"
     );
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+/// B10: a stall limit far below the slow start's ~2.4 s, so only the
+/// progress keeps it alive.
+const STALL: Duration = Duration::from_millis(1_000);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_start_that_keeps_progressing_is_not_killed() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "slow-progress", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let supervisor = Supervisor::start(fake.config(launch));
+    let bootstrap = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .expect("a progressing start reaches READY");
+    assert!(
+        started.elapsed() > STALL * 2,
+        "the start outlived the stall limit: {:?}",
+        started.elapsed()
+    );
+    // Generation 1, never restarted, and nothing recorded as a crash.
+    assert!(
+        matches!(
+            supervisor.current(),
+            BackendState::Ready { generation: 1, .. }
+        ),
+        "{:?}",
+        supervisor.current()
+    );
+    assert!(read_crash_log(&fake.paths().backend_crash_log_file()).is_empty());
+    assert!(process_is_alive(bootstrap.pid));
+
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_stops_progressing_is_ended_at_the_stall_limit() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "step-then-hang", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a hung start must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= STALL && took < Duration::from_secs(8),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("no startup progress for 1 s (last step: database"),
+        "{text}"
+    );
+    assert!(!error.cancelled);
+    assert_eq!(error.reaped_pids.len(), 2, "{error:?}");
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_start_is_restarted_by_the_supervisor() {
+    let fake = Fake::new().await;
+    let supervisor =
+        Supervisor::start(fake.config(fake.launch("wrapper.sh", "step-then-hang", STALL)));
+    let restarting = wait_for_state(&supervisor, Duration::from_secs(15), "the restart", |s| {
+        matches!(s, BackendState::Restarting { .. })
+    })
+    .await;
+    let BackendState::Restarting {
+        generation,
+        attempt,
+        ..
+    } = restarting
+    else {
+        unreachable!()
+    };
+    assert_eq!((generation, attempt), (1, 1));
+    let crashes = read_crash_log(&fake.paths().backend_crash_log_file());
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    assert!(
+        crashes[0]
+            .stderr_tail
+            .join("\n")
+            .contains("no startup progress"),
+        "{:?}",
+        crashes[0].stderr_tail
+    );
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_progresses_forever_is_ended_at_the_ceiling() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "progress-forever", STALL);
+    let ceiling = Duration::from_secs(3);
+    launch.ready_ceiling = ceiling;
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a start past the ceiling must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= ceiling && took < Duration::from_secs(10),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("within the 3 s startup ceiling, though it was still making progress (last step: forever)"),
+        "{text}"
+    );
+    assert_eq!(error.reaped_pids.len(), 2, "{error:?}");
     assert!(error.stray_pids.is_empty(), "{error:?}");
     assert!(all_gone(&error.reaped_pids));
 }
