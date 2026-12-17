@@ -112,8 +112,8 @@ use crate::recording_timeline::{
 };
 use crate::repair::{
     GateStatus, MAINTENANCE_CANCELLED, QualityExpectations, QualityThresholds, QualityVerdict,
-    RepairJob, assess_recording_after_capture_cancellable, gate_recording_cancellable,
-    has_user_impacting_issue, issue_reasons,
+    RepairJob, StillSourceEvidence, assess_recording_after_capture_cancellable,
+    gate_recording_cancellable, has_user_impacting_issue, issue_reasons,
 };
 use crate::scene::{scene_from_capture_config, validate_scene_background};
 use crate::scene_geometry::{
@@ -4633,6 +4633,10 @@ pub async fn start_cloud_resume_session(
 async fn reset_session_diagnostics(state: &AppState, initial: &DiagnosticStats) {
     crate::diagnostics::RECORDING_FRAME_ACCOUNTING.reset();
     let mut diagnostics = state.diagnostics.lock().await;
+    // B7: the compositor's serve totals so far belong to what came before.
+    crate::diagnostics::set_session_source_serve_baseline(
+        crate::diagnostics::SessionSourceServeBaseline::of(&diagnostics),
+    );
     *diagnostics = initial.clone();
 }
 
@@ -12542,6 +12546,35 @@ fn pipeline_reported_frozen_output(diagnostics: &DiagnosticStats) -> bool {
     bridge_repeats_dominate || camera_holds_dominate
 }
 
+/// Win11 grind B7: what the session's sources say about identical decoded
+/// frames, for the quality gate (`repair::still_screen_explains_repeats`).
+/// A D3D11 media session counts its own ticks: render ticks that had no new
+/// capture frame, and camera uploads. The CPU and Metal compositors count
+/// live-source serves for their whole life, the idle Preview included, so a
+/// session's share is the final total minus the total when its diagnostics
+/// were reset. A compositor restarted mid-session counts fewer screen holds
+/// than happened (the gate then calls more repeats a freeze, never fewer),
+/// and any change in the camera's serve total counts as a camera.
+fn still_source_evidence(
+    diagnostics: &DiagnosticStats,
+    baseline: crate::diagnostics::SessionSourceServeBaseline,
+) -> StillSourceEvidence {
+    if diagnostics.compositor_backend == Some(CompositorBackend::D3d11) {
+        let media = &diagnostics.windows_d3d11_media;
+        return StillSourceEvidence {
+            camera_in_scene: media.camera_upload_frames > 0,
+            screen_held_frames: media.repeated_capture_frames,
+        };
+    }
+    let now = crate::diagnostics::SessionSourceServeBaseline::of(diagnostics);
+    StillSourceEvidence {
+        camera_in_scene: now.camera_serves != baseline.camera_serves,
+        screen_held_frames: now
+            .screen_held_serves
+            .saturating_sub(baseline.screen_held_serves),
+    }
+}
+
 async fn final_session_diagnostics_snapshot(state: &AppState, session_id: &str) -> DiagnosticStats {
     let diagnostic_stats = {
         let diagnostics = state.diagnostics.lock().await;
@@ -13589,6 +13622,10 @@ async fn monitor_session(
                                 pipeline_reported_freezes: pipeline_reported_frozen_output(
                                     &final_diagnostics,
                                 ),
+                                still_source: Some(still_source_evidence(
+                                    &final_diagnostics,
+                                    crate::diagnostics::session_source_serve_baseline(),
+                                )),
                             },
                             control,
                             export_permit,
@@ -13852,7 +13889,15 @@ async fn monitor_session(
                         monitored_recording.ffmpeg_path.clone(),
                         final_path,
                         gate,
-                        pipeline_reported_frozen_output(&final_diagnostics),
+                        SessionFreezeEvidence {
+                            pipeline_reported_freezes: pipeline_reported_frozen_output(
+                                &final_diagnostics,
+                            ),
+                            still_source: Some(still_source_evidence(
+                                &final_diagnostics,
+                                crate::diagnostics::session_source_serve_baseline(),
+                            )),
+                        },
                         duration_ms.and_then(|ms| u64::try_from(ms).ok()),
                     );
                 }
@@ -14038,6 +14083,9 @@ pub(crate) struct RecordingFinalizationRequest {
     pub captioned_copy_requested: bool,
     pub post_recording_gate: Option<PostRecordingGate>,
     pub pipeline_reported_freezes: bool,
+    /// B7: what the session's sources say about identical frames (see
+    /// `still_source_evidence`). `None` when the session left none.
+    pub still_source: Option<StillSourceEvidence>,
 }
 
 pub(crate) struct PendingRecordingFinalizationJob {
@@ -14197,6 +14245,7 @@ async fn finalize_recording_media(
         captioned_copy_requested,
         post_recording_gate,
         pipeline_reported_freezes,
+        still_source,
     } = request;
     if control.is_cancelled() {
         bail!("Finalization was cancelled before the MP4 export started");
@@ -14394,7 +14443,10 @@ async fn finalize_recording_media(
             ffmpeg_path.clone(),
             final_path.clone(),
             gate,
-            pipeline_reported_freezes,
+            SessionFreezeEvidence {
+                pipeline_reported_freezes,
+                still_source,
+            },
             duration_ms.and_then(|ms| u64::try_from(ms).ok()),
         );
     }
@@ -14570,6 +14622,7 @@ fn resume_pending_recording_finalizations_where(
                     captioned_copy_requested: false,
                     post_recording_gate: iso_gate,
                     pipeline_reported_freezes: false,
+                    still_source: None,
                 },
                 control,
                 export_permit,
@@ -14812,13 +14865,22 @@ impl TrackedMp4Export<'_> {
     }
 }
 
+/// What the session's own counters say about frozen output, for its
+/// post-recording quality gate: `pipeline_reported_frozen_output` and
+/// `still_source_evidence` (Win11 grind B7).
+#[derive(Debug, Clone, Copy)]
+struct SessionFreezeEvidence {
+    pipeline_reported_freezes: bool,
+    still_source: Option<StillSourceEvidence>,
+}
+
 fn enqueue_post_recording_gate(
     state: AppState,
     session_id: String,
     ffmpeg_path: String,
     final_path: PathBuf,
     gate: PostRecordingGate,
-    pipeline_reported_freezes: bool,
+    freeze_evidence: SessionFreezeEvidence,
     duration_ms: Option<u64>,
 ) {
     tokio::spawn(async move {
@@ -14846,7 +14908,8 @@ fn enqueue_post_recording_gate(
             }),
             intended_fps: gate.intended_fps,
             expect_audio: gate.expect_audio,
-            pipeline_reported_freezes,
+            pipeline_reported_freezes: freeze_evidence.pipeline_reported_freezes,
+            still_source: freeze_evidence.still_source,
         };
         let mut job = RepairJob::pending(
             Uuid::new_v4().to_string(),
@@ -21788,6 +21851,7 @@ fn windows_d3d11_live_diagnostics(
             .map_or(snapshot.pump.camera_upload_frames, |diagnostics| {
                 diagnostics.camera_upload_frames
             }),
+        repeated_capture_frames: snapshot.pump.repeated_capture_frames,
         cursor_shape_uploads: capture.map_or(0, |diagnostics| diagnostics.pointer_shape_uploads),
         cursor_composited_frames: capture
             .map_or(0, |diagnostics| diagnostics.pointer_composited_frames),
@@ -33205,6 +33269,70 @@ mod tests {
         stats.encoder_bridge_repeated_frames = 40;
         assert!(!pipeline_reported_frozen_output(&stats));
     }
+
+    #[test]
+    fn b7_still_source_evidence_counts_only_this_sessions_serves() {
+        use crate::diagnostics::SessionSourceServeBaseline;
+
+        // The CPU/Metal compositor's totals include the idle Preview before
+        // the session: 4000 screen holds and 900 camera serves.
+        let baseline = SessionSourceServeBaseline {
+            screen_held_serves: 4_000,
+            camera_serves: 900,
+        };
+        let mut stats = crate::diagnostics::idle_diagnostics();
+        stats.compositor_backend = Some(CompositorBackend::Cpu);
+        stats.compositor_screen_source_fresh_serves = 80;
+        stats.compositor_screen_source_held_serves = 4_640;
+        stats.compositor_camera_source_fresh_serves = 900;
+        let evidence = still_source_evidence(&stats, baseline);
+        assert_eq!(
+            evidence,
+            StillSourceEvidence {
+                camera_in_scene: false,
+                screen_held_frames: 640,
+            }
+        );
+
+        // A camera served during the session.
+        stats.compositor_camera_source_fresh_serves = 1_500;
+        assert!(still_source_evidence(&stats, baseline).camera_in_scene);
+        // A camera whose counters restarted mid-session still counts.
+        stats.compositor_camera_source_fresh_serves = 30;
+        assert!(still_source_evidence(&stats, baseline).camera_in_scene);
+
+        // A compositor restarted mid-session counts no screen holds rather
+        // than wrapping around.
+        stats.compositor_screen_source_held_serves = 12;
+        assert_eq!(
+            still_source_evidence(&stats, baseline).screen_held_frames,
+            0
+        );
+    }
+
+    #[test]
+    fn b7_still_source_evidence_reads_the_d3d11_sessions_own_ticks() {
+        use crate::diagnostics::SessionSourceServeBaseline;
+
+        let mut stats = crate::diagnostics::idle_diagnostics();
+        stats.compositor_backend = Some(CompositorBackend::D3d11);
+        // The suspended Preview compositor's numbers never count.
+        stats.compositor_screen_source_held_serves = 99_999;
+        stats.windows_d3d11_media.repeated_capture_frames = 700;
+        let baseline = SessionSourceServeBaseline {
+            screen_held_serves: 3,
+            camera_serves: 3,
+        };
+        assert_eq!(
+            still_source_evidence(&stats, baseline),
+            StillSourceEvidence {
+                camera_in_scene: false,
+                screen_held_frames: 700,
+            }
+        );
+        stats.windows_d3d11_media.camera_upload_frames = 1;
+        assert!(still_source_evidence(&stats, baseline).camera_in_scene);
+    }
     use crate::protocol::EntitlementSource;
     use crate::protocol::PreviewSurfaceState;
     use crate::protocol::{
@@ -38433,6 +38561,7 @@ mod tests {
                 expect_audio: true,
                 pipeline_reported_freezes: false,
                 pipeline_reported_audio_loss: false,
+                still_source: None,
             },
             "t0".to_string(),
         )
@@ -40751,6 +40880,7 @@ mod tests {
                     captioned_copy_requested: false,
                     post_recording_gate: None,
                     pipeline_reported_freezes: false,
+                    still_source: None,
                 },
                 control,
                 export_permit,

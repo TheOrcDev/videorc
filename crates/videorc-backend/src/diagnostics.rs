@@ -311,6 +311,46 @@ fn percentile_ms(samples: &[f64], percentile: f64) -> Option<f64> {
 /// read into every emitted [`DiagnosticStats`] by [`apply_runtime_resource_snapshot`].
 pub static RECORDING_FRAME_ACCOUNTING: RecordingFrameAccounting = RecordingFrameAccounting::new();
 
+/// Win11 grind B7: the compositor's live-source serve totals when the
+/// current session's diagnostics were reset. Those counters run for the
+/// compositor's whole life (the idle Preview included), so a session's own
+/// screen holds and camera serves are its final totals minus these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionSourceServeBaseline {
+    pub screen_held_serves: u64,
+    pub camera_serves: u64,
+}
+
+impl SessionSourceServeBaseline {
+    pub fn of(stats: &DiagnosticStats) -> Self {
+        Self {
+            screen_held_serves: stats.compositor_screen_source_held_serves,
+            camera_serves: stats
+                .compositor_camera_source_fresh_serves
+                .saturating_add(stats.compositor_camera_source_held_serves),
+        }
+    }
+}
+
+static SESSION_SOURCE_SERVE_BASELINE: std::sync::Mutex<SessionSourceServeBaseline> =
+    std::sync::Mutex::new(SessionSourceServeBaseline {
+        screen_held_serves: 0,
+        camera_serves: 0,
+    });
+
+/// Recorded by the recording start path when it resets the diagnostics.
+pub fn set_session_source_serve_baseline(baseline: SessionSourceServeBaseline) {
+    *SESSION_SOURCE_SERVE_BASELINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = baseline;
+}
+
+pub fn session_source_serve_baseline() -> SessionSourceServeBaseline {
+    *SESSION_SOURCE_SERVE_BASELINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn apply_recording_frame_accounting(
     mut stats: DiagnosticStats,
     accounting: RecordingFrameAccountingSnapshot,

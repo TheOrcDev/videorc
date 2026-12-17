@@ -2622,6 +2622,8 @@ export interface WindowsD3d11MediaDiagnostics {
   protectedContentMaskedFrames: number
   textureImportFrames: number
   cameraUploadFrames: number
+  /** Render ticks that drew the screen frame already on air (Win11 grind B7). */
+  repeatedCaptureFrames?: number
   cursorShapeUploads: number
   cursorCompositedFrames: number
   compositorCpuFallbackFrames: number

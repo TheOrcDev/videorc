@@ -9511,6 +9511,21 @@ impl Database {
             "pipeline_reported_audio_loss",
             "pipeline_reported_audio_loss INTEGER NOT NULL DEFAULT 0",
         )?;
+        // Win11 grind B7: the session's freeze evidence, so the manual
+        // Check quality and a resumed job answer as the post-recording gate
+        // did. Older readers name their columns and never see these.
+        ensure_column(
+            &conn,
+            "repair_jobs",
+            "pipeline_reported_freezes",
+            "pipeline_reported_freezes INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "repair_jobs",
+            "still_source_json",
+            "still_source_json TEXT",
+        )?;
         // Plan 232: what a banner's picture is. Every row an older build
         // wrote is an image; an older build reading a newer database names
         // its columns and never sees this one (it would draw nothing for an
@@ -9669,10 +9684,14 @@ impl Database {
             Some(value) => Some(serde_json::to_string(value)?),
             None => None,
         };
+        let still_source_json = match &job.still_source {
+            Some(evidence) => Some(serde_json::to_string(evidence)?),
+            None => None,
+        };
         conn.execute(
             "INSERT OR REPLACE INTO repair_jobs
-                (id, file_path, status, intended_fps, expect_audio, outcome_json, reason, created_at, updated_at, pipeline_reported_audio_loss)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (id, file_path, status, intended_fps, expect_audio, outcome_json, reason, created_at, updated_at, pipeline_reported_audio_loss, pipeline_reported_freezes, still_source_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 job.id,
                 job.file_path,
@@ -9684,6 +9703,8 @@ impl Database {
                 job.created_at,
                 job.updated_at,
                 job.pipeline_reported_audio_loss as i64,
+                job.pipeline_reported_freezes as i64,
+                still_source_json,
             ],
         )?;
         Ok(())
@@ -9694,6 +9715,35 @@ impl Database {
     pub fn incomplete_repair_jobs(&self) -> Result<Vec<RepairJob>> {
         let conn = self.lock()?;
         query_repair_jobs(&conn, "WHERE status IN ('pending', 'running')")
+    }
+
+    /// Win11 grind B7: the freeze evidence the newest recording session
+    /// stored for this file, so the manual Check quality reads what the
+    /// post-recording gate read. `None` for a file no session recorded (an
+    /// import) or one recorded before the evidence was stored.
+    pub fn session_freeze_evidence_for_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<(bool, Option<crate::repair::StillSourceEvidence>)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT pipeline_reported_freezes, still_source_json
+             FROM repair_jobs
+             WHERE file_path = ?1
+               AND (pipeline_reported_freezes != 0 OR still_source_json IS NOT NULL)
+             ORDER BY created_at DESC, updated_at DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![file_path])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let pipeline_reported_freezes = row.get::<_, i64>(0)? != 0;
+        let still_source = row
+            .get::<_, Option<String>>(1)?
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok());
+        Ok(Some((pipeline_reported_freezes, still_source)))
     }
 
     fn ai_artifacts_for_session_locked(
@@ -10745,7 +10795,7 @@ fn query_one_clean_cut_job<P: rusqlite::Params>(
 
 fn query_repair_jobs(conn: &Connection, filter: &str) -> Result<Vec<RepairJob>> {
     let sql = format!(
-        "SELECT id, file_path, status, intended_fps, expect_audio, outcome_json, reason, created_at, updated_at, pipeline_reported_audio_loss
+        "SELECT id, file_path, status, intended_fps, expect_audio, outcome_json, reason, created_at, updated_at, pipeline_reported_audio_loss, pipeline_reported_freezes, still_source_json
          FROM repair_jobs {filter} ORDER BY created_at DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -10760,6 +10810,11 @@ fn query_repair_jobs(conn: &Connection, filter: &str) -> Result<Vec<RepairJob>> 
             intended_fps: row.get(3)?,
             expect_audio: expect_audio != 0,
             pipeline_reported_audio_loss: row.get::<_, i64>(9)? != 0,
+            pipeline_reported_freezes: row.get::<_, i64>(10)? != 0,
+            still_source: row
+                .get::<_, Option<String>>(11)?
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value).ok()),
             outcome: outcome_json
                 .as_deref()
                 .and_then(|value| serde_json::from_str(value).ok()),
@@ -11647,6 +11702,69 @@ mod tests {
         let restored = database.incomplete_repair_jobs().unwrap();
         assert_eq!(restored.len(), 1);
         assert!(restored[0].expectations().pipeline_reported_audio_loss);
+    }
+
+    #[test]
+    fn b7_freeze_evidence_survives_the_database_for_resume_and_manual_check() {
+        let database = test_database();
+        let evidence = crate::repair::StillSourceEvidence {
+            camera_in_scene: false,
+            screen_held_frames: 640,
+        };
+        let expected = crate::repair::QualityExpectations {
+            still_source: Some(evidence),
+            ..Default::default()
+        };
+        let job = RepairJob::pending("b7".into(), "/take.mp4".into(), &expected, "t0".into());
+        database.upsert_repair_job(&job).unwrap();
+
+        let restored = database.incomplete_repair_jobs().unwrap();
+        assert_eq!(restored[0].expectations().still_source, Some(evidence));
+        assert!(!restored[0].expectations().pipeline_reported_freezes);
+        assert_eq!(
+            database
+                .session_freeze_evidence_for_path("/take.mp4")
+                .unwrap(),
+            Some((false, Some(evidence)))
+        );
+
+        // A later job with no session evidence (a manual repair) does not
+        // hide the session's.
+        let manual = RepairJob::pending(
+            "manual".into(),
+            "/take.mp4".into(),
+            &crate::repair::QualityExpectations::default(),
+            "t1".into(),
+        );
+        database.upsert_repair_job(&manual).unwrap();
+        assert_eq!(
+            database
+                .session_freeze_evidence_for_path("/take.mp4")
+                .unwrap(),
+            Some((false, Some(evidence)))
+        );
+
+        // The session's own freeze report is kept too.
+        let frozen = crate::repair::QualityExpectations {
+            pipeline_reported_freezes: true,
+            ..Default::default()
+        };
+        let job = RepairJob::pending("frozen".into(), "/frozen.mp4".into(), &frozen, "t2".into());
+        database.upsert_repair_job(&job).unwrap();
+        assert_eq!(
+            database
+                .session_freeze_evidence_for_path("/frozen.mp4")
+                .unwrap(),
+            Some((true, None))
+        );
+
+        // A file no session recorded.
+        assert_eq!(
+            database
+                .session_freeze_evidence_for_path("/imported.mp4")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -14658,6 +14776,7 @@ mod tests {
             expect_audio: true,
             pipeline_reported_freezes: false,
             pipeline_reported_audio_loss: false,
+            still_source: None,
         };
         for index in 0..3 {
             let session_id = format!("session-{index}");
@@ -18487,6 +18606,7 @@ mod tests {
             expect_audio: true,
             pipeline_reported_freezes: false,
             pipeline_reported_audio_loss: false,
+            still_source: None,
         };
         let mut older_output_job = RepairJob::pending(
             "job-output-ready".to_string(),
@@ -19742,6 +19862,7 @@ mod tests {
             expect_audio: true,
             pipeline_reported_freezes: false,
             pipeline_reported_audio_loss: false,
+            still_source: None,
         };
 
         let pending = RepairJob::pending(
