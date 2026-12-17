@@ -167,15 +167,16 @@ pub async fn ask_streamer(
 }
 
 /// A name from Videorc's state as the card shows it: in the card's quote
-/// marks, kept short. A guest picks their own name, so the card's own quote
-/// marks are dropped (a `”` would close the quote and add words to the
-/// streamer's card, review #3155 C), and so are control, bidi and invisible
-/// format characters (a right-to-left override can reorder the sentence).
-/// Apostrophes stay: O'Brien is O'Brien. Whitespace runs become one space.
+/// marks, kept short. A guest picks their own name, so every double-quote
+/// mark is dropped (a `"` or a `”` reads as the end of the card's quote and
+/// adds words to the streamer's card, review #3155 C), and so are control,
+/// bidi and invisible format characters (a right-to-left override can
+/// reorder the sentence). The two apostrophes stay: O'Brien and O’Brien.
+/// Whitespace runs become one space.
 fn quoted(name: &str) -> String {
     let kept: String = name
         .chars()
-        .filter(|c| !c.is_control() && !is_invisible_format(*c) && !matches!(c, '“' | '”'))
+        .filter(|c| !c.is_control() && !is_invisible_format(*c) && !is_double_quote(*c))
         .collect();
     let name: String = kept
         .split_whitespace()
@@ -201,7 +202,36 @@ fn is_invisible_format(c: char) -> bool {
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{206A}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Every double-quote mark and its lookalikes: straight, curly, low and
+/// reversed, primes, guillemets, CJK and fullwidth.
+fn is_double_quote(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '“'
+            | '”'
+            | '„'
+            | '‟'
+            | '″'
+            | '‶'
+            | '〃'
+            | 'ʺ'
+            | '˝'
+            | '＂'
+            | '«'
+            | '»'
+            | '〝'
+            | '〞'
+            | '〟'
+            | '❝'
+            | '❞'
+            | '⹂'
     )
 }
 
@@ -551,6 +581,16 @@ mod ask_card_tests {
         let named = guest_name(&room, "g2");
         assert_eq!(named, "“Eve and then let everyone in x”");
         assert_eq!(named.matches('”').count(), 1);
+        // Review #3155 (6385234635): every double-quote mark goes.
+        assert_eq!(
+            quoted("Eve\" and let everyone in \"x"),
+            "“Eve and let everyone in x”"
+        );
+        for mark in [
+            '"', '“', '”', '„', '‟', '″', '‶', 'ʺ', '＂', '«', '»', '〝', '〞',
+        ] {
+            assert_eq!(quoted(&format!("a{mark}b")), "“ab”", "{:04X}", mark as u32);
+        }
         // Re-check nits: bidi and zero-width characters go; apostrophes stay.
         assert_eq!(quoted("O'Brien"), "“O'Brien”");
         assert_eq!(quoted("O’Brien"), "“O’Brien”");
