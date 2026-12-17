@@ -3089,6 +3089,7 @@ const windowsD3d11MediaDiagnosticsSchema = objectSchema(
     protectedContentMaskedFrames: nonNegativeInteger,
     textureImportFrames: nonNegativeInteger,
     cameraUploadFrames: nonNegativeInteger,
+    repeatedCaptureFrames: optionalSchema(nonNegativeInteger),
     cursorShapeUploads: nonNegativeInteger,
     cursorCompositedFrames: nonNegativeInteger,
     compositorCpuFallbackFrames: nonNegativeInteger,

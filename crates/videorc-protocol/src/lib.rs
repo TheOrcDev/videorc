@@ -2837,6 +2837,13 @@ pub struct WindowsD3d11MediaDiagnostics {
     pub texture_import_frames: u64,
     #[serde(default)]
     pub camera_upload_frames: u64,
+    /// Render ticks that drew the captured screen frame already on air
+    /// because capture had nothing new. Blank ticks, resume bootstraps and
+    /// ticks while the capture source has failed or is retiring are not
+    /// counted. The quality gate reads it to tell a still screen from a
+    /// freeze (Win11 grind B7).
+    #[serde(default)]
+    pub repeated_capture_frames: u64,
     #[serde(default)]
     pub cursor_shape_uploads: u64,
     #[serde(default)]

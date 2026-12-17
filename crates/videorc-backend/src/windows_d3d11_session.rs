@@ -877,6 +877,15 @@ struct WindowsD3d11CfrTick {
     repeated_source: bool,
 }
 
+/// Win11 grind B7: whether a tick drew the captured screen frame already on
+/// air because capture had nothing new, the only ticks a still screen
+/// explains. A blank tick or a resume bootstrap (`source_sequence` 0) drew no
+/// captured frame, and a tick while the capture source has failed or is
+/// being retired holds a frame for a fault, not a still screen.
+fn tick_held_screen_frame(tick: &WindowsD3d11CfrTick, capture_faulted: bool) -> bool {
+    tick.repeated_source && tick.source_sequence != 0 && !capture_faulted
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct WindowsD3d11CfrSequencer {
     output_sequence: u64,
@@ -1073,7 +1082,7 @@ mod runtime {
 
     use super::{
         WindowsD3d11CfrSequencer, WindowsD3d11CfrTick, WindowsD3d11SessionPlan,
-        WindowsD3d11StartupEvidence, windows_d3d11_terminal_source_error,
+        WindowsD3d11StartupEvidence, tick_held_screen_frame, windows_d3d11_terminal_source_error,
     };
 
     /// Plan 210 D8: a native capture frame's time on `Instant`'s clock, from
@@ -2813,6 +2822,8 @@ mod runtime {
         let mut last_camera_upload: Option<(u64, WindowsD3d11UploadPixels)> = None;
         let mut retained_capture_ticket: Option<WindowsD3d11TextureLeaseTicket> = None;
         let mut cfr = WindowsD3d11CfrSequencer::default();
+        // B7: this session's longest run of ticks holding the screen frame.
+        let mut screen_hold_streak = crate::diagnostics::ScreenHoldStreak::default();
         let mut pending_capture: Option<crate::windows_d3d11_device::WindowsD3d11CapturePoll> =
             None;
         let resuming = live_sources.bootstrap.is_some();
@@ -3003,6 +3014,7 @@ mod runtime {
                     }
                     Ok(Err(error)) => {
                         native_retirement = None;
+                        crate::diagnostics::mark_session_capture_disturbed();
                         update_snapshot(&snapshot, |current| {
                             current.capture_source_error =
                                 Some(format!("Previous capture cleanup: {error}"))
@@ -3102,6 +3114,8 @@ mod runtime {
                     native_retire_required = true;
                     retained_capture_ticket = None;
                     cfr.replace_source();
+                    // B7: the session keeps the plain freeze rule.
+                    crate::diagnostics::mark_session_capture_disturbed();
                     update_snapshot(&snapshot, |current| {
                         current.capture_source_error = Some(error.to_string())
                     });
@@ -3567,10 +3581,14 @@ mod runtime {
             }
             update_snapshot(&snapshot, |current| {
                 current.composed_frames = current.composed_frames.saturating_add(1);
-                if tick.repeated_source {
+                let capture_faulted =
+                    current.capture_source_error.is_some() || current.capture_cleanup_pending;
+                let held = tick_held_screen_frame(&tick, capture_faulted);
+                if held {
                     current.repeated_capture_frames =
                         current.repeated_capture_frames.saturating_add(1);
                 }
+                screen_hold_streak.observe(held);
                 current.camera_upload_frames = camera_upload_frames;
                 current.preview_sequence = preview_sequence;
                 current.primary_sequence = Some(primary_sequence);
@@ -6318,6 +6336,32 @@ mod tests {
             [(2, 41), (3, 41), (4, 41)]
         );
         assert!(repeats.iter().all(|tick| tick.repeated_source));
+    }
+
+    #[test]
+    fn b7_only_ticks_that_hold_a_captured_screen_frame_count_as_held() {
+        let mut sequencer = WindowsD3d11CfrSequencer::default();
+        let fresh = sequencer.advance(Some(41)).unwrap().unwrap();
+        let held = sequencer.advance(None).unwrap().unwrap();
+        // A fresh capture frame is not a hold.
+        assert!(!super::tick_held_screen_frame(&fresh, false));
+        // The captured frame already on air, capture healthy: a hold.
+        assert!(super::tick_held_screen_frame(&held, false));
+        // The same tick while the capture source failed or is retiring.
+        assert!(!super::tick_held_screen_frame(&held, true));
+
+        // No captured frame drawn at all: a blank tick after the source
+        // was replaced, and a resume bootstrap.
+        sequencer.replace_source();
+        let blank = sequencer.advance_blank().unwrap().unwrap();
+        assert_eq!((blank.source_sequence, blank.repeated_source), (0, true));
+        assert!(!super::tick_held_screen_frame(&blank, false));
+        let bootstrap = WindowsD3d11CfrTick {
+            output_sequence: 1,
+            source_sequence: 0,
+            repeated_source: true,
+        };
+        assert!(!super::tick_held_screen_frame(&bootstrap, false));
     }
 
     #[test]

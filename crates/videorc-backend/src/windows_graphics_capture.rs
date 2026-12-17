@@ -315,6 +315,8 @@ pub struct WindowsGraphicsCapture {
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
     frame_arrived_token: i64,
+    item: GraphicsCaptureItem,
+    item_closed_token: Option<i64>,
     callback_activity: Arc<CallbackActivity>,
     stop_flag: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
@@ -423,6 +425,18 @@ impl WindowsGraphicsCapture {
                 }),
             )
             .context("Could not register the Windows Graphics Capture frame callback")?;
+        // B7: Windows closes a capture item when its display or window goes
+        // away. The pool then delivers nothing more and raises no error, so
+        // mark the session's capture disturbed: its quality check keeps the
+        // plain freeze rule. A failed registration only loses that.
+        let item_closed_token = item
+            .Closed(
+                &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(|_item, _args| {
+                    crate::diagnostics::mark_session_capture_disturbed();
+                    Ok(())
+                }),
+            )
+            .ok();
         session
             .StartCapture()
             .context("Could not start Windows Graphics Capture")?;
@@ -433,6 +447,8 @@ impl WindowsGraphicsCapture {
             session,
             frame_pool,
             frame_arrived_token,
+            item,
+            item_closed_token,
             callback_activity,
             stop_flag,
             dropped_frames,
@@ -477,6 +493,9 @@ impl WindowsGraphicsCapture {
     fn stop(&mut self) {
         if self.stop_flag.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(token) = self.item_closed_token.take() {
+            let _ = self.item.RemoveClosed(token);
         }
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         self.callback_activity.wait_idle(CALLBACK_STOP_TIMEOUT);
