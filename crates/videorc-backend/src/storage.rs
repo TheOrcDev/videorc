@@ -9717,10 +9717,14 @@ impl Database {
         query_repair_jobs(&conn, "WHERE status IN ('pending', 'running')")
     }
 
-    /// Win11 grind B7: the freeze evidence the newest recording session
-    /// stored for this file, so the manual Check quality reads what the
-    /// post-recording gate read. `None` for a file no session recorded (an
-    /// import) or one recorded before the evidence was stored.
+    /// Win11 grind B7: the freeze evidence the recording at this path stored
+    /// with its quality job, so the manual Check quality reads what the
+    /// post-recording gate read. Only the post-recording gate and its resume
+    /// write jobs, one per recording, so the newest job for the path is that
+    /// recording's own: a path reused by a later recording reads the later
+    /// recording's job, never an earlier one's evidence. `None` for a file
+    /// no session recorded (an import), or a job that stored none (recorded
+    /// before the evidence, off Windows, or resumed after a restart).
     pub fn session_freeze_evidence_for_path(
         &self,
         file_path: &str,
@@ -9730,7 +9734,6 @@ impl Database {
             "SELECT pipeline_reported_freezes, still_source_json
              FROM repair_jobs
              WHERE file_path = ?1
-               AND (pipeline_reported_freezes != 0 OR still_source_json IS NOT NULL)
              ORDER BY created_at DESC, updated_at DESC
              LIMIT 1",
         )?;
@@ -9743,6 +9746,9 @@ impl Database {
             .get::<_, Option<String>>(1)?
             .as_deref()
             .and_then(|value| serde_json::from_str(value).ok());
+        if !pipeline_reported_freezes && still_source.is_none() {
+            return Ok(None);
+        }
         Ok(Some((pipeline_reported_freezes, still_source)))
     }
 
@@ -11728,20 +11734,20 @@ mod tests {
             Some((false, Some(evidence)))
         );
 
-        // A later job with no session evidence (a manual repair) does not
-        // hide the session's.
-        let manual = RepairJob::pending(
-            "manual".into(),
+        // A later recording at the same path whose job stored no evidence
+        // (a resumed finalization) never reads the earlier recording's.
+        let later = RepairJob::pending(
+            "later".into(),
             "/take.mp4".into(),
             &crate::repair::QualityExpectations::default(),
             "t1".into(),
         );
-        database.upsert_repair_job(&manual).unwrap();
+        database.upsert_repair_job(&later).unwrap();
         assert_eq!(
             database
                 .session_freeze_evidence_for_path("/take.mp4")
                 .unwrap(),
-            Some((false, Some(evidence)))
+            None
         );
 
         // The session's own freeze report is kept too.

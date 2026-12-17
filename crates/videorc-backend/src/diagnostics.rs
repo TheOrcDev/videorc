@@ -338,11 +338,56 @@ static SESSION_SOURCE_SERVE_BASELINE: std::sync::Mutex<SessionSourceServeBaselin
         camera_serves: 0,
     });
 
-/// Recorded by the recording start path when it resets the diagnostics.
+/// Recorded by the recording start path when it resets the diagnostics. A
+/// new session also starts with no capture fault seen.
 pub fn set_session_source_serve_baseline(baseline: SessionSourceServeBaseline) {
     *SESSION_SOURCE_SERVE_BASELINE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = baseline;
+    SESSION_CAPTURE_DISTURBED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// B7: set when the session's capture stalled or was restarted: capture
+/// health named a screen-delivery or compositor-render stage, capture
+/// recovery left Idle, a D3D11 media session recovered, or its capture
+/// source failed. Sticky until the next session starts, because the final
+/// diagnostics hold only the current stage. A disturbed session stores no
+/// still-screen evidence, so its identical frames stay freezes.
+static SESSION_CAPTURE_DISTURBED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_session_capture_disturbed() {
+    SESSION_CAPTURE_DISTURBED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn session_capture_disturbed() -> bool {
+    SESSION_CAPTURE_DISTURBED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The capture-health stages that mean the screen picture stopped or slowed
+/// (B7). `camera-delivery` is left out: a camera in the scene already rules
+/// the still-screen evidence out.
+fn capture_stage_disturbs_screen(stage: &str) -> bool {
+    matches!(stage, "screen-delivery" | "compositor-render")
+}
+
+#[cfg(test)]
+mod b7_tests {
+    use super::capture_stage_disturbs_screen;
+    use crate::capture_health::CaptureStage;
+
+    #[test]
+    fn b7_screen_and_render_stalls_disturb_the_still_screen_evidence() {
+        assert!(capture_stage_disturbs_screen(
+            CaptureStage::ScreenDelivery.label()
+        ));
+        assert!(capture_stage_disturbs_screen(
+            CaptureStage::CompositorRender.label()
+        ));
+        assert!(!capture_stage_disturbs_screen(
+            CaptureStage::CameraDelivery.label()
+        ));
+    }
 }
 
 pub fn session_source_serve_baseline() -> SessionSourceServeBaseline {
@@ -2249,6 +2294,9 @@ pub fn apply_capture_health(
     mut stats: DiagnosticStats,
     degraded_stage: Option<&'static str>,
 ) -> DiagnosticStats {
+    if degraded_stage.is_some_and(capture_stage_disturbs_screen) {
+        mark_session_capture_disturbed();
+    }
     stats.capture_pipeline_degraded_stage = degraded_stage.map(str::to_string);
     stats.updated_at = Utc::now().to_rfc3339();
     stats
@@ -2268,6 +2316,7 @@ pub fn apply_capture_recovery_status(
         stats.capture_recovery_last_error = None;
         stats.capture_recovery_last_duration_ms = None;
     } else {
+        mark_session_capture_disturbed();
         stats.capture_recovery_phase = Some(status.phase);
         stats.capture_recovery_source = status.source;
         stats.capture_recovery_attempts = (status.attempts > 0).then_some(status.attempts);
