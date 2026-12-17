@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// What Settings -> Apps calls the product: `PRODUCT_NAME` in
 /// `scripts/lib/gpui-windows-bundle.mjs` (its test keeps the two equal).
-const WINDOWS_PRODUCT_NAME: &str = "Videorc Beta";
+const WINDOWS_PRODUCT_NAME: &str = "Videorc Alpha";
 const WINDOWS_COMPANY_NAME: &str = "TheOrcDev";
 
 fn main() {
