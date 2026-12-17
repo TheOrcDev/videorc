@@ -85,13 +85,37 @@ fn page_frame_probe(from: std::time::Instant) -> impl IntoElement {
 pub struct StatusLine {
     pub text: String,
     pub tone: Tone,
+    pub phase: BackendPhase,
+}
+
+/// Where the supervisor is, for words that must not be read off the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPhase {
+    /// The first start of this generation.
+    Starting,
+    /// A start after a crash, or the wait before it.
+    Restarting,
+    Ready,
+    Stopping,
+    /// Failed or stopped: nothing more is coming on its own.
+    Ended,
 }
 
 impl StatusLine {
     pub fn of(backend: &BackendState) -> Self {
+        let phase = match backend {
+            BackendState::Starting { attempt: None, .. } => BackendPhase::Starting,
+            BackendState::Starting { .. } | BackendState::Restarting { .. } => {
+                BackendPhase::Restarting
+            }
+            BackendState::Ready { .. } => BackendPhase::Ready,
+            BackendState::Stopping { .. } => BackendPhase::Stopping,
+            BackendState::Failed { .. } | BackendState::Stopped { .. } => BackendPhase::Ended,
+        };
         Self {
             text: backend.status_text(),
             tone: backend.tone(),
+            phase,
         }
     }
 }
@@ -106,14 +130,51 @@ enum StartingHint {
     Shown,
 }
 
-/// The placeholder's line: the backend's own words when it is restarting or
-/// failed, and a plain "Starting Videorc…" while it starts or connects.
-fn starting_copy(status: &StatusLine) -> String {
-    let restarting = status.text.to_lowercase().contains("restart");
-    match status.tone {
-        Tone::Failed | Tone::Stopped => status.text.clone(),
-        Tone::Busy if restarting => status.text.clone(),
-        Tone::Busy | Tone::Ready => "Starting Videorc…".to_string(),
+/// The placeholder's line, and whether work is still going on (its spinner).
+/// "Starting Videorc…" only while the backend starts, or once it is ready
+/// while the client connects and the first settings read is on its way. A
+/// restart, a stop and a failure say the supervisor's own words; a client
+/// that lost its socket says so; a settings read that failed says it is
+/// being tried again. Nothing is "Starting" after it went wrong.
+fn starting_copy(status: &StatusLine, wait: &PlaceholderWait) -> (String, bool) {
+    const STARTING: &str = "Starting Videorc…";
+    match status.phase {
+        BackendPhase::Starting => (STARTING.to_string(), true),
+        BackendPhase::Restarting | BackendPhase::Stopping => (status.text.clone(), true),
+        BackendPhase::Ended => (status.text.clone(), false),
+        BackendPhase::Ready => match &wait.disconnected {
+            Some(reason) => (format!("Disconnected: {reason}"), true),
+            None if wait.settings_failing => (
+                "Videorc couldn't load its settings. Trying again…".to_string(),
+                true,
+            ),
+            None => (STARTING.to_string(), true),
+        },
+    }
+}
+
+/// What the placeholder still waits on once the backend is ready, from the
+/// Studio's snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PlaceholderWait {
+    /// The client's socket dropped, and why.
+    disconnected: Option<String>,
+    /// The first settings read failed and its retry is pending: connected,
+    /// not hydrated, with the request's error kept (`lastError`).
+    settings_failing: bool,
+}
+
+impl PlaceholderWait {
+    fn of(snapshot: &StudioSnapshot) -> Self {
+        Self {
+            disconnected: match &snapshot.connection {
+                Connection::Disconnected { reason } => Some(reason.clone()),
+                _ => None,
+            },
+            settings_failing: matches!(snapshot.connection, Connection::Connected { .. })
+                && !snapshot.settings.hydrated
+                && snapshot.last_error.is_some(),
+        }
     }
 }
 
@@ -375,6 +436,8 @@ pub struct Shell {
     command_held: bool,
     /// The status bar's state: the session's own words.
     session: Option<Entity<Mirror<SessionWords>>>,
+    /// The placeholder's words once the backend is ready.
+    placeholder_wait: Option<Entity<Mirror<PlaceholderWait>>>,
     /// Redraws the session clocks each second while the state pulses
     /// (`useSessionElapsedMs`); none otherwise.
     clock_tick: Option<gpui::Task<()>>,
@@ -466,7 +529,14 @@ impl Shell {
         let session_store = cx
             .try_global::<super::accounts::Shared>()
             .map(|shared| shared.studio.watch());
-        let session = session_store.map(|store| super::bridge::mirror(cx, store, SessionWords::of));
+        let session = session_store
+            .clone()
+            .map(|store| super::bridge::mirror(cx, store, SessionWords::of));
+        let placeholder_wait =
+            session_store.map(|store| super::bridge::mirror(cx, store, PlaceholderWait::of));
+        if let Some(wait) = &placeholder_wait {
+            cx.observe(wait, |_, _, cx| cx.notify()).detach();
+        }
         if let Some(session) = &session {
             cx.observe(session, |this, _, cx| {
                 this.arm_clock(cx);
@@ -892,6 +962,7 @@ impl Shell {
             chat_waits,
             command_held,
             session,
+            placeholder_wait,
             clock_tick: None,
             guests_visible,
             preview_replaced,
@@ -3107,6 +3178,12 @@ impl Shell {
             return None;
         }
         let t = theme::current(window, cx).theme();
+        let wait = self
+            .placeholder_wait
+            .as_ref()
+            .map(|wait| wait.read(cx).value().clone())
+            .unwrap_or_default();
+        let (line, working) = starting_copy(status, &wait);
         Some(
             div()
                 .id("shell-starting")
@@ -3118,10 +3195,17 @@ impl Shell {
                 .gap(px(10.))
                 .text_size(px(13.))
                 .text_color(hsla(t.muted_foreground))
-                .child(videorc_kit::spinner::Spinner::new("shell-starting-spinner").size(16.))
+                // Beside its own words, the spinner stays silent (the kit's rule).
+                .when(working, |line| {
+                    line.child(
+                        videorc_kit::spinner::Spinner::new("shell-starting-spinner")
+                            .size(16.)
+                            .hidden(true),
+                    )
+                })
                 .child(videorc_kit::label::static_text_with_id(
                     "shell-starting-line",
-                    starting_copy(status),
+                    line,
                 ))
                 .into_any_element(),
         )
@@ -3513,25 +3597,37 @@ fn docked_preview_shown(
 #[cfg(test)]
 mod tests {
     use super::{
-        PageId, SessionTone, SessionWords, ShellSurface, StatusLine, docked_preview_shown,
-        starting_copy, until_next_clock_tick,
+        BackendPhase, PageId, PlaceholderWait, SessionTone, SessionWords, ShellSurface, StatusLine,
+        docked_preview_shown, starting_copy, until_next_clock_tick,
     };
-    use videorc_app_core::BackendState;
     use videorc_app_core::supervisor::ExitSummary;
+    use videorc_app_core::{BackendState, Tone};
+
+    const STARTING: (&str, bool) = ("Starting Videorc…", true);
+
+    fn copy(status: &StatusLine, wait: &PlaceholderWait) -> (String, bool) {
+        starting_copy(status, wait)
+    }
 
     #[test]
-    fn the_placeholder_says_videorc_is_starting_and_names_a_restart_or_failure() {
+    fn the_placeholder_says_videorc_is_starting_only_while_it_is() {
+        let waiting = PlaceholderWait::default();
         let starting = StatusLine::of(&BackendState::Starting {
             generation: 1,
             attempt: None,
         });
-        assert_eq!(starting_copy(&starting), "Starting Videorc…");
-        let restarting = StatusLine::of(&BackendState::Starting {
+        assert_eq!(starting.phase, BackendPhase::Starting);
+        assert_eq!(copy(&starting, &waiting), (STARTING.0.into(), true));
+
+        // A restart and the wait before one: the supervisor's words, by its
+        // state (never by matching the copy).
+        let retry = StatusLine::of(&BackendState::Starting {
             generation: 2,
             attempt: Some(1),
         });
-        assert_eq!(starting_copy(&restarting), restarting.text);
-        let waiting = StatusLine::of(&BackendState::Restarting {
+        assert_eq!(retry.phase, BackendPhase::Restarting);
+        assert_eq!(copy(&retry, &waiting), (retry.text.clone(), true));
+        let restarting = StatusLine::of(&BackendState::Restarting {
             generation: 1,
             attempt: 1,
             delay: Duration::from_secs(1),
@@ -3540,12 +3636,55 @@ mod tests {
                 signal: None,
             },
         });
-        assert_eq!(starting_copy(&waiting), waiting.text);
+        assert_eq!(copy(&restarting, &waiting), (restarting.text.clone(), true));
+
+        // A quit during a slow start is never "Starting".
+        let stopping = StatusLine::of(&BackendState::Stopping { generation: 1 });
+        assert_eq!(stopping.phase, BackendPhase::Stopping);
+        let (line, working) = copy(&stopping, &waiting);
+        assert_ne!(line, STARTING.0);
+        assert_eq!((line, working), (stopping.text.clone(), true));
+
+        // A final failure: its words, and no spinner beside them.
         let failed = StatusLine::of(&BackendState::Failed {
             generation: 1,
             reason: "Videorc couldn't start its engine.".into(),
         });
-        assert_eq!(starting_copy(&failed), "Videorc couldn't start its engine.");
+        assert_eq!(
+            copy(&failed, &waiting),
+            ("Videorc couldn't start its engine.".into(), false)
+        );
+    }
+
+    #[test]
+    fn after_ready_the_placeholder_names_what_it_still_waits_for() {
+        let ready = StatusLine {
+            text: "Backend ready".into(),
+            tone: Tone::Ready,
+            phase: BackendPhase::Ready,
+        };
+        // Connecting, or connected with the first settings read on its way.
+        assert_eq!(
+            copy(&ready, &PlaceholderWait::default()),
+            (STARTING.0.into(), true)
+        );
+        // The socket dropped: the connection's own words.
+        let dropped = PlaceholderWait {
+            disconnected: Some("connection refused".into()),
+            settings_failing: false,
+        };
+        assert_eq!(
+            copy(&ready, &dropped),
+            ("Disconnected: connection refused".into(), true)
+        );
+        // The settings read failed and is being tried again.
+        let failing = PlaceholderWait {
+            disconnected: None,
+            settings_failing: true,
+        };
+        let (line, working) = copy(&ready, &failing);
+        assert_eq!(line, "Videorc couldn't load its settings. Trying again…");
+        assert!(working);
     }
     use chrono::TimeZone;
     use std::time::Duration;
