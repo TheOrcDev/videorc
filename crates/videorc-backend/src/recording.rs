@@ -12550,9 +12550,12 @@ fn pipeline_reported_frozen_output(diagnostics: &DiagnosticStats) -> bool {
 /// frames, for the quality gate (`repair::still_screen_explains_repeats`).
 ///
 /// Windows only. Windows screen capture delivers nothing while the screen
-/// is still and the software encoder decodes the held frame byte-identical;
-/// macOS and Linux keep the plain exact-repeat rule, so a Mac capture stall
-/// with the compositor holding its last frame still reads as a freeze.
+/// is still, and the software encoder codes a still or nearly still picture
+/// as skip blocks that decode byte-identical; macOS and Linux keep the plain
+/// exact-repeat rule, so a Mac capture stall with the compositor holding its
+/// last frame still reads as a freeze. On Windows the gate then trusts the
+/// pipeline's own freeze report and the camera; the held-frame count is
+/// recorded for diagnosis.
 ///
 /// A session whose capture stalled or restarted (`capture_disturbed`) gives
 /// no evidence either.
@@ -12563,9 +12566,8 @@ fn pipeline_reported_frozen_output(diagnostics: &DiagnosticStats) -> bool {
 /// so a session's share is the final total minus the total when its
 /// diagnostics were reset. Both totals come from the diagnostics copy the
 /// compositor refreshes every 2 s, so each end can be one window off. A
-/// compositor restarted mid-session counts fewer screen holds than happened
-/// (more repeats stay freezes, never fewer), and any change in the camera's
-/// serve total counts as a camera.
+/// compositor restarted mid-session counts fewer screen holds than happened,
+/// and any change in the camera's serve total counts as a camera.
 fn still_source_evidence(
     diagnostics: &DiagnosticStats,
     baseline: crate::diagnostics::SessionSourceServeBaseline,

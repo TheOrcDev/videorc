@@ -392,27 +392,26 @@ pub struct StillSourceEvidence {
     /// identical frames are never explained by a still source.
     pub camera_in_scene: bool,
     /// Output ticks that re-served the screen frame already on air because
-    /// capture had nothing new: the most identical frames a still screen can
-    /// explain.
+    /// capture had nothing new. Kept for diagnosis only, never compared with
+    /// the file's repeats: with Videorc's own window on the captured screen
+    /// its timer and Preview keep capture delivering, and OpenH264 still
+    /// codes those tiny changes as skip blocks that decode identical (the B7
+    /// Win11 VM take: 161 held ticks, 123 repeat bursts).
     pub screen_held_frames: u64,
 }
 
 /// Win11 grind B7: whether a still screen explains the file's identical
 /// decoded frames, so they mean low motion and not a pipeline freeze. Only
-/// with stored evidence, no camera in the scene, and the screen holding its
-/// frame at least as often as frames repeat. The pipeline's own freeze
-/// signals (encoder-bridge repeats, camera holds) always win.
-pub fn still_screen_explains_repeats(
-    expectations: &QualityExpectations,
-    repeated_frames: usize,
-) -> bool {
+/// with stored evidence (a Windows session whose capture never stalled or
+/// restarted), no camera in the scene, and no freeze the pipeline reported
+/// itself: encoder-bridge repeats and camera holds always win.
+pub fn still_screen_explains_repeats(expectations: &QualityExpectations) -> bool {
     if expectations.pipeline_reported_freezes {
         return false;
     }
-    let Some(evidence) = expectations.still_source else {
-        return false;
-    };
-    !evidence.camera_in_scene && evidence.screen_held_frames >= repeated_frames as u64
+    expectations
+        .still_source
+        .is_some_and(|evidence| !evidence.camera_in_scene)
 }
 
 /// Applies [`still_screen_explains_repeats`] to the corroborated freeze
@@ -430,8 +429,7 @@ pub fn explain_still_screen_repeats(
     Option<RepeatedFrameSummary>,
 ) {
     let explained = repeated_frames.as_ref().is_some_and(|summary| {
-        summary.repeated_frames > 0
-            && still_screen_explains_repeats(expectations, summary.repeated_frames)
+        summary.repeated_frames > 0 && still_screen_explains_repeats(expectations)
     });
     if !explained {
         return (corroborated, similarity_only, repeated_frames);
@@ -3362,7 +3360,7 @@ mod tests {
             }),
             false,
         );
-        assert!(still_screen_explains_repeats(&expectations, 40));
+        assert!(still_screen_explains_repeats(&expectations));
         let report = report_for(b7_still_screen_read(), &expectations);
 
         assert_eq!(report.verdict, QualityVerdict::Clean, "{report:?}");
@@ -3383,7 +3381,7 @@ mod tests {
             }),
             false,
         );
-        assert!(!still_screen_explains_repeats(&expectations, 40));
+        assert!(!still_screen_explains_repeats(&expectations));
         let report = report_for(b7_still_screen_read(), &expectations);
 
         assert_eq!(report.verdict, QualityVerdict::Repairable);
@@ -3402,29 +3400,80 @@ mod tests {
     }
 
     #[test]
-    fn b7_more_repeats_than_the_screen_held_stay_a_freeze() {
-        // The screen held 39 frames; the file repeats 40. Something other
-        // than the still screen repeated frames, so they still corroborate.
+    fn b7_a_still_desktop_with_videorc_on_screen_is_low_motion() {
+        // The Win11 VM take at 6a44ef926: a 41.9 s screen-only take with the
+        // Studio on the captured screen. Its timer and Preview kept capture
+        // delivering (161 held ticks), while OpenH264 coded those tiny
+        // changes as skip blocks: 123 bursts of identical frames, runs up to
+        // 17, and 5 freezedetect hits, the longest 18.0 s.
+        let freezes: Vec<FreezeSegment> = [
+            (0.4, 6.0),
+            (7.0, 18.0),
+            (25.5, 4.0),
+            (30.0, 5.2),
+            (36.0, 5.5),
+        ]
+        .iter()
+        .map(|&(start, duration)| FreezeSegment { start, duration })
+        .collect();
+        let bursts: Vec<RepeatedFrameBurst> = (0..123)
+            .map(|index| RepeatedFrameBurst {
+                start_index: 10 * index,
+                run: if index % 10 == 0 { 17 } else { 6 },
+            })
+            .collect();
+        let repeated_frames = bursts.iter().map(|burst| burst.run - 1).sum::<usize>();
+        assert!(
+            repeated_frames > 161,
+            "the file repeats more than the screen held"
+        );
+        let (corroborated, similarity_only) = corroborated_freezes(&freezes, &bursts, Some(30.0));
+        assert_eq!(corroborated.len(), 5);
+        let read = (
+            corroborated,
+            similarity_only,
+            Some(RepeatedFrameSummary {
+                max_run: 17,
+                bursts: bursts.len(),
+                burst_runs: bursts,
+                repeated_frames,
+            }),
+        );
         let expectations = expectations_with(
             Some(StillSourceEvidence {
                 camera_in_scene: false,
-                screen_held_frames: 39,
+                screen_held_frames: 161,
             }),
             false,
         );
-        assert!(!still_screen_explains_repeats(&expectations, 40));
-        assert!(still_screen_explains_repeats(&expectations, 39));
-        let report = report_for(b7_still_screen_read(), &expectations);
 
-        assert_eq!(report.verdict, QualityVerdict::Repairable);
-        assert!(reports_a_freeze(&report), "{report:?}");
+        let report = report_for(read.clone(), &expectations);
+        assert_eq!(report.verdict, QualityVerdict::Clean, "{report:?}");
+        assert!(!reports_a_freeze(&report), "{report:?}");
+        assert!(report.issues.iter().any(|issue| matches!(
+            issue,
+            QualityIssue::LowMotionSegments { count: 5, longest_seconds }
+                if (*longest_seconds - 18.0).abs() < 0.001
+        )));
+
+        // The same file when the bridge or a camera reported frozen output,
+        // or with no Windows evidence (a stalled or restarted capture, macOS,
+        // Linux, an import): still a freeze.
+        for expectations in [
+            expectations_with(expectations.still_source, true),
+            expectations_with(None, false),
+        ] {
+            let report = report_for(read.clone(), &expectations);
+            assert_eq!(report.verdict, QualityVerdict::Repairable, "{report:?}");
+            assert!(reports_a_freeze(&report), "{report:?}");
+        }
     }
 
     #[test]
     fn b7_without_session_evidence_exact_repeats_still_corroborate() {
         // An imported file or a job stored before the evidence: unchanged.
         let expectations = expectations_with(None, false);
-        assert!(!still_screen_explains_repeats(&expectations, 1));
+        assert!(!still_screen_explains_repeats(&expectations));
         let report = report_for(b7_still_screen_read(), &expectations);
         assert!(reports_a_freeze(&report), "{report:?}");
     }
@@ -3440,7 +3489,7 @@ mod tests {
             }),
             true,
         );
-        assert!(!still_screen_explains_repeats(&expectations, 40));
+        assert!(!still_screen_explains_repeats(&expectations));
         let report = report_for(b7_still_screen_read(), &expectations);
         assert!(reports_a_freeze(&report), "{report:?}");
     }

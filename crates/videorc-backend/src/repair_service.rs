@@ -336,27 +336,18 @@ mod tests {
             with_session_evidence(expectations_from(&params), Some((false, Some(evidence))));
         assert_eq!(expectations.still_source, Some(evidence));
         assert!(!expectations.pipeline_reported_freezes);
-        assert!(crate::repair::still_screen_explains_repeats(
-            &expectations,
-            700
-        ));
+        assert!(crate::repair::still_screen_explains_repeats(&expectations));
 
         // The session's own freeze report reaches it too, and wins.
         let expectations =
             with_session_evidence(expectations_from(&params), Some((true, Some(evidence))));
         assert!(expectations.pipeline_reported_freezes);
-        assert!(!crate::repair::still_screen_explains_repeats(
-            &expectations,
-            1
-        ));
+        assert!(!crate::repair::still_screen_explains_repeats(&expectations));
 
         // A file no session recorded: no evidence, the plain rule.
         let expectations = with_session_evidence(expectations_from(&params), None);
         assert_eq!(expectations.still_source, None);
-        assert!(!crate::repair::still_screen_explains_repeats(
-            &expectations,
-            1
-        ));
+        assert!(!crate::repair::still_screen_explains_repeats(&expectations));
     }
 
     #[test]
