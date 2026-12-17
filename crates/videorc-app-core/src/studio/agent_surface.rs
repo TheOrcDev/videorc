@@ -78,6 +78,11 @@ pub struct AgentSurfaceSceneEntry {
     pub key: String,
     pub shows: String,
     pub on_stream: bool,
+    /// Plan 266 M2: the scene's options, as its menu shows them.
+    pub app_scene: bool,
+    pub follows_app: bool,
+    pub saves_audio: bool,
+    pub layout: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -358,6 +363,12 @@ pub fn build_agent_surface(
                 key,
                 shows,
                 on_stream: active_id == Some(saved.id.as_str()),
+                app_scene: saved.app().is_some(),
+                follows_app: saved
+                    .app()
+                    .is_some_and(|app| app.get("follows") == Some(&Value::Bool(true))),
+                saves_audio: saved.audio.is_some(),
+                layout: saved.layout_preset().to_string(),
             }
         })
         .collect();

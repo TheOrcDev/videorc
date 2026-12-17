@@ -380,7 +380,7 @@
     {
       "name": "list_scenes",
       "title": "List scenes",
-      "description": "The scenes the streamer can switch to, in order: id, name, position, key, what each shows and which is on stream. Pass a scene id to switch_scene.",
+      "description": "The scenes the streamer can switch to, in order: id, name, position, key, what each shows, which is on stream, its layout, and its options (made for an app and following it, audio saved with it). Pass a scene id to switch_scene.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -412,6 +412,18 @@
                 },
                 "onStream": {
                   "type": "boolean"
+                },
+                "appScene": {
+                  "type": "boolean"
+                },
+                "followsApp": {
+                  "type": "boolean"
+                },
+                "savesAudio": {
+                  "type": "boolean"
+                },
+                "layout": {
+                  "type": "string"
                 }
               },
               "required": ["id", "name", "position", "key", "shows", "onStream"],

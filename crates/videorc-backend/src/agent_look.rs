@@ -747,14 +747,25 @@ pub(crate) fn scenes_from_surface(surface: &Value) -> Vec<Value> {
         .enumerate()
         .filter_map(|(index, scene)| {
             let id = text_of(scene, "id")?;
-            Some(json!({
+            let mut entry = json!({
                 "id": id,
                 "name": text_of(scene, "name").unwrap_or(id),
                 "position": index + 1,
                 "key": text_of(scene, "key").unwrap_or(""),
                 "shows": text_of(scene, "shows").unwrap_or("No screen"),
                 "onStream": surface.get("scene").and_then(|active| text_of(active, "id")) == Some(id),
-            }))
+            });
+            // Plan 266 M2: the scene's options, only where the Studio says
+            // them (the GPUI app); an Electron answer stays as it was.
+            for key in ["appScene", "followsApp", "savesAudio"] {
+                if let Some(on) = bool_of(scene, key) {
+                    entry[key] = json!(on);
+                }
+            }
+            if let Some(layout) = text_of(scene, "layout").filter(|layout| !layout.is_empty()) {
+                entry["layout"] = json!(layout);
+            }
+            Some(entry)
         })
         .collect()
 }
@@ -1879,6 +1890,18 @@ mod tests {
             ])
         );
         assert_eq!(scenes.text, "2 scenes.");
+        // Plan 266 M2: the GPUI Studio's scene options ride along.
+        let mut surface = sample_surface();
+        surface["scenes"][1]["appScene"] = json!(true);
+        surface["scenes"][1]["followsApp"] = json!(true);
+        surface["scenes"][1]["savesAudio"] = json!(false);
+        surface["scenes"][1]["layout"] = json!("screen-camera");
+        let options = scenes_from_surface(&surface);
+        assert_eq!(options[1]["appScene"], true);
+        assert_eq!(options[1]["followsApp"], true);
+        assert_eq!(options[1]["savesAudio"], false);
+        assert_eq!(options[1]["layout"], "screen-camera");
+        assert!(options[0].get("appScene").is_none());
         let sources = list_sources(&state, &agent, json!({})).await;
         let sources = structured(&sources);
         assert_eq!(
