@@ -29,7 +29,7 @@ use videorc_app_core::stream_manager::buddy::{
     RowCommand, RowKey, SidekickToast, SidekickToastMemory, apply_cohost_state, buddy_outputs,
     comment_marks, draft_for_question, enable_patch, grouped_delta_flash, move_selection,
     pane_mode, pane_rows, resolve_selection, row_command, say_text, sidekick_toasts,
-    state_for_sensitivity, with_buddy_on_stream, words as pane_words,
+    state_for_stored_sensitivity, with_buddy_on_stream, words as pane_words,
 };
 use videorc_app_core::stream_manager::removal::{
     latest_by_message, remove_from_chat_available, remove_from_chat_blocked_reason,
@@ -287,6 +287,35 @@ impl SidekickPane {
         if let Some(starter) = crate::app::sidekick_start::shared(cx) {
             cx.observe(&starter, |_, _, cx| cx.notify()).detach();
         }
+        // Flag sensitivity is a UI setting: a change on the Sidekick page
+        // re-filters the list and the chat rows' chips at once.
+        let mut studio_rx = self.studio.watch();
+        let mut sensitivity = studio_rx
+            .borrow_and_update()
+            .settings
+            .families
+            .cohost_sensitivity;
+        cx.spawn(async move |this, cx| {
+            while studio_rx.changed().await.is_ok() {
+                let next = studio_rx
+                    .borrow_and_update()
+                    .settings
+                    .families
+                    .cohost_sensitivity;
+                if next == sensitivity {
+                    continue;
+                }
+                sensitivity = next;
+                let alive = this.update(cx, |pane, cx| {
+                    pane.sync_flag_marks(cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let studio = self.studio.clone();
         let job = self.runtime.spawn(async move {
             let backend = studio.backend().clone();
@@ -502,9 +531,10 @@ impl SidekickPane {
     }
 
     /// The state the pane lists and the chat rows mark: the flags the
-    /// Sidekick page's Flag sensitivity shows (`cohostStateForSensitivity`).
+    /// stored Flag sensitivity shows (`cohostStateForSensitivity`).
     pub(super) fn listed(&self) -> CohostState {
-        state_for_sensitivity(&self.state, self.settings.sensitivity())
+        self.studio
+            .read_ui_settings(|settings| state_for_stored_sensitivity(&self.state, settings))
     }
 
     /// The chat rows' chips, sent again when what they show changed: a new

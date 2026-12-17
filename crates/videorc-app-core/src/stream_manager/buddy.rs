@@ -389,16 +389,6 @@ impl CohostSettingsView {
             raw: value.clone(),
         })
     }
-
-    /// The Flag sensitivity the Sidekick page saves (`cohost.settings`
-    /// `sensitivity`): a known step, else Balanced.
-    pub fn sensitivity(&self) -> &'static str {
-        match self.raw.get("sensitivity").and_then(Value::as_str) {
-            Some("relaxed") => "relaxed",
-            Some("strict") => "strict",
-            _ => "balanced",
-        }
-    }
 }
 
 // --- The window's one value (`CohostWindowState`) ------------------------
@@ -883,6 +873,19 @@ pub fn min_confidence(sensitivity: &str) -> f64 {
         "strict" => 0.0,
         _ => 0.6,
     }
+}
+
+/// The flags the stored Flag sensitivity shows: the UI setting both apps'
+/// Sensitivity controls write (`videorc.cohostSensitivity`), as Electron's
+/// Stream Manager reads it (`useCohostSensitivity`).
+pub fn state_for_stored_sensitivity(
+    state: &CohostState,
+    settings: &crate::studio::UiSettingsCache,
+) -> CohostState {
+    state_for_sensitivity(
+        state,
+        crate::studio::families::cohost_sensitivity(settings).as_str(),
+    )
 }
 
 /// `cohostStateForSensitivity`: the flags this sensitivity shows.
@@ -2582,6 +2585,54 @@ mod tests {
             presence_view_for_start(Some(&listening), now, &failed).label,
             "Reading chat"
         );
+    }
+
+    /// Changing Flag sensitivity changes what the filter shows: the control
+    /// writes the UI setting and the filter reads that same setting.
+    #[test]
+    fn the_filter_follows_the_sensitivity_the_control_saves() {
+        use crate::studio::families::{CohostSensitivity, write_cohost_sensitivity};
+        use crate::studio::settings::SettingWrite;
+        let state = CohostState {
+            status: "listening".into(),
+            flags: ["sure", "unsure", "unscored"]
+                .into_iter()
+                .zip([Some(0.95), Some(0.7), None])
+                .map(|(id, confidence)| CohostFlag {
+                    message_id: id.into(),
+                    kind: "spam".into(),
+                    severity: "low".into(),
+                    reason: String::new(),
+                    at: "2026-11-11T10:00:00Z".into(),
+                    confidence,
+                    target: None,
+                    action: None,
+                    also_kinds: Vec::new(),
+                    rule: None,
+                })
+                .collect(),
+            ..CohostState::default()
+        };
+        let shown = |settings: &crate::studio::UiSettingsCache| -> Vec<String> {
+            state_for_stored_sensitivity(&state, settings)
+                .flags
+                .into_iter()
+                .map(|flag| flag.message_id)
+                .collect()
+        };
+        let mut settings = crate::studio::UiSettingsCache::new();
+        // Nothing saved yet: Balanced (0.6).
+        assert_eq!(shown(&settings), ["sure", "unsure", "unscored"]);
+        let save = |settings: &mut crate::studio::UiSettingsCache, step| {
+            let SettingWrite::Put { key, value } = write_cohost_sensitivity(step) else {
+                panic!("a put");
+            };
+            settings.put_local(&key, value);
+        };
+        save(&mut settings, CohostSensitivity::Relaxed);
+        assert_eq!(shown(&settings), ["sure", "unscored"]);
+        save(&mut settings, CohostSensitivity::Strict);
+        assert_eq!(shown(&settings), ["sure", "unsure", "unscored"]);
     }
 
     /// Owner fix list item 12: with Sidekick off, the off state's flags are

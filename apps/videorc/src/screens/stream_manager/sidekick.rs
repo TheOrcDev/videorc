@@ -108,7 +108,6 @@ impl SidekickPane {
                     pane.avatar_name = settings.persona.as_ref().map(|p| p.name.clone());
                     pane.settings = settings;
                 }
-                pane.sync_flag_marks(cx);
                 pane.consented = pane.studio.read_ui_settings(families::ai_consent);
                 pane.posting_consented = pane
                     .studio
@@ -154,7 +153,6 @@ impl SidekickPane {
                                             settings.persona.as_ref().map(|p| p.name.clone());
                                         pane.settings = settings;
                                     }
-                                    pane.sync_flag_marks(cx);
                                     pane.consented =
                                         pane.studio.read_ui_settings(families::ai_consent);
                                     pane.posting_consented = pane

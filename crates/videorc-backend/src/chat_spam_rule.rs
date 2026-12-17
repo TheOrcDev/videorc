@@ -86,7 +86,6 @@ const KNOWN_SITES: &[(&str, &str)] = &[
     ("facebook", "com"),
     ("instagram", "com"),
     ("discord", "com"),
-    ("discord", "gg"),
     ("google", "com"),
 ];
 
@@ -426,6 +425,8 @@ mod tests {
             "Buy viewers: https://cheapviews.example.com",
             "free followers here: growfast.xyz",
             "viewbot for your channel, viewzz.shop",
+            // An invite is a link like any other.
+            "Cheap viewers and followers, join discord.gg/abcd",
         ] {
             assert_eq!(reason(text), Some(REASON_VIEWER_BOT_AD), "{text:?}");
         }
@@ -489,6 +490,8 @@ mod tests {
             "buy followers and you get banned, read twitch.tv/p/legal",
             "Free followers? lol no. see you on twitch.tv",
             "buy viewers? see www.youtube.com for the rules",
+            "join our discord",
+            "join our discord, link in the panel below",
             // A word that only starts like a service.
             "lol streambooth",
             "upstream boost is real",

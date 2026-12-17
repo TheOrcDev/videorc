@@ -1525,6 +1525,41 @@ impl SidekickScreen {
         .detach();
     }
 
+    /// Flag sensitivity: a UI setting, as Electron keeps it
+    /// (`setCohostSensitivity`), so the Stream Manager's filter reads what
+    /// this control saved. The backend's Sidekick settings have no such field.
+    pub(crate) fn set_flag_sensitivity(&mut self, value: &str, cx: &mut Context<Self>) {
+        let sensitivity = match value {
+            "relaxed" => families::CohostSensitivity::Relaxed,
+            "strict" => families::CohostSensitivity::Strict,
+            _ => families::CohostSensitivity::Balanced,
+        };
+        self.save_error = None;
+        let studio = self.studio.clone();
+        let write = self.runtime.spawn(async move {
+            studio
+                .write_settings(vec![families::write_cohost_sensitivity(sensitivity)])
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |screen, cx| {
+                if let Ok(Err(error)) = result {
+                    let copy = user_error_message(Failure::Rpc(&error), Some(SAVE_SETTINGS));
+                    if copy.kind != UserErrorKind::Canceled {
+                        screen.save_error = Some((
+                            SaveSection::Moderation,
+                            format!("{}. {}", copy.title, copy.description),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// The failed save under `section`, if that is where it belongs.
     pub(crate) fn save_error(&self, section: SaveSection) -> Option<&str> {
         self.save_error
@@ -1658,7 +1693,11 @@ impl Render for SidekickScreen {
                     self.save_error(SaveSection::Replies),
                     self.save_error(SaveSection::Moderation),
                 );
-                render_chat(&view, settings, widgets, errors, window, cx)
+                let sensitivity = self
+                    .studio
+                    .read_ui_settings(families::cohost_sensitivity)
+                    .as_str();
+                render_chat(&view, settings, sensitivity, widgets, errors, window, cx)
             }
             Tab::Community => {
                 let preview = self.render_community_preview(window, cx);
