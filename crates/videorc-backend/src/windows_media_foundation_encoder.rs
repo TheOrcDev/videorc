@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -78,6 +79,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::core::{ComObject, GUID, IUnknown, Interface, Ref};
 
+use crate::capture_resize::{RetiringSlots, fitted_source_rect};
 use crate::diagnostics::RECORDING_FRAME_ACCOUNTING;
 use crate::frame_store::RetainedD3D11Texture;
 use crate::windows_d3d11_encoder_contract::{
@@ -414,7 +416,6 @@ impl MediaFoundationStartupSteps {
 struct D3D11SurfaceSlot {
     texture: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
-    in_use: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -452,7 +453,9 @@ struct D3D11SurfaceInput {
     output_width: u32,
     output_height: u32,
     fps: u32,
-    surfaces: Vec<D3D11SurfaceSlot>,
+    /// B9: a source resize mid-take swaps in surfaces for the new processor
+    /// while the ones still encoding finish under their own index.
+    surfaces: RetiringSlots<D3D11SurfaceSlot>,
     camera_overlay: Option<D3D11CameraOverlayTexture>,
 }
 
@@ -2092,7 +2095,7 @@ impl D3D11SurfaceInput {
             output_width: config.width,
             output_height: config.height,
             fps: config.fps,
-            surfaces,
+            surfaces: RetiringSlots::new(surfaces),
             camera_overlay: None,
         })
     }
@@ -2137,6 +2140,21 @@ impl D3D11SurfaceInput {
             video_context.VideoProcessorSetOutputColorSpace1(
                 &processor,
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            // The bars around a source fitted to a different shape (B9).
+            video_context.VideoProcessorSetOutputBackgroundColor(
+                &processor,
+                false,
+                &D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                },
             );
         }
 
@@ -2188,14 +2206,13 @@ impl D3D11SurfaceInput {
                 texture,
                 output_view: output_view
                     .context("CreateVideoProcessorOutputView returned no view")?,
-                in_use: false,
             });
         }
         Ok((processor_enumerator, processor, surfaces))
     }
 
     fn has_available_surface(&self) -> bool {
-        self.surfaces.iter().any(|surface| !surface.in_use)
+        self.surfaces.has_free_slot()
     }
 
     fn create_sample(
@@ -2221,10 +2238,9 @@ impl D3D11SurfaceInput {
             source_desc.Format
         );
         if source_desc.Width != self.source_width || source_desc.Height != self.source_height {
-            ensure!(
-                self.surfaces.iter().all(|surface| !surface.in_use),
-                "captured D3D11 texture resized while encoder surfaces were in flight"
-            );
+            // B9: the captured display changed size mid-take. The surfaces
+            // still encoding keep their slots until the encoder returns them;
+            // the take goes on with surfaces for the new processor.
             let (processor_enumerator, processor, surfaces) = Self::create_processor_resources(
                 &self.device,
                 &self.video_device,
@@ -2239,15 +2255,14 @@ impl D3D11SurfaceInput {
             )?;
             self.processor_enumerator = processor_enumerator;
             self.processor = processor;
-            self.surfaces = surfaces;
+            self.surfaces.replace_all(surfaces);
             self.source_width = source_desc.Width;
             self.source_height = source_desc.Height;
             self.camera_overlay = None;
         }
         let surface_slot = self
             .surfaces
-            .iter()
-            .position(|surface| !surface.in_use)
+            .free_slot()
             .context("D3D11 encoder surface pool was exhausted")?;
         let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -2272,7 +2287,29 @@ impl D3D11SurfaceInput {
         }
         let input_view =
             input_view.context("CreateVideoProcessorInputView returned no input view")?;
-        let output_view = self.surfaces[surface_slot].output_view.clone();
+        let surface = self
+            .surfaces
+            .get(surface_slot)
+            .context("D3D11 encoder surface disappeared")?;
+        let output_view = surface.output_view.clone();
+        let surface_texture = surface.texture.clone();
+        // A source of the output's shape fills it, as before; one a resize
+        // reshaped is fitted inside it rather than stretched (B9).
+        let fitted = fitted_source_rect(
+            source_desc.Width,
+            source_desc.Height,
+            self.output_width,
+            self.output_height,
+        );
+        let screen_destination = pixel_rect_to_win32(fitted)?;
+        unsafe {
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &self.processor,
+                0,
+                true,
+                Some(&screen_destination),
+            );
+        }
         let screen_stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(input_view)),
@@ -2339,8 +2376,7 @@ impl D3D11SurfaceInput {
         }
         blit_result.context("compose captured BGRA textures into NV12")?;
 
-        let surface_unknown: IUnknown = self.surfaces[surface_slot]
-            .texture
+        let surface_unknown: IUnknown = surface_texture
             .cast()
             .context("cast NV12 texture to IUnknown")?;
         let buffer =
@@ -2356,7 +2392,7 @@ impl D3D11SurfaceInput {
                 .SetSampleDuration(duration)
                 .context("set D3D11 sample duration")?;
         }
-        self.surfaces[surface_slot].in_use = true;
+        self.surfaces.mark_in_use(surface_slot);
         Ok((sample, surface_slot))
     }
 
@@ -2477,9 +2513,7 @@ impl D3D11SurfaceInput {
     }
 
     fn release_surface(&mut self, surface_slot: usize) {
-        if let Some(surface) = self.surfaces.get_mut(surface_slot) {
-            surface.in_use = false;
-        }
+        self.surfaces.release(surface_slot);
     }
 }
 

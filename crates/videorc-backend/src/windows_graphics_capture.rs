@@ -16,6 +16,7 @@ use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -35,6 +36,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{IInspectable, Interface, factory};
 
+use crate::capture_resize::{PoolFrame, pool_frame_action};
 use crate::frame_store::RetainedD3D11Texture;
 use crate::screen_capture::WindowsDxgiSourceId;
 
@@ -44,6 +46,7 @@ const CALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// preview thread reads back, the latest one the frame store retains, and
 /// two for a direct D3D11 recording that is still blitting the previous one.
 const OWNED_FRAME_SLOTS: usize = 6;
+const CAPTURE_PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 /// Turns off the yellow border Windows draws around a display while a Windows
 /// Graphics Capture session holds it.
@@ -325,6 +328,17 @@ pub struct WindowsGraphicsCapture {
 
 impl WindowsGraphicsCapture {
     pub fn start(source: WindowsDxgiSourceId, fps: u32, include_cursor: bool) -> Result<Self> {
+        Self::start_with_pool_size(source, fps, include_cursor, None)
+    }
+
+    /// `pool_size` stands in for the item's size only in tests: a pool made
+    /// smaller than the display is the state a display that grew leaves.
+    fn start_with_pool_size(
+        source: WindowsDxgiSourceId,
+        fps: u32,
+        include_cursor: bool,
+        pool_size: Option<SizeInt32>,
+    ) -> Result<Self> {
         let apartment = RoApartment::initialize()?;
         ensure!(
             GraphicsCaptureSession::IsSupported().unwrap_or(false),
@@ -342,6 +356,7 @@ impl WindowsGraphicsCapture {
             size.Width,
             size.Height
         );
+        let size = pool_size.unwrap_or(size);
 
         let dxgi_device: IDXGIDevice = device
             .cast()
@@ -353,7 +368,7 @@ impl WindowsGraphicsCapture {
             .context("WinRT D3D11 device wrapper did not expose IDirect3DDevice")?;
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &direct3d_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            CAPTURE_PIXEL_FORMAT,
             CAPTURE_QUEUE_DEPTH as i32,
             size,
         )
@@ -382,6 +397,10 @@ impl WindowsGraphicsCapture {
             device.clone(),
             context.clone(),
         )));
+        let pool_size = Arc::new(Mutex::new(PoolSize {
+            device: device.clone(),
+            size,
+        }));
         let frame_arrived_token = frame_pool
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
@@ -390,6 +409,7 @@ impl WindowsGraphicsCapture {
                     let stop_flag = Arc::clone(&stop_flag);
                     let callback_activity = Arc::clone(&callback_activity);
                     let owned_frames = Arc::clone(&owned_frames);
+                    let pool_size = Arc::clone(&pool_size);
                     move |frame_pool, _| {
                         let _activity = callback_activity.enter();
                         if stop_flag.load(Ordering::Acquire) {
@@ -398,7 +418,7 @@ impl WindowsGraphicsCapture {
                         let Some(frame_pool) = frame_pool.as_ref() else {
                             return Ok(());
                         };
-                        match capture_next_frame(frame_pool, &owned_frames) {
+                        match capture_next_frame(frame_pool, &pool_size, &owned_frames) {
                             Ok(Some(frame)) => {
                                 send_capture_event(
                                     &sender,
@@ -407,7 +427,8 @@ impl WindowsGraphicsCapture {
                                 );
                             }
                             Ok(None) => {
-                                // Every owned slot is still being read.
+                                // Every owned slot is still being read, or
+                                // the pool was just resized under this frame.
                                 dropped_frames.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(error) => {
@@ -508,15 +529,69 @@ fn send_capture_event(
     }
 }
 
+/// The size the frame pool's buffers were created at, and the capture
+/// device that recreates them at a new one. The D3D11 device, not its WinRT
+/// wrapper: the frame callback must be `Send`, and the wrapper type is not.
+struct PoolSize {
+    device: ID3D11Device,
+    size: SizeInt32,
+}
+
+fn winrt_device(device: &ID3D11Device) -> windows::core::Result<IDirect3DDevice> {
+    let dxgi_device: IDXGIDevice = device.cast()?;
+    unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }?.cast()
+}
+
 /// The next pooled frame copied into a capture-owned texture, or `None` when
-/// no owned slot is free. The pool's texture is only touched here: the frame
-/// is closed before this returns, which hands its buffer back to the pool.
+/// no owned slot is free or the frame was dropped for a resize. The pool's
+/// texture is only touched here: the frame is closed before this returns,
+/// which hands its buffer back to the pool.
+///
+/// B9: the pool's buffers keep the size they were created at. When the
+/// captured display changes size, the frame that says so still sits in an
+/// old buffer (clipped when the display grew), so the pool is recreated at
+/// the new content size and that one frame is dropped; the next arrives at
+/// the new size. `Recreate` keeps the session and this callback, so the
+/// capture never stops.
 fn capture_next_frame(
     frame_pool: &Direct3D11CaptureFramePool,
+    pool_size: &Mutex<PoolSize>,
     owned_frames: &Mutex<OwnedFrameSlots>,
 ) -> windows::core::Result<Option<WindowsCaptureFrame>> {
     let frame = frame_pool.TryGetNextFrame()?;
     let size = frame.ContentSize()?;
+    {
+        let mut pool = pool_size
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let action = pool_frame_action(
+            (size.Width, size.Height),
+            (pool.size.Width, pool.size.Height),
+        );
+        match action {
+            PoolFrame::Use => {}
+            PoolFrame::Skip => {
+                frame.Close()?;
+                return Ok(None);
+            }
+            PoolFrame::RecreateAndSkip { width, height } => {
+                tracing::info!(
+                    "[videorc-capture-sizing] wgc pool {}x{} -> content {width}x{height}: recreating the frame pool",
+                    pool.size.Width,
+                    pool.size.Height,
+                );
+                frame.Close()?;
+                frame_pool.Recreate(
+                    &winrt_device(&pool.device)?,
+                    CAPTURE_PIXEL_FORMAT,
+                    CAPTURE_QUEUE_DEPTH as i32,
+                    size,
+                )?;
+                pool.size = size;
+                return Ok(None);
+            }
+        }
+    }
     let timestamp_100ns = frame.SystemRelativeTime()?.Duration;
     let copied = {
         let surface = frame.Surface()?;
@@ -953,6 +1028,61 @@ pub(crate) mod tests {
             "{:.0}% of the display's outer edge is capture-border yellow",
             share * 100.0
         );
+    }
+
+    /// B9: a display that grows leaves the pool's buffers at the old size.
+    /// Before the fix every frame after that failed the readback ("content
+    /// 1280x800 exceeded texture 1024x768") and the source stayed Failed. A
+    /// pool made at half the display's size is that state: the capture must
+    /// recreate it and deliver frames at the display's full size.
+    #[test]
+    #[ignore = "needs an awake, unlocked Windows display"]
+    fn a_pool_smaller_than_the_display_is_recreated_and_frames_arrive_at_full_size() {
+        let _display = DISPLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (source, _adapter) = first_display();
+        let (_, monitor) = find_dxgi_output(source).expect("display output");
+        let display = create_capture_item(monitor)
+            .expect("capture item")
+            .Size()
+            .expect("display size");
+        let stale = SizeInt32 {
+            Width: (display.Width / 2).max(1),
+            Height: (display.Height / 2).max(1),
+        };
+        let mut capture =
+            WindowsGraphicsCapture::start_with_pool_size(source, 30, false, Some(stale))
+                .expect("capture with a stale pool");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut bgra = Vec::new();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "no frame at the display's {}x{} within 8 s",
+                display.Width,
+                display.Height
+            );
+            let Some(frame) = capture
+                .recv_timeout(Duration::from_millis(100))
+                .expect("the capture must not fail on a resize")
+            else {
+                continue;
+            };
+            assert_eq!(
+                (frame.width as i32, frame.height as i32),
+                (display.Width, display.Height),
+                "a frame from the stale pool was published"
+            );
+            capture
+                .read_bgra(&frame, &mut bgra)
+                .expect("the readback takes the recreated pool's frame");
+            assert_eq!(
+                bgra.len(),
+                display.Width as usize * display.Height as usize * 4
+            );
+            break;
+        }
     }
 
     #[test]
