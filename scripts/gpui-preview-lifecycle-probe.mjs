@@ -142,11 +142,14 @@ export async function runGpuiPreviewLifecycleProbe() {
           { budgetMs: 5000, label: phaseOf }
         )
         if (closed.floatingOpen) throw new Error(`cycle ${cycle}: closed with its window open`)
+        // A run that started again while closed counts its first window's
+        // frames too: closed means none at all.
         const parked = await presentedAdvance(command, 300)
-        whileClosed.push(parked.advance)
-        if (parked.advance > 0) {
+        const shownWhileClosed = parked.advance + parked.restartFrames
+        whileClosed.push(shownWhileClosed)
+        if (shownWhileClosed > 0) {
           throw new Error(
-            `cycle ${cycle}: the closed Preview still presented ${parked.advance} frames in 300 ms`
+            `cycle ${cycle}: the closed Preview still presented ${shownWhileClosed} frames in 300 ms`
           )
         }
         // The status names the closed Preview once its 750 ms status tick

@@ -57,6 +57,25 @@ describe('presentedAdvance', () => {
     assert.equal(result.advance, 0)
   })
 
+  // Review of #3169: a missing id is no surface, not a run that started
+  // again. (138, null, 50) passed as a restart; it fails, as before.
+  it('never calls a missing id a restart', async () => {
+    const reads = statusReads([138, null, 50])
+    const result = await presentedAdvance(reads.command, 1000, { wait: noWait })
+    assert.equal(result.restarted, false)
+    assert.equal(result.restartFrames, 0)
+    assert.ok(!(result.advance > 0), `advance ${result.advance} must fail`)
+    assert.equal(reads.left(), 1, 'no second window')
+  })
+
+  it('names what a restarted run showed in the first window', async () => {
+    const reads = statusReads([138, 4, 4])
+    const result = await presentedAdvance(reads.command, 300, { wait: noWait })
+    assert.equal(result.restarted, true)
+    assert.equal(result.restartFrames, 4)
+    assert.equal(result.advance, 0)
+  })
+
   it('counts null ids (no native surface) as zero', async () => {
     const reads = statusReads([null, null])
     const result = await presentedAdvance(reads.command, 300, { wait: noWait })

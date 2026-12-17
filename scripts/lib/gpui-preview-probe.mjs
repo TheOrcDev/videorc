@@ -112,11 +112,14 @@ export async function waitUntil(what, read, holds, { budgetMs, everyMs = 50, lab
  * How far the preview's `presentedFrameId` moved over `ms`: frames the layer
  * showed. Null ids (no native surface) count as zero. When the compositor
  * run started again inside the window (the id went back), the count is a
- * second whole window on the new run (`restarted: true`).
+ * second whole window on the new run (`restarted: true`), and
+ * `restartFrames` is what the new run had already shown in the first window
+ * (its id then), for a check that wants no frames at all.
  */
 export async function presentedAdvance(command, ms, { wait = sleep } = {}) {
-  const id = (status) =>
-    typeof status?.presentedFrameId === 'number' ? status.presentedFrameId : 0
+  const frameId = (status) =>
+    typeof status?.presentedFrameId === 'number' ? status.presentedFrameId : null
+  const id = (status) => frameId(status) ?? 0
   const read = () => command('native-preview-surface-status')
   let first = await read()
   await wait(ms)
@@ -126,14 +129,17 @@ export async function presentedAdvance(command, ms, { wait = sleep } = {}) {
   // surface with nothing else holding the compositor (no Clips ring, as on
   // a devices-Off profile) stops it and starts a new one. Old run minus new
   // run is negative, not "no frames", so measure a whole window on the new
-  // run instead.
-  const restarted = id(last) < id(first)
+  // run instead. Only two real ids say so: a missing id is no surface, and
+  // stays a failure.
+  const restarted =
+    frameId(first) !== null && frameId(last) !== null && frameId(last) < frameId(first)
+  const restartFrames = restarted ? frameId(last) : 0
   if (restarted) {
     first = last
     await wait(ms)
     last = await read()
   }
-  return { advance: id(last) - id(first), first, last, restarted }
+  return { advance: id(last) - id(first), first, last, restarted, restartFrames }
 }
 
 /** The log lines after `mark` that match `pattern`. */
