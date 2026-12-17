@@ -39,12 +39,15 @@ export { matchesFilter }
 
 export const APP_NAME = 'Videorc'
 /**
- * What the installer and Settings -> Apps call the product (W199: the owner
- * named this release "Beta"). Display text only: the install folder, the
- * Start menu shortcut, the executable, the AppUserModelID and the Uninstall
- * GUID keep `APP_NAME`'s identity, so a later update replaces this install.
+ * What the installer and Settings -> Apps call the product. Windows is an
+ * Alpha until its GPUI release lane exists (coordinator decision 2026-12-17,
+ * Win11 VM grind B6), so this matches Settings > About's track badge
+ * (`release_track_label`); W199 had named it "Beta". Display text only: the
+ * install folder, the Start menu shortcut, the executable, the
+ * AppUserModelID and the Uninstall GUID keep `APP_NAME`'s identity, so a
+ * later update replaces this install.
  */
-export const PRODUCT_NAME = `${APP_NAME} Beta`
+export const PRODUCT_NAME = `${APP_NAME} Alpha`
 export const APP_ID = 'dev.theorcdev.videorc'
 export const PUBLISHER = 'TheOrcDev'
 export const URL_SCHEME = 'videorc'

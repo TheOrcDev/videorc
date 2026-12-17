@@ -476,10 +476,10 @@ test('W199: the script is UTF-8 with a BOM, so makensis reads the copyright sign
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
 })
 
-test('W199: the installer and Settings -> Apps say Videorc Beta; paths, shortcut and GUID keep Videorc', () => {
+test('B6: the installer and Settings -> Apps say Videorc Alpha, as About does; paths, shortcut and GUID keep Videorc', () => {
   const nsi = renderMode(undefined)
-  assert.equal(PRODUCT_NAME, 'Videorc Beta')
-  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Beta"'))
+  assert.equal(PRODUCT_NAME, 'Videorc Alpha')
+  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Alpha"'))
   assert.ok(nsi.includes('Name "${PRODUCT_NAME}"'))
   assert.ok(nsi.includes('BrandingText "${PRODUCT_NAME} ${APP_VERSION}"'))
   assert.ok(nsi.includes('VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"'))
