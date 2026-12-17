@@ -22,6 +22,9 @@ import { SUBSYSTEM_WINDOWS_CUI, SUBSYSTEM_WINDOWS_GUI } from './windows-pe-impor
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const VERSION = '0.39.2'
+const PUBLISHER = 'TheOrcDev'
+/** A signed check: it must name the signer. */
+const SIGNED = { version: VERSION, publisher: PUBLISHER }
 
 /**
  * A minimal PE32+ image with no sections and no imports; `signed` appends a
@@ -115,7 +118,7 @@ test('the required files are the app binaries, the version file and the bundled 
 
 test('a whole signed package passes', (t) => {
   const dir = makeStage(t)
-  const { problems, report } = checkGpuiWindowsPackage(dir, { version: VERSION })
+  const { problems, report } = checkGpuiWindowsPackage(dir, SIGNED)
   assert.deepEqual(problems, [])
   assert.equal(report.peFiles, 7)
   assert.equal(report.ffmpeg, true)
@@ -124,7 +127,7 @@ test('a whole signed package passes', (t) => {
 test('a package with FFmpeg removed fails', (t) => {
   const dir = makeStage(t)
   fs.rmSync(path.join(dir, ...FFMPEG_DIR.split('/')), { recursive: true })
-  const { problems, report } = checkGpuiWindowsPackage(dir, { version: VERSION })
+  const { problems, report } = checkGpuiWindowsPackage(dir, SIGNED)
   assert.equal(report.ffmpeg, false)
   for (const file of FFMPEG_REQUIRED_FILES) {
     assert.ok(
@@ -150,7 +153,7 @@ test('one unsigned PE fails the package, whatever its extension', (t) => {
     path.join(dir, ...`${FFMPEG_DIR}/bin/ffmpeg-capture.exe`.split('/')),
     buildPe({ signed: false })
   )
-  const { problems, report } = checkGpuiWindowsPackage(dir, { version: VERSION })
+  const { problems, report } = checkGpuiWindowsPackage(dir, SIGNED)
   assert.deepEqual(problems, [
     `${FFMPEG_DIR}/bin/ffmpeg-capture.exe is not signed (no certificate table)`
   ])
@@ -160,7 +163,7 @@ test('one unsigned PE fails the package, whatever its extension', (t) => {
   const other = makeStage(t)
   fs.writeFileSync(path.join(other, 'resources', 'helper.bin'), buildPe({ signed: false }))
   assert.ok(findPeFiles(other).includes('resources/helper.bin'))
-  assert.deepEqual(checkGpuiWindowsPackage(other, { version: VERSION }).problems, [
+  assert.deepEqual(checkGpuiWindowsPackage(other, SIGNED).problems, [
     'resources/helper.bin is not signed (no certificate table)'
   ])
 })
@@ -206,18 +209,69 @@ test('on Windows the Authenticode answer must be Valid, timestamped, by the publ
   ])
 })
 
+test('a placeholder .exe or .dll is refused, signed check or not', (t) => {
+  for (const name of [
+    'videorc-backend.exe',
+    `${FFMPEG_DIR}/bin/ffprobe.exe`,
+    'videorc_wer_helper.dll'
+  ]) {
+    const dir = makeStage(t, { signed: false })
+    fs.writeFileSync(path.join(dir, ...name.split('/')), '')
+    const unsigned = checkGpuiWindowsPackage(dir, { version: VERSION, allowUnsigned: true })
+    assert.deepEqual(unsigned.problems, [`${name} is not a Windows PE binary`], name)
+    const signedDir = makeStage(t)
+    fs.writeFileSync(path.join(signedDir, ...name.split('/')), 'not a binary\n')
+    assert.deepEqual(
+      checkGpuiWindowsPackage(signedDir, SIGNED).problems,
+      [`${name} is not a Windows PE binary`],
+      name
+    )
+  }
+  // An extra stub anywhere in the tree is refused too.
+  const dir = makeStage(t, { signed: false })
+  fs.writeFileSync(path.join(dir, 'resources', 'stub.dll'), 'MZ')
+  assert.deepEqual(
+    checkGpuiWindowsPackage(dir, { version: VERSION, allowUnsigned: true }).problems,
+    ['resources/stub.dll is not a Windows PE binary']
+  )
+})
+
+test('the signed check refuses to run without a publisher', (t) => {
+  const dir = makeStage(t)
+  const problem =
+    'the signed check needs --publisher (the expected Authenticode signer); pass --allow-unsigned for an unsigned build'
+  assert.deepEqual(checkGpuiWindowsPackage(dir, { version: VERSION }).problems, [problem])
+  // Also with the Windows Authenticode answer present: any valid signer
+  // would otherwise pass.
+  const anySigner = (root, relatives) =>
+    new Map(relatives.map((r) => [r, { status: 'Valid', publisher: 'Anyone', timestamped: true }]))
+  let asked = false
+  const ask = (root, relatives) => {
+    asked = true
+    return anySigner(root, relatives)
+  }
+  assert.deepEqual(checkGpuiWindowsPackage(dir, { version: VERSION, authenticode: ask }).problems, [
+    problem
+  ])
+  assert.equal(asked, false)
+  assert.equal(
+    checkGpuiWindowsPackage(dir, { version: VERSION, allowUnsigned: true }).problems.length,
+    0
+  )
+  const cli = runCli(['--windows', '--app', dir, '--version', VERSION])
+  assert.equal(cli.status, 1)
+  assert.match(cli.stderr, /the signed check needs --publisher/)
+})
+
 test('the W199 import rules apply: the app must be a GUI binary', (t) => {
   const dir = makeStage(t)
   fs.writeFileSync(path.join(dir, 'Videorc.exe'), buildPe({ subsystem: SUBSYSTEM_WINDOWS_CUI }))
-  assert.match(
-    checkGpuiWindowsPackage(dir, { version: VERSION }).problems.join('\n'),
-    /WINDOWS_GUI/
-  )
+  assert.match(checkGpuiWindowsPackage(dir, SIGNED).problems.join('\n'), /WINDOWS_GUI/)
 })
 
 test('pnpm check:gpui-packaged-app -- --windows exits 1 without FFmpeg or with an unsigned PE', (t) => {
   const whole = makeStage(t)
-  const ok = runCli(['--windows', '--app', whole, '--version', VERSION])
+  const ok = runCli(['--windows', '--app', whole, '--version', VERSION, '--publisher', PUBLISHER])
   assert.equal(ok.status, 0, ok.stderr)
   assert.match(ok.stdout, /check:gpui-packaged-app: OK \(Windows, 7 PE files/)
 
@@ -229,7 +283,15 @@ test('pnpm check:gpui-packaged-app -- --windows exits 1 without FFmpeg or with a
 
   const oneUnsigned = makeStage(t)
   fs.writeFileSync(path.join(oneUnsigned, 'videorc-backend.exe'), buildPe({ signed: false }))
-  const unsigned = runCli(['--windows', '--app', oneUnsigned, '--version', VERSION])
+  const unsigned = runCli([
+    '--windows',
+    '--app',
+    oneUnsigned,
+    '--version',
+    VERSION,
+    '--publisher',
+    PUBLISHER
+  ])
   assert.equal(unsigned.status, 1)
   assert.match(unsigned.stderr, /videorc-backend\.exe is not signed/)
 })

@@ -13,7 +13,8 @@
 // --version         expected version (default apps/desktop/package.json's)
 // --allow-unsigned  the unsigned staging or CI build: layout, FFmpeg, version
 //                   and imports are still checked
-// --publisher       the Authenticode signer every PE must have (Windows only)
+// --publisher       the Authenticode signer every PE must have; required
+//                   unless --allow-unsigned (Authenticode is read on Windows)
 //
 // Off Windows the signature check reads each file's embedded certificate
 // table; Get-AuthenticodeSignature (Valid, timestamped, by --publisher) runs

@@ -7,10 +7,13 @@
 // - `resources/version.txt` is the expected version;
 // - every PE in it (found by its MZ/PE header, not its extension) passes the
 //   W199 import rules (`windows-pe-imports.mjs`);
-// - every PE is signed (unless --allow-unsigned): it carries an Authenticode
+// - every .exe/.dll is a real PE image (no placeholder slips past the
+//   signature check);
+// - every PE is signed (unless --allow-unsigned; a signed check needs
+//   --publisher): it carries an Authenticode
 //   certificate table (a WIN_CERTIFICATE of type PKCS_SIGNED_DATA, read from
 //   the file, so any OS can tell), and on Windows Get-AuthenticodeSignature
-//   also says Valid, by the expected publisher when one is given.
+//   also says Valid, timestamped and by the expected publisher.
 
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -188,6 +191,13 @@ export function checkGpuiWindowsPackage(
   }
 
   const peFiles = findPeFiles(root)
+  // Review: a placeholder named .exe/.dll (an empty file, a text stub) is not
+  // a PE, so the signature check would never see it. Every .exe/.dll must be
+  // a real PE image, the required binaries included.
+  for (const relative of present) {
+    if (/\.(?:exe|dll)$/i.test(relative) && !peFiles.includes(relative))
+      problems.push(`${relative} is not a Windows PE binary`)
+  }
   const rulesFor = gpuiWindowsPeRules({ executable: EXECUTABLE, ownBinaries: OWN_BINARIES })
   const unsigned = []
   for (const relative of peFiles) {
@@ -201,16 +211,24 @@ export function checkGpuiWindowsPackage(
     if (!signature.embedded) unsigned.push({ relative, reason: signature.reason })
   }
   if (!allowUnsigned) {
+    // Review: a signed check says whose signature it wants. Without a
+    // publisher any valid certificate would pass.
+    if (!publisher)
+      problems.push(
+        'the signed check needs --publisher (the expected Authenticode signer); pass --allow-unsigned for an unsigned build'
+      )
     for (const { relative, reason } of unsigned)
       problems.push(`${relative} is not signed (${reason})`)
-    if (authenticode) {
+    // Without a publisher there is nothing to judge the signer by: the
+    // refusal above stands alone.
+    if (authenticode && publisher) {
       const embedded = peFiles.filter((relative) => !unsigned.some((u) => u.relative === relative))
       const statuses = authenticode(root, embedded)
       for (const relative of embedded) {
         const answer = statuses.get(relative)
         if (!answer || answer.status !== 'Valid') {
           problems.push(`${relative}: Authenticode ${answer?.status ?? 'unknown'}, not Valid`)
-        } else if (publisher && answer.publisher !== publisher) {
+        } else if (answer.publisher !== publisher) {
           problems.push(`${relative}: signed by ${answer.publisher}, expected ${publisher}`)
         } else if (answer.timestamped === false) {
           problems.push(`${relative}: the signature has no timestamp`)
