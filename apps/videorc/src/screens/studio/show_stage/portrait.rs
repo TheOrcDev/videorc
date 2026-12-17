@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::screens::chat_media::release_render_image;
 use gpui::{App, ImageId, RenderImage, Window};
 use videorc_app_core::guests::layout::StageTileKind;
 use videorc_app_core::guests::picture_fit::{
@@ -99,7 +100,7 @@ impl PortraitFills {
             .collect();
         images.append(&mut self.retired.borrow_mut());
         for image in images {
-            cx.drop_image(image, None);
+            release_render_image(image, cx);
         }
     }
 

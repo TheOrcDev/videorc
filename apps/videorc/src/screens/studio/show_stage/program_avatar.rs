@@ -7,7 +7,7 @@
 //! decode or redraw ([`AvatarPoll`]). Each picture is checked against its
 //! hash and decoded once off the main thread; an atlas draws its neutral
 //! cell at rest. The bubble's end is one redraw timed to its `expiresAt`.
-//! Closing hands every texture back (`cx.drop_image`). Content a page would
+//! Closing hands every texture back (`release_render_image`). Content a page would
 //! refuse says "Avatar preview failed" under the frame, as Electron's does.
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,7 @@ use videorc_kit::tokens::{Theme, text};
 
 use super::ShowStage;
 use super::program_graphics::now_ms;
+use crate::screens::chat_media::release_render_image;
 
 /// A layer's PNG as GPUI draws it: decoded, its stated size checked, an
 /// atlas's cell cut out, RGBA swapped to the BGRA a `RenderImage` holds.
@@ -228,7 +229,7 @@ impl ShowStage {
             .collect();
         for key in gone {
             if let Some(image) = self.avatar.images.remove(&key) {
-                cx.drop_image(image, None);
+                release_render_image(image, cx);
             }
         }
         let new: Vec<AvatarPreviewLayer> = self
@@ -258,7 +259,7 @@ impl ShowStage {
                         Some(image) if wanted => {
                             stage.avatar.images.insert(key, image);
                         }
-                        Some(image) => cx.drop_image(image, None),
+                        Some(image) => release_render_image(image, cx),
                         None if wanted => {
                             eprintln!("[videorc-app] Program avatar: a picture didn't decode");
                             stage.avatar.failed = true;
@@ -300,7 +301,7 @@ impl ShowStage {
             return;
         }
         for (_, image) in self.avatar.images.drain() {
-            cx.drop_image(image, None);
+            release_render_image(image, cx);
         }
         self.avatar.layers.clear();
         self.avatar.failed = false;

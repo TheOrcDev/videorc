@@ -48,7 +48,7 @@ impl Picture {
     /// (`Ready`) held by an evicted or dropped cache entry.
     pub fn release(self, cx: &mut gpui::App) {
         match self {
-            Self::Decoded { image, .. } => cx.drop_image(image, None),
+            Self::Decoded { image, .. } => release_render_image(image, cx),
             Self::Ready { image, .. } => release_image(image, cx),
             Self::Loading | Self::Failed => {}
         }
@@ -81,10 +81,13 @@ pub fn release_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
 /// release from inside a window update (a click closing the player, a
 /// dialog's dismiss) skipped that very window and kept the frame in its
 /// atlas, about 6 MB per open on the Windows VM (#3160). The deferred drop
-/// runs once every window is back.
-// macOS's players draw on Metal layers: only the CPU routes call it.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// runs once every window is back. Every app-built frame is released through
+/// this (the player, the Preview, the talk-show feeds, the Show stage's
+/// avatar, graphics and portrait fills, Quick settings' camera, decoded chat
+/// pictures), never through a direct `drop_image(_, None)`: the guard test
+/// below fails a new one.
 pub fn release_render_image(image: Arc<gpui::RenderImage>, cx: &mut gpui::App) {
+    // The one direct call: deferred, it runs with no window leased.
     cx.defer(move |cx| cx.drop_image(image, None));
 }
 
@@ -607,6 +610,52 @@ mod tests {
         assert_eq!(
             kept, 0,
             "frames left in the atlas after 12 open/close cycles"
+        );
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The guard (#3160 follow-up): no frame is released with a direct
+    /// `drop_image(_, None)`, which skips the window being updated. Release
+    /// through `release_render_image`, or pass the window (`Some(window)`)
+    /// where one is at hand. Only this file's helper (and the test that
+    /// shows the trap) may call it.
+    #[test]
+    fn no_frame_is_released_with_a_direct_drop_image_none() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.len() > 100, "the scan found {} files", files.len());
+        let mut found = Vec::new();
+        for file in files {
+            if file.ends_with("screens/chat_media.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Joined, so a call rustfmt wrapped over lines is still seen.
+            let flat: String = text.split_whitespace().collect();
+            let mut rest = flat.as_str();
+            while let Some(at) = rest.find("drop_image(") {
+                rest = &rest[at + "drop_image(".len()..];
+                let call = &rest[..rest.find(';').unwrap_or(rest.len()).min(160)];
+                if call.contains(",None)") {
+                    found.push(file.strip_prefix(&src).unwrap().display().to_string());
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "direct drop_image(_, None) (use release_render_image): {found:?}"
         );
     }
 
