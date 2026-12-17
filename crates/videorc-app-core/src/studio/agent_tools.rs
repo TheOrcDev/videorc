@@ -190,6 +190,8 @@ impl<B: StudioBackend> Studio<B> {
             "set_ring_light" => self.agent_set_ring_light(args).await,
             // Plan 266 M6, GPUI only.
             "set_live_title" => self.agent_set_live_title(args).await,
+            // Plan 266 M8, GPUI only.
+            "notes" => self.agent_notes_tool(args).await,
             "run_performance_check" => self.agent_run_performance_check().await,
             _ => AgentIntentOutcome::refused(super::agent::copy::UNKNOWN_TOOL),
         }

@@ -100,6 +100,13 @@ pub enum AppRemoteAction {
         width_permille: Option<u32>,
         warmth_kelvin: Option<u32>,
     },
+    /// Plan 266 M8: an agent reads Notes (both `None`), appends a line, or
+    /// replaces the text. The app answers accepted with the text as it now
+    /// is in the outcome's message.
+    Notes {
+        append: Option<String>,
+        replace: Option<String>,
+    },
 }
 
 /// Plan 263 R7: the ring light key's three forms.
@@ -271,6 +278,17 @@ impl<B: StudioBackend> Studio<B> {
             warmth_kelvin,
         })
         .await
+    }
+
+    /// Plan 266 M8: Notes, read, appended to or replaced by the app (the
+    /// open window's text, else its file).
+    pub(super) async fn agent_notes(
+        &self,
+        append: Option<String>,
+        replace: Option<String>,
+    ) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::Notes { append, replace })
+            .await
     }
 
     /// `streamManagerFrontOrClose`: the Screen key held.

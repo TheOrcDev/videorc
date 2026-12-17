@@ -86,6 +86,13 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
         } => stream_manager::window::screen_swap(presenting, monitor, cx),
         // Plan 263 R7: the ring light key answers with its own reason.
         AppRemoteAction::RingLight(verb) => crate::ring_light::remote(*verb, cx),
+        // Plan 266 M8: an agent's Notes (the text rides the message).
+        AppRemoteAction::Notes { append, replace } => {
+            match notes::window::agent_notes(append.clone(), replace.clone(), cx) {
+                Ok(text) => (true, Some(text)),
+                Err(reason) => (false, Some(reason)),
+            }
+        }
         // Plan 266 M5: an agent's Ring light settings.
         AppRemoteAction::RingLightSettings {
             brightness_percent,
@@ -105,7 +112,8 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
                 }
                 AppRemoteAction::StreamManagerScreenSwap { .. }
                 | AppRemoteAction::RingLight(_)
-                | AppRemoteAction::RingLightSettings { .. } => unreachable!(),
+                | AppRemoteAction::RingLightSettings { .. }
+                | AppRemoteAction::Notes { .. } => unreachable!(),
             };
             if done {
                 accepted()

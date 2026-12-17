@@ -6156,6 +6156,149 @@
         "email": [true]
       },
       "ask": "{agent} wants to change or send the stream report email."
+    },
+    {
+      "name": "notes",
+      "title": "Notes",
+      "description": "Reads the streamer's Notes, appends a line, or replaces the whole text (write), like typing in the Notes window. Replacing asks the streamer first: the old text has no undo. Notes are the streamer's own words. Mac and Linux app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "enum": ["read", "append", "write"]
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 20000
+          }
+        },
+        "additionalProperties": false,
+        "required": ["action"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "words": {
+            "type": "integer"
+          }
+        },
+        "required": ["text", "words"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "runsIn": "studio",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "run-the-show",
+      "apps": ["gpui"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "ask",
+      "askWhen": {
+        "action": ["write"]
+      },
+      "switchWhen": null,
+      "ask": "{agent} wants to replace your Notes (the old text has no undo)."
+    },
+    {
+      "name": "configure_sidekick",
+      "title": "Sidekick's behaviour",
+      "description": "Changes how Sidekick behaves in chat, like its page: tone (friendly, short, professional), the chat rules it flags against (up to 10 lines), whether it answers questions and banters, its name and personality, and which avatar from the library it wears (avatarId). Its wake word and voice-remove confirm stay the streamer's.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tone": {
+            "enum": ["friendly", "short", "professional"]
+          },
+          "rules": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "maxLength": 120
+            }
+          },
+          "answers": {
+            "type": "boolean"
+          },
+          "banter": {
+            "type": "boolean"
+          },
+          "persona": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40
+              },
+              "personality": {
+                "type": "string",
+                "maxLength": 600
+              }
+            }
+          },
+          "avatarId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tone": {
+            "type": "string"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "answers": {
+            "type": "boolean"
+          },
+          "banter": {
+            "type": "boolean"
+          },
+          "persona": {
+            "type": "object"
+          }
+        },
+        "required": ["tone"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "runsIn": "backend",
+      "buddy": false,
+      "onAir": false,
+      "rateFamily": "action",
+      "notice": null,
+      "set": "chat-and-sidekick",
+      "apps": ["gpui", "electron"],
+      "gpuiOnly": [],
+      "since": 266,
+      "confirm": "never",
+      "askWhen": null,
+      "switchWhen": null,
+      "ask": null
     }
   ]
 }

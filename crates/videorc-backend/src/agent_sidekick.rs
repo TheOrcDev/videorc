@@ -12,6 +12,9 @@ use crate::state::AppState;
 
 pub mod copy {
     pub const REACTION_MISSING: &str = "Say which reaction, such as laugh or wave.";
+    pub const TONE: &str = "tone must be friendly, short or professional.";
+    pub const SIDEKICK_EMPTY: &str =
+        "Say what to change: tone, rules, answers, banter, persona or avatarId.";
 }
 
 pub async fn avatar_react(state: &AppState, _agent: &AgentIdentity, args: Value) -> ToolOutcome {
@@ -30,6 +33,99 @@ pub async fn avatar_react(state: &AppState, _agent: &AgentIdentity, args: Value)
         ),
         Err(error) => ToolOutcome::refused_with(codes::NOT_FOUND, error.message),
     }
+}
+
+/// `configure_sidekick`: Sidekick's chat behaviour and persona, as its
+/// page sets them (`cohost::set_cohost_settings`), and switching to an
+/// avatar from the library (`cohost_library::use_avatar`). The wake word
+/// and the voice-remove confirm stay the streamer's (Sidekick's own safety
+/// switches: never).
+pub async fn configure_sidekick(
+    state: &AppState,
+    _agent: &AgentIdentity,
+    args: Value,
+) -> ToolOutcome {
+    let current = crate::cohost::get_cohost_settings(state).await;
+    let mut patch = videorc_protocol::CohostSettingsPatch::default();
+    let mut changed = false;
+    if let Some(tone) = args.get("tone") {
+        match serde_json::from_value(tone.clone()) {
+            Ok(tone) => {
+                patch.tone = Some(tone);
+                changed = true;
+            }
+            Err(_) => return ToolOutcome::refused_with(codes::INVALID, copy::TONE),
+        }
+    }
+    if let Some(rules) = args.get("rules").and_then(Value::as_array) {
+        patch.rules = Some(
+            rules
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        );
+        changed = true;
+    }
+    let answers = args.get("answers").and_then(Value::as_bool);
+    let banter = args.get("banter").and_then(Value::as_bool);
+    if answers.is_some() || banter.is_some() {
+        let mut auto_chat = current.auto_chat.clone();
+        if let Some(on) = answers {
+            auto_chat.answers.enabled = on;
+        }
+        if let Some(on) = banter {
+            auto_chat.banter.enabled = on;
+        }
+        patch.auto_chat = Some(auto_chat);
+        changed = true;
+    }
+    let name = args.pointer("/persona/name").and_then(Value::as_str);
+    let personality = args.pointer("/persona/personality").and_then(Value::as_str);
+    if name.is_some() || personality.is_some() {
+        let mut persona = current.persona.clone();
+        if let Some(name) = name {
+            persona.name = name.trim().to_string();
+        }
+        if let Some(personality) = personality {
+            persona.personality = personality.trim().to_string();
+        }
+        patch.persona = Some(persona);
+        changed = true;
+    }
+    let avatar = args
+        .get("avatarId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if !changed && avatar.is_none() {
+        return ToolOutcome::refused_with(codes::INVALID, copy::SIDEKICK_EMPTY);
+    }
+    if changed && let Err(error) = crate::cohost::set_cohost_settings(state, patch).await {
+        return ToolOutcome::refused(error.to_string());
+    }
+    if let Some(avatar_id) = avatar
+        && let Err(refusal) = crate::cohost_library::use_avatar(
+            state,
+            crate::cohost_library::CohostLibraryAvatarParams {
+                avatar_id: avatar_id.to_string(),
+            },
+        )
+        .await
+    {
+        return ToolOutcome::refused_with(codes::NOT_FOUND, refusal.message);
+    }
+    let now = crate::cohost::get_cohost_settings(state).await;
+    ToolOutcome::ok(
+        "Sidekick's settings are saved.",
+        Some(json!({
+            "tone": now.tone,
+            "rules": now.rules,
+            "answers": now.auto_chat.answers.enabled,
+            "banter": now.auto_chat.banter.enabled,
+            "persona": { "name": now.persona.name, "personality": now.persona.personality },
+        })),
+    )
 }
 
 /// `read_captions` waits at most this long, like `read_chat`.
@@ -104,6 +200,27 @@ mod tests {
         let (agent, _) = connect_agent(&state, "Cursor");
         let outcome = avatar_react(&state, &agent, json!({ "reaction": " " })).await;
         assert_eq!(outcome.text, copy::REACTION_MISSING);
+    }
+
+    #[tokio::test]
+    async fn configure_sidekick_turns_banter_off_and_reads_it_back() {
+        let state = test_state();
+        let (agent, _) = connect_agent(&state, "Cursor");
+        let empty = configure_sidekick(&state, &agent, json!({})).await;
+        assert_eq!(empty.text, copy::SIDEKICK_EMPTY);
+        let outcome =
+            configure_sidekick(&state, &agent, json!({ "banter": false, "tone": "short" })).await;
+        assert_eq!(
+            outcome.outcome,
+            crate::storage::AgentActivityOutcome::Ok,
+            "{}",
+            outcome.text
+        );
+        let structured = outcome.structured.unwrap();
+        assert_eq!(structured["banter"], false);
+        assert_eq!(structured["tone"], "short");
+        let bad = configure_sidekick(&state, &agent, json!({ "tone": "rude" })).await;
+        assert_eq!(bad.text, copy::TONE);
     }
 
     #[tokio::test]

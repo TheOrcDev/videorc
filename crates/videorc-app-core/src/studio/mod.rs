@@ -67,6 +67,7 @@
 pub mod agent;
 pub(crate) mod agent_camera;
 mod agent_go_live;
+pub(crate) mod agent_notes;
 mod agent_prepare;
 mod agent_scene;
 pub(crate) mod agent_scene_edit;

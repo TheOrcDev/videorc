@@ -344,6 +344,11 @@ pub fn backend_executor(name: &str) -> Option<BackendExecutor> {
         "avatar_react" => Some(|state, agent, args| {
             Box::pin(crate::agent_sidekick::avatar_react(state, agent, args))
         }),
+        "configure_sidekick" => Some(|state, agent, args| {
+            Box::pin(crate::agent_sidekick::configure_sidekick(
+                state, agent, args,
+            ))
+        }),
         "read_captions" => Some(|state, agent, args| {
             Box::pin(crate::agent_sidekick::read_captions(state, agent, args))
         }),
