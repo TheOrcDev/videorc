@@ -625,38 +625,149 @@ mod tests {
         }
     }
 
-    /// The guard (#3160 follow-up): no frame is released with a direct
-    /// `drop_image(_, None)`, which skips the window being updated. Release
-    /// through `release_render_image`, or pass the window (`Some(window)`)
-    /// where one is at hand. Only this file's helper (and the test that
-    /// shows the trap) may call it.
-    #[test]
-    fn no_frame_is_released_with_a_direct_drop_image_none() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        rust_files(&src, &mut files);
-        assert!(files.len() > 100, "the scan found {} files", files.len());
-        let mut found = Vec::new();
-        for file in files {
-            if file.ends_with("screens/chat_media.rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&file).unwrap();
-            // Joined, so a call rustfmt wrapped over lines is still seen.
-            let flat: String = text.split_whitespace().collect();
-            let mut rest = flat.as_str();
-            while let Some(at) = rest.find("drop_image(") {
-                rest = &rest[at + "drop_image(".len()..];
-                let call = &rest[..rest.find(';').unwrap_or(rest.len()).min(160)];
-                if call.contains(",None)") {
-                    found.push(file.strip_prefix(&src).unwrap().display().to_string());
+    /// The functions allowed a direct call: the helper itself, the test that
+    /// shows the trap, and the guard's own tests (their strings hold calls).
+    const DIRECT_DROP_ALLOWED: &[(&str, &str)] = &[
+        ("screens/chat_media.rs", "fn release_render_image("),
+        (
+            "screens/chat_media.rs",
+            "fn a_frame_released_inside_its_windows_update_leaves_the_atlas(",
+        ),
+        (
+            "screens/chat_media.rs",
+            "fn no_frame_is_released_with_a_direct_drop_image_none(",
+        ),
+        (
+            "screens/chat_media.rs",
+            "fn the_guard_finds_a_direct_call_outside_the_allowed_functions(",
+        ),
+    ];
+
+    /// `text` without the function that starts at `signature` (through the
+    /// brace that closes its body). Unchanged when it isn't there. A
+    /// signature inside a string literal (the allow list's own) is skipped.
+    fn without_function(text: &str, signature: &str) -> String {
+        let Some(start) = text
+            .match_indices(signature)
+            .map(|(at, _)| at)
+            .find(|at| !text[..*at].ends_with('"'))
+        else {
+            return text.to_string();
+        };
+        let Some(open) = text[start..].find('{').map(|at| start + at) else {
+            return text.to_string();
+        };
+        let mut depth = 0_usize;
+        for (at, ch) in text[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return format!("{}{}", &text[..start], &text[open + at + 1..]);
+                    }
                 }
+                _ => {}
             }
         }
+        text.to_string()
+    }
+
+    /// Where `text` (code, comments dropped, whitespace joined) calls
+    /// `drop_image` with `None` for the window.
+    fn direct_drop_calls(text: &str) -> usize {
+        let code: String = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Joined, so a call rustfmt wrapped over lines is still seen.
+        let flat: String = code.split_whitespace().collect();
+        let mut rest = flat.as_str();
+        let mut calls = 0;
+        while let Some(at) = rest.find("drop_image(") {
+            rest = &rest[at + "drop_image(".len()..];
+            let call = &rest[..rest.find(';').unwrap_or(rest.len()).min(160)];
+            // `None)` on one line, `None,)` once rustfmt wrapped the call.
+            if call.contains(",None)") || call.contains(",None,)") {
+                calls += 1;
+            }
+        }
+        calls
+    }
+
+    /// The guard (#3160 follow-up): no frame is released by calling
+    /// `drop_image` with no window, which skips the window being updated.
+    /// Release through `release_render_image`, or pass the window
+    /// (`Some(window)`) where one is at hand. Only the helper and the test
+    /// that shows the trap may call it ([`DIRECT_DROP_ALLOWED`]); the rest of
+    /// this file is scanned like any other. The app and the kit are scanned.
+    #[test]
+    fn no_frame_is_released_with_a_direct_drop_image_none() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let roots = [
+            manifest.join("src"),
+            manifest.join("../../crates/videorc-kit/src"),
+        ];
+        let mut files = Vec::new();
+        for root in &roots {
+            rust_files(root, &mut files);
+        }
+        assert!(files.len() > 100, "the scan found {} files", files.len());
+        let mut found = Vec::new();
+        let mut allowed_seen = 0;
+        for file in files {
+            let mut text = std::fs::read_to_string(&file).unwrap();
+            for (suffix, signature) in DIRECT_DROP_ALLOWED {
+                if file.ends_with(suffix) {
+                    let cut = without_function(&text, signature);
+                    if cut.len() < text.len() {
+                        allowed_seen += 1;
+                        text = cut;
+                    }
+                }
+            }
+            if direct_drop_calls(&text) > 0 {
+                found.push(file.display().to_string());
+            }
+        }
+        assert_eq!(
+            allowed_seen,
+            DIRECT_DROP_ALLOWED.len(),
+            "an allowed function was renamed: update DIRECT_DROP_ALLOWED"
+        );
         assert!(
             found.is_empty(),
-            "direct drop_image(_, None) (use release_render_image): {found:?}"
+            "drop_image with no window (use release_render_image): {found:?}"
         );
+    }
+
+    /// The guard's own reader: it sees a wrapped call, ignores comments, and
+    /// cuts only the allowed function out of a file.
+    #[test]
+    fn the_guard_finds_a_direct_call_outside_the_allowed_functions() {
+        let wrapped =
+            "fn a(cx: &mut App) {\n    cx.drop_image(\n        frame,\n        None,\n    );\n}";
+        assert_eq!(direct_drop_calls(wrapped), 1);
+        assert_eq!(
+            direct_drop_calls("fn a() { cx.drop_image(frame, None) }"),
+            1
+        );
+        assert_eq!(direct_drop_calls("// cx.drop_image(frame, None);"), 0);
+        assert_eq!(direct_drop_calls("cx.drop_image(frame, Some(window));"), 0);
+        let file = "fn release_render_image(i: I, cx: &mut App) {\n    cx.defer(move |cx| { cx.drop_image(i, None) });\n}\nfn other(cx: &mut App) {\n    cx.drop_image(j, None);\n}\n";
+        let cut = without_function(file, "fn release_render_image(");
+        assert!(!cut.contains("fn release_render_image("));
+        assert_eq!(
+            direct_drop_calls(&cut),
+            1,
+            "the call outside the helper still counts"
+        );
+        // The allow list's own string is not the function.
+        let listed = format!("const L: &str = \"fn release_render_image(\";\n{file}");
+        let cut = without_function(&listed, "fn release_render_image(");
+        assert!(cut.starts_with("const L"), "the listed string stays");
+        assert_eq!(direct_drop_calls(&cut), 1);
     }
 
     #[gpui::test]
