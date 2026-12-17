@@ -5166,6 +5166,12 @@ async fn start_session_with_timeline(
         &format!("Starting {mode} session."),
         None,
     );
+    // #3113: what each process used of the GPU's engines during the take,
+    // summarized at Stop. A Clips buffer alone is not a take.
+    #[cfg(target_os = "windows")]
+    if !replay_only {
+        crate::gpu_engine_usage::begin_session(&session_id);
+    }
 
     // Plan 200 C5: the notice counts minutes, from the bitrate of every file
     // this take writes. Sent once the Starting status is out (below).
@@ -13400,6 +13406,16 @@ async fn monitor_session(
         "recording-frame-accounting",
         &frame_accounting,
     );
+    #[cfg(target_os = "windows")]
+    if let Some(gpu_engine_usage) = crate::gpu_engine_usage::finish_session(&session_id) {
+        let _ = emit_health_event(
+            &state,
+            Some(&session_id),
+            HealthLevel::Info,
+            "gpu-engine-usage",
+            &gpu_engine_usage,
+        );
+    }
     publish_windows_d3d11_media_session_end(&state, &session_id).await;
     let recording_bridge_terminal_failure = monitored_recording
         .recording_bridge_terminal_failure

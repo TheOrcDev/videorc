@@ -111,6 +111,8 @@ mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
 mod frame_store;
+#[cfg(any(target_os = "windows", test))]
+mod gpu_engine_usage;
 mod html_overlay;
 mod join_chime;
 mod output_session;

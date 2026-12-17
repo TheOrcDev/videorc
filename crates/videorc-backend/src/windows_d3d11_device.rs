@@ -1764,6 +1764,9 @@ pub(crate) struct WindowsD3d11MediaRuntimeCounters {
     /// #1042: where the media thread spends its time, per stage.
     pub(crate) stage_timings:
         Option<crate::windows_d3d11_stage_timing::WindowsD3d11MediaStageTimings>,
+    /// #3113: the encoder stages, refusals and peak depth of encoders already
+    /// shut down. Only its encoder fields are used.
+    retired_encoder_stages: crate::windows_d3d11_stage_timing::WindowsD3d11MediaStageTimings,
 }
 
 impl WindowsD3d11MediaRuntimeCounters {
@@ -5066,23 +5069,21 @@ mod runtime {
                 .ok()
                 .and_then(WindowsD3d11Compositor::gpu_timings),
         );
+        stage_timings.include_retired_encoders(&counters.retired_encoder_stages);
         for worker in media_runtime.encoders.values() {
             let state = worker.shared.lock_state();
             let diagnostics = state.diagnostics;
             let ownership = diagnostics.ownership;
             stage_timings.include_encoder(state.timers.summary());
-            stage_timings.encoder_credit_refusals = stage_timings
-                .encoder_credit_refusals
-                .saturating_add(ownership.credit_refusals);
             // The worker's own refusals plus the media thread's, which
             // count inputs queued for the worker against the same cap.
-            stage_timings.encoder_capacity_refusals = stage_timings
-                .encoder_capacity_refusals
-                .saturating_add(ownership.capacity_refusals)
-                .saturating_add(state.capacity_refusals);
-            stage_timings.encoder_max_in_flight = stage_timings
-                .encoder_max_in_flight
-                .max(ownership.max_in_flight);
+            stage_timings.include_encoder_refusals(
+                ownership.credit_refusals,
+                ownership
+                    .capacity_refusals
+                    .saturating_add(state.capacity_refusals),
+                ownership.max_in_flight,
+            );
             drop(state);
             counters.include_encoder_totals(
                 diagnostics.ownership.gpu_nv12_samples_submitted,
@@ -5580,6 +5581,25 @@ mod runtime {
             .map_err(|error| encoder_worker_send_error(role, &error))?;
         let shutdown =
             receive_response_with_timeout(response, encoder_response_timeout(timeout_ms))?;
+        let diagnostics = shutdown.diagnostics;
+        // #3113: keep this encoder's stages and refusals for the snapshot
+        // taken after Stop; the worker's own state goes with its handle.
+        let (worker_timings, media_thread_capacity_refusals) = {
+            let state = worker.shared.lock_state();
+            (state.timers.summary(), state.capacity_refusals)
+        };
+        let retired_stages = &mut media_runtime
+            .retired_encoder_counters
+            .retired_encoder_stages;
+        retired_stages.include_encoder(worker_timings);
+        retired_stages.include_encoder_refusals(
+            diagnostics.ownership.credit_refusals,
+            diagnostics
+                .ownership
+                .capacity_refusals
+                .saturating_add(media_thread_capacity_refusals),
+            diagnostics.ownership.max_in_flight,
+        );
         media_runtime
             .encoder_registry
             .lock()
@@ -5588,7 +5608,6 @@ mod runtime {
         // The worker has left its loop; dropping the handle joins it once
         // the transform, then its tickets, have dropped on that thread.
         drop(media_runtime.encoders.remove(&role));
-        let diagnostics = shutdown.diagnostics;
         media_runtime
             .retired_encoder_counters
             .include_encoder_totals(

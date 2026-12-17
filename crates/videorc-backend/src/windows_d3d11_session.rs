@@ -390,8 +390,14 @@ const WINDOWS_D3D11_NV12_POOL_CEILING: usize = crate::windows_d3d11_device::D3D1
 /// through those spikes (0 credit refusals in 29 takes on 0.35.0); Videorc's
 /// own cap of 4 inputs refused 4–80 frames per spike and failed one take in
 /// nine at 2.7% short.
+///
+/// #3113: 200 ms was not enough on an Iris Xe laptop recording 1080p30
+/// Screen + Camera with Quick Sync. Holds averaged 160 ms and reached 651 ms,
+/// and the 6-input queue that 200 ms gives at 30 fps refused 77 frames in the
+/// take's last 36 s. 400 ms gives 12 inputs at 30 fps (about 19 MB more NV12
+/// at 1080p); at 60 fps the NV12 ceiling still bounds it.
 #[cfg(any(target_os = "windows", test))]
-const WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS: u32 = 200;
+const WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS: u32 = 400;
 
 /// The Record leg never queues fewer inputs than #1362 shipped.
 #[cfg(any(target_os = "windows", test))]
@@ -425,7 +431,7 @@ struct WindowsD3d11PrimaryEncoderPlan {
 ///
 /// The Record queue is sized in time, not frames: enough inputs to cover
 /// `WINDOWS_D3D11_RECORD_HOLD_BUDGET_MS` at the leg's frame rate (12 at
-/// 60 fps, 6 at 30 fps), bounded by the NV12 ceiling left after an auxiliary
+/// 30 fps; 60 fps reaches the ceiling at 14), bounded by the NV12 ceiling left after an auxiliary
 /// leg's bucket. The NV12 bucket must hold the encoder's inputs plus the
 /// texture being composed and the newest published frame, hence
 /// `nv12_slots = in_flight + 2`.
@@ -6229,17 +6235,18 @@ mod tests {
         assert_eq!(windows_d3d11_primary_encoder_plan(false, true, 60), live);
         assert_eq!(windows_d3d11_primary_encoder_plan(false, false, 30), live);
 
-        // A recording's queue covers a 200 ms Quick Sync stall at its rate.
-        let record_60 = windows_d3d11_primary_encoder_plan(true, false, 60);
-        assert!(!record_60.low_latency);
-        assert_eq!(record_60.in_flight, 12);
-        assert_eq!(record_60.nv12_slots, 14);
+        // A recording's queue covers a 400 ms Quick Sync stall at its rate
+        // (#3113), up to the NV12 ceiling.
         let record_30 = windows_d3d11_primary_encoder_plan(true, false, 30);
-        assert_eq!(record_30.in_flight, 6);
-        assert_eq!(record_30.nv12_slots, 8);
+        assert!(!record_30.low_latency);
+        assert_eq!(record_30.in_flight, 12);
+        assert_eq!(record_30.nv12_slots, 14);
+        let record_60 = windows_d3d11_primary_encoder_plan(true, false, 60);
+        assert_eq!(record_60.in_flight, 14);
+        assert_eq!(record_60.nv12_slots, WINDOWS_D3D11_NV12_POOL_CEILING);
         // Never shallower than the depth #1362 shipped.
-        let record_10 = windows_d3d11_primary_encoder_plan(true, false, 10);
-        assert_eq!(record_10.in_flight, WINDOWS_D3D11_RECORD_MIN_IN_FLIGHT);
+        let record_5 = windows_d3d11_primary_encoder_plan(true, false, 5);
+        assert_eq!(record_5.in_flight, WINDOWS_D3D11_RECORD_MIN_IN_FLIGHT);
 
         // With a Stream leg the Record queue gives up the auxiliary bucket.
         let record_and_stream_60 = windows_d3d11_primary_encoder_plan(true, true, 60);
@@ -6247,7 +6254,8 @@ mod tests {
         assert_eq!(record_and_stream_60.in_flight, 11);
         assert_eq!(record_and_stream_60.nv12_slots, 13);
         let record_and_stream_30 = windows_d3d11_primary_encoder_plan(true, true, 30);
-        assert_eq!(record_and_stream_30.in_flight, 6);
+        assert_eq!(record_and_stream_30.in_flight, 11);
+        assert_eq!(record_and_stream_30.nv12_slots, 13);
 
         // A rate past the ceiling is clamped, never overflowed.
         let record_max = windows_d3d11_primary_encoder_plan(true, false, u32::MAX);
@@ -6259,7 +6267,7 @@ mod tests {
             live,
             record_60,
             record_30,
-            record_10,
+            record_5,
             record_and_stream_60,
             record_and_stream_30,
             record_max,

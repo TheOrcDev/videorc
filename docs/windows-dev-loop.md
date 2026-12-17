@@ -403,8 +403,10 @@ on the Intel UHD 620 laptop, Quick Sync recorded 1080p60 at about 43 fps on
 battery. On AC, 0.35.0 missed the 1080p60 screen+camera step's 2%
 frame-count gate in 1 take of 29: Quick Sync held inputs for 70–222 ms and
 the Record encoder's 4-input queue refused frames. The Record queue now
-covers a 200 ms hold at its frame rate (#1042,
-`docs/acceptance/2026-11-20-windows-uhd620-d3d11-record-queue-depth.md`).
+covers a 400 ms hold at its frame rate, bounded by the NV12 pool ceiling
+(#1042, `docs/acceptance/2026-11-20-windows-uhd620-d3d11-record-queue-depth.md`;
+raised from 200 ms for an Iris Xe laptop whose Quick Sync held 1080p30
+inputs for 160 ms on average, #3113).
 
 The gate writes `windows-local-gates.manifest.json` under the selected
 acceptance directory. Before each candidate-bound smoke, the parent gate hashes
