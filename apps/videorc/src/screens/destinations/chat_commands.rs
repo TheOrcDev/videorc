@@ -1,8 +1,8 @@
 //! Chat commands on Destinations Setup (plan 226, P797-P813).
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, Focusable, FontWeight, HighlightStyle, SharedString, StyledText,
+    Window, div, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::chat_commands::{
@@ -31,7 +31,7 @@ use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 
 use super::DestinationsPanel;
-use crate::screens::dialogs::after_open_change;
+use crate::screens::dialogs::{after_open_change, submit_on_enter};
 
 const SECTION_TITLE: &str = "Chat commands";
 const HELP: &str = "Viewers type !name in chat. Videorc answers as you, starting with @their name, in the chat they asked in.";
@@ -67,8 +67,9 @@ impl DestinationsPanel {
         cx.subscribe_in(
             &name,
             window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
+            // Enter is the dialog's Confirm, answered around the field.
+            |this, state, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
                     let raw = state.read(cx).value().to_string();
                     let stripped = chat_commands::name_input(&raw);
                     if stripped != raw {
@@ -80,10 +81,6 @@ impl DestinationsPanel {
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.save_command(window, cx);
-                }
-                _ => {}
             },
         )
         .detach();
@@ -91,18 +88,15 @@ impl DestinationsPanel {
         cx.subscribe_in(
             &description,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
+            // Enter is the dialog's Confirm, answered around the field.
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
                     if let Some(editor) = this.command_editor.as_mut() {
                         editor.errors.description = None;
                         editor.error = None;
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.save_command(window, cx);
-                }
-                _ => {}
             },
         )
         .detach();
@@ -502,13 +496,28 @@ impl DestinationsPanel {
         let reply_over = chat_commands::reply_over(&reply_value);
         let two_x_posts = chat_commands::needs_two_x_posts(&reply_value);
 
-        let mut name_field = KitField::new("cmd-name").label(NAME_LABEL).child(
-            InputGroup::new("cmd-name-group", &editor.name)
-                .accessibility_label(NAME_LABEL)
-                .disabled(pending)
-                .invalid(errors.name.is_some())
-                .start(InputGroupAddon::start().child(static_text_with_id("cmd-name-prefix", "!"))),
-        );
+        // Enter in the name or the description saves, as Save does, and the
+        // dialog stays for the answer (Win11 VM grind B1: left to the Dialog,
+        // Enter closed the editor and the save found no editor).
+        let save_on_enter = |child| {
+            let entity = entity.clone();
+            submit_on_enter(
+                move |_, window, cx| entity.update(cx, |this, cx| this.save_command(window, cx)),
+                child,
+            )
+        };
+        let mut name_field = KitField::new("cmd-name")
+            .label(NAME_LABEL)
+            .child(save_on_enter(
+                InputGroup::new("cmd-name-group", &editor.name)
+                    .accessibility_label(NAME_LABEL)
+                    .disabled(pending)
+                    .invalid(errors.name.is_some())
+                    .start(
+                        InputGroupAddon::start().child(static_text_with_id("cmd-name-prefix", "!")),
+                    )
+                    .into_any_element(),
+            ));
         if let Some(err) = errors.name {
             name_field = name_field.error(err);
         }
@@ -524,12 +533,13 @@ impl DestinationsPanel {
                         DESCRIPTION_HINT,
                     )),
             )
-            .child(
+            .child(save_on_enter(
                 Input::new("cmd-description-input", &editor.description)
                     .accessibility_label(DESCRIPTION_LABEL)
                     .disabled(pending)
-                    .invalid(errors.description.is_some()),
-            );
+                    .invalid(errors.description.is_some())
+                    .into_any_element(),
+            ));
         if let Some(err) = errors.description {
             description_field = description_field.error(err);
         }
@@ -641,6 +651,8 @@ impl DestinationsPanel {
 
         Dialog::new("chat-command-dialog", &editor.dialog, title)
             .size(DialogSize::Md)
+            // The name field takes focus as it opens (Win11 VM grind B2).
+            .initial_focus(editor.name.focus_handle(cx))
             .on_open_change({
                 let entity = entity.clone();
                 move |open, _, window, cx| {
@@ -665,7 +677,8 @@ impl DestinationsPanel {
                         }
                     }),
             )
-            .footer(
+            // Enter on the focused button saves too (never Cancel).
+            .footer(save_on_enter(
                 Button::new("cmd-save")
                     .label(if pending {
                         chat_commands::SAVING
@@ -679,8 +692,9 @@ impl DestinationsPanel {
                         move |_, window, cx| {
                             entity.update(cx, |this, cx| this.save_command(window, cx))
                         }
-                    }),
-            )
+                    })
+                    .into_any_element(),
+            ))
             .into_any_element()
     }
 

@@ -10,6 +10,8 @@ use gpui::{
     img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
+
+use crate::screens::dialogs::submit_on_enter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -335,17 +337,10 @@ impl ImagesPanel {
         if let Some(input) = &self.rename_input {
             return input.clone();
         }
+        // Enter is the dialog's Confirm, answered around the field
+        // (`submit_on_enter`): a `PressEnter` here ran after the Dialog had
+        // closed, and on an empty name closed it where Save keeps it open.
         let input = cx.new(|cx| InputState::new(window, cx));
-        cx.subscribe_in(
-            &input,
-            window,
-            |panel, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    panel.save_rename(window, cx);
-                }
-            },
-        )
-        .detach();
         self.rename_input = Some(input.clone());
         input
     }
@@ -2601,9 +2596,19 @@ impl Render for ImagesPanel {
         let rename_input = self.rename_input(window, cx);
         let rename_dialog = Dialog::new("images-rename", &self.rename, rename_title)
             .size(DialogSize::Sm)
-            .child(
+            // Typing renames at once (Win11 VM grind B2).
+            .initial_focus(rename_input.focus_handle(cx))
+            // Enter saves exactly as the button does: an empty name keeps the
+            // dialog open (B1).
+            .child(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |panel, cx| panel.save_rename(window, cx))
+                    }
+                },
                 Input::new("images-rename-name", &rename_input).accessibility_label(rename_label),
-            )
+            ))
             .footer(
                 Button::new("images-rename-cancel")
                     .label(assets::CANCEL)
@@ -2615,7 +2620,13 @@ impl Render for ImagesPanel {
                         }
                     }),
             )
-            .footer(
+            .footer(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |panel, cx| panel.save_rename(window, cx))
+                    }
+                },
                 Button::new("images-rename-save")
                     .label(rename_save)
                     .on_click({
@@ -2624,7 +2635,7 @@ impl Render for ImagesPanel {
                             entity.update(cx, |panel, cx| panel.save_rename(window, cx))
                         }
                     }),
-            );
+            ));
 
         let (delete_title, delete_description, delete_confirm_label) = match &self.pending_delete {
             Some(PendingDelete::Banner { .. }) => (
