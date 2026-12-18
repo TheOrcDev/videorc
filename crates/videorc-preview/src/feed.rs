@@ -3160,24 +3160,23 @@ async fn present_one(
     Ok((next, retry))
 }
 
-/// The presenter's answer for one frame. On time: the report. Late: the
-/// frame counts as missed (`Timeout`), but this still waits for the answer
-/// (the presenter sends it once every command buffer that samples the
-/// surface has completed) or for the presenter's thread to end, before the
-/// caller releases the lease. The wait is bounded by the presenter's own
-/// work: `nextDrawable` gives up after a second, and no other request is
-/// queued ahead of this one (the loop holds one lease at a time).
-fn await_layer<T>(
-    reply: &std::sync::mpsc::Receiver<T>,
-) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+enum LayerReply<T> {
+    OnTime(T),
+    /// A late report can still carry a deferred layer's wakeup. There is
+    /// no report if the presenter disconnected.
+    Missed(Option<T>),
+}
+
+/// Hold the lease until every command buffer sampling the surface has
+/// completed or the presenter has disconnected. Missing the deadline
+/// changes how we count the frame, never when we can release it.
+fn await_layer<T>(reply: &std::sync::mpsc::Receiver<T>) -> LayerReply<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+
     match reply.recv_timeout(PRESENT_DEADLINE) {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // Ownership stays with the presenter until it answers; what it
-            // answers late is not counted as a present.
-            let _ = reply.recv();
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        }
-        answered => answered,
+        Ok(report) => LayerReply::OnTime(report),
+        Err(RecvTimeoutError::Timeout) => LayerReply::Missed(reply.recv().ok()),
+        Err(RecvTimeoutError::Disconnected) => LayerReply::Missed(None),
     }
 }
 
@@ -3206,7 +3205,7 @@ fn layer_present(_carried: &Carried, _leased: &Leased) -> Option<std::sync::mpsc
 /// A draw can both commit on one layer and need a retry on another.
 #[cfg(not(target_os = "macos"))]
 fn layer_outcome(
-    _layer_report: Option<Result<(), std::sync::mpsc::RecvTimeoutError>>,
+    _layer_report: Option<LayerReply<()>>,
     _leased: &Leased,
     _config: &FeedConfig,
     _telemetry: &Arc<Mutex<Telemetry>>,
@@ -3221,7 +3220,7 @@ fn layer_outcome(
 
 #[cfg(target_os = "macos")]
 fn layer_outcome(
-    layer_report: Option<Result<crate::macos::PresentReport, std::sync::mpsc::RecvTimeoutError>>,
+    layer_report: Option<LayerReply<crate::macos::PresentReport>>,
     leased: &Leased,
     config: &FeedConfig,
     telemetry: &Arc<Mutex<Telemetry>>,
@@ -3236,7 +3235,10 @@ fn layer_outcome(
     let mut retry = None;
     match layer_report {
         None => {}
-        Some(Err(_)) => {
+        Some(LayerReply::Missed(late)) => {
+            // A slow sibling can delay the report past the deadline even
+            // when the deferred layer already has a slot available.
+            retry = late.and_then(|report| report.retry);
             if let Ok(mut t) = telemetry.lock() {
                 t.dropped += 1;
                 t.last_error = Some(format!(
@@ -3245,7 +3247,7 @@ fn layer_outcome(
                 ));
             }
         }
-        Some(Ok(mut report)) => {
+        Some(LayerReply::OnTime(mut report)) => {
             retry = report.retry.take();
             if let Ok(mut t) = telemetry.lock() {
                 t.import_counters = Some(report.counters);
@@ -3500,7 +3502,7 @@ mod tests {
                 gpu_done_at: now,
             };
             let (commit, record, retry) = layer_outcome(
-                Some(Ok(report)),
+                Some(LayerReply::OnTime(report.clone())),
                 &leased,
                 &surface_config(),
                 &telemetry,
@@ -3509,6 +3511,22 @@ mod tests {
             assert_eq!(commit, other_layer.then_some(now));
             assert_eq!(record.is_some(), other_layer);
             assert!(Arc::ptr_eq(&retry.unwrap().slot, &slot));
+
+            // A late report must retain the wakeup without crediting its
+            // successful sibling as an on-time presentation.
+            let late_telemetry = Arc::new(Mutex::new(Telemetry::default()));
+            let (commit, record, retry) = layer_outcome(
+                Some(LayerReply::Missed(Some(report))),
+                &leased,
+                &surface_config(),
+                &late_telemetry,
+                true,
+            );
+            assert!(commit.is_none() && record.is_none());
+            assert!(Arc::ptr_eq(&retry.unwrap().slot, &slot));
+            let t = late_telemetry.lock().unwrap();
+            assert_eq!(t.dropped, 1);
+            assert_eq!(t.layer_presented, 0);
         }
     }
 
