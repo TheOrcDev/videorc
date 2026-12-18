@@ -11,7 +11,6 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -38,6 +37,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use videorc_gpu_import::{ImportedMetalTexture, import_iosurface_metal};
 
 use crate::LayerRect;
+use crate::feed::DisplayRetry;
 use crate::stats::{
     ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp, StampLog,
 };
@@ -386,6 +386,7 @@ pub struct PresentReport {
     /// The import cache's counters after this frame.
     pub counters: ImportCounters,
     pub layers: Vec<LayerPresent>,
+    pub(crate) retry: Option<DisplayRetry>,
     /// Every layer's command buffer completed (`waitUntilCompleted`).
     pub gpu_done_at: Instant,
 }
@@ -612,39 +613,65 @@ impl Drop for Presenter {
     }
 }
 
-/// During a fullscreen Space change, Core Animation can retain the layer's
-/// drawables even after the GPU finished. Asking for the third one then
-/// blocks the presenter in nextDrawable for a second. Leave one in reserve
-/// and let the next live frame try again when the display answers.
+/// A covered layer can take a full second to return a drawable. Give it
+/// that interval plus a margin before assuming the callbacks were lost.
+/// The GPU command deadline is much shorter and says nothing about display.
+const DISPLAY_TIMEOUT: Duration = Duration::from_millis(1250);
+
+/// Core Animation may retain drawables after the GPU finishes. Keep one
+/// in reserve during a fullscreen Space change so nextDrawable won't stall.
 #[derive(Default)]
 struct DisplayQueue {
-    pending: Arc<AtomicUsize>,
+    state: Arc<Mutex<DisplayState>>,
     last_submit: Option<Instant>,
 }
 
+#[derive(Default)]
+struct DisplayState {
+    pending: usize,
+    wake: Option<Arc<tokio::sync::Notify>>,
+}
+
 impl DisplayQueue {
-    fn full(&mut self, now: Instant) -> bool {
-        if self.pending.load(Ordering::Relaxed) < DRAWABLE_COUNT - 1 {
+    fn defer(&mut self, now: Instant, retry: &mut Option<DisplayRetry>) -> bool {
+        let Some(last) = self.last_submit else {
+            return false;
+        };
+        let deadline = last + DISPLAY_TIMEOUT;
+        let mut state = self.state.lock().unwrap();
+        if state.pending < DRAWABLE_COUNT - 1 {
             return false;
         }
-        // A missing callback must not stop the feed. Old callbacks still
-        // own the previous counter and cannot free a new submission.
-        if self
-            .last_submit
-            .is_some_and(|at| now.duration_since(at) >= crate::feed::PRESENT_DEADLINE)
-        {
+        if now >= deadline {
+            // Late callbacks can only release their original submissions.
+            drop(state);
             *self = Self::default();
             return false;
         }
+        // Check and arm under the same lock. Any deferred layer can wake
+        // this draw, and the next frame replaces the previous request.
+        let retry = retry.get_or_insert_with(|| DisplayRetry {
+            slot: Arc::default(),
+            deadline,
+        });
+        retry.deadline = retry.deadline.min(deadline);
+        state.wake = Some(retry.slot.clone());
         true
     }
 
     fn submitted(&mut self, now: Instant) -> impl Fn() + use<> {
         self.last_submit = Some(now);
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        let pending = self.pending.clone();
+        self.state.lock().unwrap().pending += 1;
+        let state = self.state.clone();
         move || {
-            pending.fetch_sub(1, Ordering::Relaxed);
+            let wake = {
+                let mut state = state.lock().unwrap();
+                state.pending -= 1;
+                state.wake.take()
+            };
+            if let Some(slot) = wake {
+                slot.notify_one();
+            }
         }
     }
 }
@@ -802,6 +829,7 @@ impl Worker {
                         import_time: started_at.elapsed(),
                         counters: self.counters,
                         layers: Vec::new(),
+                        retry: None,
                         gpu_done_at: Instant::now(),
                     };
                 }
@@ -810,9 +838,10 @@ impl Worker {
         let source = self.cache[index].texture.clone();
         let mut committed: Vec<(u8, Retained<ProtocolObject<dyn MTLCommandBuffer>>)> = Vec::new();
         let mut layers = Vec::with_capacity(self.layers.len());
+        let mut retry = None;
         for attached in &mut self.layers {
             let wait_started = Instant::now();
-            if request.live && attached.display.full(wait_started) {
+            if request.live && attached.display.defer(wait_started, &mut retry) {
                 continue;
             }
             let Some(drawable) = attached.layer.nextDrawable() else {
@@ -888,6 +917,7 @@ impl Worker {
             import_time,
             counters: self.counters,
             layers,
+            retry,
             gpu_done_at: Instant::now(),
         }
     }
@@ -899,7 +929,7 @@ impl Worker {
         layer: u8,
         stamps: Arc<Mutex<StampLog>>,
         anchor: ClockAnchor,
-        complete: impl Fn() + 'static,
+        complete: impl Fn() + Send + Sync + 'static,
     ) {
         let block: PresentedHandler =
             RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -1025,34 +1055,65 @@ mod tests {
     }
     use super::*;
 
-    #[test]
-    fn fullscreen_backpressure_clears_on_the_first_display_callback() {
+    #[tokio::test(start_paused = true)]
+    async fn a_static_frame_retries_on_display_even_if_the_callback_precedes_the_wait() {
         let now = Instant::now();
         let mut queue = DisplayQueue::default();
+        let mut retry = None;
         let first = queue.submitted(now);
-        assert!(!queue.full(now));
+        assert!(!queue.defer(now, &mut retry));
+        assert!(retry.is_none());
         let second = queue.submitted(now);
-        assert!(queue.full(now + Duration::from_millis(150)));
+        assert!(queue.defer(now + Duration::from_millis(150), &mut retry));
         // A skipped drawable can answer before the one still on screen.
         second();
-        assert!(!queue.full(now + Duration::from_millis(151)));
+        tokio::time::timeout(Duration::from_millis(10), retry.unwrap().wait())
+            .await
+            .unwrap();
+        assert!(!queue.defer(now + Duration::from_millis(151), &mut None));
         first();
     }
 
-    #[test]
-    fn missing_or_late_display_callbacks_cannot_stop_or_overfill_the_layer() {
-        let mut queue = DisplayQueue::default();
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_frame_replaces_the_wait_and_a_covered_layer_keeps_its_slots() {
         let now = Instant::now();
+        let mut queue = DisplayQueue::default();
+        let first = queue.submitted(now);
+        let second = queue.submitted(now);
+        let mut old = None;
+        let mut newest = None;
+        assert!(queue.defer(now, &mut old));
+        assert!(queue.defer(now + Duration::from_secs(1), &mut newest));
+        first();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), old.unwrap().wait())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_millis(10), newest.unwrap().wait())
+            .await
+            .unwrap();
+        second();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_or_late_display_callbacks_cannot_stop_or_overfill_the_layer() {
+        let mut queue = DisplayQueue::default();
+        let now = tokio::time::Instant::now().into_std();
         let late = queue.submitted(now);
         let _lost = queue.submitted(now);
-        let retry = now + crate::feed::PRESENT_DEADLINE;
-        assert!(!queue.full(retry));
+        let mut wait = None;
+        assert!(queue.defer(now, &mut wait));
+        wait.unwrap().wait().await;
+        let retry = tokio::time::Instant::now().into_std();
+        assert_eq!(retry.duration_since(now), DISPLAY_TIMEOUT);
+        assert!(!queue.defer(retry, &mut None));
         let a = queue.submitted(retry);
         let b = queue.submitted(retry);
         late();
-        assert!(queue.full(retry));
+        assert!(queue.defer(retry, &mut None));
         a();
-        assert!(!queue.full(retry));
+        assert!(!queue.defer(retry, &mut None));
         b();
     }
 

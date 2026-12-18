@@ -92,7 +92,7 @@ use crate::stats::{LayerFrameRecord, LayerRunSummary, Series, percentile};
 /// Its lease is still held until the presenter answers (its GPU work is
 /// done) or its thread is gone: elapsed time never lets the backend reuse a
 /// surface the presenter may still sample ([`await_layer`]).
-pub(crate) const PRESENT_DEADLINE: Duration = Duration::from_millis(250);
+const PRESENT_DEADLINE: Duration = Duration::from_millis(250);
 /// After a dropped socket or a failed session, before the next try
 /// (`ENGINE_RECONNECT_DELAY`).
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -1343,6 +1343,39 @@ struct FrameReady {
     received_at: Instant,
 }
 
+/// A skipped live draw can be the last change before a static scene goes
+/// quiet. Wait alongside frame events and feed commands, without retaining
+/// an IOSurface here. A callback before the wait leaves a permit.
+#[derive(Clone, Debug)]
+pub(crate) struct DisplayRetry {
+    pub(crate) slot: Arc<tokio::sync::Notify>,
+    pub(crate) deadline: Instant,
+}
+
+impl DisplayRetry {
+    pub(crate) async fn wait(&self) {
+        let _ = tokio::time::timeout_at(self.deadline.into(), self.slot.notified()).await;
+    }
+}
+
+/// A new event supersedes a deferred draw. If the display answers first,
+/// reacquire the latest frame even if the compositor has gone quiet.
+async fn next_frame(
+    frames: &mut watch::Receiver<Option<FrameReady>>,
+    retry: Option<&DisplayRetry>,
+) -> Result<Option<FrameReady>, watch::error::RecvError> {
+    if let Some(retry) = retry {
+        tokio::select! {
+            biased;
+            changed = frames.changed() => changed?,
+            _ = retry.wait() => {}
+        }
+    } else {
+        frames.changed().await?;
+    }
+    Ok(frames.borrow_and_update().clone())
+}
+
 /// What the feed asks of a backend socket: a [`Lease`]'s calls on the lease
 /// socket and the surface create on the control socket (a scripted one in
 /// the tests).
@@ -2544,6 +2577,7 @@ async fn session_body(
     // S2.3c: the frame the ring wait saw while a lease was held; presented
     // next (through the select, so orders still get their turn).
     let mut pending: Option<FrameReady> = None;
+    let mut display_retry: Option<DisplayRetry> = None;
 
     loop {
         if !surface_up && !carried.held() {
@@ -2652,17 +2686,22 @@ async fn session_body(
             }
             _ = std::future::ready(()), if pending.is_some() && can_present => {
                 let ready = pending.take().expect("checked");
-                pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
+                (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
                 kick = false;
             }
-            changed = frames.changed(), if pending.is_none() => {
-                if changed.is_err() {
-                    return Ok(Exit::Disconnected("the frame feeder ended".to_string()));
-                }
-                let Some(ready) = frames.borrow_and_update().clone() else { continue };
+            frame = next_frame(frames, display_retry.as_ref()), if pending.is_none() => {
+                let ready = match frame {
+                    Ok(Some(ready)) => ready,
+                    Ok(None) => continue,
+                    Err(_) => return Ok(Exit::Disconnected("the frame feeder ended".to_string())),
+                };
                 if can_present {
-                    pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
+                    // A deferred kick can have the last successful frame id.
+                    let force = kick || display_retry.is_some();
+                    (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, force).await?;
                     kick = false;
+                } else {
+                    display_retry = None;
                 }
             }
             changed = scene_rx.changed(), if scene_open => {
@@ -2724,7 +2763,7 @@ async fn session_body(
                     kick = true;
                     let ready = frames.borrow().clone();
                     if let Some(ready) = ready && can_present {
-                        pending = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, true).await?;
+                        (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, true).await?;
                         kick = false;
                     }
                 }
@@ -2796,6 +2835,7 @@ async fn session_body(
                     }
                     if surface_up && (reset || carried.held()) {
                         pending = None;
+                        display_retry = None;
                         startup = SurfaceStartup::default();
                         awaiting_resume_frame = None;
                         if let Some(bounds) = bounds_in_flight.take() {
@@ -2948,7 +2988,7 @@ async fn drain_if_pending(lease: &Lease, config: &FeedConfig, telemetry: &Arc<Mu
 /// texture route, or both), waits until each is done with it and releases
 /// it. `force` presents a frame id already shown (the kick). Returns the
 /// `preview.frameReady` the texture route's ring wait saw while the lease
-/// was held, for the caller to present next.
+/// was held, or a wakeup for a draw deferred by the display.
 #[allow(clippy::too_many_arguments)]
 async fn present_one(
     ready: &FrameReady,
@@ -2959,18 +2999,18 @@ async fn present_one(
     frames: &mut watch::Receiver<Option<FrameReady>>,
     last_presented: &mut Option<u64>,
     force: bool,
-) -> Result<Option<FrameReady>> {
+) -> Result<(Option<FrameReady>, Option<DisplayRetry>)> {
     carried.stats.frame_events += 1;
     if config.frame_source == FrameSource::CpuRing {
         // S4.1d: the ring's reader presents on its own thread; the event
         // only keeps the telemetry's `framesRendered` moving.
-        return Ok(None);
+        return Ok((None, None));
     }
     if ready.frame.metal_target_iosurface_id.is_none() {
-        return Ok(None);
+        return Ok((None, None));
     }
     if !force && *last_presented == Some(ready.frame.frames_rendered) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let leased = match lease.acquire(&ready.frame).await {
         Ok(Some(leased)) => leased,
@@ -2978,7 +3018,7 @@ async fn present_one(
             if let Ok(mut t) = telemetry.lock() {
                 t.refused += 1;
             }
-            return Ok(None);
+            return Ok((None, None));
         }
         Err(error) => {
             if let Ok(mut t) = telemetry.lock() {
@@ -2992,7 +3032,7 @@ async fn present_one(
             config
                 .logger
                 .log(Level::Warn, &format!("[preview] lease: {error:#}"));
-            return Ok(None);
+            return Ok((None, None));
         }
     };
     if carried.stats.on {
@@ -3041,7 +3081,7 @@ async fn present_one(
     if bound_rx.is_none() && layer_reply.is_none() {
         // No sink: nothing to draw into; let the frame go.
         lease.release().await?;
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let layer_report = layer_reply.map(|reply| tokio::task::block_in_place(|| await_layer(&reply)));
@@ -3096,6 +3136,16 @@ async fn present_one(
         .as_secs_f64()
         * 1000.0;
 
+    #[cfg(target_os = "macos")]
+    let retry = match &layer_report {
+        Some(Ok(report)) if report.layers.is_empty() && texture_bound_at.is_none() => {
+            report.retry.clone()
+        }
+        _ => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let retry = None;
+
     // What the layer did with it.
     let (layer_committed, layer_record) =
         layer_outcome(layer_report, &leased, config, telemetry, carried.stats.on);
@@ -3116,7 +3166,7 @@ async fn present_one(
         texture_bound_at,
         layer_record,
     );
-    Ok(next)
+    Ok((next, retry))
 }
 
 /// The presenter's answer for one frame. On time: the report. Late: the
@@ -3414,6 +3464,48 @@ mod tests {
             metal_target_height: Some(36),
             updated_at: "now".to_string(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deferred_draw_retries_the_static_frame_or_uses_a_newer_event() {
+        let ready = FrameReady {
+            frame: leasable_frame(),
+            received_at: Instant::now(),
+        };
+        let (sender, mut frames) = watch::channel(Some(ready.clone()));
+        let retry = DisplayRetry {
+            slot: Arc::default(),
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        // No frame event follows this last scene change.
+        let mut waiting = Box::pin(next_frame(&mut frames, Some(&retry)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        retry.slot.notify_one();
+        let static_frame = tokio::time::timeout(Duration::from_millis(10), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(static_frame.frame.frames_rendered, 1);
+
+        // A newer event must not wait for the display timeout.
+        let mut newer = ready;
+        newer.frame.frames_rendered = 2;
+        sender.send(Some(newer)).unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_millis(10),
+            next_frame(&mut frames, Some(&retry)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(next.frame.frames_rendered, 2);
+        assert!(!frames.has_changed().unwrap());
     }
 
     impl LeaseSocket for ScriptedLeaseSocket {
