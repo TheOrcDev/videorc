@@ -43,21 +43,49 @@ pub enum Reason {
 
 /// `watchdogNotificationWords`: "Videorc: your microphone is muted" /
 /// "Muted for 0:42 on the livestream. Click to open the Studio."
+/// A title that opens with a platform's name keeps it as written
+/// ("Videorc: YouTube has been down for 0:20", never "youTube").
 pub fn notification_words(alert: &WatchdogAlert) -> (String, String) {
     let bare = alert
         .title
         .strip_suffix(" on the livestream")
         .unwrap_or(&alert.title);
-    let mut chars = bare.chars();
-    let title = match chars.next() {
-        Some(first) => format!("Videorc: {}{}", first.to_lowercase(), chars.as_str()),
-        None => "Videorc:".to_string(),
+    let title = if bare.is_empty() {
+        "Videorc:".to_string()
+    } else if opens_with_platform(bare) {
+        format!("Videorc: {bare}")
+    } else {
+        let mut chars = bare.chars();
+        let first = chars.next().map(|c| c.to_lowercase().to_string());
+        format!("Videorc: {}{}", first.unwrap_or_default(), chars.as_str())
     };
     let body = match muted_clock(&alert.detail) {
         Some(clock) => format!("Muted for {clock} on the livestream. Click to open the Studio."),
         None => format!("{} Click to open the Studio.", alert.detail.trim_end()),
     };
     (title, body)
+}
+
+/// The title's first words are a platform's name ("YouTube", "X",
+/// "Custom RTMP"), as a whole word: "Twitch (main) isn't receiving…"
+/// counts, "Xbox…" does not.
+fn opens_with_platform(title: &str) -> bool {
+    const PLATFORMS: [&str; 8] = [
+        "youtube",
+        "twitch",
+        "kick",
+        "x",
+        "facebook",
+        "tiktok",
+        "instagram",
+        "custom",
+    ];
+    PLATFORMS.iter().any(|platform| {
+        let name = crate::livestream::accounts::platform_label(platform);
+        title
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '(', ',', ':']))
+    })
 }
 
 /// `/^Muted for (\d+:\d{2}(?::\d{2})?)\./`: the mute's live clock.
@@ -276,6 +304,42 @@ mod tests {
             )
         );
         assert_eq!(muted_clock("Muted for 1:02:03. x"), Some("1:02:03"));
+    }
+
+    #[test]
+    fn a_platform_name_keeps_its_case() {
+        let title = |words: &str| {
+            let mut alert = alert("p", "critical");
+            alert.title = words.into();
+            notification_words(&alert).0
+        };
+        assert_eq!(
+            title("YouTube dropped the stream"),
+            "Videorc: YouTube dropped the stream"
+        );
+        assert_eq!(
+            title("YouTube has been down for 0:20"),
+            "Videorc: YouTube has been down for 0:20"
+        );
+        assert_eq!(
+            title("Twitch (main) isn't receiving your stream"),
+            "Videorc: Twitch (main) isn't receiving your stream"
+        );
+        assert_eq!(
+            title("Kick ended the broadcast"),
+            "Videorc: Kick ended the broadcast"
+        );
+        assert_eq!(title("X reports a problem"), "Videorc: X reports a problem");
+        assert_eq!(
+            title("Custom RTMP has been down for 0:20"),
+            "Videorc: Custom RTMP has been down for 0:20"
+        );
+        assert_eq!(
+            title("Streaming to Twitch (main) stopped"),
+            "Videorc: streaming to Twitch (main) stopped"
+        );
+        assert_eq!(title("Xylophone is loud"), "Videorc: xylophone is loud");
+        assert_eq!(title(""), "Videorc:");
         assert_eq!(muted_clock("Muted for 2:3. x"), None);
     }
 
