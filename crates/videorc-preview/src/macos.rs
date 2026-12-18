@@ -11,6 +11,7 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +45,9 @@ use crate::stats::{
 /// The addon keeps three imported textures: one per slot of the backend's
 /// ring.
 const IMPORT_CACHE_SIZE: usize = 3;
+
+/// One drawable may still be on screen while the other two await display.
+const DRAWABLE_COUNT: usize = 3;
 
 /// The layer is inserted above everything the UI framework draws (the
 /// addon's value).
@@ -151,7 +155,7 @@ impl VideoLayer {
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setOpaque(true);
         layer.setFramebufferOnly(true);
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(DRAWABLE_COUNT);
         layer.setPresentsWithTransaction(false);
         layer.setAllowsNextDrawableTimeout(true);
         layer.setDisplaySyncEnabled(true);
@@ -423,6 +427,7 @@ struct FrameRequest {
     iosurface_id: u32,
     width: u32,
     height: u32,
+    live: bool,
     reply: Sender<PresentReport>,
 }
 
@@ -554,12 +559,36 @@ impl PresenterClient {
         width: u32,
         height: u32,
     ) -> Receiver<PresentReport> {
+        self.submit(frame_id, iosurface_id, width, height, false)
+    }
+
+    /// The live feed may skip a frame while the display catches up. The
+    /// player's last seek or paused frame must always go through.
+    pub(crate) fn present_live(
+        &self,
+        frame_id: u64,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Receiver<PresentReport> {
+        self.submit(frame_id, iosurface_id, width, height, true)
+    }
+
+    fn submit(
+        &self,
+        frame_id: u64,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+        live: bool,
+    ) -> Receiver<PresentReport> {
         let (reply, receiver) = mpsc::channel();
         let _ = self.commands.send(Command::Present(FrameRequest {
             frame_id,
             iosurface_id,
             width,
             height,
+            live,
             reply,
         }));
         receiver
@@ -583,9 +612,47 @@ impl Drop for Presenter {
     }
 }
 
+/// During a fullscreen Space change, Core Animation can retain the layer's
+/// drawables even after the GPU finished. Asking for the third one then
+/// blocks the presenter in nextDrawable for a second. Leave one in reserve
+/// and let the next live frame try again when the display answers.
+#[derive(Default)]
+struct DisplayQueue {
+    pending: Arc<AtomicUsize>,
+    last_submit: Option<Instant>,
+}
+
+impl DisplayQueue {
+    fn full(&mut self, now: Instant) -> bool {
+        if self.pending.load(Ordering::Relaxed) < DRAWABLE_COUNT - 1 {
+            return false;
+        }
+        // A missing callback must not stop the feed. Old callbacks still
+        // own the previous counter and cannot free a new submission.
+        if self
+            .last_submit
+            .is_some_and(|at| now.duration_since(at) >= crate::feed::PRESENT_DEADLINE)
+        {
+            *self = Self::default();
+            return false;
+        }
+        true
+    }
+
+    fn submitted(&mut self, now: Instant) -> impl Fn() + use<> {
+        self.last_submit = Some(now);
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        let pending = self.pending.clone();
+        move || {
+            pending.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct AttachedLayer {
     id: u8,
     layer: Retained<CAMetalLayer>,
+    display: DisplayQueue,
 }
 
 struct Worker {
@@ -666,6 +733,7 @@ impl Worker {
                 self.layers.push(AttachedLayer {
                     id,
                     layer: layer.0.0,
+                    display: DisplayQueue::default(),
                 });
             }
             Command::RemoveLayer { id } => {
@@ -742,8 +810,11 @@ impl Worker {
         let source = self.cache[index].texture.clone();
         let mut committed: Vec<(u8, Retained<ProtocolObject<dyn MTLCommandBuffer>>)> = Vec::new();
         let mut layers = Vec::with_capacity(self.layers.len());
-        for attached in &self.layers {
+        for attached in &mut self.layers {
             let wait_started = Instant::now();
+            if request.live && attached.display.full(wait_started) {
+                continue;
+            }
             let Some(drawable) = attached.layer.nextDrawable() else {
                 layers.push(LayerPresent {
                     layer: attached.id,
@@ -784,7 +855,14 @@ impl Worker {
             }
             let mtl_drawable: &ProtocolObject<dyn MTLDrawable> =
                 ProtocolObject::from_ref(&*drawable);
-            self.install_presented_handler(mtl_drawable, request.frame_id, attached.id);
+            Self::install_presented_handler(
+                mtl_drawable,
+                request.frame_id,
+                attached.id,
+                self.stamps.clone(),
+                self.anchor,
+                attached.display.submitted(Instant::now()),
+            );
             command_buffer.presentDrawable(mtl_drawable);
             command_buffer.commit();
             layers.push(LayerPresent {
@@ -816,15 +894,17 @@ impl Worker {
 
     /// Records the drawable's `presentedTime` when the display shows it.
     fn install_presented_handler(
-        &self,
         drawable: &ProtocolObject<dyn MTLDrawable>,
         frame_id: u64,
         layer: u8,
+        stamps: Arc<Mutex<StampLog>>,
+        anchor: ClockAnchor,
+        complete: impl Fn() + 'static,
     ) {
-        let stamps = self.stamps.clone();
-        let anchor = self.anchor;
         let block: PresentedHandler =
             RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // A drawable skipped by the display (zero time) also frees a slot.
+                complete();
                 // SAFETY: Metal passes the drawable the handler was added to.
                 let media_time = unsafe { presented.as_ref() }.presentedTime();
                 if media_time <= 0.0 {
@@ -944,6 +1024,37 @@ mod tests {
         assert!(!same_frame(at(0.0, 574.0), at(0.0, 607.0)));
     }
     use super::*;
+
+    #[test]
+    fn fullscreen_backpressure_clears_on_the_first_display_callback() {
+        let now = Instant::now();
+        let mut queue = DisplayQueue::default();
+        let first = queue.submitted(now);
+        assert!(!queue.full(now));
+        let second = queue.submitted(now);
+        assert!(queue.full(now + Duration::from_millis(150)));
+        // A skipped drawable can answer before the one still on screen.
+        second();
+        assert!(!queue.full(now + Duration::from_millis(151)));
+        first();
+    }
+
+    #[test]
+    fn missing_or_late_display_callbacks_cannot_stop_or_overfill_the_layer() {
+        let mut queue = DisplayQueue::default();
+        let now = Instant::now();
+        let late = queue.submitted(now);
+        let _lost = queue.submitted(now);
+        let retry = now + crate::feed::PRESENT_DEADLINE;
+        assert!(!queue.full(retry));
+        let a = queue.submitted(retry);
+        let b = queue.submitted(retry);
+        late();
+        assert!(queue.full(retry));
+        a();
+        assert!(!queue.full(retry));
+        b();
+    }
 
     #[test]
     fn a_flipped_host_keeps_the_top_left_origin() {

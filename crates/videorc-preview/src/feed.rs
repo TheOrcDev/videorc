@@ -92,7 +92,7 @@ use crate::stats::{LayerFrameRecord, LayerRunSummary, Series, percentile};
 /// Its lease is still held until the presenter answers (its GPU work is
 /// done) or its thread is gone: elapsed time never lets the backend reuse a
 /// surface the presenter may still sample ([`await_layer`]).
-const PRESENT_DEADLINE: Duration = Duration::from_millis(250);
+pub(crate) const PRESENT_DEADLINE: Duration = Duration::from_millis(250);
 /// After a dropped socket or a failed session, before the next try
 /// (`ENGINE_RECONNECT_DELAY`).
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -2972,13 +2972,6 @@ async fn present_one(
     if !force && *last_presented == Some(ready.frame.frames_rendered) {
         return Ok(None);
     }
-    if let Ok(mut t) = telemetry.lock()
-        && t.presented > 0
-        && let Some(last) = *last_presented
-    {
-        // Frames that arrived while the loop was busy (latest wins).
-        t.skipped += ready.frame.frames_rendered.saturating_sub(last + 1);
-    }
     let leased = match lease.acquire(&ready.frame).await {
         Ok(Some(leased)) => leased,
         Ok(None) => {
@@ -3155,7 +3148,7 @@ fn layer_present(
     leased: &Leased,
 ) -> Option<std::sync::mpsc::Receiver<crate::macos::PresentReport>> {
     carried.presenter.as_ref().map(|presenter| {
-        presenter.present(
+        presenter.present_live(
             leased.frame_id,
             leased.iosurface_id,
             leased.width,
@@ -3216,10 +3209,8 @@ fn layer_outcome(
                     &format!("[preview] import of frame {}: {reason}", leased.frame_id),
                 );
             } else if report.layers.is_empty() {
-                // No layer is attached yet (the native window exists a few
-                // event-loop turns after show()), or the texture route alone
-                // shows the preview: the frame was imported, not drawn by
-                // the layer. Neither a present nor a drop on this half.
+                // No layer attached, texture only, or all live layers busy.
+                // An import without a draw is neither a present nor a failure.
             } else {
                 layer_committed = report
                     .layers
@@ -3271,9 +3262,13 @@ fn finish_present(
 ) {
     let committed_at = layer_committed.or(texture_bound_at);
     if let Some(committed_at) = committed_at {
-        *last_presented = Some(leased.frame_id);
+        let previous = last_presented.replace(leased.frame_id);
         let mut proof: Option<(u64, f64)> = None;
         if let Ok(mut t) = telemetry.lock() {
+            // Count a gap once, even if several attempts found the layer busy.
+            if let Some(last) = previous {
+                t.skipped += leased.frame_id.saturating_sub(last.saturating_add(1));
+            }
             t.presented += 1;
             t.presented_frame_id = leased.frame_id;
             t.frame_width = leased.width;
