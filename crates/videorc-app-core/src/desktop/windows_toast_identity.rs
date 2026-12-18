@@ -23,7 +23,8 @@ pub const DISPLAY_NAME_VALUE: &str = "DisplayName";
 /// The picture a toast shows: a full path to a PNG.
 pub const ICON_URI_VALUE: &str = "IconUri";
 /// What toasts call the app. The same as GPUI's `set_app_identity` name
-/// (`main.rs`) and the installer's `APP_NAME`, never the product's "Alpha" name.
+/// (`main.rs`), the installer's `APP_NAME` and its `PRODUCT_NAME`, never a
+/// track name (earlier Windows builds installed "Videorc Alpha").
 pub const DISPLAY_NAME: &str = "Videorc";
 /// The toast icon, in the package's resources (`resources\videorc-logo.png`,
 /// the 256 px app mark the installer already ships).
