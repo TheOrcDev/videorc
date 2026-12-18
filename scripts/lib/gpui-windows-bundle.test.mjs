@@ -780,3 +780,7 @@ test('formatLatestYml produces a canonical single-installer Windows feed', () =>
   assert.equal(parsed.path, 'Videorc-0.39.0-win-x64.exe')
   assert.equal(parsed.files[0].size, 12345678)
 })
+
+test('the GPUI installer deletes the Windows Electron bridge marker (Windows gaps B3)', () => {
+  assert.ok(LEGACY_ELECTRON_FILES.includes('resources\\bridge-to-gpui'))
+})

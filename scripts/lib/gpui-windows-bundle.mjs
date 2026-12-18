@@ -35,6 +35,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { BRIDGE_MARKER_FILE_NAME } from './gpui-bridge-version.mjs'
 import { matchesFilter } from './gpui-macos-bundle.mjs'
 
 export { matchesFilter }
@@ -109,6 +110,9 @@ export const LEGACY_ELECTRON_DIRS = ['locales', 'swiftshader', 'resources\\app.a
 export const LEGACY_ELECTRON_FILES = [
   'resources\\app.asar',
   'resources\\app-update.yml',
+  // Windows gaps B3: the Windows Electron bridge build's marker. The GPUI app
+  // never reads it; left behind it is an Electron file in a GPUI install.
+  `resources\\${BRIDGE_MARKER_FILE_NAME}`,
   'resources\\elevate.exe',
   'resources\\videorc-backend.exe',
   'resources\\videorc-mcp.exe',

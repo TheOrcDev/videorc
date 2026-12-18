@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { WINDOWS_BRIDGE_FLOOR_VERSION } from './gpui-bridge-version.mjs'
 import {
   validateWindowsReleaseFacts,
+  WINDOWS_BRIDGE_MARKER_RELATIVE_PATH,
   WindowsReleaseValidationError
 } from './windows-release-artifact-validation.mjs'
 
@@ -137,5 +139,57 @@ describe('Windows release artifact validation', () => {
         (error) => error instanceof WindowsReleaseValidationError && error.code === code
       )
     }
+  })
+
+  // Windows gaps B3: the validator floor for the bridge marker.
+  describe('the GPUI bridge marker (Windows gaps B3)', () => {
+    const refused = (override) =>
+      assert.throws(
+        () => validateWindowsReleaseFacts(facts(override)),
+        (error) =>
+          error instanceof WindowsReleaseValidationError &&
+          error.code === 'bridge-marker' &&
+          error.message.includes('bridge-to-gpui')
+      )
+
+    it('checks resources/bridge-to-gpui in the packaged app', () => {
+      assert.equal(WINDOWS_BRIDGE_MARKER_RELATIVE_PATH, 'resources/bridge-to-gpui')
+      const result = validateWindowsReleaseFacts(facts())
+      assert.ok(result.checks.some((check) => check.id === 'bridge-marker'))
+    })
+
+    it('refuses a marked build while no Windows floor is set (today)', () => {
+      assert.equal(WINDOWS_BRIDGE_FLOOR_VERSION, null)
+      assert.equal(validateWindowsReleaseFacts(facts({ bridgeMarkerPresent: false })).ok, true)
+      refused({ bridgeMarkerPresent: true })
+    })
+
+    it('with a floor: requires the marker at and above it, refuses it below', () => {
+      const floor = { bridgeFloorVersion: '0.10.0' }
+      // manifest.bundleVersion is 0.10.0: at the floor, a bridge.
+      assert.equal(
+        validateWindowsReleaseFacts(facts({ ...floor, bridgeMarkerPresent: true })).ok,
+        true
+      )
+      refused({ ...floor, bridgeMarkerPresent: false })
+      // A missing fact is not a marker: a bridge version fails closed.
+      refused({ ...floor })
+      // Below the floor (a pre-switch hotfix) must stay an ordinary build. The
+      // feed and file checks read bundleVersion too, so only the marker check
+      // is judged here: it runs before the file checks and after the feed ones.
+      const below = { bridgeFloorVersion: '0.10.1' }
+      assert.equal(
+        validateWindowsReleaseFacts(facts({ ...below, bridgeMarkerPresent: false })).ok,
+        true
+      )
+      refused({ ...below, bridgeMarkerPresent: true })
+      // Compared per number, not as text: 0.10.0 is above 0.9.0.
+      assert.equal(
+        validateWindowsReleaseFacts(
+          facts({ bridgeFloorVersion: '0.9.0', bridgeMarkerPresent: true })
+        ).ok,
+        true
+      )
+    })
   })
 })

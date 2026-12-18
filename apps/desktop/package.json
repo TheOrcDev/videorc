@@ -14,6 +14,7 @@
     "package:linux": "pnpm build && electron-builder --linux dir AppImage --publish never",
     "package:linux:test-hooks": "VIDEORC_PACKAGED_TEST_HOOKS=1 pnpm package:linux",
     "package:windows:unsigned": "pnpm build && electron-builder --win dir --publish never --config electron-builder.windows-unsigned.cjs",
+    "package:windows:unsigned:bridge": "pnpm build && electron-builder --win dir --publish never --config electron-builder.windows-bridge.cjs",
     "dist:windows:prepackaged": "electron-builder --win nsis --publish never --prepackaged release/win-unpacked --config electron-builder.windows-signed.cjs",
     "dist:windows:signed": "pnpm dist:windows:prepackaged",
     "dist:signed": "pnpm build && electron-builder --mac dmg",
