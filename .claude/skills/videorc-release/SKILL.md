@@ -10,7 +10,7 @@ Ship one new numeric desktop version on the supported tracks:
 - macOS arm64 Beta: `<version>-beta.<N>`;
 - Windows 11 x64 Alpha: `<version>-alpha.1` (Electron, the public Windows app);
 - GPUI Windows 11 x64 Beta: `<version>-beta.<N>`, the first being
-  `0.39.6-beta.1`, being prepared and not public until the owner publishes it.
+  `0.39.7-beta.1`, being prepared and not public until the owner publishes it.
   See `gpui.md`, "Windows (gaps B1)".
 - Linux x64 Beta (from 0.39.2, owner 2026-12-16; Alpha before): `<version>-beta.1`,
   public under an owner waiver (no physical acceptance; announce only once the
@@ -396,7 +396,7 @@ and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
   previous version (Q5). Cloud on Linux is checked after the switch (Q7).
 - **Windows:** the Electron Alpha stays the public Windows app (sections 3 and
   4, `docs/releases/windows-alpha-runbook.md`) until the owner switches. The
-  first GPUI Windows Beta, `0.39.6-beta.1`, is being prepared on the GPUI
+  first GPUI Windows Beta, `0.39.7-beta.1`, is being prepared on the GPUI
   Windows lane (`gpui.md`, "Windows (gaps B1)"). The Windows bridge build and
   `crossover-proof-windows` exist (#3178), but `WINDOWS_BRIDGE_FLOOR_VERSION` is
   unset, so no Windows bridge is released. The updater's way back is

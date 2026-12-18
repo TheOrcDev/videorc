@@ -23,8 +23,8 @@ app. Plan 262 (`plans/262-gpui-final-switch-mac-linux.md`, owner D18) switches
 - **Linux:** there is no bridge and no self-update. The switch is a download
   swap (the GPUI AppImage) plus a published changelog entry, which is what the
   Electron AppImage's About notice reads.
-- **Windows:** the first GPUI Windows Beta, `0.39.6-beta.1` (version and
-  changelog in #3210), is being prepared on the GPUI Windows lane
+- **Windows:** the first GPUI Windows Beta, `0.39.7-beta.1` (version and
+  changelog in #3213), is being prepared on the GPUI Windows lane
   ([Windows](#windows-gaps-b1)). The Electron Alpha
   (`docs/releases/windows-alpha-runbook.md`) stays the public Windows app until
   the owner switches. No Windows bridge is released yet.
@@ -556,9 +556,9 @@ from the downloaded artifact. It never touches Electron's Windows Alpha
 `releases/windows/latest/` and `releases/windows/pilot/`), which stays the
 public Windows app until the owner switches.
 
-The first GPUI Windows Beta is `0.39.6-beta.1`: `apps/desktop/package.json` at
-`0.39.6` and `changelog/0.39.6-beta.1.md` (`platforms: [windows]`) landed in
-#3210. Until the owner publishes it, it is a candidate, never a release.
+The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
+`0.39.7` and `changelog/0.39.7-beta.1.md` (`platforms: [windows]`) come in
+#3213. Until the owner publishes it, it is a candidate, never a release.
 
 - **The release id is `<V>-beta.<N>`.** `sign-windows-alpha.yml` with
   `app: gpui` refuses anything else before it builds (Electron keeps `-alpha.1`).
