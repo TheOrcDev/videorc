@@ -175,3 +175,6 @@ windows = { version = "0.62", features = [
 ] }
 # `#[implement]` for the Recycle Bin's progress sink names this crate.
 windows-core = "0.62.2"
+# The toast identity's key (`platform::windows::ensure_toast_identity`), with
+# the same crate and version GPUI writes it with.
+windows-registry = "0.6.1"

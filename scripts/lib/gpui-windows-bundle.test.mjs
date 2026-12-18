@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import {
   APP_ID,
   APP_NAME,
+  AUMID_REG_KEY,
   BACKEND,
   BRIDGE,
   DEFAULT_INSTALL_DIR,
@@ -21,6 +22,8 @@ import {
   OWN_BINARIES,
   PRODUCT_NAME,
   PROTECTED_INSTALL_ROOTS,
+  TOAST_DISPLAY_NAME,
+  TOAST_ICON,
   UNINSTALLER_DIR,
   UNINSTALLER_EXE,
   UNINSTALLER_GENERATOR_EXE,
@@ -627,6 +630,68 @@ test("L10: uninstall removes this install's WER helper values, never the shared 
       : ''
     assert.equal(installSection.includes('WER_HELPER_MODULES_KEY'), false)
   }
+})
+
+test('toasts: install writes the AUMID name and Videorc icon before any toast; uninstall removes them', () => {
+  // The same key, value names and words as the app's start-up repair and GPUI.
+  const identity = fs.readFileSync(
+    path.join(root, 'crates/videorc-app-core/src/desktop/windows_toast_identity.rs'),
+    'utf8'
+  )
+  const rustConst = (name) =>
+    identity.match(new RegExp(`pub const ${name}: &str = r?"([^"]+)"`))?.[1]
+  assert.equal(`${rustConst('AUMID_KEY_PARENT')}\\${APP_ID}`, AUMID_REG_KEY)
+  assert.equal(AUMID_REG_KEY, `Software\\Classes\\AppUserModelId\\${APP_ID}`)
+  assert.equal(rustConst('DISPLAY_NAME_VALUE'), 'DisplayName')
+  assert.equal(rustConst('ICON_URI_VALUE'), 'IconUri')
+  assert.equal(rustConst('DISPLAY_NAME'), TOAST_DISPLAY_NAME)
+  assert.equal(`resources\\${rustConst('ICON_IN_RESOURCES')}`, TOAST_ICON)
+  const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
+  assert.ok(main.includes(`const APP_ID: &str = "${APP_ID}";`))
+  assert.ok(main.includes(`cx.set_app_identity(APP_ID, "${TOAST_DISPLAY_NAME}");`))
+  assert.ok(main.includes('platform::windows::ensure_toast_identity(APP_ID);'))
+  // Toasts say Videorc, not the product's Alpha name.
+  assert.notEqual(TOAST_DISPLAY_NAME, PRODUCT_NAME)
+
+  // The icon the IconUri names is a required file of the package.
+  const icon = bundleCopies({
+    root: '/repo',
+    binaries: '/build',
+    bridge: '/build/bridge',
+    werHelper: '/build/wer',
+    ffmpeg: '/ffmpeg'
+  }).find((copy) => copy.to === TOAST_ICON.replaceAll('\\', '/'))
+  assert.equal(icon?.required, true)
+  assert.ok(fs.existsSync(icon.from.replace('/repo', root)))
+
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.ok(nsi.includes(`!define AUMID_REG_KEY "${AUMID_REG_KEY}"`))
+    const uninstallSection = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+    assert.ok(uninstallSection.includes('DeleteRegKey HKCU "${AUMID_REG_KEY}"'))
+  }
+
+  const nsi = renderMode(undefined)
+  const installSection = nsi.slice(
+    nsi.indexOf('Section "Install"'),
+    nsi.indexOf('Section "Uninstall"')
+  )
+  const name = `WriteRegStr HKCU "\${AUMID_REG_KEY}" "DisplayName" "${TOAST_DISPLAY_NAME}"`
+  const iconUri = `WriteRegStr HKCU "\${AUMID_REG_KEY}" "IconUri" "$INSTDIR\\${TOAST_ICON}"`
+  assert.ok(installSection.includes(name))
+  assert.ok(installSection.includes(iconUri))
+  // Only after the files (the icon among them) are in place, and before a
+  // silent update relaunches the app.
+  assert.ok(installSection.indexOf('File /r') < installSection.indexOf(iconUri))
+  assert.ok(installSection.indexOf(iconUri) < installSection.indexOf('Exec \'"$INSTDIR'))
+
+  // The signed-uninstaller installer still writes it, and compiles no uninstall section.
+  const prebuilt = renderMode({ mode: 'prebuilt', file: UNINSTALLER_OUT })
+  assert.ok(prebuilt.includes(name))
+  assert.ok(prebuilt.includes(iconUri))
 })
 
 test('W199: the uninstaller modes refuse an unknown mode or a missing path', () => {
