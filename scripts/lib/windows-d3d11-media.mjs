@@ -62,6 +62,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   contract: Object.freeze([
     'compositor::tests::windows_d3d11_export_handle_is_role_bound_and_releases_on_final_clone',
     'compositor::tests::windows_d3d11_pixel_formats_keep_preview_and_encoder_surfaces_distinct',
+    'diagnostics::tests::recording_frame_accounting_names_the_windows_d3d11_path',
     'diagnostics::tests::windows_d3d11_media_session_end_resets_only_the_ended_session',
     'native_preview_host::tests::windows_d3d11_main_owned_host_bounds_preserve_opaque_handle_and_generation',
     'protocol::tests::windows_d3d11_capture_route_reason_and_embedded_wgc_cursor_are_stable_on_the_wire',
@@ -154,6 +155,9 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   ]),
   encoder: Object.freeze([
     'encoder_bridge::tests::windows_d3d11_primary_sequence_newer_only_for_unseen_publications',
+    'encoder_bridge::tests::windows_d3d11_writer_counts_the_inputs_media_foundation_took',
+    'encoder_bridge::tests::windows_d3d11_writer_reports_session_totals_not_the_last_window',
+    'windows_d3d11_device::runtime::encoder_worker_progress_tests::a_failed_worker_still_hands_over_the_inputs_it_took',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_both_topology_failures_survive_long_multibyte_identity',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_unstructured_probe_failure_retains_its_reason',
     'windows_d3d11_encoder_contract::tests::windows_d3d11_encoder_callbacks_recycle_more_than_pool_capacity',
