@@ -26,7 +26,9 @@ const TRAFFIC_LIGHTS_HEIGHT: f32 = 14.0;
 /// on the 40 px toolbar band at (14, 13) (P044). On Windows and Linux the OS
 /// draws the native title bar (P046). Windows 11 gets Mica (P045) so
 /// contributors can try the material; the root still paints `glass_solid`
-/// over it until a glass path lands.
+/// over it until a glass path lands. The Windows app draws without
+/// DirectComposition (#3113), so its swap chains are opaque: a glass path
+/// would need DirectComposition back on.
 pub fn options(title: impl Into<SharedString>, bounds: Bounds<Pixels>) -> WindowOptions {
     let title = title.into();
     #[cfg(target_os = "macos")]
