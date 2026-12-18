@@ -652,7 +652,8 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   `WINDOWS_BRIDGE_FLOOR_VERSION` (`scripts/lib/gpui-bridge-version.mjs`) it
   builds `package:windows:unsigned:bridge`
   (`apps/desktop/electron-builder.windows-bridge.cjs`, the unsigned config plus
-  the marker `resources\bridge-to-gpui`); below it, the ordinary package.
+  the bridge marker file in `resources\`, named by `BRIDGE_MARKER_FILE` in
+  `apps/desktop/src/main/updater-bridge.ts`); below it, the ordinary package.
   `--dry-run` prints the choice. At or above the floor, the GPUI feed's
   `latest.yml` must be strictly below the bridge version. Only storage answering
   `NoSuchKey` for the key ending in `/updates/gpui/windows/latest.yml` counts as
