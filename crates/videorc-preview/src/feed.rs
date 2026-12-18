@@ -2626,6 +2626,9 @@ async fn session_body(
         let hold_deadline = startup.hold_deadline();
         let ring_startup = startup.ring_request();
         let can_present = surface_up && startup.can_present();
+        // Another sink may have committed the deferred frame already, even
+        // when the texture ring wait also picked up a frame event.
+        let force = kick || display_retry.is_some();
         let bounds_due = surface_up
             && bounds_in_flight.is_none()
             && carried
@@ -2686,7 +2689,7 @@ async fn session_body(
             }
             _ = std::future::ready(()), if pending.is_some() && can_present => {
                 let ready = pending.take().expect("checked");
-                (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, kick).await?;
+                (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, force).await?;
                 kick = false;
             }
             frame = next_frame(frames, display_retry.as_ref()), if pending.is_none() => {
@@ -2696,8 +2699,6 @@ async fn session_body(
                     Err(_) => return Ok(Exit::Disconnected("the frame feeder ended".to_string())),
                 };
                 if can_present {
-                    // A deferred kick can have the last successful frame id.
-                    let force = kick || display_retry.is_some();
                     (pending, display_retry) = present_one(&ready, config, telemetry, carried, lease, frames, &mut last_presented, force).await?;
                     kick = false;
                 } else {
@@ -2988,7 +2989,7 @@ async fn drain_if_pending(lease: &Lease, config: &FeedConfig, telemetry: &Arc<Mu
 /// texture route, or both), waits until each is done with it and releases
 /// it. `force` presents a frame id already shown (the kick). Returns the
 /// `preview.frameReady` the texture route's ring wait saw while the lease
-/// was held, or a wakeup for a draw deferred by the display.
+/// was held and any wakeup for a draw deferred by the display.
 #[allow(clippy::too_many_arguments)]
 async fn present_one(
     ready: &FrameReady,
@@ -3136,18 +3137,8 @@ async fn present_one(
         .as_secs_f64()
         * 1000.0;
 
-    #[cfg(target_os = "macos")]
-    let retry = match &layer_report {
-        Some(Ok(report)) if report.layers.is_empty() && texture_bound_at.is_none() => {
-            report.retry.clone()
-        }
-        _ => None,
-    };
-    #[cfg(not(target_os = "macos"))]
-    let retry = None;
-
-    // What the layer did with it.
-    let (layer_committed, layer_record) =
+    // A texture bind does not satisfy a deferred native layer.
+    let (layer_committed, layer_record, retry) =
         layer_outcome(layer_report, &leased, config, telemetry, carried.stats.on);
     if texture_bound_at.is_some()
         && let Ok(mut t) = telemetry.lock()
@@ -3212,7 +3203,7 @@ fn layer_present(_carried: &Carried, _leased: &Leased) -> Option<std::sync::mpsc
     None
 }
 
-/// What the layer did with the frame: when it committed, and the record.
+/// A draw can both commit on one layer and need a retry on another.
 #[cfg(not(target_os = "macos"))]
 fn layer_outcome(
     _layer_report: Option<Result<(), std::sync::mpsc::RecvTimeoutError>>,
@@ -3220,8 +3211,12 @@ fn layer_outcome(
     _config: &FeedConfig,
     _telemetry: &Arc<Mutex<Telemetry>>,
     _record: bool,
-) -> (Option<Instant>, Option<LayerFrameRecord>) {
-    (None, None)
+) -> (
+    Option<Instant>,
+    Option<LayerFrameRecord>,
+    Option<DisplayRetry>,
+) {
+    (None, None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -3231,9 +3226,14 @@ fn layer_outcome(
     config: &FeedConfig,
     telemetry: &Arc<Mutex<Telemetry>>,
     record: bool,
-) -> (Option<Instant>, Option<LayerFrameRecord>) {
+) -> (
+    Option<Instant>,
+    Option<LayerFrameRecord>,
+    Option<DisplayRetry>,
+) {
     let mut layer_committed: Option<Instant> = None;
     let mut layer_record: Option<LayerFrameRecord> = None;
+    let mut retry = None;
     match layer_report {
         None => {}
         Some(Err(_)) => {
@@ -3245,7 +3245,8 @@ fn layer_outcome(
                 ));
             }
         }
-        Some(Ok(report)) => {
+        Some(Ok(mut report)) => {
+            retry = report.retry.take();
             if let Ok(mut t) = telemetry.lock() {
                 t.import_counters = Some(report.counters);
             }
@@ -3292,7 +3293,7 @@ fn layer_outcome(
             }
         }
     }
-    (layer_committed, layer_record)
+    (layer_committed, layer_record, retry)
 }
 
 /// The frame counts as presented once either sink showed it; the layer's
@@ -3463,6 +3464,51 @@ mod tests {
             metal_target_width: Some(64),
             metal_target_height: Some(36),
             updated_at: "now".to_string(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_deferred_layer_keeps_its_wakeup_alongside_other_commits() {
+        let mut lease = Lease::new(ScriptedLeaseSocket::new(true));
+        let leased = lease.acquire(&leasable_frame()).await.unwrap().unwrap();
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let now = Instant::now();
+        for other_layer in [false, true] {
+            let slot = Arc::default();
+            let report = crate::PresentReport {
+                frame_id: leased.frame_id,
+                started_at: now,
+                import: ImportOutcome::Cached,
+                import_time: Duration::ZERO,
+                counters: crate::stats::ImportCounters::new(3),
+                layers: if other_layer {
+                    vec![crate::LayerPresent {
+                        layer: 0,
+                        drawable_wait: Duration::ZERO,
+                        committed_at: now,
+                        gpu_time: Duration::ZERO,
+                        failure: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                retry: Some(DisplayRetry {
+                    slot: Arc::clone(&slot),
+                    deadline: now + Duration::from_secs(1),
+                }),
+                gpu_done_at: now,
+            };
+            let (commit, record, retry) = layer_outcome(
+                Some(Ok(report)),
+                &leased,
+                &surface_config(),
+                &telemetry,
+                true,
+            );
+            assert_eq!(commit, other_layer.then_some(now));
+            assert_eq!(record.is_some(), other_layer);
+            assert!(Arc::ptr_eq(&retry.unwrap().slot, &slot));
         }
     }
 
