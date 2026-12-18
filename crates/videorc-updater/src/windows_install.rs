@@ -264,6 +264,46 @@ impl WindowsInstallPlan {
     }
 }
 
+/// What the app does with an admitted installer at the quit (`apply_at_quit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuitInstall {
+    /// Spawn the installer with this plan. It stages the new version beside
+    /// the installed one and swaps it in, or puts every item back (WC-4.3).
+    Launch(WindowsInstallPlan),
+    /// The backend didn't confirm its stop: never install over it. The
+    /// installer stays where it is and the update is offered again on the
+    /// next launch.
+    KeepForNextLaunch,
+    /// The installer is not the bytes that were checked any more: delete it,
+    /// never run it.
+    Discard,
+}
+
+/// Decides the quit's install. `installer_intact` re-checks the deny-write
+/// locked installer's size and SHA-512 and runs only when the backend
+/// stopped. Natural quits install silently; Restart & install adds
+/// `/LAUNCH` (`relaunch`).
+pub fn quit_install(
+    backend_stopped: bool,
+    installer_intact: impl FnOnce() -> bool,
+    installer: PathBuf,
+    version: String,
+    relaunch: bool,
+) -> QuitInstall {
+    if !backend_stopped {
+        return QuitInstall::KeepForNextLaunch;
+    }
+    if !installer_intact() {
+        return QuitInstall::Discard;
+    }
+    QuitInstall::Launch(WindowsInstallPlan {
+        installer,
+        version,
+        silent: true,
+        relaunch,
+    })
+}
+
 /// Spawns the verified NSIS installer detached so it survives Videorc's exit
 /// and upgrades the install directory cleanly once Videorc releases its locks.
 #[cfg(windows)]
@@ -286,9 +326,10 @@ pub fn launch_windows_installer(plan: &WindowsInstallPlan) -> std::io::Result<u3
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::feed::{FeedFile, verify_download};
     use crate::windows_signature::{SignatureRunOutcome, WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS};
 
     struct ScriptedRunner {
@@ -662,6 +703,192 @@ mod tests {
         assert!(!timed_out.exists(), "timed-out installer must be deleted");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn feed_file_for(bytes: &[u8]) -> FeedFile {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha512};
+        FeedFile {
+            url: "Videorc-0.40.0-win-x64.exe".to_string(),
+            sha512: base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes)),
+            size: bytes.len() as u64,
+        }
+    }
+
+    fn signature_answer(
+        path: &Path,
+        status: Value,
+        subject: Value,
+        version: &str,
+    ) -> ScriptedRunner {
+        ScriptedRunner::new(SignatureRunOutcome::Finished {
+            success: true,
+            stdout: json!({
+                "Status": status,
+                "Path": path.to_string_lossy(),
+                "Subject": subject,
+                "ProductVersion": version
+            })
+            .to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    /// Download (size + SHA-512), admit (Authenticode publisher + version),
+    /// then the quit: the steps `update_feed.rs` takes on Windows, end to end
+    /// short of the spawn.
+    fn admit_then_quit(
+        label: &str,
+        runner: &mut ScriptedRunner,
+        relaunch: bool,
+        tamper_after_admit: bool,
+    ) -> (Result<(), UpdateFailure>, Option<QuitInstall>, bool) {
+        let dir = temp_dir(label);
+        let installer = dir.join(PENDING_INSTALLER_FILENAME);
+        let bytes = b"MZ stand-in for Videorc 0.40.0 setup".to_vec();
+        fs::write(&installer, &bytes).unwrap();
+        let published = feed_file_for(&bytes);
+        assert_eq!(
+            verify_download(fs::File::open(&installer).unwrap(), &published).unwrap(),
+            Ok(())
+        );
+        let mut log = UpdaterLog::new();
+        let mut clock = || 1000_u64;
+        let admitted = admit_windows_installer(
+            &installer,
+            &dir,
+            &["Videorc Test Publisher"],
+            "0.40.0",
+            runner,
+            WINDOWS_SIGNATURE_CHECK_TIMEOUT_MS,
+            &mut clock,
+            &mut log,
+        );
+        let quit = admitted.is_ok().then(|| {
+            if tamper_after_admit {
+                let mut changed = bytes.clone();
+                changed[0] ^= 1;
+                fs::write(&installer, changed).unwrap();
+            }
+            quit_install(
+                true,
+                || {
+                    matches!(
+                        fs::File::open(&installer).map(|file| verify_download(file, &published)),
+                        Ok(Ok(Ok(())))
+                    )
+                },
+                installer.clone(),
+                "0.40.0".to_string(),
+                relaunch,
+            )
+        });
+        let left = installer.exists();
+        let _ = fs::remove_dir_all(&dir);
+        (admitted, quit, left)
+    }
+
+    #[test]
+    fn n_updates_to_n_plus_one_at_quit_with_a_signed_installer() {
+        let path = std::env::temp_dir()
+            .join(format!("videorc-win-install-quit-{}", std::process::id()))
+            .join(PENDING_INSTALLER_FILENAME);
+        let mut runner = signature_answer(
+            &path,
+            json!(0),
+            json!("CN=Videorc Test Publisher, O=Videorc Test Publisher, C=ES"),
+            "0.40.0",
+        );
+        let (admitted, quit, _) = admit_then_quit("quit", &mut runner, false, false);
+        assert_eq!(admitted, Ok(()));
+        let Some(QuitInstall::Launch(plan)) = quit else {
+            panic!("a signed N+1 must launch at the quit, got {quit:?}");
+        };
+        assert_eq!(plan.version, "0.40.0");
+        assert_eq!(plan.installer, path);
+        // A natural quit installs silently and does not reopen Videorc.
+        assert_eq!(plan.installer_arguments(), vec!["/S", "/UPDATED"]);
+
+        let mut runner = signature_answer(
+            &path,
+            json!("Valid"),
+            json!("CN=Videorc Test Publisher"),
+            "0.40.0",
+        );
+        let (_, quit, _) = admit_then_quit("quit", &mut runner, true, false);
+        let Some(QuitInstall::Launch(plan)) = quit else {
+            panic!("Restart & install must launch, got {quit:?}");
+        };
+        assert_eq!(
+            plan.installer_arguments(),
+            vec!["/S", "/UPDATED", "/LAUNCH"]
+        );
+    }
+
+    #[test]
+    fn an_unsigned_or_wrong_publisher_n_plus_one_is_refused_and_deleted_before_the_quit() {
+        let path = std::env::temp_dir()
+            .join(format!("videorc-win-install-refuse-{}", std::process::id()))
+            .join(PENDING_INSTALLER_FILENAME);
+        let cases = [
+            // Get-AuthenticodeSignature on an unsigned file: NotSigned (2), no signer.
+            ("unsigned", json!(2), Value::Null),
+            ("unsigned-by-name", json!("NotSigned"), Value::Null),
+            // Signed and trusted, by someone else.
+            (
+                "wrong-publisher",
+                json!(0),
+                json!("CN=Someone Else, O=Someone Else, C=ES"),
+            ),
+            // The right name, but the chain doesn't verify (a self-made copy of the name).
+            (
+                "untrusted-chain",
+                json!("UnknownError"),
+                json!("CN=Videorc Test Publisher"),
+            ),
+        ];
+        for (label, status, subject) in cases {
+            let mut runner = signature_answer(&path, status, subject, "0.40.0");
+            let (admitted, quit, left) = admit_then_quit("refuse", &mut runner, true, false);
+            assert_eq!(admitted, Err(UpdateFailure::Signature), "{label}");
+            assert_eq!(quit, None, "{label}: nothing to install at the quit");
+            assert!(!left, "{label}: the refused installer is deleted at once");
+        }
+    }
+
+    #[test]
+    fn the_quit_never_runs_a_changed_installer_or_installs_over_a_running_backend() {
+        let path = std::env::temp_dir()
+            .join(format!("videorc-win-install-tamper-{}", std::process::id()))
+            .join(PENDING_INSTALLER_FILENAME);
+        let mut runner = signature_answer(
+            &path,
+            json!(0),
+            json!("CN=Videorc Test Publisher"),
+            "0.40.0",
+        );
+        let (admitted, quit, _) = admit_then_quit("tamper", &mut runner, false, true);
+        assert_eq!(admitted, Ok(()));
+        assert_eq!(quit, Some(QuitInstall::Discard));
+
+        let mut checked = false;
+        assert_eq!(
+            quit_install(
+                false,
+                || {
+                    checked = true;
+                    true
+                },
+                PathBuf::from("C:\\updater\\download\\videorc-update-installer.exe"),
+                "0.40.0".to_string(),
+                true,
+            ),
+            QuitInstall::KeepForNextLaunch
+        );
+        assert!(
+            !checked,
+            "no re-check (and no install) while the backend may still run"
+        );
     }
 
     #[test]

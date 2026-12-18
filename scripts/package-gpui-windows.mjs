@@ -54,6 +54,7 @@ import {
   isWindowsVersion,
   matchesFilter,
   renderNsisScript,
+  unswappedStagedEntries,
   windowsInstallerFilename
 } from './lib/gpui-windows-bundle.mjs'
 import { probeBackendRoom } from './lib/gpui-windows-backend-room.mjs'
@@ -289,6 +290,15 @@ function main() {
   const versionFile = path.join(partial, ...VERSION_FILE.split('/'))
   fs.mkdirSync(path.dirname(versionFile), { recursive: true })
   fs.writeFileSync(versionFile, `${version}\n`, 'utf8')
+
+  // WC-4.3: an update swaps only the items it knows; anything else staged at
+  // the top level would never reach the install.
+  const unswapped = unswappedStagedEntries(fs.readdirSync(partial))
+  if (unswapped.length > 0) {
+    throw new Error(
+      `the update swap would drop ${unswapped.join(', ')}: add it to UPDATE_SWAP_ITEMS in scripts/lib/gpui-windows-bundle.mjs or stage it under resources/`
+    )
+  }
 
   fs.rmSync(stageDir, { recursive: true, force: true })
   fs.renameSync(partial, stageDir)
