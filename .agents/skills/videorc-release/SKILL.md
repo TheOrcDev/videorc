@@ -14,7 +14,10 @@ If the variable is absent or false, follow the legacy instructions below. Provis
 Ship one new numeric desktop version on the supported tracks:
 
 - macOS arm64 Beta: `<version>-beta.<N>`;
-- Windows 11 x64 Alpha: `<version>-alpha.1`;
+- Windows 11 x64 Alpha: `<version>-alpha.1` (Electron, the public Windows app);
+- GPUI Windows 11 x64 Beta: `<version>-beta.<N>`, the first being
+  `0.39.6-beta.1`, being prepared and not public until the owner publishes it.
+  See `.claude/skills/videorc-release/gpui.md`, "Windows (gaps B1)".
 - Linux x64 Alpha candidate: the same `<version>-alpha.1` (public download
   still owed; announce only when that download is public).
 
@@ -522,8 +525,13 @@ and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
   `release:publish:gpui:linux-changelog` then publishes the entry that tells
   Electron AppImage users. The Electron `0.37.1-alpha.1` AppImage stays the
   previous version (Q5). Cloud on Linux is checked after the switch (Q7).
-- **Windows:** unchanged. It stays on the Electron Alpha (sections 3 and 4,
-  `docs/releases/windows-alpha-runbook.md`).
+- **Windows:** the Electron Alpha stays the public Windows app (sections 3 and
+  4, `docs/releases/windows-alpha-runbook.md`) until the owner switches. The
+  first GPUI Windows Beta, `0.39.6-beta.1`, is being prepared on the GPUI
+  Windows lane (`gpui.md`, "Windows (gaps B1)"). The Windows bridge build and
+  `crossover-proof-windows` exist (#3178), but `WINDOWS_BRIDGE_FLOOR_VERSION` is
+  unset, so no Windows bridge is released. The updater's way back is
+  `docs/gpui/windows-updater.md` (#3179).
 - **Rollback (Q4):** `VIDEORC_GPUI_UPDATE_FEED` off, so the web route itself
   answers `404`, plus the web app setting and manifest key back to Electron.
   Never delete feed objects.
@@ -531,12 +539,16 @@ and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
   raise it with the owner on 2027-01-15 if it is not done.
 
 After the switch a coordinated release is the GPUI app on macOS, the GPUI
-AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha. Sections 1
+AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha, plus the
+GPUI Windows Beta once the owner publishes one. Sections 1
 and 2 then apply only to Electron Mac releases for installs held by an HTML
 banner, and each is a bridge build (`gpui.md`, "Electron Mac releases after the
 switch"). Agents build, sign, notarise and staple GPUI candidates; uploads, the
 feed switch, web env changes, workflow changes, the version bumps, the Electron
-bridge release and announcements stay the owner's.
+bridge release and announcements stay the owner's. One standing exception: an
+agent may dispatch the GPUI Windows candidate (`sign-windows-alpha.yml -f app=gpui`)
+and approve the `windows-alpha-release` environment for that run, never
+weakening its reviewer rule. Its feed upload and publish stay the owner's.
 
 ## Hard-won rules
 
