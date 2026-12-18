@@ -4,8 +4,11 @@
 // names, and never upload, register or promote anything.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { load } from 'js-yaml'
+
+import { GPUI_WINDOWS_RELEASE_ID } from './gpui-windows-release.mjs'
 
 const repo = new URL('../../', import.meta.url)
 const read = (file) => readFile(new URL(file, repo), 'utf8')
@@ -241,3 +244,95 @@ test('the signed upload names the exact installer, and no GPUI run block holds a
     }
   }
 })
+
+// Gaps B1: the GPUI candidate files are written from the signed bytes after the
+// updater's check, checked as the publish scripts check them, and uploaded with
+// the installer in the same workflow artifact. Nothing reaches release storage.
+test('B1: the signing job writes and checks latest.yml, release.json and the .sha256 before the upload', () => {
+  const names = gpuiSign.steps.map((step) => step.name)
+  const write = gpuiSign.steps.find((step) =>
+    /^Write and check the GPUI candidate files/.test(step.name)
+  )
+  assert.ok(write, 'missing the GPUI candidate-files step')
+  const at = names.indexOf(write.name)
+  assert.ok(at > names.findIndex((name) => /the way the GPUI updater will/.test(name)))
+  assert.ok(at < names.findIndex((name) => /^Upload the signed GPUI installer/.test(name)))
+  assert.deepEqual(write.env, {
+    RELEASE_ID: '${{ inputs.release_id }}',
+    SOURCE_SHA: '${{ needs.gpui-build.outputs.source_sha }}',
+    VIDEORC_WINDOWS_PUBLISHER_NAME: '${{ vars.VIDEORC_WINDOWS_PUBLISHER_NAME }}'
+  })
+  assert.match(
+    write.run,
+    /node scripts\/write-gpui-windows-candidate\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+  )
+  assert.match(
+    write.run,
+    /node scripts\/validate-gpui-windows-release\.mjs --dir \$env:GPUI_PACKAGE_ROOT --release-id \$env:RELEASE_ID --source-commit \$env:SOURCE_SHA --publisher \$env:VIDEORC_WINDOWS_PUBLISHER_NAME\n\s*if \(\$LASTEXITCODE -ne 0\) \{ throw/
+  )
+  const upload = gpuiSign.steps.find((step) => /^Upload the signed GPUI installer/.test(step.name))
+  assert.deepEqual(upload.with.path.trim().split('\n'), [
+    'target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe',
+    'target/gpui-package/windows/Videorc-${{ needs.gpui-build.outputs.version }}-win-x64.exe.sha256',
+    'target/gpui-package/windows/latest.yml',
+    'target/gpui-package/windows/release.json',
+    'target/gpui-package/windows/gpui-signed-installer.json',
+    'target/gpui-package/windows/gpui-unsigned-staging.json'
+  ])
+  assert.equal(upload.with['if-no-files-found'], 'error')
+})
+
+test('B1: a GPUI dispatch names a Beta release id (X.Y.Z-beta.N), checked before the build', () => {
+  const step = sign.jobs['gpui-build'].steps.find((candidate) =>
+    /^Verify the source is on protected main/.test(candidate.name)
+  )
+  // -cnotmatch: PowerShell's -notmatch ignores case, and the publish scripts do
+  // not, so -BETA.1 must stop here rather than after a signing run (#3177 review).
+  assert.ok(step.run.includes('-cnotmatch "^$escaped-beta\\.[1-9][0-9]*$"'))
+  assert.doesNotMatch(step.run, /VIDEORC_RELEASE_ID -i?notmatch/)
+  assert.doesNotMatch(step.run, /alpha/)
+  // The gate's pattern, matched case-sensitively as -cnotmatch does.
+  const pattern = (version, id) =>
+    new RegExp(`^${version.replaceAll('.', '\\.')}-beta\\.[1-9][0-9]*$`).test(id)
+  assert.ok(pattern('0.39.4', '0.39.4-beta.1'))
+  for (const id of [
+    '0.39.4',
+    '0.39.4-alpha.1',
+    '0.39.4-beta.0',
+    '0.39.5-beta.1',
+    '0.39.4-BETA.1',
+    '0.39.4-Beta.1'
+  ]) {
+    assert.ok(!pattern('0.39.4', id), id)
+  }
+  // Every id the gate lets through, the publish scripts take, and the other way.
+  for (const id of ['0.39.4-beta.1', '0.39.4-beta.12', '0.39.4-BETA.1', '0.39.4-Beta.1']) {
+    assert.equal(pattern('0.39.4', id), GPUI_WINDOWS_RELEASE_ID.test(id), id)
+  }
+})
+
+const pwsh = ['pwsh', 'powershell'].find(
+  (shell) => spawnSync(shell, ['-NoProfile', '-Command', 'exit 0']).status === 0
+)
+
+test(
+  'B1: PowerShell itself refuses -BETA.1 with the gate as written',
+  { skip: pwsh ? false : 'no PowerShell on this host' },
+  () => {
+    const step = sign.jobs['gpui-build'].steps.find((candidate) =>
+      /^Verify the source is on protected main/.test(candidate.name)
+    )
+    const condition = /if \((\$env:VIDEORC_RELEASE_ID -cnotmatch "[^"]+")\)/.exec(step.run)[1]
+    const script = `$escaped = [regex]::Escape('0.39.4'); foreach ($id in @('0.39.4-beta.1', '0.39.4-BETA.1', '0.39.4-Beta.1', '0.39.4-alpha.1')) { $env:VIDEORC_RELEASE_ID = $id; if (${condition}) { "$id refused" } else { "$id accepted" } }`
+    const result = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8'
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+      '0.39.4-beta.1 accepted',
+      '0.39.4-BETA.1 refused',
+      '0.39.4-Beta.1 refused',
+      '0.39.4-alpha.1 refused'
+    ])
+  }
+)
