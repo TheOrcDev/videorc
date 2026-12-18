@@ -339,6 +339,40 @@ pub struct Hotkeys {
 }
 
 impl Hotkeys {
+    #[cfg(test)]
+    pub(crate) fn noop_for_test(logger: Logger) -> Self {
+        struct NoopActions;
+        impl ShortcutActions for NoopActions {
+            fn supported(&self, _: &str) -> bool {
+                false
+            }
+            fn run(&self, _: &str) {}
+        }
+        let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (armed_tx, _) = tokio::sync::watch::channel(None);
+        Self {
+            state: Rc::new(RefCell::new(State {
+                gate: None,
+                #[cfg(target_os = "linux")]
+                portal: None,
+                #[cfg(target_os = "linux")]
+                portal_requested: Vec::new(),
+                #[cfg(target_os = "linux")]
+                portal_dirty: false,
+                #[cfg(target_os = "linux")]
+                portal_unavailable: None,
+                actions: Rc::new(NoopActions),
+                armed_at: None,
+                armed_tx,
+                result: Default::default(),
+                logger,
+                last_config: GlobalShortcutsConfig::default(),
+                notices,
+                notices_rx: Some(notices_rx),
+            })),
+        }
+    }
+
     /// Creates the OS registry and reads the key presses on the main thread.
     pub fn install(cx: &mut App, actions: Rc<dyn ShortcutActions>, logger: Logger) -> Self {
         let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();

@@ -30,6 +30,7 @@ use super::{SceneNavigate, ScenePage};
 impl ScenePage {
     pub(super) fn hide_screen_section(
         &mut self,
+        last: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -95,6 +96,7 @@ impl ScenePage {
         let mut section = PanelSection::new("hide-screen")
             .title(copy::HIDE_SCREEN_TITLE)
             .description_text(copy::HIDE_SCREEN_DESCRIPTION)
+            .last(last)
             .child(settings);
 
         if view.mac {
