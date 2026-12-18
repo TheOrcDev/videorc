@@ -618,8 +618,9 @@ impl Drop for Presenter {
 /// The GPU command deadline is much shorter and says nothing about display.
 const DISPLAY_TIMEOUT: Duration = Duration::from_millis(1250);
 
-/// Core Animation may retain drawables after the GPU finishes. Keep one
-/// in reserve during a fullscreen Space change so nextDrawable won't stall.
+/// Core Animation may retain drawables after the GPU finishes. Each live
+/// layer reserves one drawable to avoid blocking in nextDrawable when a
+/// fullscreen Space change delays display callbacks.
 #[derive(Default)]
 struct DisplayQueue {
     state: Arc<Mutex<DisplayState>>,
@@ -1106,7 +1107,10 @@ mod tests {
         assert!(queue.defer(now, &mut wait));
         wait.unwrap().wait().await;
         let retry = tokio::time::Instant::now().into_std();
-        assert_eq!(retry.duration_since(now), DISPLAY_TIMEOUT);
+        // Allow a covered layer its one-second drawable wait, but recover
+        // before a second such wait would have elapsed.
+        let elapsed = retry.duration_since(now);
+        assert!(elapsed > Duration::from_secs(1) && elapsed < Duration::from_secs(2));
         assert!(!queue.defer(retry, &mut None));
         let a = queue.submitted(retry);
         let b = queue.submitted(retry);
