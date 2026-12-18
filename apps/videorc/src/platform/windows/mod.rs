@@ -43,6 +43,39 @@ pub fn set_app_user_model_id(app_id: &str) {
     }
 }
 
+/// Makes sure the toast identity's key (`HKCU\Software\Classes\AppUserModelId
+/// \<app_id>`) is whole before any toast: `DisplayName`, and in a package the
+/// `IconUri` of its Videorc icon. The installer writes it; this repairs an
+/// install made before it did, so GPUI never creates the identity on the fly
+/// just before the first toast. A failure is logged and the launch goes on.
+pub fn ensure_toast_identity(app_id: &str) {
+    use videorc_app_core::desktop::windows_toast_identity::{
+        DISPLAY_NAME_VALUE, ICON_URI_VALUE, Registered, aumid_key, packaged_icon, repairs,
+    };
+
+    let exists = |path: &std::path::Path| path.is_file();
+    let icon = std::env::current_exe().ok().and_then(|exe| {
+        videorc_app_core::bundled::packaged_resources_dir(&exe, |name| std::env::var(name).ok())
+            .and_then(|resources| packaged_icon(&resources, exists))
+    });
+    let key = match windows_registry::CURRENT_USER.create(aumid_key(app_id)) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("[videorc-app] could not open the toast identity's key: {error}");
+            return;
+        }
+    };
+    let current = Registered {
+        display_name: key.get_string(DISPLAY_NAME_VALUE).ok(),
+        icon_uri: key.get_string(ICON_URI_VALUE).ok(),
+    };
+    for (name, value) in repairs(&current, icon.as_deref(), exists) {
+        if let Err(error) = key.set_string(name, &value) {
+            eprintln!("[videorc-app] could not write the toast identity's {name}: {error}");
+        }
+    }
+}
+
 /// How long this process has existed, in milliseconds: from its creation
 /// (`GetProcessTimes`) to now (`GetSystemTimePreciseAsFileTime`), so the
 /// loader's time before `main` counts. `None` when Windows does not answer.

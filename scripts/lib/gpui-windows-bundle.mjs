@@ -17,7 +17,9 @@
 //   assisted directory picker, `/S` silent update mode with `/UPDATED` and `/LAUNCH`),
 //   reusing Electron's exact HKCU Uninstall GUID (`dc132180-0846-56c7-9bcd-5739e177950a`),
 //   AppUserModelID (`dev.theorcdev.videorc`), Start Menu shortcut, and `videorc://`
-//   protocol registration.
+//   protocol registration. It also registers the AppUserModelID's toast identity
+//   (`AUMID_REG_KEY`: `DisplayName` and the `IconUri` of Videorc's icon), which
+//   the uninstaller removes.
 //   Safety guarantees:
 //   - `.onVerifyInstDir` (and `.onInit` registry validation + install/uninstall guards)
 //     refuses drive roots, home/AppData/Windows/Program Files roots, and any non-empty
@@ -66,6 +68,19 @@ export const WER_HELPER = 'videorc_wer_helper.dll'
  */
 export const WER_HELPER_MODULES_KEY =
   'Software\\Microsoft\\Windows\\Windows Error Reporting\\RuntimeExceptionHelperModules'
+/**
+ * The toast identity of an unpackaged app (`HKCU`): the name and icon Windows
+ * shows on every toast. GPUI writes only `DisplayName`, and only just before
+ * the first toast (`gpui-pre-windows` `register_app_user_model_id`); the
+ * installer writes it whole, so the first toast already has it, with
+ * Videorc's icon. The app repairs it at start-up for an older install
+ * (`videorc_app_core::desktop::windows_toast_identity`, same names).
+ */
+export const AUMID_REG_KEY = `Software\\Classes\\AppUserModelId\\${APP_ID}`
+/** What toasts call the app: GPUI's `set_app_identity` name, never `PRODUCT_NAME`. */
+export const TOAST_DISPLAY_NAME = APP_NAME
+/** The toast icon, relative to the install (a 256 px PNG `bundleCopies` ships). */
+export const TOAST_ICON = 'resources\\videorc-logo.png'
 /** The desktop shortcut, as Electron's installer made one (gap L10). */
 export const DESKTOP_SHORTCUT = '$DESKTOP\\${APP_NAME}.lnk'
 export const UNINSTALLER_EXE = 'Uninstall Videorc.exe'
@@ -661,6 +676,7 @@ export function renderNsisScript({
     `!define INSTALL_REG_KEY "${INSTALL_REG_KEY}"`,
     `!define URL_SCHEME_REG_KEY "${URL_SCHEME_REG_KEY}"`,
     `!define WER_HELPER_MODULES_KEY "${WER_HELPER_MODULES_KEY}"`,
+    `!define AUMID_REG_KEY "${AUMID_REG_KEY}"`,
     `!define STAGING_DIR "${safeStagingDir}"`,
     `!define OUTPUT_EXE "${safeOutputExe}"`,
     `!define ICON_PATH "${safeIconPath}"`,
@@ -995,6 +1011,11 @@ export function renderNsisScript({
           '  nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STAMP_AUMID_ENC}\'',
           '  Pop $0',
           '',
+          "  ; The toast identity, whole before the first toast: Windows' name and icon for",
+          '  ; every toast (GPUI would otherwise create it, name only, just before the first).',
+          `  WriteRegStr HKCU "${'${AUMID_REG_KEY}'}" "DisplayName" "${TOAST_DISPLAY_NAME}"`,
+          `  WriteRegStr HKCU "${'${AUMID_REG_KEY}'}" "IconUri" "$INSTDIR\\${TOAST_ICON}"`,
+          '',
           '  ; Register videorc:// custom URL scheme for per-user sign-in callbacks.',
           '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "" "URL:${APP_NAME} Protocol"',
           '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "URL Protocol" ""',
@@ -1073,6 +1094,7 @@ export function renderNsisScript({
           `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\${WER_HELPER}"`,
           `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\resources\\${WER_HELPER}"`,
           '  DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"',
+          '  DeleteRegKey HKCU "${AUMID_REG_KEY}"',
           '  DeleteRegKey HKCU "${INSTALL_REG_KEY}"',
           '  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"',
           'SectionEnd'

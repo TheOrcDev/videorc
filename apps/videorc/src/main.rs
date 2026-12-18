@@ -142,6 +142,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         platform::windows::set_app_user_model_id(APP_ID);
+        // The toast identity's name and icon, before any toast (the installer
+        // writes them; an older install gets them here).
+        platform::windows::ensure_toast_identity(APP_ID);
         app::update_feed::capture_startup_env();
     }
     // A launch as the update helper (plan 260 S5.2) installs the update the
