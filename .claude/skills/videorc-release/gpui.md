@@ -52,6 +52,10 @@ switched on, and how it is rolled back.
 | The Linux changelog entry: `pnpm release:publish:gpui:linux-changelog`               | exists (plan 262 B8, same script); `changelog/changelog.json` only                                                                      |
 | The Linux public download: `pnpm release:publish:gpui:linux-download`                | exists (W280, `scripts/publish-linux-public-release.mjs`); a dry run unless the owner adds `--upload --confirm-release-id <releaseId>`  |
 | A GPUI macOS release workflow                                                        | none: the Mac GPUI release runs on the release Mac (below)                                                                              |
+| The GPUI Windows candidate: `sign-windows-alpha.yml -f app=gpui`                     | exists (gaps B1); with `latest.yml`, `release.json`, `.sha256`; an artifact only ([Windows](#windows-gaps-b1))                          |
+| Check it: `pnpm release:validate:gpui:windows -- --dir <dir>`                        | exists (gaps B1, `scripts/lib/gpui-windows-release.mjs`)                                                                                |
+| The Windows feed: `pnpm release:upload:gpui:windows`                                 | exists (gaps B1, `updates/gpui/windows/` only); a dry run unless the owner passes `--upload`                                            |
+| The Windows download and changelog: `pnpm release:publish:gpui:windows`              | exists (gaps B1); a dry run unless the owner passes `--upload --confirm-release-id <V>-beta.<N>`                                        |
 
 ## The two versions (review I7)
 
@@ -534,6 +538,91 @@ is not published.
    Beta, owner-waived, never PASS, with both source commits. `pnpm
    release:notify:discord 0.39.2-beta.1 --platform linux --dry-run`, then
    without `--dry-run`.
+
+## Windows (gaps B1)
+
+The GPUI Windows lane, built the way the Mac lane is: the signing job makes the
+candidate, and the feed and the download are two separate owner commands run
+from the downloaded artifact. It never touches Electron's Windows Alpha
+(`release-windows-alpha.yml`, `promote-windows-alpha.yml`, `updates/windows/`,
+`releases/windows/latest/` and `releases/windows/pilot/`), which stays the
+public Windows app until its own switch.
+
+- **The release id is `<V>-beta.<N>`.** `sign-windows-alpha.yml` with
+  `app: gpui` refuses anything else before it builds (Electron keeps `-alpha.1`).
+  The version shares `apps/desktop/package.json` with every other release, so it
+  takes the next number.
+- **The candidate. OWNER ONLY** (the dispatch signs with the protected
+  environment):
+
+  ```sh
+  gh workflow run sign-windows-alpha.yml --ref main -f app=gpui \
+    -f release_id=<V>-beta.<N> -f source_commit=<sha> -f request_id=... -f correlation=...
+  ```
+
+  After signing and the updater's own signature check, the job writes beside the
+  installer, from the signed bytes: `latest.yml` (the same generator as
+  `feed:gpui`), `release.json` (Electron's Windows shape with `app: gpui`,
+  `channel: beta`, the `releases/windows/<V>-beta.<N>/` key and the publisher)
+  and `Videorc-<V>-win-x64.exe.sha256`
+  (`scripts/write-gpui-windows-candidate.mjs`), then checks the whole folder
+  (`release:validate:gpui:windows`, with Authenticode re-read). The workflow
+  artifact `gpui-windows-signed-<run>-<attempt>` holds those files plus
+  `gpui-signed-installer.json` and `gpui-unsigned-staging.json`, for 14 days.
+  Nothing goes to release storage.
+- **Check it anywhere:** `gh run download <run> -n gpui-windows-signed-<run>-<attempt> -D <dir>`,
+  then `pnpm release:validate:gpui:windows -- --dir <dir> --release-id <V>-beta.<N> --source-commit <sha>`.
+  It requires `release.json` byte for byte as its own fields make it, the
+  installer's size and SHA-256, the `.sha256` text, `latest.yml`'s SHA-512, size,
+  version and date against the installer, the signing record (Valid, the
+  publisher's CN, the updater check passed, the same bytes, version and commit)
+  and the staging manifest. On Windows it re-reads Authenticode too; elsewhere it
+  says so and relies on the signing record, which is bound to the bytes by
+  SHA-256.
+- **The feed. OWNER ONLY.** `pnpm release:upload:gpui:windows -- --dir <dir> --release-id <V>-beta.<N>`
+  is a dry run that prints the two keys and the addresses the app reads:
+
+  ```
+  PUT once (immutable)  updates/gpui/windows/Videorc-<V>-win-x64.exe
+  PUT pointer (if-match) updates/gpui/windows/latest.yml
+  the GPUI app reads https://www.videorc.com/api/updates/gpui/latest.yml
+    (mirror https://www.videorc.com/api/updates/mirror/gpui/latest.yml)
+  ```
+
+  The owner publishes with `--upload --confirm-version <V>`; `--fake-target`
+  and `--verify` work as for macOS. Keys outside `updates/gpui/windows/` are
+  refused before any request. The GPUI feed is live (`VIDEORC_GPUI_UPDATE_FEED`),
+  and the web route already maps `latest.yml` to `updates/gpui/windows/`, so the
+  primary's `latest.yml` write is what every GPUI Windows install sees.
+
+- **The download and changelog. OWNER ONLY.**
+  `pnpm release:publish:gpui:windows -- --candidate <dir> --release-id <V>-beta.<N>`
+  (a dry run), then `--upload --confirm-release-id <V>-beta.<N>`. It writes
+  `releases/windows/<V>-beta.<N>/` (the installer, its `.sha256` and the
+  candidate's own `release.json` bytes, immutable), then the GPUI pointer
+  `releases/windows/gpui/latest/release.json`, then the changelog entry, which
+  must list `windows`. `releases/windows/latest/release.json` and
+  `releases/windows/pilot/release.json` are refused by name.
+- **Publish order: the feed first, then the download and changelog.** Upload
+  the feed (`release:upload:gpui:windows`) and check it before running
+  `release:publish:gpui:windows`, so the download pointer and the changelog
+  never name a release the feed does not serve. **A new beta number needs a new
+  version.** The feed's installer key is named by the version only
+  (`updates/gpui/windows/Videorc-<V>-win-x64.exe`, immutable), while the
+  download folder is named by the release id. So a re-signed `<V>-beta.2` of a
+  version already on the feed is refused at the feed upload as an immutable
+  collision; had the download been published first, its pointer and the
+  changelog would name `beta.2` while the feed kept `beta.1`'s bytes. A fix is a
+  new version (`apps/desktop/package.json`) and `<V'>-beta.1`, never a second
+  beta of the same version. The macOS lane has the same shape (the zip is keyed
+  by version, the DMG folder by release id).
+- **Not done yet (each needs the owner):** videorc-web serves Windows downloads
+  only for `-alpha.1` ids from `releases/windows/latest/` or the pilot pointer,
+  so the web download needs a change before it can serve the GPUI pointer; there
+  is no Windows Beta notes page (`release.json` names `/windows-alpha`); no
+  Windows bridge hands Electron Alpha installs over to the GPUI feed; and
+  physical acceptance on a Windows PC (install, first launch, an update from the
+  feed) has not run on a signed GPUI candidate.
 
 ## Rollback
 

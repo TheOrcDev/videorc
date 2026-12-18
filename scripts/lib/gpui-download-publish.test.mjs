@@ -120,9 +120,12 @@ test('release ids: macOS publishes a -beta.N, Linux an -alpha.N or (from 0.39.2)
   ]) {
     assert.throws(() => parseGpuiReleaseId(platform, id), /is not a GPUI/, `${platform} ${id}`)
   }
+  // Gaps B1: Windows is a GPUI platform too, as a Beta only (never Electron's
+  // -alpha.1; gpui-windows-release.test.mjs has the rest).
+  assert.throws(() => parseGpuiReleaseId('windows', '0.39.2-alpha.1'), /X\.Y\.Z-beta\.N/)
   assert.throws(
-    () => parseGpuiReleaseId('windows', '0.39.2-alpha.1'),
-    /--platform is macos or linux/
+    () => parseGpuiReleaseId('ios', '0.39.2-beta.1'),
+    /--platform is macos, linux or windows/
   )
 })
 
@@ -246,7 +249,8 @@ test("unknown keys are refused: Electron's manifest, every feed, other folders",
     [`releases/macos/${RELEASE_ID}/other.dmg`, /is not one of/],
     [`releases/macos/${RELEASE_ID}/sub/release.json`, /is not one of/],
     ['releases/macos/gpui/latest/extra.json', /is not one of/],
-    ['releases/windows/latest/release.json', /is not one of/],
+    ['releases/windows/latest/release.json', /Electron's download manifest/],
+    ['releases/windows/gpui/latest/release.json', /is not one of/],
     ['changelog/changelog.md', /is not one of/]
   ]
   for (const [objectKey, why] of refused) {

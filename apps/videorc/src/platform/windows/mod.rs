@@ -59,15 +59,49 @@ fn direct_composition_override(current: Option<&std::ffi::OsStr>) -> Option<&'st
 /// layer. Videorc's windows are opaque (the root paints `glass_solid`), so a
 /// plain HWND swap chain shows the same pixels for less DWM work: in 1080p30
 /// takes with the Studio open on a GTX 1650 SUPER, DWM's share of the 3D
-/// engine fell from 7.3% to 4.4–4.9% (Mica or opaque backdrop alike). On the
-/// Iris Xe tester's laptop DWM held 47% of a full 3D engine, and Quick Sync
-/// waited behind it. Runs at the top of `main`, before any thread.
+/// engine fell from 6.8% to 4.6% on average (Mica or opaque backdrop
+/// alike). On the Iris Xe tester's laptop DWM held 47% of a full 3D engine,
+/// and Quick Sync waited behind it. Runs at the top of `main`, before any
+/// thread.
 pub fn prefer_hwnd_swap_chains() {
     let current = std::env::var_os(GPUI_DISABLE_DIRECT_COMPOSITION);
     if let Some(value) = direct_composition_override(current.as_deref()) {
         // SAFETY: called at the top of `main`, before any other thread
         // exists, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(GPUI_DISABLE_DIRECT_COMPOSITION, value) };
+    }
+}
+
+/// Makes sure the toast identity's key (`HKCU\Software\Classes\AppUserModelId
+/// \<app_id>`) is whole before any toast: `DisplayName`, and in a package the
+/// `IconUri` of its Videorc icon. The installer writes it; this repairs an
+/// install made before it did, so GPUI never creates the identity on the fly
+/// just before the first toast. A failure is logged and the launch goes on.
+pub fn ensure_toast_identity(app_id: &str) {
+    use videorc_app_core::desktop::windows_toast_identity::{
+        DISPLAY_NAME_VALUE, ICON_URI_VALUE, Registered, aumid_key, packaged_icon, repairs,
+    };
+
+    let exists = |path: &std::path::Path| path.is_file();
+    let icon = std::env::current_exe().ok().and_then(|exe| {
+        videorc_app_core::bundled::packaged_resources_dir(&exe, |name| std::env::var(name).ok())
+            .and_then(|resources| packaged_icon(&resources, exists))
+    });
+    let key = match windows_registry::CURRENT_USER.create(aumid_key(app_id)) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("[videorc-app] could not open the toast identity's key: {error}");
+            return;
+        }
+    };
+    let current = Registered {
+        display_name: key.get_string(DISPLAY_NAME_VALUE).ok(),
+        icon_uri: key.get_string(ICON_URI_VALUE).ok(),
+    };
+    for (name, value) in repairs(&current, icon.as_deref(), exists) {
+        if let Err(error) = key.set_string(name, &value) {
+            eprintln!("[videorc-app] could not write the toast identity's {name}: {error}");
+        }
     }
 }
 

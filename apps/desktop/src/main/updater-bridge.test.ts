@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, relative } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -20,6 +20,7 @@ import { MIRROR_UPDATE_FEED_URL, PRIMARY_UPDATE_FEED_URL, UPDATE_FEED_URLS } fro
 
 const NO_FILES = () => false
 const BRIDGE_BUILD_CONFIG = 'apps/desktop/electron-builder.bridge.cjs'
+const WINDOWS_BRIDGE_BUILD_CONFIG = 'apps/desktop/electron-builder.windows-bridge.cjs'
 const MARKED = (path: string) => path.endsWith(BRIDGE_MARKER_FILE)
 
 describe('the bridge build', () => {
@@ -249,14 +250,20 @@ describe('a normal Electron release build', () => {
     expect(updaterFeed(bridge, false).pinned).toBe(true)
   })
 
-  it('keeps the bridge marker and bridge build config scoped to the decided macOS release path', () => {
-    // Plan 260 S5.5 + Plan 262 B3: exactly one build config adds the marker
+  it('keeps the bridge marker and bridge build configs scoped to the decided release paths', () => {
+    // Plan 260 S5.5 + Plan 262 B3: exactly one build config writes the marker
     // (`electron-builder.bridge.cjs`, used only by `dist:release:bridge`). From
     // 0.39.0 on (B3), the two macOS Electron release entry points
     // (`package.json` `dist:desktop:release` and `scripts/release-build-macos.mjs`)
     // invoke `dist:release:bridge`, and the macOS release validator checks for
-    // the marker. Nothing else may write the marker, invoke the bridge config,
-    // or set `BRIDGE_ENV_NAME` (and no Linux/Windows script or workflow may).
+    // the marker. Windows gaps B3: `electron-builder.windows-bridge.cjs` puts
+    // that same file in `resources\` and is used only by
+    // `package:windows:unsigned:bridge`, which only the Windows package selector
+    // picks, at or above a Windows floor that is unset until the owner sets it;
+    // the Windows release validator checks the marker state and the GPUI
+    // Windows installer deletes the file. Nothing else may write the marker,
+    // invoke a bridge config, or set `BRIDGE_ENV_NAME` (and no Linux script or
+    // workflow may).
     // fileURLToPath, not URL#pathname: on Windows the pathname is '/D:/...' and
     // finds no files, and any checkout path with a space reads as '%20'.
     const root = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -305,7 +312,17 @@ describe('a normal Electron release build', () => {
     const allowedMarkerFiles = new Set([
       BRIDGE_BUILD_CONFIG,
       'scripts/lib/macos-release-artifact-validation.mjs',
-      'scripts/lib/macos-release-artifact-validation.test.mjs'
+      'scripts/lib/macos-release-artifact-validation.test.mjs',
+      // The marker's name for scripts (`BRIDGE_MARKER_FILE_NAME`), pinned to
+      // `BRIDGE_MARKER_FILE` below; the Windows validator and the GPUI Windows
+      // installer's clean-up import it from there.
+      'scripts/lib/gpui-bridge-version.mjs',
+      'scripts/lib/gpui-bridge-version.test.mjs',
+      'scripts/lib/windows-release-artifact-validation.test.mjs',
+      // Tests that the GPUI Windows installer deletes the marker and that the
+      // Windows crossover proof finds one left behind.
+      'scripts/lib/gpui-windows-bundle.test.mjs',
+      'scripts/lib/crossover-proof-windows.test.mjs'
     ])
     const offenders = files.filter((file) => {
       const text = textOf(file)
@@ -325,15 +342,28 @@ describe('a normal Electron release build', () => {
       'scripts/lib/macos-release-artifact-validation.mjs',
       'scripts/lib/macos-release-artifact-validation.test.mjs'
     ])
+    const allowedWindowsBridgeScriptRefs = new Set([
+      'scripts/package-desktop-windows-unsigned.mjs',
+      'scripts/lib/gpui-bridge-version.mjs',
+      'scripts/lib/gpui-bridge-version.test.mjs'
+    ])
     const bridgeBuilders = files
       .filter((file) => /^(scripts|\.github)\//.test(repoPath(file)))
       .filter((file) => {
         const text = textOf(file)
         if (text === null) return false
         if (text.includes('electron-builder.bridge.cjs')) return true
+        if (text.includes('electron-builder.windows-bridge.cjs')) return true
+        if (
+          text.includes('package:windows:unsigned:bridge') &&
+          !allowedWindowsBridgeScriptRefs.has(repoPath(file))
+        ) {
+          return true
+        }
         return text.includes('dist:release:bridge') && !allowedBridgeScriptRefs.has(repoPath(file))
       })
     expect(bridgeBuilders.map(repoPath)).toEqual([])
+    expect(files.map(repoPath)).toContain(WINDOWS_BRIDGE_BUILD_CONFIG)
   })
 
   it('the bridge build config is electron-builder.yml plus the marker in the macOS resources', () => {
@@ -352,6 +382,105 @@ describe('a normal Electron release build', () => {
     expect(readFileSync(added!.from, 'utf8')).toBe('')
     // Everything else, every platform, is the ordinary release's config.
     expect(bridge).toEqual(base)
+  })
+
+  it('the Windows bridge config is the unsigned staging config plus the marker in resources', async () => {
+    // Windows gaps B3, resolved by electron-builder's own config loader (its
+    // `extends` merge concatenates arrays), so this is the config it builds with.
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const desktop = join(root, 'apps/desktop')
+    const require = createRequire(import.meta.url)
+    const builderRequire = createRequire(require.resolve('electron-builder'))
+    const { getConfig } = builderRequire('app-builder-lib/out/util/config/config.js') as {
+      getConfig: (
+        projectDir: string,
+        configPath: string | null,
+        configFromOptions: unknown,
+        packageMetadata: unknown
+      ) => Promise<Record<string, unknown>>
+    }
+    const { Lazy } = builderRequire('lazy-val') as {
+      Lazy: new <T>(creator: () => Promise<T>) => unknown
+    }
+    const metadata = new Lazy(async () =>
+      JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'))
+    )
+    const publisher = 'VIDEORC_WINDOWS_PUBLISHER_NAME'
+    const previous = process.env[publisher]
+    process.env[publisher] = 'Windows Bridge Test Publisher'
+    type Resolved = Record<string, unknown> & {
+      win: { extraResources: Array<{ from?: string; to?: string }> }
+    }
+    let bridge: Resolved
+    let unsigned: Resolved
+    try {
+      bridge = (await getConfig(
+        desktop,
+        'electron-builder.windows-bridge.cjs',
+        null,
+        metadata
+      )) as Resolved
+      unsigned = (await getConfig(
+        desktop,
+        'electron-builder.windows-unsigned.cjs',
+        null,
+        metadata
+      )) as Resolved
+    } finally {
+      if (previous === undefined) delete process.env[publisher]
+      else process.env[publisher] = previous
+    }
+    const added = bridge.win.extraResources.pop()
+    expect(added?.to).toBe(BRIDGE_MARKER_FILE)
+    expect(added?.from?.endsWith(BRIDGE_MARKER_FILE)).toBe(true)
+    expect(existsSync(added!.from!)).toBe(true)
+    expect(readFileSync(added!.from!, 'utf8')).toBe('')
+    // Only the parent each one names differs: everything else, every platform,
+    // publisher pin and signing switch included, is the unsigned staging config.
+    delete bridge.extends
+    delete unsigned.extends
+    expect(bridge).toEqual(unsigned)
+    // The marker is not anywhere else (never in the macOS or Linux resources).
+    expect(JSON.stringify(bridge)).not.toContain(BRIDGE_MARKER_FILE)
+  })
+
+  it('the scripts name the marker as updater-bridge.ts does', async () => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const version = (await import(
+      pathToFileURL(join(root, 'scripts/lib/gpui-bridge-version.mjs')).href
+    )) as { BRIDGE_MARKER_FILE_NAME: string; WINDOWS_BRIDGE_FLOOR_VERSION: string | null }
+    expect(version.BRIDGE_MARKER_FILE_NAME).toBe(BRIDGE_MARKER_FILE)
+    // No Windows release is a bridge until the owner sets the floor (plan 262 D18).
+    expect(version.WINDOWS_BRIDGE_FLOOR_VERSION).toBeNull()
+  })
+
+  it('only package:windows:unsigned:bridge builds with the Windows bridge config', () => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const { scripts } = JSON.parse(
+      readFileSync(join(root, 'apps/desktop/package.json'), 'utf8')
+    ) as { scripts: Record<string, string> }
+    const users = Object.entries(scripts)
+      .filter(([, command]) => command.includes('electron-builder.windows-bridge.cjs'))
+      .map(([name]) => name)
+    expect(users).toEqual(['package:windows:unsigned:bridge'])
+    expect(scripts['package:windows:unsigned:bridge']).toBe(
+      scripts['package:windows:unsigned'].replace(
+        '--config electron-builder.windows-unsigned.cjs',
+        '--config electron-builder.windows-bridge.cjs'
+      )
+    )
+    // The root release package step reaches either one only through the selector.
+    const rootScripts = (
+      JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+        scripts: Record<string, string>
+      }
+    ).scripts
+    expect(rootScripts['package:desktop:windows:unsigned']).toContain(
+      'node scripts/package-desktop-windows-unsigned.mjs'
+    )
+    expect(rootScripts['package:desktop:windows:unsigned']).not.toContain(
+      '@videorc/desktop package:windows:unsigned'
+    )
   })
 
   it('only dist:release:bridge builds with the bridge config', () => {
