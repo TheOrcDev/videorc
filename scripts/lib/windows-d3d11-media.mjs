@@ -112,6 +112,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_stage_timing::tests::gpu_ticks_convert_per_pass_and_reject_malformed_sets',
     'windows_d3d11_stage_timing::tests::gpu_timers_count_disjoint_and_skipped_sets_apart_from_samples',
     'windows_d3d11_stage_timing::tests::read_back_copies_and_steps_add_up_their_parts_and_counts',
+    'windows_d3d11_stage_timing::tests::retired_encoders_keep_their_stages_and_refusals_after_stop',
     'windows_d3d11_stage_timing::tests::setup_iterations_never_become_the_slowest_loop',
     'windows_d3d11_stage_timing::tests::slowest_loop_and_compose_keep_the_whole_breakdown_of_one_moment',
     'windows_d3d11_stage_timing::tests::stage_samples_report_count_p95_and_all_time_max',

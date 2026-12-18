@@ -489,6 +489,39 @@ impl WindowsD3d11MediaStageTimings {
             .encoder_dropped_inputs
             .saturating_add(encoder.dropped_inputs);
     }
+
+    /// Adds one encoder's refusals and its peak inputs in flight.
+    pub(crate) fn include_encoder_refusals(
+        &mut self,
+        credit_refusals: u64,
+        capacity_refusals: u64,
+        max_in_flight: u32,
+    ) {
+        self.encoder_credit_refusals = self.encoder_credit_refusals.saturating_add(credit_refusals);
+        self.encoder_capacity_refusals = self
+            .encoder_capacity_refusals
+            .saturating_add(capacity_refusals);
+        self.encoder_max_in_flight = self.encoder_max_in_flight.max(max_in_flight);
+    }
+
+    /// Adds the encoder stages that `retired` collected from encoders already
+    /// shut down, so a snapshot taken after Stop still reports them (#3113).
+    pub(crate) fn include_retired_encoders(&mut self, retired: &Self) {
+        self.include_encoder(WindowsD3d11EncoderStageTimings {
+            queue_wait: retired.encoder_queue_wait,
+            submit: retired.encoder_submit,
+            process_input: retired.encoder_process_input,
+            poll: retired.encoder_poll,
+            process_output: retired.encoder_process_output,
+            input_hold: retired.encoder_input_hold,
+            dropped_inputs: retired.encoder_dropped_inputs,
+        });
+        self.include_encoder_refusals(
+            retired.encoder_credit_refusals,
+            retired.encoder_capacity_refusals,
+            retired.encoder_max_in_flight,
+        );
+    }
 }
 
 /// The wire-ready summary of [`WindowsD3d11MediaStageTimers`] and the
@@ -741,6 +774,32 @@ mod tests {
             WindowsD3d11StageTiming::default().merge(WindowsD3d11StageTiming::default()),
             WindowsD3d11StageTiming::default()
         );
+    }
+
+    #[test]
+    fn retired_encoders_keep_their_stages_and_refusals_after_stop() {
+        // #3113: a snapshot taken after Stop, when no encoder is live, still
+        // reports the take's encoder stages and refusals.
+        let mut record = WindowsD3d11EncoderStageTimers::default();
+        record.observe_submit(9_000, Some(8_000));
+        let mut retired = WindowsD3d11MediaStageTimings::default();
+        retired.include_encoder(record.summary());
+        retired.include_encoder_refusals(2, 77, 6);
+        retired.include_encoder_refusals(0, 3, 12);
+
+        let mut after_stop = WindowsD3d11MediaStageTimings::default();
+        after_stop.include_retired_encoders(&retired);
+        assert_eq!(after_stop.encoder_submit.samples, 1);
+        assert_eq!(after_stop.encoder_process_input.max_micros, 8_000);
+        assert_eq!(after_stop.encoder_credit_refusals, 2);
+        assert_eq!(after_stop.encoder_capacity_refusals, 80);
+        assert_eq!(after_stop.encoder_max_in_flight, 12);
+
+        // A live encoder adds its own.
+        after_stop.include_encoder_refusals(1, 1, 4);
+        assert_eq!(after_stop.encoder_credit_refusals, 3);
+        assert_eq!(after_stop.encoder_capacity_refusals, 81);
+        assert_eq!(after_stop.encoder_max_in_flight, 12);
     }
 
     #[test]
