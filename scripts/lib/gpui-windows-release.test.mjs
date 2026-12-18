@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createFakeS3Target } from './fake-s3-target.mjs'
 import {
@@ -634,8 +634,47 @@ test('the commands: dry runs on a signed candidate print the exact keys and the 
           !key.startsWith('VIDEORC_RELEASE_UPLOAD_') && !key.startsWith('VIDEORC_DOWNLOAD_')
       )
     )
-    const node = (script, args) =>
-      spawnSync(process.execPath, [repoScript(script), ...args], { encoding: 'utf8', env })
+    // The fake installer is not really signed. On a Windows host the commands
+    // re-read Authenticode through PowerShell and would rightly refuse it, so
+    // each child loads a hook that swaps the probe module for a stub reading
+    // Valid, the same answer the unit test above hands `readSignature`. The
+    // commands still choose the reader by host; only the probe is stubbed, and
+    // only in these test children. Off Windows no reader is chosen at all.
+    const stub = join(dir, 'authenticode-stub.mjs')
+    writeFileSync(
+      stub,
+      `export const readAuthenticodeSignature = () => (${JSON.stringify({
+        status: 'Valid',
+        publisher: PUBLISHER,
+        timestampPresent: true
+      })})\n`
+    )
+    const hooks = join(dir, 'authenticode-hooks.mjs')
+    writeFileSync(
+      hooks,
+      [
+        "import { registerHooks } from 'node:module'",
+        'registerHooks({',
+        '  resolve(specifier, context, nextResolve) {',
+        "    if (specifier === './windows-authenticode.mjs' && context.parentURL?.endsWith('/scripts/lib/gpui-windows-release.mjs')) {",
+        `      return { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true }`,
+        '    }',
+        '    return nextResolve(specifier, context)',
+        '  }',
+        '})',
+        ''
+      ].join('\n')
+    )
+    const node = (script, args, { stubAuthenticode = true } = {}) =>
+      spawnSync(
+        process.execPath,
+        [
+          ...(stubAuthenticode ? ['--import', pathToFileURL(hooks).href] : []),
+          repoScript(script),
+          ...args
+        ],
+        { encoding: 'utf8', env }
+      )
 
     const validate = node('validate-gpui-windows-release.mjs', [
       '--dir',
@@ -645,6 +684,21 @@ test('the commands: dry runs on a signed candidate print the exact keys and the 
     ])
     assert.equal(validate.status, 0, validate.stderr)
     assert.match(validate.stdout, /PASS: 0\.39\.4-beta\.1 Videorc-0\.39\.4-win-x64\.exe/)
+    const notReRead = /not Windows: Authenticode is not re-read/
+    if (process.platform === 'win32') {
+      // The stub answered, so the re-read ran; without it the real probe
+      // must still refuse the unsigned fake installer.
+      assert.doesNotMatch(validate.stdout, notReRead)
+      const real = node(
+        'validate-gpui-windows-release.mjs',
+        ['--dir', candidateDir, '--release-id', RELEASE_ID],
+        { stubAuthenticode: false }
+      )
+      assert.equal(real.status, 1, real.stdout)
+      assert.match(real.stderr, /Authenticode/)
+    } else {
+      assert.match(validate.stdout, notReRead)
+    }
 
     const feed = node('upload-gpui-macos-release.mjs', [
       '--platform',

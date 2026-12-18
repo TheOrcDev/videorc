@@ -750,16 +750,18 @@ test('toasts: install writes the AUMID name and Videorc icon before any toast; u
   // Toasts say Videorc, not the product's Alpha name.
   assert.notEqual(TOAST_DISPLAY_NAME, PRODUCT_NAME)
 
-  // The icon the IconUri names is a required file of the package.
+  // The icon the IconUri names is a required file of the package. The real
+  // root, not '/repo': on Windows path.join turns '/repo' into '\repo', and a
+  // string replace back to the checkout would miss it.
   const icon = bundleCopies({
-    root: '/repo',
+    root,
     binaries: '/build',
     bridge: '/build/bridge',
     werHelper: '/build/wer',
     ffmpeg: '/ffmpeg'
   }).find((copy) => copy.to === TOAST_ICON.replaceAll('\\', '/'))
   assert.equal(icon?.required, true)
-  assert.ok(fs.existsSync(icon.from.replace('/repo', root)))
+  assert.ok(fs.existsSync(icon.from), icon.from)
 
   for (const nsi of [
     renderMode(undefined),
