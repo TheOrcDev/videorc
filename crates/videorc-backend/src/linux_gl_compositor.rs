@@ -13,6 +13,10 @@ use crate::live_background::gl::{
     pick_compositor_node,
 };
 use crate::protocol::LiveBackgroundStillReason;
+use crate::scene_geometry::{
+    CHROMA_KEY_REDUCTION_LEVEL_MAX, ChromaKeySpec, chroma_key_matte_cell, chroma_key_speck_cell,
+    chroma_key_spill_cell,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuCompositorMode {
@@ -40,7 +44,6 @@ impl GpuCompositorMode {
 pub(crate) enum GpuFallbackReason {
     Disabled,
     ZeroCanvas,
-    ChromaKey,
     EditorChrome,
     NoHardware,
     Quarantined,
@@ -59,7 +62,6 @@ impl GpuFallbackReason {
             Self::InvalidInput => Some("Linux GLES compositor rejected an eligible scene"),
             Self::Disabled
             | Self::ZeroCanvas
-            | Self::ChromaKey
             | Self::EditorChrome
             | Self::NoHardware
             | Self::Quarantined
@@ -73,7 +75,6 @@ impl GpuFallbackReason {
 pub(crate) fn preflight(
     mode: GpuCompositorMode,
     canvas: (u32, u32),
-    chroma_key: bool,
     editor_chrome: bool,
     hardware: Result<(), GpuFallbackReason>,
 ) -> Result<(), GpuFallbackReason> {
@@ -82,9 +83,6 @@ pub(crate) fn preflight(
     }
     if canvas.0 == 0 || canvas.1 == 0 {
         return Err(GpuFallbackReason::ZeroCanvas);
-    }
-    if chroma_key {
-        return Err(GpuFallbackReason::ChromaKey);
     }
     if editor_chrome {
         return Err(GpuFallbackReason::EditorChrome);
@@ -105,6 +103,82 @@ pub(crate) struct GpuCameraLook {
     pub(crate) brightness: f32,
     pub(crate) contrast: f32,
     pub(crate) saturation: f32,
+}
+
+impl GpuCameraLook {
+    fn key_bits(self) -> [u32; 3] {
+        [
+            self.brightness.to_bits(),
+            self.contrast.to_bits(),
+            self.saturation.to_bits(),
+        ]
+    }
+}
+
+/// GLES projection of `scene_geometry::ChromaKeySpec` plus reduction level.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuChromaKey {
+    /// Unit `(cb, cr)` direction of the key color in centred BT.601 chroma
+    /// space, or `None` when the key color is near-grey (nothing keys).
+    pub(crate) key_dir: Option<[f32; 2]>,
+    pub(crate) max_angle_rad: f32,
+    pub(crate) band_rad: f32,
+    pub(crate) spill: f32,
+    pub(crate) spill_is_blue: bool,
+    /// Kept UV box `[u_min, v_min, u_max, v_max]` in source texture space
+    /// (mirror already resolved by `camera_chroma_key`).
+    pub(crate) kept_uv: [f32; 4],
+    pub(crate) reduction_level: u32,
+}
+
+impl GpuChromaKey {
+    pub(crate) fn from_spec(spec: &ChromaKeySpec, reduction_level: u32) -> Self {
+        Self {
+            key_dir: spec.key_direction().map(|(cb, cr)| [cb as f32, cr as f32]),
+            max_angle_rad: spec.max_angle_deg.to_radians() as f32,
+            band_rad: spec.band_deg.to_radians() as f32,
+            spill: spec.spill as f32,
+            spill_is_blue: spec.spill_is_blue(),
+            kept_uv: spec.edges.kept_uv().map(|v| v as f32),
+            reduction_level: reduction_level.min(CHROMA_KEY_REDUCTION_LEVEL_MAX),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.key_dir
+            .is_none_or(|[cb, cr]| cb.is_finite() && cr.is_finite())
+            && self.max_angle_rad.is_finite()
+            && self.max_angle_rad >= 0.0
+            && self.band_rad.is_finite()
+            && self.band_rad >= 0.0
+            && self.spill.is_finite()
+            && (0.0..=1.0).contains(&self.spill)
+            && self.kept_uv.iter().all(|v| v.is_finite())
+            && self.kept_uv[0] >= 0.0
+            && self.kept_uv[1] >= 0.0
+            && self.kept_uv[2] <= 1.0
+            && self.kept_uv[3] <= 1.0
+            && self.kept_uv[0] <= self.kept_uv[2]
+            && self.kept_uv[1] <= self.kept_uv[3]
+            && self.reduction_level <= CHROMA_KEY_REDUCTION_LEVEL_MAX
+    }
+
+    fn key_bits(&self) -> [u32; 11] {
+        let [cb, cr] = self.key_dir.unwrap_or([0.0, 0.0]);
+        [
+            cb.to_bits(),
+            cr.to_bits(),
+            self.max_angle_rad.to_bits(),
+            self.band_rad.to_bits(),
+            self.spill.to_bits(),
+            u32::from(self.spill_is_blue),
+            self.kept_uv[0].to_bits(),
+            self.kept_uv[1].to_bits(),
+            self.kept_uv[2].to_bits(),
+            self.kept_uv[3].to_bits(),
+            self.reduction_level,
+        ]
+    }
 }
 
 #[derive(Clone)]
@@ -128,6 +202,7 @@ pub(crate) struct GpuLayer {
     pub(crate) bilinear: bool,
     pub(crate) mask: GpuLayerMask,
     pub(crate) camera_look: Option<GpuCameraLook>,
+    pub(crate) chroma_key: Option<GpuChromaKey>,
     pub(crate) opaque: bool,
     pub(crate) premultiplied_alpha: bool,
 }
@@ -497,7 +572,7 @@ uniform highp sampler2D src;
 uniform vec4 pixelCrop;
 uniform vec2 extent;
 uniform float radius;
-uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample;
+uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample, keyed;
 uniform vec3 look;
 in highp vec2 local;
 out vec4 color;
@@ -530,6 +605,10 @@ void main() {
         if (mirrorX) uv.x = 1.0 - uv.x;
     }
     vec4 pixel = texture(src, uv);
+    if (keyed) {
+        color = pixel;
+        return;
+    }
     if (cpuScene && pixel.a * 255.0 < 15.5) discard;
     vec3 rgb = bgra ? pixel.bgr : pixel.rgb;
     if (premult && !opaque && pixel.a > 0.0) rgb /= pixel.a;
@@ -537,6 +616,370 @@ void main() {
     rgb = clamp(vec3(luma + look.x + (look.y - 1.0) * (luma - 0.5))
                 + look.z * (rgb - luma), 0.0, 1.0);
     float alpha = opaque ? 1.0 : pixel.a;
+    color = vec4(rgb * alpha, alpha);
+}";
+
+// Pass 1 of the chroma-key plane (mirrors compositor::KeyedLevelPlane and
+// metal_compositor::k_key_reduce): keys each camera texel using its 5x5
+// binomial neighbourhood (nine bilinear taps at 0 and +-1.2 texels), averages
+// premultiplied RGBA over block x block texels, and emits unkeyed guide luma.
+const KEY_REDUCE: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+uniform bool bgra;
+uniform int block;
+uniform vec2 keyDir;
+uniform vec2 angleParams;
+uniform vec4 keptUv;
+layout(location = 0) out vec4 outReduced;
+layout(location = 1) out vec4 outGuide;
+
+float keyAlpha(vec3 judged) {
+    if (dot(keyDir, keyDir) < 0.5) {
+        return 1.0;
+    }
+    vec3 bytes = judged * 255.0;
+    float cb = dot(bytes, vec3(-43.0, -85.0, 128.0)) / 256.0;
+    float cr = dot(bytes, vec3(128.0, -107.0, -21.0)) / 256.0;
+    float sat = sqrt(cb * cb + cr * cr);
+    float luma = dot(bytes, vec3(77.0, 150.0, 29.0)) / 256.0;
+    float floorVal = clamp(0.15 * luma, 5.0, 14.0);
+    if (sat <= floorVal) {
+        return 1.0;
+    }
+    float ramp = max(floorVal * (6.0 / 14.0), 1e-4);
+    float cosTheta = clamp((cb * keyDir.x + cr * keyDir.y) / sat, -1.0, 1.0);
+    float theta = acos(cosTheta);
+    float angleAlpha = angleParams.y > 0.0
+        ? clamp((theta - angleParams.x) / angleParams.y, 0.0, 1.0)
+        : (theta <= angleParams.x ? 0.0 : 1.0);
+    float eligibility = clamp((sat - floorVal) / ramp, 0.0, 1.0);
+    return 1.0 - eligibility * (1.0 - angleAlpha);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 camSize = textureSize(src, 0);
+    vec2 invCam = 1.0 / vec2(camSize);
+    ivec2 camOrigin = gid * block;
+    vec2 tapStep = vec2(1.2) * invCam;
+    vec3 w = vec3(5.0 / 16.0, 6.0 / 16.0, 5.0 / 16.0);
+    vec4 sum = vec4(0.0);
+    float lumaSum = 0.0;
+    float count = 0.0;
+    for (int j = 0; j < block; ++j) {
+        int y = camOrigin.y + j;
+        if (y >= camSize.y) break;
+        float v = (float(y) + 0.5) * invCam.y;
+        for (int i = 0; i < block; ++i) {
+            int x = camOrigin.x + i;
+            if (x >= camSize.x) break;
+            vec4 texel = texelFetch(src, ivec2(x, y), 0);
+            vec3 rgb = bgra ? texel.bgr : texel.rgb;
+            lumaSum += dot(rgb, vec3(77.0, 150.0, 29.0) / 256.0);
+            float u = (float(x) + 0.5) * invCam.x;
+            if (texel.a * 255.0 >= 15.5
+                && u >= keptUv.x && u <= keptUv.z
+                && v >= keptUv.y && v <= keptUv.w) {
+                vec2 centerUv = vec2(u, v);
+                vec3 judged = vec3(0.0);
+                for (int ty = -1; ty <= 1; ++ty) {
+                    for (int tx = -1; tx <= 1; ++tx) {
+                        vec4 s = textureLod(src, centerUv + vec2(float(tx), float(ty)) * tapStep, 0.0);
+                        vec3 srgb = bgra ? s.bgr : s.rgb;
+                        judged += (w[tx + 1] * w[ty + 1]) * srgb;
+                    }
+                }
+                float alpha = floor(keyAlpha(judged) * 255.0 + 0.5) / 255.0;
+                sum += vec4(rgb * alpha, alpha);
+            }
+            count += 1.0;
+        }
+    }
+    float inv = 1.0 / max(count, 1.0);
+    outReduced = sum * inv;
+    outGuide = vec4(lumaSum * inv, 0.0, 0.0, 1.0);
+}";
+
+const SPECK_COVER: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+uniform int cell;
+out vec4 color;
+void main() {
+    ivec2 size = textureSize(src, 0);
+    ivec2 origin = ivec2(gl_FragCoord.xy) * cell;
+    float most = 0.0;
+    for (int j = 0; j < cell; ++j) {
+        int y = origin.y + j;
+        if (y >= size.y) break;
+        for (int i = 0; i < cell; ++i) {
+            int x = origin.x + i;
+            if (x >= size.x) break;
+            most = max(most, texelFetch(src, ivec2(x, y), 0).a);
+        }
+    }
+    color = vec4(most > 0.03125 ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+}";
+
+const SPECK_RING: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+out vec4 color;
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 size = textureSize(src, 0);
+    bool clear = true;
+    for (int dy = -3; dy <= 3 && clear; ++dy) {
+        int step = abs(dy) == 3 ? 1 : 6;
+        for (int dx = -3; dx <= 3; dx += step) {
+            ivec2 at = gid + ivec2(dx, dy);
+            if (at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y
+                || texelFetch(src, at, 0).r > 0.5) {
+                clear = false;
+                break;
+            }
+        }
+    }
+    color = vec4(clear ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+}";
+
+const SPECK_DROP: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+out vec4 color;
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 size = textureSize(src, 0);
+    bool dropCell = false;
+    for (int dy = -2; dy <= 2 && !dropCell; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            ivec2 at = gid + ivec2(dx, dy);
+            if (at.x >= 0 && at.y >= 0 && at.x < size.x && at.y < size.y
+                && texelFetch(src, at, 0).r > 0.5) {
+                dropCell = true;
+                break;
+            }
+        }
+    }
+    color = vec4(dropCell ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+}";
+
+const SPILL_COVER: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+uniform int cell;
+out vec4 color;
+void main() {
+    ivec2 size = textureSize(src, 0);
+    ivec2 origin = ivec2(gl_FragCoord.xy) * cell;
+    float sum = 0.0;
+    float count = 0.0;
+    for (int j = 0; j < cell; ++j) {
+        int y = origin.y + j;
+        if (y >= size.y) break;
+        for (int i = 0; i < cell; ++i) {
+            int x = origin.x + i;
+            if (x >= size.x) break;
+            sum += texelFetch(src, ivec2(x, y), 0).a;
+            count += 1.0;
+        }
+    }
+    color = vec4(count > 0.0 ? sum / count : 1.0, 0.0, 0.0, 1.0);
+}";
+
+const SPILL_BLUR: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+out vec4 color;
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(src, 0) - 1;
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 at = clamp(gid + ivec2(dx, dy), ivec2(0), last);
+            float weight = float((2 - abs(dx)) * (2 - abs(dy)));
+            sum += weight * texelFetch(src, at, 0).r;
+        }
+    }
+    color = vec4(sum / 16.0, 0.0, 0.0, 1.0);
+}";
+
+const MATTE_COVER: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D guide;
+uniform highp sampler2D reduced;
+uniform highp sampler2D specks;
+uniform int matteCell;
+uniform int speckCell;
+out vec4 color;
+void main() {
+    ivec2 size = textureSize(reduced, 0);
+    ivec2 origin = ivec2(gl_FragCoord.xy) * matteCell;
+    float sumI = 0.0;
+    float sumP = 0.0;
+    float count = 0.0;
+    for (int j = 0; j < matteCell; ++j) {
+        int y = origin.y + j;
+        if (y >= size.y) break;
+        for (int i = 0; i < matteCell; ++i) {
+            int x = origin.x + i;
+            if (x >= size.x) break;
+            ivec2 pos = ivec2(x, y);
+            sumI += texelFetch(guide, pos, 0).r;
+            bool dropped = texelFetch(specks, pos / speckCell, 0).r > 0.5;
+            sumP += dropped ? 0.0 : texelFetch(reduced, pos, 0).a;
+            count += 1.0;
+        }
+    }
+    float inv = count > 0.0 ? 1.0 / count : 0.0;
+    color = vec4(sumI * inv, sumP * inv, 0.0, 1.0);
+}";
+
+const MATTE_AB: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+out vec4 color;
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(src, 0) - 1;
+    float sumI = 0.0;
+    float sumP = 0.0;
+    float sumII = 0.0;
+    float sumIP = 0.0;
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+            ivec2 at = clamp(gid + ivec2(dx, dy), ivec2(0), last);
+            vec2 ip = texelFetch(src, at, 0).rg;
+            sumI += ip.x;
+            sumP += ip.y;
+            sumII += ip.x * ip.x;
+            sumIP += ip.x * ip.y;
+        }
+    }
+    const float inv = 1.0 / 49.0;
+    float meanI = sumI * inv;
+    float meanP = sumP * inv;
+    float varI = max(sumII * inv - meanI * meanI, 0.0);
+    float covIp = sumIP * inv - meanI * meanP;
+    float a = covIp / (varI + 2.0e-3);
+    float b = meanP - a * meanI;
+    color = vec4(a, b, 0.0, 1.0);
+}";
+
+const MATTE_BLUR: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+uniform ivec2 dir;
+out vec4 color;
+void main() {
+    ivec2 gid = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(src, 0) - 1;
+    vec2 sum = vec2(0.0);
+    for (int d = -3; d <= 3; ++d) {
+        ivec2 at = clamp(gid + dir * d, ivec2(0), last);
+        sum += texelFetch(src, at, 0).rg;
+    }
+    color = vec4(sum / 7.0, 0.0, 1.0);
+}";
+
+const KEY_FINISH: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D reduced;
+uniform highp sampler2D specks;
+uniform highp sampler2D spill;
+uniform highp sampler2D guide;
+uniform highp sampler2D matte;
+uniform ivec3 cells; // x = speckCell, y = spillCell, z = matteCell (0 = disabled)
+uniform vec4 keptUv;
+uniform float spillStrength;
+uniform bool spillIsBlue;
+uniform vec3 look;
+out vec4 color;
+void main() {
+    ivec2 pos = ivec2(gl_FragCoord.xy);
+    int speckCell = cells.x;
+    if (texelFetch(specks, pos / speckCell, 0).r > 0.5) {
+        color = vec4(0.0);
+        return;
+    }
+    ivec2 ksize = textureSize(reduced, 0);
+    vec4 texel = texelFetch(reduced, pos, 0);
+    float alpha = texel.a;
+    int matteCell = cells.z;
+    if (matteCell > 0) {
+        vec2 uv = (vec2(pos) + 0.5) / vec2(ksize);
+        if (uv.x < keptUv.x || uv.x > keptUv.z || uv.y < keptUv.y || uv.y > keptUv.w) {
+            color = vec4(0.0);
+            return;
+        }
+        ivec2 msize = textureSize(matte, 0);
+        vec2 mat = clamp((vec2(pos) + 0.5) / float(matteCell) - 0.5, vec2(0.0), vec2(msize - 1));
+        ivec2 m0 = ivec2(floor(mat));
+        ivec2 m1 = min(m0 + 1, msize - 1);
+        vec2 mw = mat - vec2(m0);
+        vec2 mtop = mix(texelFetch(matte, m0, 0).rg, texelFetch(matte, ivec2(m1.x, m0.y), 0).rg, mw.x);
+        vec2 mbot = mix(texelFetch(matte, ivec2(m0.x, m1.y), 0).rg, texelFetch(matte, m1, 0).rg, mw.x);
+        vec2 ab = mix(mtop, mbot, mw.y);
+        float luma = texelFetch(guide, pos, 0).r;
+        alpha = clamp((ab.x * luma + ab.y - 0.2) / 0.6, 0.0, 1.0);
+    }
+    if (alpha <= 0.0) {
+        color = vec4(0.0);
+        return;
+    }
+    vec3 rgb;
+    if (texel.a > 1e-4) {
+        rgb = texel.rgb / texel.a;
+    } else {
+        int step = max(matteCell, 1);
+        vec4 nbr = vec4(0.0);
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                ivec2 at = clamp(pos + ivec2(dx, dy) * step, ivec2(0), ksize - 1);
+                if (texelFetch(specks, at / speckCell, 0).r > 0.5) continue;
+                nbr += texelFetch(reduced, at, 0);
+            }
+        }
+        if (nbr.a <= 1e-4) {
+            color = vec4(0.0);
+            return;
+        }
+        rgb = nbr.rgb / nbr.a;
+    }
+    ivec2 ssize = textureSize(spill, 0);
+    vec2 sat = clamp((vec2(pos) + 0.5) / float(cells.y) - 0.5, vec2(0.0), vec2(ssize - 1));
+    ivec2 s0 = ivec2(floor(sat));
+    ivec2 s1 = min(s0 + 1, ssize - 1);
+    vec2 sw = sat - vec2(s0);
+    float stop = mix(texelFetch(spill, s0, 0).r, texelFetch(spill, ivec2(s1.x, s0.y), 0).r, sw.x);
+    float sbot = mix(texelFetch(spill, ivec2(s0.x, s1.y), 0).r, texelFetch(spill, s1, 0).r, sw.x);
+    float proximity = clamp((1.0 - mix(stop, sbot, sw.y)) * 6.0, 0.0, 1.0);
+    float key = spillIsBlue ? rgb.b : rgb.g;
+    float other = spillIsBlue ? rgb.g : rgb.b;
+    float floorLimit = max(rgb.r, other);
+    float floorCut = key > floorLimit ? max(spillStrength, 0.0) * (key - floorLimit) : 0.0;
+    float edgeLimit = max(other, (rgb.r + other) * 0.5);
+    float edgeCut = key > edgeLimit ? proximity * (key - edgeLimit) : 0.0;
+    key -= max(floorCut, edgeCut);
+    if (spillIsBlue) {
+        rgb.b = key;
+    } else {
+        rgb.g = key;
+    }
+    float ly = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    rgb = clamp(vec3(ly + look.x + (look.y - 1.0) * (ly - 0.5)) + look.z * (rgb - ly), 0.0, 1.0);
     color = vec4(rgb * alpha, alpha);
 }";
 
@@ -580,6 +1023,39 @@ type Size = (u32, u32);
 type SourceKey = (u64, u64, u32, u32);
 const CACHE_ENTRIES: usize = 32;
 const CACHE_BYTES: u64 = 128 << 20;
+const KEYED_CACHE_ENTRIES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureFormat {
+    Rgba8,
+    Rgba16f,
+    Rg16f,
+    R16f,
+    R8,
+}
+
+impl TextureFormat {
+    fn gl_params(self) -> (i32, u32, u32) {
+        match self {
+            Self::Rgba8 => (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE),
+            Self::Rgba16f => (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT),
+            Self::Rg16f => (glow::RG16F as i32, glow::RG, glow::HALF_FLOAT),
+            Self::R16f => (glow::R16F as i32, glow::RED, glow::HALF_FLOAT),
+            Self::R8 => (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyedCacheKey {
+    source_key: u64,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    chroma_key: [u32; 11],
+    look: [u32; 3],
+}
 
 fn rgba_bytes(size: Size) -> u64 {
     u64::from(size.0) * u64::from(size.1) * 4
@@ -610,15 +1086,27 @@ struct Texture<'g> {
     gl: &'g glow::Context,
     name: glow::Texture,
     size: Size,
+    format: TextureFormat,
 }
 
 impl<'g> Texture<'g> {
     fn new(gl: &'g glow::Context, size: Size, data: Option<&[u8]>) -> Result<Self, String> {
+        Self::with_format(gl, size, TextureFormat::Rgba8, data)
+    }
+
+    fn with_format(
+        gl: &'g glow::Context,
+        size: Size,
+        format: TextureFormat,
+        data: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let (internal_format, pixel_format, pixel_type) = format.gl_params();
         unsafe {
             let texture = Self {
                 gl,
                 name: gl.create_texture()?,
                 size,
+                format,
             };
             gl.bind_texture(glow::TEXTURE_2D, Some(texture.name));
             filter(gl, true);
@@ -628,12 +1116,12 @@ impl<'g> Texture<'g> {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                internal_format,
                 size.0 as i32,
                 size.1 as i32,
                 0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
+                pixel_format,
+                pixel_type,
                 glow::PixelUnpackData::Slice(data),
             );
             check_gl(gl)?;
@@ -654,8 +1142,12 @@ struct Target<'g> {
     fbo: glow::Framebuffer,
 }
 impl<'g> Target<'g> {
-    fn new(gl: &'g glow::Context, size: Size) -> Result<Self, String> {
-        let texture = Texture::new(gl, size, None)?;
+    fn with_format(
+        gl: &'g glow::Context,
+        size: Size,
+        format: TextureFormat,
+    ) -> Result<Self, String> {
+        let texture = Texture::with_format(gl, size, format, None)?;
         unsafe {
             let target = Self {
                 texture,
@@ -690,6 +1182,165 @@ impl Drop for Target<'_> {
         unsafe {
             self.texture.gl.delete_framebuffer(self.fbo);
         }
+    }
+}
+
+struct KeyReduceTarget<'g> {
+    reduced: Texture<'g>,
+    guide: Texture<'g>,
+    fbo: glow::Framebuffer,
+}
+
+impl<'g> KeyReduceTarget<'g> {
+    fn new(
+        gl: &'g glow::Context,
+        size: Size,
+        reduced_format: TextureFormat,
+        guide_format: TextureFormat,
+    ) -> Result<Self, String> {
+        let reduced = Texture::with_format(gl, size, reduced_format, None)?;
+        let guide = Texture::with_format(gl, size, guide_format, None)?;
+        unsafe {
+            let target = Self {
+                reduced,
+                guide,
+                fbo: gl.create_framebuffer()?,
+            };
+            target.bind();
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(target.reduced.name),
+                0,
+            );
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT1,
+                glow::TEXTURE_2D,
+                Some(target.guide.name),
+                0,
+            );
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err(format!("incomplete key-reduce framebuffer {status:#x}"));
+            }
+            Ok(target)
+        }
+    }
+
+    fn bind(&self) {
+        let gl = self.reduced.gl;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.viewport(0, 0, self.reduced.size.0 as i32, self.reduced.size.1 as i32);
+        }
+    }
+}
+
+impl Drop for KeyReduceTarget<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.reduced.gl.delete_framebuffer(self.fbo);
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeyScratch<'g> {
+    reduce: Option<KeyReduceTarget<'g>>,
+    speck_cover: Option<Target<'g>>,
+    speck_enclosed: Option<Target<'g>>,
+    speck_dropped: Option<Target<'g>>,
+    spill_cover: Option<Target<'g>>,
+    spill_blur: Option<Target<'g>>,
+    matte_cells: Option<Target<'g>>,
+    matte_ab: Option<Target<'g>>,
+    matte_blur_h: Option<Target<'g>>,
+    matte_smooth: Option<Target<'g>>,
+}
+
+struct KeyPrograms<'g> {
+    reduce: Program<'g>,
+    speck_cover: Program<'g>,
+    speck_ring: Program<'g>,
+    speck_drop: Program<'g>,
+    spill_cover: Program<'g>,
+    spill_blur: Program<'g>,
+    matte_cover: Program<'g>,
+    matte_ab: Program<'g>,
+    matte_blur: Program<'g>,
+    finish: Program<'g>,
+}
+
+impl<'g> KeyPrograms<'g> {
+    fn new(gl: &'g glow::Context) -> Result<Self, String> {
+        let reduce = Program::new(
+            gl,
+            KEY_REDUCE,
+            &["rect", "bgra", "block", "keyDir", "angleParams", "keptUv"],
+        )?;
+        let speck_cover = Program::new(gl, SPECK_COVER, &["rect", "cell"])?;
+        let speck_ring = Program::new(gl, SPECK_RING, &["rect"])?;
+        let speck_drop = Program::new(gl, SPECK_DROP, &["rect"])?;
+        let spill_cover = Program::new(gl, SPILL_COVER, &["rect", "cell"])?;
+        let spill_blur = Program::new(gl, SPILL_BLUR, &["rect"])?;
+        let matte_cover = Program::new(
+            gl,
+            MATTE_COVER,
+            &[
+                "rect",
+                "guide",
+                "reduced",
+                "specks",
+                "matteCell",
+                "speckCell",
+            ],
+        )?;
+        let matte_ab = Program::new(gl, MATTE_AB, &["rect"])?;
+        let matte_blur = Program::new(gl, MATTE_BLUR, &["rect", "dir"])?;
+        let finish = Program::new(
+            gl,
+            KEY_FINISH,
+            &[
+                "rect",
+                "reduced",
+                "specks",
+                "spill",
+                "guide",
+                "matte",
+                "cells",
+                "keptUv",
+                "spillStrength",
+                "spillIsBlue",
+                "look",
+            ],
+        )?;
+        unsafe {
+            gl.use_program(Some(matte_cover.name));
+            gl.uniform_1_i32(matte_cover.at("guide"), 0);
+            gl.uniform_1_i32(matte_cover.at("reduced"), 1);
+            gl.uniform_1_i32(matte_cover.at("specks"), 2);
+            gl.use_program(Some(finish.name));
+            gl.uniform_1_i32(finish.at("reduced"), 0);
+            gl.uniform_1_i32(finish.at("specks"), 1);
+            gl.uniform_1_i32(finish.at("spill"), 2);
+            gl.uniform_1_i32(finish.at("guide"), 3);
+            gl.uniform_1_i32(finish.at("matte"), 4);
+        }
+        Ok(Self {
+            reduce,
+            speck_cover,
+            speck_ring,
+            speck_drop,
+            spill_cover,
+            spill_blur,
+            matte_cover,
+            matte_ab,
+            matte_blur,
+            finish,
+        })
     }
 }
 
@@ -860,15 +1511,25 @@ struct Renderer<'g> {
     draw: Program<'g>,
     pack: Program<'g>,
     preview: Program<'g>,
+    key: KeyPrograms<'g>,
     vao: glow::VertexArray,
     max_size: u32,
+    float_targets: bool,
     sources: VecDeque<(SourceKey, Texture<'g>)>,
     cache_bytes: u64,
+    keyed_cache: VecDeque<(KeyedCacheKey, Target<'g>)>,
+    key_scratch: KeyScratch<'g>,
     generation: Option<u64>,
     scene: Option<Target<'g>>,
     // Luma, chroma (reused for U and V), and preview.
     targets: [Option<Target<'g>>; 3],
     pbos: [PackBuffer<'g>; 2],
+}
+
+struct PreparedLayer {
+    layer_index: usize,
+    texture: glow::Texture,
+    keyed_size: Option<Size>,
 }
 
 impl<'g> Renderer<'g> {
@@ -879,6 +1540,9 @@ impl<'g> Renderer<'g> {
         if max_size == 0 {
             return Err("invalid GL_MAX_TEXTURE_SIZE".into());
         }
+        let extensions = gl.supported_extensions();
+        let float_targets = extensions.contains("GL_EXT_color_buffer_float")
+            || extensions.contains("GL_EXT_color_buffer_half_float");
         let unmap_buffer = context.unmap_buffer_proc()?;
         let draw = Program::new(
             gl,
@@ -895,10 +1559,12 @@ impl<'g> Renderer<'g> {
                 "look",
                 "cpuScene",
                 "linearSample",
+                "keyed",
             ],
         )?;
         let pack = Program::new(gl, PACK, &["rect", "plane", "cpuScene"])?;
         let preview = Program::new(gl, PREVIEW, &["rect"])?;
+        let key = KeyPrograms::new(gl)?;
         let pbos = [
             PackBuffer::new(gl, unmap_buffer)?,
             PackBuffer::new(gl, unmap_buffer)?,
@@ -915,10 +1581,14 @@ impl<'g> Renderer<'g> {
             draw,
             pack,
             preview,
+            key,
             vao,
             max_size,
+            float_targets,
             sources: VecDeque::new(),
             cache_bytes: 0,
+            keyed_cache: VecDeque::new(),
+            key_scratch: KeyScratch::default(),
             generation: None,
             scene: None,
             targets: [None, None, None],
@@ -931,16 +1601,17 @@ impl<'g> Renderer<'g> {
     fn clear_sources(&mut self) {
         self.sources.clear();
         self.cache_bytes = 0;
+        self.keyed_cache.clear();
+        self.key_scratch = KeyScratch::default();
     }
 
     /// A cache hit returns no upload time. Sources above the byte budget live
-    /// only for this draw, so a large layer can coexist with cached overlays.
-    fn draw_source(
+    /// only for this frame, so a large layer can coexist with cached overlays.
+    fn resolve_source(
         &mut self,
-        layer: &GpuLayer,
-        canvas: Size,
-    ) -> Result<Option<std::time::Duration>, String> {
-        let src = &layer.source;
+        src: &GpuTextureSource,
+        transient: &mut Vec<Texture<'g>>,
+    ) -> Result<(glow::Texture, Option<std::time::Duration>), String> {
         let key = (src.source_key, src.frame_id, src.width, src.height);
         if let Some(index) = self
             .sources
@@ -949,12 +1620,13 @@ impl<'g> Renderer<'g> {
         {
             let (cached, texture) = self.sources.remove(index).expect("cached source");
             if cached == key {
-                self.draw_layer(layer, texture.name, canvas);
+                let name = texture.name;
                 self.sources.push_back((cached, texture));
-                return Ok(None);
+                return Ok((name, None));
             }
-            // Drop the previous frame even if its replacement exceeds the budget.
+            // Keep evicted textures alive until this frame finishes drawing.
             self.cache_bytes -= rgba_bytes(texture.size);
+            transient.push(texture);
         }
         let size = (src.width, src.height);
         let bytes = rgba_bytes(size);
@@ -963,20 +1635,338 @@ impl<'g> Renderer<'g> {
             while self.sources.len() >= CACHE_ENTRIES || self.cache_bytes + bytes > CACHE_BYTES {
                 let (_, oldest) = self.sources.pop_front().expect("nonempty cache");
                 self.cache_bytes -= rgba_bytes(oldest.size);
+                transient.push(oldest);
             }
         }
         let before = Instant::now();
         let texture = Texture::new(self.gl, size, Some(src.pixels.as_ref().as_ref()))?;
         let upload = before.elapsed();
-        self.draw_layer(layer, texture.name, canvas);
+        let name = texture.name;
         if cacheable {
             self.sources.push_back((key, texture));
             self.cache_bytes += bytes;
+        } else {
+            transient.push(texture);
         }
-        Ok(Some(upload))
+        Ok((name, Some(upload)))
     }
 
-    fn draw_layer(&self, layer: &GpuLayer, texture: glow::Texture, canvas: Size) {
+    fn prepare_keyed(
+        &mut self,
+        layer: &GpuLayer,
+        src_texture: glow::Texture,
+        key: GpuChromaKey,
+        in_use: &[PreparedLayer],
+        transient_targets: &mut Vec<Target<'g>>,
+    ) -> Result<(glow::Texture, Size), String> {
+        let src = &layer.source;
+        let look = layer.camera_look.unwrap_or(GpuCameraLook {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        });
+        let cache_key = KeyedCacheKey {
+            source_key: src.source_key,
+            frame_id: src.frame_id,
+            width: src.width,
+            height: src.height,
+            is_bgra: src.is_bgra,
+            chroma_key: key.key_bits(),
+            look: look.key_bits(),
+        };
+        if let Some(index) = self
+            .keyed_cache
+            .iter()
+            .position(|(cached, _)| *cached == cache_key)
+        {
+            let (cached, target) = self.keyed_cache.remove(index).expect("cached keyed");
+            let result = (target.texture.name, target.texture.size);
+            self.keyed_cache.push_back((cached, target));
+            return Ok(result);
+        }
+
+        let block = 1u32 << key.reduction_level.min(CHROMA_KEY_REDUCTION_LEVEL_MAX);
+        let level_size = (src.width.div_ceil(block), src.height.div_ceil(block));
+        let speck_cell = chroma_key_speck_cell(src.width, src.height, block) as u32;
+        let speck_size = (
+            level_size.0.div_ceil(speck_cell).max(1),
+            level_size.1.div_ceil(speck_cell).max(1),
+        );
+        let spill_cell = chroma_key_spill_cell(src.width, src.height, block) as u32;
+        let spill_size = (
+            level_size.0.div_ceil(spill_cell).max(1),
+            level_size.1.div_ceil(spill_cell).max(1),
+        );
+        let matte_cell = if self.float_targets {
+            chroma_key_matte_cell(src.width, src.height, block) as u32
+        } else {
+            0
+        };
+
+        let rgba_fmt = if self.float_targets {
+            TextureFormat::Rgba16f
+        } else {
+            TextureFormat::Rgba8
+        };
+        let r_fmt = if self.float_targets {
+            TextureFormat::R16f
+        } else {
+            TextureFormat::R8
+        };
+
+        // Reuse any previous keyed target for this source when dimensions match
+        // and it is not referenced by an earlier layer in the same frame.
+        let mut reusable = None;
+        if let Some(index) = self
+            .keyed_cache
+            .iter()
+            .position(|(cached, _)| cached.source_key == src.source_key)
+        {
+            let (_, target) = self.keyed_cache.remove(index).expect("keyed entry");
+            let referenced = in_use
+                .iter()
+                .any(|item| item.texture == target.texture.name);
+            if !referenced && target.texture.size == level_size && target.texture.format == rgba_fmt
+            {
+                reusable = Some(target);
+            } else {
+                transient_targets.push(target);
+            }
+        }
+        while self.keyed_cache.len() >= KEYED_CACHE_ENTRIES {
+            if let Some((_, oldest)) = self.keyed_cache.pop_front() {
+                transient_targets.push(oldest);
+            }
+        }
+        let keyed_target = match reusable.take() {
+            Some(target) => target,
+            None => Target::with_format(self.gl, level_size, rgba_fmt)?,
+        };
+
+        let gl = self.gl;
+        let full_quad = [0.0, 0.0, 1.0, 1.0];
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.active_texture(glow::TEXTURE0);
+        }
+
+        // Pass 1: key every camera texel, average block x block, emit guide luma.
+        if self
+            .key_scratch
+            .reduce
+            .as_ref()
+            .is_none_or(|t| t.reduced.size != level_size || t.reduced.format != rgba_fmt)
+        {
+            self.key_scratch.reduce = Some(KeyReduceTarget::new(gl, level_size, rgba_fmt, r_fmt)?);
+        }
+        let reduce_target = self.key_scratch.reduce.as_ref().expect("reduce target");
+        reduce_target.bind();
+        self.key.reduce.bind(full_quad);
+        let [dir_cb, dir_cr] = key.key_dir.unwrap_or([0.0, 0.0]);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(src_texture));
+            filter(gl, true);
+            gl.uniform_1_i32(self.key.reduce.at("bgra"), i32::from(src.is_bgra));
+            gl.uniform_1_i32(self.key.reduce.at("block"), block as i32);
+            gl.uniform_2_f32(self.key.reduce.at("keyDir"), dir_cb, dir_cr);
+            gl.uniform_2_f32(
+                self.key.reduce.at("angleParams"),
+                key.max_angle_rad,
+                key.band_rad,
+            );
+            gl.uniform_4_f32_slice(self.key.reduce.at("keptUv"), &key.kept_uv);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+        let reduced_tex = reduce_target.reduced.name;
+        let guide_tex = reduce_target.guide.name;
+
+        // Speck cleanup: cover -> ring -> drop.
+        let speck_cover_tex = Self::target_with_format(
+            gl,
+            &mut self.key_scratch.speck_cover,
+            speck_size,
+            TextureFormat::R8,
+        )?;
+        self.key.speck_cover.bind(full_quad);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(reduced_tex));
+            gl.uniform_1_i32(self.key.speck_cover.at("cell"), speck_cell as i32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        let speck_enclosed_tex = Self::target_with_format(
+            gl,
+            &mut self.key_scratch.speck_enclosed,
+            speck_size,
+            TextureFormat::R8,
+        )?;
+        self.key.speck_ring.bind(full_quad);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(speck_cover_tex));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        let specks_tex = Self::target_with_format(
+            gl,
+            &mut self.key_scratch.speck_dropped,
+            speck_size,
+            TextureFormat::R8,
+        )?;
+        self.key.speck_drop.bind(full_quad);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(speck_enclosed_tex));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        // Spill zone: cover -> 3x3 binomial blur.
+        let spill_cover_tex =
+            Self::target_with_format(gl, &mut self.key_scratch.spill_cover, spill_size, r_fmt)?;
+        self.key.spill_cover.bind(full_quad);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(reduced_tex));
+            gl.uniform_1_i32(self.key.spill_cover.at("cell"), spill_cell as i32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        let spill_tex =
+            Self::target_with_format(gl, &mut self.key_scratch.spill_blur, spill_size, r_fmt)?;
+        self.key.spill_blur.bind(full_quad);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(spill_cover_tex));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+
+        // Guided luma matte refinement (when active and half-float FBOs exist).
+        let matte_tex = if matte_cell > 0 {
+            let matte_size = (
+                level_size.0.div_ceil(matte_cell).max(1),
+                level_size.1.div_ceil(matte_cell).max(1),
+            );
+            let matte_cells_tex = Self::target_with_format(
+                gl,
+                &mut self.key_scratch.matte_cells,
+                matte_size,
+                TextureFormat::Rg16f,
+            )?;
+            self.key.matte_cover.bind(full_quad);
+            unsafe {
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(guide_tex));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(reduced_tex));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(specks_tex));
+                gl.uniform_1_i32(self.key.matte_cover.at("matteCell"), matte_cell as i32);
+                gl.uniform_1_i32(self.key.matte_cover.at("speckCell"), speck_cell as i32);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                for unit in [glow::TEXTURE2, glow::TEXTURE1] {
+                    gl.active_texture(unit);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+                gl.active_texture(glow::TEXTURE0);
+            }
+
+            let matte_ab_tex = Self::target_with_format(
+                gl,
+                &mut self.key_scratch.matte_ab,
+                matte_size,
+                TextureFormat::Rg16f,
+            )?;
+            self.key.matte_ab.bind(full_quad);
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(matte_cells_tex));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+
+            let matte_blur_h_tex = Self::target_with_format(
+                gl,
+                &mut self.key_scratch.matte_blur_h,
+                matte_size,
+                TextureFormat::Rg16f,
+            )?;
+            self.key.matte_blur.bind(full_quad);
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(matte_ab_tex));
+                gl.uniform_2_i32(self.key.matte_blur.at("dir"), 1, 0);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+
+            let matte_smooth_tex = Self::target_with_format(
+                gl,
+                &mut self.key_scratch.matte_smooth,
+                matte_size,
+                TextureFormat::Rg16f,
+            )?;
+            self.key.matte_blur.bind(full_quad);
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(matte_blur_h_tex));
+                gl.uniform_2_i32(self.key.matte_blur.at("dir"), 0, 1);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+            matte_smooth_tex
+        } else {
+            reduced_tex
+        };
+
+        // Pass 2: matte application, foreground colour recovery, edge despill, look.
+        keyed_target.bind();
+        self.key.finish.bind(full_quad);
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(reduced_tex));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(specks_tex));
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(spill_tex));
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, Some(guide_tex));
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, Some(matte_tex));
+            gl.uniform_3_i32(
+                self.key.finish.at("cells"),
+                speck_cell as i32,
+                spill_cell as i32,
+                matte_cell as i32,
+            );
+            gl.uniform_4_f32_slice(self.key.finish.at("keptUv"), &key.kept_uv);
+            gl.uniform_1_f32(self.key.finish.at("spillStrength"), key.spill);
+            gl.uniform_1_i32(
+                self.key.finish.at("spillIsBlue"),
+                i32::from(key.spill_is_blue),
+            );
+            gl.uniform_3_f32(
+                self.key.finish.at("look"),
+                look.brightness,
+                look.contrast,
+                look.saturation,
+            );
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            for unit in [
+                glow::TEXTURE4,
+                glow::TEXTURE3,
+                glow::TEXTURE2,
+                glow::TEXTURE1,
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        check_gl(gl)?;
+
+        let result = (keyed_target.texture.name, keyed_target.texture.size);
+        self.keyed_cache.push_back((cache_key, keyed_target));
+        Ok(result)
+    }
+
+    fn draw_layer(
+        &self,
+        layer: &GpuLayer,
+        texture: glow::Texture,
+        keyed_size: Option<Size>,
+        canvas: Size,
+    ) {
         let gl = self.gl;
         let [x, y, w, h] = layer.dest_rect.map(|n| n as f32);
         self.draw.bind([
@@ -995,10 +1985,26 @@ impl<'g> Renderer<'g> {
             contrast: 1.0,
             saturation: 1.0,
         });
+        let (pixel_crop, bilinear, keyed) = if let Some(size) = keyed_size {
+            let sx = size.0 as f32 / layer.source.width as f32;
+            let sy = size.1 as f32 / layer.source.height as f32;
+            (
+                [
+                    layer.src_pixel_rect[0] * sx,
+                    layer.src_pixel_rect[1] * sy,
+                    layer.src_pixel_rect[2] * sx,
+                    layer.src_pixel_rect[3] * sy,
+                ],
+                true,
+                true,
+            )
+        } else {
+            (layer.src_pixel_rect, layer.bilinear, false)
+        };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            filter(gl, layer.bilinear);
-            gl.uniform_4_f32_slice(self.draw.at("pixelCrop"), &layer.src_pixel_rect);
+            filter(gl, bilinear);
+            gl.uniform_4_f32_slice(self.draw.at("pixelCrop"), &pixel_crop);
             gl.uniform_2_f32(self.draw.at("extent"), w, h);
             gl.uniform_1_f32(self.draw.at("radius"), radius);
             gl.uniform_3_f32(
@@ -1009,10 +2015,11 @@ impl<'g> Renderer<'g> {
             );
             for (name, flag) in [
                 ("mirrorX", layer.mirror_x),
-                ("linearSample", layer.bilinear),
-                ("bgra", layer.source.is_bgra),
-                ("opaque", layer.opaque),
-                ("premult", layer.premultiplied_alpha),
+                ("linearSample", bilinear),
+                ("bgra", !keyed && layer.source.is_bgra),
+                ("opaque", !keyed && layer.opaque),
+                ("premult", keyed || layer.premultiplied_alpha),
+                ("keyed", keyed),
             ] {
                 gl.uniform_1_i32(self.draw.at(name), i32::from(flag));
             }
@@ -1025,8 +2032,20 @@ impl<'g> Renderer<'g> {
         slot: &mut Option<Target<'g>>,
         size: Size,
     ) -> Result<glow::Texture, String> {
-        if slot.as_ref().is_none_or(|t| t.texture.size != size) {
-            *slot = Some(Target::new(gl, size)?);
+        Self::target_with_format(gl, slot, size, TextureFormat::Rgba8)
+    }
+
+    fn target_with_format(
+        gl: &'g glow::Context,
+        slot: &mut Option<Target<'g>>,
+        size: Size,
+        format: TextureFormat,
+    ) -> Result<glow::Texture, String> {
+        if slot
+            .as_ref()
+            .is_none_or(|t| t.texture.size != size || t.texture.format != format)
+        {
+            *slot = Some(Target::with_format(gl, size, format)?);
         }
         let target = slot.as_ref().expect("allocated target");
         target.bind();
@@ -1042,7 +2061,7 @@ impl<'g> Renderer<'g> {
             self.generation = Some(request.privacy_generation);
         }
         let canvas = (request.canvas_width, request.canvas_height);
-        preflight(GpuCompositorMode::Auto, canvas, false, false, Ok(()))?;
+        preflight(GpuCompositorMode::Auto, canvas, false, Ok(()))?;
         if !valid_texture_size(canvas, self.max_size)
             || request
                 .preview_size
@@ -1052,6 +2071,7 @@ impl<'g> Renderer<'g> {
                 let size = (src.width, src.height);
                 !valid_texture_size(size, self.max_size)
                     || src.pixels.as_ref().as_ref().len() as u64 != rgba_bytes(size)
+                    || layer.chroma_key.is_some_and(|key| !key.is_valid())
             })
         {
             return Err(GpuFallbackReason::InvalidInput);
@@ -1068,6 +2088,37 @@ impl<'g> Renderer<'g> {
         canvas: Size,
     ) -> Result<GpuCompositeOutput, String> {
         let started = Instant::now();
+        let mut hits = 0;
+        let mut misses = 0;
+        let mut upload = std::time::Duration::ZERO;
+        let mut transient_sources = Vec::new();
+        let mut transient_targets = Vec::new();
+        let mut prepared = Vec::with_capacity(request.layers.len());
+        for (layer_index, layer) in request.layers.iter().enumerate() {
+            if layer.dest_rect[2] <= 0 || layer.dest_rect[3] <= 0 {
+                continue;
+            }
+            let (src_texture, elapsed) =
+                self.resolve_source(&layer.source, &mut transient_sources)?;
+            if let Some(elapsed) = elapsed {
+                misses += 1;
+                upload += elapsed;
+            } else {
+                hits += 1;
+            }
+            let (texture, keyed_size) = if let Some(key) = layer.chroma_key {
+                let (tex, size) =
+                    self.prepare_keyed(layer, src_texture, key, &prepared, &mut transient_targets)?;
+                (tex, Some(size))
+            } else {
+                (src_texture, None)
+            };
+            prepared.push(PreparedLayer {
+                layer_index,
+                texture,
+                keyed_size,
+            });
+        }
         let gl = self.gl;
         let scene = Self::target(gl, &mut self.scene, canvas)?;
         let [r, g, b, a] = request.background_rgba.map(|b| f32::from(b) / 255.0);
@@ -1083,20 +2134,16 @@ impl<'g> Renderer<'g> {
                 );
             }
         }
-        let mut hits = 0;
-        let mut misses = 0;
-        let mut upload = std::time::Duration::ZERO;
-        for layer in &request.layers {
-            if layer.dest_rect[2] <= 0 || layer.dest_rect[3] <= 0 {
-                continue;
-            }
-            if let Some(elapsed) = self.draw_source(layer, canvas)? {
-                misses += 1;
-                upload += elapsed;
-            } else {
-                hits += 1;
-            }
+        for item in &prepared {
+            self.draw_layer(
+                &request.layers[item.layer_index],
+                item.texture,
+                item.keyed_size,
+                canvas,
+            );
         }
+        drop(transient_targets);
+        drop(transient_sources);
         unsafe {
             gl.disable(glow::BLEND);
         }
@@ -1188,24 +2235,67 @@ mod tests {
             assert_eq!(GpuCompositorMode::parse(Some(value)), Disabled);
         }
         assert_eq!(
-            preflight(Disabled, (1, 1), false, false, Ok(())),
+            preflight(Disabled, (1, 1), false, Ok(())),
             Err(GpuFallbackReason::Disabled)
         );
         for size in [(0, 1), (1, 0)] {
-            assert_eq!(preflight(Auto, size, false, false, Ok(())), Err(ZeroCanvas));
+            assert_eq!(preflight(Auto, size, false, Ok(())), Err(ZeroCanvas));
         }
-        assert_eq!(preflight(Auto, (1, 1), true, false, Ok(())), Err(ChromaKey));
-        assert_eq!(
-            preflight(Auto, (1, 1), false, true, Ok(())),
-            Err(EditorChrome)
-        );
+        assert_eq!(preflight(Auto, (1, 1), true, Ok(())), Err(EditorChrome));
         for reason in [SoftwareRenderer, ContextLost, Quarantined, NoHardware] {
-            assert_eq!(
-                preflight(Auto, (1, 1), false, false, Err(reason)),
-                Err(reason)
-            );
+            assert_eq!(preflight(Auto, (1, 1), false, Err(reason)), Err(reason));
         }
-        assert_eq!(preflight(Auto, (1, 1), false, false, Ok(())), Ok(()));
+        assert_eq!(preflight(Auto, (1, 1), false, Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn gpu_chroma_key_validates_bounds_and_finite_fields() {
+        let spec = ChromaKeySpec {
+            key_rgb: [0, 0, 255],
+            max_angle_deg: 24.0,
+            band_deg: 4.8,
+            spill: 0.1,
+            edges: crate::scene_geometry::ChromaKeyEdges::NONE,
+        };
+        let valid = GpuChromaKey::from_spec(&spec, 0);
+        assert!(valid.is_valid());
+        assert!(valid.spill_is_blue);
+        assert!(valid.key_dir.is_some());
+
+        let grey = GpuChromaKey::from_spec(
+            &ChromaKeySpec {
+                key_rgb: [128, 128, 128],
+                ..spec
+            },
+            0,
+        );
+        assert!(grey.is_valid());
+        assert!(grey.key_dir.is_none());
+
+        for bad in [
+            GpuChromaKey {
+                max_angle_rad: f32::NAN,
+                ..valid
+            },
+            GpuChromaKey {
+                band_rad: -0.1,
+                ..valid
+            },
+            GpuChromaKey {
+                spill: 1.5,
+                ..valid
+            },
+            GpuChromaKey {
+                kept_uv: [0.6, 0.0, 0.4, 1.0],
+                ..valid
+            },
+            GpuChromaKey {
+                reduction_level: CHROMA_KEY_REDUCTION_LEVEL_MAX + 1,
+                ..valid
+            },
+        ] {
+            assert!(!bad.is_valid(), "expected invalid chroma key: {bad:?}");
+        }
     }
 
     #[test]
@@ -1258,6 +2348,7 @@ mod tests {
             bilinear: false,
             mask: GpuLayerMask::None,
             camera_look: None,
+            chroma_key: None,
             opaque: true,
             premultiplied_alpha: false,
         }
@@ -1541,6 +2632,77 @@ mod tests {
         }
     }
 
+    fn chroma_key_composites_and_caches(worker: &mut LinuxGlCompositor) {
+        let spec = ChromaKeySpec {
+            key_rgb: [0, 0, 255],
+            max_angle_deg: 24.0,
+            band_deg: 4.8,
+            spill: 0.5,
+            edges: crate::scene_geometry::ChromaKeyEdges::NONE,
+        };
+        let (w, h) = (32u32, 32u32);
+        let mut base = layer((w, h), [200, 30, 20, 255].repeat((w * h) as usize));
+        base.source.source_key = 10;
+        // Left half pure blue screen, right half warm subject in BGRA order.
+        let mut cam_pixels = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < w / 2 {
+                    cam_pixels.extend([240, 20, 10, 255]); // BGRA blue screen
+                } else {
+                    cam_pixels.extend([40, 110, 210, 255]); // BGRA warm subject
+                }
+            }
+        }
+        let mut cam = layer((w, h), cam_pixels);
+        cam.source.source_key = 11;
+        cam.source.is_bgra = true;
+        cam.bilinear = true;
+        cam.opaque = false;
+        cam.chroma_key = Some(GpuChromaKey::from_spec(&spec, 0));
+
+        let mut req = request((w, h), base.clone(), Some((w, h)), 6);
+        req.layers.push(cam.clone());
+        let first = worker.composite(req).unwrap();
+        let pixels = first.preview_bgra.unwrap();
+        // Far-left column keys out to show the red base (BGRA: B=20, G=30, R=200).
+        let left = (16 * w as usize + 2) * 4;
+        assert!(
+            pixels[left].abs_diff(20) <= 2
+                && pixels[left + 1].abs_diff(30) <= 2
+                && pixels[left + 2].abs_diff(200) <= 2,
+            "keyed background pixel: {:?}",
+            &pixels[left..left + 4]
+        );
+        // Far-right column keeps the warm subject (BGRA: B=40, G=110, R=210).
+        let right = (16 * w as usize + (w as usize - 3)) * 4;
+        assert!(
+            pixels[right].abs_diff(40) <= 2
+                && pixels[right + 1].abs_diff(110) <= 2
+                && pixels[right + 2].abs_diff(210) <= 2,
+            "kept subject pixel: {:?}",
+            &pixels[right..right + 4]
+        );
+
+        // Second tick with the same frame hits both source and keyed caches.
+        let mut req2 = request((w, h), base, Some((w, h)), 6);
+        req2.layers.push(cam);
+        let cached = worker.composite(req2).unwrap();
+        assert_eq!((cached.cache_hits, cached.cache_misses), (2, 0));
+        assert_eq!(cached.preview_bgra.unwrap(), pixels);
+
+        // Reject invalid chroma key without corrupting worker health.
+        let mut bad_layer = layer((4, 4), vec![0; 64]);
+        bad_layer.chroma_key = Some(GpuChromaKey {
+            spill: 2.0,
+            ..GpuChromaKey::from_spec(&spec, 0)
+        });
+        assert!(matches!(
+            worker.composite(request((4, 4), bad_layer, None, 6)),
+            Err((GpuFallbackReason::InvalidInput, Some(_)))
+        ));
+    }
+
     #[test]
     fn hardware_compositor_pixels_and_privacy() {
         let Some(_probe) = hardware_test_guard() else {
@@ -1571,5 +2733,6 @@ mod tests {
         cache_and_preview(&mut worker);
         masks_and_look(&mut worker);
         layer_order_and_alpha(&mut worker);
+        chroma_key_composites_and_caches(&mut worker);
     }
 }
