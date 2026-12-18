@@ -1057,6 +1057,21 @@ struct KeyedCacheKey {
     look: [u32; 3],
 }
 
+impl KeyedCacheKey {
+    /// Matches the same source and keying variant across camera frames (all
+    /// fields except `frame_id`), so distinct variants of one camera (such as
+    /// full-size and thumbnail reduction levels) coexist in the keyed cache
+    /// while new frames still recycle their matching variant's target.
+    fn same_variant(&self, other: &Self) -> bool {
+        self.source_key == other.source_key
+            && self.width == other.width
+            && self.height == other.height
+            && self.is_bgra == other.is_bgra
+            && self.chroma_key == other.chroma_key
+            && self.look == other.look
+    }
+}
+
 fn rgba_bytes(size: Size) -> u64 {
     u64::from(size.0) * u64::from(size.1) * 4
 }
@@ -1532,6 +1547,33 @@ struct PreparedLayer {
     keyed_size: Option<Size>,
 }
 
+/// Probe whether the driver supports all half-float FBO attachments used by the
+/// chroma-key pipeline (`RGBA16F` + `R16F` MRT and `RG16F`).
+/// `GL_EXT_color_buffer_half_float` alone does not guarantee `R16F`/`RG16F`
+/// color-renderability on every GLES3 driver; probing upfront prevents an
+/// unsupported attachment from failing with `ContextLost` on a keyed frame.
+fn probe_float_targets(gl: &glow::Context) -> bool {
+    if !gl
+        .supported_extensions()
+        .contains("GL_EXT_color_buffer_float")
+    {
+        return false;
+    }
+    let supported = KeyReduceTarget::new(gl, (1, 1), TextureFormat::Rgba16f, TextureFormat::R16f)
+        .and_then(|_| Target::with_format(gl, (1, 1), TextureFormat::Rg16f))
+        .is_ok();
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        for _ in 0..16 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
+    }
+    supported
+}
+
 impl<'g> Renderer<'g> {
     fn new(context: &'g HeadlessGlesContext) -> Result<Self, String> {
         let gl = context.gl();
@@ -1540,9 +1582,7 @@ impl<'g> Renderer<'g> {
         if max_size == 0 {
             return Err("invalid GL_MAX_TEXTURE_SIZE".into());
         }
-        let extensions = gl.supported_extensions();
-        let float_targets = extensions.contains("GL_EXT_color_buffer_float")
-            || extensions.contains("GL_EXT_color_buffer_half_float");
+        let float_targets = probe_float_targets(gl);
         let unmap_buffer = context.unmap_buffer_proc()?;
         let draw = Program::new(
             gl,
@@ -1714,13 +1754,15 @@ impl<'g> Renderer<'g> {
             TextureFormat::R8
         };
 
-        // Reuse any previous keyed target for this source when dimensions match
-        // and it is not referenced by an earlier layer in the same frame.
+        // Reuse a previous frame's keyed target for this source and variant
+        // when dimensions match and it is not referenced by an earlier layer in
+        // the same frame. Distinct variants of the same camera stay cached up
+        // to KEYED_CACHE_ENTRIES and are evicted by the LRU limit below.
         let mut reusable = None;
         if let Some(index) = self
             .keyed_cache
             .iter()
-            .position(|(cached, _)| cached.source_key == src.source_key)
+            .position(|(cached, _)| cached.same_variant(&cache_key))
         {
             let (_, target) = self.keyed_cache.remove(index).expect("keyed entry");
             let referenced = in_use
@@ -2299,6 +2341,76 @@ mod tests {
     }
 
     #[test]
+    fn keyed_cache_variant_matching_preserves_distinct_reduction_levels() {
+        let spec = ChromaKeySpec {
+            key_rgb: [0, 0, 255],
+            max_angle_deg: 24.0,
+            band_deg: 4.8,
+            spill: 0.1,
+            edges: crate::scene_geometry::ChromaKeyEdges::NONE,
+        };
+        let neutral = GpuCameraLook {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        };
+        let make_key = |frame_id, level| KeyedCacheKey {
+            source_key: 4,
+            frame_id,
+            width: 1920,
+            height: 1080,
+            is_bgra: true,
+            chroma_key: GpuChromaKey::from_spec(&spec, level).key_bits(),
+            look: neutral.key_bits(),
+        };
+        let full_f1 = make_key(1, 0);
+        let full_f2 = make_key(2, 0);
+        let thumb_f1 = make_key(1, 1);
+        let thumb_f2 = make_key(2, 1);
+
+        // Same variant across frames recycles its predecessor's entry.
+        assert!(full_f1.same_variant(&full_f2));
+        assert!(thumb_f1.same_variant(&thumb_f2));
+        // Different reduction levels for the same camera do not evict each other.
+        assert!(!full_f1.same_variant(&thumb_f1));
+        assert!(!full_f1.same_variant(&thumb_f2));
+
+        // Simulate cache insertion/recycling with both variants active in one frame.
+        fn touch(cache: &mut VecDeque<KeyedCacheKey>, candidate: KeyedCacheKey) -> bool {
+            if let Some(index) = cache.iter().position(|cached| *cached == candidate) {
+                let entry = cache.remove(index).unwrap();
+                cache.push_back(entry);
+                return true;
+            }
+            if let Some(index) = cache
+                .iter()
+                .position(|cached| cached.same_variant(&candidate))
+            {
+                let _ = cache.remove(index);
+            }
+            while cache.len() >= KEYED_CACHE_ENTRIES {
+                let _ = cache.pop_front();
+            }
+            cache.push_back(candidate);
+            false
+        }
+        let mut cache: VecDeque<KeyedCacheKey> = VecDeque::new();
+
+        assert!(!touch(&mut cache, full_f1));
+        assert!(!touch(&mut cache, thumb_f1));
+        assert_eq!(cache.len(), 2);
+        // Unchanged frame hits both variants.
+        assert!(touch(&mut cache, full_f1));
+        assert!(touch(&mut cache, thumb_f1));
+        // Next frame recycles each variant independently without growing the cache.
+        assert!(!touch(&mut cache, full_f2));
+        assert!(!touch(&mut cache, thumb_f2));
+        assert_eq!(cache.len(), 2);
+        assert!(touch(&mut cache, full_f2));
+        assert!(touch(&mut cache, thumb_f2));
+    }
+
+    #[test]
     fn inherited_vaapi_pin_never_overrides_either_quarantine() {
         let gpu = |number| RenderNodeCandidate {
             path: format!("/dev/dri/renderD{number}").into(),
@@ -2685,11 +2797,30 @@ mod tests {
         );
 
         // Second tick with the same frame hits both source and keyed caches.
-        let mut req2 = request((w, h), base, Some((w, h)), 6);
-        req2.layers.push(cam);
+        let mut req2 = request((w, h), base.clone(), Some((w, h)), 6);
+        req2.layers.push(cam.clone());
         let cached = worker.composite(req2).unwrap();
         assert_eq!((cached.cache_hits, cached.cache_misses), (2, 0));
         assert_eq!(cached.preview_bgra.unwrap(), pixels);
+
+        // Two layers sharing the same camera at different reduction levels
+        // coexist in the keyed cache without evicting each other.
+        let mut thumb = cam.clone();
+        thumb.dest_rect = [0, 0, (w / 2) as i32, (h / 2) as i32];
+        thumb.chroma_key = Some(GpuChromaKey::from_spec(&spec, 1));
+        let mut multi = request((w, h), base.clone(), Some((w, h)), 6);
+        multi.layers.push(cam.clone());
+        multi.layers.push(thumb.clone());
+        let multi_first = worker.composite(multi).unwrap();
+        let mut multi_again = request((w, h), base, Some((w, h)), 6);
+        multi_again.layers.push(cam);
+        multi_again.layers.push(thumb);
+        let multi_cached = worker.composite(multi_again).unwrap();
+        assert_eq!((multi_cached.cache_hits, multi_cached.cache_misses), (3, 0));
+        assert_eq!(
+            multi_cached.preview_bgra.unwrap(),
+            multi_first.preview_bgra.unwrap()
+        );
 
         // Reject invalid chroma key without corrupting worker health.
         let mut bad_layer = layer((4, 4), vec![0; 64]);
