@@ -41,6 +41,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "comments-window-state",
     "comments-window-submit-message",
     "comments-window-toggle",
+    #[cfg(debug_assertions)]
+    "main-window-close",
     "main-window-focus",
     "main-window-set-bounds",
     "notes-window-close",
@@ -53,6 +55,8 @@ pub const WINDOW_COMMANDS: &[&str] = &[
     "notes-window-set-capture-protection",
     "notes-window-state",
     "raise-window",
+    "ring-light-set",
+    "ring-light-state",
     "session-player-geometry",
     "session-player-open",
     #[cfg(debug_assertions)]
@@ -88,6 +92,13 @@ impl SmokeCommandHandler for WindowCommands {
 
 fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value, String> {
     match command {
+        #[cfg(debug_assertions)]
+        "main-window-close" => Ok(json!({
+            "closed": crate::app::exit::ExitGuard::smoke_close_main(cx)
+        })),
+        // Plan 263 R2: the ring light, in the launch's presentation.
+        "ring-light-set" => crate::ring_light::smoke_set(params, cx),
+        "ring-light-state" => crate::ring_light::smoke_state(cx),
         // The Captions reader (⇧⌘C), as Electron's smoke opens it.
         "captions-window-open" => {
             captions::reader::show(cx);

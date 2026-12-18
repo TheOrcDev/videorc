@@ -311,6 +311,171 @@ fn percentile_ms(samples: &[f64], percentile: f64) -> Option<f64> {
 /// read into every emitted [`DiagnosticStats`] by [`apply_runtime_resource_snapshot`].
 pub static RECORDING_FRAME_ACCOUNTING: RecordingFrameAccounting = RecordingFrameAccounting::new();
 
+/// Win11 grind B7: the compositor's live-source serve totals when the
+/// current session's diagnostics were reset. Those counters run for the
+/// compositor's whole life (the idle Preview included), so a session's own
+/// screen holds and camera serves are its final totals minus these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionSourceServeBaseline {
+    pub screen_held_serves: u64,
+    pub camera_serves: u64,
+}
+
+impl SessionSourceServeBaseline {
+    pub fn of(stats: &DiagnosticStats) -> Self {
+        Self {
+            screen_held_serves: stats.compositor_screen_source_held_serves,
+            camera_serves: stats
+                .compositor_camera_source_fresh_serves
+                .saturating_add(stats.compositor_camera_source_held_serves),
+        }
+    }
+}
+
+static SESSION_SOURCE_SERVE_BASELINE: std::sync::Mutex<SessionSourceServeBaseline> =
+    std::sync::Mutex::new(SessionSourceServeBaseline {
+        screen_held_serves: 0,
+        camera_serves: 0,
+    });
+
+/// Recorded by the recording start path when it resets the diagnostics. A
+/// new session also starts with no capture fault seen and no screen hold.
+pub fn set_session_source_serve_baseline(baseline: SessionSourceServeBaseline) {
+    *SESSION_SOURCE_SERVE_BASELINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = baseline;
+    SESSION_CAPTURE_DISTURBED.store(false, std::sync::atomic::Ordering::Release);
+    SESSION_LONGEST_SCREEN_HOLD.store(0, std::sync::atomic::Ordering::Release);
+    SESSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// B7: bumped when a session's diagnostics reset, so a hold streak that
+/// began in the idle Preview restarts with the session.
+static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// B7: the session's longest run of consecutive output ticks that held the
+/// screen frame already on air. A Windows capture that silently stops
+/// delivering (a locked or sleeping display, a closed window) leaves one
+/// long run; a still desktop with Videorc on it leaves short ones, because
+/// its timer keeps capture delivering.
+static SESSION_LONGEST_SCREEN_HOLD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn session_longest_screen_hold() -> u64 {
+    SESSION_LONGEST_SCREEN_HOLD.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// One screen consumer's run of consecutive held ticks (the CPU
+/// compositor's screen serves, or the D3D11 pump's ticks), folded into the
+/// session's longest hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenHoldStreak {
+    epoch: u64,
+    run: u64,
+}
+
+impl ScreenHoldStreak {
+    /// One tick: `held` when it drew the screen frame already on air.
+    pub fn observe(&mut self, held: bool) {
+        let run = self.advance(
+            SESSION_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            held,
+        );
+        if run > 0 {
+            SESSION_LONGEST_SCREEN_HOLD.fetch_max(run, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn advance(&mut self, epoch: u64, held: bool) -> u64 {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.run = 0;
+        }
+        self.run = if held { self.run.saturating_add(1) } else { 0 };
+        self.run
+    }
+}
+
+/// B7: what the recording start and stop paths know about the session's
+/// screen source, for `recording::still_source_evidence`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStillSourceWatch {
+    pub baseline: SessionSourceServeBaseline,
+    pub capture_disturbed: bool,
+    pub longest_screen_hold: u64,
+}
+
+pub fn session_still_source_watch() -> SessionStillSourceWatch {
+    SessionStillSourceWatch {
+        baseline: session_source_serve_baseline(),
+        capture_disturbed: session_capture_disturbed(),
+        longest_screen_hold: session_longest_screen_hold(),
+    }
+}
+
+/// B7: set when the session's capture stalled or was restarted: capture
+/// health named a screen-delivery or compositor-render stage, capture
+/// recovery left Idle, a D3D11 media session recovered, or its capture
+/// source failed. Sticky until the next session starts, because the final
+/// diagnostics hold only the current stage. A disturbed session stores no
+/// still-screen evidence, so its identical frames stay freezes.
+static SESSION_CAPTURE_DISTURBED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_session_capture_disturbed() {
+    SESSION_CAPTURE_DISTURBED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn session_capture_disturbed() -> bool {
+    SESSION_CAPTURE_DISTURBED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The capture-health stages that mean the screen picture stopped or slowed
+/// (B7). `camera-delivery` is left out: a camera in the scene already rules
+/// the still-screen evidence out.
+fn capture_stage_disturbs_screen(stage: &str) -> bool {
+    matches!(stage, "screen-delivery" | "compositor-render")
+}
+
+#[cfg(test)]
+mod b7_tests {
+    use super::{ScreenHoldStreak, capture_stage_disturbs_screen};
+    use crate::capture_health::CaptureStage;
+
+    #[test]
+    fn b7_a_hold_streak_counts_consecutive_held_ticks_per_session() {
+        let mut streak = ScreenHoldStreak::default();
+        assert_eq!(streak.advance(1, true), 1);
+        assert_eq!(streak.advance(1, true), 2);
+        assert_eq!(streak.advance(1, true), 3);
+        // A fresh frame ends the run.
+        assert_eq!(streak.advance(1, false), 0);
+        assert_eq!(streak.advance(1, true), 1);
+        assert_eq!(streak.advance(1, true), 2);
+        // A new session: a hold that began in the idle Preview restarts.
+        assert_eq!(streak.advance(2, true), 1);
+    }
+
+    #[test]
+    fn b7_screen_and_render_stalls_disturb_the_still_screen_evidence() {
+        assert!(capture_stage_disturbs_screen(
+            CaptureStage::ScreenDelivery.label()
+        ));
+        assert!(capture_stage_disturbs_screen(
+            CaptureStage::CompositorRender.label()
+        ));
+        assert!(!capture_stage_disturbs_screen(
+            CaptureStage::CameraDelivery.label()
+        ));
+    }
+}
+
+pub fn session_source_serve_baseline() -> SessionSourceServeBaseline {
+    *SESSION_SOURCE_SERVE_BASELINE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn apply_recording_frame_accounting(
     mut stats: DiagnosticStats,
     accounting: RecordingFrameAccountingSnapshot,
@@ -2209,6 +2374,9 @@ pub fn apply_capture_health(
     mut stats: DiagnosticStats,
     degraded_stage: Option<&'static str>,
 ) -> DiagnosticStats {
+    if degraded_stage.is_some_and(capture_stage_disturbs_screen) {
+        mark_session_capture_disturbed();
+    }
     stats.capture_pipeline_degraded_stage = degraded_stage.map(str::to_string);
     stats.updated_at = Utc::now().to_rfc3339();
     stats
@@ -2228,6 +2396,7 @@ pub fn apply_capture_recovery_status(
         stats.capture_recovery_last_error = None;
         stats.capture_recovery_last_duration_ms = None;
     } else {
+        mark_session_capture_disturbed();
         stats.capture_recovery_phase = Some(status.phase);
         stats.capture_recovery_source = status.source;
         stats.capture_recovery_attempts = (status.attempts > 0).then_some(status.attempts);
@@ -4381,6 +4550,7 @@ mod tests {
                 exclude_current_process_windows: true,
                 updated_at: "2026-06-08T00:00:00Z".to_string(),
                 message: Some("screen stream started".to_string()),
+                matched_protected_window_ids: None,
             },
         );
 
@@ -4498,6 +4668,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "2026-11-04T00:00:00Z".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         }
     }
 

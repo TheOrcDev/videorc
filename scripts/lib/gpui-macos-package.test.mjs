@@ -5,7 +5,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readlinkSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -20,7 +19,7 @@ import {
 } from './camera-extension-packaging.mjs'
 import { entitlementKeysFromPlistXml } from './camera-extension-identifiers.mjs'
 import { createBundleSymlinks, infoPlistValues } from './gpui-macos-bundle.mjs'
-import { symlinkSkipReason } from './test-symlink-support.mjs'
+import { readLinkPosix, symlinkSkipReason } from './test-symlink-support.mjs'
 import {
   GPUI_APP_ENTITLEMENTS_PATH,
   GPUI_INHERIT_ENTITLEMENTS_PATH,
@@ -229,7 +228,7 @@ describe('the GPUI macOS package', () => {
           gpuiLayoutProblems(fakeApp, {
             exists: existsSync,
             lstat: lstatSync,
-            readlink: readlinkSync
+            readlink: readLinkPosix
           }),
           []
         )
@@ -237,7 +236,7 @@ describe('the GPUI macOS package', () => {
         const releaseProblems = gpuiLayoutProblems(fakeApp, {
           exists: existsSync,
           lstat: lstatSync,
-          readlink: readlinkSync,
+          readlink: readLinkPosix,
           release: true
         })
         assert.equal(releaseProblems.length, RELEASE_REQUIRED_FILES.length)

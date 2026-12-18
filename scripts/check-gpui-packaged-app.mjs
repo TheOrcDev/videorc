@@ -33,7 +33,10 @@
 //                                  [--bridge-version X.Y.Z]
 //
 // On Linux the same command checks the Linux package (the AppImage or its
-// AppDir): `check-gpui-packaged-app-linux.mjs`, plan 260 S5.1c.
+// AppDir): `check-gpui-packaged-app-linux.mjs`, plan 260 S5.1c. On Windows, or
+// with --windows on any OS, it checks the GPUI Windows package folder (every
+// PE signed, the bundled FFmpeg present, the version):
+// `check-gpui-packaged-app-windows.mjs`, gaps B6.
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from 'node:fs'
@@ -368,7 +371,10 @@ function main() {
   }
 }
 
-if (process.platform === 'linux') {
+if (process.platform === 'win32' || process.argv.includes('--windows')) {
+  const { run } = await import('./check-gpui-packaged-app-windows.mjs')
+  run(process.argv.slice(2))
+} else if (process.platform === 'linux') {
   await import('./check-gpui-packaged-app-linux.mjs')
 } else {
   try {

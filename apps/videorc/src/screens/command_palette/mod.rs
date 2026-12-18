@@ -95,6 +95,10 @@ pub enum Command {
     SidekickTab(usize),
     /// Plan 214 E2: Output → Videorc Camera's switch, to this state.
     VideorcCamera(bool),
+    /// Plan 263 R4: the ring light, to this state.
+    RingLight(bool),
+    /// Plan 263 R4: the Studio, with the ring light's popover open.
+    RingLightSettings,
     /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
     /// Camera row picks it (`background.choose`).
     CameraBackground(ChoiceId),
@@ -215,6 +219,48 @@ fn camera_background_commands(
     ));
     rows
 }
+
+/// Plan 263 R4: "Turn on ring light" or "Turn off ring light", and "Ring
+/// light settings".
+fn ring_light_rows(state: crate::ring_light::PaletteState) -> Vec<Row> {
+    use crate::ring_light::PaletteState;
+    const KEYWORDS: [&str; 6] = [
+        "light",
+        "lamp",
+        "face",
+        "edge light",
+        "glow",
+        "screen light",
+    ];
+    let on = state == PaletteState::On;
+    vec![
+        Row::new(
+            "ring-light",
+            "Session",
+            if on {
+                RING_LIGHT_TURN_OFF
+            } else {
+                RING_LIGHT_TURN_ON
+            },
+            Command::RingLight(!on),
+            state != PaletteState::Unavailable,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+        Row::new(
+            "ring-light-settings",
+            "Session",
+            crate::ring_light::ui::SETTINGS_LABEL,
+            Command::RingLightSettings,
+            true,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+    ]
+}
+
+const RING_LIGHT_TURN_ON: &str = "Turn on ring light";
+const RING_LIGHT_TURN_OFF: &str = "Turn off ring light";
 
 /// The two Background rows' ids (P089, P090).
 const CAMERA_BACKGROUND_ROW: &str = "camera-background";
@@ -354,6 +400,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::AvatarTab(_) => IconName::Smiley,
         Command::SidekickTab(_) => IconName::UserSound,
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
+        Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
         Command::StopAgents => IconName::Stop,
         // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
         Command::StreamManagerHidden(_) => IconName::EyeClosed,
@@ -765,6 +812,9 @@ impl CommandPalette {
                 .context("Camera"),
             );
         }
+        // Plan 263 R4: the ring light's two rows; the toggle is off while
+        // the platform can't draw it, its settings always open.
+        rows.extend(ring_light_rows(crate::ring_light::palette_state()));
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -986,9 +1036,9 @@ impl CommandPalette {
                 "Windows",
                 open_or_close(self.windows.preview, "Preview"),
                 Command::Preview,
-                // A Preview window exists on macOS and Linux (none on Windows
-                // yet).
-                cfg!(any(target_os = "macos", target_os = "linux")),
+                // Every platform has a Preview window: macOS's layer, Linux's
+                // child and Windows' GPUI image (`preview/windows.rs`, gap L1).
+                true,
             )
             .keywords(&["monitor", "stage", "window"])
             .shortcut(shortcut_accelerator("preview-window")),
@@ -1334,6 +1384,11 @@ impl CommandPalette {
                     runtime: self.runtime.clone(),
                 }
                 .run(action);
+            }
+            Command::RingLight(on) => crate::ring_light::set_on(on, cx),
+            Command::RingLightSettings => {
+                cx.emit(Command::Page(PageId::Studio));
+                crate::ring_light::request_settings(cx);
             }
             // P100: the open window's own switch, or the remembered one.
             Command::StreamManagerHidden(hidden) => {
@@ -1959,6 +2014,22 @@ mod tests {
             assert_check_row(nodes, label, "MenuItemRadio", label == theme);
         }
         assert_check_row(nodes, "Chat in Studio", "MenuItemCheckBox", chat);
+    }
+
+    /// Gap L1: the Preview row opens the Preview window on every platform
+    /// (Windows has one since plan 260 S2.3b), never a dead row.
+    #[gpui::test]
+    fn the_preview_row_is_enabled_on_every_platform(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        let row = window.update(|_, cx| {
+            palette
+                .read(cx)
+                .catalogue()
+                .into_iter()
+                .find(|row| row.id == "preview")
+                .map(|row| (row.enabled, row.command == Command::Preview))
+        });
+        assert_eq!(row, Some((true, true)));
     }
 
     /// W194: the check glyph on the theme in use and on Chat in Studio is

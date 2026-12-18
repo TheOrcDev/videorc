@@ -469,6 +469,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let protected = inner.exclusion.wanted.clone();
+            // As a scene switch: the backend takes this list (Neon
+            // re-review 2).
+            inner.exclusion.forget_sent();
             let request = inner.live_sources.begin_select(
                 kind,
                 device_id,

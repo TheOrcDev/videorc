@@ -134,6 +134,7 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            builtin: None,
             id: id.into(),
             name: id.into(),
             kind,

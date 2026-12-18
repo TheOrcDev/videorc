@@ -1240,11 +1240,11 @@ async fn takes_d3d11_path(
 }
 
 /// The first available DXGI monitor, when the D3D11 path is on: its adapter
-/// is the one a take on it composes and encodes on. Nothing is captured from
-/// it. `None` everywhere but Windows.
-/// #3117: the monitor a take would capture, and its size: the D3D11 rung
-/// captures it as a take does.
+/// is the one a take on it composes and encodes on, and the D3D11 rung
+/// captures it as a take does (#3117). Never built off Windows, where its
+/// fields go unread.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct D3d11BenchmarkScreen {
     id: String,
     size: (u32, u32),

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 import { sha256File, sha512File } from './lib/windows-alpha-release.mjs'
 import {
+  WINDOWS_BRIDGE_MARKER_RELATIVE_PATH,
   formatWindowsReleaseValidationReport,
   validateWindowsReleaseFacts
 } from './lib/windows-release-artifact-validation.mjs'
@@ -48,6 +49,9 @@ async function main() {
     appSignature: readAuthenticodeSignature(unpackedApp),
     captureSignature: readAuthenticodeSignature(join(captureBundle, 'bin', 'ffmpeg-capture.exe')),
     appUpdateYml: await readFile(join(unpackedResources, 'app-update.yml'), 'utf8'),
+    bridgeMarkerPresent: existsSync(
+      join(releaseDir, 'win-unpacked', ...WINDOWS_BRIDGE_MARKER_RELATIVE_PATH.split('/'))
+    ),
     expectedPublisher: process.env.VIDEORC_WINDOWS_PUBLISHER_NAME?.trim(),
     expectedSourceCommit: expectedSourceCommit(),
     feedYml: await readFile(join(releaseDir, 'latest.yml'), 'utf8'),

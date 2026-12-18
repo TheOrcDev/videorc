@@ -145,16 +145,14 @@ impl LibraryScreen {
         cx.subscribe_in(
             &rename_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
+            |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     if let Some(rename) = &mut this.ui.rename {
                         rename.draft = this.rename_input.read(cx).value().to_string();
                     }
                     cx.notify();
                 }
-                if matches!(event, InputEvent::PressEnter { .. }) && this.rename_dialog.is_open() {
-                    this.rename(window, cx);
-                }
+                // Enter is the field's Confirm, answered in the rename dialog.
             },
         )
         .detach();

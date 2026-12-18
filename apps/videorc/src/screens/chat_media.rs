@@ -48,7 +48,7 @@ impl Picture {
     /// (`Ready`) held by an evicted or dropped cache entry.
     pub fn release(self, cx: &mut gpui::App) {
         match self {
-            Self::Decoded { image, .. } => cx.drop_image(image, None),
+            Self::Decoded { image, .. } => release_render_image(image, cx),
             Self::Ready { image, .. } => release_image(image, cx),
             Self::Loading | Self::Failed => {}
         }
@@ -72,6 +72,23 @@ pub fn release_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
         }
         image.remove_asset(cx);
     });
+}
+
+/// Drops a `RenderImage` shown with `img(..)` (a video frame the app built
+/// itself, never in the asset cache) from every window's sprite atlas.
+/// Deferred, because `App::drop_image` only reaches the windows in the
+/// app's map, and the window being updated right now is leased out of it: a
+/// release from inside a window update (a click closing the player, a
+/// dialog's dismiss) skipped that very window and kept the frame in its
+/// atlas, about 6 MB per open on the Windows VM (#3160). The deferred drop
+/// runs once every window is back. Every app-built frame is released through
+/// this (the player, the Preview, the talk-show feeds, the Show stage's
+/// avatar, graphics and portrait fills, Quick settings' camera, decoded chat
+/// pictures), never through a direct `drop_image(_, None)`: the guard test
+/// below fails a new one.
+pub fn release_render_image(image: Arc<gpui::RenderImage>, cx: &mut gpui::App) {
+    // The one direct call: deferred, it runs with no window leased.
+    cx.defer(move |cx| cx.drop_image(image, None));
 }
 
 /// A small PNG `img(..)` can decode, for release tests.
@@ -505,6 +522,252 @@ mod tests {
         window.run_until_parked();
         assert!(!window.update(|window, _| window.has_image_atlas_entry(&render)));
         assert!(!window.update(|_, cx| image.is_asset_cached(cx)));
+    }
+
+    /// A view showing a frame the app built itself (the players' path).
+    struct ShownFrame(Option<Arc<gpui::RenderImage>>);
+
+    impl gpui::Render for ShownFrame {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div().children(
+                self.0
+                    .clone()
+                    .map(|frame| gpui::img(frame).size(gpui::px(8.0))),
+            )
+        }
+    }
+
+    fn frame(seed: u8) -> Arc<gpui::RenderImage> {
+        let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([seed, 0, 0, 255]));
+        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+    }
+
+    /// #3160: a frame released from inside its own window's update (where
+    /// the player's close runs) must still leave that window's atlas. The
+    /// direct `drop_image(_, None)` misses it; the deferred release does not.
+    #[gpui::test]
+    fn a_frame_released_inside_its_windows_update_leaves_the_atlas(cx: &mut gpui::TestAppContext) {
+        let first = frame(1);
+        let (view, window) = cx.add_window_view(|_, _| ShownFrame(Some(first.clone())));
+        window.run_until_parked();
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&first)));
+        view.update(window, |shown, cx| {
+            shown.0 = None;
+            cx.notify();
+        });
+        window.run_until_parked();
+        // The old way: inside the window's update, the window is leased.
+        window.update(|_, cx| cx.drop_image(first.clone(), None));
+        window.run_until_parked();
+        assert!(
+            window.update(|window, _| window.has_image_atlas_entry(&first)),
+            "drop_image(None) inside the update skipped the leased window"
+        );
+        window.update(|_, cx| release_render_image(first.clone(), cx));
+        window.run_until_parked();
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&first)));
+    }
+
+    /// Open, play, close, many times: each frame shown and then replaced or
+    /// released inside the window's update leaves nothing in the atlas.
+    #[gpui::test]
+    fn open_and_close_cycles_leave_no_frame_in_the_atlas(cx: &mut gpui::TestAppContext) {
+        let (view, window) = cx.add_window_view(|_, _| ShownFrame(None));
+        let mut shown = Vec::new();
+        for cycle in 0..12_u8 {
+            // Open and play: three frames, each replacing the last.
+            for step in 0..3_u8 {
+                let next = frame(cycle.wrapping_mul(3).wrapping_add(step).wrapping_add(10));
+                let before = view.update(window, |view, cx| {
+                    cx.notify();
+                    view.0.replace(next.clone())
+                });
+                window.run_until_parked();
+                assert!(window.update(|window, _| window.has_image_atlas_entry(&next)));
+                if let Some(before) = before {
+                    window.update(|_, cx| release_render_image(before, cx));
+                }
+                shown.push(next);
+            }
+            // Close: the last frame goes, from inside the window's update.
+            let last = view.update(window, |view, cx| {
+                cx.notify();
+                view.0.take()
+            });
+            window.update(|_, cx| release_render_image(last.unwrap(), cx));
+            window.run_until_parked();
+        }
+        let kept = window.update(|window, _| {
+            shown
+                .iter()
+                .filter(|frame| window.has_image_atlas_entry(frame))
+                .count()
+        });
+        assert_eq!(
+            kept, 0,
+            "frames left in the atlas after 12 open/close cycles"
+        );
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The functions allowed a direct call: the helper itself, the test that
+    /// shows the trap, and the guard's own tests (their strings hold calls).
+    const DIRECT_DROP_ALLOWED: &[(&str, &str)] = &[
+        ("screens/chat_media.rs", "fn release_render_image("),
+        (
+            "screens/chat_media.rs",
+            "fn a_frame_released_inside_its_windows_update_leaves_the_atlas(",
+        ),
+        (
+            "screens/chat_media.rs",
+            "fn no_frame_is_released_with_a_direct_drop_image_none(",
+        ),
+        (
+            "screens/chat_media.rs",
+            "fn the_guard_finds_a_direct_call_outside_the_allowed_functions(",
+        ),
+    ];
+
+    /// `text` without the function that starts at `signature` (through the
+    /// brace that closes its body). Unchanged when it isn't there. A
+    /// signature inside a string literal (the allow list's own) is skipped.
+    fn without_function(text: &str, signature: &str) -> String {
+        let Some(start) = text
+            .match_indices(signature)
+            .map(|(at, _)| at)
+            .find(|at| !text[..*at].ends_with('"'))
+        else {
+            return text.to_string();
+        };
+        let Some(open) = text[start..].find('{').map(|at| start + at) else {
+            return text.to_string();
+        };
+        let mut depth = 0_usize;
+        for (at, ch) in text[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return format!("{}{}", &text[..start], &text[open + at + 1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.to_string()
+    }
+
+    /// Where `text` (code, comments dropped, whitespace joined) calls
+    /// `drop_image` with `None` for the window.
+    fn direct_drop_calls(text: &str) -> usize {
+        let code: String = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Joined, so a call rustfmt wrapped over lines is still seen.
+        let flat: String = code.split_whitespace().collect();
+        let mut rest = flat.as_str();
+        let mut calls = 0;
+        while let Some(at) = rest.find("drop_image(") {
+            rest = &rest[at + "drop_image(".len()..];
+            let call = &rest[..rest.find(';').unwrap_or(rest.len()).min(160)];
+            // `None)` on one line, `None,)` once rustfmt wrapped the call.
+            if call.contains(",None)") || call.contains(",None,)") {
+                calls += 1;
+            }
+        }
+        calls
+    }
+
+    /// The guard (#3160 follow-up): no frame is released by calling
+    /// `drop_image` with no window, which skips the window being updated.
+    /// Release through `release_render_image`, or pass the window
+    /// (`Some(window)`) where one is at hand. Only the helper and the test
+    /// that shows the trap may call it ([`DIRECT_DROP_ALLOWED`]); the rest of
+    /// this file is scanned like any other. The app and the kit are scanned.
+    #[test]
+    fn no_frame_is_released_with_a_direct_drop_image_none() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let roots = [
+            manifest.join("src"),
+            manifest.join("../../crates/videorc-kit/src"),
+        ];
+        let mut files = Vec::new();
+        for root in &roots {
+            rust_files(root, &mut files);
+        }
+        assert!(files.len() > 100, "the scan found {} files", files.len());
+        let mut found = Vec::new();
+        let mut allowed_seen = 0;
+        for file in files {
+            let mut text = std::fs::read_to_string(&file).unwrap();
+            for (suffix, signature) in DIRECT_DROP_ALLOWED {
+                if file.ends_with(suffix) {
+                    let cut = without_function(&text, signature);
+                    if cut.len() < text.len() {
+                        allowed_seen += 1;
+                        text = cut;
+                    }
+                }
+            }
+            if direct_drop_calls(&text) > 0 {
+                found.push(file.display().to_string());
+            }
+        }
+        assert_eq!(
+            allowed_seen,
+            DIRECT_DROP_ALLOWED.len(),
+            "an allowed function was renamed: update DIRECT_DROP_ALLOWED"
+        );
+        assert!(
+            found.is_empty(),
+            "drop_image with no window (use release_render_image): {found:?}"
+        );
+    }
+
+    /// The guard's own reader: it sees a wrapped call, ignores comments, and
+    /// cuts only the allowed function out of a file.
+    #[test]
+    fn the_guard_finds_a_direct_call_outside_the_allowed_functions() {
+        let wrapped =
+            "fn a(cx: &mut App) {\n    cx.drop_image(\n        frame,\n        None,\n    );\n}";
+        assert_eq!(direct_drop_calls(wrapped), 1);
+        assert_eq!(
+            direct_drop_calls("fn a() { cx.drop_image(frame, None) }"),
+            1
+        );
+        assert_eq!(direct_drop_calls("// cx.drop_image(frame, None);"), 0);
+        assert_eq!(direct_drop_calls("cx.drop_image(frame, Some(window));"), 0);
+        let file = "fn release_render_image(i: I, cx: &mut App) {\n    cx.defer(move |cx| { cx.drop_image(i, None) });\n}\nfn other(cx: &mut App) {\n    cx.drop_image(j, None);\n}\n";
+        let cut = without_function(file, "fn release_render_image(");
+        assert!(!cut.contains("fn release_render_image("));
+        assert_eq!(
+            direct_drop_calls(&cut),
+            1,
+            "the call outside the helper still counts"
+        );
+        // The allow list's own string is not the function.
+        let listed = format!("const L: &str = \"fn release_render_image(\";\n{file}");
+        let cut = without_function(&listed, "fn release_render_image(");
+        assert!(cut.starts_with("const L"), "the listed string stays");
+        assert_eq!(direct_drop_calls(&cut), 1);
     }
 
     #[gpui::test]

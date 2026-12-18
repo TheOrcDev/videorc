@@ -3749,6 +3749,7 @@ where
         before_cohost_emit,
     )
     .await;
+    crate::cohost::forget_local_spam_under_lifecycle_fence(state, &lifecycle_delivery).await;
     let snapshot = current_status(state).await;
     state.emit_event("liveChat.snapshot", snapshot.clone());
     drop(lifecycle_delivery);

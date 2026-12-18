@@ -1,10 +1,21 @@
 import {
+  BRIDGE_MARKER_FILE_NAME,
+  WINDOWS_BRIDGE_FLOOR_VERSION,
+  windowsBridgeMarkerProblem
+} from './gpui-bridge-version.mjs'
+import {
   assertWindowsAlphaReleaseManifest,
   updateFeedArtifactNameFromYml,
   updateFeedFileMetadataFromYml,
   updateFeedSha512FromYml,
   updateFeedVersionFromYml
 } from './windows-alpha-release.mjs'
+
+/**
+ * Windows gaps B3: where a Windows bridge build carries the marker, relative
+ * to the packaged app folder (`win-unpacked`, and the install folder).
+ */
+export const WINDOWS_BRIDGE_MARKER_RELATIVE_PATH = `resources/${BRIDGE_MARKER_FILE_NAME}`
 
 export class WindowsReleaseValidationError extends Error {
   constructor(code, message) {
@@ -20,6 +31,8 @@ export function validateWindowsReleaseFacts({
   actualSizeBytes,
   appSignature,
   appUpdateYml,
+  bridgeFloorVersion = WINDOWS_BRIDGE_FLOOR_VERSION,
+  bridgeMarkerPresent,
   captureSignature,
   expectedPublisher,
   expectedSourceCommit,
@@ -121,6 +134,14 @@ export function validateWindowsReleaseFacts({
     hasExactWindowsAppUpdateConfig(appUpdateYml, expectedPublisher),
     'Packaged app-update.yml must use the branded updater route and exact pinned publisherName.'
   )
+  // Windows gaps B3: a bridge version carries the marker, every other version
+  // (all of them while no Windows floor is set) must not.
+  const bridgeMarker = windowsBridgeMarkerProblem({
+    version: manifest.bundleVersion,
+    markerPresent: bridgeMarkerPresent === true,
+    floorVersion: bridgeFloorVersion
+  })
+  requireCheck('bridge-marker', bridgeMarker === null, bridgeMarker ?? '')
   for (const [name, present] of Object.entries(files)) {
     requireCheck(
       `file-${name}`,

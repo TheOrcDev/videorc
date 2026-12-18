@@ -412,6 +412,7 @@ mod tests {
             }),
             window_title: Some("Design".into()),
             display_uuid: None,
+            builtin: None,
             id: id.into(),
             name: "Figma — Design".into(),
             kind: DeviceKind::Window,

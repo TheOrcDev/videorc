@@ -6,6 +6,8 @@ import type { StudioActionContext } from './context'
 import { REMOTE_INTENT_COPY } from './copy'
 import { RUN_THE_SHOW_COPY } from './run-the-show'
 import type { Device, SourceSelection } from '@/lib/backend'
+import { applySyncChange } from '@/lib/microphone-sync-change'
+import { defaultCaptureConfig } from '@/lib/capture'
 
 // Plan 209 PR B (S10, S11): the Run the show tools an agent gets beside a
 // deck's keys, each through the Studio's own handler, refusing in Videorc's
@@ -250,6 +252,88 @@ describe('set_audio, the rest (plan 209 S11)', () => {
       ok: false,
       message: RUN_THE_SHOW_COPY.setAudioEmpty
     })
+  })
+})
+
+describe('set_audio, Microphone sync (owner request 12-16)', () => {
+  // The Sync slider's own write (applySyncChange) behind a stateful fake, so
+  // a read after a set sees what the slider would show.
+  function syncContext(offsetMs = 0, userSet = false): StudioActionContext {
+    const state = { offsetMs, userSet }
+    const microphoneSync = {
+      get offsetMs() {
+        return state.offsetMs
+      },
+      get userSet() {
+        return state.userSet
+      },
+      set: vi.fn((next: number, reason: 'input' | 'reset') => {
+        const audio = applySyncChange(
+          {
+            ...defaultCaptureConfig.audio,
+            microphoneSyncOffsetMs: state.offsetMs,
+            microphoneSyncOffsetUserSet: state.userSet
+          },
+          next,
+          reason
+        )
+        state.offsetMs = audio.microphoneSyncOffsetMs
+        state.userSet = audio.microphoneSyncOffsetUserSet === true
+      })
+    }
+    return pickerContext({ microphoneSync })
+  }
+
+  it('sets a user-set trim, reads it back, and Reset clears the flag', async () => {
+    const context = syncContext()
+    expect(
+      await executeAgentIntent(call('set_audio', { microphone: { syncOffsetMs: 120 } }), context)
+    ).toEqual({
+      ok: true,
+      message:
+        'Microphone sync is +120 ms (was 0 ms). It applies from the next recording or stream.',
+      result: {
+        microphone: { syncOffsetMs: 120, syncOffsetUserSet: true, previousSyncOffsetMs: 0 }
+      }
+    })
+    expect(context.microphoneSync!.set).toHaveBeenCalledWith(120, 'input')
+    expect([context.microphoneSync!.offsetMs, context.microphoneSync!.userSet]).toEqual([120, true])
+
+    expect(
+      await executeAgentIntent(call('set_audio', { microphone: { syncOffsetMs: null } }), context)
+    ).toEqual({
+      ok: true,
+      message:
+        'Microphone sync is back to the default, 0 ms (was +120 ms). It applies from the next recording or stream.',
+      result: {
+        microphone: { syncOffsetMs: 0, syncOffsetUserSet: false, previousSyncOffsetMs: 120 }
+      }
+    })
+    expect(context.microphoneSync!.set).toHaveBeenLastCalledWith(0, 'reset')
+    expect([context.microphoneSync!.offsetMs, context.microphoneSync!.userSet]).toEqual([0, false])
+  })
+
+  it('refuses an offset outside the slider, or not whole, before anything changes', async () => {
+    for (const bad of [1001, -1001, 12.5, '120', true]) {
+      const context = syncContext(-80, true)
+      expect(
+        await executeAgentIntent(
+          call('set_audio', { microphone: { muted: true, syncOffsetMs: bad } }),
+          context
+        )
+      ).toEqual({ ok: false, message: RUN_THE_SHOW_COPY.syncOffsetRange })
+      expect(context.microphoneSync!.set).not.toHaveBeenCalled()
+      expect(context.setMicrophoneMuted).not.toHaveBeenCalled()
+    }
+    // The slider's own edges are fine.
+    const edges = syncContext()
+    for (const ok of [-1000, 1000]) {
+      const outcome = await executeAgentIntent(
+        call('set_audio', { microphone: { syncOffsetMs: ok } }),
+        edges
+      )
+      expect(outcome.ok).toBe(true)
+    }
   })
 })
 

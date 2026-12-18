@@ -45,6 +45,10 @@ pub mod names {
     /// called `agent.intent.listen`, and its cancel signal.
     pub const AGENT_INTENT: &str = "agent.intent";
     pub const AGENT_INTENT_CANCEL: &str = "agent.intent.cancel";
+    /// Plan 266 D2: an agent's call waits for the streamer's Allow, and the
+    /// cards that closed (answered, timed out, or cut by Stop or Remove).
+    pub const AGENT_CONFIRM: &str = "agent.confirm";
+    pub const AGENT_CONFIRM_CLOSED: &str = "agent.confirm.closed";
     /// Plan 209: agents enabled/connected state and activity stream.
     pub const AGENTS_STATUS: &str = "agents.status";
     pub const AGENTS_ACTIVITY: &str = "agents.activity";

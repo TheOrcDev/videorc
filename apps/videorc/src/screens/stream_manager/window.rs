@@ -34,7 +34,6 @@ use videorc_app_core::studio::transport::StatusTone as CoreStatusTone;
 use videorc_kit::badge::{Badge, BadgeVariant, plate_shadows};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::chrome::box_shadow;
-use videorc_kit::dialog::{Dialog, DialogHandle};
 use videorc_kit::status_dot::{StatusDot, StatusTone};
 use videorc_kit::{
     theme::{self, hsla, with_alpha},
@@ -55,17 +54,41 @@ use super::layout::{
 use super::panes::{PaneKey, Panes, composer_available, key_runs};
 use super::person_card::PersonCardHost;
 use super::rows::OnPerson;
+use videorc_app_core::stream_manager::activity::{
+    ActivityItem, activity_items, follows_this_stream, with_live_follows,
+};
 use videorc_app_core::stream_manager::cards::KeyFocus;
 
 use super::sidekick::SidekickPane;
 use super::stats::{StatsView, stats_bar};
-use super::status::{BannerRow, SoundRow, status_bar};
+use super::status::status_bar;
 use crate::app::hide::HideFromStream;
 use crate::app::menus::ToggleStreamManager;
 use crate::platform;
 use crate::screens::stream_manager::SharedStudio;
 
 actions!(stream_manager, [ShowSidekick, SearchChat, WriteInChat]);
+
+/// The dashboard with the named follows that arrived after each platform's
+/// last read already in its total (`withLiveFollows`), and the Activity rows
+/// read from it and the chat.
+fn board_and_activity(
+    board: &LiveDashboard,
+    studio: &SharedStudio,
+) -> (LiveDashboard, Vec<ActivityItem>) {
+    let chat = studio.live_chat_now();
+    let messages: Vec<_> = chat.messages.iter().cloned().collect();
+    let mut board = board.clone();
+    if let Some(audience) = board.audience.as_ref() {
+        board.audience = Some(with_live_follows(audience, &messages));
+    }
+    let items = activity_items(
+        &messages,
+        &board.destination_events,
+        board.audience.as_ref(),
+    );
+    (board, items)
+}
 
 pub const KEY_CONTEXT: &str = "StreamManager";
 /// `WINDOW_NAMES.streamManager`.
@@ -399,6 +422,13 @@ pub fn screen_swap(
             height: frame.height,
         };
         platform::current().set_remote_window_frame(window, target)?;
+        // AppKit's setFrame and Windows' SetWindowPos call GPUI's resize
+        // callback synchronously, and that callback drops the resize while
+        // this update holds the app. Without this, GPUI keeps the old screen's
+        // viewport size and scale and draws them into the new frame (a
+        // portrait layout stretched over a landscape screen). X11 reports
+        // later through ConfigureNotify; reading the bounds now is harmless.
+        window.bounds_changed(cx);
         platform::current().show_window(window, focus)?;
         if focus {
             window.activate_window();
@@ -501,7 +531,6 @@ pub struct StreamManager {
     banners: Option<Vec<BannerRow>>,
     /// `None` while loading; empty when Sounds has none.
     sounds: Option<Vec<SoundRow>>,
-    clear: DialogHandle,
     /// The invisibility smoke's marker: the window painted edge to edge in
     /// one colour the artifact gate looks for (`comments-window-set-smoke-marker`).
     smoke_marker: Option<gpui::Hsla>,
@@ -625,7 +654,11 @@ impl StreamManager {
         }
         note_hidden_from_viewers(hidden, hide_method, cx);
         let now = chrono::Utc::now().timestamp_millis();
-        let stats = StatsView::from_dashboard(&dashboard.borrow(), now);
+        let stats = {
+            let (board, items) = board_and_activity(&dashboard.borrow(), &studio);
+            let follows = follows_this_stream(&items, board.started_at.as_deref());
+            StatsView::from_dashboard(&board, &follows, now)
+        };
         let stats_layout = studio.read_ui_settings(families::stats_layout);
         cx.spawn(async move |this, cx| {
             loop {
@@ -639,22 +672,18 @@ impl StreamManager {
                 }
                 let board = dashboard.borrow().clone();
                 let now = chrono::Utc::now().timestamp_millis();
-                let next = StatsView::from_dashboard(&board, now);
                 let live = matches!(board.session, SessionState::Live);
                 let alive = this.update(cx, |sm, cx| {
+                    // One Activity read feeds both the tab's count and the
+                    // followers' "+N", so they always agree (item 7).
+                    let (board, items) = board_and_activity(&board, &sm.studio);
+                    let follows = follows_this_stream(&items, board.started_at.as_deref());
+                    let next = StatsView::from_dashboard(&board, &follows, now);
                     let changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
                     sm.facts.marker = !sm.facts.in_history;
-                    let chat_now = sm.studio.live_chat_now();
-                    let msgs: Vec<_> = chat_now.messages.iter().cloned().collect();
-                    let activity_total =
-                        videorc_app_core::stream_manager::activity::activity_items(
-                            &msgs,
-                            &board.destination_events,
-                            board.audience.as_ref(),
-                        )
-                        .len();
+                    let activity_total = items.len();
                     if activity_total != sm.activity_total {
                         sm.activity_total = activity_total;
                         if activity_total > sm.activity_seen_count {
@@ -773,7 +802,6 @@ impl StreamManager {
             screen_blocked: None,
             banners: None,
             sounds: None,
-            clear: DialogHandle::new(false),
             smoke_marker: None,
             focus,
             _bounds: bounds,
@@ -826,6 +854,11 @@ impl StreamManager {
                 let ids = ids.clone();
                 self.chat
                     .update(cx, |chat, cx| chat.set_question_messages(ids, cx));
+            }
+            SidekickEvent::FlagMarks(marks) => {
+                let marks = marks.clone();
+                self.chat
+                    .update(cx, |chat, cx| chat.set_flag_marks(marks, cx));
             }
             SidekickEvent::Toasts(toasts) => {
                 // Plain, never tinted; keyed, so a newer one replaces the
@@ -912,26 +945,6 @@ impl StreamManager {
         cx.notify();
     }
 
-    fn play_sound(&self, id: String) {
-        let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let _ = studio
-                .backend()
-                .sounds_request("sounds.play", json!({ "id": id }))
-                .await;
-        });
-    }
-
-    fn stop_all_sounds(&self) {
-        let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let _ = studio
-                .backend()
-                .sounds_request("sounds.stop", json!({}))
-                .await;
-        });
-    }
-
     fn refresh_banners(&mut self, cx: &mut Context<Self>) {
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
@@ -948,73 +961,6 @@ impl StreamManager {
             });
         })
         .detach();
-    }
-
-    fn set_banner_shown(&mut self, id: String, show: bool, cx: &mut Context<Self>) {
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = runtime
-                .spawn(async move {
-                    if show {
-                        studio.show_banner(&id).await
-                    } else {
-                        studio.hide_banner(&id).await
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |sm, cx| sm.refresh_banners(cx));
-        })
-        .detach();
-    }
-
-    fn hide_all_banners(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self
-            .banners
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .filter(|b| b.shown)
-                    .map(|b| b.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if ids.is_empty() {
-            return;
-        }
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = runtime
-                .spawn(async move {
-                    for id in ids {
-                        let _ = studio.hide_banner(&id).await;
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |sm, cx| sm.refresh_banners(cx));
-        })
-        .detach();
-    }
-
-    fn request_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear.open(window, cx);
-        cx.notify();
-    }
-
-    fn confirm_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear.close(window, cx);
-        self.chat.update(cx, |chat, cx| chat.clear_view(cx));
-        self.activity
-            .update(cx, |activity, cx| activity.clear_view(cx));
-        cx.notify();
-    }
-
-    fn mark_clip(&self, seconds: u32) {
-        let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let _ = studio.mark_clip(Some(seconds)).await;
-        });
     }
 
     fn apply_screen_privacy(&mut self, privacy: ScreenPrivacy, cx: &mut Context<Self>) {
@@ -1640,50 +1586,12 @@ impl Render for StreamManager {
         let hide_method = self.hide_method;
         let screen_hidden = self.screen_hidden;
         let screen_blocked = self.screen_blocked.clone();
-        let banners = self.banners.clone();
-        let sounds = self.sounds.clone();
         let this = cx.entity().downgrade();
         let pin = this.clone();
         let hide = this.clone();
-        let clear = this.clone();
-        let clip = this.clone();
         let screen = this.clone();
-        let corner_pick = this.clone();
+        let corner_pick = this;
         let anchor = self.chat.read(cx).anchor();
-        let banner = this.clone();
-        let banner_all = this.clone();
-        let sound = this.clone();
-        let sound_stop = this.clone();
-        let clear_dialog = Dialog::new("stream-manager-clear", &self.clear, "Clear the view?")
-            .description(
-                "Chat and Activity in this window are emptied and the messages per minute start over. The Library keeps the history.",
-            )
-            .close_button(false)
-            .footer(
-                Button::new("clear-cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .label("Cancel")
-                    .on_click({
-                        let this = this.clone();
-                        move |_, window, app| {
-                            let _ = this.update(app, |sm, cx| {
-                                sm.clear.close(window, cx);
-                                cx.notify();
-                            });
-                        }
-                    }),
-            )
-            .footer(
-                Button::new("clear-confirm")
-                    .variant(ButtonVariant::Destructive)
-                    .label("Clear view")
-                    .on_click({
-                        let this = this;
-                        move |_, window, app| {
-                            let _ = this.update(app, |sm, cx| sm.confirm_clear(window, cx));
-                        }
-                    }),
-            );
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
@@ -1697,11 +1605,6 @@ impl Render for StreamManager {
                     .flex_col()
                     .track_focus(&self.focus)
                     .key_context(KEY_CONTEXT)
-                    .on_action(cx.listener(
-                        |this, _: &crate::screens::notifications::ToggleNotifications, _, cx| {
-                            this.notices.update(cx, |centre, cx| centre.toggle(cx))
-                        },
-                    ))
                     .on_action(cx.listener(|this, _: &ShowSidekick, window, cx| {
                         this.run(PaneKey::ShowSidekick, window, cx)
                     }))
@@ -1791,7 +1694,6 @@ impl Render for StreamManager {
                     )
                     .child(status_bar(
                         t,
-                        self.notices.clone(),
                         &self.studio.live_chat_now().providers,
                         pinned,
                         hidden,
@@ -1799,19 +1701,11 @@ impl Render for StreamManager {
                         screen_hidden,
                         screen_blocked,
                         width,
-                        // `clipAvailable` (`stream-manager.tsx`): never in history.
-                        !self.facts.in_history && self.studio.clip_available_now(),
                         move |next, _, window, app| {
                             let _ = pin.update(app, |this, cx| this.set_pinned(next, window, cx));
                         },
                         move |next, _, window, app| {
                             let _ = hide.update(app, |this, cx| this.set_hidden(next, window, cx));
-                        },
-                        move |window, app| {
-                            let _ = clear.update(app, |this, cx| this.request_clear(window, cx));
-                        },
-                        move |seconds, _window, app| {
-                            let _ = clip.update(app, |this, _| this.mark_clip(seconds));
                         },
                         move |hide, _window, app| {
                             let _ = screen.update(app, |this, cx| this.set_screen_hidden(hide, cx));
@@ -1820,21 +1714,6 @@ impl Render for StreamManager {
                         move |corner, _window, app| {
                             let _ =
                                 corner_pick.update(app, |this, cx| this.pick_anchor(corner, cx));
-                        },
-                        banners,
-                        move |id, show, _window, app| {
-                            let _ =
-                                banner.update(app, |this, cx| this.set_banner_shown(id, show, cx));
-                        },
-                        move |_window, app| {
-                            let _ = banner_all.update(app, |this, cx| this.hide_all_banners(cx));
-                        },
-                        sounds,
-                        move |id, _window, app| {
-                            let _ = sound.update(app, |this, _| this.play_sound(id));
-                        },
-                        move |_window, app| {
-                            let _ = sound_stop.update(app, |this, _| this.stop_all_sounds());
                         },
                         self.stats_layout.clone(),
                         {
@@ -1845,7 +1724,6 @@ impl Render for StreamManager {
                             }
                         },
                     ))
-                    .child(clear_dialog)
                     .child(self.person_card.clone())
                     .child(self.notices.read(cx).toasts())
                     .when_some(marker, |root, color| {
@@ -1854,6 +1732,21 @@ impl Render for StreamManager {
             ),
         )
     }
+}
+
+/// One banner the composer's `/banner` knows (id, name, shown).
+#[derive(Clone, Debug)]
+pub struct BannerRow {
+    pub id: String,
+    pub name: String,
+    pub shown: bool,
+}
+
+/// One sound the composer's `/sound` knows (id, name).
+#[derive(Clone, Debug)]
+pub struct SoundRow {
+    pub id: String,
+    pub name: String,
 }
 
 fn sound_rows(board: &SoundboardState) -> Vec<SoundRow> {

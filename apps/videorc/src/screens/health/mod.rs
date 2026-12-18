@@ -307,6 +307,10 @@ impl HealthScreen {
         if active {
             self.read_cloud_room();
             self.permissions.recheck();
+            // B11: a recorder that read as missing is asked again here.
+            let studio = self.studio.clone();
+            self.runtime
+                .spawn(async move { studio.recheck_ffmpeg_if_unavailable().await });
             self.refresh(cx);
             self.rebuild(cx);
             self.start_compositor_poll(cx);
@@ -653,7 +657,8 @@ fn page_view(
         capture_sources: Fields::of(snapshot.settings.capture_doc.get("sources")),
         native_preview_surface_enabled: cfg!(target_os = "macos"),
         platform: h::current_platform(),
-        development: true,
+        // B11: a packaged build never shows the development hint.
+        development: cfg!(debug_assertions),
         pipeline: snapshot.session.status.pipeline.as_ref(),
         device_warnings: &snapshot.sources.devices.warnings,
         recording_log: log,

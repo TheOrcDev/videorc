@@ -50,6 +50,8 @@ use videorc_preview::lifecycle::WindowMode;
 #[cfg(not(target_os = "linux"))]
 use videorc_protocol::PreviewSurfaceSource;
 
+use crate::screens::chat_media::release_render_image;
+
 use super::frame::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, PreviewFrame};
 use super::{Preview, words_card};
 #[cfg(not(target_os = "linux"))]
@@ -104,17 +106,17 @@ pub(super) struct Native {
 /// takes the mailbox's frame, so a frame handed over after the take wakes
 /// it again.
 #[derive(Debug, Default)]
-pub(super) struct WakeGate {
+pub(crate) struct WakeGate {
     pending: AtomicBool,
 }
 
 impl WakeGate {
     /// True when this arm should send the wake.
-    fn arm(&self) -> bool {
+    pub(crate) fn arm(&self) -> bool {
         !self.pending.swap(true, Ordering::AcqRel)
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.pending.store(false, Ordering::Release);
     }
 }
@@ -129,8 +131,9 @@ fn image_visible(closed: bool, floating: bool, docked_shown: bool) -> bool {
 
 /// The newest frame as a GPUI image. The mailbox's bytes are tight BGRA,
 /// which is what `RenderImage` holds (`talk_show_host.rs` builds its frames
-/// the same way); `RgbaImage` is only the container.
-fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
+/// the same way); `RgbaImage` is only the container. The Library's player
+/// paints its frames the same way on Windows (gap B5).
+pub(crate) fn render_image(frame: ImageFrame) -> Option<Arc<RenderImage>> {
     image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
         .map(|pixels| Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
@@ -144,6 +147,7 @@ fn failed(logger: Logger, studio: Arc<AppStudio>) -> Preview {
         logger,
         native: None,
         frame: None,
+        output: (1920, 1080),
         closed: false,
         closed_from: WindowMode::Docked,
         studio: Some(studio),
@@ -204,13 +208,26 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
     let wakes = attach_image(&mut element, &logger);
     let phase = element.status().phase;
     let mut snapshots = studio.watch();
+    let output = super::output_size(&snapshots.borrow());
     cx.new(|cx: &mut Context<Preview>| {
         // A performance check holds the picture: the watchdog stands down.
+        // The floating window follows the output's aspect
+        // (`setPreviewWindowAspectRatio`): a vertical preset makes it
+        // portrait (gap L3).
         cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
             while snapshots.changed().await.is_ok() {
-                let held = super::check_holds_preview(&snapshots.borrow_and_update());
+                let (held, next) = {
+                    let snapshot = snapshots.borrow_and_update();
+                    (
+                        super::check_holds_preview(&snapshot),
+                        super::output_size(&snapshot),
+                    )
+                };
                 if this
-                    .update(cx, |preview, _| preview.set_check_hold(held))
+                    .update(cx, |preview, cx| {
+                        preview.set_check_hold(held);
+                        preview.set_output_windows(next, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -225,6 +242,7 @@ pub(super) fn new(setup: PreviewSetup, cx: &mut App) -> Entity<Preview> {
             logger,
             native: Some(cpu_half(element, wakes, requests_rx, cx)),
             frame: None,
+            output,
             closed: false,
             closed_from: WindowMode::Docked,
             studio: Some(studio),
@@ -273,7 +291,7 @@ pub(super) fn cpu_half(
         gate,
         rx: mut wake_rx,
     } = wakes;
-    let image = cx.new(|_| PreviewImage::default());
+    let image = cx.new(|cx| PreviewImage::new(0.0, cx));
     // The watchdog's requests for the UI thread (including status phase
     // changes, avoiding a 750 ms wake on steady-state frame-counter ticks).
     cx.spawn(async move |this: WeakEntity<Preview>, cx: &mut AsyncApp| {
@@ -480,6 +498,8 @@ impl Preview {
                 // `applyPreviewWindowAspect` on open, as Linux's child window.
                 #[cfg(target_os = "linux")]
                 self.conform_floating_linux(cx);
+                #[cfg(not(target_os = "linux"))]
+                self.conform_floating_windows(cx);
             }
             Err(error) => self.logger.log(
                 Level::Error,
@@ -487,6 +507,104 @@ impl Preview {
             ),
         }
         cx.notify();
+    }
+
+    /// The output's size changed (a vertical preset, a new profile): the
+    /// floating window takes its aspect, as Electron's
+    /// `preview-window:set-aspect-ratio` does.
+    #[cfg(not(target_os = "linux"))]
+    fn set_output_windows(&mut self, output: (u32, u32), cx: &mut Context<Self>) {
+        if self.output == output {
+            return;
+        }
+        self.output = output;
+        self.conform_floating_windows(cx);
+    }
+
+    /// `applyPreviewWindowAspect` on Windows (gap L3): the floating window's
+    /// content takes the output's aspect now (`conformPreviewWindowToAspect`:
+    /// the width kept and the height derived, or the display's height taken
+    /// and the width derived), and its drag-resizes keep it
+    /// (`setAspectRatio`, `WM_SIZING`). The image fills the whole content
+    /// under Windows' own title bar, so no bar counts in the aspect.
+    #[cfg(not(target_os = "linux"))]
+    fn conform_floating_windows(&self, cx: &mut Context<Self>) {
+        use videorc_app_core::desktop::window_frames::{
+            aspect_min_content, conform_content_to_aspect, fit_min_content_to_room,
+            preview_min_content_size,
+        };
+        let Some(handle) = self.cpu_native().and_then(|native| native.floating) else {
+            return;
+        };
+        let (width, height) = self.output;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let ratio = f64::from(width) / f64::from(height);
+        // Electron's least size, kept above the window's own
+        // (`window_min_size`), so the lock never fights it.
+        let electron = preview_min_content_size(ratio, 0.0);
+        let min = aspect_min_content(
+            ratio,
+            (
+                electron.0.max(f64::from(MIN_WIDTH)),
+                electron.1.max(f64::from(MIN_HEIGHT)),
+            ),
+        );
+        let platform = crate::platform::current();
+        let planned = handle.update(cx, |_, window, _| {
+            // The most content height the monitor leaves: its work area less
+            // this window's real frame (GPUI's bounds are the client area).
+            let room = platform.content_room(window);
+            // A minimum taller than the room (9:16 on a small screen at
+            // 125 %) would push the window off it: it fits the room instead.
+            let min = fit_min_content_to_room(min, ratio, *room.as_ref().unwrap_or(&0.0));
+            let locked =
+                platform.lock_content_aspect(window, (f64::from(width), f64::from(height)), min);
+            let viewport = window.viewport_size();
+            let content = (
+                f64::from(f32::from(viewport.width)),
+                f64::from(f32::from(viewport.height)),
+            );
+            let resize = room.and_then(|room| {
+                conform_content_to_aspect(content, ratio, 0.0, room)
+                    .map(|size| platform.content_resize(window, size).map(|run| (size, run)))
+                    .transpose()
+            });
+            (locked, content, resize)
+        });
+        let Ok((locked, content, resize)) = planned else {
+            return;
+        };
+        if let Err(error) = locked {
+            self.logger.log(
+                Level::Warn,
+                &format!("[preview] the Preview window's aspect lock didn't apply: {error}"),
+            );
+        }
+        match resize {
+            Ok(Some((size, run))) => {
+                self.logger.log(
+                    Level::Info,
+                    &format!(
+                        "[preview] the Preview window takes the output's {width}x{height}: \
+                         {:.0}x{:.0} -> {:.0}x{:.0}",
+                        content.0, content.1, size.0, size.1
+                    ),
+                );
+                // Outside this update: Windows tells GPUI the new size at
+                // once, which GPUI can't take while it is borrowed. The
+                // window moves back inside its work area if it would run off.
+                cx.foreground_executor()
+                    .spawn(async move { run() })
+                    .detach();
+            }
+            Ok(None) => {}
+            Err(error) => self.logger.log(
+                Level::Warn,
+                &format!("[preview] the Preview window can't take the output's aspect: {error}"),
+            ),
+        }
     }
 
     /// Docks the preview back and closes its window (the Studio's button).
@@ -607,19 +725,48 @@ impl Preview {
 
 /// The newest frame as a GPUI image: the one thing that redraws per video
 /// frame. Drawn over the slot's words, on the video ground, so the words
-/// show only while no frame does (as Linux's child above them).
-#[derive(Default)]
-pub(super) struct PreviewImage {
+/// show only while no frame does (as Linux's child above them). The
+/// Library's player draws its recording with it on Windows (gap B5).
+///
+/// Every frame it lets go leaves GPUI's sprite atlas through
+/// [`release_render_image`] (deferred, so the window being updated is not
+/// skipped), and the entity's release lets its last frame go the same way:
+/// a closed or dropped player keeps no frame (#3160's VM soak: about 6 MB
+/// per open before).
+pub(crate) struct PreviewImage {
     image: Option<Arc<RenderImage>>,
+    /// The slot's corner radius (the player's slot is rounded; the
+    /// Preview's square), so the ground never squares a rounded slot.
+    radius: f32,
 }
 
 impl PreviewImage {
+    /// An image layer for a slot with corners of `radius` (0: square).
+    pub(crate) fn new(radius: f32, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some(image) = this.image.take() {
+                release_render_image(image, cx);
+            }
+        })
+        .detach();
+        Self {
+            image: None,
+            radius,
+        }
+    }
+
     /// Swaps the image in; the one it replaces leaves every window's atlas.
-    fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         if let Some(before) = std::mem::replace(&mut self.image, next) {
-            cx.drop_image(before, None);
+            release_render_image(before, cx);
         }
         cx.notify();
+    }
+
+    /// Whether a frame is held (drawn while the host shows the slot).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) fn holds_image(&self) -> bool {
+        self.image.is_some()
     }
 }
 
@@ -627,11 +774,15 @@ impl Render for PreviewImage {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let layer = div().absolute().top_0().left_0().size_full();
         match &self.image {
-            Some(image) => layer.bg(hsla(DARK.video_ground)).child(
-                img(image.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
+            Some(image) => layer
+                .rounded(px(self.radius))
+                .bg(hsla(DARK.video_ground))
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .rounded(px(self.radius))
+                        .object_fit(ObjectFit::Contain),
+                ),
             None => layer,
         }
     }
@@ -810,6 +961,82 @@ mod tests {
         // The UI clears before it takes: the next frame wakes it again.
         gate.clear();
         assert!(gate.arm());
+    }
+
+    /// A window holding the image layer, as the player's slot does.
+    struct Host(Option<Entity<PreviewImage>>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size(px(64.0)).children(self.0.clone())
+        }
+    }
+
+    fn frame(seed: u8) -> Arc<RenderImage> {
+        render_image(ImageFrame {
+            frame_id: u64::from(seed),
+            width: 4,
+            height: 2,
+            pixels: vec![seed; 4 * 2 * 4],
+        })
+        .unwrap()
+    }
+
+    /// #3160's VM soak: each open of the player kept its last frame (about
+    /// 6 MB). Frames swapped, cleared and held at the layer's drop, all from
+    /// inside the window's update as the player's close runs, leave the
+    /// atlas.
+    #[gpui::test]
+    fn a_closed_or_dropped_image_layer_keeps_no_frame_in_the_atlas(cx: &mut gpui::TestAppContext) {
+        let (host, window) =
+            cx.add_window_view(|_, cx| Host(Some(cx.new(|cx| PreviewImage::new(4.0, cx)))));
+        let layer = window.update(|_, cx| host.read(cx).0.clone().unwrap());
+        let show = |frame: Option<Arc<RenderImage>>, window: &mut gpui::VisualTestContext| {
+            window.update(|_, cx| layer.update(cx, |layer, cx| layer.show(frame, cx)));
+            window.run_until_parked();
+        };
+        let mut shown = Vec::new();
+        for cycle in 0..5_u8 {
+            for step in 0..3_u8 {
+                let next = frame(cycle * 3 + step + 1);
+                show(Some(next.clone()), window);
+                assert!(window.update(|window, _| window.has_image_atlas_entry(&next)));
+                shown.push(next);
+            }
+            // Close: the held frame goes.
+            show(None, window);
+        }
+        let kept = |window: &mut gpui::VisualTestContext, frames: &[Arc<RenderImage>]| {
+            window.update(|window, _| {
+                frames
+                    .iter()
+                    .filter(|frame| window.has_image_atlas_entry(frame))
+                    .count()
+            })
+        };
+        assert_eq!(
+            kept(window, &shown),
+            0,
+            "frames kept after 5 open/close cycles"
+        );
+        // Dropped while it still holds a frame (a player released open).
+        // The last handle goes inside an update, as the player's does: GPUI
+        // releases a dropped entity (and runs its `on_release`) when that
+        // update's effects flush, never on a bare drop outside one.
+        let last = frame(200);
+        show(Some(last.clone()), window);
+        assert_eq!(kept(window, std::slice::from_ref(&last)), 1);
+        host.update(window, |host, cx| {
+            host.0 = None;
+            drop(layer);
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert_eq!(
+            kept(window, std::slice::from_ref(&last)),
+            0,
+            "the dropped layer's frame"
+        );
     }
 
     #[test]

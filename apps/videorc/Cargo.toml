@@ -43,7 +43,7 @@ videorc-app-core = { workspace = true }
 # The Session section's clock for the core's on-air facts.
 chrono = "0.4"
 # New scene ids (the Scene page's Duplicate, plan 260 Phase 3).
-uuid = { version = "1.19", features = ["v4"] }
+uuid = { version = "1.19", features = ["v4", "v5"] }
 # The core's own runtime (two workers), beside GPUI's executor.
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros"] }
 # The preview element (plan 260 S2.3a, L1): the presenter, the lease feed,
@@ -88,7 +88,12 @@ futures-util = "0.3"
 # Follow the app in front on X11 (`_NET_ACTIVE_WINDOW`); same crate the
 # preview's X11 child already uses. `screensaver`: the watchdog's
 # still-there idle time on X11 (`platform/idle.rs`).
-x11rb = { version = "0.13", features = ["screensaver"] }
+# `shape`, `randr`: the ring light's click-through and monitors on X11 (plan
+# 263 R6).
+x11rb = { version = "0.13", features = ["randr", "screensaver", "shape"] }
+# The ring light's Wayland probe: layer shell present, output names (plan
+# 263 R6). The version the preview's crate already uses.
+wayland-client = "0.31"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The smoke driver asks its own window's view for its accessibility children,
@@ -98,8 +103,14 @@ x11rb = { version = "0.13", features = ["screensaver"] }
 # QuartzCore bindings and AppKit's quartz-core feature.
 objc2 = { version = "0.6.4" }
 objc2-foundation = "0.3.2"
-objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
-objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal"] }
+# Ring light (plan 263 R2): the native panel's clear background (`NSColor`)
+# and the typed screen-parameters notification (`NSApplication`).
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSApplication", "NSColor", "NSView", "NSWindow", "NSResponder", "NSPanel", "NSGraphics", "objc2-quartz-core"] }
+# Ring light: its bands are `CAGradientLayer`s.
+objc2-quartz-core = { version = "0.3.2", features = ["CAGradientLayer", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation", "objc2-metal"] }
+# Ring light: the gradient colours are `CGColor`s, bridged to the layer's
+# `NSArray` through `CFType`; its EDR colour space is named by a `CFString`.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFCGTypes", "CFString"] }
 # First-run setup's moving backdrop (`screens/first_run/backdrop.rs`): the
 # backend's Liquid Chrome pass drawn into a layer of the app's own, as the
 # preview's presenter draws (the same bindings `videorc-preview` builds).
@@ -109,7 +120,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 # (a block2 completion handler), CoreGraphics' screen capture access.
 block2 = "0.6.1"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor", "CGColorSpace", "CGDirectDisplay", "CGWindow", "objc2"] }
 # Videorc Camera's system extension request (S2.6a part 4), answered on
 # GCD's main queue.
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
@@ -128,6 +139,8 @@ objc2-system-extensions = { version = "0.3.2", default-features = false, feature
 # listener's window class (`platform::windows::contrast`, #2990).
 # `Win32_UI_HiDpi`: the window frame's size at 96 DPI
 # (`platform::windows::window_frame_insets`, W199).
+# `Win32_System_Shutdown`: the sign-out screen's reason while on air
+# (`ShutdownBlockReasonCreate`, `platform::windows::window_hooks`, gap M8).
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
@@ -137,6 +150,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_Xps",
   "Win32_System_LibraryLoader",
   "Win32_System_Power",
+  "Win32_System_Shutdown",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
@@ -150,6 +164,10 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.62", features = [
   "Devices_Enumeration",
   "Foundation",
+  # The text menu's spelling (`ISpellChecker`, `platform::windows::spelling`, #3076),
+  # in the user's Preferred languages (`GlobalizationPreferences`).
+  "System_UserProfile",
+  "Win32_Globalization",
   # The Library's Recycle Bin (`IFileOperation`, `screens/library/files.rs`).
   "Win32_System_Com",
   "Win32_UI_Shell",
@@ -157,3 +175,6 @@ windows = { version = "0.62", features = [
 ] }
 # `#[implement]` for the Recycle Bin's progress sink names this crate.
 windows-core = "0.62.2"
+# The toast identity's key (`platform::windows::ensure_toast_identity`), with
+# the same crate and version GPUI writes it with.
+windows-registry = "0.6.1"

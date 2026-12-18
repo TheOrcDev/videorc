@@ -1910,7 +1910,25 @@ const agentSummarySchema = objectSchema(
     createdAt: timestamp,
     lastUsedAt: optionalSchema(timestamp),
     lastAction: optionalSchema(agentLastActionSchema),
-    connected: booleanSchema
+    connected: booleanSchema,
+    // Plan 266: the agent's tool sets, Ask-first switch and plan-209 grant.
+    toolSets: optionalSchema(
+      arraySchema(
+        enumSchema([
+          'look',
+          'run-the-show',
+          'arrange',
+          'chat-and-sidekick',
+          'go-live',
+          'library',
+          'setup',
+          'cloud-room'
+        ]),
+        { maxLength: 8 }
+      )
+    ),
+    askFirst: optionalSchema(booleanSchema),
+    plan209Only: optionalSchema(booleanSchema)
   },
   { allowUnknown: false }
 ) as RuntimeSchema<AgentSummary>
@@ -2616,12 +2634,16 @@ const previewLiveStatusSchema = objectSchema(
       'electron-proof-surface',
       'latest-jpeg-polling',
       'mjpeg-stream',
+      'cpu-shared-memory',
       'unavailable'
     ]),
     backing: enumSchema([
       'cametal-layer',
       'directcomposition-swapchain',
       'electron-browser-window',
+      'gpui-image',
+      'wl-shm-subsurface',
+      'x11-shm-child-window',
       'none'
     ]),
     targetFps: optionalSchema(numberSchema({ min: 0, max: 1000 })),
@@ -2772,12 +2794,16 @@ const previewSurfaceStatusFieldsSchema = objectSchema(
       'electron-proof-surface',
       'latest-jpeg-polling',
       'mjpeg-stream',
+      'cpu-shared-memory',
       'unavailable'
     ]),
     backing: enumSchema([
       'cametal-layer',
       'directcomposition-swapchain',
       'electron-browser-window',
+      'gpui-image',
+      'wl-shm-subsurface',
+      'x11-shm-child-window',
       'none'
     ]),
     targetFps: numberSchema({ min: 0, max: 1000 }),
@@ -2993,6 +3019,13 @@ const windowsD3d11MediaStageTimingsSchema = objectSchema(
     encoderMaxInFlight: nonNegativeInteger,
     encoderDroppedInputs: nonNegativeInteger,
     previewPresent: windowsD3d11StageTimingSchema,
+    // #3113: absent from a backend built before the read-back was timed.
+    previewReadback: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackSubmit: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackMap: optionalSchema(windowsD3d11StageTimingSchema),
+    previewReadbackFrames: optionalSchema(nonNegativeInteger),
+    previewReadbackStillDrawing: optionalSchema(nonNegativeInteger),
+    previewReadbackStagingFull: optionalSchema(nonNegativeInteger),
     setupLoops: nonNegativeInteger,
     slowestLoop: objectSchema(
       {
@@ -3069,6 +3102,7 @@ const windowsD3d11MediaDiagnosticsSchema = objectSchema(
     protectedContentMaskedFrames: nonNegativeInteger,
     textureImportFrames: nonNegativeInteger,
     cameraUploadFrames: nonNegativeInteger,
+    repeatedCaptureFrames: optionalSchema(nonNegativeInteger),
     cursorShapeUploads: nonNegativeInteger,
     cursorCompositedFrames: nonNegativeInteger,
     compositorCpuFallbackFrames: nonNegativeInteger,

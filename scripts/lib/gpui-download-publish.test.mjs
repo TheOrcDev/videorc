@@ -105,21 +105,27 @@ test('a record fixture the release record code accepts', () => {
   assert.deepEqual(gpuiRecordProblems(record()), [])
 })
 
-test('release ids: macOS publishes a -beta.N, Linux an -alpha.N', () => {
+test('release ids: macOS publishes a -beta.N, Linux an -alpha.N or (from 0.39.2) a -beta.N', () => {
   assert.deepEqual(parseGpuiReleaseId('macos', RELEASE_ID), { version: '0.39.1', number: 1 })
   assert.deepEqual(parseGpuiReleaseId('linux', LINUX_ID), { version: '0.39.1', number: 1 })
+  assert.deepEqual(parseGpuiReleaseId('linux', '0.39.2-beta.1'), { version: '0.39.2', number: 1 })
   for (const [platform, id] of [
     ['macos', LINUX_ID],
     ['macos', '0.39.1'],
     ['macos', '0.39.1-beta.0'],
-    ['linux', RELEASE_ID],
+    ['linux', '0.39.1'],
+    ['linux', '0.39.2-beta.0'],
+    ['linux', '0.39.2-rc.1'],
     ['linux', '../0.39.1-alpha.1']
   ]) {
     assert.throws(() => parseGpuiReleaseId(platform, id), /is not a GPUI/, `${platform} ${id}`)
   }
+  // Gaps B1: Windows is a GPUI platform too, as a Beta only (never Electron's
+  // -alpha.1; gpui-windows-release.test.mjs has the rest).
+  assert.throws(() => parseGpuiReleaseId('windows', '0.39.2-alpha.1'), /X\.Y\.Z-beta\.N/)
   assert.throws(
-    () => parseGpuiReleaseId('windows', '0.39.2-alpha.1'),
-    /--platform is macos or linux/
+    () => parseGpuiReleaseId('ios', '0.39.2-beta.1'),
+    /--platform is macos, linux or windows/
   )
 })
 
@@ -243,7 +249,8 @@ test("unknown keys are refused: Electron's manifest, every feed, other folders",
     [`releases/macos/${RELEASE_ID}/other.dmg`, /is not one of/],
     [`releases/macos/${RELEASE_ID}/sub/release.json`, /is not one of/],
     ['releases/macos/gpui/latest/extra.json', /is not one of/],
-    ['releases/windows/latest/release.json', /is not one of/],
+    ['releases/windows/latest/release.json', /Electron's download manifest/],
+    ['releases/windows/gpui/latest/release.json', /is not one of/],
     ['changelog/changelog.md', /is not one of/]
   ]
   for (const [objectKey, why] of refused) {
@@ -278,6 +285,68 @@ test('the changelog merge keeps every published entry and adds only this release
   assert.equal(changelog.publishedVersions, 3)
   // The Linux entry at the same version waits for the Linux publication.
   assert.deepEqual(changelog.withheld, [{ version: LINUX_ID, platforms: ['linux'] }])
+})
+
+test('one entry for two platforms: each publish lists only the platforms that are out (0.39.2)', () => {
+  const SHARED = '0.39.2-beta.1'
+  const both = entry(SHARED, ['macos', 'linux'])
+  // macOS first: the entry goes out listing macOS only, so Linux's notice stays quiet.
+  const mac = prepareGpuiChangelog({
+    entries: [both, OLD_MAC],
+    generatedAt: GENERATED_AT,
+    platform: 'macos',
+    releaseId: SHARED,
+    remotes: [{ name: 'neon', document: published([OLD_MAC]) }]
+  })
+  const macEntry = mac.document.entries.find((item) => item.version === SHARED)
+  assert.deepEqual(macEntry.platforms, ['macos'])
+  // Then Linux adds itself to the published entry; nothing else changes.
+  const linux = prepareGpuiChangelog({
+    entries: [both, OLD_MAC],
+    generatedAt: GENERATED_AT,
+    platform: 'linux',
+    releaseId: SHARED,
+    remotes: [{ name: 'neon', document: mac.document }]
+  })
+  const linuxEntry = linux.document.entries.find((item) => item.version === SHARED)
+  assert.deepEqual(linuxEntry.platforms, ['macos', 'linux'])
+  assert.deepEqual({ ...linuxEntry, platforms: [] }, { ...macEntry, platforms: [] })
+  assert.equal(linux.added, false)
+  // A repeat of either publish changes nothing.
+  for (const platform of ['linux', 'macos']) {
+    const again = prepareGpuiChangelog({
+      entries: [both, OLD_MAC],
+      generatedAt: GENERATED_AT,
+      platform,
+      releaseId: SHARED,
+      remotes: [{ name: 'neon', document: linux.document }]
+    })
+    assert.equal(again.unchanged, true, platform)
+  }
+  // The Linux publish never edits the words macOS published.
+  assert.throws(
+    () =>
+      prepareGpuiChangelog({
+        entries: [{ ...both, summary: 'Different words.' }, OLD_MAC],
+        generatedAt: GENERATED_AT,
+        platform: 'linux',
+        releaseId: SHARED,
+        remotes: [{ name: 'neon', document: mac.document }]
+      }),
+    /conflicts with the trusted repository entry/
+  )
+  // An entry that does not list Linux is never published for Linux.
+  assert.throws(
+    () =>
+      prepareGpuiChangelog({
+        entries: [entry(SHARED, ['macos']), OLD_MAC],
+        generatedAt: GENERATED_AT,
+        platform: 'linux',
+        releaseId: SHARED,
+        remotes: [{ name: 'neon', document: mac.document }]
+      }),
+    /must explicitly include platform "linux"/
+  )
 })
 
 test('the changelog keeps an entry that only one origin has (never drops remote entries)', () => {
@@ -385,8 +454,9 @@ test('a changelog every origin already has is not rewritten', () => {
 })
 
 test("the Linux entry makes Electron's Linux notice see 0.39.1, and the macOS one does not", async () => {
+  // A file URL, not a path: import() reads Windows' D:\ as a URL scheme.
   const { evaluateLinuxChangelog } = await import(
-    fileURLToPath(new URL('../../apps/desktop/src/main/linux-update-notice.ts', import.meta.url))
+    new URL('../../apps/desktop/src/main/linux-update-notice.ts', import.meta.url).href
   )
   const afterMac = prepareGpuiChangelog({
     entries: LOCAL,

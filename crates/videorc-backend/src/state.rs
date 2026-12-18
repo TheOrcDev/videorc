@@ -300,7 +300,8 @@ impl WindowsD3d11MediaCoordinator {
 /// while the rung winds down acquires the Studio's coordinator and creates
 /// its own encoder, whatever the rung's thread is doing. Dropping the last
 /// role handle retires the rung's thread; dropping the slot shuts down
-/// anything left.
+/// anything left. Only the Windows rung calls it outside tests.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn private_windows_d3d11_media_coordinator() -> WindowsD3d11MediaCoordinatorSlot {
     Arc::new(StdMutex::new(WindowsD3d11MediaCoordinator::new()))
 }

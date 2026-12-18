@@ -52,6 +52,7 @@ import { cloudAiUploadGate, type EntitlementUiGate } from '@/lib/entitlement-ui'
 import { goLiveWithoutDialog, type HeadlessGoLiveStudio } from '@/lib/go-live-headless'
 import type { LiveSourceSelectionState } from '@/lib/live-source-selection'
 import { OFFLINE_LOCK_REASON } from '@/lib/lock-reason'
+import { applySyncChange } from '@/lib/microphone-sync-change'
 import { overlayOrientationForCanvas } from '@/lib/overlay-layout'
 import { clipMarkKeptSomething, clipMarkedToast } from '../../../../shared/clip-marks'
 import { sessionIsLive, sessionOwnsTransport } from '../../../../shared/capture-state'
@@ -324,6 +325,16 @@ export function studioActionContext(studio: StudioActionSource): StudioActionCon
     },
     setAudioGain: (patch) =>
       studio.setCaptureConfig((current) => ({ ...current, audio: { ...current.audio, ...patch } })),
+    microphoneSync: {
+      offsetMs: config.audio.microphoneSyncOffsetMs,
+      userSet: config.audio.microphoneSyncOffsetUserSet === true,
+      // The Sync slider's own write.
+      set: (offsetMs, reason) =>
+        studio.setCaptureConfig((current) => ({
+          ...current,
+          audio: applySyncChange(current.audio, offsetMs, reason)
+        }))
+    },
     captions: {
       enabled: config.captions.enabled,
       pending: studio.captionsCommandPending,

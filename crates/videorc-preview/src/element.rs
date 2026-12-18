@@ -1372,12 +1372,29 @@ impl PreviewElement {
             Level::Warn,
             "[preview] reset-native-path: rebuilding the presenter's child and the surface",
         );
+        self.reset_native_path_with(|element| element.attach(window))
+    }
+
+    /// The Linux reset's orders to the feed, in the order they must arrive
+    /// (#3114): the old child's client leaves, `attach` builds the
+    /// replacement and hands the feed its client, and only then is the
+    /// surface asked for again. The feed creates the new surface as soon as
+    /// it reads that order and names the sink it holds at that moment. Asked
+    /// for before the attach, the create named GPUI's image, and the status
+    /// said so until a later present. A failed attach still gets a fresh
+    /// surface, as before.
+    #[cfg(target_os = "linux")]
+    fn reset_native_path_with(
+        &mut self,
+        attach: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.native.presenter = None;
         if let Some(feed) = &self.feed {
             feed.send(FeedCommand::CpuPresenter(None));
         }
+        let attached = attach(self);
         self.recreate_surface();
-        self.attach(window)
+        attached
     }
 
     /// `reset-native-path` on Windows: the feed gets a fresh surface (the
@@ -2021,6 +2038,77 @@ fn block_on_within<F: std::future::Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An element on `feed` with no watchdog and nothing attached.
+    #[cfg(target_os = "linux")]
+    fn element_on(feed: Feed) -> PreviewElement {
+        PreviewElement {
+            handle: tokio::runtime::Handle::current(),
+            feed: Some(feed),
+            native: Native::start().unwrap(),
+            rect: None,
+            geometry: None,
+            canvas: Canvas::Slot,
+            corner_radius: 0.0,
+            visible: true,
+            covered: false,
+            last_bounds: None,
+            bounds_invalidated: Arc::new(AtomicBool::new(false)),
+            route: Route::Layer,
+            handover: None,
+            texture: None,
+            watchdog: None,
+            status: watch::channel(PreviewStatus::initial()).1,
+            rearm: Arc::new(AtomicU64::new(0)),
+            host_away: watch::channel(false).0,
+            occluded: watch::channel(false).0,
+            rest: None,
+            logger: Logger::silent(),
+        }
+    }
+
+    /// #3114: a native reset on Linux asked for the new surface before the
+    /// replacement child was attached, so the create named GPUI's image
+    /// for a Wayland subsurface or an X11 child window. The replacement's
+    /// client now reaches the feed first, and the create names its backing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_native_reset_creates_the_surface_on_the_replacement_childs_backing() {
+        use crate::linux::{Backing, PresenterClient};
+        use videorc_protocol::PreviewSurfaceBacking;
+        for backing in [Backing::WaylandSubsurface, Backing::X11ChildWindow] {
+            let (feed, mut inbox) = Feed::for_test();
+            let mut element = element_on(feed);
+            let replacement = crate::CpuPresenterClient::Child(PresenterClient::for_test(backing));
+            // What `attach` does once the child is built (`apply_sinks`).
+            let attach = |element: &mut PreviewElement| {
+                let feed = element.feed.as_ref().expect("the element has a feed");
+                feed.send(FeedCommand::CpuPresenter(Some(replacement.clone())));
+                Ok(())
+            };
+            element.reset_native_path_with(attach).unwrap();
+            let orders: Vec<FeedCommand> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
+            assert!(matches!(
+                orders.first(),
+                Some(FeedCommand::CpuPresenter(None))
+            ));
+            assert_eq!(
+                crate::feed::backing_named_at_recreate(orders),
+                Some(backing.protocol())
+            );
+
+            // The order before the fix: the create named GPUI's image.
+            let asked_first = vec![
+                FeedCommand::CpuPresenter(None),
+                FeedCommand::RecreateSurface,
+                FeedCommand::CpuPresenter(Some(replacement)),
+            ];
+            assert_eq!(
+                crate::feed::backing_named_at_recreate(asked_first),
+                Some(PreviewSurfaceBacking::GpuiImage)
+            );
+        }
+    }
 
     #[test]
     fn bounds_comparison_requires_both_logical_points_and_device_pixels_to_match() {

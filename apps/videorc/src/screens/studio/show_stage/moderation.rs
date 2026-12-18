@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, Entity, Window, prelude::*};
+use gpui::{AnyElement, Context, Entity, Focusable, Window, prelude::*};
 use videorc_app_core::guests::view::{
     GUEST_NAME_MAX_CHARS, NEW_LINK_AFTER_BAN, RoomPerson, ScreenShareAction, ban_guest_copy,
     guest_screen_share, remove_guest_copy, renamed_guest_name, unmute_hint,
@@ -18,6 +18,7 @@ use videorc_kit::input::{Input, InputState};
 use videorc_kit::kebab_menu::KebabMenuItem;
 
 use super::super::transport::AppStudio;
+use crate::screens::dialogs::submit_on_enter;
 
 const RENAME_TITLE: &str = "Rename guest";
 const RENAME_NAME: &str = "Name";
@@ -203,6 +204,20 @@ impl GuestModeration {
         cx.notify();
     }
 
+    /// Save in Rename guest, from the button or Enter: only what the button
+    /// would take (not while a guest action is in flight, and only a new
+    /// name), so Enter never closes the dialog under a write or on nothing.
+    fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Pending::Rename { name, input, .. }) = &self.pending else {
+            return;
+        };
+        let typed = input.read(cx).value().to_string();
+        if self.busy || renamed_guest_name(name, &typed).is_none() {
+            return;
+        }
+        self.run(window, cx);
+    }
+
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending.take() else {
             return;
@@ -264,16 +279,23 @@ impl Render for GuestModeration {
                     Dialog::new("show-stage-guest-rename", &self.rename, RENAME_TITLE)
                         .size(DialogSize::Sm)
                         .description(RENAME_DESCRIPTION)
-                        .child(
+                        // Typing renames at once (Win11 VM grind B2).
+                        .initial_focus(input.focus_handle(cx))
+                        // Enter saves, as the button does (B1).
+                        .child(submit_on_enter(
+                            cx.listener(|this, _, window, cx| this.submit_rename(window, cx)),
                             Input::new("show-stage-guest-rename-name", input)
                                 .accessibility_label(RENAME_NAME)
                                 .disabled(self.busy),
-                        )
+                        ))
                         .footer(cancel("show-stage-guest-rename-cancel"))
-                        .footer(confirm(
-                            "show-stage-guest-rename-save",
-                            SAVE.into(),
-                            self.busy || next.is_none(),
+                        .footer(submit_on_enter(
+                            cx.listener(|this, _, window, cx| this.submit_rename(window, cx)),
+                            confirm(
+                                "show-stage-guest-rename-save",
+                                SAVE.into(),
+                                self.busy || next.is_none(),
+                            ),
                         ))
                         .into_any_element(),
                 )

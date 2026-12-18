@@ -2,12 +2,19 @@
 //! session's Preview texture, read back for the CPU preview ring. Everything
 //! here runs on the D3D11 media thread, which owns the immediate context.
 //!
-//! Two staging textures take turns: a due Preview frame is copied into a
-//! free one, and each step maps the copies already made, newest first, with
+//! Three staging textures take turns. A due Preview frame is copied into a
+//! free one during its compose ([`WindowsD3d11CpuReadback::copy`]), ahead of
+//! the compose's fence signal, so the one hand-over to the GPU the compose
+//! makes anyway carries the copy too. The copy has no flush of its own: on a
+//! GPU with a full queue a flush waits for room, and that wait held up the
+//! frames being recorded (#3113: 50 to 60 ms at p95 on an Iris Xe laptop).
+//!
+//! When the frame is offered to the Preview, [`WindowsD3d11CpuReadback::step`]
+//! maps the copies already made, newest first, with
 //! `D3D11_MAP_FLAG_DO_NOT_WAIT`. A copy the GPU has not finished stays
 //! pending (`DXGI_ERROR_WAS_STILL_DRAWING`), never waited for, so the
 //! session's encoders never queue behind the Preview. A copy is never made
-//! over one still unread: while both are in flight, copies wait, so a GPU
+//! over one still unread: while all are in flight, copies wait, so a GPU
 //! slower than the Preview's rate still returns every copy it finishes.
 //!
 //! A Preview the ring halves (above 1280 wide, `ring_size`) is halved here
@@ -38,6 +45,11 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::PCSTR;
 
 use crate::preview_cpu_readback::{READBACK_INTERVAL, ReadbackFrame, ring_size};
+use crate::windows_d3d11_stage_timing::WindowsD3d11ReadbackStepTimings;
+
+fn micros_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
 
 /// One full-screen triangle; each output pixel is the mean of the 2x2 block
 /// under it, rounded half up in whole 8-bit levels, exactly as
@@ -238,22 +250,41 @@ fn blob_text(blob: &ID3DBlob) -> String {
         .to_string()
 }
 
+/// A Preview frame as it is offered to the Preview: what its copy is handed
+/// on with.
 pub(crate) struct FrameMetadata {
+    /// The frame's texture lease, which names its copy.
+    pub(crate) lease: u64,
     pub(crate) sequence: u64,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
     pub(crate) scene_revision: Option<u64>,
     pub(crate) source_live: bool,
     pub(crate) captured_at: Instant,
 }
 
 struct Pending {
-    /// Rises with each copy: which of the two is newer.
+    /// Rises with each copy: which is newer.
     copy: u64,
-    frame: FrameMetadata,
+    /// The lease of the Preview texture the copy was made from.
+    lease: u64,
+    /// The copy's size in its staging texture.
+    width: u32,
+    height: u32,
+    /// The frame's details, once it is offered to the Preview. A copy whose
+    /// frame a newer one replaced before that is never handed on.
+    frame: Option<FrameMetadata>,
 }
 
-/// The two staging textures for one Preview size.
+/// How many copies may wait for the GPU. Copies are made at most every
+/// `READBACK_INTERVAL` and each holds its texture until the GPU has drawn it,
+/// so the Preview's rate is at most this many per GPU delay. A GPU a frame
+/// behind needs three: a frame is copied during its compose, before the step
+/// that reads an earlier copy has freed that copy's texture. An Iris Xe
+/// recording 1080p30 ran 250 to 360 ms behind, where three held the Preview
+/// at about 12 fps (#3113); eight keep 30 fps up to about 240 ms behind. A
+/// texture is the ring's size, 2 MB for a 1080p program.
+const STAGING_TEXTURES: usize = 8;
+
+/// The staging textures for one Preview size.
 pub(crate) struct WindowsD3d11CpuReadback {
     /// The Preview texture's size.
     width: u32,
@@ -263,47 +294,77 @@ pub(crate) struct WindowsD3d11CpuReadback {
     /// Present while the ring halves this program and the GPU pass could be
     /// made; the staging textures then hold the halved frame.
     half: Option<HalfPass>,
-    staging: [ID3D11Texture2D; 2],
-    pending: [Option<Pending>; 2],
-    /// The texture the next copy goes into when both are free.
+    staging: Vec<ID3D11Texture2D>,
+    pending: [Option<Pending>; STAGING_TEXTURES],
+    /// The texture the next copy goes into when it is free.
     next: usize,
     copies: u64,
     last_copy: Option<Instant>,
+    /// The last copy's and the last step's parts, for the media thread's
+    /// stage timers.
+    last_copy_step: WindowsD3d11ReadbackStepTimings,
+    last_step: WindowsD3d11ReadbackStepTimings,
+    /// Maps in the current step that found their copy still being drawn.
+    still_drawing: u32,
 }
 
-/// The pending slots to map, newest copy first (the `copy` of each slot).
-fn map_order(pending: [Option<u64>; 2]) -> Vec<usize> {
-    let mut slots: Vec<usize> = (0..2).filter(|&slot| pending[slot].is_some()).collect();
-    slots.sort_by_key(|&slot| std::cmp::Reverse(pending[slot]));
+/// The slots a step maps, newest copy first. Each pending slot gives its
+/// copy number and whether it can be handed on yet.
+fn map_order(pending: [Option<(u64, bool)>; STAGING_TEXTURES]) -> Vec<usize> {
+    let mut slots: Vec<usize> = (0..STAGING_TEXTURES)
+        .filter(|&slot| pending[slot].is_some_and(|(_, ready)| ready))
+        .collect();
+    slots.sort_by_key(|&slot| std::cmp::Reverse(pending[slot].map(|(copy, _)| copy)));
     slots
 }
 
-/// The slot a copy goes into: a free one, `next` first. `None` while both
-/// hold copies not yet read: one finishes before the next copy is made.
-fn free_slot(pending: [Option<u64>; 2], next: usize) -> Option<usize> {
-    [next, 1 - next]
-        .into_iter()
-        .find(|&slot| pending[slot].is_none())
+/// The slot a copy goes into: a free one, `next` first. `None` while every
+/// texture holds a copy not yet read: one finishes before the next is made.
+fn free_slot(taken: [bool; STAGING_TEXTURES], next: usize) -> Option<usize> {
+    (0..STAGING_TEXTURES)
+        .map(|step| (next + step) % STAGING_TEXTURES)
+        .find(|&slot| !taken[slot])
 }
 
-/// Two CPU-readable staging textures shaped like `descriptor`.
-fn staging_pair(
+/// The CPU-readable staging textures, shaped like `descriptor`.
+fn staging_textures(
     device: &ID3D11Device,
     mut descriptor: D3D11_TEXTURE2D_DESC,
-) -> windows::core::Result<[ID3D11Texture2D; 2]> {
+) -> windows::core::Result<Vec<ID3D11Texture2D>> {
     descriptor.MipLevels = 1;
     descriptor.ArraySize = 1;
     descriptor.Usage = D3D11_USAGE_STAGING;
     descriptor.BindFlags = 0;
     descriptor.MiscFlags = 0;
     descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    let make = || -> windows::core::Result<ID3D11Texture2D> {
+    allocate_staging(|| {
         let mut staging = None;
         // SAFETY: a valid descriptor and out pointer on the media thread.
         unsafe { device.CreateTexture2D(&descriptor, None, Some(&mut staging)) }?;
         staging.ok_or_else(|| windows::core::Error::from(E_POINTER))
-    };
-    Ok([make()?, make()?])
+    })
+}
+
+/// Extra slots absorb GPU latency. Keep the usable prefix on a memory-limited
+/// device instead of dropping it and retrying the whole allocation every frame.
+fn allocate_staging<T>(
+    mut make: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<Vec<T>> {
+    let mut staging = Vec::with_capacity(STAGING_TEXTURES);
+    staging.push(make()?);
+    while staging.len() < STAGING_TEXTURES {
+        match make() {
+            Ok(texture) => staging.push(texture),
+            Err(error) => {
+                tracing::warn!(
+                    "CPU preview read-back: using {} of {STAGING_TEXTURES} staging textures ({error})",
+                    staging.len()
+                );
+                break;
+            }
+        }
+    }
+    Ok(staging)
 }
 
 /// A BGRA texture's size, or `None` for any other format.
@@ -319,8 +380,8 @@ pub(crate) fn bgra_size(texture: &ID3D11Texture2D) -> Option<(u32, u32)> {
 }
 
 impl WindowsD3d11CpuReadback {
-    /// Two staging textures shaped like `texture` (BGRA, one sample), or
-    /// like the ring's halved size when the program (`program_width` by
+    /// Staging textures shaped like `texture` (BGRA, one sample), or like
+    /// the ring's halved size when the program (`program_width` by
     /// `program_height` of it) is halved on the GPU. If the GPU pass cannot
     /// be made, the full frame is read back and the ring's writer halves it.
     pub(crate) fn create(
@@ -355,7 +416,7 @@ impl WindowsD3d11CpuReadback {
         }
         // Made before the warning: when the device is gone this fails too,
         // and the caller reports that once instead of a warning per frame.
-        let staging = staging_pair(device, descriptor)?;
+        let staging = staging_textures(device, descriptor)?;
         if let Some(reason) = not_halved {
             tracing::warn!(
                 "CPU preview read-back: not halving on the GPU ({reason}); reading back {}x{} and halving on the CPU",
@@ -369,10 +430,13 @@ impl WindowsD3d11CpuReadback {
             program,
             half,
             staging,
-            pending: [None, None],
+            pending: std::array::from_fn(|_| None),
             next: 0,
             copies: 0,
             last_copy: None,
+            last_copy_step: WindowsD3d11ReadbackStepTimings::default(),
+            last_step: WindowsD3d11ReadbackStepTimings::default(),
+            still_drawing: 0,
         })
     }
 
@@ -390,90 +454,152 @@ impl WindowsD3d11CpuReadback {
             && self.program == (program_width.min(width), program_height.min(height))
     }
 
-    /// One Preview frame (`width`×`height` of `texture` are the program):
-    /// maps the newest copy the GPU has finished (an older one is then
-    /// stale and dropped), and copies this frame into a free texture when
-    /// one is due. Returns the mapped frame (`id` 0: the hand-off assigns
-    /// it).
-    pub(crate) fn step(
+    /// A composed Preview frame, held under `lease` (`width`×`height` of
+    /// `texture` are the program): copies it into a free staging texture
+    /// when a copy is due. Called during the frame's compose, before the
+    /// compose is handed to the GPU, so that hand-over carries the copy.
+    pub(crate) fn copy(
         &mut self,
         context: &ID3D11DeviceContext,
         texture: &ID3D11Texture2D,
-        mut frame: FrameMetadata,
+        lease: u64,
+        (width, height): (u32, u32),
         now: Instant,
+    ) -> windows::core::Result<()> {
+        let mut timings = WindowsD3d11ReadbackStepTimings::default();
+        self.last_copy_step = timings;
+        let due = self
+            .last_copy
+            .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
+        if !due {
+            return Ok(());
+        }
+        if free_slot(self.taken(), self.next).is_none() {
+            timings.staging_full = true;
+            self.last_copy_step = timings;
+            return Ok(());
+        }
+        let submit_started = Instant::now();
+        let failed = match &self.half {
+            Some(pass) => pass
+                .draw(context, texture)
+                .err()
+                .map(|error| (pass.device.clone(), error)),
+            None => None,
+        };
+        if let Some((device, error)) = failed {
+            self.read_back_full_frames(&device, texture, &error)?;
+        }
+        let Some(slot) = free_slot(self.taken(), self.next) else {
+            return Ok(());
+        };
+        // SAFETY (each call): same-device textures of one size and format
+        // (`fits`), on the thread that owns the immediate context. No flush
+        // follows: the compose's fence signal hands the copy to the GPU.
+        let (width, height) = match &self.half {
+            Some(pass) => {
+                // SAFETY: see above; the pass has just drawn into its
+                // target, which has the staging textures' size and format.
+                unsafe { context.CopyResource(&self.staging[slot], &pass.target) };
+                (pass.width, pass.height)
+            }
+            None => {
+                // SAFETY: see above.
+                unsafe { context.CopyResource(&self.staging[slot], texture) };
+                (width.min(self.width), height.min(self.height))
+            }
+        };
+        self.copies += 1;
+        self.pending[slot] = Some(Pending {
+            copy: self.copies,
+            lease,
+            width,
+            height,
+            frame: None,
+        });
+        self.last_copy = Some(now);
+        self.next = (slot + 1) % self.staging.len();
+        timings.submit_micros = Some(micros_since(submit_started));
+        self.last_copy_step = timings;
+        Ok(())
+    }
+
+    /// One Preview frame, as it is offered: its copy takes the frame's
+    /// details, and the newest earlier copy the GPU has finished is mapped
+    /// (an older one is then stale and dropped). The frame's own copy went
+    /// to the GPU moments ago, so the next step is the first to try it.
+    /// Returns the mapped frame (`id` 0: the hand-off assigns it).
+    pub(crate) fn step(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        frame: FrameMetadata,
     ) -> windows::core::Result<Option<ReadbackFrame>> {
+        let mut timings = WindowsD3d11ReadbackStepTimings::default();
+        self.last_step = timings;
+        self.still_drawing = 0;
+        let lease = frame.lease;
+        for pending in &mut self.pending {
+            // Latest wins: a newer frame replaced this copy's frame before
+            // the Preview took it, so its details never came.
+            if pending
+                .as_ref()
+                .is_some_and(|copy| copy.frame.is_none() && copy.lease < lease)
+            {
+                *pending = None;
+            }
+        }
+        if let Some(copy) = self
+            .pending
+            .iter_mut()
+            .flatten()
+            .find(|copy| copy.lease == lease)
+        {
+            copy.frame = Some(frame);
+        }
+        let map_started = Instant::now();
+        let order = map_order(self.pending.each_ref().map(|pending| {
+            pending
+                .as_ref()
+                .map(|copy| (copy.copy, copy.frame.is_some() && copy.lease != lease))
+        }));
+        let tried_map = !order.is_empty();
         let mut mapped = None;
-        for slot in map_order(self.copy_numbers()) {
+        for slot in order {
             let copy = self.pending[slot].as_ref().map(|pending| pending.copy);
             if let Some(frame) = self.map(context, slot)? {
-                // The GPU finishes copies in order: an older one is done and
-                // superseded.
-                let other = 1 - slot;
-                if self.pending[other]
-                    .as_ref()
-                    .is_some_and(|pending| Some(pending.copy) < copy)
-                {
-                    self.pending[other] = None;
+                // The GPU finishes copies in order: the older ones are done
+                // and superseded.
+                for older in &mut self.pending {
+                    if older.as_ref().is_some_and(|older| Some(older.copy) < copy) {
+                        *older = None;
+                    }
                 }
                 mapped = Some(frame);
                 break;
             }
         }
-        let due = self
-            .last_copy
-            .is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL);
-        if due && free_slot(self.copy_numbers(), self.next).is_some() {
-            let failed = match &self.half {
-                Some(pass) => pass
-                    .draw(context, texture)
-                    .err()
-                    .map(|error| (pass.device.clone(), error)),
-                None => None,
-            };
-            if let Some((device, error)) = failed {
-                self.read_back_full_frames(&device, texture, &error)?;
-            }
+        if tried_map {
+            timings.map_micros = Some(micros_since(map_started));
         }
-        let slot = free_slot(self.copy_numbers(), self.next);
-        if let (true, Some(slot)) = (due, slot) {
-            // SAFETY (each call): same-device textures of one size and
-            // format (`fits`), on the thread that owns the immediate context.
-            // The flush hands the copy to the GPU now: left in the context's
-            // command buffer, the next step's non-blocking map would find it
-            // still pending until some other work flushed it (about 4 fps,
-            // measured).
-            match &self.half {
-                Some(pass) => {
-                    // SAFETY: see above; the pass has just drawn into its
-                    // target, which has the staging textures' size and format.
-                    unsafe { context.CopyResource(&self.staging[slot], &pass.target) };
-                    frame.width = pass.width;
-                    frame.height = pass.height;
-                }
-                None => {
-                    // SAFETY: see above.
-                    unsafe { context.CopyResource(&self.staging[slot], texture) };
-                    frame.width = frame.width.min(self.width);
-                    frame.height = frame.height.min(self.height);
-                }
-            }
-            // SAFETY: see above.
-            unsafe { context.Flush() };
-            self.copies += 1;
-            self.pending[slot] = Some(Pending {
-                copy: self.copies,
-                frame,
-            });
-            self.last_copy = Some(now);
-            self.next = 1 - slot;
-        }
+        timings.mapped = mapped.is_some();
+        timings.still_drawing = self.still_drawing;
+        self.last_step = timings;
         Ok(mapped)
+    }
+
+    /// What the last [`Self::copy`] did and how long it took (#3113).
+    pub(crate) fn last_copy_step(&self) -> WindowsD3d11ReadbackStepTimings {
+        self.last_copy_step
+    }
+
+    /// What the last [`Self::step`] did and how long its maps took (#3113).
+    pub(crate) fn last_step(&self) -> WindowsD3d11ReadbackStepTimings {
+        self.last_step
     }
 
     /// The GPU pass failed to draw: from now on the full program is read back
     /// and the ring's writer halves it, as when the pass cannot be made.
-    /// Copies still pending in the halved staging textures go with them; a
-    /// frame this step has already mapped is kept.
+    /// Copies still pending in the halved staging textures go with them.
     fn read_back_full_frames(
         &mut self,
         device: &ID3D11Device,
@@ -486,7 +612,7 @@ impl WindowsD3d11CpuReadback {
         // Made before the warning, as in `create`: when the device is gone
         // this fails too, and the caller reports that once. A warning first
         // would say full frames are being read back when none are.
-        self.staging = staging_pair(device, descriptor).map_err(|staging| {
+        self.staging = staging_textures(device, descriptor).map_err(|staging| {
             windows::core::Error::new(
                 staging.code(),
                 format!(
@@ -501,13 +627,13 @@ impl WindowsD3d11CpuReadback {
             self.program.1
         );
         self.half = None;
-        self.pending = [None, None];
+        self.pending = std::array::from_fn(|_| None);
         self.next = 0;
         Ok(())
     }
 
-    fn copy_numbers(&self) -> [Option<u64>; 2] {
-        [0, 1].map(|slot| self.pending[slot].as_ref().map(|pending| pending.copy))
+    fn taken(&self) -> [bool; STAGING_TEXTURES] {
+        std::array::from_fn(|i| i >= self.staging.len() || self.pending[i].is_some())
     }
 
     /// The copy in `slot` as tight BGRA rows, or `None` while the GPU is
@@ -531,23 +657,29 @@ impl WindowsD3d11CpuReadback {
         };
         match result {
             Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                self.still_drawing = self.still_drawing.saturating_add(1);
+                return Ok(None);
+            }
             Err(error) => {
                 self.pending[slot] = None;
                 return Err(error);
             }
         }
-        let Some(pending) = self.pending[slot].take() else {
+        let copy = self.pending[slot].take();
+        let Some((copy, frame)) = copy.and_then(|mut copy| {
+            let frame = copy.frame.take()?;
+            Some((copy, frame))
+        }) else {
             // SAFETY: mapped just above.
             unsafe { context.Unmap(&self.staging[slot], 0) };
             return Ok(None);
         };
-        let frame = pending.frame;
-        let row = frame.width as usize * 4;
+        let row = copy.width as usize * 4;
         let pitch = mapped.RowPitch as usize;
-        let mut bgra = Vec::with_capacity(row * frame.height as usize);
+        let mut bgra = Vec::with_capacity(row * copy.height as usize);
         if !mapped.pData.is_null() && pitch >= row {
-            for y in 0..frame.height as usize {
+            for y in 0..copy.height as usize {
                 // SAFETY: the mapping holds `height` rows of `RowPitch`
                 // bytes, each at least `row` long (checked above).
                 let source = unsafe {
@@ -558,14 +690,14 @@ impl WindowsD3d11CpuReadback {
         }
         // SAFETY: mapped just above.
         unsafe { context.Unmap(&self.staging[slot], 0) };
-        if bgra.len() != row * frame.height as usize {
+        if bgra.len() != row * copy.height as usize {
             return Ok(None);
         }
         Ok(Some(ReadbackFrame {
             id: 0,
             sequence: frame.sequence,
-            width: frame.width,
-            height: frame.height,
+            width: copy.width,
+            height: copy.height,
             bgra,
             at_ring_size: self.half.is_some(),
             scene_revision: frame.scene_revision,
@@ -577,23 +709,66 @@ impl WindowsD3d11CpuReadback {
 
 #[cfg(test)]
 mod tests {
-    //! On a real (or WARP) device: a frame drawn red comes back red after
-    //! one more step, and a still-drawing copy is never waited for.
+    //! On a real (or WARP) device: a frame drawn red comes back red at a
+    //! later step, and a still-drawing copy is never waited for.
+
+    #[test]
+    fn a_failed_extra_allocation_keeps_the_usable_preview_slots() {
+        let (device, context) = device();
+        let red = filled(&device, &context, (16, 16), [1.0, 0.0, 0.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &red, 16, 16).unwrap();
+        let mut available = readback.staging.into_iter().take(3);
+        readback.staging = allocate_staging(|| {
+            available
+                .next()
+                .ok_or_else(|| windows::core::Error::from(E_POINTER))
+        })
+        .unwrap();
+        assert_eq!(readback.staging.len(), 3);
+        let start = Instant::now();
+        for frame in 1..=4 {
+            readback
+                .copy(&context, &red, frame, (16, 16), due(start, frame))
+                .unwrap();
+        }
+        assert!(readback.last_copy_step().staging_full);
+        hand_over(&context);
+        readback.step(&context, offered(3, None, true)).unwrap();
+        readback
+            .copy(&context, &red, 5, (16, 16), due(start, 5))
+            .unwrap();
+        assert_eq!(readback.copies, 4);
+        assert!(readback.pending[0].is_some());
+    }
 
     #[test]
     fn a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one() {
         // CodeRabbit on #2734: with copies slower than the Preview's rate,
         // the old ping-pong mapped only the slot it had just copied into and
         // overwrote the other unread, so nothing ever mapped.
-        assert_eq!(map_order([None, None]), Vec::<usize>::new());
-        assert_eq!(map_order([Some(4), None]), [0]);
-        assert_eq!(map_order([Some(4), Some(5)]), [1, 0]);
-        assert_eq!(map_order([Some(7), Some(6)]), [0, 1]);
-        // Both in flight: no copy until one is read.
-        assert_eq!(free_slot([Some(4), Some(5)], 0), None);
-        assert_eq!(free_slot([Some(4), None], 0), Some(1));
-        assert_eq!(free_slot([None, Some(5)], 0), Some(0));
-        assert_eq!(free_slot([None, None], 1), Some(1));
+        // The first slots as given, the rest `fill`.
+        fn slots<T: Copy>(head: &[T], fill: T) -> [T; STAGING_TEXTURES] {
+            std::array::from_fn(|slot| head.get(slot).copied().unwrap_or(fill))
+        }
+        let ready = |copy| Some((copy, true));
+        assert_eq!(map_order(slots(&[], None)), Vec::<usize>::new());
+        assert_eq!(map_order(slots(&[ready(4)], None)), [0]);
+        assert_eq!(map_order(slots(&[ready(4), ready(5)], None)), [1, 0]);
+        assert_eq!(
+            map_order(slots(&[ready(7), ready(6), ready(8)], None)),
+            [2, 0, 1]
+        );
+        // A copy whose frame has not been offered yet is not mapped.
+        assert_eq!(map_order(slots(&[ready(4), Some((5, false))], None)), [0]);
+        // All in flight: no copy until one is read.
+        assert_eq!(free_slot([true; STAGING_TEXTURES], 0), None);
+        assert_eq!(free_slot(slots(&[true, false], true), 0), Some(1));
+        assert_eq!(free_slot(slots(&[false, true, false], true), 2), Some(2));
+        assert_eq!(free_slot(slots(&[false], true), 1), Some(0));
+        assert_eq!(free_slot([false; STAGING_TEXTURES], 1), Some(1));
+        // The last slot wraps to the first.
+        let last = STAGING_TEXTURES - 1;
+        assert_eq!(free_slot(slots(&[false], true), last), Some(0));
     }
     use super::*;
     use windows::Win32::Foundation::HMODULE;
@@ -653,8 +828,43 @@ mod tests {
         texture
     }
 
+    /// What ends a compose: a fence signal, as `WindowsD3d11Device::signal`
+    /// makes it. It hands the commands so far, a copy among them, to the
+    /// GPU; nothing here flushes. The compose itself is driven in
+    /// `windows_d3d11_device`'s
+    /// `a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu`.
+    fn hand_over(context: &ID3D11DeviceContext) {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_FENCE_FLAG_NONE, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+        };
+        use windows::core::Interface;
+        // SAFETY (each call): the test's own device and immediate context,
+        // on its thread; the fence outlives its signal.
+        let device: ID3D11Device5 = unsafe { context.GetDevice() }.unwrap().cast().unwrap();
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }.unwrap();
+        let context: ID3D11DeviceContext4 = context.cast().unwrap();
+        unsafe { context.Signal(&fence.unwrap(), 1) }.unwrap();
+    }
+
+    /// The frame held under `lease`, as it is offered to the Preview.
+    fn offered(lease: u64, scene_revision: Option<u64>, source_live: bool) -> FrameMetadata {
+        FrameMetadata {
+            lease,
+            sequence: lease,
+            scene_revision,
+            source_live,
+            captured_at: Instant::now(),
+        }
+    }
+
+    /// When the copy numbered `copy` is due.
+    fn due(start: Instant, copy: u64) -> Instant {
+        start + READBACK_INTERVAL * u32::try_from(copy).unwrap()
+    }
+
     #[test]
-    fn a_frame_comes_back_one_step_later_as_tight_bgra_rows() {
+    fn a_frame_comes_back_at_a_later_step_as_tight_bgra_rows() {
         let (device, context) = device();
         let red = filled(&device, &context, (64, 36), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(bgra_size(&red), Some((64, 36)));
@@ -663,23 +873,17 @@ mod tests {
         assert!(readback.fits(64, 36, 64, 36));
         assert!(!readback.fits(64, 37, 64, 37));
         assert!(!readback.fits(64, 36, 32, 36));
-        let now = Instant::now();
-        let first = readback
-            .step(
-                &context,
-                &red,
-                FrameMetadata {
-                    width: 64,
-                    height: 36,
-                    sequence: 1,
-                    scene_revision: Some(9),
-                    source_live: true,
-                    captured_at: now,
-                },
-                now,
-            )
+        let start = Instant::now();
+        readback
+            .copy(&context, &red, 1, (64, 36), due(start, 1))
             .unwrap();
-        assert!(first.is_none(), "nothing copied before the first step");
+        hand_over(&context);
+        let first = readback.step(&context, offered(1, Some(9), true)).unwrap();
+        assert!(
+            first.is_none(),
+            "a frame's own copy waits for the next step"
+        );
+        assert_eq!(readback.last_step().map_micros, None, "no map was tried");
 
         // A later step maps a copy; WARP may still be drawing it, so step
         // until one lands (each step is non-blocking). Newest first: when a
@@ -687,34 +891,28 @@ mod tests {
         // green one comes back and the red one is dropped.
         let green = filled(&device, &context, (64, 36), [0.0, 1.0, 0.0, 1.0]);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut lease = 1;
         let frame = loop {
-            let at = Instant::now();
+            lease += 1;
+            readback
+                .copy(&context, &green, lease, (64, 36), due(start, lease))
+                .unwrap();
+            hand_over(&context);
             if let Some(frame) = readback
-                .step(
-                    &context,
-                    &green,
-                    FrameMetadata {
-                        width: 64,
-                        height: 36,
-                        sequence: 2,
-                        scene_revision: None,
-                        source_live: false,
-                        captured_at: at,
-                    },
-                    at,
-                )
+                .step(&context, offered(lease, None, false))
                 .unwrap()
             {
                 break frame;
             }
-            assert!(at < deadline, "no frame within 5 s");
+            assert!(Instant::now() < deadline, "no frame within 5 s");
             std::thread::yield_now();
         };
-        // Each copy comes back with its own pixels and scene.
+        // Each copy comes back with its own pixels and scene, and never at
+        // the step that offered its frame.
+        assert!(frame.sequence < lease);
         let (pixel, scene_revision) = match frame.sequence {
             1 => ([0, 0, 255, 255], Some(9)), // BGRA red
-            2 => ([0, 255, 0, 255], None),    // BGRA green
-            other => panic!("no copy has sequence {other}"),
+            _ => ([0, 255, 0, 255], None),    // BGRA green
         };
         assert_eq!(frame.scene_revision, scene_revision);
         assert_eq!(frame.source_live, frame.sequence == 1);
@@ -731,26 +929,143 @@ mod tests {
         let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
         let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 16, 16).unwrap();
         let now = Instant::now();
-        let frame = |sequence| FrameMetadata {
-            width: 16,
-            height: 16,
-            sequence,
-            scene_revision: None,
-            source_live: true,
-            captured_at: now,
-        };
-        readback.step(&context, &texture, frame(1), now).unwrap();
+        readback.copy(&context, &texture, 1, (16, 16), now).unwrap();
         let before_due = now + READBACK_INTERVAL - std::time::Duration::from_millis(1);
-        let second = readback
-            .step(&context, &texture, frame(2), before_due)
+        readback
+            .copy(&context, &texture, 2, (16, 16), before_due)
             .unwrap();
         assert_eq!(readback.copies, 1, "frame 2 was not copied");
-        if let Some(frame) = second {
-            assert_eq!(frame.sequence, 1);
-        }
-        let due = now + READBACK_INTERVAL;
-        readback.step(&context, &texture, frame(3), due).unwrap();
+        assert_eq!(
+            readback.last_copy_step(),
+            WindowsD3d11ReadbackStepTimings::default(),
+            "a frame that is not due is not a full staging set"
+        );
+        readback
+            .copy(&context, &texture, 3, (16, 16), now + READBACK_INTERVAL)
+            .unwrap();
         assert_eq!(readback.copies, 2, "the next copy is due");
+    }
+
+    /// #3113: the copy and the step each say which parts ran, for the media
+    /// thread's timers.
+    #[test]
+    fn the_copy_and_the_step_name_the_parts_they_ran() {
+        let (device, context) = device();
+        let texture = filled(&device, &context, (16, 16), [0.0, 0.0, 1.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 16, 16).unwrap();
+        let start = Instant::now();
+        readback
+            .copy(&context, &texture, 1, (16, 16), due(start, 1))
+            .unwrap();
+        let copied = readback.last_copy_step();
+        assert!(copied.submit_micros.is_some(), "the first copy was made");
+        assert!(!copied.staging_full);
+        hand_over(&context);
+        assert!(
+            readback
+                .step(&context, offered(1, None, true))
+                .unwrap()
+                .is_none()
+        );
+        let first = readback.last_step();
+        assert_eq!(first.map_micros, None, "no earlier copy was pending");
+        assert!(!first.mapped);
+        assert_eq!(first.still_drawing, 0);
+
+        // The next frame is not copied (not due), and its step maps frame
+        // 1's copy. Until that lands, each map that finds it unfinished is
+        // counted.
+        readback
+            .copy(&context, &texture, 2, (16, 16), due(start, 1))
+            .unwrap();
+        assert_eq!(readback.last_copy_step().submit_micros, None);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let landed = readback.step(&context, offered(2, None, true)).unwrap();
+            let step = readback.last_step();
+            assert!(step.map_micros.is_some());
+            assert_eq!(step.submit_micros, None, "a step makes no copy");
+            assert_eq!(step.mapped, landed.is_some());
+            if let Some(frame) = landed {
+                assert_eq!(frame.sequence, 1);
+                break;
+            }
+            assert_eq!(step.still_drawing, 1);
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+            std::thread::yield_now();
+        }
+        assert_eq!(readback.copies, 1);
+        // Mapped: nothing is pending, so the next step maps nothing.
+        readback.step(&context, offered(3, None, true)).unwrap();
+        assert_eq!(readback.last_step().map_micros, None);
+    }
+
+    /// #3113: a frame is copied during its compose, before it is offered. A
+    /// frame a newer one replaced is never offered, so its copy is never
+    /// handed on, and its staging texture is free again.
+    #[test]
+    fn a_replaced_frames_copy_is_dropped_and_its_texture_freed() {
+        let (device, context) = device();
+        let red = filled(&device, &context, (16, 16), [1.0, 0.0, 0.0, 1.0]);
+        let green = filled(&device, &context, (16, 16), [0.0, 1.0, 0.0, 1.0]);
+        let mut readback = WindowsD3d11CpuReadback::create(&device, &red, 16, 16).unwrap();
+        let start = Instant::now();
+        // A frame per staging texture composed, none offered: every texture
+        // is taken. The last one is green.
+        let last = STAGING_TEXTURES as u64;
+        for frame in 1..=last {
+            let texture = if frame == last { &green } else { &red };
+            readback
+                .copy(&context, texture, frame, (16, 16), due(start, frame))
+                .unwrap();
+        }
+        assert_eq!(readback.copies, last);
+        readback
+            .copy(&context, &green, last + 1, (16, 16), due(start, last + 1))
+            .unwrap();
+        assert_eq!(
+            readback.copies, last,
+            "no texture is free for one more frame"
+        );
+        let full = readback.last_copy_step();
+        assert!(full.staging_full);
+        assert_eq!(full.submit_micros, None);
+        hand_over(&context);
+
+        // The last frame is offered: every earlier one was replaced, and the
+        // last one's own copy waits for the next step.
+        assert!(
+            readback
+                .step(&context, offered(last, None, true))
+                .unwrap()
+                .is_none()
+        );
+        let mut only_the_last = [false; STAGING_TEXTURES];
+        only_the_last[STAGING_TEXTURES - 1] = true;
+        assert_eq!(readback.taken(), only_the_last);
+        assert_eq!(readback.last_step().map_micros, None);
+        readback
+            .copy(&context, &green, last + 2, (16, 16), due(start, last + 2))
+            .unwrap();
+        assert_eq!(
+            readback.copies,
+            last + 1,
+            "a freed texture takes the next frame"
+        );
+        hand_over(&context);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let frame = loop {
+            if let Some(frame) = readback
+                .step(&context, offered(last + 2, None, true))
+                .unwrap()
+            {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+            std::thread::yield_now();
+        };
+        assert_eq!(frame.sequence, last, "only an offered frame comes back");
+        assert_eq!(&frame.bgra[..4], &[0, 255, 0, 255]); // BGRA green
     }
 
     /// A Preview texture (render target and shader resource, as the
@@ -785,22 +1100,16 @@ mod tests {
         readback: &mut WindowsD3d11CpuReadback,
         context: &ID3D11DeviceContext,
         texture: &ID3D11Texture2D,
-        (width, height): (u32, u32),
+        size: (u32, u32),
     ) -> ReadbackFrame {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let mut sequence = 0;
         loop {
-            sequence += 1;
-            let at = Instant::now() + READBACK_INTERVAL * sequence;
-            let metadata = FrameMetadata {
-                width,
-                height,
-                sequence: u64::from(sequence),
-                scene_revision: None,
-                source_live: true,
-                captured_at: at,
-            };
-            if let Some(frame) = readback.step(context, texture, metadata, at).unwrap() {
+            // A lease per frame, rising across calls as the pool's do.
+            let lease = readback.copies + 1;
+            let at = due(Instant::now(), lease);
+            readback.copy(context, texture, lease, size, at).unwrap();
+            hand_over(context);
+            if let Some(frame) = readback.step(context, offered(lease, None, true)).unwrap() {
                 return frame;
             }
             assert!(Instant::now() < deadline, "no frame within 5 s");

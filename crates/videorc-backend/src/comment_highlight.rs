@@ -79,6 +79,68 @@ pub enum CommentHighlightAnchor {
     BottomRight,
 }
 
+/// How big the card is on the canvas (owner fix list, 2026-12-17): the type,
+/// the avatar, the marks, the padding, the corner radius and the width it may
+/// take all scale together. Small is the card before the choice existed;
+/// Medium is the default, for a streamer who never picked one too.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommentHighlightSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl CommentHighlightSize {
+    /// The card's scale over Small.
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Small => 1.0,
+            Self::Medium => 1.25,
+            Self::Large => 1.5,
+        }
+    }
+}
+
+/// The `app_settings` row holding the size. A missing or unreadable row is
+/// Medium, so a streamer who never picked gets the default.
+pub const COMMENT_HIGHLIGHT_SIZE_KEY: &str = "commentHighlightSize";
+/// Event every window receives when the size changes.
+pub const COMMENT_HIGHLIGHT_SIZE_EVENT: &str = "comments.highlight.size";
+
+/// `comments.highlight.size.get` / `.set`'s answer and `.set`'s params.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommentHighlightSizeSetting {
+    pub size: CommentHighlightSize,
+}
+
+pub fn load_comment_highlight_size(database: &crate::storage::Database) -> CommentHighlightSize {
+    match database.load_setting::<CommentHighlightSize>(COMMENT_HIGHLIGHT_SIZE_KEY) {
+        Ok(Some(size)) => size,
+        Ok(None) => CommentHighlightSize::default(),
+        Err(error) => {
+            tracing::warn!("Could not read the highlight card size; using Medium: {error:#}");
+            CommentHighlightSize::default()
+        }
+    }
+}
+
+/// `comments.highlight.size.set`: keep the size and tell every window. The
+/// next card is drawn at it.
+pub fn set_comment_highlight_size(
+    state: &AppState,
+    size: CommentHighlightSize,
+) -> anyhow::Result<CommentHighlightSizeSetting> {
+    state
+        .database
+        .save_setting(COMMENT_HIGHLIGHT_SIZE_KEY, &size)?;
+    let setting = CommentHighlightSizeSetting { size };
+    state.emit_event(COMMENT_HIGHLIGHT_SIZE_EVENT, setting);
+    Ok(setting)
+}
+
 impl From<CommentHighlightAnchor> for OverlayPlacement {
     fn from(anchor: CommentHighlightAnchor) -> Self {
         Self::new(None, anchor)
@@ -411,14 +473,38 @@ async fn draw_highlight_cards(
         .map(|canvas| (canvas.width, canvas.height));
     let cache = state.chat_images.clone();
     let milestone = params.milestone.clone();
-    let (rect, vertical_rect) = (params.rect, params.vertical_rect);
+    let scale = load_comment_highlight_size(&state.database).scale();
+    // A talk show's runner fits a card sent without a rect into its own
+    // default place, so that card keeps no rect; everywhere else the card
+    // wraps to, and is blitted into, its rect at the size.
+    let talk_show = crate::cloud_talk_show_room_show_id(state).is_some();
+    let stream = card_canvas(
+        (width, height),
+        params.rect,
+        params.anchor,
+        scale,
+        talk_show,
+    );
+    params.rect = stream.rect;
+    let vertical = vertical.map(|canvas| {
+        let card = card_canvas(
+            canvas,
+            params.vertical_rect,
+            params.anchor,
+            scale,
+            talk_show,
+        );
+        params.vertical_rect = card.rect;
+        card
+    });
     let (horizontal, vertical) = tokio::task::spawn_blocking(move || {
         draw_card_pngs(
             &cache,
             &message,
             milestone.as_ref(),
-            ((width, height), rect),
-            vertical.map(|canvas| (canvas, vertical_rect)),
+            scale,
+            stream,
+            vertical,
         )
     })
     .await
@@ -431,7 +517,49 @@ async fn draw_highlight_cards(
     Ok(())
 }
 
-type CardCanvas = ((u32, u32), Option<OverlayRect>);
+/// One canvas a card is drawn for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CardCanvas {
+    canvas: (u32, u32),
+    /// The rect at the size: the card wraps to its width.
+    rect: Option<OverlayRect>,
+    /// The tallest the drawn card may be, in canvas pixels.
+    max_height_px: Option<f64>,
+}
+
+/// The card's canvas at a size: the placed rect (or the anchor's corner when
+/// none was sent) widened by the size inside the safe area, and the height
+/// left to it. A talk show's card sent without a rect keeps none.
+fn card_canvas(
+    canvas: (u32, u32),
+    rect: Option<OverlayRect>,
+    anchor: CommentHighlightAnchor,
+    scale: f64,
+    keep_missing_rect: bool,
+) -> CardCanvas {
+    use crate::overlay_layout::{OverlayOrientation, highlight_card_bounds, overlay_snap_rect};
+    if rect.is_none() && keep_missing_rect {
+        return CardCanvas {
+            canvas,
+            rect: None,
+            max_height_px: None,
+        };
+    }
+    let orientation = OverlayOrientation::for_canvas(canvas.0, canvas.1);
+    let placed = rect.unwrap_or_else(|| {
+        overlay_snap_rect(
+            OverlayItem::Highlight,
+            orientation,
+            OverlaySnap::from(anchor),
+        )
+    });
+    let bounds = highlight_card_bounds(placed, orientation, scale);
+    CardCanvas {
+        canvas,
+        rect: Some(bounds.rect),
+        max_height_px: Some((bounds.max_height * f64::from(canvas.1)).floor()),
+    }
+}
 
 /// Blocking: one card per canvas as base64 PNGs (what the renderer sent),
 /// the images decoded once for both.
@@ -439,6 +567,7 @@ fn draw_card_pngs(
     cache: &crate::chat_images::ChatImages,
     message: &LiveChatMessage,
     milestone: Option<&CommentHighlightMilestone>,
+    scale: f64,
     stream: CardCanvas,
     vertical: Option<CardCanvas>,
 ) -> anyhow::Result<(String, Option<String>)> {
@@ -447,7 +576,11 @@ fn draw_card_pngs(
     };
     use base64::Engine as _;
 
-    let card = |(canvas, rect): CardCanvas| match milestone {
+    let card = |CardCanvas {
+                    canvas,
+                    rect,
+                    max_height_px,
+                }: CardCanvas| match milestone {
         Some(milestone) => OverlayState::Milestone(MilestoneCardState {
             name: milestone.name.clone(),
             label: milestone.label.clone(),
@@ -457,8 +590,15 @@ fn draw_card_pngs(
             canvas_width: canvas.0,
             canvas_height: canvas.1,
             rect,
+            scale,
         }),
-        None => OverlayState::Highlight(overlay_raster::highlight_card(message, canvas, rect)),
+        None => OverlayState::Highlight(overlay_raster::highlight_card(
+            message,
+            canvas,
+            rect,
+            scale,
+            max_height_px,
+        )),
     };
     let stream_card = card(stream);
     let wanted = stream_card.wanted_images();
@@ -1109,6 +1249,171 @@ pub(crate) mod tests {
             preparation_blocker: None,
             commit_blocker: None,
         }
+    }
+
+    /// Owner fix list, 2026-12-17 (coordinator call): Medium for a streamer
+    /// who never picked, existing streamers included; a pick is kept.
+    #[test]
+    fn the_card_size_defaults_to_medium_and_keeps_a_pick() {
+        let state = test_state();
+        assert_eq!(
+            load_comment_highlight_size(&state.database),
+            CommentHighlightSize::Medium
+        );
+        let mut events = state.events.subscribe();
+        let saved = set_comment_highlight_size(&state, CommentHighlightSize::Large).unwrap();
+        assert_eq!(saved.size, CommentHighlightSize::Large);
+        assert_eq!(
+            load_comment_highlight_size(&state.database),
+            CommentHighlightSize::Large
+        );
+        let event = events.try_recv().expect("the size change is announced");
+        assert_eq!(event.event, COMMENT_HIGHLIGHT_SIZE_EVENT);
+        assert_eq!(event.payload, serde_json::json!({ "size": "large" }));
+        // A row nobody can read is Medium, never an error.
+        state
+            .database
+            .save_setting(COMMENT_HIGHLIGHT_SIZE_KEY, &serde_json::json!("huge"))
+            .unwrap();
+        assert_eq!(
+            load_comment_highlight_size(&state.database),
+            CommentHighlightSize::Medium
+        );
+        // The wire: `{size}` in kebab case, nothing else.
+        for (wire, size) in [
+            ("small", CommentHighlightSize::Small),
+            ("medium", CommentHighlightSize::Medium),
+            ("large", CommentHighlightSize::Large),
+        ] {
+            let parsed: CommentHighlightSizeSetting =
+                serde_json::from_value(serde_json::json!({ "size": wire })).unwrap();
+            assert_eq!(parsed.size, size);
+        }
+        for refused in [
+            serde_json::json!({ "size": "huge" }),
+            serde_json::json!({ "size": "small", "extra": true }),
+        ] {
+            assert!(serde_json::from_value::<CommentHighlightSizeSetting>(refused).is_err());
+        }
+        assert_eq!(CommentHighlightSize::Small.scale(), 1.0);
+        assert!(CommentHighlightSize::Small.scale() < CommentHighlightSize::Medium.scale());
+        assert!(CommentHighlightSize::Medium.scale() < CommentHighlightSize::Large.scale());
+    }
+
+    /// The drawn card's body on its canvas after the compositor's blit,
+    /// `(left, top, right, bottom)` in canvas pixels, and the bitmap's size.
+    fn drawn_card(
+        message: &LiveChatMessage,
+        canvas: (u32, u32),
+        rect: Option<OverlayRect>,
+        size: CommentHighlightSize,
+    ) -> ((f64, f64, f64, f64), (u32, u32)) {
+        use crate::overlay_raster::{self, OverlayImages, OverlayState};
+        let card = card_canvas(
+            canvas,
+            rect,
+            CommentHighlightAnchor::BottomLeft,
+            size.scale(),
+            false,
+        );
+        let state = OverlayState::Highlight(overlay_raster::highlight_card(
+            message,
+            canvas,
+            card.rect,
+            size.scale(),
+            card.max_height_px,
+        ));
+        let image = overlay_raster::render_with_images(&state, &OverlayImages::default())
+            .expect("the card draws");
+        let (width, height) = (image.width, image.height);
+        let (source_left, dest_left, dest_top, _) = crate::overlay_layout::overlay_blit_layout(
+            width as usize,
+            height as usize,
+            canvas.0 as usize,
+            canvas.1 as usize,
+            card.rect.unwrap(),
+            0,
+        );
+        // The shadow margin around the card (`highlight::render`).
+        let text_font_px = (f64::from(canvas.0.max(canvas.1)) / 48.0 * size.scale())
+            .round()
+            .max((20.0 * size.scale()).round());
+        let pad = (text_font_px * 0.6).round();
+        let left = dest_left as f64 - source_left as f64 + pad;
+        let top = dest_top as f64 + pad;
+        let body = (
+            left,
+            top,
+            left + f64::from(width) - 2.0 * pad,
+            top + f64::from(height) - 2.0 * pad,
+        );
+        (body, (width, height))
+    }
+
+    /// Owner fix list, 2026-12-17: a long message on every size wraps and
+    /// stays inside the canvas safe area on 16:9 and 9:16, from every
+    /// corner, and each size draws a bigger card than the one before.
+    #[test]
+    fn a_long_message_on_a_large_card_stays_inside_the_safe_area() {
+        use crate::overlay_layout::{OverlayOrientation, overlay_safe_margins, overlay_snap_rect};
+        let mut long = message(LiveChatEventType::Message, false);
+        long.message_text = "This is a very long chat message that keeps going and going so \
+            that it has to wrap over several lines on the card, and then some more words \
+            after that so the third line is cut with an ellipsis at the end of the card"
+            .to_string();
+        for canvas in [(1920, 1080), (1080, 1920), (1280, 720), (720, 1280)] {
+            let orientation = OverlayOrientation::for_canvas(canvas.0, canvas.1);
+            let (side, top, bottom) = overlay_safe_margins(orientation);
+            let (w, h) = (f64::from(canvas.0), f64::from(canvas.1));
+            for snap in [
+                OverlaySnap::TopLeft,
+                OverlaySnap::TopRight,
+                OverlaySnap::BottomLeft,
+                OverlaySnap::BottomRight,
+            ] {
+                let rect = overlay_snap_rect(OverlayItem::Highlight, orientation, snap);
+                let mut last = (0, 0);
+                for size in [
+                    CommentHighlightSize::Small,
+                    CommentHighlightSize::Medium,
+                    CommentHighlightSize::Large,
+                ] {
+                    let ((left, card_top, right, card_bottom), drawn) =
+                        drawn_card(&long, canvas, Some(rect), size);
+                    let at = format!("{canvas:?} {snap:?} {size:?}");
+                    assert!(left >= (side * w).floor() - 1.0, "{at}: left {left}");
+                    assert!(
+                        right <= ((1.0 - side) * w).ceil() + 1.0,
+                        "{at}: right {right}"
+                    );
+                    assert!(card_top >= (top * h).floor() - 1.0, "{at}: top {card_top}");
+                    assert!(
+                        card_bottom <= ((1.0 - bottom) * h).ceil() + 1.0,
+                        "{at}: bottom {card_bottom}"
+                    );
+                    assert!(drawn.1 > last.1, "{at}: taller than the size before");
+                    last = drawn;
+                }
+            }
+        }
+    }
+
+    /// A big card in a rect with little room gives up lines, never the safe
+    /// area.
+    #[test]
+    fn a_big_card_short_of_room_drops_lines_to_fit() {
+        use crate::overlay_layout::{OverlayOrientation, overlay_safe_margins};
+        let mut long = message(LiveChatEventType::Message, false);
+        long.message_text = "word ".repeat(80);
+        // It hugs the bottom, its bottom just past the middle of the canvas.
+        let rect = OverlayRect::new(0.0225, 0.49, 0.6, 0.02);
+        assert!(rect.bottom_gravity());
+        let (_, top, _) = overlay_safe_margins(OverlayOrientation::Horizontal);
+        let ((_, card_top, _, _), cramped) =
+            drawn_card(&long, (1920, 1080), Some(rect), CommentHighlightSize::Large);
+        assert!(card_top >= (top * 1080.0).floor() - 1.0, "top {card_top}");
+        let (_, roomy) = drawn_card(&long, (1920, 1080), None, CommentHighlightSize::Large);
+        assert!(cramped.1 < roomy.1, "fewer lines: {cramped:?} vs {roomy:?}");
     }
 
     #[test]

@@ -31,6 +31,7 @@ use videorc_app_core::livestream::chat_commands::{
     ChatCommandReplyFailed, ChatCommandsSummary, failure_key, reply_failed_line,
 };
 use videorc_app_core::protocol::ScreenPrivacyReason;
+use videorc_app_core::stream_manager::buddy::{CommentMarks, row_mark};
 use videorc_app_core::stream_manager::completions::{
     BannerCommandAction, BannerRef, CompletionRow, ComposerCommand, DEFAULT_CLIP_SECONDS,
     EDIT_CHAT_COMMANDS, MARKER_LABEL_MAX_CHARS, SoundCommandAction, SoundRef,
@@ -293,6 +294,9 @@ pub struct ChatPane {
     sign_in_rows: Vec<pane::SignInRow>,
     /// P958: live open question message ids fed from Sidekick (restored after History).
     live_question_messages: Vec<String>,
+    /// The flags the rows mark (`CohostMarks`), from the Sidekick pane:
+    /// Sidekick's, and Videorc's own spam check's with Sidekick off.
+    flag_marks: Rc<CommentMarks>,
     /// P963: chat command replies that couldn't go out in this session.
     command_failures: Vec<ChatCommandReplyFailed>,
     /// P963: failure keys dismissed by the streamer in this session.
@@ -537,6 +541,7 @@ impl ChatPane {
             toaster,
             sign_in_rows,
             live_question_messages: Vec::new(),
+            flag_marks: Rc::new(CommentMarks::default()),
             command_failures,
             dismissed_failures: HashSet::new(),
             list_focus,
@@ -1223,7 +1228,8 @@ impl ChatPane {
 
     /// Cache images drawn by the chat rows, newest first, strictly capped at
     /// `MEDIA_CACHE`. Evicted entries release their GPU textures through
-    /// `cx.drop_image` (`Picture::release`).
+    /// `Picture::release` (`chat_media::release_render_image` for decoded
+    /// pictures, `release_image` for cached ones; both deferred).
     fn warm_media(&mut self, cx: &mut Context<Self>) {
         let mut wanted: Vec<(String, bool)> = Vec::new();
         for message in self.messages.iter().rev() {
@@ -2209,6 +2215,14 @@ impl ChatPane {
         self.focus_composer(window, cx);
     }
 
+    /// The flags the chat rows mark, as the Sidekick pane last saw them.
+    pub fn set_flag_marks(&mut self, marks: CommentMarks, cx: &mut Context<Self>) {
+        if *self.flag_marks != marks {
+            self.flag_marks = Rc::new(marks);
+            cx.notify();
+        }
+    }
+
     /// Sidekick's open question message ids (P958): enables the `Questions`
     /// filter chip + menu checkbox while live.
     pub fn set_question_messages(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
@@ -3090,6 +3104,7 @@ impl Render for ChatPane {
             let requesting = Rc::new(requesting);
             let painted_images = self.painted_images.clone();
             let row_callbacks = Rc::new(row_callbacks);
+            let flag_marks = self.flag_marks.clone();
             div()
                 .id("chat-messages-host")
                 .flex_1()
@@ -3145,8 +3160,11 @@ impl Render for ChatPane {
                                 );
                                 let operation = latest.get(message.id.as_str());
                                 let in_flight = requesting.iter().any(|id| id == &message.id);
-                                let active_focused = list_focused
-                                    && active_id.as_deref() == Some(message.id.as_str());
+                                let active_focused = videorc_app_core::chat::view::row_focus_ring(
+                                    list_focused,
+                                    window.last_input_was_keyboard(),
+                                    active_id.as_deref() == Some(message.id.as_str()),
+                                );
                                 // The old column's 2 px gap, above every row but the first.
                                 div()
                                     .w_full()
@@ -3165,6 +3183,7 @@ impl Render for ChatPane {
                                         &pictures,
                                         &painted_images,
                                         &row_callbacks,
+                                        row_mark(&flag_marks, &message.id),
                                     ))
                                     .into_any_element()
                             })
@@ -3695,7 +3714,7 @@ fn command_failure_rows(
 /// Reconcile `pictures` against `wanted_newest_first` under a hard `cap`:
 /// - keeps at most `cap` unique URLs (prioritizing newest messages first),
 /// - extracts every evicted entry so the caller can release its GPU texture
-///   with `cx.drop_image` (`Picture::release`),
+///   with `Picture::release` (the deferred `chat_media` release helpers),
 /// - reserves `Picture::Loading` for each missing URL in the kept set and
 ///   returns the list of URLs to fetch.
 fn plan_media_cache(

@@ -7,9 +7,12 @@
 // entry — the full notes live on the website. Alpha entries name the
 // platform and channel and link to the matching download page.
 //
-//   node scripts/notify-discord-release.mjs [releaseId] [--dry-run]
+//   node scripts/notify-discord-release.mjs [releaseId] [--platform linux] [--dry-run]
 //
 // - releaseId defaults to the newest changelog entry (the one just shipped).
+// - --platform names the one platform this post is for, when one entry serves
+//   two that go out at different times (0.39.2-beta.1: macOS, then the Linux
+//   Beta). The post then says "for Linux" and links that download.
 // - --dry-run prints the exact payload without posting.
 //
 // SECURITY: the webhook URL is a post-anywhere credential and this repo is
@@ -38,22 +41,35 @@ function stripInline(text) {
     .trim()
 }
 
-/** Build the short Discord message from a changelog entry. */
-export function buildDiscordReleaseMessage(entry) {
-  const platforms = entry.platforms ?? ['macos']
+/**
+ * Build the short Discord message from a changelog entry. `platform` scopes the
+ * post to one platform the entry lists (a Linux Beta post of a macOS and Linux
+ * entry).
+ */
+export function buildDiscordReleaseMessage(entry, { platform = null } = {}) {
+  const entryPlatforms = entry.platforms ?? ['macos']
+  if (platform !== null && !entryPlatforms.includes(platform)) {
+    throw new Error(`${entry.version} does not list ${platform}.`)
+  }
+  const platforms = platform === null ? entryPlatforms : [platform]
   const isAlpha = entry.channel === 'alpha'
   const version = isAlpha
     ? formatReleaseVersion(entry.version)
     : entry.version.replace(/-beta\.\d+$/, '')
-  const audience = isAlpha ? ` for ${formatPlatforms(platforms)}` : ''
+  const linuxBeta = !isAlpha && platforms.length === 1 && platforms[0] === 'linux'
+  const audience = isAlpha || linuxBeta ? ` for ${formatPlatforms(platforms)}` : ''
   const highlights = entry.highlights
     .slice(0, MAX_HIGHLIGHTS)
     .map((item) => `• ${stripInline(item)}`)
-  const lines = [`🚀 **Videorc ${version}${audience} — ${entry.title}**`, '', ...highlights]
+  const lines = [`🚀 **Videorc ${version}${audience}: ${entry.title}**`, '', ...highlights]
   if (entry.highlights.length > MAX_HIGHLIGHTS) {
     lines.push('', '…and more.')
   }
-  const downloadLine = isAlpha ? alphaDownloadLine(platforms) : null
+  const downloadLine = isAlpha
+    ? alphaDownloadLine(platforms)
+    : linuxBeta
+      ? `Download the Linux Beta: ${DOWNLOAD_CHOOSER_URL}`
+      : null
   if (downloadLine) {
     lines.push('', downloadLine)
   }
@@ -91,7 +107,15 @@ async function main() {
 
   const argv = process.argv.slice(2)
   const dryRun = argv.includes('--dry-run')
-  const releaseId = argv.find((arg) => !arg.startsWith('--'))
+  const platformIndex = argv.indexOf('--platform')
+  const platform = platformIndex === -1 ? null : (argv[platformIndex + 1] ?? '')
+  if (platform !== null && !Object.keys(PLATFORM_LABELS).includes(platform)) {
+    console.error(`--platform is one of ${Object.keys(PLATFORM_LABELS).join(', ')}.`)
+    process.exit(1)
+  }
+  const releaseId = argv.find(
+    (arg, index) => !arg.startsWith('--') && !(platformIndex !== -1 && index === platformIndex + 1)
+  )
 
   const entries = await loadChangelogEntries(join(repoRoot, 'changelog'))
   const entry = releaseId
@@ -102,7 +126,7 @@ async function main() {
     process.exit(1)
   }
 
-  const content = buildDiscordReleaseMessage(entry)
+  const content = buildDiscordReleaseMessage(entry, { platform })
 
   if (dryRun) {
     console.log('--- Discord release message (dry run, not posted) ---')

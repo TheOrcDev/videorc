@@ -16,9 +16,12 @@ use videorc_app_core::stream_manager::buddy::{
     PresenceKind, RowKey, active_alerts, active_recap, active_spotlight, acts_on_ask_copy,
     alert_label, answered_on_air, askers_label, cloud_ai_uses, empty_state_copy, error_detail_text,
     flag_action_label, flag_chip_label, flag_detail, flag_row_key, highlight_message_id, pane_mode,
-    pane_rows, presence_view, priority_label, promise_trigger_label, question_row_key,
+    pane_rows, presence_view_for_start, priority_label, promise_trigger_label, question_row_key,
     resolve_selection, sorted_flags, sorted_questions, unread_badge_label, weather,
     words as pane_words,
+};
+use videorc_app_core::stream_manager::sidekick_start::{
+    RETRY_LABEL, START_FAILED_TITLE, StartPresence,
 };
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::badge::{Badge, BadgeVariant};
@@ -137,7 +140,11 @@ impl SidekickPane {
     /// list on screen it takes you there.
     pub(super) fn cohost_status(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let live = self.chat_session().is_some();
-        let view = presence_view(Some(&self.state), Utc::now(), self.cohost_starting(live));
+        let view = presence_view_for_start(
+            Some(&self.state),
+            Utc::now(),
+            &self.start_presence(live, cx),
+        );
         let label = self
             .cohost
             .flash
@@ -451,7 +458,8 @@ impl SidekickPane {
         let recap = self.recap(now, pending, t, cx);
         let actions = self.action_bar(pending, t, cx);
 
-        body.children(alerts)
+        body.children(self.start_failure(cx))
+            .children(alerts)
             .children(weather_line)
             .children(error)
             .child(list)
@@ -464,6 +472,38 @@ impl SidekickPane {
             .into_any_element()
     }
 
+    /// A start that failed or timed out (owner fix list item 13): the reason
+    /// in the destructive tone and Retry, never "Starting…" forever.
+    fn start_failure(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let StartPresence::Failed { reason } = self.start_presence(true, cx) else {
+            return None;
+        };
+        // The engine already reads this chat (a late start won): no alert.
+        if self.state.status != "off" {
+            return None;
+        }
+        Some(
+            div()
+                .flex_none()
+                .px(px(8.))
+                .pt(px(8.))
+                .child(
+                    Alert::new("cohost-start-failed")
+                        .variant(AlertVariant::Destructive)
+                        .title(START_FAILED_TITLE)
+                        .description(div().child(reason))
+                        .action(
+                            Button::new("cohost-start-retry")
+                                .label(RETRY_LABEL)
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .on_click(cx.listener(|pane, _, _, cx| pane.retry_start(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The triage list (`Sidekick questions and flags`): questions then
     /// flags, ↑ ↓ to walk it, and its keys while it has focus.
     fn triage_list(
@@ -473,7 +513,8 @@ impl SidekickPane {
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = pane_rows(&self.state);
+        let listed = self.listed();
+        let rows = pane_rows(&listed);
         let active = resolve_selection(&rows, self.cohost.selected.as_deref());
         let focused = self.cohost.list_focus.is_focused(window);
         let spotlight =
@@ -506,11 +547,8 @@ impl SidekickPane {
             .on_action(cx.listener(|pane, _: &RemoveFlagged, _, cx| pane.remove_flagged(cx)))
             .on_action(cx.listener(|pane, _: &OpenRow, _, cx| pane.row_key(RowKey::Primary, cx)));
         if rows.is_empty() {
-            let presence = presence_view(
-                Some(&self.state),
-                now,
-                self.cohost_starting(self.chat_session().is_some()),
-            );
+            let start = self.start_presence(self.chat_session().is_some(), cx);
+            let presence = presence_view_for_start(Some(&self.state), now, &start);
             list = list.child(
                 div()
                     .px(px(8.))
@@ -534,7 +572,7 @@ impl SidekickPane {
                 };
                 list = list.child(self.question_row(&question, facts, now, t, cx));
             }
-            for flag in sorted_flags(&self.state.flags) {
+            for flag in sorted_flags(&listed.flags) {
                 let key = flag_row_key(&flag.message_id);
                 let selected = active.as_deref() == Some(key.as_str());
                 list = list.child(self.flag_row(&flag, key, selected, now, t, cx));
@@ -645,7 +683,7 @@ impl SidekickPane {
             })
             .children(talking)
             .when(on_stream, |row| {
-                row.child(Badge::new(pane_words::ON_STREAM).variant(BadgeVariant::Chrome))
+                row.child(Badge::new(pane_words::ON_STREAM).variant(BadgeVariant::Success))
             })
             .children(age(&question.updated_at, now).map(|age| {
                 div()
@@ -734,7 +772,7 @@ impl SidekickPane {
 
     /// The selected row's actions with their keys (`cohost-actions`).
     fn action_bar(&self, pending: bool, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows = pane_rows(&self.state);
+        let rows = pane_rows(&self.listed());
         let active = resolve_selection(&rows, self.cohost.selected.as_deref())?;
         let question = rows.iter().find(|row| row.key == active)?.question;
         let action = |id: &'static str, label: &'static str, key: &'static str, row: RowKey| {

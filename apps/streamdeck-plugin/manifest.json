@@ -103,6 +103,21 @@
       "DisableAutomaticStates": true
     },
     {
+      "UUID": "com.videorc.streamdeck.ring-light-toggle",
+      "Name": "Ring light",
+      "Icon": "imgs/ring-light",
+      "Tooltip": "Turn the ring light on or off.",
+      "States": [
+        {
+          "Image": "imgs/ring-light"
+        },
+        {
+          "Image": "imgs/ring-light"
+        }
+      ],
+      "DisableAutomaticStates": true
+    },
+    {
       "UUID": "com.videorc.streamdeck.scene-apply",
       "Name": "Layout",
       "Icon": "imgs/scene",

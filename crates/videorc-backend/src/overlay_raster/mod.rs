@@ -171,6 +171,8 @@ pub(crate) fn highlight_card(
     message: &LiveChatMessage,
     canvas: (u32, u32),
     rect: Option<OverlayRect>,
+    scale: f64,
+    max_height_px: Option<f64>,
 ) -> HighlightCardState {
     HighlightCardState {
         author_name: message.author_name.clone(),
@@ -182,6 +184,8 @@ pub(crate) fn highlight_card(
         canvas_width: canvas.0,
         canvas_height: canvas.1,
         rect,
+        scale,
+        max_height_px,
     }
 }
 

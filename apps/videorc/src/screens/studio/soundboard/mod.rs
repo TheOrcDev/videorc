@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, EventEmitter, Global, KeyContext, KeyDownEvent, KeyUpEvent, Window, div,
-    prelude::*,
+    Context, Entity, EventEmitter, KeyContext, KeyDownEvent, KeyUpEvent, Window, div, prelude::*,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -45,13 +44,15 @@ use crate::app::bridge::Mirror;
 /// Backend events this section follows; `main.rs` adds them to the filter.
 pub const EVENTS: [&str; 2] = ["sounds.changed", "sounds.playback"];
 
-/// Shared handle to Studio's `SoundboardSection`, so the Stream Manager's
-/// Sounds popover (and debug-only parity seeds) read live board/voice state
-/// and relay play/stop/stop-all through Studio.
+/// Shared handle to Studio's `SoundboardSection`, for the debug-only parity
+/// seeds (`studio-soundboard-parity-seed`).
+#[cfg(debug_assertions)]
 pub(crate) struct SharedSoundboard(pub(crate) Entity<SoundboardSection>);
 
-impl Global for SharedSoundboard {}
+#[cfg(debug_assertions)]
+impl gpui::Global for SharedSoundboard {}
 
+#[cfg(debug_assertions)]
 pub(crate) fn shared(cx: &gpui::App) -> Option<Entity<SoundboardSection>> {
     cx.try_global::<SharedSoundboard>().map(|g| g.0.clone())
 }
@@ -181,6 +182,7 @@ impl SoundboardSection {
             #[cfg(debug_assertions)]
             seed_override: false,
         };
+        #[cfg(debug_assertions)]
         cx.set_global(SharedSoundboard(cx.entity()));
         section.apply_snapshot(&initial, cx);
         let open = section.talk_show.read(cx).value().open;
@@ -322,18 +324,6 @@ impl SoundboardSection {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn board(&self) -> Option<&SoundboardState> {
-        self.board.as_ref()
-    }
-
-    pub(crate) fn voices(&self) -> &[SoundVoice] {
-        &self.voices
-    }
-
-    pub(crate) fn disconnected(&self) -> Option<&'static str> {
-        self.disconnected
     }
 
     fn sounds(&self) -> &[Sound] {

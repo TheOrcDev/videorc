@@ -7,7 +7,9 @@
 pub mod contrast;
 pub mod front_app;
 mod power;
+pub mod spelling;
 pub mod window_capture;
+pub mod window_hooks;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -38,6 +40,39 @@ pub fn set_app_user_model_id(app_id: &str) {
             "[videorc-app] SetCurrentProcessExplicitAppUserModelID({app_id}) failed: 0x{:08x}",
             hr as u32
         );
+    }
+}
+
+/// Makes sure the toast identity's key (`HKCU\Software\Classes\AppUserModelId
+/// \<app_id>`) is whole before any toast: `DisplayName`, and in a package the
+/// `IconUri` of its Videorc icon. The installer writes it; this repairs an
+/// install made before it did, so GPUI never creates the identity on the fly
+/// just before the first toast. A failure is logged and the launch goes on.
+pub fn ensure_toast_identity(app_id: &str) {
+    use videorc_app_core::desktop::windows_toast_identity::{
+        DISPLAY_NAME_VALUE, ICON_URI_VALUE, Registered, aumid_key, packaged_icon, repairs,
+    };
+
+    let exists = |path: &std::path::Path| path.is_file();
+    let icon = std::env::current_exe().ok().and_then(|exe| {
+        videorc_app_core::bundled::packaged_resources_dir(&exe, |name| std::env::var(name).ok())
+            .and_then(|resources| packaged_icon(&resources, exists))
+    });
+    let key = match windows_registry::CURRENT_USER.create(aumid_key(app_id)) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("[videorc-app] could not open the toast identity's key: {error}");
+            return;
+        }
+    };
+    let current = Registered {
+        display_name: key.get_string(DISPLAY_NAME_VALUE).ok(),
+        icon_uri: key.get_string(ICON_URI_VALUE).ok(),
+    };
+    for (name, value) in repairs(&current, icon.as_deref(), exists) {
+        if let Err(error) = key.set_string(name, &value) {
+            eprintln!("[videorc-app] could not write the toast identity's {name}: {error}");
+        }
     }
 }
 
@@ -591,6 +626,29 @@ impl Platform for WindowsOs {
             f64::from(rect.right - rect.left),
             f64::from(rect.bottom - rect.top),
         ))
+    }
+
+    /// `WM_SIZING` keeps the content at `aspect` (gap L3,
+    /// [`window_hooks::lock_aspect`]).
+    fn lock_content_aspect(
+        &self,
+        window: &Window,
+        aspect: (f64, f64),
+        min: (f64, f64),
+    ) -> OsResult<()> {
+        window_hooks::lock_aspect(window, aspect, min)
+    }
+
+    /// The monitor's work area less the window's real frame (gap L3,
+    /// [`window_hooks::content_room`]).
+    fn content_room(&self, window: &Window) -> OsResult<f64> {
+        window_hooks::content_room(window)
+    }
+
+    /// The content resized, the window kept inside its monitor's work area
+    /// (gap L3, [`window_hooks::content_resize`]).
+    fn content_resize(&self, window: &Window, size: (f64, f64)) -> OsResult<Box<dyn FnOnce()>> {
+        window_hooks::content_resize(window, size)
     }
 
     fn window_shown(&self, window: &Window) -> bool {

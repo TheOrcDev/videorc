@@ -355,3 +355,140 @@ mod tests {
         assert!(state.database.scheduled_events().unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plan 266 M7: Upcoming (list_upcoming, edit_upcoming)
+// ---------------------------------------------------------------------------
+
+/// One upcoming stream as an agent sees it: never its ingest or keys.
+fn upcoming_projection(event: &crate::scheduled_streams::ScheduledStreamEvent) -> Value {
+    json!({
+        "id": event.id,
+        "platform": event.provider,
+        "account": event.account_label,
+        "title": event.requested.title,
+        "start": event.start_utc,
+        "privacy": event.requested.privacy,
+        "state": event.lifecycle,
+        "published": event.provider_event_id.is_some(),
+    })
+}
+
+/// `list_upcoming`: the scheduled streams on YouTube and X, soonest first.
+pub async fn list_upcoming(state: &AppState, _agent: &AgentIdentity, _args: Value) -> ToolOutcome {
+    let mut events = match state.database.scheduled_events() {
+        Ok(events) => events,
+        Err(_) => return ToolOutcome::failed("Videorc couldn't read the upcoming streams."),
+    };
+    events.retain(|event| !matches!(event.lifecycle.as_str(), "cancelled" | "complete"));
+    events.sort_by(|a, b| a.start_utc.cmp(&b.start_utc));
+    let upcoming: Vec<Value> = events
+        .into_iter()
+        .map(crate::scheduled_streams::ScheduledStreamEvent::public)
+        .map(|event| upcoming_projection(&event))
+        .collect();
+    ToolOutcome::ok(
+        match upcoming.len() {
+            0 => "No upcoming streams.".to_string(),
+            1 => "1 upcoming stream.".to_string(),
+            count => format!("{count} upcoming streams."),
+        },
+        Some(json!({ "upcoming": upcoming })),
+    )
+}
+
+/// `edit_upcoming`: change a scheduled stream's title, description or
+/// privacy, duplicate it as a draft, or cancel it on the platform, through
+/// Upcoming's own operations. Edit and duplicate ask under the switch (they
+/// change a public listing, R3); cancel always asks.
+pub async fn edit_upcoming(state: &AppState, _agent: &AgentIdentity, args: Value) -> ToolOutcome {
+    let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+    let event = match state.database.scheduled_event(id) {
+        Ok(event) => event,
+        Err(_) => {
+            return ToolOutcome::refused_with(
+                crate::agent_call::codes::NOT_FOUND,
+                "There's no upcoming stream with that id. Call list_upcoming for the ids.",
+            );
+        }
+    };
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("edit");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut params = json!({
+        "operationId": operation,
+        "eventId": event.id,
+        "expectedRevision": event.revision,
+    });
+    let method = match action {
+        "cancel" => "scheduledStreams.cancel",
+        "duplicate" => "scheduledStreams.duplicate",
+        _ => {
+            let mut metadata = event.requested.clone();
+            let mut changed = false;
+            if let Some(title) = args.get("title").and_then(Value::as_str) {
+                metadata.title = title.to_string();
+                changed = true;
+            }
+            if let Some(description) = args.get("description").and_then(Value::as_str) {
+                metadata.description = description.to_string();
+                changed = true;
+            }
+            if let Some(privacy) = args.get("privacy").and_then(Value::as_str) {
+                metadata.privacy = privacy.to_string();
+                changed = true;
+            }
+            if !changed {
+                return ToolOutcome::refused_with(
+                    crate::agent_call::codes::INVALID,
+                    "Say what to change: title, description or privacy.",
+                );
+            }
+            params["metadata"] = serde_json::to_value(&metadata).unwrap_or(Value::Null);
+            if event.provider_event_id.is_some() {
+                "scheduledStreams.update"
+            } else {
+                "scheduledStreams.saveDraft"
+            }
+        }
+    };
+    if let Err(error) = crate::scheduled_streams_service::dispatch(state, method, params).await {
+        return ToolOutcome::refused(error.to_string());
+    }
+    let deadline = Instant::now() + SCHEDULE_WAIT;
+    match settle(state, &operation, deadline).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return ToolOutcome::ok(
+                "The platform is still working on it. Check list_upcoming in a moment.",
+                Some(json!({ "id": event.id, "action": action, "done": false })),
+            );
+        }
+        Err(sentence) => return ToolOutcome::refused(sentence),
+    }
+    ToolOutcome::ok(
+        match action {
+            "cancel" => "The stream is cancelled on the platform.",
+            "duplicate" => "Duplicated as a draft in Upcoming.",
+            _ => "The upcoming stream is updated.",
+        },
+        Some(json!({ "id": event.id, "action": action, "done": true })),
+    )
+}
+
+#[cfg(test)]
+mod upcoming_tests {
+    use super::*;
+    use crate::agent_mcp::test_support::{connect_agent, test_state};
+
+    #[tokio::test]
+    async fn the_upcoming_tools_list_nothing_and_refuse_an_unknown_id() {
+        let state = test_state();
+        let (agent, _) = connect_agent(&state, "Cursor");
+        let listed = list_upcoming(&state, &agent, json!({})).await;
+        assert_eq!(listed.text, "No upcoming streams.");
+        assert_eq!(listed.structured.unwrap()["upcoming"], json!([]));
+        let missing =
+            edit_upcoming(&state, &agent, json!({ "id": "nope", "action": "cancel" })).await;
+        assert_eq!(missing.code, Some(crate::agent_call::codes::NOT_FOUND));
+    }
+}

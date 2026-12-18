@@ -597,6 +597,7 @@ impl StudioSmoke {
             app: None,
             window_title: None,
             display_uuid: None,
+            builtin: None,
             id: id.to_string(),
             name: name.to_string(),
             kind,
@@ -1216,6 +1217,7 @@ impl StudioSmoke {
                         session_id: Some("smoke-rec-1".to_string()),
                         output_path: Some(output_path),
                         at: Instant::now(),
+                        ended_by_windows: false,
                     }));
                     seed.microphone_notice = Some(None);
                 }

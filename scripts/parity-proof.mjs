@@ -68,6 +68,7 @@ import {
   lookParams,
   ownedProcessTree,
   platformModifiers,
+  playerPictureProblem,
   parseHidIdleTime,
   parseProcessTable,
   PROCESS_TABLE_TIMEOUT_MS,
@@ -1005,6 +1006,25 @@ try {
     }
   }
 
+  // A scenario's `picture: { samples = 2, gapMs = 1200 }` (gap B5, P1353): the open player's slot read `samples` times,
+  // `gapMs` apart, through `session-player-sample`, once a run (the first look). The reads go on the state's result as
+  // `picture`, which a row with `picture: true` judges (`playerPictureProblem`: lit, and moving between reads).
+  const readPicture = async (scenarioId, { samples = 2, gapMs = 1200 } = {}) => {
+    const reads = []
+    for (let i = 0; i < samples; i++) {
+      if (i > 0) await sleep(gapMs)
+      reads.push(
+        await command('session-player-sample', {}, 30_000).catch((error) => ({
+          error: error.message
+        }))
+      )
+    }
+    const picture = { samples: reads }
+    const problem = playerPictureProblem(picture)
+    log(`${scenarioId}: player picture ${problem ? `FAIL ${problem}` : 'lit and moving'}`)
+    return picture
+  }
+
   const only = values.only ? values.only.split(',') : null
   for (const scenario of scenarioSet.filter((entry) => !only || only.includes(entry.id))) {
     currentId = scenario.id
@@ -1033,6 +1053,9 @@ try {
               // `settleMs` (900 by default): how long the state settles before its shot and tree. A state whose words
               // last a moment (a 1.5 s "Copied") sets it low, so the tree is read while they show.
               await sleep(scenario.settleMs ?? 900)
+              if (scenario.picture && look === looks[0]) {
+                result.picture = await readPicture(scenario.id, scenario.picture)
+              }
               await shoot(
                 recordPath(scenario.id, `${scenario.id}-${look}.png`),
                 `${scenario.id}-${look}`

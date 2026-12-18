@@ -345,6 +345,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "session-player-geometry",
     // L6: open a recording in the Library's player (its Markers item).
     "session-player-open",
+    // Gap B5: the player's slot captured and read for a picture (lit, and
+    // moving between two reads), so P1353 is proven by pixels.
+    "session-player-sample",
     // S2.3b: the Studio slot's rect, which Electron's probes read from the
     // DOM with `eval-js`.
     "studio-dock-slot",
@@ -469,6 +472,17 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     // `window.__videorcSmokeScheduledStreams` (`state`, `mutate`).
     "scheduled-mutate",
     "scheduled-state",
+    // Plan 263 R2: the ring light's settings and on/off through the
+    // controller's own paths, and the native panel as AppKit reports it. A
+    // smoke run's presentation is invisible (its layers clear) unless its
+    // launch env asks; these never change that. Never packaged.
+    "ring-light-set",
+    "ring-light-state",
+    // Plan 263: the main window closed as its close button closes it (a
+    // smoke-launched app may have no active window for Close Window).
+    // Debug builds only; never packaged.
+    #[cfg(debug_assertions)]
+    "main-window-close",
     // S3.0b: the UI driver, what Electron's smokes do with `eval-js` and the
     // DOM: read a window's accessibility tree, find an element by its
     // accessible name, role or element id, click it, type and press keys into

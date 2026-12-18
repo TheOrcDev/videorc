@@ -175,6 +175,14 @@ export interface StudioActionContext {
   ) => Promise<StudioActionOutcome>
   /** The Gain faders: whole dB, written to captureConfig.audio as they do. */
   setAudioGain?: (patch: { microphoneGainDb?: number; systemAudioGainDb?: number }) => void
+  /** Microphone sync, as the Sync slider shows it and writes it
+   * (`applySyncChange`): a trim is user-set, a reset puts the default back
+   * and clears the flag. Applies from the next recording or stream. */
+  microphoneSync?: {
+    offsetMs: number
+    userSet: boolean
+    set: (offsetMs: number, reason: 'input' | 'reset') => void
+  }
   /** The Live captions switch, and why it can't turn on. */
   captions?: {
     enabled: boolean

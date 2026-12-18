@@ -1248,8 +1248,8 @@ mod win {
     use videorc_app_core::updater::rules::mirror::UpdateFailure;
     use videorc_app_core::updater::rules::second_feed::FeedBases;
     use videorc_app_core::updater::rules::windows_install::{
-        PENDING_INSTALLER_FILENAME, WindowsInstallPlan, admit_windows_installer,
-        effective_publisher_names, launch_windows_installer,
+        PENDING_INSTALLER_FILENAME, QuitInstall, admit_windows_installer,
+        effective_publisher_names, launch_windows_installer, quit_install,
     };
     use videorc_app_core::updater::rules::windows_pilot::{
         PilotConfigError, UpdaterEnvironment, consume_windows_updater_startup_config,
@@ -1626,7 +1626,7 @@ mod win {
         let Some(updates) = UPDATES.get() else {
             return;
         };
-        let Some(mut ready) = updates
+        let Some(ready) = updates
             .ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1634,47 +1634,53 @@ mod win {
         else {
             return;
         };
-        if !backend_stopped {
-            eprintln!(
-                "[videorc-app] [updater] not installing {}: the backend didn't confirm its stop",
-                ready.version
-            );
-            drop(ready.lock_file);
-            return;
-        }
-        // Re-verify the locked file's exact size + SHA-512 right before spawn.
-        let intact = ready.lock_file.seek(SeekFrom::Start(0)).is_ok()
-            && matches!(
-                verify_download(&mut ready.lock_file, &ready.package),
-                Ok(Ok(()))
-            );
-        if !intact {
-            eprintln!(
-                "[videorc-app] [updater] refusing to launch {}: installer failed pre-launch integrity check",
-                ready.version
-            );
-            drop(ready.lock_file);
-            let _ = fs::remove_file(&ready.installer);
-            return;
-        }
-        let plan = WindowsInstallPlan {
-            installer: ready.installer,
-            version: ready.version,
-            silent: true,
-            relaunch: updates.relaunch.load(Ordering::SeqCst),
-        };
-        // Keep `ready.lock_file` alive across `launch_windows_installer` so the
-        // image cannot be swapped between re-verification and `CreateProcess`.
-        match launch_windows_installer(&plan) {
-            Ok(pid) => eprintln!(
-                "[videorc-app] [updater] installing {} after the quit (installer pid {})",
-                plan.version, pid
+        let Ready {
+            installer,
+            version,
+            package,
+            mut lock_file,
+        } = ready;
+        // Re-verify the locked file's exact size + SHA-512 right before spawn
+        // (only once the backend confirmed its stop).
+        let decision = quit_install(
+            backend_stopped,
+            || {
+                lock_file.seek(SeekFrom::Start(0)).is_ok()
+                    && matches!(verify_download(&mut lock_file, &package), Ok(Ok(())))
+            },
+            installer.clone(),
+            version.clone(),
+            updates.relaunch.load(Ordering::SeqCst),
+        );
+        match decision {
+            QuitInstall::KeepForNextLaunch => eprintln!(
+                "[videorc-app] [updater] not installing {version}: the backend didn't confirm its stop"
             ),
-            Err(error) => {
-                eprintln!("[videorc-app] [updater] the Windows installer couldn't start: {error}")
+            QuitInstall::Discard => {
+                eprintln!(
+                    "[videorc-app] [updater] refusing to launch {version}: installer failed pre-launch integrity check"
+                );
+                drop(lock_file);
+                let _ = fs::remove_file(&installer);
+                return;
             }
+            // Keep `lock_file` alive across `launch_windows_installer` so the
+            // image cannot be swapped between re-verification and `CreateProcess`.
+            // The installer stages the new version beside this one and swaps it
+            // in, or puts every item back (WC-4.3).
+            QuitInstall::Launch(plan) => match launch_windows_installer(&plan) {
+                Ok(pid) => eprintln!(
+                    "[videorc-app] [updater] installing {} after the quit (installer pid {})",
+                    plan.version, pid
+                ),
+                Err(error) => {
+                    eprintln!(
+                        "[videorc-app] [updater] the Windows installer couldn't start: {error}"
+                    )
+                }
+            },
         }
-        drop(ready.lock_file);
+        drop(lock_file);
     }
 }
 

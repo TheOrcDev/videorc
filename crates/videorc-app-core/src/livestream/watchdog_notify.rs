@@ -43,21 +43,60 @@ pub enum Reason {
 
 /// `watchdogNotificationWords`: "Videorc: your microphone is muted" /
 /// "Muted for 0:42 on the livestream. Click to open the Studio."
+/// Only a title that opens with one of the watchdog's own words starts
+/// lowercase; any other opening is a destination's name, a platform's or
+/// one the streamer gave it, and stays as written ("Videorc: YouTube has
+/// been down for 0:20", "Videorc: Backup server has been down for 0:20").
 pub fn notification_words(alert: &WatchdogAlert) -> (String, String) {
     let bare = alert
         .title
         .strip_suffix(" on the livestream")
         .unwrap_or(&alert.title);
-    let mut chars = bare.chars();
-    let title = match chars.next() {
-        Some(first) => format!("Videorc: {}{}", first.to_lowercase(), chars.as_str()),
-        None => "Videorc:".to_string(),
+    let title = if bare.is_empty() {
+        "Videorc:".to_string()
+    } else if opens_with_own_word(bare) {
+        let mut chars = bare.chars();
+        let first = chars.next().map(|c| c.to_lowercase().to_string());
+        format!("Videorc: {}{}", first.unwrap_or_default(), chars.as_str())
+    } else {
+        format!("Videorc: {bare}")
     };
     let body = match muted_clock(&alert.detail) {
         Some(clock) => format!("Muted for {clock} on the livestream. Click to open the Studio."),
         None => format!("{} Click to open the Studio.", alert.detail.trim_end()),
     };
     (title, body)
+}
+
+/// The first words of the backend's own watchdog titles
+/// (`crates/videorc-backend/src/watchdog/checks.rs`): "Your microphone is
+/// muted", "Viewers hear nothing", "No voice for 5 minutes", "Nobody is
+/// receiving your stream", "Connection too slow…", "Sound and picture are
+/// drifting apart", "Be right back for…", "Still there?", "Streaming to
+/// {label} stopped", "The picture has stopped", "You're not in the room",
+/// "Chat says…". Every other title opens with a destination's label.
+const OWN_OPENING_WORDS: [&str; 13] = [
+    "Your",
+    "Viewers",
+    "No",
+    "Nobody",
+    "Connection",
+    "Sound",
+    "Be",
+    "Still",
+    "Streaming",
+    "The",
+    "You're",
+    "You\u{2019}re",
+    "Chat",
+];
+
+fn opens_with_own_word(title: &str) -> bool {
+    let first = title
+        .split(|c: char| c.is_whitespace() || c == '?')
+        .next()
+        .unwrap_or_default();
+    OWN_OPENING_WORDS.contains(&first)
 }
 
 /// `/^Muted for (\d+:\d{2}(?::\d{2})?)\./`: the mute's live clock.
@@ -277,6 +316,95 @@ mod tests {
         );
         assert_eq!(muted_clock("Muted for 1:02:03. x"), Some("1:02:03"));
         assert_eq!(muted_clock("Muted for 2:3. x"), None);
+    }
+
+    #[test]
+    fn a_destination_name_keeps_its_case() {
+        let title = |words: &str| {
+            let mut alert = alert("p", "critical");
+            alert.title = words.into();
+            notification_words(&alert).0
+        };
+        assert_eq!(
+            title("YouTube dropped the stream"),
+            "Videorc: YouTube dropped the stream"
+        );
+        assert_eq!(
+            title("YouTube has been down for 0:20"),
+            "Videorc: YouTube has been down for 0:20"
+        );
+        assert_eq!(
+            title("Twitch (main) isn't receiving your stream"),
+            "Videorc: Twitch (main) isn't receiving your stream"
+        );
+        assert_eq!(
+            title("Kick ended the broadcast"),
+            "Videorc: Kick ended the broadcast"
+        );
+        assert_eq!(title("X reports a problem"), "Videorc: X reports a problem");
+        assert_eq!(
+            title("Custom RTMP has been down for 0:20"),
+            "Videorc: Custom RTMP has been down for 0:20"
+        );
+        // A destination the streamer named.
+        assert_eq!(
+            title("Backup server has been down for 0:20"),
+            "Videorc: Backup server has been down for 0:20"
+        );
+        assert_eq!(
+            title("Nobody's Relay reports no audio"),
+            "Videorc: Nobody's Relay reports no audio"
+        );
+        assert_eq!(title(""), "Videorc:");
+    }
+
+    #[test]
+    fn the_watchdogs_own_titles_start_lowercase() {
+        let title = |words: &str| {
+            let mut alert = alert("o", "critical");
+            alert.title = words.into();
+            notification_words(&alert).0
+        };
+        for (backend, toast) in [
+            (
+                "Your microphone is silent on the livestream",
+                "Videorc: your microphone is silent",
+            ),
+            ("Viewers hear nothing", "Videorc: viewers hear nothing"),
+            ("No voice for 5 minutes", "Videorc: no voice for 5 minutes"),
+            (
+                "Nobody is receiving your stream",
+                "Videorc: nobody is receiving your stream",
+            ),
+            (
+                "Connection too slow for 2 minutes",
+                "Videorc: connection too slow for 2 minutes",
+            ),
+            (
+                "Sound and picture are drifting apart",
+                "Videorc: sound and picture are drifting apart",
+            ),
+            (
+                "Be right back for 10 minutes",
+                "Videorc: be right back for 10 minutes",
+            ),
+            ("Still there?", "Videorc: still there?"),
+            (
+                "Streaming to Twitch (main) stopped",
+                "Videorc: streaming to Twitch (main) stopped",
+            ),
+            (
+                "The picture has stopped",
+                "Videorc: the picture has stopped",
+            ),
+            ("You're not in the room", "Videorc: you're not in the room"),
+            (
+                "Chat says they can't hear you",
+                "Videorc: chat says they can't hear you",
+            ),
+        ] {
+            assert_eq!(title(backend), toast, "{backend}");
+        }
     }
 
     #[test]

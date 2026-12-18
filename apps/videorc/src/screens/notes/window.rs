@@ -110,6 +110,64 @@ pub fn smoke_reset_flush_state(cx: &mut App) {
     }
 }
 
+const NOTES_NOT_LOADED: &str =
+    "Notes couldn't load its text. Ask the streamer to press Retry in the Notes window.";
+
+/// Plan 266 M8: an agent reads Notes, appends a line, or replaces the text.
+/// The open window's text changes as typing would (and is saved); with the
+/// window closed, the file. Answers the text as it now is.
+pub fn agent_notes(
+    append: Option<String>,
+    replace: Option<String>,
+    cx: &mut App,
+) -> Result<String, String> {
+    let Some(open) = cx.try_global::<Open>() else {
+        return Err("Notes isn't available in this copy of Videorc.".to_string());
+    };
+    let next_text = |current: &str| -> Option<String> {
+        if let Some(text) = &replace {
+            return Some(notes::clamp_text(text));
+        }
+        let line = append.as_ref()?;
+        let joined = if current.is_empty() || current.ends_with('\n') {
+            format!("{current}{line}")
+        } else {
+            format!("{current}\n{line}")
+        };
+        Some(notes::clamp_text(&joined))
+    };
+    if let Some(window) = open.window {
+        return window
+            .update(cx, |this, window, cx| {
+                // Review #3155 (16): after a failed load the window holds no
+                // text of the file; reading or writing it would answer the
+                // wrong words or hide the file behind the agent's.
+                if this.load_failed {
+                    return Err(NOTES_NOT_LOADED.to_string());
+                }
+                let current = this.text.read(cx).value().to_string();
+                let Some(next) = next_text(&current) else {
+                    return Ok(current);
+                };
+                this.text
+                    .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+                this.flush_save(cx);
+                match this.save {
+                    SaveState::Failed => Err(SAVE_FAILED.to_string()),
+                    _ => Ok(next),
+                }
+            })
+            .unwrap_or_else(|_| Err("Notes went away.".to_string()));
+    }
+    let prefs = open.frame.prefs();
+    let (current, scale) = notes::view::load(&prefs)?;
+    let Some(next) = next_text(&current) else {
+        return Ok(current);
+    };
+    notes::view::save(&prefs, &next, scale)?;
+    Ok(next)
+}
+
 /// The open window's view, for the smoke window commands.
 pub fn view(cx: &App) -> Option<WindowHandle<Notes>> {
     cx.try_global::<Open>().and_then(|open| open.window)
@@ -475,6 +533,25 @@ fn should_blur_notes_editor(editor_focused: bool) -> bool {
     editor_focused
 }
 
+/// The teleprompter area: the editor, then a cover over it that asks for the
+/// arrow. The window is hidden from capture but the pointer is not, so an
+/// I-beam (or the Option crosshair) over "empty" space would show viewers that
+/// notes are there (Electron's `cursor-default` on the Notes textarea). The
+/// cover is painted after the editor, so its arrow wins over the editor's
+/// cursor; its hitbox does not block the mouse, so clicks, drag-select,
+/// right-click and scroll still reach the editor, and the keyboard is
+/// untouched.
+fn notes_body(editor: Textarea) -> gpui::Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .px(px(22.))
+        .py(px(20.))
+        .child(editor)
+        .child(div().absolute().inset_0().cursor_default())
+}
+
 /// Electron's unavailable vs failed: platforms without Keep on top are
 /// unavailable; a platform that tried and failed is failed.
 fn pin_error_for_platform() -> PinError {
@@ -592,22 +669,17 @@ impl Render for Notes {
                 WindowHeader::new(WINDOW_NAME).mac(mac),
             ))
             .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px(px(22.))
-                    .py(px(20.))
-                    .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                        this.blur_editor(window, cx);
-                    }))
-                    .child(
-                        Textarea::new("notes-body", &self.text)
-                            .plain(true)
-                            .disabled(self.load_failed)
-                            .text_size(px(text_size))
-                            .accessibility_label(ARIA_LABEL)
-                            .ground(t.glass_solid),
-                    ),
+                notes_body(
+                    Textarea::new("notes-body", &self.text)
+                        .plain(true)
+                        .disabled(self.load_failed)
+                        .text_size(px(text_size))
+                        .accessibility_label(ARIA_LABEL)
+                        .ground(t.glass_solid),
+                )
+                .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                    this.blur_editor(window, cx);
+                })),
             );
 
         if !self.capture_protected {
@@ -730,5 +802,95 @@ mod tests {
             outside_editor.is_empty(),
             "Escape outside Input must stay free for dialogs and modals"
         );
+    }
+
+    struct Body {
+        state: gpui::Entity<TextareaState>,
+        covered: bool,
+    }
+
+    impl Render for Body {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let editor = Textarea::new("notes-body", &self.state).plain(true);
+            let body = if self.covered {
+                notes_body(editor)
+            } else {
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(22.))
+                    .py(px(20.))
+                    .child(editor)
+            };
+            div().size_full().flex().flex_col().child(body)
+        }
+    }
+
+    fn mount(
+        cx: &mut gpui::TestAppContext,
+        covered: bool,
+    ) -> (gpui::Entity<TextareaState>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            gpui_base::LayoutDirection::Ltr.set_global(cx);
+            gpui_base::init(cx);
+        });
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let state =
+                cx.new(|cx| TextareaState::new(window, cx).default_value("Say hello to chat"));
+            Body { state, covered }
+        });
+        // Without the pointer over it, the window never hands its cursor to
+        // the platform and every test reads the platform's default arrow.
+        window.simulate_pointer_over_window();
+        window.run_until_parked();
+        let state = view.read_with(window, |body, _| body.state.clone());
+        (state, window)
+    }
+
+    /// Over the notes text (inside the padding, on the first line).
+    fn over_text() -> gpui::Point<gpui::Pixels> {
+        gpui::point(px(40.), px(28.))
+    }
+
+    #[gpui::test]
+    fn notes_text_keeps_the_arrow_cursor(cx: &mut gpui::TestAppContext) {
+        let (_, window) = mount(cx, true);
+        window.simulate_mouse_move(over_text(), None, gpui::Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(window.cursor_style(), gpui::CursorStyle::Arrow);
+
+        // Option turns a multi-line editor's cursor into a crosshair; not here.
+        window.simulate_mouse_move(over_text(), None, gpui::Modifiers::alt());
+        window.run_until_parked();
+        assert_eq!(window.cursor_style(), gpui::CursorStyle::Arrow);
+    }
+
+    #[gpui::test]
+    fn bare_editor_shows_the_i_beam(cx: &mut gpui::TestAppContext) {
+        // The control: without the cover the same editor asks for the I-beam,
+        // so the arrow above is the cover's doing.
+        let (_, window) = mount(cx, false);
+        window.simulate_mouse_move(over_text(), None, gpui::Modifiers::none());
+        window.run_until_parked();
+        assert_eq!(window.cursor_style(), gpui::CursorStyle::IBeam);
+    }
+
+    #[gpui::test]
+    fn notes_text_still_takes_clicks_and_typing_under_the_cover(cx: &mut gpui::TestAppContext) {
+        let (state, window) = mount(cx, true);
+        window.simulate_click(over_text(), gpui::Modifiers::none());
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(
+                state.read(cx).focus_handle(cx).is_focused(window),
+                "a click through the cover focuses the editor"
+            );
+        });
+        window.simulate_keystrokes("secondary-a");
+        window.simulate_input("Wave");
+        window.run_until_parked();
+        state.read_with(window, |state, _| {
+            assert_eq!(state.value().to_string(), "Wave");
+        });
     }
 }

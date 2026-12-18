@@ -60,6 +60,17 @@ does nothing, and its settings say to update. A tap refuses while either
 screen is not connected ("That screen isn't connected. Pick your screens
 again."), and says so when the window did not reach its screen.
 
+The key remembers each screen's name as well as its id. While a picked
+screen's id is connected, the key keeps it. macOS gives a monitor a new id
+when you plug it in again, so when the id is gone the key finds the screen
+by its name and keeps working without a new pick. A key picked before it
+saved names learns them the next time both screens are connected. Some
+labels are numbered by the screens' order, which can change after a
+re-plug: two monitors of the same model and size ("DELL U2723QE 1 (2560 ×
+1440)") and a screen Videorc can't name ("Screen 1"). The key never moves by
+those labels, only by id, so after re-plugging twin monitors it may read
+**Pick screens**: pick them again.
+
 ### Stream Deck key states
 
 Each toggle key of the plugin has two states, and Videorc's confirmed state
@@ -179,6 +190,7 @@ Intent params (`kind` + fields):
 | `micMute` / `micUnmute` / `micToggle`                    | —                                        | microphone mute                                                                                                                                                                                                                                                                   |
 | `systemAudioOn` / `systemAudioOff` / `systemAudioToggle` | —                                        | system audio on/off (plan 069); refused while the device cannot run                                                                                                                                                                                                               |
 | `buddyLiveOn` / `buddyLiveOff` / `buddyLiveToggle`       | —                                        | turn Sidekick Live on or off, with the same rules as the Stream Manager: on needs Premium and the Cloud AI consent, and a refused ack says why; off has no gate. While Sidekick's settings load, all three are refused ("Loading your Sidekick settings… Try again in a moment.") |
+| `ringLightOn` / `ringLightOff` / `ringLightToggle`       | —                                        | turn the ring light on or off (plan 263 R7) through the app's own toggle, its three-a-second limit included; refused with the reason when the platform can't draw it, no screen is connected, or the key came too fast |
 | `sceneApply`                                             | `sceneId?`, `screenId?`, `layoutPreset?` | switch by `sceneId`; legacy `layoutPreset` switches to the first scene using it in the current orientation, else "No scene uses {Layout}"; `screenId` changes the screen of the scene on stream (at least one target required; `sceneId` takes precedence over layout)            |
 | `takeoverShow`                                           | `assetId`                                | show a takeover image (BRB etc.)                                                                                                                                                                                                                                                  |
 | `takeoverHide`                                           | —                                        | hide the takeover                                                                                                                                                                                                                                                                 |
@@ -218,7 +230,7 @@ would refuse. The failed ack carries the reason, so a deck key can say why.
 
 - `remote.state` — the full projection on every change:
   `{ sessionState, sessionActive, recordEnabled, streamEnabled, micMuted,
-layoutPreset, activeTakeoverId, windows, systemAudioOn, systemAudioAvailable, savedScenes, activeSavedSceneId, buddyLive, streamManager }`.
+layoutPreset, activeTakeoverId, windows, systemAudioOn, systemAudioAvailable, savedScenes, activeSavedSceneId, buddyLive, ringLight, streamManager }`.
   Render keys from THIS, not from optimistic intent. `systemAudioOn` is what
   the session mixes (the request while idle, or until the session reports
   it) and is always `false` while `systemAudioAvailable` is `false`. An app
@@ -446,6 +458,30 @@ The phone's other words now match the desktop too, with no protocol change:
 the tabs read Chat and Controls, the header reads ON AIR while a livestream
 runs, the on-stream badge reads "On stream", the clear key reads "Take off
 stream", and the stop key reads "End livestream".
+
+### Ring light on the Stream Deck and the phone (plan 263 R7 leak argument)
+
+The Stream Deck's Ring light key turns the ring light (the frame of light
+Videorc draws along one monitor's edges) on or off. The phone shares the
+remote allowlist, so a paired phone can do it too. What crosses the socket is
+one boolean in `remote.state`, `ringLight`, and what a paired device can do is
+send `ringLightOn`, `ringLightOff` or `ringLightToggle` through the existing
+`remote.intent`:
+
+- `ringLight` says only whether the light is on. No screen name or id, no
+  brightness, warmth, width or edge, no capture state crosses the socket.
+- A refused key acks with one of four fixed sentences (the platform's
+  reason, "There's no screen to light.", "Pressed too fast. Press again in a
+  moment.", "Open Videorc's window to use the ring light."), never a
+  screen's name. While the main window is closed (on macOS it only hides)
+  nothing turns the light on: not a key, the shortcut or auto-on.
+- No route is added to the LAN router and nothing is added to `LAN_EVENTS`.
+
+The worst a paired device can do is light or darken the streamer's screen
+edge, which the streamer sees at once. It runs the app's own toggle, so it is
+held to three changes a second (no strobe), it lives only while the main
+window is open, and it never changes what Videorc captures: the light stays
+out of Videorc's own capture as it does from the app.
 
 ### Sidekick Live on the phone (leak argument)
 

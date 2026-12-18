@@ -59,6 +59,9 @@ pub enum RemoteWindow {
     Notes,
     Comments,
     Preview,
+    /// Plan 266 M1: a page of the main window, for an agent's `open_window`
+    /// only (no Stream Deck key names one; `from_name` never answers it).
+    Page(crate::nav::PageId),
 }
 
 impl RemoteWindow {
@@ -84,6 +87,37 @@ pub enum AppRemoteAction {
     StreamManagerFrontOrClose,
     /// The Screen key tapped; revalidated against live displays by the app.
     StreamManagerScreenSwap { presenting: String, monitor: String },
+    /// Plan 263 R7: `ringLightOn`, `ringLightOff`, `ringLightToggle`. The
+    /// light lives in the app's main window; the app answers accepted, or
+    /// the reason it can't (unavailable, or pressed too fast).
+    RingLight(RingLightVerb),
+    /// Plan 266 M5: an agent's Ring light settings, as the light's popover
+    /// sets them. Whole numbers: brightness in percent (10 to 100), width
+    /// in thousandths of the screen's short side (20 to 250), warmth in
+    /// kelvin (2700 to 6500).
+    RingLightSettings {
+        brightness_percent: Option<u32>,
+        width_permille: Option<u32>,
+        warmth_kelvin: Option<u32>,
+    },
+    /// Plan 266 M8: an agent reads Notes (both `None`), appends a line, or
+    /// replaces the text. The app answers accepted with the text as it now
+    /// is in the outcome's message.
+    Notes {
+        append: Option<String>,
+        replace: Option<String>,
+    },
+    /// Plan 266 M8: the notification list as the bell shows it (read only).
+    /// The app answers accepted with the list as JSON in the message.
+    NotificationList,
+}
+
+/// Plan 263 R7: the ring light key's three forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingLightVerb {
+    On,
+    Off,
+    Toggle,
 }
 
 /// One key for the app, and where its answer goes. Answer it with
@@ -217,6 +251,52 @@ impl<B: StudioBackend> Studio<B> {
     /// Brings an app window to the front (shared with `agent_tools::open_window`).
     pub(super) async fn ask_app_window(&self, window: RemoteWindow) -> IntentOutcome {
         self.ask_app(AppRemoteAction::WindowFront(window)).await
+    }
+
+    /// Plan 263 R7: the ring light key, run by the app.
+    pub(super) async fn remote_ring_light(&self, verb: RingLightVerb) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLight(verb)).await
+    }
+
+    /// Plan 266 M5: an agent's Ring light, on or off.
+    pub(super) async fn agent_ring_light_on(&self, on: bool) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLight(if on {
+            RingLightVerb::On
+        } else {
+            RingLightVerb::Off
+        }))
+        .await
+    }
+
+    /// Plan 266 M5: an agent's Ring light settings, run by the app.
+    pub(super) async fn agent_ring_light_settings(
+        &self,
+        brightness_percent: Option<u32>,
+        width_permille: Option<u32>,
+        warmth_kelvin: Option<u32>,
+    ) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::RingLightSettings {
+            brightness_percent,
+            width_permille,
+            warmth_kelvin,
+        })
+        .await
+    }
+
+    /// Plan 266 M8: Notes, read, appended to or replaced by the app (the
+    /// open window's text, else its file).
+    pub(super) async fn agent_notes(
+        &self,
+        append: Option<String>,
+        replace: Option<String>,
+    ) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::Notes { append, replace })
+            .await
+    }
+
+    /// Plan 266 M8: the bell's list, read by the app.
+    pub(super) async fn agent_notification_list(&self) -> IntentOutcome {
+        self.ask_app(AppRemoteAction::NotificationList).await
     }
 
     /// `streamManagerFrontOrClose`: the Screen key held.

@@ -2117,6 +2117,12 @@ describe('backend RPC contract', () => {
             encoderMaxInFlight: 2,
             encoderDroppedInputs: 1,
             previewPresent: idle,
+            previewReadback: stage(300, 4.2, 51),
+            previewReadbackSubmit: stage(150, 3.9, 50.6),
+            previewReadbackMap: stage(290, 0.6, 2.4),
+            previewReadbackFrames: 140,
+            previewReadbackStillDrawing: 88,
+            previewReadbackStagingFull: 61,
             setupLoops: 4,
             slowestLoop: {
               totalMs: 119.5,
@@ -2164,6 +2170,38 @@ describe('backend RPC contract', () => {
       }
     }
     expect(validateBackendRpcResult('diagnostics.stats', withoutGpu)).toEqual(withoutGpu)
+    // #3113: a backend built before the read-back was timed sends none of its six fields. The
+    // response and the event both still read the rest.
+    const {
+      previewReadback: _readback,
+      previewReadbackSubmit: _readbackSubmit,
+      previewReadbackMap: _readbackMap,
+      previewReadbackFrames: _readbackFrames,
+      previewReadbackStillDrawing: _readbackStillDrawing,
+      previewReadbackStagingFull: _readbackStagingFull,
+      ...timingsBeforeReadback
+    } = withStageTimings.windowsD3d11Media.mediaStageTimings
+    const beforeReadback = {
+      ...withStageTimings,
+      windowsD3d11Media: {
+        ...withStageTimings.windowsD3d11Media,
+        mediaStageTimings: timingsBeforeReadback
+      }
+    }
+    expect(validateBackendRpcResult('diagnostics.stats', beforeReadback)).toEqual(beforeReadback)
+    expect(validateBackendEventPayload('diagnostics.stats', beforeReadback)).toEqual(beforeReadback)
+    expect(validateBackendEventPayload('diagnostics.stats', withStageTimings)).toEqual(
+      withStageTimings
+    )
+    expect(() =>
+      validateBackendEventPayload('diagnostics.stats', {
+        ...beforeReadback,
+        windowsD3d11Media: {
+          ...beforeReadback.windowsD3d11Media,
+          mediaStageTimings: { ...timingsBeforeReadback, previewReadbackFrames: -1 }
+        }
+      })
+    ).toThrow('previewReadbackFrames')
     expect(() =>
       validateBackendRpcResult('diagnostics.stats', {
         ...withStageTimings,

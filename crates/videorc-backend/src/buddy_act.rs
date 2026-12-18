@@ -1977,7 +1977,8 @@ mod tests {
                 {"id": "pause", "name": "Break", "shows": "No screen"}
             ]
         }));
-        let _studio = crate::agent_mcp::StudioSocketGuard::attach(&state);
+        let _studio =
+            crate::agent_mcp::StudioSocketGuard::attach(&state, crate::agent_tools::AgentApp::Gpui);
         let snapshot = studio_snapshot(&state).await;
         assert_eq!(
             snapshot.names.planner_names().scenes,

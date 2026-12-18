@@ -19,7 +19,9 @@
 //
 // Every staged .exe/.dll is checked first (`lib/windows-pe-imports.mjs`, W199):
 // no Visual C++ runtime import, our Rust binaries built with the static CRT, and
-// Videorc.exe a GUI-subsystem binary. On Windows the uninstaller is built in two
+// Videorc.exe a GUI-subsystem binary. On Windows the staged backend must also
+// hold the talk show's room (`lib/gpui-windows-backend-room.mjs`, gaps B4:
+// build it with `pnpm package:backend:gpui:windows`). On Windows the uninstaller is built in two
 // passes, as the signing job does: a generator writes `uninstaller/Uninstall
 // Videorc.exe`, and the installer carries that file (elsewhere the installer
 // writes its own, since the generator only runs on Windows).
@@ -52,8 +54,10 @@ import {
   isWindowsVersion,
   matchesFilter,
   renderNsisScript,
+  unswappedStagedEntries,
   windowsInstallerFilename
 } from './lib/gpui-windows-bundle.mjs'
+import { probeBackendRoom } from './lib/gpui-windows-backend-room.mjs'
 import { checkStagedPeFiles, gpuiWindowsPeRules } from './lib/windows-pe-imports.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -226,6 +230,12 @@ function main() {
     if (taken.length === 0 && copy.required) {
       throw new Error(`nothing to copy from ${copy.from} (for ${copy.to})`)
     }
+    const absent = (copy.requiredFiles ?? []).filter((file) => !taken.includes(file))
+    if (absent.length > 0) {
+      throw new Error(
+        `missing ${absent.map((file) => `${copy.to}/${file}`).join(', ')} (from ${copy.from})`
+      )
+    }
     for (const relative of taken) {
       copyFile(
         path.join(copy.from, ...relative.split('/')),
@@ -260,9 +270,35 @@ function main() {
     )
   }
 
+  // Gaps B4: the GPUI app hosts the talk show through its backend, so the
+  // staged backend must carry the room (the `windows-room` feature, built by
+  // `pnpm package:backend:gpui:windows`). The backend runs only on Windows.
+  if (process.platform === 'win32') {
+    const room = probeBackendRoom(path.join(partial, BACKEND))
+    if (room.problems.length > 0) {
+      throw new Error(
+        `the staged backend cannot host the talk show:\n  ${room.problems.join('\n  ')}`
+      )
+    }
+    console.log(`[package-gpui-windows] ${BACKEND}: holds the talk-show room (backendRoom true)`)
+  } else {
+    warnings.push(
+      `did not check that ${BACKEND} holds the talk-show room (it runs only on Windows); build it with \`pnpm package:backend:gpui:windows\``
+    )
+  }
+
   const versionFile = path.join(partial, ...VERSION_FILE.split('/'))
   fs.mkdirSync(path.dirname(versionFile), { recursive: true })
   fs.writeFileSync(versionFile, `${version}\n`, 'utf8')
+
+  // WC-4.3: an update swaps only the items it knows; anything else staged at
+  // the top level would never reach the install.
+  const unswapped = unswappedStagedEntries(fs.readdirSync(partial))
+  if (unswapped.length > 0) {
+    throw new Error(
+      `the update swap would drop ${unswapped.join(', ')}: add it to UPDATE_SWAP_ITEMS in scripts/lib/gpui-windows-bundle.mjs or stage it under resources/`
+    )
+  }
 
   fs.rmSync(stageDir, { recursive: true, force: true })
   fs.renameSync(partial, stageDir)

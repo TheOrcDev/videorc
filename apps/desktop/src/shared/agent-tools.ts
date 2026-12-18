@@ -8,8 +8,8 @@
 
 import catalogJson from '../../../../protocol-fixtures/agent-tools.json'
 
-/** D10: about forty tools, never two hundred eighty. */
-export const MAX_AGENT_TOOLS = 45
+/** Plan 266 Q4: about 86 tools, listed per agent's tool sets (never 280). */
+export const MAX_AGENT_TOOLS = 90
 export const MAX_AGENT_TOOL_NAME_CHARS = 40
 export const MIN_AGENT_TOOL_DESCRIPTION_CHARS = 40
 export const MAX_AGENT_TOOL_DESCRIPTION_CHARS = 400
@@ -25,6 +25,25 @@ export const AGENT_RATE_FAMILIES = [
   'session'
 ] as const
 export type AgentRateFamily = (typeof AGENT_RATE_FAMILIES)[number]
+
+/** Plan 266 D3: the tool sets a streamer turns on per agent. */
+export const AGENT_TOOL_SETS = [
+  'look',
+  'run-the-show',
+  'arrange',
+  'chat-and-sidekick',
+  'go-live',
+  'library',
+  'setup',
+  'cloud-room'
+] as const
+export type AgentToolSet = (typeof AGENT_TOOL_SETS)[number]
+/** Plan 266 D5: the Studio apps. */
+export const AGENT_APPS = ['gpui', 'electron'] as const
+export type AgentApp = (typeof AGENT_APPS)[number]
+/** Plan 266 D2: when the streamer is asked first. */
+export const AGENT_TOOL_CONFIRMS = ['never', 'ask', 'switch'] as const
+export type AgentToolConfirm = (typeof AGENT_TOOL_CONFIRMS)[number]
 
 /** MCP tool annotations. All hints, honest ones (D2). */
 export interface AgentToolAnnotations {
@@ -53,6 +72,22 @@ export interface AgentTool {
   /** The notice sentence, with `{agent}` and `{field}` placeholders filled
    * from the call's arguments, then its structured result (`agentToolNotice`). */
   notice: string | null
+  /** Plan 266 D3: the tool set it belongs to. */
+  set: AgentToolSet
+  /** Plan 266 D5: the Studio apps that can run it. */
+  apps: AgentApp[]
+  /** Plan 266 R7: argument paths only the GPUI Studio runs. */
+  gpuiOnly: string[]
+  /** Plan 266 R5: the plan that added it (209 or 266). */
+  since: number
+  /** Plan 266 D2: whether the streamer is asked first. */
+  confirm: AgentToolConfirm
+  /** Plan 266 D2: ask only when an argument holds a listed value. */
+  askWhen: Record<string, unknown[]> | null
+  /** Plan 266 R3: these values ask only for agents with the switch on. */
+  switchWhen: Record<string, unknown[]> | null
+  /** The ask card's sentence, present exactly when `confirm` is not `never`. */
+  ask: string | null
 }
 
 export interface AgentToolCatalog {
@@ -361,7 +396,15 @@ const TOOL_KEYS = [
   'buddy',
   'onAir',
   'rateFamily',
-  'notice'
+  'notice',
+  'set',
+  'apps',
+  'gpuiOnly',
+  'since',
+  'confirm',
+  'askWhen',
+  'switchWhen',
+  'ask'
 ] as const
 
 const ANNOTATION_KEYS = [
@@ -370,6 +413,113 @@ const ANNOTATION_KEYS = [
   'idempotentHint',
   'openWorldHint'
 ] as const
+
+function schemaAt(schema: AgentToolSchema, path: string): unknown {
+  let at: unknown = schema
+  for (const part of path.split('.')) {
+    if (isRecord(at) && isRecord(at.items)) at = at.items
+    if (!isRecord(at) || !isRecord(at.properties) || !(part in at.properties)) return undefined
+    at = at.properties[part]
+  }
+  return at
+}
+
+/** `a.b`, or `a.b=value` (one value of an enum argument is GPUI only, R7). */
+function schemaHasPath(schema: AgentToolSchema, path: string): boolean {
+  const [argument, value] = path.split('=', 2)
+  const at = schemaAt(schema, argument)
+  if (value === undefined) return at !== undefined
+  return isRecord(at) && Array.isArray(at.enum) && at.enum.includes(value)
+}
+
+/** Plan 266: `set`, `apps`, `gpuiOnly`, `since`, `confirm`, `askWhen` and
+ * `ask`, with the Rust `check_plan_266_fields` rules. */
+function parsePlan266Fields(
+  entry: Record<string, unknown>,
+  name: string,
+  inputSchema: AgentToolSchema,
+  readOnly: boolean
+): Pick<
+  AgentTool,
+  'set' | 'apps' | 'gpuiOnly' | 'since' | 'confirm' | 'askWhen' | 'switchWhen' | 'ask'
+> {
+  const set = entry.set
+  if (!(AGENT_TOOL_SETS as readonly unknown[]).includes(set))
+    throw new Error(`Tool \`${name}\` set must be one of ${AGENT_TOOL_SETS.join(', ')}.`)
+  const apps = entry.apps
+  if (
+    !Array.isArray(apps) ||
+    apps.length === 0 ||
+    new Set(apps).size !== apps.length ||
+    !apps.every((app) => (AGENT_APPS as readonly unknown[]).includes(app))
+  ) {
+    throw new Error(`Tool \`${name}\` must name its apps, each once.`)
+  }
+  const since = entry.since
+  if (since !== 209 && since !== 266) throw new Error(`Tool \`${name}\`: since is 209 or 266.`)
+  if (since === 209 && !apps.includes('electron'))
+    throw new Error(`Tool \`${name}\`: a plan 209 tool still runs in the Electron Studio.`)
+  const gpuiOnly = entry.gpuiOnly
+  if (!Array.isArray(gpuiOnly) || !gpuiOnly.every((path) => typeof path === 'string'))
+    throw new Error(`Tool \`${name}\` gpuiOnly must be a list of argument paths.`)
+  for (const path of gpuiOnly as string[]) {
+    if (!schemaHasPath(inputSchema, path))
+      throw new Error(`Tool \`${name}\`: gpuiOnly names \`${path}\`, which is not an argument.`)
+  }
+  const confirm = entry.confirm
+  if (!(AGENT_TOOL_CONFIRMS as readonly unknown[]).includes(confirm))
+    throw new Error(`Tool \`${name}\` confirm must be never, ask or switch.`)
+  const ask = entry.ask
+  if (ask !== null && typeof ask !== 'string')
+    throw new Error(`Tool \`${name}\` ask must be text or null.`)
+  const switchWhen = entry.switchWhen
+  if (switchWhen !== null) {
+    if (!isRecord(switchWhen) || Object.keys(switchWhen).length === 0)
+      throw new Error(`Tool \`${name}\`: switchWhen names at least one argument.`)
+    for (const [field, values] of Object.entries(switchWhen)) {
+      if (
+        !isRecord(inputSchema.properties) ||
+        !(field in inputSchema.properties) ||
+        !Array.isArray(values) ||
+        values.length === 0
+      )
+        throw new Error(
+          `Tool \`${name}\`: switchWhen.${field} must be an argument with the values that ask.`
+        )
+    }
+  }
+  const asks = confirm !== 'never' || switchWhen !== null
+  if (asks !== (ask !== null))
+    throw new Error(
+      `Tool \`${name}\`: a tool that can ask carries an ask sentence and only it does.`
+    )
+  if (typeof ask === 'string' && !ask.includes('{agent}'))
+    throw new Error(`Tool \`${name}\`: the ask sentence names the agent.`)
+  const askWhen = entry.askWhen
+  if (askWhen !== null) {
+    if (!isRecord(askWhen) || confirm === 'never' || Object.keys(askWhen).length === 0)
+      throw new Error(`Tool \`${name}\`: askWhen needs confirm ask or switch and an argument.`)
+    for (const [field, values] of Object.entries(askWhen)) {
+      if (!isRecord(inputSchema.properties) || !(field in inputSchema.properties))
+        throw new Error(`Tool \`${name}\`: askWhen names \`${field}\`, which is not an argument.`)
+      if (!Array.isArray(values) || values.length === 0)
+        throw new Error(`Tool \`${name}\`: askWhen.${field} must list the values that ask.`)
+    }
+  }
+  if (readOnly && asks) throw new Error(`Tool \`${name}\`: a read never asks first.`)
+  if (readOnly !== (set === 'look'))
+    throw new Error(`Tool \`${name}\`: every read tool is in Look, and only reads are.`)
+  return {
+    set: set as AgentToolSet,
+    apps: apps as AgentApp[],
+    gpuiOnly: gpuiOnly as string[],
+    since,
+    confirm: confirm as AgentToolConfirm,
+    askWhen: askWhen as Record<string, unknown[]> | null,
+    switchWhen: switchWhen as Record<string, unknown[]> | null,
+    ask
+  }
+}
 
 /**
  * Parse and check a catalog: unique snake_case names, at most
@@ -471,6 +621,7 @@ export function parseAgentToolCatalog(raw: unknown): AgentToolCatalog {
     if (onAir !== (notice !== null)) {
       throw new Error(`Tool \`${name}\`: onAir tools carry a notice sentence and only they do.`)
     }
+    const plan266 = parsePlan266Fields(entry, name, inputSchema, annotations.readOnlyHint)
     return {
       name,
       title,
@@ -482,7 +633,8 @@ export function parseAgentToolCatalog(raw: unknown): AgentToolCatalog {
       buddy: expectBoolean(entry, 'buddy', where),
       onAir,
       rateFamily: rateFamily as AgentRateFamily,
-      notice
+      notice,
+      ...plan266
     }
   })
   return { version, serverName, serverTitle, instructions, tools }
@@ -495,9 +647,11 @@ export function agentTool(name: string): AgentTool | undefined {
   return AGENT_TOOL_CATALOG.tools.find((tool) => tool.name === name)
 }
 
-/** The tools the renderer's Studio action executor must implement (S5/S6). */
+/** The tools the renderer's Studio action executor must implement (S5/S6):
+ * plan 266 D5 leaves out the GPUI-only ones (the backend hides them and
+ * refuses them while this Studio is attached). */
 export function studioAgentTools(catalog: AgentToolCatalog = AGENT_TOOL_CATALOG): AgentTool[] {
-  return catalog.tools.filter((tool) => tool.runsIn === 'studio')
+  return catalog.tools.filter((tool) => tool.runsIn === 'studio' && tool.apps.includes('electron'))
 }
 
 /** D15: the tools Buddy's planner may be given. */

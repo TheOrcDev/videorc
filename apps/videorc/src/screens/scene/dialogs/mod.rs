@@ -93,7 +93,7 @@ impl SceneDialogs {
         cx.subscribe_in(
             &rename_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
+            |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     // Typing clears the error (`sceneNameError` waits for Enter).
                     if let Some(renaming) = &mut this.renaming {
@@ -101,9 +101,7 @@ impl SceneDialogs {
                     }
                     cx.notify();
                 }
-                if matches!(event, InputEvent::PressEnter { .. }) && this.rename.is_open() {
-                    this.submit_rename(window, cx);
-                }
+                // Enter is the field's Confirm, answered in `rename_dialog`.
             },
         )
         .detach();

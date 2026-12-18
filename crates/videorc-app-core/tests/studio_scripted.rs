@@ -37,10 +37,20 @@ const WRITER: &str = "studio:test";
 
 #[derive(Default)]
 struct Script {
+    /// B11: `health.ping`'s next answers; empty answers `health_ok()`.
+    health_answers: VecDeque<BackendHealth>,
+    /// B11: `health.ping` waits for a permit here when set.
+    health_gate: Option<Arc<Semaphore>>,
+    /// B11: the next this many `health.ping` calls fail.
+    health_failures: u32,
     start_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     stop_answers: VecDeque<Result<RecordingStatus, RpcError>>,
     status_answers: VecDeque<RecordingStatus>,
     settings_set_fails: bool,
+    /// #3115 review: the next this many `ui.settings.get` calls fail.
+    settings_get_failures: u32,
+    /// `performance.check.get`'s answer (none: not connected).
+    performance_get: Option<Value>,
     /// Every `ui.settings.set` the Studio sent, in order.
     settings_sent: Vec<UiSettingsSetParams>,
     /// `session.start` waits for a permit here when set.
@@ -201,7 +211,20 @@ impl StudioBackend for Scripted {
 
     async fn health(&self) -> Result<BackendHealth, RpcError> {
         self.note("health.ping");
-        Ok(health_ok())
+        let gate = self.script.lock().unwrap().health_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let mut script = self.script.lock().unwrap();
+        if script.health_failures > 0 {
+            script.health_failures -= 1;
+            return Err(RpcError::new(
+                "health.ping",
+                "timeout",
+                "health.ping timed out",
+            ));
+        }
+        Ok(script.health_answers.pop_front().unwrap_or_else(health_ok))
     }
 
     async fn devices(&self) -> Result<DeviceList, RpcError> {
@@ -244,7 +267,15 @@ impl StudioBackend for Scripted {
         _params: UiSettingsGetParams,
     ) -> Result<UiSettingsSnapshot, RpcError> {
         self.note("ui.settings.get");
-        let script = self.script.lock().unwrap();
+        let mut script = self.script.lock().unwrap();
+        if script.settings_get_failures > 0 {
+            script.settings_get_failures -= 1;
+            return Err(RpcError::new(
+                "ui.settings.get",
+                "ui-settings-unavailable",
+                "The settings store did not answer.",
+            ));
+        }
         Ok(UiSettingsSnapshot {
             entries: script.settings.clone(),
             revision: script.revision,
@@ -494,6 +525,23 @@ impl StudioBackend for Scripted {
         Ok(())
     }
 
+    async fn performance_request(
+        &self,
+        method: &'static str,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        // Counted only when scripted, so the bootstrap's call list stays
+        // what every other test expects.
+        let answer = self.script.lock().unwrap().performance_get.clone();
+        match (method, answer) {
+            ("performance.check.get", Some(state)) => {
+                self.note(method);
+                Ok(state)
+            }
+            _ => Err(RpcError::not_connected(method)),
+        }
+    }
+
     async fn livestream_request(
         &self,
         method: &'static str,
@@ -722,6 +770,7 @@ fn screen_status(reused: bool) -> PreviewScreenStatus {
         } else {
             "Native screen preview started.".to_string()
         }),
+        matched_protected_window_ids: None,
     }
 }
 
@@ -749,6 +798,7 @@ fn devices(ids: &[&str]) -> DeviceList {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                builtin: None,
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
@@ -774,6 +824,7 @@ fn window_device(id: &str, name: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        builtin: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Window,
@@ -1720,6 +1771,236 @@ fn transport(studio: &Studio<Scripted>) -> TransportView {
     TransportView::from_snapshot(&studio.snapshot(), &StartGates::default(), false)
 }
 
+/// `health.ping` with the FFmpeg probe out of time (B11).
+fn health_ffmpeg_timed_out() -> BackendHealth {
+    let mut health = health_ok();
+    health.ffmpeg.available = false;
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    health
+}
+
+/// `health.ping` with no FFmpeg binary at all.
+fn health_ffmpeg_missing() -> BackendHealth {
+    let mut health = health_ok();
+    health.ffmpeg.available = false;
+    health.ffmpeg.message = Some("program not found".to_string());
+    health
+}
+
+/// B11: on a cold first launch the FFmpeg probe times out (Defender scans
+/// the new ffmpeg.exe). Record reads as checking, not missing; Record asks
+/// again, FFmpeg answers, and the take starts.
+#[tokio::test]
+async fn a_timed_out_ffmpeg_probe_is_asked_again_and_record_starts() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_checking(), "a timeout is not a miss");
+    assert!(!snapshot.health.ffmpeg_missing());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "a background recheck is scheduled"
+    );
+    assert_eq!(
+        transport(&studio).record_blocked.as_deref(),
+        Some("Checking the recorder…")
+    );
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("health.ping"), 2, "Record asked again");
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+}
+
+/// B11: the scheduled recheck alone unblocks Record once FFmpeg answers.
+#[tokio::test]
+async fn the_background_recheck_unblocks_record_when_ffmpeg_answers() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+
+    studio.recheck_ffmpeg().await;
+    assert!(studio.snapshot().health.ffmpeg_checking(), "still scanning");
+    assert!(studio.snapshot().health.ffmpeg_recheck_due.is_some());
+
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+    assert_eq!(transport(&studio).record_blocked, None);
+}
+
+/// B11: a binary that isn't there is missing at once (never "checking"),
+/// and a Record that asks again still finds it missing.
+#[tokio::test]
+async fn a_missing_ffmpeg_stays_missing() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.health_answers.push_back(health_ffmpeg_missing());
+        script.health_answers.push_back(health_ffmpeg_missing());
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_missing());
+    assert!(!snapshot.health.ffmpeg_checking());
+
+    let message = "Videorc's recorder isn't available. Export a support bundle from Health.";
+    assert_eq!(
+        studio.start_recording().await,
+        StartOutcome::Refused {
+            message: message.to_string()
+        }
+    );
+    assert_eq!(backend.count("health.ping"), 2);
+    assert!(studio.snapshot().health.ffmpeg_missing());
+    assert_eq!(backend.count("session.start"), 0);
+}
+
+/// B11 (#3174's VM pass): a backend started again after Windows' session
+/// end was called off read FFmpeg as missing, and Record and Go Live stayed
+/// blocked until a relaunch. The new connection's bootstrap schedules a
+/// recheck from the first wait, and the recheck unblocks Record.
+#[tokio::test]
+async fn a_restarted_backend_that_reads_ffmpeg_missing_is_asked_again() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    assert!(studio.snapshot().health.ffmpeg_available());
+
+    // The backend dies and a fresh one comes up; its probe fails.
+    let mut failed = health_ffmpeg_missing();
+    failed.ffmpeg.message = Some("exit code: 0x40010004".to_string());
+    backend.with(|script| script.health_answers.push_back(failed));
+    studio.handle_event(ready()).await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_missing());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "the restarted backend's probe is asked again"
+    );
+
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+    assert_eq!(transport(&studio).record_blocked, None);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+}
+
+/// B11 review: a scheduled recheck, two Health visits and a Record hotkey
+/// at once send one `health.ping` (one `ffmpeg -version`), and the asks the
+/// user made never use up the scheduled rechecks' window.
+#[tokio::test]
+async fn concurrent_ffmpeg_rechecks_share_one_ping_and_keep_the_backoff() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let due_after_bootstrap = studio.snapshot().health.ffmpeg_recheck_due;
+    assert!(due_after_bootstrap.is_some());
+
+    // Defender is still scanning: the next ping hangs until released, then
+    // times out again.
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.health_gate = Some(gate.clone());
+        script.health_answers.push_back(health_ffmpeg_timed_out());
+    });
+    let asks: Vec<_> = (0..3)
+        .map(|_| {
+            let studio = studio.clone();
+            tokio::spawn(async move { studio.recheck_ffmpeg_if_unavailable().await })
+        })
+        .collect();
+    eventually("the first ask is out", || backend.count("health.ping") == 2).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(10);
+    for ask in asks {
+        ask.await.unwrap();
+    }
+    assert_eq!(backend.count("health.ping"), 2, "one ping for three asks");
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_checking());
+    assert_eq!(
+        snapshot.health.ffmpeg_recheck_due, due_after_bootstrap,
+        "the user's asks leave the backoff where it was"
+    );
+
+    // FFmpeg answering a user's ask ends the rechecks.
+    studio.recheck_ffmpeg().await;
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.ffmpeg_available());
+    assert_eq!(snapshot.health.ffmpeg_recheck_due, None);
+}
+
+/// B11 review: the event loop itself fires the scheduled recheck; nothing
+/// else asks, and Record unblocks once FFmpeg answers.
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_fires_the_scheduled_ffmpeg_recheck() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_timed_out()));
+    let studio = new_studio(&backend);
+    let (sender, events) = broadcast::channel::<BackendEvent>(16);
+    tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.drive(events).await }
+    });
+    sender.send(ready()).unwrap();
+    eventually("the bootstrap reads the timeout", || {
+        studio.snapshot().health.ffmpeg_checking()
+    })
+    .await;
+    assert_eq!(backend.count("health.ping"), 1);
+
+    eventually("the scheduled recheck finds FFmpeg", || {
+        studio.snapshot().health.ffmpeg_available()
+    })
+    .await;
+    assert_eq!(backend.count("health.ping"), 2, "the loop asked once");
+    assert_eq!(studio.snapshot().health.ffmpeg_recheck_due, None);
+    drop(sender);
+}
+
+/// B11 review (pre-existing): a bootstrap `health.ping` that errors left
+/// Record on "Checking the recorder…" until a relaunch. A recheck is
+/// scheduled, and Record asks again too.
+#[tokio::test]
+async fn a_bootstrap_health_ping_that_errors_is_asked_again() {
+    let backend = Scripted::new();
+    backend.with(|script| script.health_failures = 1);
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+    let snapshot = studio.snapshot();
+    assert!(snapshot.health.backend.is_none());
+    assert!(
+        snapshot.health.ffmpeg_recheck_due.is_some(),
+        "a recheck is scheduled"
+    );
+    assert_eq!(
+        transport(&studio).record_blocked.as_deref(),
+        Some("Checking the recorder…")
+    );
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("health.ping"), 2, "Record asked again");
+    assert!(studio.snapshot().health.ffmpeg_available());
+}
+
 #[tokio::test]
 async fn a_stop_during_a_record_start_reads_stopping_at_once_then_stops_it() {
     // Owner decision Q156 (Electron parity): during a Record start, Record's
@@ -2265,6 +2546,63 @@ async fn settings_write_through_skip_their_own_echo_and_a_failed_send_waits() {
     assert_eq!(studio.setting(keys::THEME), None);
 }
 
+/// #3115 review: an untouched install whose first `ui.settings.get` failed
+/// still follows the saved check verdict once the retry hydrates the
+/// settings (the read during bootstrap had to defer: unhydrated settings
+/// count the output as chosen).
+#[tokio::test]
+async fn a_saved_verdict_is_followed_once_a_failed_settings_load_retries() {
+    let backend = Scripted::new();
+    let video = |preset: &str, w: u32, h: u32, kbps: u32| json!({ "preset": preset, "width": w, "height": h, "fps": 30, "bitrateKbps": kbps });
+    backend.with(|script| {
+        script.settings_get_failures = 1;
+        script.performance_get = Some(json!({
+            "running": false, "stale": false,
+            "result": {
+                "capabilityKey": "performance-check-v3:test", "checkedAt": "2026-12-15T00:00:00Z",
+                "appVersion": "0.0.0", "durationMs": 1, "belowFloor": false,
+                "recommended": video("tutorial-720p30", 1280, 720, 4000),
+                "rungs": [
+                    { "video": video("tutorial-1080p30", 1920, 1080, 6000),
+                      "verdict": "failed", "reasons": ["encoder-below-realtime"] },
+                    { "video": video("tutorial-720p30", 1280, 720, 4000),
+                      "verdict": "passed", "reasons": [] },
+                ],
+            },
+        }));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert_eq!(backend.count("performance.check.get"), 1);
+    let snapshot = studio.snapshot();
+    assert!(
+        snapshot.performance.state.is_some(),
+        "the verdict is cached"
+    );
+    assert_eq!(
+        (
+            snapshot.settings.capture.video.width,
+            snapshot.settings.capture.video.height
+        ),
+        (1920, 1080),
+        "deferred while the settings are out"
+    );
+    assert!(studio.settings_retry_due().is_some());
+
+    studio.retry_settings().await;
+    let video = studio.snapshot().settings.capture.video;
+    assert_eq!((video.width, video.height, video.fps), (1280, 720, 30));
+    assert_eq!(
+        backend.count("performance.check.get"),
+        1,
+        "no new check read"
+    );
+    assert!(
+        studio.snapshot().settings.pending.is_empty(),
+        "the write landed"
+    );
+}
+
 // --- P403: Refresh asks a Linux portal share again ---
 
 /// A screen pick as the Sources page saves it, with a layout that draws it.
@@ -2449,6 +2787,208 @@ async fn a_hidden_window_reaches_the_capture_before_the_first_frame_and_in_place
             .protected_overlay_window_ids
             .is_empty()
     );
+}
+
+fn live_screen(source: &str) -> BackendEvent {
+    BackendEvent::Untyped {
+        event: "preview.screen.status".to_string(),
+        payload: json!({ "state": "live", "sourceId": source, "sourceKind": "screen" }),
+    }
+}
+
+/// Neon re-review 2: a list sent while a capture ran, then a change while
+/// none ran (the cache can't know what the next capture starts with), then
+/// the same list again on a new capture is sent, never skipped as "held".
+#[tokio::test]
+async fn the_same_list_after_a_capture_stopped_is_sent_again() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![412]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // A camera-only scene: the screen capture stops; Hide from stream off.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({ "state": "source-missing" }),
+        })
+        .await;
+    studio.set_protected_overlay_window_ids(Vec::new()).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // Back on screen 1 (started with its own list), Hide from stream on.
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![412]).await;
+    assert_eq!(
+        backend.count("preview.screen.start"),
+        2,
+        "the same id again reaches the new capture"
+    );
+    let script = backend.script.lock().unwrap();
+    assert_eq!(
+        script.screen_starts[1].protected_overlay_window_ids,
+        vec![412]
+    );
+}
+
+/// Neon round 3: after the cache forgot what the backend holds, clearing
+/// the list to empty on a running capture is sent (never skipped because
+/// "nothing sent" read as "sent []"), so the backend stops excluding it.
+#[tokio::test]
+async fn clearing_to_empty_after_the_cache_forgot_is_sent() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![412]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // The capture stops and the list changes meanwhile: the cache forgets.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({ "state": "source-missing" }),
+        })
+        .await;
+    studio.set_protected_overlay_window_ids(vec![5]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // A new capture runs (started with its own list); the list empties.
+    studio
+        .handle_event(live_screen("screen:screencapturekit:1"))
+        .await;
+    studio.set_protected_overlay_window_ids(Vec::new()).await;
+    assert_eq!(backend.count("preview.screen.start"), 2, "[] is sent");
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.screen_starts[1]
+            .protected_overlay_window_ids
+            .is_empty()
+    );
+}
+
+/// Neon review 1: a session that started with no screen (here the test
+/// pattern) and switched to one mid-session still takes a changed list, on
+/// the screen it runs now and at the session's video.
+#[tokio::test]
+async fn a_session_that_switched_to_a_screen_takes_the_list_on_it() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    studio.set_test_pattern(true).await.unwrap();
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    // A live switch put screen 2 on.
+    studio
+        .handle_event(live_screen("screen:screencapturekit:2"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    let script = backend.script.lock().unwrap();
+    let sent = &script.screen_starts[0];
+    assert_eq!(sent.protected_overlay_window_ids, vec![977]);
+    assert_eq!(
+        sent.sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:2")
+    );
+    assert_eq!(sent.video, script.started_with[0].output.video);
+    drop(script);
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "in-session");
+}
+
+/// Neon review 1: a session that switched from screen 1 to screen 2 takes a
+/// changed list on screen 2, never moving the capture back to screen 1.
+#[tokio::test]
+async fn a_session_that_switched_screens_takes_the_list_on_the_new_one() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    studio
+        .handle_event(live_screen("screen:screencapturekit:2"))
+        .await;
+    studio.set_protected_overlay_window_ids(vec![977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 2);
+    let script = backend.script.lock().unwrap();
+    assert_eq!(
+        script.screen_starts[1].sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:2")
+    );
+    assert_eq!(script.screen_starts[1].video, script.screen_starts[0].video);
+}
+
+/// Plan 263 R3 gap 1: with the idle capture running (the Preview's, which
+/// Clips records from), a changed list reaches it in place; with none
+/// running, the list waits as before.
+#[tokio::test]
+async fn an_idle_screen_capture_takes_a_changed_list_in_place() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .put_setting(keys::CAPTURE_CONFIG, &capture_config_with_display())
+        .await
+        .unwrap();
+
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(
+        backend.count("preview.screen.start"),
+        0,
+        "no capture runs: nothing to change"
+    );
+
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({
+                "state": "live",
+                "sourceId": "screen:screencapturekit:1",
+                "sourceKind": "screen",
+            }),
+        })
+        .await;
+    studio.set_protected_overlay_window_ids(vec![40, 977]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    {
+        let script = backend.script.lock().unwrap();
+        let sent = &script.screen_starts[0];
+        assert_eq!(sent.protected_overlay_window_ids, vec![40, 977]);
+        assert_eq!(
+            sent.sources.screen_id.as_deref(),
+            Some("screen:screencapturekit:1")
+        );
+    }
+    let last = studio.snapshot().capture_exclusion.last.expect("an answer");
+    assert_eq!(last.reason, "idle");
+
+    // The same list again: the capture already holds it.
+    studio.set_protected_overlay_window_ids(vec![977, 40]).await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    // The ring light goes off: its id leaves the running capture too.
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(backend.count("preview.screen.start"), 2);
 }
 
 #[tokio::test]
@@ -8376,4 +8916,89 @@ async fn the_srt_input_is_read_until_it_lands_and_again_after_lost_events() {
     .expect("lost events read it again");
     assert_eq!(backend.count("srtInput.get"), 3);
     driver.abort();
+}
+
+/// B8: the supervisor's `SessionEnding` (Windows ended the engine as it
+/// began to sign out) reaches the Studio through `follow_session_end`, the
+/// way `main.rs` wires it. After Cancel, the reconnect's recovery reports
+/// the session Windows ended as Windows' doing, once: the bootstrap clears
+/// the mark, so the next real failure is "stopped unexpectedly" again.
+#[tokio::test]
+async fn a_session_a_windows_sign_out_ended_is_reported_as_windows_doing_once() {
+    use videorc_app_core::BackendState;
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    let mut effects = studio.effects();
+    studio.handle_event(ready()).await;
+    let (supervisor_state, supervisor) = tokio::sync::watch::channel(BackendState::Starting {
+        generation: 1,
+        attempt: None,
+    });
+    let follower = tokio::spawn(studio.clone().follow_session_end(supervisor));
+
+    let lose_while_live = |session: &'static str| {
+        let studio = studio.clone();
+        let backend = backend.clone();
+        async move {
+            studio
+                .handle_event(BackendEvent::RecordingStatus(Box::new(live(session))))
+                .await;
+            studio
+                .handle_event(BackendEvent::ConnectionClosed {
+                    reason: "the backend was ended".to_string(),
+                })
+                .await;
+            backend.with(|script| {
+                script
+                    .status_answers
+                    .push_back(status(RecordingState::Failed, Some(session)));
+            });
+        }
+    };
+
+    // Windows ends the engine, then asks; the person presses Cancel.
+    lose_while_live("w1").await;
+    supervisor_state
+        .send(BackendState::SessionEnding { generation: 1 })
+        .unwrap();
+    // The follower runs on this runtime: let it see the state.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    supervisor_state
+        .send(BackendState::Starting {
+            generation: 2,
+            attempt: None,
+        })
+        .unwrap();
+    drain(&mut effects);
+    studio.handle_event(ready()).await;
+    let notice = studio
+        .snapshot()
+        .session
+        .notice
+        .expect("the recovered notice");
+    assert_eq!(notice.session_id.as_deref(), Some("w1"));
+    assert_eq!(notice.title(), "Windows ended the livestream");
+    assert!(
+        notice.message.contains("before you can press Cancel"),
+        "{}",
+        notice.message
+    );
+    studio.dismiss_notice();
+
+    // A later, real failure is Videorc's own again.
+    lose_while_live("w2").await;
+    studio.handle_event(ready()).await;
+    let notice = studio
+        .snapshot()
+        .session
+        .notice
+        .expect("the recovered notice");
+    assert_eq!(notice.session_id.as_deref(), Some("w2"));
+    assert_eq!(notice.title(), "Livestream stopped unexpectedly");
+
+    drop(supervisor_state);
+    tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+        .await
+        .expect("the follower ends with the supervisor")
+        .unwrap();
 }

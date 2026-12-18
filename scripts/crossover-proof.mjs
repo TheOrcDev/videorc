@@ -2,7 +2,8 @@
 // crossover-proof: an installed Electron build updates into the GPUI app and keeps
 // every setting, grant and sign-in (plan 260 S5.0, E3). Nothing is published and
 // nothing leaves 127.0.0.1; run with --owner-steps for exactly what the owner's
-// signed run needs. Mac only.
+// signed run needs. On Windows this runs `crossover-proof-windows.mjs` (Windows
+// gaps B2/B3; `--windows-steps` prints what it needs on any OS).
 //
 // What a run does:
 //   1. Installs the Electron build in a folder of its own and checks both builds
@@ -72,6 +73,10 @@ import {
 
 const argv = process.argv.slice(2)
 const has = (name) => argv.includes(name)
+if (process.platform === 'win32' || has('--windows-steps')) {
+  // The Windows port reads the same argv and exits when it is done.
+  await import('./crossover-proof-windows.mjs')
+}
 const flag = (name, fallback = null) => {
   const at = argv.indexOf(name)
   return at >= 0 ? argv[at + 1] : fallback

@@ -14,6 +14,17 @@
 //          releases/macos/gpui/latest/release.json      pointer (the GPUI download manifest)
 //          changelog/changelog.json                     pointer
 //   Linux  changelog/changelog.json                     pointer
+//   Windows releases/windows/<releaseId>/<exe>           immutable (gaps B1)
+//          releases/windows/<releaseId>/<exe>.sha256    immutable
+//          releases/windows/<releaseId>/release.json    immutable
+//          releases/windows/gpui/latest/release.json    pointer (the GPUI download manifest)
+//          changelog/changelog.json                     pointer
+//
+// Windows takes its files from a GPUI candidate folder, the signing job's
+// artifact (`gpui-windows-release.mjs`), and publishes the candidate's own
+// `release.json` and `.sha256` bytes. Electron's `releases/windows/latest/` and
+// `releases/windows/pilot/` pointers are refused by name, as Electron's macOS
+// manifest is; the Windows feed is `release:upload:gpui:windows`.
 //
 // The GPUI download manifest has its own stable key. Electron's
 // `releases/macos/latest/release.json` is never written: it stays the previous
@@ -43,19 +54,33 @@ import {
   mergeChangelogDocuments
 } from './changelog.mjs'
 import { gpuiRecordProblems } from './gpui-release-record.mjs'
+import {
+  ELECTRON_WINDOWS_DOWNLOAD_MANIFEST_KEY,
+  ELECTRON_WINDOWS_PILOT_MANIFEST_KEY,
+  GPUI_WINDOWS_DOWNLOAD_MANIFEST_KEY,
+  GPUI_WINDOWS_MANIFEST_FILE,
+  GPUI_WINDOWS_RELEASE_ID,
+  readGpuiWindowsCandidate
+} from './gpui-windows-release.mjs'
 import { inspectReleaseUploadArtifact, publishReleaseUploadPhases } from './release-upload-s3.mjs'
 
 export const GPUI_MACOS_DOWNLOAD_MANIFEST_KEY = 'releases/macos/gpui/latest/release.json'
 export const ELECTRON_MACOS_DOWNLOAD_MANIFEST_KEY = 'releases/macos/latest/release.json'
 export const CHANGELOG_KEY = 'changelog/changelog.json'
-export const GPUI_PUBLISH_PLATFORMS = ['macos', 'linux']
+export const GPUI_PUBLISH_PLATFORMS = ['macos', 'linux', 'windows']
 // What the macOS download page says today (beta-release-manifest.mjs): the GPUI
 // app replaces the Electron one, so the words stay.
 export const GPUI_MINIMUM_MACOS = 'macOS 13 Ventura or later'
 
 const RELEASE_ID = {
   macos: /^(\d+\.\d+\.\d+)-beta\.([1-9]\d*)$/,
-  linux: /^(\d+\.\d+\.\d+)-alpha\.([1-9]\d*)$/
+  linux: /^(\d+\.\d+\.\d+)-(?:alpha|beta)\.([1-9]\d*)$/,
+  windows: GPUI_WINDOWS_RELEASE_ID
+}
+const ID_FORMAT = {
+  macos: 'X.Y.Z-beta.N',
+  linux: 'X.Y.Z-alpha.N or X.Y.Z-beta.N',
+  windows: 'X.Y.Z-beta.N'
 }
 const JSON_TYPE = 'application/json'
 const DMG_TYPE = 'application/x-apple-diskimage'
@@ -67,13 +92,11 @@ const jsonBytes = (value) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`)
 /** `{ version, number }` of a GPUI release id for `platform`, or throws why not. */
 export function parseGpuiReleaseId(platform, releaseId) {
   if (!GPUI_PUBLISH_PLATFORMS.includes(platform)) {
-    throw new Error(`--platform is ${GPUI_PUBLISH_PLATFORMS.join(' or ')}, not ${platform}`)
+    throw new Error(`--platform is macos, linux or windows, not ${platform}`)
   }
   const match = RELEASE_ID[platform].exec(String(releaseId ?? ''))
   if (!match) {
-    throw new Error(
-      `${releaseId} is not a GPUI ${platform} release id (${platform === 'macos' ? 'X.Y.Z-beta.N' : 'X.Y.Z-alpha.N'})`
-    )
+    throw new Error(`${releaseId} is not a GPUI ${platform} release id (${ID_FORMAT[platform]})`)
   }
   return { version: match[1], number: Number(match[2]) }
 }
@@ -81,12 +104,13 @@ export function parseGpuiReleaseId(platform, releaseId) {
 /** The exact keys a GPUI publication may write for this release. */
 export function gpuiPublishKeys({ platform, releaseId, dmgFilename = null }) {
   if (platform === 'linux') return [CHANGELOG_KEY]
-  const prefix = `releases/macos/${releaseId}`
+  // `dmgFilename` is the download's file name: the DMG, or the Windows installer.
+  const prefix = `releases/${platform}/${releaseId}`
   return [
     `${prefix}/${dmgFilename}`,
     `${prefix}/${dmgFilename}.sha256`,
     `${prefix}/release.json`,
-    GPUI_MACOS_DOWNLOAD_MANIFEST_KEY,
+    platform === 'windows' ? GPUI_WINDOWS_DOWNLOAD_MANIFEST_KEY : GPUI_MACOS_DOWNLOAD_MANIFEST_KEY,
     CHANGELOG_KEY
   ]
 }
@@ -100,12 +124,15 @@ export function assertGpuiPublishKeys(artifacts, { platform, releaseId, dmgFilen
   for (const artifact of artifacts) {
     const key = String(artifact.objectKey ?? '')
     if (allowed.has(key)) continue
-    const why =
-      key === ELECTRON_MACOS_DOWNLOAD_MANIFEST_KEY
-        ? "it is Electron's download manifest"
-        : key.startsWith('updates/')
-          ? 'update feeds are release:upload:macos and release:upload:gpui:macos'
-          : `it is not one of ${[...allowed].join(', ')}`
+    const why = [
+      ELECTRON_MACOS_DOWNLOAD_MANIFEST_KEY,
+      ELECTRON_WINDOWS_DOWNLOAD_MANIFEST_KEY,
+      ELECTRON_WINDOWS_PILOT_MANIFEST_KEY
+    ].includes(key)
+      ? "it is Electron's download manifest"
+      : key.startsWith('updates/')
+        ? 'update feeds are release:upload:macos and release:upload:gpui:macos'
+        : `it is not one of ${[...allowed].join(', ')}`
     throw new Error(`the GPUI publisher refuses ${key}: ${why}`)
   }
 }
@@ -225,10 +252,75 @@ export async function planGpuiMacosDownload({ recordPath, dmgPath, releaseId }) 
   return plan
 }
 
-/** The Linux plan: the changelog only. The AppImage's `release.json` stays the owner-waiver path. */
+/** The Linux plan: the changelog only. The AppImage and its `release.json` are `release:publish:gpui:linux-download`. */
 export function planGpuiLinuxChangelog({ releaseId }) {
   const { version } = parseGpuiReleaseId('linux', releaseId)
   return { artifacts: [], dmgFilename: null, manifest: null, platform: 'linux', releaseId, version }
+}
+
+/**
+ * The Windows plan: a GPUI candidate folder (the signing job's artifact), checked
+ * whole (`readGpuiWindowsCandidate`), and its installer, `.sha256` and
+ * `release.json` published under `releases/windows/<releaseId>/`, then the GPUI
+ * download pointer. Four objects; the changelog comes after the origins are read.
+ * `readSignature` re-reads Authenticode (Windows only).
+ */
+export function planGpuiWindowsDownload({
+  candidateDir,
+  releaseId,
+  sourceCommit = null,
+  readSignature = null
+}) {
+  parseGpuiReleaseId('windows', releaseId)
+  const candidate = readGpuiWindowsCandidate(candidateDir, {
+    expect: { releaseId, sourceCommit },
+    readSignature
+  })
+  const { manifest } = candidate
+  const prefix = `releases/windows/${releaseId}`
+  const manifestBytes = Buffer.from(candidate.manifestText)
+  const artifacts = [
+    {
+      contentType: 'application/vnd.microsoft.portable-executable',
+      immutable: true,
+      label: 'gpui-installer',
+      objectKey: `${prefix}/${manifest.filename}`,
+      path: candidate.installer,
+      sha256: manifest.sha256,
+      sizeBytes: manifest.sizeBytes
+    },
+    inlineArtifact({
+      bytes: Buffer.from(candidate.sha256Text),
+      contentType: SHA256_TYPE,
+      immutable: true,
+      label: 'gpui-installer-sha256',
+      objectKey: `${prefix}/${manifest.filename}.sha256`
+    }),
+    inlineArtifact({
+      bytes: manifestBytes,
+      contentType: JSON_TYPE,
+      immutable: true,
+      label: 'gpui-manifest',
+      objectKey: `${prefix}/${GPUI_WINDOWS_MANIFEST_FILE}`
+    }),
+    inlineArtifact({
+      bytes: manifestBytes,
+      contentType: JSON_TYPE,
+      immutable: false,
+      label: 'gpui-latest-manifest',
+      objectKey: GPUI_WINDOWS_DOWNLOAD_MANIFEST_KEY
+    })
+  ]
+  const plan = {
+    artifacts,
+    dmgFilename: manifest.filename,
+    manifest,
+    platform: 'windows',
+    releaseId,
+    version: manifest.bundleVersion
+  }
+  assertGpuiPublishKeys(artifacts, plan)
+  return plan
 }
 
 /** A published changelog, validated and normalized by the merge's own checks. */
@@ -283,11 +375,21 @@ export function prepareGpuiChangelog({ entries, remotes, platform, releaseId, ge
     publishingPlatform: platform,
     remoteDocument
   })
+  // One entry can serve two platforms (0.39.2-beta.1: macOS and Linux, owner
+  // 2026-12-16). Each platform's publish lists only the platforms that are out:
+  // the ones already on the published entry plus this one. So a macOS publish
+  // of a `[macos, linux]` entry never tells Linux users about a download that
+  // is not up yet, and the Linux publish later adds `linux` to the entry macOS
+  // published, with every other field unchanged.
+  const publishedPlatforms = union.get(releaseId)?.entry.platforms ?? []
   const document = mergeChangelogDocuments({
     generatedAt,
     localEntries: entries,
     publishingPlatform: platform,
     publishingReleaseId: releaseId,
+    publicationPlatforms: {
+      [releaseId]: [...new Set([...publishedPlatforms, platform])]
+    },
     remoteDocument
   })
   const merged = new Set(document.entries.map((entry) => entry.version))
@@ -356,7 +458,9 @@ export function formatGpuiPublishPlan(plan, originsInfo) {
   const lines = [
     plan.platform === 'macos'
       ? `GPUI macOS download ${plan.releaseId} (${plan.dmgFilename})`
-      : `GPUI Linux changelog ${plan.releaseId} (the AppImage's release.json stays the owner-waiver path)`
+      : plan.platform === 'windows'
+        ? `GPUI Windows download ${plan.releaseId} (${plan.dmgFilename}, source ${plan.manifest.sourceCommit}; the feed is release:upload:gpui:windows)`
+        : `GPUI Linux changelog ${plan.releaseId} (the AppImage and its release.json are release:publish:gpui:linux-download)`
   ]
   const origins = originsInfo.origins ?? []
   if (originsInfo.error) lines.push(`origins: none configured here (${originsInfo.error})`)

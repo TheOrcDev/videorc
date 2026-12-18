@@ -17,15 +17,19 @@
 //   assisted directory picker, `/S` silent update mode with `/UPDATED` and `/LAUNCH`),
 //   reusing Electron's exact HKCU Uninstall GUID (`dc132180-0846-56c7-9bcd-5739e177950a`),
 //   AppUserModelID (`dev.theorcdev.videorc`), Start Menu shortcut, and `videorc://`
-//   protocol registration.
+//   protocol registration. It also registers the AppUserModelID's toast identity
+//   (`AUMID_REG_KEY`: `DisplayName` and the `IconUri` of Videorc's icon), which
+//   the uninstaller removes.
 //   Safety guarantees:
 //   - `.onVerifyInstDir` (and `.onInit` registry validation + install/uninstall guards)
 //     refuses drive roots, home/AppData/Windows/Program Files roots, and any non-empty
 //     folder that lacks `Videorc.exe` and `Uninstall Videorc.exe`.
 //   - Scoped process termination runs ONLY when `$INSTDIR\Videorc.exe` exists.
-//   - Copy-then-clean: writes new GPUI files and uninstaller FIRST, checks `IfErrors`
-//     (aborting before deleting Electron leftovers or updating registry on any error),
-//     and deletes stale Electron-only payloads + updates Uninstall registry ONLY on success.
+//   - Stage-then-swap (WC-4.3, the way back): writes the new files and uninstaller into
+//     `$INSTDIR\.videorc-update\new` FIRST (a write error aborts with the installed version
+//     untouched), then renames each top-level item into place, the installed one into
+//     `previous\`; a failed rename puts every item back. Stale Electron-only payloads are
+//     deleted and the Uninstall registry updated ONLY after the swap succeeded.
 //   - Never touches user data in `%APPDATA%\Videorc` or `%LOCALAPPDATA%\Videorc`.
 //
 // Signing, promotion and release workflows are NOT here: those remain the owner's.
@@ -33,18 +37,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { BRIDGE_MARKER_FILE_NAME } from './gpui-bridge-version.mjs'
 import { matchesFilter } from './gpui-macos-bundle.mjs'
 
 export { matchesFilter }
 
 export const APP_NAME = 'Videorc'
 /**
- * What the installer and Settings -> Apps call the product (W199: the owner
- * named this release "Beta"). Display text only: the install folder, the
- * Start menu shortcut, the executable, the AppUserModelID and the Uninstall
- * GUID keep `APP_NAME`'s identity, so a later update replaces this install.
+ * What the installer and Settings -> Apps call the product. Windows is an
+ * Alpha until its GPUI release lane exists (coordinator decision 2026-12-17,
+ * Win11 VM grind B6), so this matches Settings > About's track badge
+ * (`release_track_label`); W199 had named it "Beta". Display text only: the
+ * install folder, the Start menu shortcut, the executable, the
+ * AppUserModelID and the Uninstall GUID keep `APP_NAME`'s identity, so a
+ * later update replaces this install.
  */
-export const PRODUCT_NAME = `${APP_NAME} Beta`
+export const PRODUCT_NAME = `${APP_NAME} Alpha`
 export const APP_ID = 'dev.theorcdev.videorc'
 export const PUBLISHER = 'TheOrcDev'
 export const URL_SCHEME = 'videorc'
@@ -52,6 +60,29 @@ export const EXECUTABLE = 'Videorc.exe'
 export const BACKEND = 'videorc-backend.exe'
 export const BRIDGE = 'videorc-mcp.exe'
 export const WER_HELPER = 'videorc_wer_helper.dll'
+/**
+ * Where the backend lists the WER helper for Windows Error Reporting
+ * (`HELPER_MODULES_KEY`, `crates/videorc-wer-helper/src/windows_module.rs`),
+ * under HKCU: a value named by the DLL's full path. The uninstaller removes
+ * this install's values (gap L10), never the key.
+ */
+export const WER_HELPER_MODULES_KEY =
+  'Software\\Microsoft\\Windows\\Windows Error Reporting\\RuntimeExceptionHelperModules'
+/**
+ * The toast identity of an unpackaged app (`HKCU`): the name and icon Windows
+ * shows on every toast. GPUI writes only `DisplayName`, and only just before
+ * the first toast (`gpui-pre-windows` `register_app_user_model_id`); the
+ * installer writes it whole, so the first toast already has it, with
+ * Videorc's icon. The app repairs it at start-up for an older install
+ * (`videorc_app_core::desktop::windows_toast_identity`, same names).
+ */
+export const AUMID_REG_KEY = `Software\\Classes\\AppUserModelId\\${APP_ID}`
+/** What toasts call the app: GPUI's `set_app_identity` name, never `PRODUCT_NAME`. */
+export const TOAST_DISPLAY_NAME = APP_NAME
+/** The toast icon, relative to the install (a 256 px PNG `bundleCopies` ships). */
+export const TOAST_ICON = 'resources\\videorc-logo.png'
+/** The desktop shortcut, as Electron's installer made one (gap L10). */
+export const DESKTOP_SHORTCUT = '$DESKTOP\\${APP_NAME}.lnk'
 export const UNINSTALLER_EXE = 'Uninstall Videorc.exe'
 export const VERSION_FILE = 'resources/version.txt'
 export const STAGE_DIR = 'win-unpacked'
@@ -94,6 +125,9 @@ export const LEGACY_ELECTRON_DIRS = ['locales', 'swiftshader', 'resources\\app.a
 export const LEGACY_ELECTRON_FILES = [
   'resources\\app.asar',
   'resources\\app-update.yml',
+  // Windows gaps B3: the Windows Electron bridge build's marker. The GPUI app
+  // never reads it; left behind it is an Electron file in a GPUI install.
+  `resources\\${BRIDGE_MARKER_FILE_NAME}`,
   'resources\\elevate.exe',
   'resources\\videorc-backend.exe',
   'resources\\videorc-mcp.exe',
@@ -118,6 +152,59 @@ export const LEGACY_ELECTRON_FILES = [
   'LICENSES.chromium.html',
   'uninstallerIcon.ico'
 ]
+
+/**
+ * Plan 260 WC-4.3 (gap B7), the way back: an update never writes over the
+ * installed version. The installer stages the new files in this folder inside
+ * `$INSTDIR` (`new\`), then swaps each top-level item in by renaming, moving
+ * the installed one into `previous\`. A rename that fails (a file held open,
+ * say) puts every item back, so the installed version stays runnable; a
+ * staging write that fails (a full disk) never touched it. Renames inside
+ * one folder need no free space and no write access to the parent folder.
+ */
+export const UPDATE_WORK_DIR = '.videorc-update'
+
+/**
+ * Every top-level item an install holds, in swap order. `Videorc.exe` goes
+ * first and the uninstaller last, so a swap cut short (power loss) always
+ * leaves one of the two in `$INSTDIR` and `ValidateInstallDirCandidate` still
+ * accepts the folder for the next run's recovery. `resources` (with
+ * `version.txt`) goes after the binaries: a half-swapped install then reads
+ * as the old version, so the app offers the update again and the installer's
+ * recovery puts the old version back before installing.
+ */
+export const UPDATE_SWAP_ITEMS = Object.freeze([
+  EXECUTABLE,
+  BACKEND,
+  BRIDGE,
+  WER_HELPER,
+  'resources',
+  UNINSTALLER_EXE
+])
+
+/**
+ * How a silent update run ends (its exit code). 2 is NSIS's own "aborted by
+ * script" (a refused folder, another setup running).
+ */
+export const UPDATE_EXIT_CODES = Object.freeze({
+  installed: 0,
+  /** Writing the new files failed; the installed version was never touched. */
+  stagingFailed: 3,
+  /** A swap step failed and every item was put back: the installed version runs. */
+  restored: 4,
+  /** Putting an item back failed too: the next run of the installer retries the restore first. */
+  restoreIncomplete: 5
+})
+
+/**
+ * Top-level entries of a staging folder the update swap would not carry: the
+ * swap moves only `UPDATE_SWAP_ITEMS`, so anything else staged would be
+ * dropped with the work folder. The packager refuses such a folder.
+ */
+export function unswappedStagedEntries(entries) {
+  const known = new Set(UPDATE_SWAP_ITEMS.map((name) => name.toLowerCase()))
+  return entries.filter((name) => !known.has(name.toLowerCase())).sort()
+}
 
 /** Protected roots that `.onVerifyInstDir` and registry lookup always refuse. */
 export const PROTECTED_INSTALL_ROOTS = [
@@ -182,9 +269,25 @@ export function isWindowsPe(file) {
 }
 
 /**
+ * The FFmpeg files every GPUI Windows package must carry, relative to the
+ * bundled FFmpeg folder (`resources/ffmpeg` in the install): the encoder and
+ * prober the backend runs (ffmpeg.rs resolves ffprobe beside ffmpeg), the
+ * DirectShow capture worker, and the license the GPL build ships under.
+ */
+export const FFMPEG_DIR = 'resources/ffmpeg'
+export const FFMPEG_REQUIRED_FILES = Object.freeze([
+  'bin/ffmpeg.exe',
+  'bin/ffprobe.exe',
+  'bin/ffmpeg-capture.exe',
+  'LICENSE.txt'
+])
+
+/**
  * What goes into the Windows staging directory, as copies from the checkout
  * and the binaries folder. Each entry: `from` (absolute), `to` (relative to
- * the install root), `files` (glob patterns under `from`, for a folder), `required`.
+ * the install root), `files` (glob patterns under `from`, for a folder),
+ * `required`, and for a folder `requiredFiles` (each must be among the files
+ * copied, not just one of them).
  */
 export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
   const desktop = path.join(root, 'apps/desktop')
@@ -243,7 +346,10 @@ export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
         'licenses/**',
         'source-patches/**'
       ],
-      required: false
+      // Gaps B6: without FFmpeg the app cannot record, probe or repair a
+      // take, so a package without it is refused, file by file.
+      required: true,
+      requiredFiles: FFMPEG_REQUIRED_FILES
     }
   ]
 }
@@ -278,6 +384,149 @@ export function formatLatestYml({ version, filename, sha512, size, releaseDate }
     `releaseDate: '${releaseDate}'`,
     ''
   ].join('\n')
+}
+
+const UPDATE_WORK = `$INSTDIR\\${UPDATE_WORK_DIR}`
+const UPDATE_NEW = `${UPDATE_WORK}\\new`
+const UPDATE_PREVIOUS = `${UPDATE_WORK}\\previous`
+const UPDATE_PLACING = `${UPDATE_WORK}\\placing`
+const UPDATE_DISCARD = `${UPDATE_WORK}\\discard`
+const UPDATE_DONE = `${UPDATE_WORK}\\done`
+/**
+ * Made once every item is in place: from then on the work folder holds only
+ * leftovers, and nothing in it ever goes back over the new version.
+ */
+const UPDATE_SWAPPED = `${UPDATE_WORK}\\swapped`
+
+/**
+ * The installer's swap functions (WC-4.3): renames inside `$INSTDIR`, and
+ * marks made with `CreateDirectory`. Kept to a small set of instructions
+ * (`Rename`, `CreateDirectory`, `RMDir`, `StrCpy`, `ClearErrors`, `Goto`,
+ * `Call`, LogicLib `${If}`/`${IfNot}` on `${Errors}`, `${FileExists}` and a
+ * variable) so `gpui-windows-update-swap.test.mjs` runs the exact text
+ * against a model folder, failing and cutting off every step in turn.
+ *
+ * Two marks keep the way back exact from what is on disk alone:
+ * - `placing\<item>`, made after the installed item went into `previous\`
+ *   and before the new one is renamed in: while it stands, `$INSTDIR\<item>`
+ *   is the new one (also an item only the new version has) or nothing.
+ * - `swapped`, made after the last item: the swap finished.
+ *
+ * - `VideorcSwapIn`: per item staged in `new\`, the installed one into
+ *   `previous\`, the `placing` mark, the new one into place; stops at the
+ *   first failure, and ends with the `swapped` mark.
+ * - `VideorcRestorePrevious`: per item, last first: a marked item standing
+ *   in `$INSTDIR` goes into `discard\`, then its mark goes, then the item in
+ *   `previous\` comes back. Each step is safe to repeat, so a restore cut
+ *   off half-way is finished by the next run.
+ * - `VideorcRecoverInterruptedUpdate`: at the start of a run. With the
+ *   `swapped` mark, nothing goes back; without it, a `previous\` folder is a
+ *   swap that was cut off, and the old version is restored.
+ * - `VideorcClearWork`: `previous\` first; the rest (the `swapped` mark with
+ *   it) only once `previous\` is gone, so leftovers of a finished swap can
+ *   never read as a cut-off one.
+ *
+ * `$SwapFailed` or `$RestoreFailed` is "1" after a step that failed.
+ */
+export function renderUpdateSwapFunctions(items = UPDATE_SWAP_ITEMS) {
+  const reversed = items.map((name, index) => ({ name, index })).reverse()
+  const failSwap = ['      StrCpy $SwapFailed "1"', '      Goto videorc_swap_done']
+  return [
+    'Var SwapFailed',
+    'Var RestoreFailed',
+    '',
+    'Function VideorcSwapIn',
+    '  StrCpy $SwapFailed "0"',
+    '  ClearErrors',
+    `  CreateDirectory "${UPDATE_PLACING}"`,
+    '  ${If} ${Errors}',
+    '    StrCpy $SwapFailed "1"',
+    '    Goto videorc_swap_done',
+    '  ${EndIf}',
+    ...items.flatMap((name) => [
+      `  \${If} \${FileExists} "${UPDATE_NEW}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ClearErrors',
+      `      Rename "$INSTDIR\\${name}" "${UPDATE_PREVIOUS}\\${name}"`,
+      '      ${If} ${Errors}',
+      ...failSwap.map((line) => `  ${line}`),
+      '      ${EndIf}',
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    CreateDirectory "${UPDATE_PLACING}\\${name}"`,
+      '    ${If} ${Errors}',
+      ...failSwap,
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    Rename "${UPDATE_NEW}\\${name}" "$INSTDIR\\${name}"`,
+      '    ${If} ${Errors}',
+      ...failSwap,
+      '    ${EndIf}',
+      '  ${EndIf}'
+    ]),
+    '  ClearErrors',
+    `  CreateDirectory "${UPDATE_SWAPPED}"`,
+    '  ${If} ${Errors}',
+    '    StrCpy $SwapFailed "1"',
+    '  ${EndIf}',
+    '  videorc_swap_done:',
+    'FunctionEnd',
+    '',
+    'Function VideorcRestorePrevious',
+    '  StrCpy $RestoreFailed "0"',
+    `  RMDir /r "${UPDATE_DISCARD}"`,
+    `  CreateDirectory "${UPDATE_DISCARD}"`,
+    ...reversed.flatMap(({ name, index }) => [
+      `  \${If} \${FileExists} "${UPDATE_PLACING}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ClearErrors',
+      `      Rename "$INSTDIR\\${name}" "${UPDATE_DISCARD}\\${name}"`,
+      '      ${If} ${Errors}',
+      '        StrCpy $RestoreFailed "1"',
+      `        Goto videorc_restore_next_${index}`,
+      '      ${EndIf}',
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    RMDir "${UPDATE_PLACING}\\${name}"`,
+      '    ${If} ${Errors}',
+      '      StrCpy $RestoreFailed "1"',
+      `      Goto videorc_restore_next_${index}`,
+      '    ${EndIf}',
+      '  ${EndIf}',
+      `  \${If} \${FileExists} "${UPDATE_PREVIOUS}\\${name}"`,
+      `    \${If} \${FileExists} "$INSTDIR\\${name}"`,
+      '      ; Unmarked and in place: not the new one. Leave both and say so.',
+      '      StrCpy $RestoreFailed "1"',
+      `      Goto videorc_restore_next_${index}`,
+      '    ${EndIf}',
+      '    ClearErrors',
+      `    Rename "${UPDATE_PREVIOUS}\\${name}" "$INSTDIR\\${name}"`,
+      '    ${If} ${Errors}',
+      '      StrCpy $RestoreFailed "1"',
+      '    ${EndIf}',
+      '  ${EndIf}',
+      `  videorc_restore_next_${index}:`
+    ]),
+    'FunctionEnd',
+    '',
+    'Function VideorcRecoverInterruptedUpdate',
+    '  StrCpy $RestoreFailed "0"',
+    `  \${If} \${FileExists} "${UPDATE_SWAPPED}"`,
+    '    Goto videorc_recover_done',
+    '  ${EndIf}',
+    `  \${If} \${FileExists} "${UPDATE_PREVIOUS}"`,
+    '    Call VideorcRestorePrevious',
+    '  ${EndIf}',
+    '  videorc_recover_done:',
+    'FunctionEnd',
+    '',
+    'Function VideorcClearWork',
+    `  RMDir /r "${UPDATE_PREVIOUS}"`,
+    `  \${IfNot} \${FileExists} "${UPDATE_PREVIOUS}"`,
+    `    RMDir /r "${UPDATE_WORK}"`,
+    '  ${EndIf}',
+    'FunctionEnd'
+  ]
 }
 
 /** The UTF-8 byte order mark: without it makensis reads the script as ANSI (`Â©`). */
@@ -382,7 +631,9 @@ export function renderNsisScript({
     '}',
     "'@",
     'Add-Type -TypeDefinition $code',
-    '[VideorcShortcutAumid]::Set($env:VIDEORC_SHORTCUT_PATH, $env:VIDEORC_APP_USER_MODEL_ID)'
+    // One or more shortcuts, `|`-separated (a character no path holds): the
+    // Start Menu's and, when the installer makes it, the desktop's.
+    "foreach ($lnk in ($env:VIDEORC_SHORTCUT_PATH -split '\\|')) { if ($lnk) { [VideorcShortcutAumid]::Set($lnk, $env:VIDEORC_APP_USER_MODEL_ID) } }"
   ].join('\n')
 
   const stampAumidBase64 = Buffer.from(stampAumidPs, 'utf16le').toString('base64')
@@ -424,6 +675,8 @@ export function renderNsisScript({
     `!define UNINSTALL_REG_KEY "${UNINSTALL_REG_KEY}"`,
     `!define INSTALL_REG_KEY "${INSTALL_REG_KEY}"`,
     `!define URL_SCHEME_REG_KEY "${URL_SCHEME_REG_KEY}"`,
+    `!define WER_HELPER_MODULES_KEY "${WER_HELPER_MODULES_KEY}"`,
+    `!define AUMID_REG_KEY "${AUMID_REG_KEY}"`,
     `!define STAGING_DIR "${safeStagingDir}"`,
     `!define OUTPUT_EXE "${safeOutputExe}"`,
     `!define ICON_PATH "${safeIconPath}"`,
@@ -572,6 +825,29 @@ export function renderNsisScript({
     ...(generate
       ? []
       : [
+          ...renderUpdateSwapFunctions(),
+          '',
+          '; An update that cannot finish keeps the installed version: when the',
+          '; streamer clicked Restart & install, that version opens again, and the',
+          '; exit code says what happened (UPDATE_EXIT_CODES).',
+          '!macro VideorcKeepInstalledVersion CODE MESSAGE',
+          '  ${If} ${Silent}',
+          '    ${If} $LaunchAfterInstall == "1"',
+          '      ${If} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"',
+          '        ${If} $IsUpdatedRun == "1"',
+          '          Exec \'"$INSTDIR\\${APP_EXECUTABLE}" --relaunched\'',
+          '        ${Else}',
+          '          Exec \'"$INSTDIR\\${APP_EXECUTABLE}"\'',
+          '        ${EndIf}',
+          '      ${EndIf}',
+          '    ${EndIf}',
+          '  ${Else}',
+          '    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"',
+          '  ${EndIf}',
+          '  SetErrorLevel ${CODE}',
+          '  Abort',
+          '!macroend',
+          '',
           'Function .onInit',
           '  SetShellVarContext current',
           '  StrCpy $LaunchAfterInstall "0"',
@@ -661,41 +937,84 @@ export function renderNsisScript({
           '',
           '  !insertmacro StopInstalledProcesses',
           '',
-          '  ; Copy new GPUI files FIRST and abort on any error before deleting legacy',
-          '  ; Electron leftovers or touching the Uninstall registry.',
+          '  ; WC-4.3, the way back. A swap that was cut off (power loss) left the',
+          '  ; installed version in previous\\: put it back before anything else.',
+          '  Call VideorcRecoverInterruptedUpdate',
+          '  ${If} $RestoreFailed == "1"',
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "An earlier ${'${APP_NAME}'} update could not be undone in $INSTDIR. Close running programs and run setup again."`,
+          '  ${EndIf}',
+          '',
+          '  ; Stage: write the new files beside the installed version, never over it,',
+          '  ; and abort on any error before one installed file is moved.',
+          '  Call VideorcClearWork',
+          `  \${If} \${FileExists} "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Could not clear ${UPDATE_WORK}. Close running programs and try again."`,
+          '  ${EndIf}',
           '  ClearErrors',
           '  SetOverwrite on',
-          '  SetOutPath "$INSTDIR"',
+          `  SetOutPath "${UPDATE_NEW}"`,
           '  File /r "${STAGING_DIR}\\*.*"',
-          '  ${If} ${Errors}',
-          '    ${IfNot} ${Silent}',
-          '      MessageBox MB_OK|MB_ICONSTOP "Failed to copy ${APP_NAME} files into $INSTDIR. Close running programs or check disk space and try again."',
-          '    ${EndIf}',
-          '    Abort',
-          '  ${EndIf}',
-          '',
-          '  ClearErrors',
           prebuilt
-            ? '  File "/oname=$INSTDIR\\${UNINSTALLER_EXE}" "${SIGNED_UNINSTALLER}"'
-            : '  WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"',
+            ? `  File "/oname=${UPDATE_NEW}\\\${UNINSTALLER_EXE}" "\${SIGNED_UNINSTALLER}"`
+            : `  WriteUninstaller "${UPDATE_NEW}\\\${UNINSTALLER_EXE}"`,
+          '  ; Leave new\\ before it can be removed (SetOutPath is the working folder).',
+          '  SetOutPath "$INSTDIR"',
           '  ${If} ${Errors}',
-          '    ${IfNot} ${Silent}',
-          '      MessageBox MB_OK|MB_ICONSTOP "Failed to write ${APP_NAME} uninstaller."',
-          '    ${EndIf}',
-          '    Abort',
+          `    RMDir /r "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Failed to copy ${'${APP_NAME}'} files. Check disk space and try again. Your installed version was kept."`,
           '  ${EndIf}',
           '',
-          '  ; Only after every new file and the uninstaller succeeded: remove stale',
+          '  ; Swap: rename each new item into place, the installed one into previous\\.',
+          '  ; A failed step puts every item back.',
+          '  ClearErrors',
+          `  CreateDirectory "${UPDATE_PREVIOUS}"`,
+          '  ${If} ${Errors}',
+          `    RMDir /r "${UPDATE_WORK}"`,
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} "Failed to prepare the ${'${APP_NAME}'} update in $INSTDIR. Your installed version was kept."`,
+          '  ${EndIf}',
+          '  Call VideorcSwapIn',
+          '  ${If} $SwapFailed == "1"',
+          '    Call VideorcRestorePrevious',
+          '    ${If} $RestoreFailed == "1"',
+          '      ; previous\\ stays: the next run puts the rest back first.',
+          `      !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restoreIncomplete} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR, and not every file could be put back. Close running programs and run setup again."`,
+          '    ${EndIf}',
+          '    Call VideorcClearWork',
+          `    !insertmacro VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} "The ${'${APP_NAME}'} update could not replace files in $INSTDIR. Close running programs and try again. Your installed version was kept."`,
+          '  ${EndIf}',
+          '',
+          '  ; Swapped, and the swapped mark is down. previous\\ goes as one rename when',
+          '  ; it can; the mark goes with the rest only once previous\\ is gone.',
+          '  ClearErrors',
+          `  Rename "${UPDATE_PREVIOUS}" "${UPDATE_DONE}"`,
+          '  Call VideorcClearWork',
+          '',
+          '  ; Only after every new file and the uninstaller are in place: remove stale',
           '  ; Electron-only payloads. Never touches %APPDATA%\\Videorc or %LOCALAPPDATA%\\Videorc.',
           ...cleanLegacyDirLines,
           ...cleanLegacyFileLines,
           '',
           '  ; Start Menu shortcut with Electron AppUserModelID for toasts and taskbar pinning.',
           '  CreateShortcut "$SMPROGRAMS\\${APP_NAME}.lnk" "$INSTDIR\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0',
-          '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$SMPROGRAMS\\${APP_NAME}.lnk")\'',
+          '  StrCpy $R2 "$SMPROGRAMS\\${APP_NAME}.lnk"',
+          '',
+          "  ; Desktop shortcut, as Electron's installer made one (createDesktopShortcut, gap L10).",
+          "  ; An update keeps the person's choice: one they deleted stays deleted; one they",
+          "  ; kept (Electron's too) is pointed at this install again.",
+          '  ${If} $IsUpdatedRun != "1"',
+          `  ${'${OrIf}'} ${'${FileExists}'} "${DESKTOP_SHORTCUT}"`,
+          `    CreateShortcut "${DESKTOP_SHORTCUT}" "$INSTDIR\\${'${APP_EXECUTABLE}'}" "" "$INSTDIR\\resources\\icon.ico" 0`,
+          `    StrCpy $R2 "$R2|${DESKTOP_SHORTCUT}"`,
+          '  ${EndIf}',
+          '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$R2")\'',
           '  System::Call \'kernel32::SetEnvironmentVariableW(w "VIDEORC_APP_USER_MODEL_ID", w "${APP_ID}")\'',
           '  nsExec::ExecToLog \'"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${STAMP_AUMID_ENC}\'',
           '  Pop $0',
+          '',
+          "  ; The toast identity, whole before the first toast: Windows' name and icon for",
+          '  ; every toast (GPUI would otherwise create it, name only, just before the first).',
+          `  WriteRegStr HKCU "${'${AUMID_REG_KEY}'}" "DisplayName" "${TOAST_DISPLAY_NAME}"`,
+          `  WriteRegStr HKCU "${'${AUMID_REG_KEY}'}" "IconUri" "$INSTDIR\\${TOAST_ICON}"`,
           '',
           '  ; Register videorc:// custom URL scheme for per-user sign-in callbacks.',
           '  WriteRegStr HKCU "${URL_SCHEME_REG_KEY}" "" "URL:${APP_NAME} Protocol"',
@@ -762,12 +1081,20 @@ export function renderNsisScript({
           '  ; of its files may still hold some: clear them, or the folder stays behind.',
           ...cleanLegacyDirLines,
           ...cleanLegacyFileLines,
+          "  ; An update's work folder (WC-4.3), when one was left behind.",
+          `  RMDir /r "${UPDATE_WORK}"`,
           '  RMDir "$INSTDIR"',
           '',
           '  ; Remove shortcuts and per-user registry registrations.',
           '  Delete "$SMPROGRAMS\\${APP_NAME}.lnk"',
-          '  Delete "$DESKTOP\\${APP_NAME}.lnk"',
+          `  Delete "${DESKTOP_SHORTCUT}"`,
+          '  ; The backend listed its WER helper by full path (`videorc-wer-helper`); an',
+          '  ; install that came over from Electron listed the one in resources\\ too.',
+          "  ; Only these values go: the key is Windows', shared with other apps.",
+          `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\${WER_HELPER}"`,
+          `  DeleteRegValue HKCU "${'${WER_HELPER_MODULES_KEY}'}" "$INSTDIR\\resources\\${WER_HELPER}"`,
           '  DeleteRegKey HKCU "${URL_SCHEME_REG_KEY}"',
+          '  DeleteRegKey HKCU "${AUMID_REG_KEY}"',
           '  DeleteRegKey HKCU "${INSTALL_REG_KEY}"',
           '  DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"',
           'SectionEnd'

@@ -41,6 +41,20 @@ pub(crate) struct HighlightCardState {
     /// The placed highlight rect (plan 164): the card wraps to its width.
     #[serde(default)]
     pub rect: Option<OverlayRect>,
+    /// The highlight size's scale over Small (`CommentHighlightSize`): every
+    /// measure of the card follows the type.
+    #[serde(default = "unit_scale")]
+    pub scale: f64,
+    /// The tallest the drawn card (with its shadow margin) may be, in canvas
+    /// pixels: a long message on a big card gives up lines before it would
+    /// leave the canvas safe area.
+    #[serde(default)]
+    pub max_height_px: Option<f64>,
+}
+
+/// Small's scale: a card drawn before the size existed.
+pub(crate) fn unit_scale() -> f64 {
+    1.0
 }
 
 impl HighlightCardState {
@@ -82,12 +96,14 @@ pub(crate) struct Metrics {
     pub max_name_width_px: f64,
 }
 
-/// `highlightMetrics`: type off the long edge, the card at most 60 % of a
-/// landscape canvas (78 % of a portrait one) or the placed rect's width.
+/// `highlightMetrics`: type off the long edge times the size's `scale`, the
+/// card at most 60 % of a landscape canvas (78 % of a portrait one) or the
+/// placed rect's width. Every other measure follows the type.
 pub(crate) fn metrics(
     canvas_width: u32,
     canvas_height: u32,
     max_card_width_px: Option<f64>,
+    scale: f64,
 ) -> Metrics {
     let portrait = canvas_height > canvas_width;
     let long_edge = f64::from(if portrait {
@@ -96,7 +112,12 @@ pub(crate) fn metrics(
         canvas_width
     });
     let canvas_width = f64::from(canvas_width);
-    let text_font_px = js_round(long_edge / 48.0).max(20.0);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let text_font_px = js_round(long_edge / 48.0 * scale).max(js_round(20.0 * scale));
     let padding_px = js_round(text_font_px * 0.8);
     let avatar_px = js_round(text_font_px * 1.5);
     let identity_gap_px = js_round(text_font_px * 0.5);
@@ -144,6 +165,8 @@ fn verified_mark_size(metrics: &Metrics) -> (f64, f64) {
 
 struct Layout {
     metrics: Metrics,
+    /// The transparent margin around the card for its shadow.
+    shadow_pad_px: f64,
     name: String,
     name_width_px: f64,
     lines: Vec<Line>,
@@ -163,14 +186,35 @@ fn layout(state: &HighlightCardState, emotes: &DecodedImages) -> Option<Layout> 
         state
             .rect
             .map(|rect| (rect.w * f64::from(state.canvas_width)).floor()),
+        state.scale,
     );
     if metrics.max_text_width_px <= 0.0 {
         return None;
     }
+    let shadow_pad_px = js_round(metrics.text_font_px * 0.6);
+    let tokens = state.tokens();
+    // The drawn card's height with `count` lines of words.
+    let drawn_height = |count: usize| {
+        let message_height = if count == 0 {
+            0.0
+        } else {
+            metrics.row_gap_px + count as f64 * metrics.line_height_px
+        };
+        (metrics.padding_px * 2.0 + metrics.avatar_px + message_height).ceil() + shadow_pad_px * 2.0
+    };
+    // The most lines that keep the drawn card inside its room (at least one).
+    let max_lines = match state.max_height_px.filter(|px| px.is_finite() && *px > 0.0) {
+        Some(room) => (1..=card::MAX_TEXT_LINES)
+            .rev()
+            .find(|count| drawn_height(*count) <= room)
+            .unwrap_or(1),
+        None => card::MAX_TEXT_LINES,
+    };
     let lines = card::wrap_tokens(
-        &state.tokens(),
+        &tokens,
         metrics.text_font_px,
         metrics.max_text_width_px,
+        max_lines,
         emotes,
     );
     let platform_mark = state.platform_mark().map(|mark| {
@@ -210,6 +254,7 @@ fn layout(state: &HighlightCardState, emotes: &DecodedImages) -> Option<Layout> 
     Some(Layout {
         card_width_px: (metrics.padding_px * 2.0 + content_width).ceil(),
         card_height_px: (metrics.padding_px * 2.0 + metrics.avatar_px + message_height).ceil(),
+        shadow_pad_px,
         metrics,
         name,
         name_width_px,
@@ -227,7 +272,7 @@ pub(crate) fn render(
 ) -> Option<Pixmap> {
     let layout = layout(state, emotes)?;
     let metrics = &layout.metrics;
-    let pad = js_round(metrics.text_font_px * 0.6);
+    let pad = layout.shadow_pad_px;
     let mut target = Pixmap::new(
         (layout.card_width_px + pad * 2.0) as u32,
         (layout.card_height_px + pad * 2.0) as u32,
@@ -340,19 +385,19 @@ mod tests {
 
     #[test]
     fn the_card_type_scales_off_the_long_edge() {
-        assert_eq!(metrics(1920, 1080, None).text_font_px, 40.0);
-        assert_eq!(metrics(1080, 1920, None).text_font_px, 40.0);
-        assert_eq!(metrics(1280, 720, None).text_font_px, 27.0);
+        assert_eq!(metrics(1920, 1080, None, 1.0).text_font_px, 40.0);
+        assert_eq!(metrics(1080, 1920, None, 1.0).text_font_px, 40.0);
+        assert_eq!(metrics(1280, 720, None, 1.0).text_font_px, 27.0);
         // The rect's width caps the card.
         assert_eq!(
-            metrics(1280, 720, Some(460.0)).max_text_width_px,
+            metrics(1280, 720, Some(460.0), 1.0).max_text_width_px,
             460.0 - 44.0
         );
     }
 
     #[test]
     fn marks_keep_their_floor_and_shape() {
-        let small = metrics(1280, 720, None);
+        let small = metrics(1280, 720, None, 1.0);
         // 26 px name type: YouTube at its aspect, X square.
         assert_eq!(platform_mark_size(&small, Mark::Youtube), (38.0, 26.0));
         assert_eq!(platform_mark_size(&small, Mark::X), (26.0, 26.0));

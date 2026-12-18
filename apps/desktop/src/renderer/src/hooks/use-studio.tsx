@@ -21201,6 +21201,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     microphoneMuted: remoteSurfaceMicrophoneMuted,
     microphoneConfirmed:
       outputFacts.owner === 'cloud-room' ? outputFacts.microphoneMuted !== null : undefined,
+    microphoneSyncOffsetMs: captureConfig.audio.microphoneSyncOffsetMs,
+    microphoneSyncOffsetUserSet: captureConfig.audio.microphoneSyncOffsetUserSet === true,
     sources: captureConfig.sources,
     devices: deviceList.devices,
     systemAudioStatus,

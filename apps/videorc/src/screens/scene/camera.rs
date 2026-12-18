@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use crate::app::a11y_disabled::A11yDisabledExt as _;
 
+use crate::app::bundled_backgrounds::camera_images;
 use gpui::{
     AnyElement, Context, KeyDownEvent, Role, SharedString, Toggled, Window, div, point, prelude::*,
     px,
@@ -22,7 +23,7 @@ use videorc_app_core::studio::camera_background_art::{Art, choice_art};
 use videorc_app_core::studio::camera_background_view::{
     BLUR_STRENGTH_LABEL, BackgroundSectionView, CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY,
     CHOOSE_IMAGE_LABEL, CHOOSE_IMAGE_TITLE, Choice, ChoiceId, ChoicesInput, DONE_LABEL, KEY_EDGES,
-    OPEN_IMAGES_LABEL, background_for_choice, bundled_images, choices, key_edges_of, key_edges_set,
+    OPEN_IMAGES_LABEL, background_for_choice, choices, key_edges_of, key_edges_set,
 };
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_kit::alert::{Alert, AlertVariant};
@@ -757,8 +758,9 @@ impl ScenePage {
 
     /// P556: Reset camera settings? (`CameraResetButton`'s ConfirmDialog).
     /// P586: Choose an image: the camera's background pictures, Open Images
-    /// and Done (`camera-background-section.tsx`'s dialog). The app reads
-    /// no background library yet (P577), so it says how to add one.
+    /// and Done (`camera-background-section.tsx`'s dialog): the Images
+    /// library's pictures, imports included (plan 264 C1); an empty one
+    /// says how to add one.
     pub(super) fn choose_image_dialog(
         &self,
         window: &mut Window,
@@ -784,7 +786,7 @@ impl ScenePage {
         let images: Vec<Choice> = if empty_for_smoke {
             Vec::new()
         } else {
-            let catalog = bundled_images(&videorc_app_core::bundled::current().backgrounds);
+            let catalog = camera_images(&self.studio.background_registry());
             let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
             choices(&ChoicesInput {
                 images: &catalog,

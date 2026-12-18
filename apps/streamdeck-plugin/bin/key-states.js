@@ -40,6 +40,59 @@ export function buddyKeyLit(state) {
 export function buddyKeyIntent() {
     return { kind: 'buddyLiveToggle' };
 }
+/** Plan 263 R7: the Ring light key, lit while the light is on. */
+export function ringLightKeyLit(state) {
+    return state?.ringLight === true;
+}
+export function ringLightKeyIntent() {
+    return { kind: 'ringLightToggle' };
+}
+const SCREEN_FIELDS = [
+    ['presentingScreen', 'presentingScreenName'],
+    ['monitorScreen', 'monitorScreenName']
+];
+/** Labels Videorc numbers by the screens' order, which can change after a
+ * re-plug or a new main display: a screen with no name ("Screen 2"), and
+ * twin monitors of one model and size ("DELL U2723QE 2 (2560 × 1440)").
+ * The key never moves by them. */
+function positionalName(name) {
+    return /^Screen \d+$/.test(name) || / \d+ \([\d.]+ × [\d.]+\)$/.test(name);
+}
+/**
+ * The key's settings with its screens found again by name, or null when
+ * nothing changes. For each picked screen: while its saved id is connected,
+ * the id stays and the key learns that screen's current name (a numbered
+ * label only when none is saved). When the id is gone (macOS gives a
+ * re-plugged monitor a new id), exactly one connected screen with the saved
+ * name gets the key, unless that name is numbered by order. Otherwise the
+ * key stays as it is and reads Pick screens. `screens`: describe's connected
+ * screens (undefined until describe arrives, or from an app older than the key).
+ */
+export function streamManagerScreensRemembered(settings, screens) {
+    if (!Array.isArray(screens) || screens.length === 0)
+        return null;
+    let next = null;
+    for (const [idKey, nameKey] of SCREEN_FIELDS) {
+        const id = settings[idKey];
+        const name = settings[nameKey];
+        const connected = id ? screens.find((screen) => screen.id === id) : undefined;
+        let found;
+        if (connected) {
+            const learns = connected.name !== name && (!name || !positionalName(connected.name));
+            if (learns)
+                found = connected;
+        }
+        else if (name && !positionalName(name)) {
+            const named = screens.filter((screen) => screen.name === name);
+            if (named.length === 1)
+                found = named[0];
+        }
+        if (!found)
+            continue;
+        next = { ...(next ?? settings), [idKey]: found.id, [nameKey]: found.name };
+    }
+    return next;
+}
 function shownOn(state, screenId) {
     const place = state?.streamManager;
     return Boolean(screenId && state?.windows?.comments && place?.visible && place.screenId === screenId);
@@ -107,4 +160,48 @@ export function streamManagerScreenKeyTitle(state, connected, settings, describe
         return 'Monitor';
     const place = state?.streamManager;
     return state?.windows?.comments && place?.visible && place.screenId ? 'Away' : 'Closed';
+}
+/**
+ * A key saved before scenes (a `layoutPreset` and no scene) still asks for
+ * its layout: Videorc puts on the first scene that uses it (plan 231 D14). So
+ * the key names that layout, as it reads in Videorc, never the scene on
+ * stream. Two lines fit a key.
+ */
+const LEGACY_LAYOUT_KEY_TITLES = {
+    'screen-camera': 'Screen +\ncamera',
+    'screen-only': 'Screen\nonly',
+    'camera-only': 'Camera\nonly',
+    'side-by-side': 'Side by\nside',
+    'vertical-camera-top': 'Camera\ntop',
+    'vertical-camera-bottom': 'Camera\nbottom',
+    'vertical-split': 'Split',
+    'vertical-screen-camera': 'Screen +\ncamera',
+    'vertical-screen-only': 'Screen\nonly',
+    'vertical-camera-only': 'Camera\nonly'
+};
+/**
+ * The Scene key's title: its scene's name (with ON while on stream) once one
+ * is chosen; before that, an old key's layout, else "Scene".
+ */
+export function sceneActionTitle(state, settings, connected) {
+    if (!connected)
+        return 'Videorc\noffline';
+    if (settings.sceneId) {
+        const scene = state?.savedScenes?.find((entry) => entry.id === settings.sceneId);
+        if (!scene)
+            return 'Scene';
+        return state?.activeSavedSceneId === scene.id ? `${scene.name}\nON` : scene.name;
+    }
+    return (settings.layoutPreset && LEGACY_LAYOUT_KEY_TITLES[settings.layoutPreset]) || 'Scene';
+}
+/** Both Scene actions read the ordered scene list. Old keys keep their wire request. */
+export function sceneActionIntent(settings) {
+    return settings.sceneId
+        ? { kind: 'sceneApply', sceneId: settings.sceneId }
+        : settings.layoutPreset
+            ? { kind: 'sceneApply', layoutPreset: settings.layoutPreset }
+            : null;
+}
+export function sceneActionOptions(state) {
+    return (state?.savedScenes ?? []).map(({ id, name }) => ({ value: id, label: name }));
 }

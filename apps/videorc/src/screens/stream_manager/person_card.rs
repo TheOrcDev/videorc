@@ -917,10 +917,12 @@ impl PersonCardHost {
                 .rounded(px(radius::CHIP))
                 .border_1()
                 .border_color(border)
-                .child(
+                // Enter in the search keeps the card's dialog open (left to
+                // the Dialog's Confirm, it closed the person card).
+                .child(crate::screens::dialogs::hold_on_enter(
                     Input::new("person-card-link-search", &self.link_search)
                         .accessibility_label(SEARCH_PEOPLE),
-                )
+                ))
                 .child(hits)
         });
 

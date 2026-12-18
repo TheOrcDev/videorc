@@ -470,6 +470,8 @@ export interface Device {
   detail?: string
   width?: number
   height?: number
+  /** Plan 263 R3: cameras only, the computer's built-in camera. */
+  builtin?: boolean
 }
 
 export interface DeviceList {
@@ -2225,6 +2227,8 @@ export type PreviewTransport =
   | 'electron-proof-surface'
   | 'latest-jpeg-polling'
   | 'mjpeg-stream'
+  /** #3114: the GPUI app draws the CPU-composed program from a shared-memory ring itself; never a native surface. */
+  | 'cpu-shared-memory'
   | 'unavailable'
 
 /** Which encoder a recording session requested. Hardware encoders may still fall back
@@ -2624,6 +2628,8 @@ export interface WindowsD3d11MediaDiagnostics {
   protectedContentMaskedFrames: number
   textureImportFrames: number
   cameraUploadFrames: number
+  /** Render ticks that held the captured screen frame on air (Win11 grind B7). */
+  repeatedCaptureFrames?: number
   cursorShapeUploads: number
   cursorCompositedFrames: number
   compositorCpuFallbackFrames: number
@@ -2696,6 +2702,24 @@ export interface WindowsD3d11MediaStageTimingDiagnostics {
   /** Accepted inputs an encoder worker released unsubmitted. */
   encoderDroppedInputs: number
   previewPresent: WindowsD3d11StageTimingDiagnostics
+  /**
+   * The CPU preview ring's read-back step for one offered Preview frame, within previewPresent
+   * (#3113). The six read-back fields are absent from a backend built before them.
+   */
+  previewReadback?: WindowsD3d11StageTimingDiagnostics
+  /** The read-back's GPU half pass and copy to staging, within compose (no flush of its own). */
+  previewReadbackSubmit?: WindowsD3d11StageTimingDiagnostics
+  /** The read-back's non-blocking maps and the row copy out of a finished copy. */
+  previewReadbackMap?: WindowsD3d11StageTimingDiagnostics
+  /**
+   * Read-back maps that finished, counted before the frame is offered to the CPU preview ring
+   * (the ring counts the frames it writes).
+   */
+  previewReadbackFrames?: number
+  /** Read-back maps that found the copy still being drawn. */
+  previewReadbackStillDrawing?: number
+  /** Frames due a read-back copy that got none: every staging texture held an unread copy. */
+  previewReadbackStagingFull?: number
   /** Iterations that opened or closed a capture, encoder or preview, kept out of the loop stats. */
   setupLoops: number
   /** The whole breakdown of the single slowest loop iteration. */
@@ -2866,6 +2890,12 @@ export type PreviewSurfaceBacking =
   | 'cametal-layer'
   | 'directcomposition-swapchain'
   | 'electron-browser-window'
+  /** #3114: the GPUI app paints the CPU frame as an image in its own UI. */
+  | 'gpui-image'
+  /** #3114: the CPU frames on a Wayland `wl_shm` subsurface of the GPUI window (Linux). */
+  | 'wl-shm-subsurface'
+  /** #3114: the CPU frames in an X11 MIT-SHM child window of the GPUI window (Linux). */
+  | 'x11-shm-child-window'
   | 'none'
 export type NativePreviewHostKind =
   | 'in-process'
@@ -3353,6 +3383,14 @@ export interface PreviewSurfaceCreateParams {
   bounds: PreviewSurfaceBounds
   targetFps?: number
   source?: PreviewSurfaceSource
+  /** #3114: what the client draws the Preview on itself; the Electron app sends none. */
+  clientSurface?: PreviewClientSurface
+}
+
+/** #3114: a client-drawn Preview's identity (the GPUI app's CPU route). */
+export interface PreviewClientSurface {
+  transport: PreviewTransport
+  backing: PreviewSurfaceBacking
 }
 
 export interface PreviewSurfaceBoundsParams {
@@ -3499,6 +3537,11 @@ export interface PreviewScreenStatus {
   excludeCurrentProcessWindows: boolean
   updatedAt: string
   message?: string
+  /**
+   * Plan 263 R3: the protected window ids the display capture's filter
+   * really holds; absent for a capture with no such filter.
+   */
+  matchedProtectedWindowIds?: number[]
 }
 
 export interface PreviewLiveParams {
@@ -6978,7 +7021,24 @@ export interface AgentSummary {
   lastAction?: AgentLastAction
   /** Heard from (a call or the bridge's heartbeat) inside the last 45 s. */
   connected: boolean
+  /** Plan 266 D3: the tool sets it may use. */
+  toolSets?: AgentToolSetName[]
+  /** Plan 266 Q1: "Ask before public or hard-to-undo actions". */
+  askFirst?: boolean
+  /** Plan 266 R5: keeps exactly plan 209's tools until its sets are set. */
+  plan209Only?: boolean
 }
+
+/** Plan 266 D3: the tool set names (`agent-tools.ts`' `AGENT_TOOL_SETS`). */
+export type AgentToolSetName =
+  | 'look'
+  | 'run-the-show'
+  | 'arrange'
+  | 'chat-and-sidekick'
+  | 'go-live'
+  | 'library'
+  | 'setup'
+  | 'cloud-room'
 
 /** Why the Agents listener could not bind: what Settings branches on. */
 export type AgentBindErrorKind = 'ports-busy' | 'other'

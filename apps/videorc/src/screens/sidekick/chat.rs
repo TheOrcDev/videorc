@@ -255,6 +255,7 @@ fn cooldown_field(
 pub fn render_chat(
     view: &LiveView,
     settings: Option<&CohostSettingsView>,
+    sensitivity: &'static str,
     widgets: &ChatWidgets,
     errors: (Option<&str>, Option<&str>),
     window: &mut Window,
@@ -391,10 +392,6 @@ pub fn render_chat(
         .unwrap_or_default();
     let rules_full = rules.len() >= RULES_MAX;
     let draft_empty = widgets.rule_draft.read(cx).value().trim().is_empty();
-    let sensitivity = settings
-        .and_then(|s| s.raw.get("sensitivity"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("balanced");
     let auto_highlight = settings
         .and_then(|s| s.raw.get("autoHighlight"))
         .and_then(|v| v.as_bool())
@@ -488,11 +485,7 @@ pub fn render_chat(
         move |value, _, cx| {
             let sensitivity = value.to_string();
             entity.update(cx, |screen, cx| {
-                screen.patch_section(
-                    serde_json::json!({ "sensitivity": sensitivity }),
-                    SaveSection::Moderation,
-                    cx,
-                );
+                screen.set_flag_sensitivity(&sensitivity, cx)
             });
         }
     });

@@ -130,6 +130,8 @@ pub mod copy {
     pub const BUDDY_OFF_LINE: &str = "Off. Viewers don't see your avatar.";
     pub const CHAT_OFF_LINE: &str = "Off. Viewers don't see chat.";
     pub const SNAP_TO: &str = "Snap to";
+    /// The highlight card's size (owner fix list, 2026-12-17).
+    pub const HIGHLIGHT_SIZE: &str = "Size";
     pub const SNAP_VERTICAL: &str = "Snap on the vertical stream";
     /// `OFFLINE_LOCK_REASON` (`lib/lock-reason.ts`): `overlayEditsBlockedReason`.
     pub const OFFLINE_LOCK_REASON: &str =
@@ -834,6 +836,26 @@ pub fn with_overlay_switches(layout: &Value, item: &str, key: &str, on: bool) ->
     let mut next = layout.clone();
     next[item][key] = json!(on);
     next
+}
+
+/// The highlight card's sizes, with their words, smallest first
+/// (`comments.highlight.size`): Small is the card before the choice existed.
+pub const HIGHLIGHT_SIZES: [(&str, &str); 3] =
+    [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+
+/// The size a streamer who never picked one gets (coordinator call,
+/// 2026-12-17), existing streamers included.
+pub const HIGHLIGHT_SIZE_DEFAULT: &str = "medium";
+
+/// The size `comments.highlight.size.get` / `.set` answered (`{size}`): one
+/// of [`HIGHLIGHT_SIZES`], else the default.
+pub fn highlight_size_from(value: &Value) -> &'static str {
+    let size = value.get("size").and_then(Value::as_str);
+    HIGHLIGHT_SIZES
+        .iter()
+        .map(|(id, _)| *id)
+        .find(|id| Some(*id) == size)
+        .unwrap_or(HIGHLIGHT_SIZE_DEFAULT)
 }
 
 /// `OVERLAY_ITEM_DESCRIPTIONS`.

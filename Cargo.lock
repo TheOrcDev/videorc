@@ -8301,6 +8301,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
@@ -8316,8 +8317,10 @@ dependencies = [
  "videorc-kit",
  "videorc-preview",
  "videorc-protocol",
+ "wayland-client",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "windows-registry",
  "windows-sys 0.61.2",
  "x11rb",
 ]

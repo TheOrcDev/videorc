@@ -6,7 +6,7 @@
 //! once off the main thread and drawn at its fraction of the frame. A poll
 //! whose answer and switch stand changes nothing and draws nothing; a layer's
 //! end is one redraw timed to its `expiresAt`. A replaced picture's texture
-//! is handed back (`cx.drop_image`). A broken
+//! is handed back (`release_render_image`). A broken
 //! answer or picture says "Graphics preview failed" under the frame, as
 //! Electron's does; nothing is ever drawn from a half-read answer.
 
@@ -26,6 +26,7 @@ use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, text};
 
 use super::ShowStage;
+use crate::screens::chat_media::release_render_image;
 
 pub(super) fn now_ms() -> f64 {
     SystemTime::now()
@@ -270,7 +271,7 @@ impl ShowStage {
             .collect();
         for hash in gone {
             if let Some(image) = self.graphics.images.remove(&hash) {
-                cx.drop_image(image, None);
+                release_render_image(image, cx);
             }
         }
         // Only the pictures not yet decoded are copied out for decoding.
@@ -302,7 +303,7 @@ impl ShowStage {
                         Some(image) if wanted => {
                             stage.graphics.images.insert(hash, image);
                         }
-                        Some(image) => cx.drop_image(image, None),
+                        Some(image) => release_render_image(image, cx),
                         None => {
                             eprintln!("[videorc-app] Program graphics: a picture didn't decode");
                             stage.graphics.failed = true;
@@ -338,7 +339,7 @@ impl ShowStage {
 
     fn clear_program_graphics(&mut self, cx: &mut Context<Self>) {
         for (_, image) in self.graphics.images.drain() {
-            cx.drop_image(image, None);
+            release_render_image(image, cx);
         }
         self.graphics.known = None;
         self.graphics.content = None;

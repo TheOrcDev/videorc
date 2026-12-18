@@ -62,6 +62,30 @@ impl SettingsScreen {
         cx.notify();
     }
 
+    /// Plan 266: Tool sets… on an agent's row.
+    fn open_agent_tool_sets(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self
+            .agents
+            .as_ref()
+            .and_then(|status| status.agents.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let dialog = match &self.agent_tool_sets {
+            Some(dialog) => dialog.clone(),
+            None => {
+                let dialog =
+                    super::agent_tool_sets::dialog(self.studio.clone(), self.runtime.clone(), cx);
+                cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
+                self.agent_tool_sets = Some(dialog.clone());
+                dialog
+            }
+        };
+        dialog.update(cx, |dialog, cx| dialog.open(&agent, window, cx));
+        cx.notify();
+    }
+
     fn ask(&mut self, confirmation: Confirmation, window: &mut Window, cx: &mut Context<Self>) {
         self.confirmation = Some(confirmation);
         self.confirm.open(window, cx);
@@ -383,26 +407,36 @@ impl SettingsScreen {
                 agents_list = agents_list.item(
                     div()
                         .child(
-                            ListRow::new(("agent", index), name.clone()).child(
-                                Button::new(("remove-agent", index))
-                                    .label(agents::copy::REMOVE_MENU)
-                                    .variant(ButtonVariant::Outline)
-                                    .disabled(self.disabled())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.ask(
-                                            Confirmation {
-                                                title: agents::copy::remove_title(Some(&name)),
-                                                description: agents::copy::REMOVE_DESCRIPTION
-                                                    .into(),
-                                                label: agents::copy::REMOVE_CONFIRM,
-                                                method: "agents.remove",
-                                                params: json!({"id":id}),
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            ),
+                            ListRow::new(("agent", index), name.clone())
+                                .child(
+                                    Button::new(("agent-tool-sets", index))
+                                        .label(agents::copy::EDIT_TOOL_SETS)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(self.disabled())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_agent_tool_sets(index, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("remove-agent", index))
+                                        .label(agents::copy::REMOVE_MENU)
+                                        .variant(ButtonVariant::Outline)
+                                        .disabled(self.disabled())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.ask(
+                                                Confirmation {
+                                                    title: agents::copy::remove_title(Some(&name)),
+                                                    description: agents::copy::REMOVE_DESCRIPTION
+                                                        .into(),
+                                                    label: agents::copy::REMOVE_CONFIRM,
+                                                    method: "agents.remove",
+                                                    params: json!({"id":id}),
+                                                },
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                ),
                         )
                         .child(
                             div()
@@ -413,6 +447,10 @@ impl SettingsScreen {
                                 .child(static_text_with_id(
                                     SharedString::from(format!("agent-{index}/last-action")),
                                     agents::last_action(agent, chrono::Utc::now()).0,
+                                ))
+                                .child(static_text_with_id(
+                                    SharedString::from(format!("agent-{index}/tool-sets")),
+                                    agents::sets_summary(agent),
                                 )),
                         ),
                 );

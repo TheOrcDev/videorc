@@ -1,8 +1,10 @@
 // Linux proof of Destinations' lock and reveals (plan 260, Linux switch):
 // P684 the Livestreaming lock alert (the debug-only plan seed), P691 Ready to
 // go live's Open (the card expands, scrolls into view and takes focus) and
-// P807 the Stream Manager's ⋯ Chat commands… (the section scrolls into view
-// and takes focus). Fake destinations only: no account, no key, no network.
+// P807 the Stream Manager's way to Chat commands, the composer's "!" list
+// and its Edit chat commands… row (the section scrolls into view and takes
+// focus; the footer's Chat commands… left with the owner's fix list,
+// 2026-12-17). Fake destinations only: no account, no key, no network.
 //
 //   scripts/linux-headless-lab.sh pnpm proof:linux-input -- \
 //     --scenarios scripts/fixtures/linux-input/destinations.mjs --out <dir>
@@ -126,33 +128,28 @@ export const scenarios = [
   {
     id: 'p807-chat-commands-reveal',
     rows: [{ row: 'P807', title: 'Reveal from Stream Manager "Chat commands…"', verb: 'click' }],
-    setup: [{ command: 'comments-window-open', settleMs: 1200 }],
+    setup: [
+      { command: 'comments-window-open', settleMs: 1200 },
+      {
+        command: 'stream-manager-cards-composer-seed',
+        params: {
+          clear: true,
+          pane: 'chat',
+          composer: { writableProviders: ['twitch'], draft: '!' }
+        },
+        settleMs: 800
+      }
+    ],
     act: async (_h, { ui, sleep, command }) => {
       await ui.openTab('studio')
       await sleep(600)
-      // A wide Stream Manager shows Chat commands… in its status bar; a narrow
-      // one keeps it in the ⋯ menu.
-      const inline = await command('ui-click', {
-        label: 'Chat commands…',
-        role: 'button',
+      // A bare "!" in the composer offers Edit chat commands… under the
+      // viewers' commands.
+      await command('ui-click', {
+        label: 'Edit chat commands…',
         window: 'stream-manager',
         timeoutMs: 8000
-      }).catch(() => null)
-      if (!inline) {
-        await command('ui-click', {
-          label: 'More Stream Manager actions',
-          role: 'button',
-          window: 'stream-manager',
-          timeoutMs: 8000
-        })
-        await sleep(600)
-        await command('ui-click', {
-          label: 'Chat commands…',
-          role: 'menu-item',
-          window: 'stream-manager',
-          timeoutMs: 8000
-        })
-      }
+      })
       await sleep(1500)
       const tree = await ui.tree()
       const focused = focusedStop(tree)
@@ -169,6 +166,9 @@ export const scenarios = [
         ]
       }
     },
-    cleanup: [{ command: 'comments-window-close' }]
+    cleanup: [
+      { command: 'stream-manager-cards-composer-seed', params: { clear: true } },
+      { command: 'comments-window-close' }
+    ]
   }
 ]

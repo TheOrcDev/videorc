@@ -65,9 +65,12 @@
 //! to the bootstrap. Nothing here knows the UI framework.
 
 pub mod agent;
+pub(crate) mod agent_camera;
 mod agent_go_live;
+pub(crate) mod agent_notes;
 mod agent_prepare;
 mod agent_scene;
+pub(crate) mod agent_scene_edit;
 mod agent_settings;
 pub mod agent_surface;
 mod agent_tools;
@@ -549,8 +552,9 @@ pub struct CaptureExclusionAnswer {
     pub ids: Vec<u32>,
     /// Why it was sent: `"session-start"` (the capture a session is about to
     /// use starts with the list), `"in-session"` (a running capture takes
-    /// the new list in place) or `"screen-pick"` (an idle Screen pick moved
-    /// the capture to the picked screen or window).
+    /// the new list in place), `"screen-pick"` (an idle Screen pick moved
+    /// the capture to the picked screen or window) or `"idle"` (the idle
+    /// capture takes a changed list in place, plan 263 R3).
     pub reason: &'static str,
     /// The capture's state after it, or `None` when the request failed.
     pub screen_state: Option<PreviewScreenState>,
@@ -623,6 +627,10 @@ pub struct StudioSnapshot {
     pub settings: SettingsView,
     /// `lastError`: the last request that failed, as a sentence.
     pub last_error: Option<String>,
+    /// A settings read or write failed and its retry is scheduled
+    /// (`scheduleRetry`). Before the first read lands this is the settings
+    /// read itself failing, unlike `last_error`, which any request sets.
+    pub settings_retry_pending: bool,
     /// Hide from stream through the backend's capture filter.
     pub capture_exclusion: CaptureExclusionView,
     /// The last click-to-status samples (Health's Start and stop).
@@ -979,14 +987,27 @@ struct Exclusion {
     /// The sources and video the current session's screen capture started
     /// with (`None` when it captures no screen or window).
     session_capture: Option<(SourceSelection, VideoSettings)>,
+    /// The current session's video, whatever it captures (plan 263 R3): a
+    /// screen it switches to mid-session runs at it.
+    session_video: Option<VideoSettings>,
     last: Option<CaptureExclusionAnswer>,
 }
 
 impl Exclusion {
-    fn held_by(&self, pid: u32) -> &[u32] {
+    /// Plan 263 R3: a scene or source switch, or a capture that stopped,
+    /// leaves the backend holding a list this cache never saw: forget it,
+    /// so the next change is sent whatever it was.
+    fn forget_sent(&mut self) {
+        self.sent = None;
+    }
+
+    /// The list this backend generation holds from this Studio, or `None`
+    /// when this cache can't say (never sent, a switch or a stopped capture
+    /// since): then any list, an empty one included, is sent (Neon round 3).
+    fn held_by(&self, pid: u32) -> Option<&[u32]> {
         match &self.sent {
-            Some((sent_pid, ids)) if *sent_pid == pid => ids,
-            _ => &[],
+            Some((sent_pid, ids)) if *sent_pid == pid => Some(ids),
+            _ => None,
         }
     }
 }
@@ -1234,6 +1255,11 @@ pub struct Studio<B: StudioBackend> {
     settings_flush: tokio::sync::Mutex<()>,
     /// The settings retry's deadline moved; the driver looks again.
     settings_retry: Notify,
+    /// B11: one FFmpeg recheck `health.ping` at a time; a caller that waited
+    /// shares the answer that came meanwhile instead of asking again.
+    ffmpeg_ping: tokio::sync::Mutex<()>,
+    /// B11: FFmpeg recheck answers so far, so a waiter knows one came.
+    ffmpeg_answers: std::sync::atomic::AtomicU64,
     /// A live source read ended (or was dropped): a refresh that found it
     /// running waits for it, as Electron's `refresh()` returns the read in
     /// flight.
@@ -1464,6 +1490,8 @@ impl<B: StudioBackend> Studio<B> {
             camera_pick_lock: tokio::sync::Mutex::new(()),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
+            ffmpeg_ping: tokio::sync::Mutex::new(()),
+            ffmpeg_answers: std::sync::atomic::AtomicU64::new(0),
             live_read_done: Notify::new(),
             live_audio_kick: Notify::new(),
             vertical_leg_kick: Notify::new(),
@@ -1653,7 +1681,7 @@ impl<B: StudioBackend> Studio<B> {
         // way; a newer connection's attempt replaces (drops) the last one.
         let mut rejoin: Option<BoxFuture<'_, ()>> = None;
         loop {
-            let (due, live_due, low_light_due, clips_due, warm_due) = {
+            let (due, live_due, low_light_due, clips_due, warm_due, ffmpeg_due) = {
                 let inner = self.lock();
                 (
                     inner.settings_retry_due,
@@ -1661,7 +1689,15 @@ impl<B: StudioBackend> Studio<B> {
                     inner.low_light.due.as_ref().map(|read| read.at),
                     inner.clips.due,
                     inner.warm_mic.due.as_ref().map(|due| due.at),
+                    inner.health.ffmpeg_recheck_due,
                 )
+            };
+            // B11: a timed-out FFmpeg probe asked again.
+            let ffmpeg_recheck = async move {
+                match ffmpeg_due {
+                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
             };
             // The standing-by microphone's arm or disarm, and its retries.
             let warm_request = async move {
@@ -1733,6 +1769,7 @@ impl<B: StudioBackend> Studio<B> {
                 () = low_light_read => self.camera_low_light_due().await,
                 () = warm_request => self.warm_microphone_due().await,
                 () = clips_pass => self.spawn_clips_pass(),
+                () = ffmpeg_recheck => self.spawn_ffmpeg_recheck(),
                 () = self.settings_retry.notified() => {}
             }
         }
@@ -1985,7 +2022,7 @@ impl<B: StudioBackend> Studio<B> {
                 if self.handle_agent_event(&event, &payload) {
                     return;
                 }
-                if self.handle_performance_event(&event, &payload)
+                if self.handle_performance_event(&event, &payload).await
                     || self.handle_live_chat_event(&event, &payload)
                     || self.handle_moderation_event(&event, &payload)
                     || self.handle_chat_commands_event(&event, &payload)
@@ -2185,9 +2222,16 @@ impl<B: StudioBackend> Studio<B> {
             }
             let mut effects = Vec::new();
             let mut recover = None;
+            // B11: this connection's rechecks start from the first wait.
+            inner.health.reset_ffmpeg_recheck();
             match health {
                 Ok(health) => inner.health.set_backend(health),
-                Err(error) => self.note_error(&mut inner, "health.ping", &error),
+                Err(error) => {
+                    self.note_error(&mut inner, "health.ping", &error);
+                    // B11 review: with no answer Record reads "Checking the
+                    // recorder…"; ask again rather than wait for a relaunch.
+                    inner.health.advance_ffmpeg_recheck(Instant::now());
+                }
             }
             match devices {
                 Ok(devices) => inner.sources.set_devices(devices),
@@ -2280,6 +2324,9 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => {}
             }
+            // B8: a session a Windows sign-out ended was reported above;
+            // a later failure is Videorc's own again.
+            inner.session.forget_ended_by_windows();
             commands.extend(inner.take_settings_hold_notice());
             inner.bootstrapped = true;
             (effects, commands)
@@ -2837,6 +2884,8 @@ impl<B: StudioBackend> Studio<B> {
         // commit the scene it is leaving. The start waits for it, then holds
         // the scene it carries until its answer is applied, so a switch
         // asked for meanwhile waits and goes to the session it started.
+        // B11: a recorder that read as missing is asked again first.
+        self.recheck_ffmpeg_if_unavailable().await;
         let (answer, joined, scene_hold) = loop {
             self.wait_for_layout_proof().await;
             let blocked = self.record_start_blocked_reason(intent, via.rpc);
@@ -3152,31 +3201,40 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         let _one_at_a_time = self.exclusion_lock.lock().await;
+        // Plan 263 R3: whatever screen capture runs now (the Preview's,
+        // which Clips records from, or a session's) takes a changed list in
+        // place, on the source it runs: `preview.screen.status` names it,
+        // never the source a session started on (a session may have started
+        // on a camera, or switched screens since; Neon review 1). With no
+        // capture running the list waits for the next start, which carries
+        // it. Read before the Studio's lock.
+        let running = self.telemetry.borrow().preview_screen.clone();
         let request = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let capturing = matches!(
-                inner.session.phase(),
-                SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
-            );
-            let Some((sources, video)) = inner.exclusion.session_capture.clone() else {
-                return;
-            };
-            if !capturing || inner.exclusion.held_by(pid) == inner.exclusion.wanted.as_slice() {
+            let phase = inner.session.phase();
+            if phase == SessionPhase::Stopping {
                 return;
             }
-            let params = PreviewScreenStartParams {
-                sources,
-                video,
-                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
-                ffmpeg_path: None,
+            let in_session = matches!(
+                phase,
+                SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
+            );
+            let Some(params) = running_screen_params(&inner, running.as_ref(), in_session) else {
+                // No capture runs: the next one starts from an explicit
+                // list, never from what this cache last saw.
+                inner.exclusion.forget_sent();
+                return;
             };
-            (pid, params)
+            if inner.exclusion.held_by(pid) == Some(inner.exclusion.wanted.as_slice()) {
+                return;
+            }
+            let reason = if in_session { "in-session" } else { "idle" };
+            (pid, params, reason)
         };
-        self.send_exclusion(request.0, request.1, "in-session")
-            .await;
+        self.send_exclusion(request.0, request.1, request.2).await;
     }
 
     /// Before `session.start`: the renderer's screen preview start
@@ -3190,6 +3248,7 @@ impl<B: StudioBackend> Studio<B> {
         let _one_at_a_time = self.exclusion_lock.lock().await;
         let request = {
             let mut inner = self.lock();
+            inner.exclusion.session_video = Some(video.clone());
             if !captures_screen(sources) {
                 inner.exclusion.session_capture = None;
                 return;
@@ -3225,19 +3284,8 @@ impl<B: StudioBackend> Studio<B> {
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let doc = &inner.capture.config;
-            let config = &inner.capture.view.config;
-            if doc["sources"]["captureOff"] == Value::Bool(true)
-                || !captures_screen(&config.sources)
-                || !crate::scenes::v2::layout_shows_screen(&doc["layout"])
-            {
+            let Some(params) = idle_screen_params(&inner) else {
                 return;
-            }
-            let params = PreviewScreenStartParams {
-                sources: config.sources.clone(),
-                video: config.video.clone(),
-                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
-                ffmpeg_path: None,
             };
             (pid, params)
         };
@@ -3359,6 +3407,16 @@ impl<B: StudioBackend> Studio<B> {
     pub fn cancel_stop(&self) {
         self.lock().session.cancel_stop();
         self.publish();
+    }
+
+    /// Withdraws the question only while `origin` asked it
+    /// (`Session::cancel_stop_from`); the dialog closes with it.
+    pub fn cancel_stop_from(&self, origin: StopOrigin) -> bool {
+        let withdrawn = self.lock().session.cancel_stop_from(origin);
+        if withdrawn {
+            self.publish();
+        }
+        withdrawn
     }
 
     /// `stopSession`: waits for a start in flight (which installs the
@@ -3532,6 +3590,36 @@ impl<B: StudioBackend> Studio<B> {
         self.post(commands);
     }
 
+    /// B8: Windows ended the backend because the person began to sign out
+    /// (`BackendState::SessionEnding`). If they press Cancel, the session it
+    /// ended is reported as Windows' doing once the backend is back, not as
+    /// "stopped unexpectedly".
+    pub fn note_backend_ended_by_windows(&self) {
+        self.lock().session.note_ended_by_windows();
+    }
+
+    /// B8: follows the supervisor's state for as long as it runs: each
+    /// `SessionEnding` marks the session Windows ended
+    /// ([`Self::note_backend_ended_by_windows`]). Off Windows nothing ever
+    /// publishes that state.
+    pub async fn follow_session_end(
+        self: Arc<Self>,
+        mut state: watch::Receiver<crate::supervisor::BackendState>,
+    ) {
+        loop {
+            let ending = matches!(
+                &*state.borrow_and_update(),
+                crate::supervisor::BackendState::SessionEnding { .. }
+            );
+            if ending {
+                self.note_backend_ended_by_windows();
+            }
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// A read straight from the cache.
     pub fn setting(&self, key: &str) -> Option<Value> {
         self.lock().settings.get(key).cloned()
@@ -3559,6 +3647,33 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.publish();
         self.flush_settings().await
+    }
+
+    /// `applyVideoPreset` / `patchVideo`: the streamer (or an agent acting
+    /// for them) picked this output. It is marked chosen first
+    /// (`markOutputChosenByUser`), so no later performance check moves it,
+    /// then set in the layout's orientation.
+    pub async fn choose_output_video(&self, video: Value) -> Result<(), RpcError> {
+        // Storage refused: the check then only ever suggests (Electron's
+        // `catch` in `markOutputChosenByUser`).
+        let _ = self.stage_settings(&[families::mark_output_chosen_by_user()]);
+        self.update_capture_config(move |config| set_output_video(config, &video))
+            .await
+    }
+
+    /// [`Self::choose_output_video`]'s two writes under a lock the caller
+    /// already holds (the bell's "Use …" judges and stages in one hold): the
+    /// output is marked chosen, then set in the layout's orientation, and a
+    /// running session hears it. Both writes wait in the journal.
+    fn stage_output_choice(&self, inner: &mut Inner, video: &Value) -> Result<(), RpcError> {
+        // Storage refused: the check then only ever suggests (as above).
+        let _ = inner.stage_writes(
+            &[families::mark_output_chosen_by_user()],
+            &self.config.logger,
+        );
+        self.stage_capture_config(inner, |config| set_output_video(config, video))?;
+        self.stage_live_audio_and_kick(inner);
+        Ok(())
     }
 
     /// [`Self::update_capture_config`]'s half under the lock: the config as
@@ -3732,6 +3847,91 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    /// B11: the scheduled FFmpeg recheck came up. Asked off the event loop:
+    /// a probe that times out again takes the backend's full 4 s.
+    fn spawn_ffmpeg_recheck(self: &Arc<Self>) {
+        self.lock().health.ffmpeg_recheck_due = None;
+        let studio = self.clone();
+        tokio::spawn(async move { studio.ask_ffmpeg(true).await });
+    }
+
+    /// B11: `health.ping` again for a Record or a Health visit, so Record
+    /// unblocks as soon as FFmpeg answers. It never moves the scheduled
+    /// rechecks' backoff on.
+    pub async fn recheck_ffmpeg(&self) {
+        self.ask_ffmpeg(false).await;
+    }
+
+    /// B11: one recheck `health.ping` at a time (each one is an `ffmpeg
+    /// -version` on the backend). A caller that waited behind another
+    /// shares its answer instead of asking again. Only a `scheduled` ask
+    /// moves the backoff on, so Record and Health visits never use up the
+    /// rechecks' window; FFmpeg answering ends the rechecks, whoever asked.
+    async fn ask_ffmpeg(&self, scheduled: bool) {
+        use std::sync::atomic::Ordering;
+        let answers = self.ffmpeg_answers.load(Ordering::SeqCst);
+        let _one_ping = self.ffmpeg_ping.lock().await;
+        let generation = {
+            let inner = self.lock();
+            if !matches!(inner.connection, Connection::Connected { .. }) {
+                return;
+            }
+            inner.bootstrap_generation
+        };
+        let shared = self.ffmpeg_answers.load(Ordering::SeqCst) != answers;
+        let health = if shared {
+            None
+        } else {
+            let health = self.backend.health().await;
+            self.ffmpeg_answers.fetch_add(1, Ordering::SeqCst);
+            Some(health)
+        };
+        {
+            let mut inner = self.lock();
+            // A newer connection's bootstrap read its own health.
+            if inner.bootstrap_generation != generation {
+                return;
+            }
+            let now = Instant::now();
+            match health {
+                Some(Ok(health)) => inner.health.set_ffmpeg_answer(health, now, scheduled),
+                Some(Err(error)) => {
+                    self.note_error(&mut inner, "health.ping", &error);
+                    if scheduled {
+                        inner.health.advance_ffmpeg_recheck(now);
+                    }
+                }
+                // The answer that came while this one waited stands; a
+                // scheduled ask still schedules the next one.
+                None => {
+                    if scheduled && !inner.health.ffmpeg_available() {
+                        inner.health.advance_ffmpeg_recheck(now);
+                    }
+                }
+            }
+        }
+        // The loop picks up the next recheck, if there is one.
+        self.settings_retry.notify_one();
+        self.publish();
+    }
+
+    /// B11: Record and the Health page ask again whenever FFmpeg isn't
+    /// there (or the bootstrap's ping got no answer), so a probe that timed
+    /// out never blocks for good. A binary that really is missing answers at
+    /// once and stays missing.
+    pub async fn recheck_ffmpeg_if_unavailable(&self) {
+        let unavailable = {
+            let inner = self.lock();
+            match &inner.health.backend {
+                Some(health) => !health.ffmpeg.available,
+                None => inner.bootstrapped,
+            }
+        };
+        if unavailable {
+            self.recheck_ffmpeg().await;
+        }
+    }
+
     /// `scheduleRetry`: the next try after the backoff's next step.
     fn schedule_settings_retry(&self, inner: &mut Inner) {
         if inner.settings_retry_due.is_some() {
@@ -3756,24 +3956,32 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         let snapshot = self.settings_snapshot().await;
-        let notice = {
+        let (notice, hydrated) = {
             let mut inner = self.lock();
-            match snapshot {
+            let hydrated = match snapshot {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    true
                 }
                 Err(error) => {
                     self.note_error(&mut inner, "ui.settings.get", &error);
                     self.schedule_settings_retry(&mut inner);
+                    false
                 }
-            }
-            inner.take_settings_hold_notice()
+            };
+            (inner.take_settings_hold_notice(), hydrated)
         };
         self.publish();
         self.post(notice.into_iter().collect());
         let _ = self.flush_settings().await;
+        if hydrated {
+            // #3115 review: a check verdict read while the settings were
+            // still out was deferred (the output counted as chosen); now
+            // that they are in, an untouched install follows it.
+            self.follow_performance_check().await;
+        }
     }
 
     /// When the next settings retry is due, if one is scheduled.
@@ -4210,6 +4418,7 @@ impl<B: StudioBackend> Studio<B> {
             health: inner.health.clone(),
             settings,
             last_error: inner.last_error.clone(),
+            settings_retry_pending: inner.settings_retry_due.is_some(),
             capture_exclusion: CaptureExclusionView {
                 wanted: inner.exclusion.wanted.clone(),
                 last: inner.exclusion.last.clone(),
@@ -4271,6 +4480,19 @@ pub struct SmokeScreenPrivacySeed {
 }
 
 /// What the toasts read about the session (S3.0f).
+/// `applyVideoPreset`'s edit: `video` in the layout's orientation.
+fn set_output_video(config: &mut Value, video: &Value) {
+    let vertical = config
+        .pointer("/layout/layoutPreset")
+        .and_then(Value::as_str)
+        .is_some_and(capture_config::layout_preset_is_vertical);
+    capture_config::set_path(
+        config,
+        &["video"],
+        Some(capture_config::coerce_video_to_orientation(video, vertical)),
+    );
+}
+
 fn session_context(session: &SessionState) -> SessionContext<'_> {
     SessionContext {
         status: session.status(),
@@ -4278,6 +4500,87 @@ fn session_context(session: &SessionState) -> SessionContext<'_> {
         activity: session.activity(),
         failure_notice: session.runtime_notice().is_some(),
     }
+}
+
+/// The idle capture's `preview.screen.start` (the picked screen or window,
+/// with the list), or `None` for Off, a source that is no screen and a
+/// layout that draws none.
+fn idle_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
+    let doc = &inner.capture.config;
+    let config = &inner.capture.view.config;
+    if doc["sources"]["captureOff"] == Value::Bool(true)
+        || !captures_screen(&config.sources)
+        || !crate::scenes::v2::layout_shows_screen(&doc["layout"])
+    {
+        return None;
+    }
+    Some(PreviewScreenStartParams {
+        sources: config.sources.clone(),
+        video: config.video.clone(),
+        protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+        ffmpeg_path: None,
+    })
+}
+
+/// The running screen capture's `preview.screen.start`, with the list: the
+/// source `preview.screen.status` names (screen or window), at the
+/// session's video in a session and the capture config's otherwise.
+/// `None` while no screen or window capture runs.
+fn running_screen_params(
+    inner: &Inner,
+    status: Option<&Value>,
+    in_session: bool,
+) -> Option<PreviewScreenStartParams> {
+    let running = status.filter(|status| {
+        matches!(
+            status.get("state").and_then(Value::as_str),
+            Some("live" | "starting")
+        )
+    });
+    let Some(status) = running else {
+        // No status says a capture runs: a session that started on a
+        // screen still holds its capture, as before.
+        return match (&inner.exclusion.session_capture, in_session) {
+            (Some((sources, video)), true) => Some(PreviewScreenStartParams {
+                sources: sources.clone(),
+                video: video.clone(),
+                protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+                ffmpeg_path: None,
+            }),
+            _ => None,
+        };
+    };
+    let id = status.get("sourceId").and_then(Value::as_str)?.to_string();
+    let config = &inner.capture.view.config;
+    let (mut sources, video) = match (&inner.exclusion.session_capture, in_session) {
+        (Some((sources, video)), true) => (sources.clone(), video.clone()),
+        (None, true) => (
+            config.sources.clone(),
+            inner
+                .exclusion
+                .session_video
+                .clone()
+                .unwrap_or_else(|| config.video.clone()),
+        ),
+        (_, false) => (config.sources.clone(), config.video.clone()),
+    };
+    match status.get("sourceKind").and_then(Value::as_str)? {
+        "screen" => {
+            sources.screen_id = Some(id);
+            sources.window_id = None;
+        }
+        "window" => {
+            sources.window_id = Some(id);
+            sources.screen_id = None;
+        }
+        _ => return None,
+    }
+    Some(PreviewScreenStartParams {
+        sources,
+        video,
+        protected_overlay_window_ids: inner.exclusion.wanted.clone(),
+        ffmpeg_path: None,
+    })
 }
 
 /// The backend's normalisation (`normalized_protected_overlay_window_ids`):
@@ -4684,6 +4987,7 @@ mod tests {
                 session_id: Some("rec-1".to_string()),
                 output_path: Some("/tmp/rec.mp4".to_string()),
                 at: Instant::now(),
+                ended_by_windows: false,
             })),
             microphone_notice: Some(Some(MicrophoneNotice {
                 audio_issues: vec![AudioIssue {

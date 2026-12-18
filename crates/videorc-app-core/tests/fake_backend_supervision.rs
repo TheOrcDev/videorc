@@ -30,6 +30,27 @@ printf 'OWNERSHIP {"token":"%s","pid":%s,"parentPid":%s}\n' "$VIDEORC_BACKEND_OW
 case "$1" in
   hang) while :; do sleep 0.1; done ;;
   malformed) printf 'READY {not json}\n'; while :; do sleep 0.1; done ;;
+  # B10: a slow start that reports a step every 0.4 s, READY after ~2.4 s.
+  slow-progress)
+    for step in one two three four five six; do
+      sleep 0.4
+      printf 'BOOT {"step":"%s","ms":400}\n' "$step"
+    done
+    ;;
+  # B10: reports one step, then hangs.
+  step-then-hang)
+    printf 'BOOT {"step":"database","ms":5}\n'
+    while :; do sleep 0.1; done
+    ;;
+  # B10: keeps reporting new steps and never says READY.
+  progress-forever)
+    n=0
+    while :; do sleep 0.2; n=$((n + 1)); printf 'BOOT {"step":"step %s","ms":200}\n' "$n"; done
+    ;;
+  # B10 review: stuck printing the same step again and again.
+  repeat-step)
+    while :; do sleep 0.2; printf 'BOOT {"step":"database","ms":200}\n'; done
+    ;;
 esac
 # The pid its token-free proofs answer for (S4.M1 follow-up).
 echo "$$" > "$FAKE_STATE/backend.pid"
@@ -342,6 +363,182 @@ async fn a_malformed_ready_behind_a_wrapper_kills_the_real_backend_too() {
     assert!(all_gone(&error.reaped_pids));
 }
 
+/// B10: a stall limit far below the slow start's ~2.4 s, so only the
+/// progress keeps it alive.
+const STALL: Duration = Duration::from_millis(1_000);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_start_that_keeps_progressing_is_not_killed() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "slow-progress", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let supervisor = Supervisor::start(fake.config(launch));
+    let bootstrap = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .expect("a progressing start reaches READY");
+    assert!(
+        started.elapsed() > STALL * 2,
+        "the start outlived the stall limit: {:?}",
+        started.elapsed()
+    );
+    // Generation 1, never restarted, and nothing recorded as a crash.
+    assert!(
+        matches!(
+            supervisor.current(),
+            BackendState::Ready { generation: 1, .. }
+        ),
+        "{:?}",
+        supervisor.current()
+    );
+    assert!(read_crash_log(&fake.paths().backend_crash_log_file()).is_empty());
+    assert!(process_is_alive(bootstrap.pid));
+
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_stops_progressing_is_ended_at_the_stall_limit() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "step-then-hang", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a hung start must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= STALL && took < Duration::from_secs(8),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("no startup progress for 1 s (last step: database"),
+        "{text}"
+    );
+    assert!(!error.cancelled);
+    assert_eq!(error.reaped_pids.len(), 2, "{error:?}");
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_start_is_restarted_by_the_supervisor() {
+    let fake = Fake::new().await;
+    let supervisor =
+        Supervisor::start(fake.config(fake.launch("wrapper.sh", "step-then-hang", STALL)));
+    let restarting = wait_for_state(&supervisor, Duration::from_secs(15), "the restart", |s| {
+        matches!(s, BackendState::Restarting { .. })
+    })
+    .await;
+    let BackendState::Restarting {
+        generation,
+        attempt,
+        ..
+    } = restarting
+    else {
+        unreachable!()
+    };
+    assert_eq!((generation, attempt), (1, 1));
+    let crashes = read_crash_log(&fake.paths().backend_crash_log_file());
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    assert!(
+        crashes[0]
+            .stderr_tail
+            .join("\n")
+            .contains("no startup progress"),
+        "{:?}",
+        crashes[0].stderr_tail
+    );
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_progresses_forever_is_ended_at_the_ceiling() {
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "progress-forever", STALL);
+    let ceiling = Duration::from_secs(3);
+    launch.ready_ceiling = ceiling;
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a start past the ceiling must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= ceiling && took < Duration::from_secs(10),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains(
+            "within the 3 s startup ceiling, though it was still making progress (last step: step "
+        ),
+        "{text}"
+    );
+    assert_eq!(error.reaped_pids.len(), 2, "{error:?}");
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_repeating_one_step_is_ended_at_the_stall_limit() {
+    // B10 review: the same step again is no progress, so a start stuck
+    // printing it dies at the stall limit, long before the ceiling.
+    let fake = Fake::new().await;
+    let mut launch = fake.launch("wrapper.sh", "repeat-step", STALL);
+    launch.ready_ceiling = Duration::from_secs(20);
+    let started = Instant::now();
+    let Err(error) = BackendProcess::spawn(launch).await else {
+        panic!("a start repeating one step must fail");
+    };
+    let took = started.elapsed();
+    assert!(
+        took >= STALL && took < Duration::from_secs(8),
+        "ended after {took:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("no startup progress for 1 s (last step: database"),
+        "{text}"
+    );
+    assert!(error.stray_pids.is_empty(), "{error:?}");
+    assert!(all_gone(&error.reaped_pids));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_failed_starts_exhaust_the_restart_budget() {
+    // B10 review: a backend that never says READY is restarted down the
+    // ladder and then given up on, never restarted forever. (The 60 s
+    // stable uptime that used to reset it is proved against a fake clock in
+    // `restart.rs`; here the supervisor wires READY into the policy.)
+    let fake = Fake::new().await;
+    let supervisor =
+        Supervisor::start(fake.config(fake.launch("wrapper.sh", "step-then-hang", STALL)));
+    // Six starts of about 1 s each and 15.5 s of backoff.
+    let failed = wait_for_state(&supervisor, Duration::from_secs(60), "the give-up", |s| {
+        matches!(s, BackendState::Failed { .. })
+    })
+    .await;
+    let BackendState::Failed { generation, reason } = failed else {
+        unreachable!()
+    };
+    assert_eq!(generation, 6);
+    assert_eq!(reason, videorc_app_core::supervisor::GAVE_UP_REASON);
+    let crashes = read_crash_log(&fake.paths().backend_crash_log_file());
+    // The log keeps the newest five (`CRASH_LOG_LIMIT`); the newest is the
+    // sixth failed start, the one that spent the budget.
+    assert_eq!(crashes.len(), 5, "{crashes:?}");
+    assert_eq!(crashes[0].generation, 6, "{crashes:?}");
+    assert_eq!(crashes[0].attempt, Some(6), "{crashes:?}");
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+    let left = fake.ledger_pids();
+    assert!(all_gone(&left), "{left:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_restarts_and_clears_the_dead_generation_from_the_ledger() {
     let fake = Fake::new().await;
@@ -542,4 +739,204 @@ async fn a_spawn_the_ledger_cannot_record_ends_its_generation() {
     );
     let outcome = supervisor.stop().await;
     assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+/// Every state the supervisor publishes from now on.
+fn record_states(supervisor: &Supervisor) -> Arc<std::sync::Mutex<Vec<BackendState>>> {
+    let mut states = supervisor.state();
+    // The state now is not news.
+    states.borrow_and_update();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    tokio::spawn(async move {
+        while states.changed().await.is_ok() {
+            let state = states.borrow_and_update().clone();
+            record.lock().unwrap().push(state);
+        }
+    });
+    seen
+}
+
+/// Ends the backend the way Windows does at sign-out: from outside, at once.
+fn end_from_outside(pid: u32) {
+    // SAFETY: a pid this test's supervisor started and still owns.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}
+
+fn restarted(seen: &[BackendState]) -> bool {
+    seen.iter().any(|state| {
+        matches!(
+            state,
+            BackendState::Starting { .. } | BackendState::Ready { .. }
+        )
+    })
+}
+
+/// B8: Windows asks, the backend is ended while its screen is up, and the
+/// person presses Cancel: nothing restarts while Windows asks (well past
+/// the ladder's first delay), then one fresh start, never counted as an
+/// attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_out_holds_restarts_and_cancel_starts_one_fresh() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { generation: 1 })
+    })
+    .await;
+    // A permission restart asked for meanwhile is refused, not queued.
+    assert!(
+        supervisor
+            .restarter()
+            .restart("camera granted")
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            !restarted(&seen),
+            "nothing restarts while Windows asks: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|state| matches!(state, BackendState::Restarting { .. })),
+            "no ladder attempt is spent: {seen:?}"
+        );
+    }
+    session_end.signal(SessionEndSignal::End { ending: false });
+    let second = wait_for_state(
+        &supervisor,
+        Duration::from_secs(20),
+        "the fresh start",
+        |s| matches!(s, BackendState::Ready { generation: 2, .. }),
+    )
+    .await;
+    assert_ne!(second.bootstrap().unwrap().pid, first.pid);
+    assert!(
+        seen.lock().unwrap().iter().any(|state| matches!(
+            state,
+            BackendState::Starting {
+                generation: 2,
+                attempt: None
+            }
+        )),
+        "a fresh start, not an attempt: {:?}",
+        seen.lock().unwrap()
+    );
+    // No leak: the next crash goes up the ladder as before.
+    end_from_outside(second.bootstrap().unwrap().pid);
+    let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the ladder", |s| {
+        matches!(s, BackendState::Restarting { .. })
+    })
+    .await;
+    let BackendState::Restarting { attempt, .. } = restarting else {
+        unreachable!()
+    };
+    assert_eq!(attempt, 1, "the budget was reset by the cancel");
+    wait_for_state(&supervisor, Duration::from_secs(20), "generation 3", |s| {
+        matches!(s, BackendState::Ready { generation: 3, .. })
+    })
+    .await;
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+/// B8, in Windows' real order: the backend is ended about 100 ms before
+/// the main window is asked, so the query lands while the first restart
+/// waits out its delay. That restart never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_after_the_backend_went_holds_the_pending_restart() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(
+        &supervisor,
+        Duration::from_secs(10),
+        "the restart delay",
+        |s| matches!(s, BackendState::Restarting { attempt: 1, .. }),
+    )
+    .await;
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !restarted(&seen.lock().unwrap()),
+        "the pending restart never ran: {:?}",
+        seen.lock().unwrap()
+    );
+    session_end.signal(SessionEndSignal::End { ending: false });
+    wait_for_state(
+        &supervisor,
+        Duration::from_secs(20),
+        "the fresh start",
+        |s| matches!(s, BackendState::Ready { generation: 2, .. }),
+    )
+    .await;
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+}
+
+/// B8: the session ends (WM_ENDSESSION(TRUE)): nothing restarts, and the
+/// app's quit still stops cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_ends_restarts_nothing() {
+    use videorc_app_core::session_end::SessionEndSignal;
+    let fake = Fake::new().await;
+    let supervisor = Supervisor::start(fake.config(fake.launch(
+        "backend.sh",
+        "normal",
+        Duration::from_secs(20),
+    )));
+    let first = supervisor
+        .wait_ready(Duration::from_secs(20))
+        .await
+        .unwrap();
+    let session_end = supervisor.session_end();
+    session_end.signal(SessionEndSignal::Query);
+    let seen = record_states(&supervisor);
+    end_from_outside(first.pid);
+    wait_for_state(&supervisor, Duration::from_secs(10), "the hold", |s| {
+        matches!(s, BackendState::SessionEnding { .. })
+    })
+    .await;
+    session_end.signal(SessionEndSignal::End { ending: true });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !restarted(&seen.lock().unwrap()),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    let outcome = supervisor.stop().await;
+    assert!(outcome.stray_pids.is_empty(), "{outcome:?}");
+    assert!(fake.ledger_pids().iter().all(|pid| !process_is_alive(*pid)));
 }

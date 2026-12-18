@@ -501,3 +501,233 @@ fn shipped_camera_images_reach_the_full_picker_and_keep_the_selected_image_first
             .any(|image| image.asset_id == "builtin-bg-06")
     );
 }
+
+/// Plan 264 C1: the camera lists the Images library, imports included.
+#[test]
+fn library_images_list_the_ready_slots_with_imports_under_their_names() {
+    use crate::assets::{
+        create_default_registry, create_imported_asset, import_into_slot, remove_slot_asset,
+        rename_asset,
+    };
+    let bundled = tempfile::tempdir().unwrap();
+    let imported = tempfile::tempdir().unwrap();
+    for (_, file) in crate::scenes::background::BUNDLED_BACKGROUNDS {
+        std::fs::write(bundled.path().join(file), b"fixture").unwrap();
+    }
+    // A fresh profile: the same ten pictures, in the same order and names,
+    // as the bundled list the pickers used before.
+    let fresh = create_default_registry();
+    let listed = library_images(&fresh, bundled.path(), imported.path());
+    assert_eq!(listed, bundled_images(bundled.path()));
+
+    // An import replaces slot 3; a rename keeps the built-in's file; an
+    // emptied slot drops out.
+    // The real `backgrounds.import` shape: the copy and its thumbnail.
+    let office_id = "7d0f3c2a-1b2c-4d5e-8f90-123456789abc";
+    std::fs::write(imported.path().join(format!("{office_id}.jpg")), b"jpg").unwrap();
+    std::fs::write(
+        imported.path().join(format!("{office_id}.thumb.jpg")),
+        b"thumb",
+    )
+    .unwrap();
+    let office = create_imported_asset(
+        office_id,
+        "My office",
+        format!("videorc-asset://background/{office_id}.jpg"),
+        Some(format!("videorc-asset://background/{office_id}.thumb.jpg")),
+        "2026-12-15T00:00:00.000Z",
+    );
+    let registry = import_into_slot(&fresh, "bg-03", office);
+    let registry = rename_asset(&registry, "builtin-bg-01", "Desk");
+    let registry = remove_slot_asset(&registry, "bg-10");
+    let listed = library_images(&registry, bundled.path(), imported.path());
+    let ids: Vec<&str> = listed.iter().map(|image| image.asset_id.as_str()).collect();
+    assert_eq!(listed.len(), 9);
+    assert_eq!(ids[0], "builtin-bg-01");
+    assert_eq!(listed[0].name, "Desk");
+    assert_eq!(ids[2], office_id);
+    assert_eq!(listed[2].name, "My office");
+    // The tile shows the thumbnail; the check is on the copy itself.
+    let office_file = imported.path().join(format!("{office_id}.jpg"));
+    let office_thumb = imported.path().join(format!("{office_id}.thumb.jpg"));
+    assert_eq!(
+        listed[2].picture,
+        Some(office_thumb.to_string_lossy().into_owned())
+    );
+    let asset = registry.assets.get(office_id).unwrap();
+    assert_eq!(
+        picture_file(asset, bundled.path(), imported.path()),
+        Some(office_file.clone())
+    );
+
+    // Two slots naming one asset (a damaged profile) list it once.
+    let mut doubled = registry.clone();
+    doubled.slots[4].asset_id = Some(office_id.to_string());
+    let listed_twice = library_images(&doubled, bundled.path(), imported.path());
+    assert_eq!(
+        listed_twice
+            .iter()
+            .filter(|image| image.asset_id == office_id)
+            .count(),
+        1
+    );
+    assert!(!ids.contains(&"builtin-bg-10"));
+    let chosen = background_for_choice(&off(), &ChoiceId::Image(office_id.into()));
+    assert_eq!(value_label(&chosen, &listed), "My office");
+
+    // A picture whose copy is gone is no choice, even with its thumbnail
+    // still there (the backend never registers a thumbnail).
+    std::fs::remove_file(&office_file).unwrap();
+    assert!(office_thumb.is_file());
+    assert_eq!(picture_file(asset, bundled.path(), imported.path()), None);
+    assert!(
+        !library_images(&registry, bundled.path(), imported.path())
+            .iter()
+            .any(|image| image.asset_id == office_id)
+    );
+
+    // A symlink in its place is refused, as the registration refuses it.
+    #[cfg(unix)]
+    {
+        let elsewhere = imported.path().join("elsewhere.jpg");
+        std::fs::write(&elsewhere, b"jpg").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &office_file).unwrap();
+        assert_eq!(picture_file(asset, bundled.path(), imported.path()), None);
+    }
+
+    // An import whose file is not named after its id never resolves on the
+    // backend (it registers by stem), so it is no choice either.
+    std::fs::write(imported.path().join("renamed.jpg"), b"jpg").unwrap();
+    let stray = create_imported_asset(
+        "some-other-id",
+        "Stray",
+        "videorc-asset://background/renamed.jpg",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    assert_eq!(picture_file(&stray, bundled.path(), imported.path()), None);
+
+    // A type the app never registers is no choice.
+    std::fs::write(imported.path().join("moving.gif"), b"gif").unwrap();
+    let gif = create_imported_asset(
+        "moving",
+        "Moving",
+        "videorc-asset://background/moving.gif",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    assert_eq!(picture_file(&gif, bundled.path(), imported.path()), None);
+}
+
+#[test]
+fn use_as_camera_background_waits_for_a_camera_the_platform_and_the_room() {
+    let office = "7d0f3c2a";
+    let reason = |background: &Value, camera, room, platform| {
+        use_as_camera_background_reason(background, office, camera, room, Some(platform))
+    };
+    assert_eq!(reason(&off(), false, false, "darwin"), Some(NO_CAMERA));
+    assert_eq!(
+        reason(&off(), true, false, "win32"),
+        platform_reason(Some("win32"))
+    );
+    assert_eq!(
+        reason(&off(), true, false, "linux"),
+        platform_reason(Some("linux"))
+    );
+    assert_eq!(
+        reason(&off(), true, true, "darwin"),
+        Some(ROOM_BACKGROUND_UNAVAILABLE)
+    );
+    assert_eq!(reason(&off(), true, false, "darwin"), None);
+    let picked = background_for_choice(&off(), &ChoiceId::Image(office.into()));
+    assert_eq!(
+        reason(&picked, true, false, "darwin"),
+        Some(ALREADY_CAMERA_BACKGROUND)
+    );
+    let other = background_for_choice(&off(), &ChoiceId::Image("builtin-bg-06".into()));
+    assert_eq!(reason(&other, true, false, "darwin"), None);
+    // A blur on the camera: the picture replaces it.
+    let blur = background_for_choice(&off(), &ChoiceId::StrongBlur);
+    assert_eq!(reason(&blur, true, false, "darwin"), None);
+}
+
+/// Plan 264 C2: a picture leaving the library turns off every camera that
+/// shows it, and only those.
+#[test]
+fn a_picture_leaving_the_library_turns_off_the_cameras_that_show_it() {
+    use crate::assets::{
+        create_default_registry, create_imported_asset, import_into_slot, remove_slot_asset,
+    };
+    let office = create_imported_asset(
+        "office-1",
+        "My office",
+        "videorc-asset://background/office-1.jpg",
+        None,
+        "2026-12-15T00:00:00.000Z",
+    );
+    let library = import_into_slot(&create_default_registry(), "bg-03", office);
+
+    // Remove: the import leaves; Replace: the built-in it replaced leaves.
+    let removed = remove_slot_asset(&library, "bg-03");
+    assert_eq!(
+        pictures_leaving_library(&library, &removed),
+        ["office-1".to_string()].into_iter().collect()
+    );
+    assert_eq!(
+        pictures_leaving_library(&create_default_registry(), &library),
+        ["builtin-bg-03".to_string()].into_iter().collect()
+    );
+    // A rename or a style change keeps every picture.
+    assert!(pictures_leaving_library(&library, &library).is_empty());
+
+    let office_pick = background_for_choice(&off(), &ChoiceId::Image("office-1".into()));
+    let backgrounds = json!({
+        "cam-a": office_pick,
+        "cam-b": office_pick,
+        "cam-c": background_for_choice(&off(), &ChoiceId::Image("builtin-bg-06".into())),
+        "cam-d": background_for_choice(&off(), &ChoiceId::StrongBlur),
+    });
+    assert_eq!(
+        camera_pictures_in_use(Some(&backgrounds)),
+        ["builtin-bg-06".to_string(), "office-1".to_string()]
+            .into_iter()
+            .collect()
+    );
+    let gone = pictures_leaving_library(&library, &removed);
+    let next = backgrounds_without_pictures(Some(&backgrounds), &gone).unwrap();
+    assert_eq!(next["cam-a"]["mode"], "off");
+    assert_eq!(next["cam-b"]["mode"], "off");
+    assert_eq!(next["cam-c"], backgrounds["cam-c"]);
+    assert_eq!(next["cam-d"], backgrounds["cam-d"]);
+    assert_eq!(choice_id(&next["cam-a"]), Some(ChoiceId::Off));
+    assert!(!camera_pictures_in_use(Some(&next)).contains("office-1"));
+
+    // No camera shows a leaving picture: nothing to write.
+    let other: std::collections::BTreeSet<String> = ["builtin-bg-01".to_string()].into();
+    assert_eq!(
+        backgrounds_without_pictures(Some(&backgrounds), &other),
+        None
+    );
+    assert_eq!(backgrounds_without_pictures(None, &gone), None);
+    // A camera that is Off with an old asset id kept is not "in use".
+    assert_eq!(camera_pictures_in_use(Some(&next)).len(), 1);
+}
+
+/// Plan 264 C2: Images warns about a camera only when the slot is the last
+/// one holding the picture, as the Studio turns it off only then.
+#[test]
+fn a_picture_leaves_with_its_slot_only_when_no_other_slot_holds_it() {
+    use crate::assets::{create_default_registry, remove_slot_asset};
+    let mut registry = create_default_registry();
+    assert_eq!(
+        picture_leaving_with_slot(&registry, "bg-06"),
+        Some("builtin-bg-06")
+    );
+    registry.slots[1].asset_id = Some("builtin-bg-06".to_string());
+    assert_eq!(picture_leaving_with_slot(&registry, "bg-06"), None);
+    assert_eq!(picture_leaving_with_slot(&registry, "bg-02"), None);
+    let after = remove_slot_asset(&registry, "bg-06");
+    assert!(pictures_leaving_library(&registry, &after).is_empty());
+    assert_eq!(picture_leaving_with_slot(&after, "bg-06"), None);
+    assert_eq!(picture_leaving_with_slot(&registry, "no-such-slot"), None);
+}

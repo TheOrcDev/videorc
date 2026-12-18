@@ -247,6 +247,11 @@ impl TestAppContext {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
     }
 
+    /// The mouse cursor the window last asked the platform to show.
+    pub fn cursor_style(&self) -> crate::CursorStyle {
+        self.test_platform.cursor_style()
+    }
+
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
     pub fn new_app(&self) -> TestAppContext {
         Self::build(self.dispatcher.clone(), self.fn_name)
@@ -1082,6 +1087,19 @@ impl VisualTestContext {
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         self.test_window(self.window)
             .simulate_input(event.to_platform_input());
+        self.background_executor.run_until_parked();
+    }
+
+    /// Simulates the pointer over the window: the window is active and
+    /// hovered. GPUI only gives the platform the cursor of the window that
+    /// owns the pointer (the active one on macOS, the hovered one elsewhere),
+    /// and a test window is neither until then, so call this before reading
+    /// [`TestAppContext::cursor_style`].
+    pub fn simulate_pointer_over_window(&mut self) {
+        let window = self.test_window(self.window);
+        self.test_platform.set_active_window(Some(window.clone()));
+        self.background_executor.run_until_parked();
+        window.simulate_hover_status_change(true);
         self.background_executor.run_until_parked();
     }
 

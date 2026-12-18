@@ -1,6 +1,7 @@
-// The GPUI app's macOS update files on the release origins (plan 260 S5.5; the
+// The GPUI app's update files on the release origins (plan 260 S5.5; the
 // release guide's "Publishing": `.claude/skills/videorc-release/gpui.md`): the
-// counterpart of `release:upload:macos`, for `updates/gpui/macos/` only.
+// counterpart of `release:upload:macos`, for `updates/gpui/macos/` only, and
+// (gaps B1) of Electron's Windows promotion, for `updates/gpui/windows/` only.
 //
 // It reads what `pnpm feed:gpui` wrote (`latest-mac.yml` and the zip it names),
 // checks the pair against itself and the zipped app, and publishes it through the
@@ -9,8 +10,8 @@
 // pointer written last, every object read back), origin by origin, mirrors first
 // and the primary last (`resolveReleaseUploadOrigins`).
 //
-// Every object key is under `updates/gpui/macos/`; anything else is refused
-// before a request is made. Electron's feed (`updates/macos/`), its releases, the
+// Every object key is under `updates/gpui/macos/` (or, for a Windows plan,
+// `updates/gpui/windows/`); anything else is refused before a request is made. Electron's feed (`updates/macos/`), its releases, the
 // download manifest and the changelog are never in a GPUI feed plan: the GPUI
 // DMG, its download manifest and the changelog are `release:publish:gpui:macos`
 // (`gpui-download-publish.mjs`, plan 262 B8).
@@ -32,14 +33,27 @@ import yaml from 'js-yaml'
 
 import {
   MACOS_FEED_FILE,
+  WINDOWS_FEED_FILE,
   fileDigest,
   isPlainVersion,
   macUpdateFileName
 } from './gpui-update-feed.mjs'
+import { readGpuiWindowsCandidate } from './gpui-windows-release.mjs'
 import { inspectReleaseUploadArtifact, publishReleaseUploadPhases } from './release-upload-s3.mjs'
 import { resolveReleaseUploadOrigins } from './release-upload-origins.mjs'
 
 export const GPUI_MACOS_UPDATES_PREFIX = 'updates/gpui/macos'
+export const GPUI_WINDOWS_UPDATES_PREFIX = 'updates/gpui/windows'
+export const GPUI_UPDATES_PREFIXES = {
+  macos: GPUI_MACOS_UPDATES_PREFIX,
+  windows: GPUI_WINDOWS_UPDATES_PREFIX
+}
+export const GPUI_INSTALLER_CONTENT_TYPE = 'application/vnd.microsoft.portable-executable'
+// What the GPUI app asks for (`crates/videorc-updater/src/second_feed.rs`): the
+// web route maps `latest.yml` and `Videorc-X.Y.Z-win-x64.exe` to
+// `updates/gpui/windows/`, `latest-mac.yml` and the zip to `updates/gpui/macos/`.
+export const GPUI_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/gpui/'
+export const GPUI_MIRROR_UPDATE_FEED_URL = 'https://www.videorc.com/api/updates/mirror/gpui/'
 export const GPUI_ZIP_CONTENT_TYPE = 'application/zip'
 export const GPUI_FEED_CONTENT_TYPE = 'text/yaml; charset=utf-8'
 const ZIP_NAME = /^Videorc-(\d+\.\d+\.\d+)-mac-(arm64|x64|universal)\.zip$/
@@ -101,17 +115,24 @@ export function sha256Hex(path) {
   })
 }
 
-/** Refuses any key outside `updates/gpui/macos/`. */
-export function assertGpuiMacKeys(artifacts) {
+/** Refuses any key that is not a file directly under the platform's GPUI prefix. */
+export function assertGpuiFeedKeys(artifacts, platform) {
+  const prefix = GPUI_UPDATES_PREFIXES[platform]
+  if (!prefix) throw new Error(`the GPUI feed is macos or windows, not ${platform}`)
   for (const artifact of artifacts) {
     const key = String(artifact.objectKey ?? '')
-    const rest = key.slice(GPUI_MACOS_UPDATES_PREFIX.length + 1)
-    if (!key.startsWith(`${GPUI_MACOS_UPDATES_PREFIX}/`) || !rest || rest.includes('/')) {
+    const rest = key.slice(prefix.length + 1)
+    if (!key.startsWith(`${prefix}/`) || !rest || rest.includes('/')) {
       throw new Error(
-        `${key} is not a file directly under ${GPUI_MACOS_UPDATES_PREFIX}/: the GPUI uploader writes nowhere else`
+        `${key} is not a file directly under ${prefix}/: the GPUI uploader writes nowhere else`
       )
     }
   }
+}
+
+/** Refuses any key outside `updates/gpui/macos/`. */
+export function assertGpuiMacKeys(artifacts) {
+  assertGpuiFeedKeys(artifacts, 'macos')
 }
 
 /** The app version inside a zip `feed:gpui` made (`Videorc.app/Contents/Info.plist`). */
@@ -205,9 +226,68 @@ export async function planGpuiMacUpload({ dir, readZipVersion = zippedAppVersion
     arch: feed.arch,
     artifacts,
     ignored,
+    platform: 'macos',
     prefix: GPUI_MACOS_UPDATES_PREFIX,
     releaseDate: feed.releaseDate,
     version: feed.version
+  }
+}
+
+/**
+ * The Windows upload plan for a GPUI candidate folder (the signing job's
+ * artifact, `gpui-windows-release.mjs`): the installer (immutable) and
+ * `latest.yml` (the pointer, last). The whole candidate is checked first:
+ * manifest, `.sha256`, the feed against the installer's bytes, and the signing
+ * job's record. `readSignature` re-reads Authenticode on Windows.
+ */
+export async function planGpuiWindowsUpload({ dir, expect = {}, readSignature = null }) {
+  const candidate = readGpuiWindowsCandidate(dir, { expect, readSignature })
+  const { manifest } = candidate
+  const artifacts = [
+    {
+      contentType: GPUI_INSTALLER_CONTENT_TYPE,
+      immutable: true,
+      label: 'gpui-feed-installer',
+      objectKey: `${GPUI_WINDOWS_UPDATES_PREFIX}/${manifest.filename}`,
+      path: candidate.installer,
+      sha256: manifest.sha256,
+      sizeBytes: manifest.sizeBytes
+    },
+    {
+      contentType: GPUI_FEED_CONTENT_TYPE,
+      immutable: false,
+      label: 'gpui-feed-manifest',
+      objectKey: `${GPUI_WINDOWS_UPDATES_PREFIX}/${WINDOWS_FEED_FILE}`,
+      path: candidate.feedPath,
+      sha256: await sha256Hex(candidate.feedPath),
+      sizeBytes: candidate.feedSizeBytes
+    }
+  ]
+  assertGpuiFeedKeys(artifacts, 'windows')
+  const ignored = readdirSync(dir).filter(
+    (name) => name !== WINDOWS_FEED_FILE && name !== manifest.filename && !name.startsWith('.')
+  )
+  return {
+    arch: 'x64',
+    artifacts,
+    ignored,
+    platform: 'windows',
+    prefix: GPUI_WINDOWS_UPDATES_PREFIX,
+    releaseDate: manifest.releasedAt,
+    releaseId: manifest.releaseId,
+    sourceCommit: manifest.sourceCommit,
+    version: manifest.bundleVersion
+  }
+}
+
+/** The addresses the GPUI app reads for this plan's feed file and download. */
+export function gpuiFeedUrls(plan) {
+  const [download, feed] = plan.artifacts
+  const name = (artifact) => artifact.objectKey.slice(plan.prefix.length + 1)
+  return {
+    feed: `${GPUI_UPDATE_FEED_URL}${name(feed)}`,
+    mirrorFeed: `${GPUI_MIRROR_UPDATE_FEED_URL}${name(feed)}`,
+    download: `${GPUI_UPDATE_FEED_URL}${name(download)}`
   }
 }
 
@@ -235,7 +315,11 @@ export function describeGpuiUploadOrigins(env = process.env) {
 
 /** The plan as lines a person reads before anything is sent. */
 export function formatGpuiUploadPlan(plan, originsInfo) {
-  const lines = [`GPUI macOS ${plan.version} (${plan.arch}), released ${plan.releaseDate}`]
+  const lines = [
+    plan.platform === 'windows'
+      ? `GPUI Windows ${plan.version} (${plan.releaseId}, ${plan.arch}, source ${plan.sourceCommit}), released ${plan.releaseDate}`
+      : `GPUI macOS ${plan.version} (${plan.arch}), released ${plan.releaseDate}`
+  ]
   const origins = originsInfo.origins ?? []
   if (originsInfo.error) lines.push(`origins: none configured here (${originsInfo.error})`)
   for (const [index, origin] of origins.entries()) {
@@ -250,6 +334,12 @@ export function formatGpuiUploadPlan(plan, originsInfo) {
   }
   if (plan.ignored.length)
     lines.push(`not uploaded (not the feed's files): ${plan.ignored.join(', ')}`)
+  if (plan.platform === 'windows') {
+    const urls = gpuiFeedUrls(plan)
+    lines.push(
+      `the GPUI app reads ${urls.feed} (mirror ${urls.mirrorFeed}) and downloads ${urls.download}`
+    )
+  }
   return lines
 }
 
@@ -266,7 +356,7 @@ export async function publishGpuiMacUpload({
   onPublished = () => {},
   publishPhases = publishReleaseUploadPhases
 }) {
-  assertGpuiMacKeys(plan.artifacts)
+  assertGpuiFeedKeys(plan.artifacts, plan.platform ?? 'macos')
   if (!targets.length) throw new Error('no release origin to publish to')
   const published = []
   for (const target of targets) {
@@ -284,7 +374,7 @@ export async function publishGpuiMacUpload({
 
 /** Reads every object back on every target (GET, nothing written). */
 export async function verifyGpuiMacUpload({ plan, targets, transportFor = () => null }) {
-  assertGpuiMacKeys(plan.artifacts)
+  assertGpuiFeedKeys(plan.artifacts, plan.platform ?? 'macos')
   const checks = []
   for (const target of targets) {
     for (const artifact of plan.artifacts) {

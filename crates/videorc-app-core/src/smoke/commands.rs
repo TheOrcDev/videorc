@@ -207,6 +207,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "inspect-native-preview-live-background",
     "inspect-native-preview-runtime",
     "inspect-preview-stage-badges",
+    #[cfg(debug_assertions)]
+    "main-window-close",
     "main-window-focus",
     "main-window-id",
     "main-window-set-bounds",
@@ -262,6 +264,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "resize-window",
     "restore-window",
     "resume-native-preview-surface",
+    "ring-light-set",
+    "ring-light-state",
     "room-switch-set",
     "runtime-info",
     "scene-stage-gesture",
@@ -274,6 +278,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "scroll-studio",
     "session-player-geometry",
     "session-player-open",
+    "session-player-sample",
     #[cfg(debug_assertions)]
     "shell-dialogs-parity-seed",
     #[cfg(debug_assertions)]

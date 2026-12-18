@@ -141,6 +141,7 @@ pub fn pulse_microphone_devices(sources: &[PulseSource]) -> Vec<Device> {
             app: None,
             window_title: None,
             display_uuid: None,
+            builtin: None,
             id: linux_pulse_microphone_id(&source.name),
             name: if source.description.is_empty() {
                 source.name.clone()
@@ -253,6 +254,7 @@ pub async fn list_linux_microphones(ffmpeg_path: &str) -> Vec<Device> {
         app: None,
         window_title: None,
         display_uuid: None,
+        builtin: None,
         id: "microphone:linux-pulse-unavailable".to_string(),
         name: "Microphone".to_string(),
         kind: DeviceKind::Microphone,

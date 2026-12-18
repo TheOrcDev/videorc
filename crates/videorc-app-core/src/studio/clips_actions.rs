@@ -831,7 +831,12 @@ impl<B: StudioBackend> Studio<B> {
             // The mark with the capture config it is read with.
             let mark: ReloadMark = inner.reload_mark();
             let view = inner.settings_view();
-            let params = preview_scene::studio_scene_params(&view.capture, &view.studio, false);
+            let params = preview_scene::studio_scene_params(
+                &view.capture,
+                &view.studio,
+                false,
+                &inner.exclusion.wanted,
+            );
             let Ok(mut params) = serde_json::to_value(&params) else {
                 return Ok(());
             };

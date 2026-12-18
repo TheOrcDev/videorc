@@ -4766,13 +4766,7 @@ mod runtime {
                         &texture_pool,
                         &mut media_runtime,
                     );
-                    read_back_preview_frame(
-                        generation,
-                        &frame,
-                        &device,
-                        &texture_pool,
-                        &mut media_runtime,
-                    );
+                    read_back_preview_frame(generation, &frame, &device, &mut media_runtime);
                     // Generation 0 is a frame composed for the hand-over
                     // or the read-back alone (no presenter configured).
                     if frame.preview_generation != 0 {
@@ -4913,54 +4907,58 @@ mod runtime {
         }
     }
 
-    /// Plan 260 D17/R2: reads the frame back for the CPU preview ring while
-    /// one wants it (`preview_cpu_readback.rs`); never waits on the GPU. A
+    /// Plan 260 D17/R2: copies a composed Preview frame for the CPU preview
+    /// ring while one wants it (`preview_cpu_readback.rs`). Runs within the
+    /// frame's compose, ahead of its fence signal: the hand-over to the GPU
+    /// the compose makes anyway carries the copy, which has no flush of its
+    /// own (#3113: on a GPU with a full queue that flush held the media
+    /// thread, and with it the frames being recorded, 50 to 60 ms at p95).
+    /// `read_back_preview_frame` maps the copy once the frame is offered. A
     /// failure drops the staging textures (logged once per generation) and
-    /// the next frame tries again; the presenter and the session carry on.
-    fn read_back_preview_frame(
-        generation: u64,
-        frame: &WindowsD3d11QueuedPreviewFrame,
+    /// the next frame tries again; the compose and the session carry on.
+    fn copy_preview_frame_for_read_back(
+        lease: WindowsD3d11TextureLeaseId,
+        program: (u32, u32),
+        producer: WindowsD3d11ProducerTextureLease,
         device: &WindowsD3d11Device,
         texture_pool: &WindowsD3d11TexturePoolOwner,
         media_runtime: &mut WindowsD3d11MediaRuntimeState,
     ) {
-        use crate::windows_d3d11_cpu_readback::{
-            FrameMetadata, WindowsD3d11CpuReadback, bgra_size,
-        };
-        let readback = crate::preview_cpu_readback::readback();
+        use crate::windows_d3d11_cpu_readback::{WindowsD3d11CpuReadback, bgra_size};
         let target = super::preview_read_back_target(
             media_runtime.private_preview_read_back.enabled(),
-            readback.wanted(),
+            crate::preview_cpu_readback::readback().wanted(),
         );
         if target == super::PreviewReadBackTarget::Nobody {
             media_runtime.cpu_readback = None;
             return;
         }
-        let metadata = frame.ticket.metadata();
-        let stepped = validate_preview_frame(generation, frame, device)
-            .and_then(|()| texture_pool.texture_for_ticket(&frame.ticket))
+        let failed = |operation: &str, error: windows::core::Error| {
+            WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::CompositorUnavailable,
+                format!("CPU preview read-back: {operation} failed: {error}"),
+            )
+        };
+        let copied = texture_pool
+            .texture_for_producer(producer)
             .and_then(|texture| {
-                let failed = |operation: &str, error: windows::core::Error| {
-                    WindowsD3d11Error::new(
-                        WindowsD3d11ErrorCode::CompositorUnavailable,
-                        format!("CPU preview read-back: {operation} failed: {error}"),
-                    )
-                };
                 let (width, height) = bgra_size(texture).ok_or_else(|| {
                     WindowsD3d11Error::new(
                         WindowsD3d11ErrorCode::InvalidLease,
                         "CPU preview read-back: the Preview texture is not single-sample BGRA",
                     )
                 })?;
-                if !media_runtime.cpu_readback.as_ref().is_some_and(|staging| {
-                    staging.fits(width, height, metadata.width, metadata.height)
-                }) {
+                if !media_runtime
+                    .cpu_readback
+                    .as_ref()
+                    .is_some_and(|staging| staging.fits(width, height, program.0, program.1))
+                {
                     media_runtime.cpu_readback = Some(
                         WindowsD3d11CpuReadback::create(
                             device.raw_device(),
                             texture,
-                            metadata.width,
-                            metadata.height,
+                            program.0,
+                            program.1,
                         )
                         .map_err(|error| failed("staging CreateTexture2D", error))?,
                     );
@@ -4969,22 +4967,85 @@ mod runtime {
                     .cpu_readback
                     .as_mut()
                     .expect("the staging textures exist");
-                staging
-                    .step(
+                let copied = staging
+                    .copy(
                         device.immediate_context(),
                         texture,
-                        FrameMetadata {
-                            width: metadata.width,
-                            height: metadata.height,
-                            sequence: metadata.sequence,
-                            scene_revision: frame.scene_revision,
-                            source_live: frame.source_live,
-                            captured_at: frame.offered_at,
-                        },
+                        lease.as_u64(),
+                        program,
                         Instant::now(),
                     )
-                    .map_err(|error| failed("copy or Map", error))
+                    .map_err(|error| failed("copy", error));
+                media_runtime
+                    .stage_timers
+                    .observe_preview_readback_copy(staging.last_copy_step());
+                copied
             });
+        if let Err(error) = copied {
+            if !media_runtime.cpu_readback_failed {
+                media_runtime.cpu_readback_failed = true;
+                tracing::warn!("{error}");
+            }
+            media_runtime.cpu_readback = None;
+        }
+    }
+
+    /// Plan 260 D17/R2: as a Preview frame is offered, reads back the newest
+    /// earlier copy the GPU has finished for the CPU preview ring
+    /// (`copy_preview_frame_for_read_back` made the copies); never waits on
+    /// the GPU. A failure drops the staging textures (logged once per
+    /// generation) and the next compose makes them again; the presenter and
+    /// the session carry on.
+    fn read_back_preview_frame(
+        generation: u64,
+        frame: &WindowsD3d11QueuedPreviewFrame,
+        device: &WindowsD3d11Device,
+        media_runtime: &mut WindowsD3d11MediaRuntimeState,
+    ) {
+        use crate::windows_d3d11_cpu_readback::FrameMetadata;
+        let readback = crate::preview_cpu_readback::readback();
+        // #3117: the check's rung reads back into its own staging and only
+        // counts the frames; nothing reaches the CPU preview ring.
+        let target = super::preview_read_back_target(
+            media_runtime.private_preview_read_back.enabled(),
+            readback.wanted(),
+        );
+        if target == super::PreviewReadBackTarget::Nobody {
+            media_runtime.cpu_readback = None;
+            return;
+        }
+        // No copy has been made yet: the next compose makes the first.
+        let Some(staging) = media_runtime.cpu_readback.as_mut() else {
+            return;
+        };
+        let started_at = Instant::now();
+        let metadata = frame.ticket.metadata();
+        let stepped = validate_preview_frame(generation, frame, device).and_then(|()| {
+            staging
+                .step(
+                    device.immediate_context(),
+                    FrameMetadata {
+                        lease: metadata.lease_id.as_u64(),
+                        sequence: metadata.sequence,
+                        scene_revision: frame.scene_revision,
+                        source_live: frame.source_live,
+                        captured_at: frame.offered_at,
+                    },
+                )
+                .map_err(|error| {
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::CompositorUnavailable,
+                        format!("CPU preview read-back: Map failed: {error}"),
+                    )
+                })
+        });
+        // #3113: the read-back's share of `preview_present`, and its maps.
+        if stepped.is_ok() {
+            let step = staging.last_step();
+            media_runtime
+                .stage_timers
+                .observe_preview_readback(micros_since(started_at), step);
+        }
         match stepped {
             Ok(Some(_)) if target == super::PreviewReadBackTarget::Private => {
                 media_runtime
@@ -6349,6 +6410,20 @@ mod runtime {
             .expect("composition always publishes at least one target")
             .synchronization
             .fence_value;
+        // #3113: the CPU preview ring's copy of this frame joins the compose's
+        // own commands, so the signal below hands both to the GPU at once.
+        if let (true, Some(producer), Some(lease)) =
+            (preview_requested, preview_producer, published.first())
+        {
+            copy_preview_frame_for_read_back(
+                lease.lease_id,
+                (plan.canvas_dimensions.width, plan.canvas_dimensions.height),
+                producer,
+                device,
+                texture_pool,
+                media_runtime,
+            );
+        }
         let signal_started_at = Instant::now();
         device.signal(last_fence)?;
         breakdown.fence_signal_micros = micros_since(signal_started_at);
@@ -6461,6 +6536,252 @@ mod runtime {
             texture: published,
             metadata,
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::windows_d3d11_compositor::{
+            WindowsD3d11CanvasOrientation, WindowsD3d11Crop, WindowsD3d11LayerEffects,
+            WindowsD3d11NormalizedTransform, WindowsD3d11SceneFit, WindowsD3d11SceneLayerInput,
+            WindowsD3d11SceneMask, WindowsD3d11SceneOutputTargets, WindowsD3d11ScenePlanRequest,
+            WindowsD3d11SceneSourceKind, build_windows_d3d11_scene_plan,
+        };
+        use crate::windows_d3d11_cpu_readback::FrameMetadata;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+        };
+
+        const CANVAS: (u32, u32) = (64, 36);
+
+        /// A media device on the hardware adapter, else on WARP (Windows CI
+        /// runners have no GPU).
+        fn media_device() -> Option<WindowsD3d11Device> {
+            let create = |driver: D3D_DRIVER_TYPE| {
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                // SAFETY: the outputs live for the call.
+                unsafe {
+                    D3D11CreateDevice(
+                        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                        driver,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&[D3D_FEATURE_LEVEL_11_0]),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )
+                }
+                .ok()?;
+                WindowsD3d11Device::from_raw_for_test(device?.cast().ok()?, context?.cast().ok()?)
+                    .ok()
+            };
+            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|| create(D3D_DRIVER_TYPE_WARP))
+        }
+
+        /// The colour frame `number` is filled with, as BGRA.
+        fn colour(number: u64) -> [u8; 4] {
+            let step = u8::try_from(number * 20).unwrap();
+            [step, 255 - step, 40, 255]
+        }
+
+        /// A scene of one full-canvas layer, with no encoded output.
+        fn plan(device: &WindowsD3d11Device, sequence: u64) -> WindowsD3d11ScenePlan {
+            let canvas = WindowsD3d11OutputDimensions::new(CANVAS.0, CANVAS.1).unwrap();
+            build_windows_d3d11_scene_plan(WindowsD3d11ScenePlanRequest {
+                adapter_luid: device.adapter_luid(),
+                generation: 1,
+                sequence,
+                orientation: WindowsD3d11CanvasOrientation::Horizontal,
+                canvas_dimensions: canvas,
+                layers: vec![WindowsD3d11SceneLayerInput {
+                    source_id: 1,
+                    source_kind: WindowsD3d11SceneSourceKind::Display,
+                    source_dimensions: canvas,
+                    transform: WindowsD3d11NormalizedTransform::full_canvas(),
+                    crop: WindowsD3d11Crop::none(),
+                    fit: WindowsD3d11SceneFit::Cover,
+                    mirror_x: false,
+                    mask: WindowsD3d11SceneMask::None,
+                    effects: WindowsD3d11LayerEffects::default(),
+                    z_index: 0,
+                    output_targets: WindowsD3d11SceneOutputTargets::ALL,
+                }],
+                encoded_outputs: Vec::new(),
+            })
+            .unwrap()
+        }
+
+        /// #3113: the Preview's read-back copy has no flush of its own. It is
+        /// made within `compose_scene_submission`, ahead of that compose's
+        /// fence signal, and the signal is what hands it to the GPU. So once
+        /// a compose's fence has completed, the GPU has finished its copy
+        /// too, and mapping it waits on no GPU work.
+        ///
+        /// Each frame is judged before anything else is handed to the GPU
+        /// (review of #3136): the offers that map it are frames with no copy
+        /// of their own, as most are (copies are paced), not another compose.
+        /// Another compose's signal would hand over a copy this one made
+        /// after its own signal, and the map could then pass by luck.
+        ///
+        /// Two back-to-back tries are allowed, with nothing between them. A
+        /// driver may answer the first "still drawing" for finished work,
+        /// because it learns what finished only at a flush or a refused map:
+        /// measured on a GTX 1650 SUPER, the map came at the second try in
+        /// 36 of 36 frames, also 35 ms after the fence; on WARP at the first
+        /// in 24 of 24. In a session the next offer follows the next
+        /// compose's signal, which is such a flush. A copy made after the
+        /// signal needs the GPU instead: 30 to 950 tries in 30 of 30 frames.
+        #[test]
+        fn a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu() {
+            let Some(mut device) = media_device() else {
+                eprintln!("skipping: no D3D11 media device in this environment");
+                return;
+            };
+            let config = WindowsD3d11TexturePoolConfig::new(
+                WindowsD3d11BgraTextureDescriptor::new(CANVAS.0, CANVAS.1).unwrap(),
+                4,
+                WindowsD3d11Nv12TextureDescriptor::new(CANVAS.0, CANVAS.1).unwrap(),
+                1,
+            )
+            .unwrap();
+            let mut texture_pool = match WindowsD3d11TexturePoolOwner::create(&device, 1, config) {
+                Ok(pool) => pool,
+                Err(error) => {
+                    eprintln!("skipping: this adapter makes no texture pool: {error:?}");
+                    return;
+                }
+            };
+            let compositor = WindowsD3d11Compositor::new(&device, 1);
+            if let Err(error) = &compositor {
+                eprintln!(
+                    "skipping: this adapter makes no scene compositor: {}",
+                    error.detail
+                );
+                return;
+            }
+            let mut media_runtime = WindowsD3d11MediaRuntimeState::new(
+                1,
+                compositor,
+                Arc::new(Mutex::new(BTreeMap::new())),
+            )
+            .unwrap();
+            // A ring wants the Preview read back for as long as this is held.
+            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let _demand = crate::preview_cpu_readback::readback().hold(Arc::downgrade(&waker));
+            let consumers = WindowsD3d11CompositionConsumers {
+                preview: vec![WindowsD3d11MediaRole::Preview],
+                primary: Vec::new(),
+                auxiliary: Vec::new(),
+            };
+            let canvas = WindowsD3d11OutputDimensions::new(CANVAS.0, CANVAS.1).unwrap();
+            let pixels = usize::try_from(CANVAS.0 * CANVAS.1).unwrap();
+            for number in 1..=6_u64 {
+                if number > 1 {
+                    // A copy is due again.
+                    thread::sleep(crate::preview_cpu_readback::READBACK_INTERVAL);
+                }
+                let sources = [WindowsD3d11CompositionSource::BgraUpload {
+                    source_id: 1,
+                    pixels: WindowsD3d11UploadPixels::shared(colour(number).repeat(pixels)),
+                    dimensions: canvas,
+                    row_pitch: CANVAS.0 * 4,
+                    pixel_order: WindowsD3d11UploadPixelOrder::Bgra,
+                    content_revision: number,
+                    immutable: true,
+                }];
+                let submission = compose_scene_submission(
+                    1,
+                    &plan(&device, number),
+                    &sources,
+                    &consumers,
+                    &mut device,
+                    &mut texture_pool,
+                    &mut media_runtime,
+                )
+                .unwrap_or_else(|error| panic!("compose {number}: {error:?}"));
+                let lease = submission.textures[0].lease.clone();
+                let fence = lease.synchronization.fence_value;
+                let offered = |lease: u64, sequence: u64| FrameMetadata {
+                    lease,
+                    sequence,
+                    scene_revision: Some(sequence),
+                    source_live: true,
+                    captured_at: Instant::now(),
+                };
+                let staging = media_runtime
+                    .cpu_readback
+                    .as_mut()
+                    .expect("the compose made the read-back's staging textures");
+                assert!(
+                    staging.last_copy_step().submit_micros.is_some(),
+                    "compose {number} copied its Preview frame"
+                );
+                // The frame is offered to the Preview: its copy takes its
+                // details. Every earlier copy was mapped already, and a
+                // frame's own copy is never tried at its own offer.
+                let own_offer = staging
+                    .step(
+                        device.immediate_context(),
+                        offered(lease.lease_id.as_u64(), number),
+                    )
+                    .unwrap();
+                assert!(
+                    own_offer.is_none(),
+                    "frame {number}'s own offer maps nothing"
+                );
+                assert_eq!(staging.last_step().map_micros, None);
+
+                // This compose's fence completes: the GPU has run every
+                // command handed over up to its signal. Nothing is drawn,
+                // copied or signalled between here and the map below.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while device.completed_fence().unwrap() < fence {
+                    assert!(Instant::now() < deadline, "fence {fence} never completed");
+                    thread::sleep(Duration::from_millis(1));
+                }
+
+                // Later frames are offered. They have no copy of their own,
+                // so each offer only maps what is finished.
+                let staging = media_runtime.cpu_readback.as_mut().unwrap();
+                let mut read_back = None;
+                for later in 1..=2 {
+                    read_back = staging
+                        .step(
+                            device.immediate_context(),
+                            offered(lease.lease_id.as_u64() + later, number + 100 + later),
+                        )
+                        .unwrap();
+                    if read_back.is_some() {
+                        break;
+                    }
+                }
+                let frame = read_back.unwrap_or_else(|| {
+                    panic!(
+                        "frame {number}'s copy was still drawing at two back-to-back tries after its fence completed"
+                    )
+                });
+                assert_eq!(frame.sequence, number);
+                assert_eq!((frame.width, frame.height), CANVAS);
+                assert!(
+                    frame
+                        .bgra
+                        .chunks_exact(4)
+                        .all(|pixel| pixel == colour(number)),
+                    "frame {number} holds its own picture"
+                );
+                texture_pool
+                    .state
+                    .release_role(WindowsD3d11LeaseRelease {
+                        generation: 1,
+                        lease_id: lease.lease_id,
+                        role: WindowsD3d11MediaRole::Preview,
+                    })
+                    .unwrap();
+            }
+        }
     }
 }
 

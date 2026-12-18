@@ -110,15 +110,36 @@ export async function waitUntil(what, read, holds, { budgetMs, everyMs = 50, lab
 
 /**
  * How far the preview's `presentedFrameId` moved over `ms`: frames the layer
- * showed. Null ids (no native surface) count as zero.
+ * showed. Null ids (no native surface) count as zero. When the compositor
+ * run started again inside the window (the id went back), the count is a
+ * second whole window on the new run (`restarted: true`), and
+ * `restartFrames` is what the new run had already shown in the first window
+ * (its id then), for a check that wants no frames at all.
  */
-export async function presentedAdvance(command, ms) {
-  const first = await command('native-preview-surface-status')
-  await sleep(ms)
-  const last = await command('native-preview-surface-status')
-  const id = (status) =>
-    typeof status?.presentedFrameId === 'number' ? status.presentedFrameId : 0
-  return { advance: id(last) - id(first), first, last }
+export async function presentedAdvance(command, ms, { wait = sleep } = {}) {
+  const frameId = (status) =>
+    typeof status?.presentedFrameId === 'number' ? status.presentedFrameId : null
+  const id = (status) => frameId(status) ?? 0
+  const read = () => command('native-preview-surface-status')
+  let first = await read()
+  await wait(ms)
+  let last = await read()
+  // `presentedFrameId` is the compositor run's frame sequence. A run that
+  // starts again inside the window counts from 0: a Retry or a recreated
+  // surface with nothing else holding the compositor (no Clips ring, as on
+  // a devices-Off profile) stops it and starts a new one. Old run minus new
+  // run is negative, not "no frames", so measure a whole window on the new
+  // run instead. Only two real ids say so: a missing id is no surface, and
+  // stays a failure.
+  const restarted =
+    frameId(first) !== null && frameId(last) !== null && frameId(last) < frameId(first)
+  const restartFrames = restarted ? frameId(last) : 0
+  if (restarted) {
+    first = last
+    await wait(ms)
+    last = await read()
+  }
+  return { advance: id(last) - id(first), first, last, restarted, restartFrames }
 }
 
 /** The log lines after `mark` that match `pattern`. */

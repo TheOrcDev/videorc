@@ -176,6 +176,8 @@ fn renderer_only_method(method: &str) -> bool {
         "agent.intent.listen"
             | "agent.intent.ack"
             | "agent.surface.publish"
+            // Plan 266 D2: only the GPUI Studio answers an ask card.
+            | "agent.confirm.answer"
             | "cloud.speech.sync"
             | "cloud.speech.audio"
             | "cloud.speech.overlay"

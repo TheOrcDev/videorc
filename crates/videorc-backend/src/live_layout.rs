@@ -4742,6 +4742,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "t".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         }
     }
 
@@ -5246,6 +5247,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "t".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         };
         assert!(screen_status_is_live(&screen));
         screen.frame_age_ms = Some(SOURCE_FRESH_FRAME_MAX_AGE_MS + 1);
@@ -6377,6 +6379,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "t".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         };
         let mut target = sources(false, true);
         target.screen_id = Some("screen:b".to_string());
@@ -6411,6 +6414,7 @@ mod tests {
             exclude_current_process_windows: true,
             updated_at: "t".to_string(),
             message: None,
+            matched_protected_window_ids: None,
         };
         let mut target = sources(false, true);
         target.screen_id = Some("screen:a".to_string());

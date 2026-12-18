@@ -50,6 +50,20 @@ export function resolveDockedSampleMs(raw = process.env.VIDEORC_PREVIEW_SURFACE_
 }
 
 /**
+ * Whether the backend's surface is one Retry built: live, and created after
+ * `before` (a fresh `startedAt`; Retry destroys the surface and creates it
+ * again). Retry only asks for the rebuild, which runs at the app's next
+ * layout, so the Preview's own phase still reads `presenting` from the old
+ * surface for a moment; accepting that let the check read the backend
+ * mid-rebuild, `stopped` (plan 262 C7 night 2, X11). Pure.
+ */
+export function retryRebuiltSurface(before, after) {
+  if (after?.state !== 'live') return false
+  if (typeof after.startedAt !== 'string' || !after.startedAt) return false
+  return after.startedAt !== before?.startedAt
+}
+
+/**
  * Samples preview presentation across `durationMs` in bounded intervals so an
  * endurance run proves continuous liveness rather than a single 1 s check.
  */
@@ -275,11 +289,21 @@ export async function runGpuiPreviewSurface() {
       return `closed: nothing presented, bounds hidden; reopened ${await placed('reopened')}`
     })
     await step('after Retry', async () => {
+      const before = await rpc('preview.surface.status')
       await command('preview-retry')
-      await waitUntil('Retry never presented again', state, presenting, {
-        budgetMs: presentBudgetMs,
-        label: describePreview
-      })
+      await waitUntil(
+        'Retry never rebuilt the surface and presented again',
+        async () => ({
+          preview: await state(),
+          surface: await rpc('preview.surface.status').catch(() => null)
+        }),
+        ({ preview, surface }) => retryRebuiltSurface(before, surface) && presenting(preview),
+        {
+          budgetMs: presentBudgetMs,
+          label: ({ preview, surface }) =>
+            `${describePreview(preview)}; surface ${surface?.state} since ${surface?.startedAt}`
+        }
+      )
       return placed('after Retry')
     })
   } finally {

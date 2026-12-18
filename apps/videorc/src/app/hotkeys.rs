@@ -79,6 +79,7 @@ pub fn supported(action: &str) -> bool {
             | "clip-mark-long"
             | "layout-next"
             | "layout-previous"
+            | videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
     ) || action.starts_with("scene:")
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
@@ -87,6 +88,12 @@ impl ShortcutActions for StudioActions {
         supported(action)
     }
     fn run(&self, action: &str) {
+        // Plan 263 R5: the ring light lives on GPUI's thread; the press
+        // hops there (`ring_light::request_toggle`).
+        if action == videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE {
+            crate::ring_light::request_toggle();
+            return;
+        }
         let studio = self.studio.clone();
         let action = action.to_string();
         self.runtime.spawn(async move {
@@ -745,6 +752,16 @@ impl Hotkeys {
 
 #[cfg(test)]
 mod tests {
+
+    /// Plan 263 R5: the ring light's key is one the app runs.
+    #[test]
+    fn the_ring_light_toggle_is_supported() {
+        assert!(super::supported(
+            videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
+        ));
+        assert!(!super::supported("ring-light"));
+    }
+
     use std::collections::BTreeMap;
 
     use videorc_app_core::desktop::linux::portal_shortcuts::{

@@ -8,9 +8,11 @@ import { fileURLToPath } from 'node:url'
 import {
   APP_ID,
   APP_NAME,
+  AUMID_REG_KEY,
   BACKEND,
   BRIDGE,
   DEFAULT_INSTALL_DIR,
+  DESKTOP_SHORTCUT,
   ELECTRON_UNINSTALL_GUID,
   EXECUTABLE,
   INSTALL_REG_KEY,
@@ -20,6 +22,8 @@ import {
   OWN_BINARIES,
   PRODUCT_NAME,
   PROTECTED_INSTALL_ROOTS,
+  TOAST_DISPLAY_NAME,
+  TOAST_ICON,
   UNINSTALLER_DIR,
   UNINSTALLER_EXE,
   UNINSTALLER_GENERATOR_EXE,
@@ -28,11 +32,16 @@ import {
   URL_SCHEME,
   URL_SCHEME_REG_KEY,
   WER_HELPER,
+  WER_HELPER_MODULES_KEY,
   bundleCopies,
   formatLatestYml,
   isWindowsPe,
   isWindowsVersion,
+  UPDATE_EXIT_CODES,
+  UPDATE_SWAP_ITEMS,
+  UPDATE_WORK_DIR,
   renderNsisScript,
+  unswappedStagedEntries,
   windowsInstallerFilename,
   windowsViProductVersion
 } from './gpui-windows-bundle.mjs'
@@ -112,10 +121,17 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
   ]) {
     assert.ok(to[folder]?.required, folder)
   }
-  assert.equal(to['resources/ffmpeg']?.required, false)
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffmpeg.exe'))
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffprobe.exe'))
-  assert.ok(to['resources/ffmpeg'].files.includes('bin/ffmpeg-capture.exe'))
+  // Gaps B6: no package without FFmpeg (no recording without it).
+  assert.equal(to['resources/ffmpeg']?.required, true)
+  assert.deepEqual(to['resources/ffmpeg'].requiredFiles, [
+    'bin/ffmpeg.exe',
+    'bin/ffprobe.exe',
+    'bin/ffmpeg-capture.exe',
+    'LICENSE.txt'
+  ])
+  for (const file of to['resources/ffmpeg'].requiredFiles) {
+    assert.ok(to['resources/ffmpeg'].files.includes(file), file)
+  }
 
   for (const copy of bundleCopies({
     root,
@@ -124,7 +140,8 @@ test('windows bundle layout matches where GPUI main, bundled.rs, agent_bridge an
     werHelper: path.join(binaries, WER_HELPER),
     ffmpeg: '/nowhere'
   })) {
-    if (copy.required && path.dirname(copy.from) !== binaries) {
+    // FFmpeg comes from the build (fetch-ffmpeg-windows, the capture worker).
+    if (copy.required && path.dirname(copy.from) !== binaries && copy.from !== '/nowhere') {
       assert.ok(fs.existsSync(copy.from), copy.from)
     }
   }
@@ -237,7 +254,7 @@ test('NSIS validates install dir in .onVerifyInstDir, .onInit registry lookup, i
   )
 })
 
-test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers and writes registry only on success', () => {
+test('WC-4.3: NSIS stages beside the installed version, swaps by rename, and cleans or writes registry only after the swap', () => {
   const nsi = renderNsisScript({
     version: '0.38.0',
     stagingDir: 'C:\\build\\win-unpacked',
@@ -246,41 +263,132 @@ test('NSIS copies files first, checks IfErrors, then cleans Electron leftovers a
     year: 2026
   })
 
-  const installSection = nsi.slice(nsi.indexOf('Section "Install"'), nsi.indexOf('SectionEnd'))
-  const fileCopyIndex = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
-  const firstIfErrorsIndex = installSection.indexOf('${If} ${Errors}', fileCopyIndex)
-  const writeUninstallerIndex = installSection.indexOf(
-    'WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"'
+  const sectionStart = nsi.indexOf('Section "Install"')
+  const installSection = nsi.slice(sectionStart, nsi.indexOf('SectionEnd', sectionStart))
+  const at = (needle, from = 0) => {
+    const index = installSection.indexOf(needle, from)
+    assert.ok(index >= 0, `missing ${needle}`)
+    return index
+  }
+  const stop = at('!insertmacro StopInstalledProcesses')
+  const recover = at('Call VideorcRecoverInterruptedUpdate', stop)
+  const clearWork = at('Call VideorcClearWork', recover)
+  const stageOut = at(`SetOutPath "$INSTDIR\\${UPDATE_WORK_DIR}\\new"`, clearWork)
+  const fileCopy = at('File /r "${STAGING_DIR}\\*.*"', stageOut)
+  const uninstaller = at(
+    `WriteUninstaller "$INSTDIR\\${UPDATE_WORK_DIR}\\new\\\${UNINSTALLER_EXE}"`,
+    fileCopy
   )
-  const secondIfErrorsIndex = installSection.indexOf('${If} ${Errors}', writeUninstallerIndex)
-  const firstLegacyDeleteIndex = installSection.indexOf(
-    `RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`
+  const leaveStage = at('SetOutPath "$INSTDIR"', uninstaller)
+  const stagingCheck = at('${If} ${Errors}', leaveStage)
+  const stagingExit = at(
+    `VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.stagingFailed} `,
+    stagingCheck
   )
-  const registryWriteIndex = installSection.indexOf(
-    'WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"'
+  const swap = at('Call VideorcSwapIn', stagingExit)
+  const rollBack = at('Call VideorcRestorePrevious', swap)
+  const restored = at(`VideorcKeepInstalledVersion ${UPDATE_EXIT_CODES.restored} `, rollBack)
+  const done = at(
+    `Rename "$INSTDIR\\${UPDATE_WORK_DIR}\\previous" "$INSTDIR\\${UPDATE_WORK_DIR}\\done"`,
+    restored
   )
+  const firstLegacyDelete = at(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`, done)
+  const registryWrite = at('WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion"', done)
 
-  assert.ok(fileCopyIndex > 0)
-  assert.ok(firstIfErrorsIndex > fileCopyIndex, 'must check IfErrors right after File /r')
-  assert.ok(writeUninstallerIndex > firstIfErrorsIndex)
-  assert.ok(
-    secondIfErrorsIndex > writeUninstallerIndex,
-    'must check IfErrors after WriteUninstaller'
+  const finalClear = at('Call VideorcClearWork', done)
+
+  assert.ok(stop < recover && recover < clearWork && clearWork < stageOut)
+  assert.ok(finalClear > done)
+  // Once a swap began, the work folder goes only through VideorcClearWork
+  // (previous\ first, the swapped mark last), never with one RMDir /r.
+  assert.equal(
+    installSection.slice(swap).includes(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`),
+    false
   )
-  assert.ok(
-    firstLegacyDeleteIndex > secondIfErrorsIndex,
-    'must delete Electron leftovers ONLY after File /r and WriteUninstaller succeed'
+  assert.ok(stagingCheck < swap, 'a staging error aborts before one installed item is moved')
+  assert.ok(firstLegacyDelete > done, 'Electron leftovers go only after the swap')
+  assert.ok(registryWrite > firstLegacyDelete, 'the Uninstall registry is written last')
+  // Nothing is ever written straight into the installed folder.
+  assert.equal(installSection.includes('SetOutPath "$INSTDIR"\n  File /r'), false)
+  assert.equal(
+    (installSection.match(/File \/r/g) ?? []).length,
+    1,
+    'one payload extraction, into new\\'
   )
-  assert.ok(
-    registryWriteIndex > firstLegacyDeleteIndex,
-    'must write Uninstall registry ONLY after copy and cleanup succeed'
-  )
+  assert.equal(installSection.includes('WriteUninstaller "$INSTDIR\\${UNINSTALLER_EXE}"'), false)
   for (const dir of LEGACY_ELECTRON_DIRS) {
     assert.ok(installSection.includes(`RMDir /r "$INSTDIR\\${dir}"`), dir)
   }
   for (const file of LEGACY_ELECTRON_FILES) {
     assert.ok(installSection.includes(`Delete "$INSTDIR\\${file}"`), file)
   }
+  // The uninstaller removes a work folder left behind.
+  const uninstall = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+  assert.ok(
+    uninstall.indexOf(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`) <
+      uninstall.indexOf('RMDir "$INSTDIR"')
+  )
+  assert.ok(uninstall.includes(`RMDir /r "$INSTDIR\\${UPDATE_WORK_DIR}"`))
+})
+
+test('WC-4.3: a failed update reopens the installed version on Restart & install and exits with its own code', () => {
+  const nsi = renderNsisScript({
+    version: '0.38.0',
+    stagingDir: 'C:\\build\\win-unpacked',
+    outputExe: 'C:\\build\\Videorc-0.38.0-win-x64.exe',
+    iconPath: 'C:\\build\\win-unpacked\\resources\\icon.ico',
+    year: 2026
+  })
+  const macro = nsi.slice(
+    nsi.indexOf('!macro VideorcKeepInstalledVersion'),
+    nsi.indexOf('!macroend', nsi.indexOf('!macro VideorcKeepInstalledVersion'))
+  )
+  assert.ok(macro.includes('${If} $LaunchAfterInstall == "1"'))
+  assert.ok(macro.includes(`Exec '"$INSTDIR\\\${APP_EXECUTABLE}" --relaunched'`))
+  assert.ok(macro.indexOf('SetErrorLevel ${CODE}') < macro.indexOf('Abort'))
+  assert.deepEqual(UPDATE_EXIT_CODES, {
+    installed: 0,
+    stagingFailed: 3,
+    restored: 4,
+    restoreIncomplete: 5
+  })
+  // The generator compiles no install section, so none of the swap code.
+  const generator = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  assert.equal(generator.includes('VideorcSwapIn'), false)
+  assert.equal(generator.includes('VideorcKeepInstalledVersion'), false)
+})
+
+test('WC-4.3: the swap carries every top-level item a package stages, and the packager refuses others', () => {
+  assert.deepEqual(UPDATE_SWAP_ITEMS, [
+    EXECUTABLE,
+    BACKEND,
+    BRIDGE,
+    WER_HELPER,
+    'resources',
+    UNINSTALLER_EXE
+  ])
+  assert.deepEqual(
+    unswappedStagedEntries([EXECUTABLE, BACKEND, 'resources', BRIDGE, WER_HELPER]),
+    []
+  )
+  assert.deepEqual(unswappedStagedEntries(['Videorc.EXE', 'Resources']), [])
+  assert.deepEqual(unswappedStagedEntries([EXECUTABLE, 'new-helper.dll', 'locales']), [
+    'locales',
+    'new-helper.dll'
+  ])
+  // Every staged copy lands under one of the swapped items.
+  const binaries = path.resolve('/build')
+  for (const copy of bundleCopies({
+    root: '/repo',
+    binaries,
+    bridge: path.join(binaries, BRIDGE),
+    werHelper: path.join(binaries, WER_HELPER),
+    ffmpeg: '/repo/vendor/ffmpeg/windows-x64'
+  })) {
+    assert.deepEqual(unswappedStagedEntries([copy.to.split('/')[0]]), [], copy.to)
+  }
+  const packager = fs.readFileSync(path.join(root, 'scripts/package-gpui-windows.mjs'), 'utf8')
+  assert.ok(packager.includes('unswappedStagedEntries(fs.readdirSync(partial))'))
 })
 
 test('NSIS script rejects unsafe control characters and escapes dollar signs in paths', () => {
@@ -352,6 +460,7 @@ const NSIS_ARG_COUNTS = {
   WriteRegDWORD: [4, 4],
   ReadRegStr: [4, 4],
   DeleteRegKey: [2, 3],
+  DeleteRegValue: [3, 3],
   Exec: [1, 1],
   ExecWait: [1, 2],
   CreateShortcut: [2, 9],
@@ -465,10 +574,10 @@ test('W199: the script is UTF-8 with a BOM, so makensis reads the copyright sign
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
 })
 
-test('W199: the installer and Settings -> Apps say Videorc Beta; paths, shortcut and GUID keep Videorc', () => {
+test('B6: the installer and Settings -> Apps say Videorc Alpha, as About does; paths, shortcut and GUID keep Videorc', () => {
   const nsi = renderMode(undefined)
-  assert.equal(PRODUCT_NAME, 'Videorc Beta')
-  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Beta"'))
+  assert.equal(PRODUCT_NAME, 'Videorc Alpha')
+  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Alpha"'))
   assert.ok(nsi.includes('Name "${PRODUCT_NAME}"'))
   assert.ok(nsi.includes('BrandingText "${PRODUCT_NAME} ${APP_VERSION}"'))
   assert.ok(nsi.includes('VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"'))
@@ -532,12 +641,156 @@ test('W199: the prebuilt installer carries the signed uninstaller and compiles n
   )
   const fileCopy = installSection.indexOf('File /r "${STAGING_DIR}\\*.*"')
   const uninstaller = installSection.indexOf(
-    'File "/oname=$INSTDIR\\${UNINSTALLER_EXE}" "${SIGNED_UNINSTALLER}"'
+    `File "/oname=$INSTDIR\\${UPDATE_WORK_DIR}\\new\\\${UNINSTALLER_EXE}" "\${SIGNED_UNINSTALLER}"`
   )
   const errors = installSection.indexOf('${If} ${Errors}', uninstaller)
+  const swap = installSection.indexOf('Call VideorcSwapIn', errors)
   const legacy = installSection.indexOf(`RMDir /r "$INSTDIR\\${LEGACY_ELECTRON_DIRS[0]}"`)
-  assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is copied after the app files')
-  assert.ok(errors > uninstaller && legacy > errors, 'and checked before anything is deleted')
+  assert.ok(fileCopy > 0 && uninstaller > fileCopy, 'the uninstaller is staged after the app files')
+  assert.ok(errors > uninstaller && swap > errors, 'and checked before anything is swapped')
+  assert.ok(legacy > swap, 'and nothing is deleted before the swap')
+})
+
+test('L10: install makes a desktop shortcut (an update keeps a deleted one deleted) and stamps the AUMID on it', () => {
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'prebuilt', file: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.equal(DESKTOP_SHORTCUT, '$DESKTOP\\${APP_NAME}.lnk')
+    const installSection = nsi.slice(
+      nsi.indexOf('Section "Install"'),
+      nsi.indexOf('SectionEnd', nsi.indexOf('Section "Install"'))
+    )
+    const guard = installSection.indexOf('${If} $IsUpdatedRun != "1"')
+    const keepKept = installSection.indexOf(`\${OrIf} \${FileExists} "${DESKTOP_SHORTCUT}"`)
+    const create = installSection.indexOf(
+      `CreateShortcut "${DESKTOP_SHORTCUT}" "$INSTDIR\\\${APP_EXECUTABLE}" "" "$INSTDIR\\resources\\icon.ico" 0`
+    )
+    const append = installSection.indexOf(`StrCpy $R2 "$R2|${DESKTOP_SHORTCUT}"`)
+    const end = installSection.indexOf('${EndIf}', create)
+    const stampEnv = installSection.indexOf(
+      'SetEnvironmentVariableW(w "VIDEORC_SHORTCUT_PATH", w "$R2")'
+    )
+    const stamp = installSection.indexOf('-EncodedCommand ${STAMP_AUMID_ENC}')
+    assert.ok(guard > 0, 'a fresh install always makes it')
+    assert.ok(keepKept > guard && create > keepKept, 'an update only refreshes a kept one')
+    assert.ok(append > create && end > append, 'the desktop shortcut joins the AUMID list')
+    assert.ok(stampEnv > end && stamp > stampEnv, 'both shortcuts are stamped after they exist')
+    assert.ok(
+      installSection.indexOf('StrCpy $R2 "$SMPROGRAMS\\${APP_NAME}.lnk"') < guard,
+      'the Start Menu shortcut is always stamped'
+    )
+  }
+  // The stamp script takes the `|`-separated list.
+  const encoded = renderMode(undefined).match(/!define STAMP_AUMID_ENC "([^"]+)"/)[1]
+  const stampPs = Buffer.from(encoded, 'base64').toString('utf16le')
+  assert.ok(stampPs.includes("$env:VIDEORC_SHORTCUT_PATH -split '\\|'"))
+  assert.ok(stampPs.includes('[VideorcShortcutAumid]::Set($lnk, $env:VIDEORC_APP_USER_MODEL_ID)'))
+})
+
+test("L10: uninstall removes this install's WER helper values, never the shared key", () => {
+  const werModule = fs.readFileSync(
+    path.join(root, 'crates/videorc-wer-helper/src/windows_module.rs'),
+    'utf8'
+  )
+  const rustKey = werModule.match(/const HELPER_MODULES_KEY: PCWSTR =\s*w!\("([^"]+)"\)/)?.[1]
+  assert.equal(rustKey?.replaceAll('\\\\', '\\'), WER_HELPER_MODULES_KEY)
+  const backend = fs.readFileSync(
+    path.join(root, 'crates/videorc-backend/src/windows_crash_dump.rs'),
+    'utf8'
+  )
+  // The backend lists the helper beside its own executable: `$INSTDIR\videorc_wer_helper.dll`.
+  assert.ok(backend.includes('exe.with_file_name(videorc_wer_helper::HELPER_DLL_NAME)'))
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.ok(nsi.includes(`!define WER_HELPER_MODULES_KEY "${WER_HELPER_MODULES_KEY}"`))
+    const uninstallSection = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+    assert.ok(
+      uninstallSection.includes(
+        `DeleteRegValue HKCU "\${WER_HELPER_MODULES_KEY}" "$INSTDIR\\${WER_HELPER}"`
+      )
+    )
+    assert.ok(
+      uninstallSection.includes(
+        `DeleteRegValue HKCU "\${WER_HELPER_MODULES_KEY}" "$INSTDIR\\resources\\${WER_HELPER}"`
+      )
+    )
+    assert.equal(uninstallSection.includes('DeleteRegKey HKCU "${WER_HELPER_MODULES_KEY}"'), false)
+    assert.ok(uninstallSection.includes(`Delete "${DESKTOP_SHORTCUT}"`))
+    // The install never writes the WER value: the backend does at run time.
+    const installSection = nsi.includes('Section "Install"')
+      ? nsi.slice(nsi.indexOf('Section "Install"'), nsi.indexOf('Section "Uninstall"'))
+      : ''
+    assert.equal(installSection.includes('WER_HELPER_MODULES_KEY'), false)
+  }
+})
+
+test('toasts: install writes the AUMID name and Videorc icon before any toast; uninstall removes them', () => {
+  // The same key, value names and words as the app's start-up repair and GPUI.
+  const identity = fs.readFileSync(
+    path.join(root, 'crates/videorc-app-core/src/desktop/windows_toast_identity.rs'),
+    'utf8'
+  )
+  const rustConst = (name) =>
+    identity.match(new RegExp(`pub const ${name}: &str = r?"([^"]+)"`))?.[1]
+  assert.equal(`${rustConst('AUMID_KEY_PARENT')}\\${APP_ID}`, AUMID_REG_KEY)
+  assert.equal(AUMID_REG_KEY, `Software\\Classes\\AppUserModelId\\${APP_ID}`)
+  assert.equal(rustConst('DISPLAY_NAME_VALUE'), 'DisplayName')
+  assert.equal(rustConst('ICON_URI_VALUE'), 'IconUri')
+  assert.equal(rustConst('DISPLAY_NAME'), TOAST_DISPLAY_NAME)
+  assert.equal(`resources\\${rustConst('ICON_IN_RESOURCES')}`, TOAST_ICON)
+  const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
+  assert.ok(main.includes(`const APP_ID: &str = "${APP_ID}";`))
+  assert.ok(main.includes(`cx.set_app_identity(APP_ID, "${TOAST_DISPLAY_NAME}");`))
+  assert.ok(main.includes('platform::windows::ensure_toast_identity(APP_ID);'))
+  // Toasts say Videorc, not the product's Alpha name.
+  assert.notEqual(TOAST_DISPLAY_NAME, PRODUCT_NAME)
+
+  // The icon the IconUri names is a required file of the package. The real
+  // root, not '/repo': on Windows path.join turns '/repo' into '\repo', and a
+  // string replace back to the checkout would miss it.
+  const icon = bundleCopies({
+    root,
+    binaries: '/build',
+    bridge: '/build/bridge',
+    werHelper: '/build/wer',
+    ffmpeg: '/ffmpeg'
+  }).find((copy) => copy.to === TOAST_ICON.replaceAll('\\', '/'))
+  assert.equal(icon?.required, true)
+  assert.ok(fs.existsSync(icon.from), icon.from)
+
+  for (const nsi of [
+    renderMode(undefined),
+    renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
+  ]) {
+    assert.deepEqual(checkNsisScriptTokens(nsi), [])
+    assert.ok(nsi.includes(`!define AUMID_REG_KEY "${AUMID_REG_KEY}"`))
+    const uninstallSection = nsi.slice(nsi.indexOf('Section "Uninstall"'))
+    assert.ok(uninstallSection.includes('DeleteRegKey HKCU "${AUMID_REG_KEY}"'))
+  }
+
+  const nsi = renderMode(undefined)
+  const installSection = nsi.slice(
+    nsi.indexOf('Section "Install"'),
+    nsi.indexOf('Section "Uninstall"')
+  )
+  const name = `WriteRegStr HKCU "\${AUMID_REG_KEY}" "DisplayName" "${TOAST_DISPLAY_NAME}"`
+  const iconUri = `WriteRegStr HKCU "\${AUMID_REG_KEY}" "IconUri" "$INSTDIR\\${TOAST_ICON}"`
+  assert.ok(installSection.includes(name))
+  assert.ok(installSection.includes(iconUri))
+  // Only after the files (the icon among them) are in place, and before a
+  // silent update relaunches the app.
+  assert.ok(installSection.indexOf('File /r') < installSection.indexOf(iconUri))
+  assert.ok(installSection.indexOf(iconUri) < installSection.indexOf('Exec \'"$INSTDIR'))
+
+  // The signed-uninstaller installer still writes it, and compiles no uninstall section.
+  const prebuilt = renderMode({ mode: 'prebuilt', file: UNINSTALLER_OUT })
+  assert.ok(prebuilt.includes(name))
+  assert.ok(prebuilt.includes(iconUri))
 })
 
 test('W199: the uninstaller modes refuse an unknown mode or a missing path', () => {
@@ -593,4 +846,8 @@ test('formatLatestYml produces a canonical single-installer Windows feed', () =>
   assert.equal(parsed.version, '0.39.0')
   assert.equal(parsed.path, 'Videorc-0.39.0-win-x64.exe')
   assert.equal(parsed.files[0].size, 12345678)
+})
+
+test('the GPUI installer deletes the Windows Electron bridge marker (Windows gaps B3)', () => {
+  assert.ok(LEGACY_ELECTRON_FILES.includes('resources\\bridge-to-gpui'))
 })

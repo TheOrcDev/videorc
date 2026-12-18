@@ -1009,6 +1009,104 @@ mod tests {
         }
     }
 
+    /// #3114: the client's own Preview identity survives the wire beside the
+    /// bounds, and an Electron create that names none still parses.
+    #[test]
+    fn preview_surface_create_params_carry_the_client_surface() {
+        let params = PreviewSurfaceCreateParams {
+            bounds: PreviewSurfaceBounds {
+                screen_x: 10.0,
+                screen_y: 20.0,
+                width: 640.0,
+                height: 360.0,
+                scale_factor: 1.25,
+                ..Default::default()
+            },
+            target_fps: 30,
+            source: PreviewSurfaceSource::Screen,
+            client_surface: Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            }),
+        };
+        let wire = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            wire["clientSurface"],
+            serde_json::json!({ "transport": "cpu-shared-memory", "backing": "gpui-image" })
+        );
+        assert_eq!(
+            serde_json::from_value::<PreviewSurfaceCreateParams>(wire.clone()).unwrap(),
+            params
+        );
+
+        let mut electron = wire;
+        electron.as_object_mut().unwrap().remove("clientSurface");
+        let electron: PreviewSurfaceCreateParams = serde_json::from_value(electron).unwrap();
+        assert_eq!(electron.client_surface, None);
+        assert_eq!(electron.bounds, params.bounds);
+        assert!(
+            serde_json::to_value(&electron)
+                .unwrap()
+                .get("clientSurface")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_surface_identity_fixture_round_trips_every_client_and_backing() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol-fixtures/preview-surface-identity.json"
+        ))
+        .expect("protocol-fixtures/preview-surface-identity.json is valid JSON");
+
+        let electron: PreviewSurfaceCreateParams =
+            serde_json::from_value(fixture["createParams"]["electron"].clone()).unwrap();
+        assert_eq!(electron.client_surface, None);
+        let gpui: PreviewSurfaceCreateParams =
+            serde_json::from_value(fixture["createParams"]["gpuiCpu"].clone()).unwrap();
+        assert_eq!(
+            gpui.client_surface,
+            Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            })
+        );
+        assert_eq!(gpui.bounds, electron.bounds);
+
+        let expected = [
+            (
+                "electronProof",
+                PreviewTransport::ElectronProofSurface,
+                PreviewSurfaceBacking::ElectronBrowserWindow,
+            ),
+            (
+                "gpuiImage",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::GpuiImage,
+            ),
+            (
+                "waylandSubsurface",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::WlShmSubsurface,
+            ),
+            (
+                "x11ChildWindow",
+                PreviewTransport::CpuSharedMemory,
+                PreviewSurfaceBacking::X11ShmChildWindow,
+            ),
+        ];
+        let statuses = fixture["statuses"].as_object().unwrap();
+        assert_eq!(statuses.len(), expected.len());
+        for (name, transport, backing) in expected {
+            let wire = statuses[name].clone();
+            let status: PreviewSurfaceStatus = serde_json::from_value(wire.clone())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(status.transport, transport, "{name}");
+            assert_eq!(status.backing, backing, "{name}");
+            assert_eq!(serde_json::to_value(&status).unwrap(), wire, "{name}");
+        }
+    }
+
     #[test]
     fn shared_high_risk_contract_fixture_preserves_preview_bounds_and_stacking() {
         let wire = shared_high_risk_contract_fixture_value("/previewSurfaceBounds/wire");

@@ -6,15 +6,22 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod account;
+mod agent_assets;
 mod agent_call;
 mod agent_chat;
 mod agent_config;
+mod agent_confirm;
+mod agent_health;
 mod agent_library;
+mod agent_library_jobs;
 mod agent_look;
 mod agent_mcp;
 mod agent_prepare;
 mod agent_prompts;
 mod agent_registry;
+mod agent_room;
+mod agent_setup;
+mod agent_sidekick;
 mod agent_tools;
 mod atomic_file;
 mod audience;
@@ -27,6 +34,7 @@ mod background_effects;
 mod banner_prepare;
 mod banner_timers;
 mod banners;
+mod boot_clock;
 mod buddy_act;
 mod buddy_animator;
 mod buddy_motion;
@@ -50,9 +58,11 @@ mod capture_input;
 mod capture_interruption;
 mod capture_log;
 mod capture_recovery;
+mod capture_resize;
 mod chat_commands;
 mod chat_images;
 mod chat_overlay;
+mod chat_spam_rule;
 mod clean_cut;
 mod clip_marks;
 mod cloud_archive;
@@ -633,6 +643,7 @@ fn publish_backend_process_ownership() -> Result<()> {
 }
 
 async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Result<()> {
+    let mut boot = boot_clock::BootClock::start();
     // One JSON line on stderr per panic so the supervisor's crash record
     // (backend-crashes.json) names the cause; see panic_hook.rs.
     panic_hook::install();
@@ -679,6 +690,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // FFmpeg 9.1 refuses `-thread_queue_size` on inputs: ask the FFmpeg this
     // backend runs, once, before the first input is built (it waits for it).
     ffmpeg_input_queue::probe_in_background(default_ffmpeg_path());
+    boot.mark("process setup");
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -692,7 +704,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         .map(|addr| addr.port());
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
+    boot.mark("listeners");
     let database = Database::open_default()?;
+    boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
     // start, so a saved id that drifted still opens its microphone.
@@ -797,7 +811,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         ),
         Err(error) => tracing::warn!("Could not reconcile chat moderation operations: {error:#}"),
     }
+    boot.mark("launch recovery");
     let mut state = AppState::new(token.clone(), port, events, database);
+    boot.mark("app state");
     state.oauth_callback_port = oauth_callback_port;
     tokio::spawn(device_watch::run(device_changes, state.clone()));
     // Plan 181: a crash leaves replay rings behind; nothing can reuse them.
@@ -806,6 +822,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     if let Err(error) = compositor::install_banner_set(&state).await {
         tracing::warn!("Could not install the stored banners into the compositor: {error:#}");
     }
+    boot.mark("banners");
     // Plan 186 S10: "Hide after" and "Show every" for the whole process.
     tokio::spawn(banner_timers::run_banner_timers(state.clone()));
     // Plan 232: which HTML overlays main renders, and where each stands.
@@ -816,6 +833,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     room_host::start(state.clone());
     // Plan 214 D4: Videorc Camera comes back on when it was on.
     virtual_camera_service::start_from_settings(&state).await;
+    boot.mark("Videorc Camera");
     // Plan 255: the SRT input setting, and its changes on the event stream.
     {
         let events = state.clone();
@@ -831,6 +849,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // Plan 260 S1.5b: the stored scheduled thumbnails are previewable again
     // before the first client connects (main's old rehydrate pass).
     register_stored_scheduled_thumbnails(&state).await;
+    boot.mark("scheduled thumbnails");
     let app = Router::new()
         .route("/health", get(health_handler))
         // Plan 260 S1.5a: cached chat avatars, emotes and GIFs, behind this
@@ -914,6 +933,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // or renderer event. Ordinary backend.ready events use BackendConnection
     // below and therefore contain only the renderer-scoped credential.
     let ready = backend_bootstrap(&state);
+    boot.mark("routes");
+    tracing::info!("{}", boot.summary());
     println!("READY {}", serde_json::to_string(&ready)?);
     std::io::stdout().flush()?;
     // S4.M1: where a relaunched app finds this backend if its app dies with
@@ -5271,6 +5292,9 @@ struct ConnectionEventFilter {
     /// other, whatever their event lists say, so the sockets the relay
     /// counts (`studio_sockets`) are exactly the ones it reaches.
     agent_intents: bool,
+    /// Plan 266 D2: this listening socket is the GPUI Studio's, which shows
+    /// the ask cards (`agent.confirm`). An Electron Studio never gets them.
+    agent_confirms: bool,
 }
 
 /// Plan 209 S2/S3: the Agents section's status and activity, and the Studio
@@ -5279,7 +5303,12 @@ struct ConnectionEventFilter {
 fn renderer_only_event(event: &str) -> bool {
     matches!(
         event,
-        "agents.status" | "agents.activity" | "agent.intent" | "agent.intent.cancel"
+        "agents.status"
+            | "agents.activity"
+            | "agent.intent"
+            | "agent.intent.cancel"
+            | "agent.confirm"
+            | "agent.confirm.closed"
     )
 }
 
@@ -5295,6 +5324,9 @@ impl ConnectionEventFilter {
         // Review fix 1: the cancel goes where the intents went.
         if event == "agent.intent" || event == "agent.intent.cancel" {
             return self.renderer && self.agent_intents;
+        }
+        if event == "agent.confirm" || event == "agent.confirm.closed" {
+            return self.renderer && self.agent_intents && self.agent_confirms;
         }
         (self.renderer || !renderer_only_event(event))
             && !self.excluded.contains(event)
@@ -5334,12 +5366,29 @@ fn handle_agent_intent_listen(
     {
         return Some(ServerResponse::error(id, error.code(), error.message()));
     }
-    event_filter
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .agent_intents = true;
+    // Plan 266 D5: the GPUI Studio names itself; Electron sends no params.
+    let app = if command
+        .get("params")
+        .and_then(|params| params.get("app"))
+        .and_then(|app| app.as_str())
+        == Some("gpui")
+    {
+        crate::agent_tools::AgentApp::Gpui
+    } else {
+        crate::agent_tools::AgentApp::Electron
+    };
+    {
+        let mut filter = event_filter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        filter.agent_intents = true;
+        // A socket keeps the app it first listened as.
+        if listening.is_none() {
+            filter.agent_confirms = app == crate::agent_tools::AgentApp::Gpui;
+        }
+    }
     if listening.is_none() {
-        *listening = Some(crate::agent_mcp::StudioSocketGuard::attach(state));
+        *listening = Some(crate::agent_mcp::StudioSocketGuard::attach(state, app));
     }
     Some(ServerResponse::ok(id, serde_json::json!({ "ok": true })))
 }
@@ -6422,6 +6471,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cohost.settings.set"
         | "overlays.layout.set"
         | "overlays.layout.migrate_highlight_anchor"
+        | "comments.highlight.size.set"
         // Plan 169 D9: create and redo answer at once; the web call runs on
         // its own task and reports by event. Discard removes one folder.
         | "cohost.avatar.create"
@@ -6498,6 +6548,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "agents.stop"
         | "agents.create"
         | "agents.remove"
+        | "agents.update"
+        | "agent.confirm.answer"
         | "remote.lan.enable"
         | "remote.lan.disable"
         | "remote.lan.pairing.begin"
@@ -6829,6 +6881,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "comments.highlight.canvases"
         | "chat.overlay.canvases"
         | "overlays.layout.get"
+        | "comments.highlight.size.get"
         | "cohost.status"
         | "cohost.settings.get"
         | "cohost.buddy.status"
@@ -10143,6 +10196,7 @@ async fn websocket_session_with_handler_role_and_redaction(
             }),
             renderer: false,
             agent_intents: false,
+            agent_confirms: false,
         }
     } else {
         ConnectionEventFilter::for_role(role)
@@ -11771,6 +11825,8 @@ async fn handle_text_message_with_role(
                 .resource_authority
                 .register_managed_background(asset_id, path)
             {
+                // Plan 264 C1: registering also hands the picture to a camera
+                // that armed without it (`resolve_managed_background_or_wait`).
                 Ok(()) => ServerResponse::ok(
                     command.id,
                     serde_json::json!({ "registered": true, "assetId": asset_id }),
@@ -12421,6 +12477,31 @@ async fn handle_text_message_with_role(
             command.id,
             overlay_layout::load_overlay_layout(&state.database),
         ),
+        "comments.highlight.size.get" => ServerResponse::ok(
+            command.id,
+            comment_highlight::CommentHighlightSizeSetting {
+                size: comment_highlight::load_comment_highlight_size(&state.database),
+            },
+        ),
+        "comments.highlight.size.set" => {
+            match serde_json::from_value::<comment_highlight::CommentHighlightSizeSetting>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    match comment_highlight::set_comment_highlight_size(state, params.size) {
+                        Ok(saved) => ServerResponse::ok(command.id, saved),
+                        Err(error) => ServerResponse::error(
+                            command.id,
+                            "comment-highlight-size-storage",
+                            error.to_string(),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "overlays.layout.set" => {
             match serde_json::from_value::<overlay_layout::OverlayLayout>(command.params) {
                 Ok(layout) => match overlay_layout::set_overlay_layout(state, layout).await {
@@ -13774,6 +13855,37 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        // Plan 266 M0: an agent's tool sets and Ask-first switch.
+        "agents.update" => {
+            match serde_json::from_value::<crate::agent_mcp::UpdateAgentParams>(command.params) {
+                Ok(params) => match crate::agent_mcp::update_agent(state, params) {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err(message) => ServerResponse::error(command.id, "agents", message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Plan 266 D2 (renderer-only): the streamer's Allow or Deny on an
+        // ask card. A late or unknown id is still `ok`: the call already
+        // ended with its own sentence.
+        "agent.confirm.answer" => {
+            match serde_json::from_value::<crate::agent_confirm::ConfirmAnswerParams>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    let taken = crate::agent_confirm::answer(state, params);
+                    ServerResponse::ok(
+                        command.id,
+                        serde_json::json!({ "ok": true, "taken": taken }),
+                    )
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "agents.remove" => {
             match serde_json::from_value::<crate::agent_mcp::AgentIdParams>(command.params) {
                 Ok(params) => match crate::agent_mcp::remove_agent(state, params) {
@@ -14138,48 +14250,15 @@ async fn handle_text_message_with_role(
                     return ServerResponse::error(command.id, "invalid-params", error.to_string());
                 }
             };
-            let session_active = !matches!(
-                current_recording_status(state).await.state,
-                RecordingState::Idle
-            );
-            match cloud_context(state) {
-                Some(context) => match context
-                    .open_room(account::stored_session_token(), params, session_active)
-                    .await
-                {
-                    Ok(status) => {
-                        spawn_active_takeover_push(state);
-                        // Plan 249 S24: the computer that opens the room
-                        // controls it (a plain claim never takes a show).
-                        // Awaited: once the show has a controller, a command
-                        // without this process's epoch would be refused.
-                        if let Some(show) = status.show.as_ref() {
-                            note_claim(claim_cloud_controller(state, &show.id, false).await);
-                        }
-                        ServerResponse::ok(command.id, status)
-                    }
-                    Err(error) => ServerResponse::error(
-                        command.id,
-                        cloud_talk_error_code(&error, "cloud-room-open-failed"),
-                        format!("{error:#}"),
-                    ),
-                },
+            match cloud_room_open(state, params).await {
+                Some(Ok(status)) => ServerResponse::ok(command.id, status),
+                Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
                 None => cloud_unavailable(command.id),
             }
         }
-        "cloud.room.close" => match cloud_context(state) {
-            Some(context) => match context.close_room(account::stored_session_token()).await {
-                Ok(status) => {
-                    live_chat::stop_live_chat(state).await;
-                    forget_cloud_show_services_if_confirmed(state, &status);
-                    ServerResponse::ok(command.id, status)
-                }
-                Err(error) => ServerResponse::error(
-                    command.id,
-                    "cloud-room-close-failed",
-                    format!("{error:#}"),
-                ),
-            },
+        "cloud.room.close" => match cloud_room_close(state).await {
+            Some(Ok(status)) => ServerResponse::ok(command.id, status),
+            Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
             None => cloud_unavailable(command.id),
         },
         "cloud.room.resume" => match cloud_context(state) {
@@ -14650,55 +14729,9 @@ async fn handle_text_message_with_role(
         }
         "cloud.guest.act" => {
             match serde_json::from_value::<cloud_talk::GuestActParams>(command.params) {
-                Ok(params) => match cloud_context(state) {
-                    Some(context) => {
-                        // Plan 260 S1.8 (#1895): a removed or banned guest's
-                        // grant goes before the web takes them out, and stays
-                        // gone until the host lets them in again.
-                        let removes = matches!(
-                            params.action,
-                            cloud_talk::GuestAction::Remove | cloud_talk::GuestAction::Ban
-                        );
-                        let guest_id = params.guest_id.clone();
-                        // The deny's permissions update goes out first.
-                        #[cfg(backend_room)]
-                        {
-                            if removes {
-                                let applied = room_routing::deny(&guest_id);
-                                if tokio::time::timeout(Duration::from_secs(3), applied)
-                                    .await
-                                    .is_err()
-                                {
-                                    tracing::warn!(
-                                        "The removed guest's subscriptions were not confirmed revoked in 3 s; removing anyway (the deny stays)."
-                                    );
-                                }
-                            }
-                        }
-                        match context
-                            .act_on_guest(account::stored_session_token(), params)
-                            .await
-                        {
-                            Ok(status) => ServerResponse::ok(command.id, status),
-                            Err(error) => {
-                                // Only an explicit refusal lifts the deny:
-                                // after a timeout or a server error the
-                                // removal may have happened.
-                                #[cfg(backend_room)]
-                                {
-                                    if removes && cloud_talk::guest_action_refused(&error) {
-                                        room_routing::undeny(&guest_id);
-                                    }
-                                }
-                                let _ = (removes, &guest_id);
-                                ServerResponse::error(
-                                    command.id,
-                                    "cloud-guest-action-failed",
-                                    format!("{error:#}"),
-                                )
-                            }
-                        }
-                    }
+                Ok(params) => match cloud_guest_act(state, params).await {
+                    Some(Ok(status)) => ServerResponse::ok(command.id, status),
+                    Some(Err((code, message))) => ServerResponse::error(command.id, code, message),
                     None => cloud_unavailable(command.id),
                 },
                 Err(error) => {
@@ -19984,6 +20017,110 @@ fn cloud_talk_show_open(state: &AppState) -> bool {
         .talk_show_open()
 }
 
+/// `cloud.room.open`'s work (plan 266 M9: shared with an agent's
+/// `set_room`): open the room, push the takeover, and take the show's
+/// controller (plan 249 S24). `None` when Cloud isn't in this build.
+pub(crate) async fn cloud_room_open(
+    state: &AppState,
+    params: cloud_talk::RoomOpenParams,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let session_active = !matches!(
+        current_recording_status(state).await.state,
+        RecordingState::Idle
+    );
+    let context = cloud_context(state)?;
+    Some(
+        match context
+            .open_room(account::stored_session_token(), params, session_active)
+            .await
+        {
+            Ok(status) => {
+                spawn_active_takeover_push(state);
+                // Plan 249 S24: the computer that opens the room
+                // controls it (a plain claim never takes a show).
+                // Awaited: once the show has a controller, a command
+                // without this process's epoch would be refused.
+                if let Some(show) = status.show.as_ref() {
+                    note_claim(claim_cloud_controller(state, &show.id, false).await);
+                }
+                Ok(status)
+            }
+            Err(error) => Err((
+                cloud_talk_error_code(&error, "cloud-room-open-failed"),
+                format!("{error:#}"),
+            )),
+        },
+    )
+}
+
+/// `cloud.room.close`'s work (shared with an agent's `set_room`): close the
+/// room, stop its live chat, and let the show's services go once confirmed.
+pub(crate) async fn cloud_room_close(
+    state: &AppState,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let context = cloud_context(state)?;
+    Some(
+        match context.close_room(account::stored_session_token()).await {
+            Ok(status) => {
+                live_chat::stop_live_chat(state).await;
+                forget_cloud_show_services_if_confirmed(state, &status);
+                Ok(status)
+            }
+            Err(error) => Err(("cloud-room-close-failed", format!("{error:#}"))),
+        },
+    )
+}
+
+/// `cloud.guest.act`'s work (shared with an agent's `handle_guest`): a
+/// removed or banned guest's grant goes before the web takes them out
+/// (plan 260 S1.8), and comes back only after an explicit refusal.
+pub(crate) async fn cloud_guest_act(
+    state: &AppState,
+    params: cloud_talk::GuestActParams,
+) -> Option<Result<cloud_show::CloudStatus, (&'static str, String)>> {
+    let context = cloud_context(state)?;
+    let removes = matches!(
+        params.action,
+        cloud_talk::GuestAction::Remove | cloud_talk::GuestAction::Ban
+    );
+    let guest_id = params.guest_id.clone();
+    // The deny's permissions update goes out first.
+    #[cfg(backend_room)]
+    {
+        if removes {
+            let applied = room_routing::deny(&guest_id);
+            if tokio::time::timeout(Duration::from_secs(3), applied)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "The removed guest's subscriptions were not confirmed revoked in 3 s; removing anyway (the deny stays)."
+                );
+            }
+        }
+    }
+    Some(
+        match context
+            .act_on_guest(account::stored_session_token(), params)
+            .await
+        {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                // Only an explicit refusal lifts the deny: after a timeout
+                // or a server error the removal may have happened.
+                #[cfg(backend_room)]
+                {
+                    if removes && cloud_talk::guest_action_refused(&error) {
+                        room_routing::undeny(&guest_id);
+                    }
+                }
+                let _ = (removes, &guest_id);
+                Err(("cloud-guest-action-failed", format!("{error:#}")))
+            }
+        },
+    )
+}
+
 fn cloud_unavailable(id: String) -> ServerResponse {
     ServerResponse::error(
         id,
@@ -20890,7 +21027,7 @@ async fn ffmpeg_status_within(
             path: ffmpeg_path.to_string(),
             available: false,
             version: None,
-            message: Some("Timed out while checking FFmpeg.".to_string()),
+            message: Some(protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string()),
         },
     }
 }
@@ -20908,6 +21045,8 @@ mod tests {
         let (command, pid_file) = hung_child::command("version");
         let status = ffmpeg_status_within("ffmpeg", command, Duration::from_millis(400)).await;
         assert!(!status.available);
+        // B11: a timeout is not a final "missing"; the apps ask again.
+        assert!(status.timed_out());
         let pid = hung_child::pid(&pid_file);
         assert!(
             hung_child::gone_within(pid, Duration::from_secs(3)).await,
@@ -28134,6 +28273,7 @@ mod tests {
             included: None,
             renderer: false,
             agent_intents: false,
+            agent_confirms: false,
         }));
         let relay = tokio::spawn(relay_websocket_events(
             relay_state.clone(),
@@ -32332,6 +32472,10 @@ mod agent_role_tests {
     /// on the phone"). Re-pinned for StreamManagerScreenSwap and
     /// StreamManagerFrontOrClose (the Stream Manager Screen key), with their
     /// leak argument in plans/230-stream-manager-screen-key.md (D5).
+    /// Re-pinned for RingLightOn / RingLightOff / RingLightToggle (plan 263
+    /// R7, the Stream Deck's Ring light key), with their leak argument in
+    /// docs/remote-control.md ("Ring light on the Stream Deck and the
+    /// phone").
     #[test]
     fn remote_surface_is_pinned_to_dc1309cb() {
         assert_eq!(
@@ -32360,7 +32504,7 @@ mod agent_role_tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(
-            hash, "d9b675dbe0e1bc284d5ff648f18e36946066ebe13ec50cb6bdb04a684fdfbbd3",
+            hash, "97a78212d5899a150deb795c1b1db7b3a9e8b4d69c4efc63ad0fc9328f285626",
             "RemoteIntent is not byte-identical to its Stream Manager Screen pin"
         );
     }

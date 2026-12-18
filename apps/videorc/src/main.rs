@@ -59,6 +59,7 @@ mod platform;
 /// the About page, the update check and the release notes all read it.
 pub const APP_VERSION: &str = env!("VIDEORC_APP_VERSION");
 mod preview;
+mod ring_light;
 mod screens;
 // Plan 260 S2.5 (L6): the smoke command server and the UI driver, started
 // once the main window is up when a smoke asks for it. Some of the driver's
@@ -141,6 +142,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         platform::windows::set_app_user_model_id(APP_ID);
+        // The toast identity's name and icon, before any toast (the installer
+        // writes them; an older install gets them here).
+        platform::windows::ensure_toast_identity(APP_ID);
         app::update_feed::capture_startup_env();
     }
     // A launch as the update helper (plan 260 S5.2) installs the update the
@@ -493,6 +497,9 @@ fn main() -> Result<()> {
             }
         }
     });
+    // B8: Windows ended the backend for a sign-out. If the person cancels,
+    // the session it ended is reported as Windows' doing, not a surprise.
+    runtime.spawn(studio.clone().follow_session_end(supervisor.state()));
     let mut connection_lines = client.state();
     runtime.spawn(async move {
         loop {
@@ -514,6 +521,8 @@ fn main() -> Result<()> {
     // core from the command line, the Apple Event and a second launch.
     let capture_state = capture::follow(runtime.handle(), capture_events);
     let sleep_guard = sleep::follow(runtime.handle(), capture_state.clone(), logger.clone());
+    // Plan 263 R5: the ring light's auto-on follows the session too.
+    let ring_light_capture = capture_state.clone();
     let permissions = Permissions::install(
         runtime.handle(),
         supervisor.restarter(),
@@ -564,8 +573,14 @@ fn main() -> Result<()> {
             }
         });
     }
-    // The bundled pictures, registered with the backend at every READY.
-    app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
+    // The bundled and imported pictures, registered with the backend at
+    // every READY (plan 264 C1: imports too, for the camera background).
+    app::bundled_backgrounds::install(
+        runtime.handle(),
+        supervisor.state(),
+        logger.clone(),
+        &paths.user_data_dir,
+    );
     // Videorc Camera's extension: activated when the backend's switch is on.
     let camera_controller = camera::Camera::install(
         runtime.handle(),
@@ -656,6 +671,9 @@ fn main() -> Result<()> {
     let smoke_preview = preview_slot.clone();
     let remote_preview = preview_slot.clone();
     let studio_state = studio.watch();
+    // B8: Windows' session end reaches the supervisor's hold.
+    #[cfg(target_os = "windows")]
+    let session_end = supervisor.session_end();
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
@@ -712,9 +730,15 @@ fn main() -> Result<()> {
         app::tab_focus::init(cx);
         // Tab accepts the selected Stream Manager chat completion when open (#2725).
         screens::stream_manager::chat::init_composer_keys(cx);
-        // P1510: macOS's spelling for every text field's right-click menu.
+        // P1510: the platform's spelling for every text field's right-click menu.
         #[cfg(target_os = "macos")]
         videorc_kit::input::text_menu::set_spelling(Rc::new(platform::macos::spelling::MacSpelling), cx);
+        // P1510 on Windows (#3076): the Windows Spell Checking API.
+        #[cfg(target_os = "windows")]
+        videorc_kit::input::text_menu::set_spelling(
+            Rc::new(platform::windows::spelling::WindowsSpelling::new()),
+            cx,
+        );
         // Classic scroll bars take a gutter, as the native ones do in
         // Electron; overlay ones (the default) don't.
         #[cfg(target_os = "macos")]
@@ -740,6 +764,25 @@ fn main() -> Result<()> {
             }),
             cx,
         );
+        // Windows: Cancel on its sign-out screen takes back the quit question
+        // the sign-out raised, only while it is still that question (gap M8).
+        #[cfg(target_os = "windows")]
+        {
+            ExitGuard::set_session_end(session_end.clone(), cx);
+            let withdraw_studio = studio.clone();
+            ExitGuard::set_withdrawer(
+                Rc::new(move |kind, _| {
+                    let origin = match kind {
+                        AppExitKind::Quit => StopOrigin::Quit,
+                        AppExitKind::Close => StopOrigin::CloseWindow,
+                    };
+                    if withdraw_studio.cancel_stop_from(origin) {
+                        eprintln!("[videorc-app] the sign-out was cancelled: question withdrawn");
+                    }
+                }),
+                cx,
+            );
+        }
         menus::install(cx);
         app::updater::install(cx, updater.clone(), studio.clone());
         cx.set_global(screens::settings::connect_agent::AgentBridge(
@@ -788,6 +831,12 @@ fn main() -> Result<()> {
             });
         }
 
+        // Ring light (plan 263): off until the streamer turns it on, and only
+        // while the main window is open (`ExitGuard::close_main`, quit).
+        let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
+        ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
+        ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
+
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
             cx,
@@ -810,6 +859,8 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // The ring light's panel goes at once, before anything slower.
+            ring_light::quit(cx);
             // The preview releases its lease and destroys its surface while
             // the backend still answers.
             app::remote_keys::stop_taken_preview(&quit_preview, |preview| {
@@ -1516,6 +1567,9 @@ fn main() -> Result<()> {
             ExitGuard::watch_main_window(window, cx);
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
+                    // A hidden main window brought back by any route (the
+                    // Dock, a page key, a link): the ring light may turn on.
+                    ring_light::main_window_shown(cx);
                     focus_permissions.recheck();
                     settings.update(cx, |settings, cx| settings.refresh(cx));
                 } else {

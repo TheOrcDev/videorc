@@ -298,11 +298,14 @@ fn with_crop(mut value: Value, cropped: Option<Value>) -> Value {
     value
 }
 
-/// Plan 223 A7: the mean luma of the store's latest frame over a 64×36
-/// grid (watchdog::luma). On macOS the retained IOSurface-backed BGRA
-/// target is read under CoreVideo's read-only lock, as the oracle above
-/// does; elsewhere the planar Y of the CPU frame. None without a frame.
-pub(crate) fn program_mean_luma(store: &CompositorFrameStore) -> Option<u8> {
+/// Plan 223 A7: a reading of the store's latest frame (its mean luma and
+/// how much of it is lit, watchdog::luma). On macOS the retained
+/// IOSurface-backed BGRA target is read under CoreVideo's read-only lock,
+/// as the oracle above does; elsewhere the planar Y of the CPU frame, which
+/// the compositor writes in video range. None without a frame.
+pub(crate) fn program_picture_reading(
+    store: &CompositorFrameStore,
+) -> Option<crate::watchdog::luma::PictureReading> {
     let frame = store.lock().unwrap_or_else(|p| p.into_inner()).latest()?;
     let width = frame.width;
     let height = frame.height;
@@ -322,7 +325,7 @@ pub(crate) fn program_mean_luma(store: &CompositorFrameStore) -> Option<u8> {
             let luma = if base.is_null() {
                 None
             } else {
-                crate::watchdog::luma::mean_luma_rgba(
+                crate::watchdog::luma::read_rgba(
                     std::slice::from_raw_parts(base.cast::<u8>(), stride * height as usize),
                     width,
                     height,
@@ -337,7 +340,7 @@ pub(crate) fn program_mean_luma(store: &CompositorFrameStore) -> Option<u8> {
     if frame.bytes.is_empty() {
         return None;
     }
-    crate::watchdog::luma::mean_luma_y_plane(&frame.bytes, width, height, width as usize)
+    crate::watchdog::luma::read_y_plane(&frame.bytes, width, height, width as usize, true)
 }
 
 #[cfg(test)]

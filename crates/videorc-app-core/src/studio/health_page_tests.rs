@@ -527,16 +527,25 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         linux_desktop: None,
         now,
     });
-    assert_eq!(view.checks.len(), 13);
-    // #2786: the log judges the very checks the page shows.
+    assert_eq!(view.checks.len(), 14);
+    // #2786: the log judges the very checks the page shows, all but the
+    // recorder, which moves with the backend's health, not the stats.
+    let stats_checks: Vec<HealthCheck> = view
+        .checks
+        .iter()
+        .filter(|check| check.id != RECORDER_CHECK_ID)
+        .cloned()
+        .collect();
     assert_eq!(
         page_checks(&telemetry, f(&sources), true, "darwin", now),
-        view.checks
+        stats_checks
     );
+    assert_eq!(view.checks[3].label, "Recorder");
+    assert_eq!(view.checks[3].value, "Ready");
     assert_eq!(telemetry.diagnostics_revision(), 1);
     assert_eq!(
         copy::show_all_checks(view.checks.len()),
-        "Show all checks (13)"
+        "Show all checks (14)"
     );
     let attention: Vec<(&str, &str)> = view
         .checks
@@ -1012,7 +1021,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         now,
     };
     let view = health_page(&inputs("linux"));
-    let tail: Vec<(&str, &str)> = view.checks[13..]
+    let tail: Vec<(&str, &str)> = view.checks[14..]
         .iter()
         .map(|check| (check.label, check.value.as_str()))
         .collect();
@@ -1024,7 +1033,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
             ("Screen portal", "Ready")
         ]
     );
-    assert_eq!(view.checks[12].label, "File repair");
+    assert_eq!(view.checks[13].label, "File repair");
     let issues: Vec<&str> = view.linux_issues.iter().map(|issue| issue.id).collect();
     assert_eq!(issues, ["device-groups"]);
     let preview = view
@@ -1046,7 +1055,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
     );
 
     let mac = health_page(&inputs("darwin"));
-    assert_eq!(mac.checks.len(), 13);
+    assert_eq!(mac.checks.len(), 14);
     assert!(mac.linux_issues.is_empty());
     let preview = mac
         .groups
@@ -1331,4 +1340,146 @@ fn judging_the_checks_for_the_log_costs_microseconds() {
     }
     let per_call = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
     eprintln!("page_checks + observe: {per_call:.2} µs per stats ({lines} lines built)");
+}
+
+/// B11: "brew install ffmpeg" only on a macOS development build.
+#[test]
+fn the_brew_hint_is_for_macos_development_builds_only() {
+    assert_eq!(ffmpeg_missing_copy(true, true), copy::FFMPEG_MISSING_DEV);
+    assert_eq!(
+        ffmpeg_missing_copy(true, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, true),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+}
+
+/// B11: a timed-out probe still being asked again reads as checking.
+#[test]
+fn a_timed_out_ffmpeg_probe_reads_as_checking() {
+    let mut summary = summary(false);
+    let mut health = summary.backend.clone().unwrap();
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    summary.set_backend(health);
+    assert_eq!(format_ffmpeg_status(&summary), "Checking…");
+    assert!(!summary.ffmpeg_missing());
+    assert_eq!(format_ffmpeg_status(&self::summary(false)), "Missing");
+}
+
+/// The Win11 VM check of a12fc28: the summary read "Everything looks
+/// healthy" above "Videorc's recorder isn't available", and while the
+/// probe was still checking. The recorder is a chip, and the verdict
+/// follows it: Missing needs attention, Checking is never healthy.
+#[test]
+fn the_verdict_follows_the_recorder() {
+    let now = Instant::now();
+    let mut telemetry = HealthTelemetry::default();
+    telemetry.apply(
+        DIAGNOSTICS_STATS_EVENT,
+        json!({"bottleneck": "none", "droppedFrames": 0, "skippedFrames": 0,
+            "duplicateCaptureSources": [], "backendRssBytes": 104_857_600}),
+        now,
+    );
+    let log = RecordingLog::default();
+    let sources = json!({});
+    let page = |summary: &HealthSummary| {
+        health_page(&PageInputs {
+            telemetry: &telemetry,
+            summary,
+            capture_sources: f(&sources),
+            native_preview_surface_enabled: false,
+            platform: "win32",
+            development: false,
+            pipeline: None,
+            device_warnings: &[],
+            recording_log: &log,
+            app_log: &[],
+            crash: None,
+            record_latency: &Default::default(),
+            camera: Default::default(),
+            linux_keyring: None,
+            linux_desktop: None,
+            now,
+        })
+    };
+    let recorder = |view: &HealthPageView| {
+        let chip = view
+            .checks
+            .iter()
+            .find(|check| check.id == RECORDER_CHECK_ID)
+            .expect("a recorder chip");
+        (chip.label, chip.value.clone(), chip.tone)
+    };
+
+    let ready = page(&summary(true));
+    assert_eq!(
+        recorder(&ready),
+        ("Recorder", "Ready".to_string(), Tone::Good)
+    );
+    assert_eq!(
+        ready.verdict,
+        HealthVerdict {
+            variant: VerdictVariant::Success,
+            title: "Everything looks healthy".to_string(),
+            description: None,
+        }
+    );
+
+    let missing = page(&summary(false));
+    assert_eq!(
+        recorder(&missing),
+        ("Recorder", "Missing".to_string(), Tone::Error)
+    );
+    assert_eq!(missing.verdict.variant, VerdictVariant::Destructive);
+    assert_eq!(missing.verdict.title, "1 thing needs attention: Recorder");
+    assert_eq!(missing.ffmpeg_missing, Some(copy::FFMPEG_MISSING_PACKAGED));
+
+    // A timed-out probe still being asked again (B11).
+    let mut timed_out = summary(false);
+    let mut health = timed_out.backend.clone().unwrap();
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    timed_out.set_backend(health);
+    // And before the backend answered at all.
+    for summary in [timed_out, HealthSummary::default()] {
+        let checking = page(&summary);
+        assert_eq!(
+            recorder(&checking),
+            ("Recorder", "Checking…".to_string(), Tone::Neutral)
+        );
+        assert_eq!(
+            checking.verdict,
+            HealthVerdict {
+                variant: VerdictVariant::Pending,
+                title: copy::CHECKING_RECORDER.to_string(),
+                description: None,
+            }
+        );
+        assert_eq!(checking.ffmpeg_missing, None);
+    }
+}
+
+/// A check that needs a look still leads while the recorder is checked.
+#[test]
+fn a_check_needing_a_look_outranks_a_recorder_being_checked() {
+    let verdict = health_verdict(
+        &[
+            check(RECORDER_CHECK_ID, "Recorder", Tone::Neutral),
+            check("encoder", "Encoder", Tone::Warn),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verdict.variant, VerdictVariant::Warning);
+    assert_eq!(verdict.title, "1 thing needs attention: Encoder");
+    // Another neutral check is not a pending recorder.
+    assert_eq!(
+        health_verdict(&[check("memory", "Memory", Tone::Neutral)], &[], None).variant,
+        VerdictVariant::Success
+    );
 }

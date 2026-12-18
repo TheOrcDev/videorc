@@ -1,12 +1,14 @@
 //! Background-slot gallery tiles, Adjust-style popover, and "Replace which
 //! background?" dialog (issue #2681; parity P588, P1293, P1294).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{
     Anchor, AnyElement, Context, Entity, ImageSource, KeyDownEvent, ObjectFit, SharedString,
     Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use serde_json::Value;
 use videorc_app_core::assets::{
     self, BACKGROUND_STYLE_FIELDS, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry,
     BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
@@ -15,6 +17,11 @@ use videorc_app_core::assets::{
     default_background_style, live_background_looks, live_background_shown_look,
     live_background_style_fields, normalize_live_settings, resolve_asset_disk_path, slot_asset,
     slot_display_status, slot_name,
+};
+use videorc_app_core::studio::camera_background_view::{
+    CAMERA_PICTURE_TURNS_OFF, ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE,
+    USE_AS_CAMERA_BACKGROUND, choice_id, picture_file, picture_leaving_with_slot,
+    use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -42,6 +49,45 @@ pub(super) struct PendingBackgroundReplace {
     pub chosen_slot_id: String,
 }
 
+/// Plan 264 C1: what Images' camera door ("Use as camera background" in a
+/// picture tile's ⋯, and the "On camera" badge) knows about the selected
+/// camera: whether there is one, its Background, whether a talk-show room
+/// is open and the platform (the stage runs on macOS first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct CameraDoor {
+    pub camera_selected: bool,
+    pub background: Value,
+    pub room_open: bool,
+    pub platform: &'static str,
+    /// Plan 264 C2: the pictures any camera shows (not only the selected
+    /// one), so Remove and Replace can warn before turning them off.
+    pub pictures_in_use: BTreeSet<String>,
+}
+
+impl CameraDoor {
+    /// Plan 264 C2: some camera shows this picture as its Background.
+    pub fn in_use(&self, asset_id: &str) -> bool {
+        self.pictures_in_use.contains(asset_id)
+    }
+
+    /// The selected camera's Background is this picture.
+    pub fn on_camera(&self, asset_id: &str) -> bool {
+        self.camera_selected
+            && choice_id(&self.background) == Some(ChoiceId::Image(asset_id.to_string()))
+    }
+
+    /// Why "Use as camera background" waits for this picture, or none.
+    pub fn reason(&self, asset_id: &str) -> Option<&'static str> {
+        use_as_camera_background_reason(
+            &self.background,
+            asset_id,
+            self.camera_selected,
+            self.room_open,
+            Some(self.platform),
+        )
+    }
+}
+
 /// Which background the Adjust-style popover is currently editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StyleTarget {
@@ -65,7 +111,13 @@ pub(super) fn radio_step(index: usize, count: usize, key: &str) -> Option<usize>
 
 /// Exact Electron copy for the P1293 remove confirmation dialog
 /// (`tabs/assets-tab.tsx:310-323`).
-pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (String, &'static str) {
+/// Plan 264 C2: `builtin` (a curated picture, asked only when a camera
+/// shows it) says nothing is deleted from the computer.
+pub(super) fn remove_background_confirm_copy(
+    applied: bool,
+    builtin: bool,
+    name: &str,
+) -> (String, &'static str) {
     if applied {
         (
             assets::REMOVE_APPLIED_TITLE.to_string(),
@@ -79,7 +131,11 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
         };
         (
             format!("{}{label}?", assets::REMOVE_TITLE_PREFIX),
-            assets::REMOVE_SLOT_DESCRIPTION,
+            if builtin {
+                assets::REMOVE_BUILTIN_SLOT_DESCRIPTION
+            } else {
+                assets::REMOVE_SLOT_DESCRIPTION
+            },
         )
     }
 }
@@ -88,6 +144,16 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
 /// (`background-replace-dialog.tsx:108-111`).
 pub(super) fn replace_dialog_description(asset_name: &str) -> String {
     format!("All ten slots are in use, so \"{asset_name}\" takes the place of the one you pick.")
+}
+
+/// Plan 264 C2: `description`, with the camera line after it when a camera
+/// shows the picture that goes.
+pub(super) fn replace_with_camera_line(description: String, camera: bool) -> String {
+    if camera {
+        format!("{description} {CAMERA_PICTURE_TURNS_OFF}")
+    } else {
+        description
+    }
 }
 
 /// Exact Electron confirm button label (`background-replace-dialog.tsx:163`).
@@ -560,6 +626,7 @@ pub(super) fn background_slot_tile(
     t: &Theme,
     panel: Entity<ImagesPanel>,
     sliders: Option<&BackgroundStyleSliders>,
+    camera: &CameraDoor,
 ) -> AnyElement {
     let asset = slot_asset(slot, registry);
     let status = slot_display_status(slot, registry);
@@ -709,6 +776,34 @@ pub(super) fn background_slot_tile(
             .then(|| disk_path.filter(|path| path.is_file()))
             .flatten();
 
+        // Plan 264 C1: the picture behind the person on the camera only;
+        // the scene's background (and so the screen) stays as it is.
+        // The slot's status is not enough: a reloaded registry reads every
+        // filled slot as ready, so the copy itself must be on disk.
+        let camera_reason = if matches!(
+            status,
+            BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
+        ) && picture_file(asset, bundled_dir, imported_dir).is_some()
+        {
+            camera.reason(&asset_id)
+        } else {
+            Some(PICTURE_UNAVAILABLE)
+        };
+        let mut camera_item = KebabMenuItem::new("use-on-camera", USE_AS_CAMERA_BACKGROUND, {
+            let panel = panel.clone();
+            let asset_id = asset_id.clone();
+            move |_, cx| {
+                let asset_id = asset_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.use_as_camera_background(asset_id, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::VideoCamera, 14., color))
+        .disabled(offline || camera_reason.is_some());
+        if let Some(reason) = camera_reason {
+            camera_item = camera_item.disabled_reason(reason);
+        }
         let rename_item = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
             let panel = panel.clone();
             let asset_id = asset_id.clone();
@@ -729,7 +824,7 @@ pub(super) fn background_slot_tile(
             move |window, cx| {
                 let slot_id = slot_id.clone();
                 panel.update(cx, |panel, cx| {
-                    panel.import_background(Some(slot_id), window, cx);
+                    panel.request_replace_background_image(slot_id, window, cx);
                 });
             }
         })
@@ -777,6 +872,7 @@ pub(super) fn background_slot_tile(
             KebabMenu::new(
                 SharedString::from(format!("bg-actions-{slot_id}")),
                 vec![
+                    camera_item,
                     rename_item,
                     replace_item,
                     reveal_item,
@@ -805,9 +901,17 @@ pub(super) fn background_slot_tile(
         .rounded(px(radius::ROW))
         .child(card);
 
-    if active || pending {
-        wrapper = wrapper.child(
-            div().absolute().top(px(6.)).left(px(6.)).child(
+    let on_camera = asset.is_some_and(|asset| camera.on_camera(&asset.id));
+    if active || pending || on_camera {
+        let mut badges = div()
+            .absolute()
+            .top(px(6.))
+            .left(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        if active || pending {
+            badges = badges.child(
                 Badge::new(if pending {
                     "Applying…"
                 } else {
@@ -818,8 +922,12 @@ pub(super) fn background_slot_tile(
                 } else {
                     BadgeVariant::Default
                 }),
-            ),
-        );
+            );
+        }
+        if on_camera {
+            badges = badges.child(Badge::new(ON_CAMERA_BADGE).variant(BadgeVariant::Outline));
+        }
+        wrapper = wrapper.child(badges);
     }
 
     if asset.is_none() {
@@ -883,8 +991,15 @@ pub(super) fn replace_background_dialog(
     let pending = panel.pending_replace.as_ref();
     let chosen_slot = pending.and_then(|pending| panel.registry.slot(&pending.chosen_slot_id));
     let chosen_name = chosen_slot.map(|slot| slot_name(slot, &panel.registry));
+    // Plan 264 C2: the slot picked holds a picture a camera shows, and no
+    // other slot holds it, so it leaves the library.
+    let camera_line = pending
+        .and_then(|pending| picture_leaving_with_slot(&panel.registry, &pending.chosen_slot_id))
+        .is_some_and(|asset_id| panel.camera_door.in_use(asset_id));
     let description = pending
-        .map(|pending| replace_dialog_description(&pending.asset.name))
+        .map(|pending| {
+            replace_with_camera_line(replace_dialog_description(&pending.asset.name), camera_line)
+        })
         .unwrap_or_default();
 
     let fade = linear_gradient(
@@ -1084,19 +1199,40 @@ mod tests {
 
     #[test]
     fn confirm_and_replace_dialog_copy_matches_electron_parity_lines() {
-        let (applied_title, applied_desc) = remove_background_confirm_copy(true, "Code Demo");
+        let (applied_title, applied_desc) =
+            remove_background_confirm_copy(true, false, "Code Demo");
         assert_eq!(applied_title, "Remove applied background?");
         assert_eq!(applied_desc, assets::REMOVE_APPLIED_DESCRIPTION);
 
-        let (imported_title, imported_desc) = remove_background_confirm_copy(false, "Brick Wall");
+        let (imported_title, imported_desc) =
+            remove_background_confirm_copy(false, false, "Brick Wall");
         assert_eq!(imported_title, "Remove Brick Wall?");
         assert_eq!(imported_desc, assets::REMOVE_SLOT_DESCRIPTION);
+        // Plan 264 C2: a built-in a camera shows: nothing is deleted.
+        let (builtin_title, builtin_desc) = remove_background_confirm_copy(false, true, "Focus");
+        assert_eq!(builtin_title, "Remove Focus?");
+        assert_eq!(builtin_desc, assets::REMOVE_BUILTIN_SLOT_DESCRIPTION);
+        assert!(!builtin_desc.contains("deleted"));
+        // Applied wins, whatever the kind.
+        assert_eq!(
+            remove_background_confirm_copy(true, true, "Focus").1,
+            assets::REMOVE_APPLIED_DESCRIPTION
+        );
 
         assert_eq!(
             replace_dialog_description("Studio Wall"),
             "All ten slots are in use, so \"Studio Wall\" takes the place of the one you pick."
         );
         assert_eq!(replace_confirm_label(Some("Focus")), "Replace Focus");
+        // Plan 264 C2: the camera line rides after the description.
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), true),
+            format!("Pick one. {CAMERA_PICTURE_TURNS_OFF}")
+        );
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), false),
+            "Pick one."
+        );
         assert_eq!(replace_confirm_label(None), "Replace background");
     }
 }

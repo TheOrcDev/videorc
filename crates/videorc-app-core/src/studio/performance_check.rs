@@ -11,6 +11,11 @@
 //!   its scene, then `performance.check.run` goes out with the ceiling. The
 //!   hold ends when the check completes or the request fails.
 //! - **The line** under the preset select: [`performance_line`].
+//! - **Following the measurement** (issue #3115, `commitPerformanceCheck`):
+//!   an install that never picked an output and is still on a shipped
+//!   default moves to [`auto_apply_preset`]; anyone who chose one gets
+//!   [`too_heavy_notice`] once per finished check, and the suggestion in
+//!   Recording → Output.
 
 use std::time::{Duration, Instant};
 
@@ -21,9 +26,12 @@ use videorc_protocol::{
     PerformanceCheckState, RecordingState, VideoPreset, VideoSettings,
 };
 
+use super::capture_config;
+use super::families;
 use super::inspector::format_video_quality;
 use super::session::session_is_replay_only;
-use super::{Studio, StudioBackend};
+use super::{Inner, Studio, StudioBackend, keys};
+use crate::client::RpcError;
 
 pub const GET_METHOD: &str = "performance.check.get";
 pub const RUN_METHOD: &str = "performance.check.run";
@@ -33,6 +41,22 @@ pub const COMPLETED_EVENT: &str = "performance.check.completed";
 /// How long the ring's stop may take before the check runs anyway.
 const RING_STOP_WAIT: Duration = Duration::from_secs(5);
 const MAX_CEILING_PIXELS: u64 = 3840 * 2160;
+/// `AUTO_APPLY_CEILING`: the pre-check default. An automatic apply never
+/// goes above it: a machine that can hold 4K is told so, not silently moved
+/// to 30 Mbps files.
+const AUTO_APPLY_CEILING: &str = "tutorial-1440p30";
+/// `LADDER_PRESETS`: top-down, as the backend's ladder (`full_ladder`).
+const LADDER_PRESETS: [&str; 6] = [
+    "record-4k30",
+    "tutorial-1440p30",
+    "stream-safe-1080p60",
+    "tutorial-1080p30",
+    "tutorial-720p30",
+    "tutorial-540p30",
+];
+/// `isShippedDefaultOutput`'s two defaults: 1440p30 before the check
+/// existed, 1080p30 since.
+const SHIPPED_DEFAULT_OUTPUTS: [&str; 2] = ["tutorial-1440p30", "tutorial-1080p30"];
 
 /// What the Output page reads.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -203,6 +227,133 @@ pub fn first_run_starts(
     state: Option<&PerformanceCheckState>,
 ) -> bool {
     first_run && !session_active && should_run(state)
+}
+
+/// `videoPresets[name]`, typed.
+fn preset_video(name: &str) -> Option<VideoSettings> {
+    serde_json::from_value(capture_config::video_preset(name)?).ok()
+}
+
+/// `autoApplyPreset`: the preset an untouched install is moved to, or `None`
+/// to leave it. Below the floor that is the recommendation (the floor, even
+/// unverified); otherwise the best verified 30 fps ladder rung at or under
+/// [`AUTO_APPLY_CEILING`].
+pub fn auto_apply_preset(result: &PerformanceCheckResult) -> Option<VideoPreset> {
+    if is_untrusted(result) {
+        return None;
+    }
+    if result.below_floor {
+        return Some(result.recommended.preset.clone());
+    }
+    let ceiling = preset_video(AUTO_APPLY_CEILING)?;
+    LADDER_PRESETS
+        .iter()
+        .filter_map(|name| preset_video(name))
+        .find(|video| {
+            video.fps <= 30
+                && dominates(&ceiling, video)
+                && output_verdict(video, Some(result)) == OutputVerdict::Verified
+        })
+        .map(|video| video.preset)
+}
+
+/// `isShippedDefaultOutput`: only an output nobody picked may be moved.
+/// Installs older than the "chosen by user" flag are judged by value: still
+/// on a shipped default means never chosen.
+pub fn is_shipped_default_output(video: &VideoSettings) -> bool {
+    SHIPPED_DEFAULT_OUTPUTS
+        .iter()
+        .filter_map(|name| preset_video(name))
+        .any(|shipped| {
+            pixels(video.width, video.height) == pixels(shipped.width, shipped.height)
+                && video.fps == shipped.fps
+                && video.bitrate_kbps == shipped.bitrate_kbps
+        })
+}
+
+/// The output a capture config moves to when the check says `preset`
+/// (`commitPerformanceCheck`'s `setCaptureConfig`): `videoPresets[preset]`
+/// in the layout's orientation. `None` when the config's output is not a
+/// shipped default, or already has that size and rate.
+pub fn followed_output(config: &Value, preset: &VideoPreset) -> Option<Value> {
+    let current: VideoSettings = serde_json::from_value(config.get("video")?.clone()).ok()?;
+    if !is_shipped_default_output(&current) {
+        return None;
+    }
+    let name = serde_json::to_value(preset).ok()?;
+    let vertical = config
+        .pointer("/layout/layoutPreset")
+        .and_then(Value::as_str)
+        .is_some_and(capture_config::layout_preset_is_vertical);
+    let next = capture_config::coerce_video_to_orientation(
+        &capture_config::video_preset(name.as_str()?)?,
+        vertical,
+    );
+    let unchanged = next["width"].as_u64() == Some(u64::from(current.width))
+        && next["height"].as_u64() == Some(u64::from(current.height))
+        && next["fps"].as_u64() == Some(u64::from(current.fps));
+    (!unchanged).then_some(next)
+}
+
+/// `performanceCheckTooHeavyToast`'s words: a finished check found the
+/// chosen output heavier than what held, and the lighter preset is one press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooHeavyNotice {
+    pub title: String,
+    pub description: String,
+    pub action_label: String,
+    pub preset: VideoPreset,
+}
+
+/// `performanceCheckTooHeavyToast`: `None` below the floor (the floor is
+/// recommended even when it failed; never claim it held), for a shipped
+/// default (the check moves those itself) and for anything not too heavy.
+pub fn too_heavy_notice(
+    chosen: &VideoSettings,
+    result: &PerformanceCheckResult,
+) -> Option<TooHeavyNotice> {
+    if result.below_floor
+        || is_shipped_default_output(chosen)
+        || output_verdict(chosen, Some(result)) != OutputVerdict::TooHeavy
+    {
+        return None;
+    }
+    let recommended = label(&result.recommended);
+    Some(TooHeavyNotice {
+        title: format!("{} is too heavy for this computer", label(chosen)),
+        description: format!("Recordings will stutter. {recommended} held steady."),
+        action_label: format!("Use {recommended}"),
+        preset: result.recommended.preset.clone(),
+    })
+}
+
+/// What a too-heavy notice was said about: the output the check found too
+/// heavy, the check that found it, and the lighter preset it offers. The
+/// notice's "Use …" carries this (review of #3118). The preset alone does
+/// not say which notice a press answers: on one weak verdict 4K30 and 4K60
+/// are both too heavy and both offer 720p30.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooHeavyOffer {
+    /// The output the notice named.
+    pub chosen: VideoSettings,
+    /// The check it was read from (`checkedAt`).
+    pub checked_at: String,
+    /// The lighter output it offers.
+    pub preset: VideoPreset,
+}
+
+/// [`too_heavy_notice`] with the identity its press carries.
+fn too_heavy_offer(
+    chosen: &VideoSettings,
+    result: &PerformanceCheckResult,
+) -> Option<(TooHeavyNotice, TooHeavyOffer)> {
+    let notice = too_heavy_notice(chosen, result)?;
+    let offer = TooHeavyOffer {
+        chosen: chosen.clone(),
+        checked_at: result.checked_at.clone(),
+        preset: notice.preset.clone(),
+    };
+    Some((notice, offer))
 }
 
 /// `performanceCheckCeiling`: the largest output worth testing, the
@@ -406,10 +557,63 @@ impl<B: StudioBackend> Studio<B> {
             inner.performance.state = Some(state);
         }
         self.publish();
+        self.follow_performance_check().await;
+    }
+
+    /// `commitPerformanceCheck`'s second half: an install that never picked
+    /// an output and still sits on a shipped default follows the
+    /// measurement; anyone who chose one only ever gets the suggestion.
+    /// Before the UI settings are in, the output counts as chosen
+    /// ([`families::output_chosen_by_user`]), so nothing moves.
+    pub(super) async fn follow_performance_check(&self) {
+        let staged = {
+            let mut guard = self.lock();
+            match self.stage_performance_follow(&mut guard) {
+                Some(staged) => staged,
+                None => return,
+            }
+        };
+        let applied = match staged {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = applied {
+            self.config.logger.warn(format!(
+                "[performance-check] couldn't follow the check's output: {}",
+                error.message
+            ));
+        }
+    }
+
+    /// [`Self::follow_performance_check`]'s half under the lock: it reads
+    /// the user-chosen flag and stages the followed output in one hold, so a
+    /// pick made in between (`choose_output_video`, which marks the flag and
+    /// then sets the same shipped default's value) is never written over
+    /// (review of #3118). `None` when there is nothing to follow; else the
+    /// staging's result, the write waiting in the journal.
+    fn stage_performance_follow(&self, inner: &mut Inner) -> Option<Result<(), RpcError>> {
+        let state = inner.performance.state.as_ref()?;
+        if state.running || state.stale || families::output_chosen_by_user(&inner.settings) {
+            return None;
+        }
+        let preset = state.result.as_ref().and_then(auto_apply_preset)?;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        let video = followed_output(&inner.capture.config, &preset)?;
+        let staged = self.stage_capture_config(inner, move |config| {
+            capture_config::set_path(config, &["video"], Some(video));
+        });
+        if staged.is_ok() {
+            // As `update_capture_config`: a running session hears it.
+            self.stage_live_audio_and_kick(inner);
+        }
+        Some(staged)
     }
 
     /// The check's two events. True when the event was one of them.
-    pub(super) fn handle_performance_event(&self, event: &str, payload: &Value) -> bool {
+    pub(super) async fn handle_performance_event(&self, event: &str, payload: &Value) -> bool {
         match event {
             PROGRESS_EVENT => {
                 let Ok(progress) = serde_json::from_value(payload.clone()) else {
@@ -429,6 +633,9 @@ impl<B: StudioBackend> Studio<B> {
             _ => return false,
         }
         self.publish();
+        if event == COMPLETED_EVENT {
+            self.follow_performance_check().await;
+        }
         true
     }
 
@@ -477,6 +684,127 @@ impl<B: StudioBackend> Studio<B> {
                 Err(error.message)
             }
         }
+    }
+
+    /// The too-heavy notice's "Use …" (`publishOutputTooHeavy`'s `run`):
+    /// chooses the offer's preset only while [`lighter_output_allowed`]
+    /// holds, so the bell keeps the Output screen's lock and never applies a
+    /// suggestion made for another output or by an earlier check. `Ok(true)`:
+    /// the choice is staged (the Studio holds it and the store's write is
+    /// sent, or waits in the journal for the retry). `Ok(false)`: nothing
+    /// changed, and the notice stays.
+    pub async fn use_lighter_output(&self, offer: &TooHeavyOffer) -> Result<bool, RpcError> {
+        let staged = {
+            let mut guard = self.lock();
+            self.stage_lighter_output(&mut guard, offer)
+        };
+        match staged {
+            None => Ok(false),
+            Some(Err(error)) => Err(error),
+            Some(Ok(())) => {
+                self.publish();
+                if let Err(error) = self.flush_settings().await {
+                    self.config.logger.warn(format!(
+                        "[performance-check] the lighter output waits to be stored: {}",
+                        error.message
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// [`Self::use_lighter_output`]'s half under the lock (review of #3118).
+    /// The session, the chosen output and the verdict are read in the same
+    /// hold that stages the write, so none of these can land in between: a
+    /// Record press, a newer check, an output picked elsewhere. The output
+    /// and the check are compared with the ones the notice was said about,
+    /// not only its preset. `None` when the press no longer applies; else
+    /// the staging's result.
+    fn stage_lighter_output(
+        &self,
+        inner: &mut Inner,
+        offer: &TooHeavyOffer,
+    ) -> Option<Result<(), RpcError>> {
+        let capture = inner.settings_view().capture;
+        let session = &inner.session;
+        let session_active = (session.phase().is_active() && !session.status().replay_only)
+            || session.start_pending()
+            || session.stop_pending();
+        if !lighter_output_allowed(
+            session_active,
+            capture.record_enabled,
+            &capture.video,
+            inner.performance.state.as_ref(),
+            offer,
+        ) {
+            return None;
+        }
+        let video = serde_json::to_value(&offer.preset)
+            .ok()
+            .and_then(|name| name.as_str().and_then(capture_config::video_preset))?;
+        Some(self.stage_output_choice(inner, &video))
+    }
+}
+
+/// Whether a too-heavy notice's lighter output may be chosen: no session is
+/// active (`is_session_active`: one owns the transport, or Record, Go Live
+/// or Stop was pressed and not yet answered), Record is on, and the notice
+/// is still the one the Studio would say now. That is: `chosen` is the
+/// output it named, the latest finished check, not stale, is the one it was
+/// read from, and that check still offers the same preset for it. The Output
+/// screen withholds its own "Use …" for a running or stale check and locks
+/// on the same session and Record facts.
+fn lighter_output_allowed(
+    session_active: bool,
+    record_enabled: bool,
+    chosen: &VideoSettings,
+    state: Option<&PerformanceCheckState>,
+    offer: &TooHeavyOffer,
+) -> bool {
+    if session_active || !record_enabled {
+        return false;
+    }
+    state
+        .filter(|state| !state.running && !state.stale)
+        .and_then(|state| state.result.as_ref())
+        .and_then(|result| too_heavy_offer(chosen, result))
+        .is_some_and(|(_, current)| &current == offer)
+}
+
+/// [`lighter_output_allowed`] on a published snapshot: whether the bell
+/// offers the press. The press itself is judged again where it is staged
+/// ([`Studio::use_lighter_output`]).
+pub fn lighter_output_applies(snapshot: &super::StudioSnapshot, offer: &TooHeavyOffer) -> bool {
+    let capture = &snapshot.settings.capture;
+    lighter_output_allowed(
+        snapshot.session.is_session_active(),
+        capture.record_enabled,
+        &capture.video,
+        snapshot.performance.state.as_ref(),
+        offer,
+    )
+}
+
+/// What a `performance.check.completed` does to the bell's too-heavy entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TooHeavyEntry {
+    /// A check still running, or one with no result: the entry stays as it is.
+    Unchanged,
+    /// The check verified the chosen output, names nothing lighter, or is
+    /// stale (measured on other hardware): an earlier suggestion is retired.
+    Retire,
+    /// The notice to say, and what its "Use …" carries.
+    Say(TooHeavyNotice, TooHeavyOffer),
+}
+
+pub fn too_heavy_entry(chosen: &VideoSettings, state: &PerformanceCheckState) -> TooHeavyEntry {
+    let Some(result) = state.result.as_ref().filter(|_| !state.running) else {
+        return TooHeavyEntry::Unchanged;
+    };
+    match too_heavy_offer(chosen, result).filter(|_| !state.stale) {
+        Some((notice, offer)) => TooHeavyEntry::Say(notice, offer),
+        None => TooHeavyEntry::Retire,
     }
 }
 
@@ -813,6 +1141,557 @@ mod tests {
         assert!(
             !first_run_starts(true, true, Some(&fresh)),
             "a running take keeps its studio"
+        );
+    }
+
+    // --- issue #3115: following the measurement (`performance-check.test.ts`) ---
+
+    /// A result over named presets, as the Electron tests build theirs.
+    fn ladder(
+        rungs: &[(&str, &str)],
+        recommended: &str,
+        below_floor: bool,
+    ) -> PerformanceCheckResult {
+        let rungs: Vec<_> = rungs
+            .iter()
+            .map(|(preset, verdict)| {
+                json!({
+                    "video": capture_config::video_preset(preset).expect("preset"),
+                    "verdict": verdict,
+                    "reasons": if *verdict == "failed" { vec!["encoder-below-realtime"] } else { Vec::new() },
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "capabilityKey": "performance-check-v3:test",
+            "checkedAt": "2026-12-14T00:00:00Z",
+            "appVersion": "0.0.0",
+            "durationMs": 6000,
+            "recommended": capture_config::video_preset(recommended).expect("preset"),
+            "belowFloor": below_floor,
+            "rungs": rungs,
+        }))
+        .expect("result")
+    }
+
+    fn named(preset: &str) -> VideoSettings {
+        preset_video(preset).expect("preset")
+    }
+
+    fn preset_name(preset: &VideoPreset) -> String {
+        serde_json::to_value(preset)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The UHD 600 tester: 1440p30 selected on a 1080p display, only 720p holds.
+    fn weak() -> PerformanceCheckResult {
+        ladder(
+            &[
+                ("tutorial-1440p30", "failed"),
+                ("tutorial-1080p30", "failed"),
+                ("tutorial-720p30", "passed"),
+            ],
+            "tutorial-720p30",
+            false,
+        )
+    }
+
+    fn strong() -> PerformanceCheckResult {
+        ladder(&[("record-4k30", "passed")], "record-4k30", false)
+    }
+
+    #[test]
+    fn the_check_lowers_a_weak_machine_and_never_raises_one_above_the_old_default() {
+        let apply =
+            |result: &PerformanceCheckResult| auto_apply_preset(result).map(|p| preset_name(&p));
+        assert_eq!(apply(&weak()).as_deref(), Some("tutorial-720p30"));
+        assert_eq!(apply(&strong()).as_deref(), Some("tutorial-1440p30"));
+        assert_eq!(
+            apply(&ladder(
+                &[("tutorial-1080p30", "passed")],
+                "tutorial-1080p30",
+                false
+            ))
+            .as_deref(),
+            Some("tutorial-1080p30")
+        );
+        // Nothing passed: the unverified floor.
+        let nothing = ladder(&[("tutorial-720p30", "failed")], "tutorial-720p30", true);
+        assert_eq!(apply(&nothing).as_deref(), Some("tutorial-720p30"));
+        // Plan 090 D1's floor, when only it held.
+        let floor_held = ladder(
+            &[
+                ("tutorial-1080p30", "failed"),
+                ("tutorial-720p30", "failed"),
+                ("tutorial-540p30", "passed"),
+            ],
+            "tutorial-540p30",
+            false,
+        );
+        assert_eq!(apply(&floor_held).as_deref(), Some("tutorial-540p30"));
+        // Linux v1's did-not-start poison is never applied.
+        let poison = result(
+            json!([rung(1280, 720, 30, "failed")]),
+            true,
+            "performance-check-v1:linux",
+        );
+        assert_eq!(auto_apply_preset(&poison), None);
+    }
+
+    #[test]
+    fn only_the_two_shipped_defaults_count_as_never_chosen() {
+        assert!(is_shipped_default_output(&named("tutorial-1440p30")));
+        assert!(is_shipped_default_output(&named("tutorial-1080p30")));
+        assert!(!is_shipped_default_output(&named("record-4k30")));
+        assert!(!is_shipped_default_output(&named("stream-youtube-1080p30")));
+        let mut sixty = named("tutorial-1080p30");
+        sixty.fps = 60;
+        assert!(!is_shipped_default_output(&sixty));
+    }
+
+    #[test]
+    fn the_followed_output_keeps_the_layouts_orientation_and_leaves_a_chosen_one() {
+        let config = |video: &str, layout: &str| {
+            json!({
+                "video": capture_config::video_preset(video).expect("preset"),
+                "layout": { "layoutPreset": layout },
+            })
+        };
+        let preset = auto_apply_preset(&weak()).expect("preset");
+        let landscape = followed_output(&config("tutorial-1080p30", "screen-camera"), &preset)
+            .expect("a shipped default follows");
+        assert_eq!(
+            (landscape["width"].as_u64(), landscape["height"].as_u64()),
+            (Some(1280), Some(720))
+        );
+        let vertical_layout = capture_config::DEFAULT_LAST_VERTICAL_PRESET;
+        let portrait = followed_output(&config("tutorial-1080p30", vertical_layout), &preset)
+            .expect("a shipped default follows");
+        assert_eq!(
+            (portrait["width"].as_u64(), portrait["height"].as_u64()),
+            (Some(720), Some(1280))
+        );
+        assert_eq!(portrait["preset"], json!("custom"));
+        // Chosen by value, or already there: nothing moves.
+        assert_eq!(
+            followed_output(&config("record-4k30", "screen-camera"), &preset),
+            None
+        );
+        let at_1080 = auto_apply_preset(&ladder(
+            &[("tutorial-1080p30", "passed")],
+            "tutorial-1080p30",
+            false,
+        ))
+        .expect("preset");
+        assert_eq!(
+            followed_output(&config("tutorial-1080p30", "screen-camera"), &at_1080),
+            None
+        );
+    }
+
+    #[test]
+    fn a_chosen_output_heavier_than_what_held_is_said_once_with_the_lighter_one() {
+        assert_eq!(
+            too_heavy_notice(&named("record-4k30"), &weak()),
+            Some(TooHeavyNotice {
+                title: "4K · 30 fps is too heavy for this computer".into(),
+                description: "Recordings will stutter. 720p · 30 fps held steady.".into(),
+                action_label: "Use 720p · 30 fps".into(),
+                preset: named("tutorial-720p30").preset,
+            })
+        );
+        // Never claims the floor held when nothing passed.
+        let nothing = ladder(&[("tutorial-720p30", "failed")], "tutorial-720p30", true);
+        assert_eq!(too_heavy_notice(&named("tutorial-720p30"), &nothing), None);
+        assert_eq!(too_heavy_notice(&named("record-4k30"), &nothing), None);
+        // A shipped default is moved, not told; a verified one is fine.
+        assert_eq!(too_heavy_notice(&named("tutorial-1080p30"), &weak()), None);
+        assert_eq!(too_heavy_notice(&named("tutorial-720p30"), &weak()), None);
+    }
+
+    // --- the Studio following a finished check ---
+
+    async fn studio_with(
+        entries: serde_json::Value,
+    ) -> Studio<crate::studio::test_support::Silent> {
+        let studio = Studio::new(
+            std::sync::Arc::new(crate::studio::test_support::Silent),
+            crate::studio::StudioConfig::default(),
+        );
+        let snapshot: videorc_protocol::ui_settings::UiSettingsSnapshot =
+            serde_json::from_value(json!({
+                "revision": 1,
+                "localStorageMigrated": true,
+                "entries": entries,
+            }))
+            .expect("snapshot");
+        studio.lock().settings.hydrate(snapshot);
+        studio.publish();
+        studio
+    }
+
+    fn completed(result: &PerformanceCheckResult, running: bool, stale: bool) -> Value {
+        json!({ "running": running, "stale": stale, "result": result })
+    }
+
+    fn output(studio: &Studio<crate::studio::test_support::Silent>) -> (u32, u32, u32) {
+        let video = studio.snapshot().settings.capture.video;
+        (video.width, video.height, video.fps)
+    }
+
+    #[tokio::test]
+    async fn an_untouched_install_follows_a_finished_check() {
+        let studio = studio_with(json!({})).await;
+        assert_eq!(output(&studio), (1920, 1080, 30), "the shipped default");
+        assert!(
+            studio
+                .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+                .await
+        );
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    #[tokio::test]
+    async fn a_running_or_stale_check_moves_nothing() {
+        let studio = studio_with(json!({})).await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), true, false))
+            .await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, true))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+    }
+
+    #[tokio::test]
+    async fn an_output_the_streamer_chose_is_never_moved() {
+        // Chosen by the flag, still on the shipped default's value.
+        let studio = studio_with({
+            let mut entries = serde_json::Map::new();
+            entries.insert(keys::OUTPUT_CHOSEN_BY_USER.into(), json!("1"));
+            Value::Object(entries)
+        })
+        .await;
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // Chosen here: the pick marks it, and the next check only suggests.
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert!(families::output_chosen_by_user(&studio.lock().settings));
+        studio
+            .handle_performance_event(COMPLETED_EVENT, &completed(&weak(), false, false))
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+    }
+
+    /// Review of #3118: the follower used to read the flag under one hold
+    /// and write under a second. A pick of the shipped default's own value
+    /// landing between them (marked chosen, video still 1080p30) was then
+    /// written over with 720p30. The flag is now read where the write is
+    /// staged, so the follower resuming after the pick moves nothing.
+    #[tokio::test]
+    async fn a_pick_between_the_check_and_its_write_is_never_written_over() {
+        let studio = studio_with(json!({})).await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+
+        // The pick lands after the check finished, before its write.
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // The follower resumes: the same hold sees the flag, stages nothing.
+        assert!(
+            studio
+                .stage_performance_follow(&mut studio.lock())
+                .is_none()
+        );
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // Untouched, the same staging moves the output.
+        let studio = studio_with(json!({})).await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        let staged = studio.stage_performance_follow(&mut studio.lock());
+        assert!(matches!(staged, Some(Ok(()))));
+        studio.publish();
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// #3115 review: the bell's "Use …" keeps the Output screen's lock and
+    /// never applies a suggestion a later check superseded.
+    #[tokio::test]
+    async fn the_bells_lighter_output_keeps_the_output_lock_and_its_verdict() {
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k30").unwrap())
+            .await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        let lighter = offer_of(&studio);
+        assert_eq!(lighter.preset, named("tutorial-720p30").preset);
+        let snapshot = studio.snapshot();
+        assert!(lighter_output_applies(&snapshot, &lighter));
+        assert!(!lighter_output_applies(
+            &snapshot,
+            &TooHeavyOffer {
+                preset: named("tutorial-1080p30").preset,
+                ..lighter.clone()
+            }
+        ));
+
+        // The Output screen's lock: a recording runs, or Record is off.
+        let mut recording = snapshot.clone();
+        recording.session.phase = super::super::session::SessionPhase::Recording;
+        assert!(!lighter_output_applies(&recording, &lighter));
+        let mut record_off = snapshot.clone();
+        record_off.settings.capture.record_enabled = false;
+        assert!(!lighter_output_applies(&record_off, &lighter));
+        // A running check has no verdict to act on yet.
+        let mut running = snapshot.clone();
+        running.performance.state.as_mut().unwrap().running = true;
+        assert!(!lighter_output_applies(&running, &lighter));
+
+        // A later check that verified the chosen output supersedes it.
+        let verified: PerformanceCheckState =
+            serde_json::from_value(completed(&strong(), false, false)).expect("state");
+        studio.lock().performance.state = Some(verified);
+        studio.publish();
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // The current verdict still names it: chosen. (This test backend
+        // refuses the store's write, which stays pending; the choice holds.)
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        assert!(matches!(
+            studio.use_lighter_output(&lighter).await,
+            Ok(true)
+        ));
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// What the bell's entry carries now: the offer of the notice the Studio
+    /// would say for the chosen output on the current check.
+    fn offer_of(studio: &Studio<crate::studio::test_support::Silent>) -> TooHeavyOffer {
+        let snapshot = studio.snapshot();
+        let state = snapshot.performance.state.as_ref().expect("a check");
+        match too_heavy_entry(&snapshot.settings.capture.video, state) {
+            TooHeavyEntry::Say(_, offer) => offer,
+            other => panic!("no too-heavy notice: {other:?}"),
+        }
+    }
+
+    /// A 4K pick the weak check found too heavy: the bell offers 720p30.
+    async fn offered_a_lighter_output() -> Studio<crate::studio::test_support::Silent> {
+        let studio = studio_with(json!({})).await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k30").unwrap())
+            .await;
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        studio.publish();
+        studio
+    }
+
+    /// Review of #3118: the bell judged its press on a published snapshot
+    /// and wrote in a task that ran later, so a change in between passed
+    /// the lock. The press is now judged in the hold that stages the write:
+    /// whatever landed between the press and the staging, nothing is
+    /// written and `Ok(false)` leaves the notice up.
+    #[tokio::test]
+    async fn a_change_between_the_bells_press_and_its_write_changes_nothing() {
+        // Every case starts from the same notice, so one offer serves all.
+        let lighter = offer_of(&offered_a_lighter_output().await);
+        assert_eq!(lighter.preset, named("tutorial-720p30").preset);
+
+        // Record begins after the press was accepted. The published
+        // snapshot the press was judged on still shows an idle Studio.
+        let studio = offered_a_lighter_output().await;
+        assert!(lighter_output_applies(&studio.snapshot(), &lighter));
+        {
+            let mut inner = studio.lock();
+            let mut status = inner.session.status().clone();
+            status.state = videorc_protocol::RecordingState::Recording;
+            inner.session.apply_status(status);
+        }
+        assert!(lighter_output_applies(&studio.snapshot(), &lighter));
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &lighter)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        assert!(!lighter_output_applies(&studio.snapshot(), &lighter));
+
+        // Record pressed and not yet answered locks it too.
+        let studio = offered_a_lighter_output().await;
+        assert!(
+            studio
+                .lock()
+                .session
+                .begin_start(super::super::session::SessionStartIntent::RECORD)
+        );
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // Record switched off in between.
+        let studio = offered_a_lighter_output().await;
+        let _ = studio
+            .update_capture_config(|config| {
+                capture_config::set_path(config, &["recordEnabled"], Some(json!(false)));
+            })
+            .await;
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (3840, 2160, 30));
+
+        // Another output picked in between: the verdict no longer names
+        // this preset for it.
+        let studio = offered_a_lighter_output().await;
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("tutorial-1080p30").unwrap())
+            .await;
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        assert_eq!(output(&studio), (1920, 1080, 30));
+
+        // The verdict went stale in between (the hardware changed): the
+        // Output screen withholds its "Use …" then, and so does the bell.
+        let studio = offered_a_lighter_output().await;
+        let stale: PerformanceCheckState =
+            serde_json::from_value(completed(&weak(), false, true)).expect("state");
+        studio.lock().performance.state = Some(stale);
+        assert!(!studio.use_lighter_output(&lighter).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        assert!(!lighter_output_applies(&studio.snapshot(), &lighter));
+
+        // Nothing in between: the same press stages the lighter output.
+        let studio = offered_a_lighter_output().await;
+        assert!(matches!(
+            studio.stage_lighter_output(&mut studio.lock(), &lighter),
+            Some(Ok(()))
+        ));
+        studio.publish();
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// Review of #3118: the preset alone does not say which notice a press
+    /// answers. On the weak verdict 4K30 and 4K60 are both too heavy and
+    /// both offer 720p30, and so does the same ladder measured again. A
+    /// press made on the 4K30 notice must not write over what came after.
+    #[tokio::test]
+    async fn a_press_for_another_output_or_an_earlier_check_changes_nothing() {
+        let p720 = named("tutorial-720p30").preset;
+
+        // 4K60 is picked between the press and its write.
+        let studio = offered_a_lighter_output().await;
+        let pressed = offer_of(&studio);
+        let _ = studio
+            .choose_output_video(capture_config::video_preset("record-4k60-experimental").unwrap())
+            .await;
+        let replacement = offer_of(&studio);
+        assert_eq!(
+            (&replacement.preset, &pressed.preset),
+            (&p720, &p720),
+            "the suggestion is the same for both outputs"
+        );
+        assert_ne!(replacement, pressed);
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &pressed)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&pressed).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 60), "the newer pick is kept");
+        assert!(!lighter_output_applies(&studio.snapshot(), &pressed));
+        // The notice said for 4K60 is the one that applies.
+        assert!(matches!(
+            studio.use_lighter_output(&replacement).await,
+            Ok(true)
+        ));
+        assert_eq!(output(&studio), (1280, 720, 30));
+
+        // A newer check lands between the press and its write: the same
+        // ladder and the same recommendation, measured again.
+        let studio = offered_a_lighter_output().await;
+        let pressed = offer_of(&studio);
+        let mut again = weak();
+        again.checked_at = "2026-12-16T09:00:00Z".to_string();
+        let finished: PerformanceCheckState =
+            serde_json::from_value(completed(&again, false, false)).expect("state");
+        studio.lock().performance.state = Some(finished);
+        assert!(
+            studio
+                .stage_lighter_output(&mut studio.lock(), &pressed)
+                .is_none()
+        );
+        assert!(!studio.use_lighter_output(&pressed).await.unwrap());
+        studio.publish();
+        assert_eq!(output(&studio), (3840, 2160, 30));
+        let replacement = offer_of(&studio);
+        assert_eq!(replacement.preset, p720);
+        assert_eq!(replacement.chosen, pressed.chosen);
+        assert_ne!(replacement, pressed);
+        assert!(matches!(
+            studio.use_lighter_output(&replacement).await,
+            Ok(true)
+        ));
+        assert_eq!(output(&studio), (1280, 720, 30));
+    }
+
+    /// What a finished check does to the bell's entry: a stale or verified
+    /// one retires an earlier suggestion; a running one leaves it alone.
+    #[test]
+    fn a_stale_or_verified_check_retires_the_bells_suggestion() {
+        let state = |result: &PerformanceCheckResult, running, stale| -> PerformanceCheckState {
+            serde_json::from_value(completed(result, running, stale)).expect("state")
+        };
+        let chosen = named("record-4k30");
+        assert!(matches!(
+            too_heavy_entry(&chosen, &state(&weak(), false, false)),
+            TooHeavyEntry::Say(notice, offer)
+                if notice.preset == named("tutorial-720p30").preset
+                    && offer.chosen == chosen
+                    && offer.checked_at == weak().checked_at
+                    && offer.preset == notice.preset
+        ));
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&weak(), false, true)),
+            TooHeavyEntry::Retire
+        );
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&strong(), false, false)),
+            TooHeavyEntry::Retire
+        );
+        assert_eq!(
+            too_heavy_entry(&chosen, &state(&weak(), true, false)),
+            TooHeavyEntry::Unchanged
+        );
+        let unmeasured: PerformanceCheckState =
+            serde_json::from_value(json!({ "running": false, "stale": false })).expect("state");
+        assert_eq!(
+            too_heavy_entry(&chosen, &unmeasured),
+            TooHeavyEntry::Unchanged
         );
     }
 }
