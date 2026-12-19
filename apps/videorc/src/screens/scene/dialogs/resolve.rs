@@ -28,7 +28,8 @@ pub(super) mod copy {
     pub const CAMERA_OFF: &str = "Off";
     pub const CHOOSE_CAMERA: &str = "Choose a camera";
     pub const SCREEN: &str = "Screen / window";
-    pub const SCREEN_NONE: &str = "None";
+    /// "Off", as the Camera's and the Sources page's Screen (U9).
+    pub const SCREEN_OFF: &str = "Off";
     pub const CHOOSE_SCREEN: &str = "Choose a screen or window";
     pub const SCREENS_GROUP: &str = "Screens";
     pub const WINDOWS_GROUP: &str = "Windows";
@@ -332,7 +333,7 @@ impl SceneDialogs {
                     .or_else(|| text_of("screenId"))
                     .unwrap_or_default(),
             ))
-            .option("", copy::SCREEN_NONE)
+            .option("", copy::SCREEN_OFF)
             .on_change(move |value, _, cx| {
                 let _ = screen_page.update(cx, |page, cx| page.pick_screen(value.as_ref(), cx));
             });
