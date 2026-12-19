@@ -308,7 +308,9 @@ pub(crate) struct D3d11RungMeasurement {
     /// desktop gives few, and that is the take's load too.
     pub captured_frames: u64,
     /// Preview frames read back to the CPU over the measured window, as the
-    /// GPUI Preview reads a take's. Logged only.
+    /// GPUI Preview reads a take's. None fails the rung (#3117 review): the
+    /// media thread logs a failed copy or map and drops its staging, and a
+    /// rung that read nothing back did not carry the take's Preview load.
     pub preview_read_back_frames: u64,
 }
 
@@ -325,6 +327,9 @@ pub(crate) fn score_d3d11_rung(measurement: &D3d11RungMeasurement) -> Vec<String
         Some(fps) if fps >= f64::from(measurement.target_fps) * MIN_DELIVERED_FPS_RATIO => {}
         Some(_) => reasons.push("frame-rate-below-target".to_string()),
         None => reasons.push("frame-rate-unmeasured".to_string()),
+    }
+    if measurement.preview_read_back_frames == 0 {
+        reasons.push("preview-read-back-unmeasured".to_string());
     }
     let expected_frames = f64::from(measurement.target_fps) * RUNG_MEASURE.as_secs_f64();
     if measurement.skipped_frames as f64 > expected_frames * MAX_STALLED_FRAME_RATIO {
@@ -2473,6 +2478,12 @@ mod tests {
         };
         fails(|m| m.encoded_fps = Some(27.0), "frame-rate-below-target");
         fails(|m| m.encoded_fps = None, "frame-rate-unmeasured");
+        // #3117 review: healthy encode FPS with no Preview frame read back
+        // (every copy or map failed) did not measure the take's load.
+        fails(
+            |m| m.preview_read_back_frames = 0,
+            "preview-read-back-unmeasured",
+        );
         // 2 % of a 4 s window at 30 fps is 2.4 slots.
         fails(|m| m.skipped_frames = 3, "frames-skipped-or-repeated");
         fails(|m| m.compose_p95_ms = Some(36.0), "gpu-compose-no-headroom");
