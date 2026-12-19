@@ -157,9 +157,11 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_unsupported_scene_feature_falls_back_whole_frame',
     'windows_d3d11_device::tests::windows_d3d11_compositor_source_requires_live_role_bound_ticket',
     'windows_d3d11_nv12_converter::gpu_tests::a_failed_video_processor_blt_hands_the_generation_to_the_shader',
+    'windows_d3d11_nv12_converter::gpu_tests::a_first_blt_whose_drain_fails_hands_the_generation_to_the_shader',
     'windows_d3d11_nv12_converter::gpu_tests::nv12_converter_probe',
     'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_converts_each_frames_own_scene',
     'windows_d3d11_nv12_converter::gpu_tests::the_video_processor_writes_the_shaders_bt709_studio_range_nv12',
+    'windows_d3d11_nv12_converter::tests::only_a_drained_queue_lets_the_first_blt_run',
     'windows_d3d11_nv12_converter::tests::shader_reasons_are_stable_diagnostics_words',
     'windows_d3d11_nv12_converter::tests::the_shader_converts_unless_the_video_processor_is_asked_for'
   ]),

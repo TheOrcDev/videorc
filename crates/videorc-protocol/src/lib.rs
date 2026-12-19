@@ -2859,7 +2859,7 @@ pub struct WindowsD3d11MediaDiagnostics {
     /// Why the shader pass converts: `default` (the video processor is
     /// opt-in, `VIDEORC_WINDOWS_NV12_CONVERTER=video-processor`), or, once
     /// it was on, `video-unavailable`, `conversion-unsupported`,
-    /// `setup-failed` or `blt-failed`.
+    /// `setup-failed`, `first-drain-failed` or `blt-failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nv12_shader_reason: Option<String>,
     #[serde(default)]

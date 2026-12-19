@@ -1064,7 +1064,7 @@ mod runtime {
     use crate::windows_d3d11_nv12_converter::{
         WINDOWS_NV12_CONVERTER_ENV, WindowsD3d11Nv12Converter, WindowsD3d11Nv12ShaderReason,
         WindowsD3d11Nv12VideoProcessor, WindowsD3d11Nv12VideoProcessorError,
-        drain_immediate_context, windows_nv12_converter_preference,
+        drain_immediate_context, first_blt_after_drain, windows_nv12_converter_preference,
     };
     use crate::windows_d3d11_stage_timing::{
         WindowsD3d11ComposeCpuTimings, WindowsD3d11ComposeGpuTimers, WindowsD3d11ComposeGpuTimings,
@@ -1434,6 +1434,9 @@ mod runtime {
         nv12_processors: Vec<WindowsD3d11Nv12VideoProcessor>,
         #[cfg(test)]
         pub(crate) fail_next_nv12_blt: bool,
+        /// Makes the next new processor's first-Blt drain report a timeout.
+        #[cfg(test)]
+        pub(crate) fail_next_nv12_drain: bool,
         pointer_desktop: Option<PointerDesktopCache>,
         pointer_shape: Option<PointerShapeCache>,
         diagnostics: WindowsD3d11CompositorDiagnostics,
@@ -1483,6 +1486,8 @@ mod runtime {
                 nv12_processors: Vec::with_capacity(MAX_ENCODED_OUTPUTS),
                 #[cfg(test)]
                 fail_next_nv12_blt: false,
+                #[cfg(test)]
+                fail_next_nv12_drain: false,
                 pointer_desktop: None,
                 pointer_shape: None,
                 diagnostics,
@@ -2013,22 +2018,26 @@ mod runtime {
             // Blts are ordered. A new processor drains the 3D work once, so
             // no take starts on a black frame
             // (`the_video_processor_converts_each_frames_own_scene`).
+            // A drain that times out or cannot be read leaves that ordering
+            // unproven, so the shader converts this frame and the rest of the
+            // generation rather than risk a Blt of an unfinished scene.
             if created {
-                match drain_immediate_context(
+                let drained = drain_immediate_context(
                     device.raw_device(),
                     device.immediate_context(),
                     NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => tracing::warn!(
-                        "D3D11 NV12 video processor: the GPU did not drain within {} ms \
-                         before the first Blt",
-                        NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN.as_millis()
-                    ),
-                    Err(error) => {
-                        self.convert_nv12_with_shader_from_now(error);
-                        return false;
-                    }
+                );
+                #[cfg(test)]
+                let drained = if std::mem::take(&mut self.fail_next_nv12_drain) {
+                    Ok(false)
+                } else {
+                    drained
+                };
+                if let Err(error) =
+                    first_blt_after_drain(drained, NV12_VIDEO_PROCESSOR_FIRST_BLT_DRAIN)
+                {
+                    self.convert_nv12_with_shader_from_now(error);
+                    return false;
                 }
             }
             match self.nv12_processors[index].convert(source, output) {

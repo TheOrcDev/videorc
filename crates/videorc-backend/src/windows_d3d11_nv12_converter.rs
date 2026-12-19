@@ -16,7 +16,8 @@
 //! a weak iGPU can be compared in the field.
 //!
 //! Once it is on, the shader still runs when the video processor cannot be
-//! set up, and after a Blt fails (for the rest of the compositor's
+//! set up, when a new processor's GPU drain before its first Blt does not
+//! complete, and after a Blt fails (each for the rest of the compositor's
 //! generation). Diagnostics count each converter's frames and say why the
 //! shader ran.
 
@@ -48,6 +49,10 @@ pub(crate) enum WindowsD3d11Nv12ShaderReason {
     ConversionUnsupported,
     /// Creating the enumerator, the processor or a view failed.
     SetupFailed,
+    /// A new processor's GPU drain before its first Blt timed out or could
+    /// not be read, so the Blt could read a scene whose draws had not
+    /// landed; the shader converts for the rest of the generation.
+    FirstDrainFailed,
     /// A Blt failed; the shader converts for the rest of the generation.
     BltFailed,
 }
@@ -59,9 +64,31 @@ impl WindowsD3d11Nv12ShaderReason {
             Self::VideoUnavailable => "video-unavailable",
             Self::ConversionUnsupported => "conversion-unsupported",
             Self::SetupFailed => "setup-failed",
+            Self::FirstDrainFailed => "first-drain-failed",
             Self::BltFailed => "blt-failed",
         }
     }
+}
+
+/// Whether a new processor's first Blt may run, from its drain's answer
+/// (#3113). Intel's first Blt on a device reads its input before the
+/// frame's 3D draws land, so only a drain that saw the GPU finish lets it
+/// run; a timeout or an unreadable query hands the frame, and the rest of
+/// the generation, to the shader.
+pub(crate) fn first_blt_after_drain(
+    drained: Result<bool, WindowsD3d11Nv12VideoProcessorError>,
+    timeout: std::time::Duration,
+) -> Result<(), WindowsD3d11Nv12VideoProcessorError> {
+    if drained? {
+        return Ok(());
+    }
+    Err(WindowsD3d11Nv12VideoProcessorError::new(
+        WindowsD3d11Nv12ShaderReason::FirstDrainFailed,
+        format!(
+            "the GPU did not finish the frame's draws within {} ms before the first Blt",
+            timeout.as_millis()
+        ),
+    ))
 }
 
 /// The converter `VIDEORC_WINDOWS_NV12_CONVERTER` asks for.
@@ -526,6 +553,7 @@ mod tests {
             WindowsD3d11Nv12ShaderReason::VideoUnavailable,
             WindowsD3d11Nv12ShaderReason::ConversionUnsupported,
             WindowsD3d11Nv12ShaderReason::SetupFailed,
+            WindowsD3d11Nv12ShaderReason::FirstDrainFailed,
             WindowsD3d11Nv12ShaderReason::BltFailed,
         ];
         let words: Vec<_> = reasons.iter().map(|reason| reason.as_str()).collect();
@@ -536,8 +564,33 @@ mod tests {
                 "video-unavailable",
                 "conversion-unsupported",
                 "setup-failed",
+                "first-drain-failed",
                 "blt-failed"
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_drained_queue_lets_the_first_blt_run() {
+        let timeout = std::time::Duration::from_millis(250);
+        assert_eq!(first_blt_after_drain(Ok(true), timeout), Ok(()));
+
+        // A timeout, or an event query GetData refused: no Blt this frame.
+        let refused = first_blt_after_drain(Ok(false), timeout).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            WindowsD3d11Nv12ShaderReason::FirstDrainFailed
+        );
+        assert!(refused.detail.contains("250 ms"), "{}", refused.detail);
+
+        // The query could not be made: the setup error stands.
+        let setup = WindowsD3d11Nv12VideoProcessorError::new(
+            WindowsD3d11Nv12ShaderReason::SetupFailed,
+            "CreateQuery(EVENT): E_OUTOFMEMORY",
+        );
+        assert_eq!(
+            first_blt_after_drain(Err(setup.clone()), timeout),
+            Err(setup)
         );
     }
 }
@@ -660,6 +713,20 @@ mod gpu_tests {
             eprintln!("skipping: no D3D11 device available in this environment");
         }
         device
+    }
+
+    /// A shader fallback from setup is accepted only where no adapter was
+    /// named: with `VIDEORC_PROBE_ADAPTER` set, the run is about that
+    /// adapter's video processor, so a fallback fails the test instead of
+    /// passing without a single Blt.
+    fn assert_setup_fallback_allowed(reason: WindowsD3d11Nv12ShaderReason) {
+        if let Ok(vendor) = std::env::var("VIDEORC_PROBE_ADAPTER") {
+            panic!(
+                "the {vendor} adapter was named, so its video processor must convert, but the \
+                 shader did ({})",
+                reason.as_str()
+            );
+        }
     }
 
     fn dimensions((width, height): (u32, u32)) -> WindowsD3d11OutputDimensions {
@@ -974,6 +1041,7 @@ mod gpu_tests {
                     ),
                     "an unasked shader fallback must come from setup: {reason:?}"
                 );
+                assert_setup_fallback_allowed(reason);
                 eprintln!(
                     "this adapter has no usable video processor ({}); the shader converted",
                     reason.as_str()
@@ -1006,8 +1074,13 @@ mod gpu_tests {
     /// each frame into a fresh blank target, so a converter that reads the
     /// scene before the frame's draws land (the previous frame, or an
     /// unwritten surface) fails here; repeating one scene could not show it.
+    /// Each path runs twice: reading every frame back before the next (the
+    /// GPU idle between frames), and queueing all six frames into distinct
+    /// targets before any readback, as a session does, so a Blt ordered
+    /// against the wrong frame's draws cannot hide behind the readback's wait.
     #[test]
     fn the_video_processor_converts_each_frames_own_scene() {
+        const FRAMES: usize = 6;
         let Some((raw_device, raw_context)) = test_device() else {
             return;
         };
@@ -1020,52 +1093,83 @@ mod gpu_tests {
         ];
         let mut failures = Vec::new();
         for shared_preview in [true, false] {
-            let path = if shared_preview {
-                "shared Preview scene"
-            } else {
-                "the output's own scene"
-            };
-            let preview = texture(&raw_device, CANVAS, DXGI_FORMAT_B8G8R8A8_UNORM);
-            let mut compositor = WindowsD3d11Compositor::new(&device, 1).expect("the compositor");
-            compositor.convert_nv12_on_video_processor_for_test();
-            // Every frame is judged before the test fails, so a failure
-            // tells a bad first frame from a converter that is always late.
-            let mut errors = Vec::new();
-            for frame in 0..6_usize {
-                let shift = frame % 2;
-                let target = blank_nv12_target(&raw_device, CANVAS);
-                compose_revision(
-                    &device,
-                    &mut compositor,
-                    &plan,
-                    &scenes[shift],
-                    frame as u64 + 1,
-                    CANVAS,
-                    shared_preview.then_some(&preview),
-                    Some(&target),
+            for queued in [false, true] {
+                let path = format!(
+                    "{}, {}",
+                    if shared_preview {
+                        "shared Preview scene"
+                    } else {
+                        "the output's own scene"
+                    },
+                    if queued {
+                        "queued before readback"
+                    } else {
+                        "read back each frame"
+                    }
                 );
-                errors.push(worst_block_error_shifted(
-                    &read_nv12(&raw_device, &raw_context, &target),
-                    CANVAS,
-                    shift,
-                ));
-            }
-            let diagnostics = compositor.diagnostics();
-            eprintln!(
-                "{path}: worst (Y, U, V) per frame {errors:?}; video processor frames {}, \
-                 shader frames {}, shader reason {:?}",
-                diagnostics.nv12_video_processor_frames,
-                diagnostics.nv12_shader_frames,
-                diagnostics.nv12_shader_reason,
-            );
-            for (frame, worst) in errors.iter().enumerate() {
-                if worst.0 > VIDEO_PROCESSOR_TOLERANCE
-                    || worst.1 > VIDEO_PROCESSOR_TOLERANCE
-                    || worst.2 > VIDEO_PROCESSOR_TOLERANCE
-                {
-                    failures.push(format!(
-                        "{path}, frame {frame}: NV12 is off its own scene by {worst:?} (Y, U, V)"
-                    ));
+                let preview = texture(&raw_device, CANVAS, DXGI_FORMAT_B8G8R8A8_UNORM);
+                let mut compositor =
+                    WindowsD3d11Compositor::new(&device, 1).expect("the compositor");
+                compositor.convert_nv12_on_video_processor_for_test();
+                let targets: Vec<_> = (0..FRAMES)
+                    .map(|_| blank_nv12_target(&raw_device, CANVAS))
+                    .collect();
+                // Every frame is judged before the test fails, so a failure
+                // tells a bad first frame from a converter that is always late.
+                let mut errors = vec![(0, 0, 0); FRAMES];
+                for (frame, target) in targets.iter().enumerate() {
+                    compose_revision(
+                        &device,
+                        &mut compositor,
+                        &plan,
+                        &scenes[frame % 2],
+                        frame as u64 + 1,
+                        CANVAS,
+                        shared_preview.then_some(&preview),
+                        Some(target),
+                    );
+                    if !queued {
+                        errors[frame] = worst_block_error_shifted(
+                            &read_nv12(&raw_device, &raw_context, target),
+                            CANVAS,
+                            frame % 2,
+                        );
+                    }
+                }
+                if queued {
+                    for (frame, target) in targets.iter().enumerate() {
+                        errors[frame] = worst_block_error_shifted(
+                            &read_nv12(&raw_device, &raw_context, target),
+                            CANVAS,
+                            frame % 2,
+                        );
+                    }
+                }
+                let diagnostics = compositor.diagnostics();
+                eprintln!(
+                    "{path}: worst (Y, U, V) per frame {errors:?}; video processor frames {}, \
+                     shader frames {}, shader reason {:?}",
+                    diagnostics.nv12_video_processor_frames,
+                    diagnostics.nv12_shader_frames,
+                    diagnostics.nv12_shader_reason,
+                );
+                if let Some(reason) = diagnostics.nv12_shader_reason {
+                    assert_setup_fallback_allowed(reason);
+                } else {
+                    assert_eq!(
+                        diagnostics.nv12_video_processor_frames, FRAMES as u64,
+                        "{path}: every frame on the video processor"
+                    );
+                }
+                for (frame, worst) in errors.iter().enumerate() {
+                    if worst.0 > VIDEO_PROCESSOR_TOLERANCE
+                        || worst.1 > VIDEO_PROCESSOR_TOLERANCE
+                        || worst.2 > VIDEO_PROCESSOR_TOLERANCE
+                    {
+                        failures.push(format!(
+                            "{path}, frame {frame}: NV12 is off its own scene by {worst:?} (Y, U, V)"
+                        ));
+                    }
                 }
             }
         }
@@ -1094,6 +1198,7 @@ mod gpu_tests {
             Some(&target),
         );
         if let Some(reason) = compositor.diagnostics().nv12_shader_reason {
+            assert_setup_fallback_allowed(reason);
             eprintln!(
                 "this adapter has no usable video processor ({}): only setup fallback runs here",
                 reason.as_str()
@@ -1144,6 +1249,67 @@ mod gpu_tests {
         );
         let diagnostics = compositor.diagnostics();
         assert_eq!(diagnostics.nv12_video_processor_frames, 1);
+        assert_eq!(diagnostics.nv12_shader_frames, 2);
+    }
+
+    /// A new processor whose drain before the first Blt times out must not
+    /// Blt: that frame and the rest of the generation go to the shader.
+    #[test]
+    fn a_first_blt_whose_drain_fails_hands_the_generation_to_the_shader() {
+        let Some((raw_device, raw_context)) = test_device() else {
+            return;
+        };
+        let device = WindowsD3d11Device::from_raw_for_test(raw_device.clone(), raw_context.clone())
+            .expect("a media device around the test device");
+        let plan = plan(&device, CANVAS, true);
+        let pixels = block_pixels(CANVAS);
+        let mut compositor = WindowsD3d11Compositor::new(&device, 1).expect("the compositor");
+        compositor.convert_nv12_on_video_processor_for_test();
+        compositor.fail_next_nv12_drain = true;
+        let target = blank_nv12_target(&raw_device, CANVAS);
+        compose(
+            &device,
+            &mut compositor,
+            &plan,
+            &pixels,
+            CANVAS,
+            None,
+            Some(&target),
+        );
+        let diagnostics = compositor.diagnostics();
+        match diagnostics.nv12_shader_reason {
+            Some(WindowsD3d11Nv12ShaderReason::FirstDrainFailed) => {}
+            Some(reason) => {
+                // No processor to drain for: setup fell back first.
+                assert_setup_fallback_allowed(reason);
+                eprintln!(
+                    "this adapter has no usable video processor ({}): the drain is never reached",
+                    reason.as_str()
+                );
+                return;
+            }
+            None => panic!("a failed first drain must hand the frame to the shader"),
+        }
+        assert_eq!(diagnostics.nv12_video_processor_frames, 0, "no Blt ran");
+        assert_eq!(diagnostics.nv12_shader_frames, 1);
+        assert_eq!(
+            worst_block_error(&read_nv12(&raw_device, &raw_context, &target), CANVAS),
+            (0, 0, 0),
+            "the shader converted the frame"
+        );
+        // The rest of the generation stays on the shader.
+        let target = blank_nv12_target(&raw_device, CANVAS);
+        compose(
+            &device,
+            &mut compositor,
+            &plan,
+            &pixels,
+            CANVAS,
+            None,
+            Some(&target),
+        );
+        let diagnostics = compositor.diagnostics();
+        assert_eq!(diagnostics.nv12_video_processor_frames, 0);
         assert_eq!(diagnostics.nv12_shader_frames, 2);
     }
 
