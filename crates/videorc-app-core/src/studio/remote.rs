@@ -443,6 +443,8 @@ pub(super) struct RemotePublisher {
     /// Which lists this connection's events already said (`remote_lists.rs`):
     /// a read that answers later never overwrites them.
     pub(super) heard: super::remote_lists::ListsHeard,
+    /// Audit U20: which lists this connection has read (or heard).
+    pub(super) read: super::remote_lists::ListsRead,
     /// The soundboard in board order, and the sounds playing now, for
     /// `describe.sounds`.
     pub(super) board: Vec<RemoteNamed>,
@@ -451,6 +453,35 @@ pub(super) struct RemotePublisher {
     /// (answered or failed), or its wait ran out: the driver's first publish
     /// may go. A new connection starts unsettled.
     pub(super) lists_settled: bool,
+}
+
+/// Audit U20: what the program draws past the scene's own sources and
+/// background, from the lists the Studio follows for the remotes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgramOverlays {
+    /// Both the takeover on air and the banners were read (or heard) on this
+    /// connection. Until then nothing below can be trusted to be false.
+    pub known: bool,
+    /// A takeover is on air: it covers the scene.
+    pub takeover_on_air: bool,
+    /// A banner shows on the program.
+    pub banner_shown: bool,
+}
+
+impl ProgramOverlays {
+    /// The program may draw something the user put there, past the scene's
+    /// sources and background: unknown counts as drawn.
+    pub fn may_draw(&self) -> bool {
+        !self.known || self.takeover_on_air || self.banner_shown
+    }
+}
+
+fn program_overlays_of(remote: &RemotePublisher) -> ProgramOverlays {
+    ProgramOverlays {
+        known: remote.read.active_takeover && remote.read.banners,
+        takeover_on_air: remote.extras.active_takeover_id.is_some(),
+        banner_shown: remote.extras.banners.iter().any(|banner| banner.shown),
+    }
 }
 
 impl RemotePublisher {
@@ -462,6 +493,7 @@ impl RemotePublisher {
         self.generation += 1;
         self.lists_settled = false;
         self.heard = super::remote_lists::ListsHeard::default();
+        self.read = super::remote_lists::ListsRead::default();
         // No sound plays on a backend that is gone (`disconnect`).
         self.playing.clear();
         self.extras.sounds = super::remote_lists::sounds_of(&self.board, &self.playing);
@@ -524,12 +556,14 @@ impl<B: StudioBackend> Studio<B> {
     /// One edit of the publisher; the surface is noted again when the
     /// extras changed. Never holds the lock past the edit.
     pub(super) fn edit_remote(&self, edit: impl FnOnce(&mut RemotePublisher)) {
-        let changed = {
+        let (changed, overlays) = {
             let mut remote = self.remote_lock();
             let before = remote.extras.clone();
             edit(&mut remote);
-            remote.extras != before
+            (remote.extras != before, program_overlays_of(&remote))
         };
+        self.program_overlays_tx
+            .send_if_modified(|current| std::mem::replace(current, overlays) != overlays);
         if changed {
             let snapshot = self.snapshot();
             self.note_remote_surface(&snapshot);
@@ -551,6 +585,13 @@ impl<B: StudioBackend> Studio<B> {
         if news {
             self.remote_publish_kick.notify_one();
         }
+    }
+
+    /// Audit U20: what the program draws past the scene itself (a takeover
+    /// on air, a banner shown), as this connection's lists say. Changes
+    /// only when they do.
+    pub fn program_overlays(&self) -> tokio::sync::watch::Receiver<ProgramOverlays> {
+        self.program_overlays_tx.subscribe()
     }
 
     /// The surface the Studio would publish now (for the app and tests).
@@ -639,7 +680,13 @@ impl<B: StudioBackend> Studio<B> {
     /// last one held and wakes, so a wait on the old connection's lists
     /// re-checks at once instead of running its timer into the next one.
     pub(super) fn forget_remote_connection(&self) {
-        self.remote_lock().forget_connection();
+        let overlays = {
+            let mut remote = self.remote_lock();
+            remote.forget_connection();
+            program_overlays_of(&remote)
+        };
+        self.program_overlays_tx
+            .send_if_modified(|current| std::mem::replace(current, overlays) != overlays);
         self.remote_publish_kick.notify_one();
     }
 
