@@ -325,7 +325,20 @@ pub struct MenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowView {
     pub id: String,
+    /// What the row shows: the take's name, or its day and time when nobody
+    /// named it (U18).
     pub title: String,
+    /// The name as stored, the rename field's start: never the day label,
+    /// so saving unchanged keeps the take's automatic name.
+    pub stored_title: String,
+    /// When the take started, as the row's words say it ("12 Dec at 18:49").
+    pub started: String,
+    /// When the take started, as stored (ISO): the Stream Manager's Session
+    /// cell reads its day from it.
+    pub started_at: String,
+    /// The name the Stream Manager's history shows beside the start: empty
+    /// for a take nobody named, so the start is said once.
+    pub history_title: String,
     pub meta: String,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
@@ -682,12 +695,17 @@ fn row_menu(
         } else {
             "waveform-muted"
         };
+        // U17: an item that can't run says why (a running cleanup says
+        // how far along it is).
         open.push(item(
             MenuId::NoiseCleanup,
             label,
             icon,
             cleanup.menu_action.is_none(),
-            None,
+            cleanup
+                .disabled_reason
+                .map(str::to_string)
+                .or_else(|| cleanup.detail.clone()),
         ));
     }
     open.extend([
@@ -829,9 +847,20 @@ fn row_view(
     let finalizing = is_finalizing(session);
     let stopped = separate_file_stopped(session);
     let clean_cut = session.clean_cut_of_session_id.is_some();
-    let title = library_title(&session.title);
+    // U18: a take nobody renamed is named by its moment, once: the title is
+    // the day and time, and the line under it says only the rest.
+    let automatic = is_automatic_title(&session.title);
+    let title = if automatic {
+        day_label(&session.started_at)
+    } else {
+        library_title(&session.title)
+    };
 
-    let mut meta = day_label(&session.started_at);
+    let mut meta = if automatic {
+        String::new()
+    } else {
+        day_label(&session.started_at)
+    };
     if file_path.is_none() && !live {
         meta.push_str(copy::NO_LOCAL_FILE);
     }
@@ -850,6 +879,7 @@ fn row_view(
     {
         meta.push_str(&format!(" · {note}"));
     }
+    let meta = meta.strip_prefix(" · ").map(str::to_string).unwrap_or(meta);
 
     let scene = if let Some(label) = session
         .recording_role
@@ -984,6 +1014,14 @@ fn row_view(
     RowView {
         id: session.id.clone(),
         title,
+        stored_title: library_title(&session.title),
+        started: day_label(&session.started_at),
+        started_at: session.started_at.clone(),
+        history_title: if automatic {
+            String::new()
+        } else {
+            library_title(&session.title)
+        },
         meta,
         quality: quality_chip(session.quality_status.as_ref()),
         scene,

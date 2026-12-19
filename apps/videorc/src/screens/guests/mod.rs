@@ -822,7 +822,10 @@ impl Render for GuestsPanel {
             .as_ref()
             .and_then(|r| r.invite_url.clone())
             .unwrap_or_default();
-        let no_link = invite_url.is_empty();
+        // U12: a closed room's link lets nobody in, so Copy waits with New
+        // link, and the reason is on screen as well as on hover.
+        let no_link = invite_url.is_empty() || !room_open;
+        let link_reason = !disabled && no_link;
         let invite_input = self.invite_input(&invite_url, window, cx);
         let mut invite = PanelSection::new("guests-invite").title(INVITE_SECTION);
         if let Some(line) = &limits_line {
@@ -859,7 +862,7 @@ impl Render for GuestsPanel {
                             })
                             .variant(ButtonVariant::Secondary)
                             .disabled(disabled || no_link)
-                            .when(!disabled && no_link, |b| {
+                            .when(link_reason, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
                                     .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
@@ -892,6 +895,17 @@ impl Render for GuestsPanel {
                             }),
                     ),
             )
+            .when(link_reason, |section| {
+                section.child(
+                    div()
+                        .type_scale(text::META)
+                        .text_color(hsla(t.muted_foreground))
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-invite-reason",
+                            guests::OPEN_THE_ROOM_FIRST,
+                        )),
+                )
+            })
             .child(
                 SettingsGroup::new().row(
                     SettingsRow::new("guests-door", guests::DOOR_SWITCH_LABEL)

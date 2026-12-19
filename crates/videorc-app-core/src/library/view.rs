@@ -119,6 +119,16 @@ pub fn library_title(title: &str) -> String {
     }
 }
 
+/// U18: the name the backend gives a take nobody renamed ("Session
+/// 2026-12-12 18:49", `session_title` in `recording.rs`). Such a row shows
+/// its date once, as its title, never the same moment twice.
+pub fn is_automatic_title(title: &str) -> bool {
+    title
+        .trim()
+        .strip_prefix("Session ")
+        .is_some_and(|stamp| chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M").is_ok())
+}
+
 /// `matchesLibraryFilter`: Go Live records too, so `record+stream` is in
 /// both.
 pub fn matches_filter(mode: &str, filter: LibraryFilter) -> bool {
@@ -140,7 +150,14 @@ pub fn filter_sessions<'a>(
         .iter()
         .filter(|session| {
             matches_filter(&session.mode, filter)
-                && (needle.is_empty() || session.title.to_lowercase().contains(&needle))
+                && (needle.is_empty()
+                    || session.title.to_lowercase().contains(&needle)
+                    // U18: an automatic name shows as its day and time, so
+                    // the search matches what the row says too.
+                    || (is_automatic_title(&session.title)
+                        && crate::format::day_label(&session.started_at)
+                            .to_lowercase()
+                            .contains(&needle)))
         })
         .collect()
 }

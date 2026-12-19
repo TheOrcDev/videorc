@@ -1271,6 +1271,17 @@ impl Preview {
         self.apply_windows_visibility();
     }
 
+    /// Audit U20: the Studio's empty state stands over the docked slot. GPUI
+    /// draws it over the slot's video on macOS and the CPU routes; Linux's
+    /// child sits above the window's drawing, so its picture is covered
+    /// while the empty state shows.
+    pub fn set_empty_cover(&mut self, on: bool) {
+        #[cfg(target_os = "linux")]
+        self.set_linux_empty_cover(on);
+        #[cfg(not(target_os = "linux"))]
+        let _ = on;
+    }
+
     /// The docked slot, for the Studio page and Scene canvas: the video where
     /// the layer shows, and the words while no frame does. `corner_ground` is
     /// the opaque colour around the slot's rounded corners so macOS's square
