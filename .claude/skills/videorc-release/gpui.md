@@ -553,10 +553,13 @@ release:notify:discord 0.39.2-beta.1 --platform linux --dry-run`, then
 
 The GPUI Windows lane, built the way the Mac lane is: the signing job makes the
 candidate, and the feed and the download are two separate owner commands run
-from the downloaded artifact. It never touches Electron's Windows Alpha
-(`release-windows-alpha.yml`, `promote-windows-alpha.yml`, `updates/windows/`,
-`releases/windows/latest/` and `releases/windows/pilot/`), which stays the
-public Windows app until the owner switches.
+from the downloaded artifact. Since 2026-12-19 the GPUI Windows Beta is the
+public Windows download (videorc-web `VIDEORC_WINDOWS_DOWNLOAD_APP=gpui`,
+`VIDEORC_WINDOWS_BETA_STATE=public`). The lane never touches Electron's Windows
+Alpha (`release-windows-alpha.yml`, `promote-windows-alpha.yml`,
+`updates/windows/`, `releases/windows/latest/` and `releases/windows/pilot/`):
+installed Electron Alpha copies stay on their own feed (`0.37.1`) until a
+Windows bridge is released, and the Beta installer installs over them.
 
 The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
 `0.39.7` and `changelog/0.39.7-beta.1.md` (`platforms: [windows]`) come in
@@ -643,19 +646,27 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   validates every committed one): `app: gpui`, the identity
   `windows:gpui:<releaseId>:<sourceCommit>:sha256:<installerSha256>`, the sign
   run URL, the installer's name, SHA-256, size and publisher, basis
-  `virtual-machine-acceptance` with the VM run's result and link, a plain
-  `statement` that no physical pass ran, and `physicalAcceptance.performed: false`.
+  `virtual-machine-acceptance` with the VM run's result and link, a
+  `statement` that holds the exact sentence "No physical acceptance pass ran on
+  a Windows PC." and nowhere else mentions a physical pass, a PC or hardware,
+  and `physicalAcceptance.performed: false`.
   `0.39.7-beta.1.json` is the first. Electron's `windows-alpha/` records are a
   different kind and are refused here.
-- **The web.** videorc-web #228: with it deployed, set
-  `VIDEORC_WINDOWS_DOWNLOAD_APP=gpui`, `VIDEORC_WINDOWS_BETA_STATE=public` and
+- **The web. OWNER ONLY.** videorc-web #228 is deployed, and production
+  already has `VIDEORC_WINDOWS_DOWNLOAD_APP=gpui`,
+  `VIDEORC_WINDOWS_BETA_STATE=public` and
   `VIDEORC_WINDOWS_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/windows/gpui/latest/release.json`
-  in Vercel production (write down what they were for the rollback), then
-  `pnpm release:web:redeploy`. Windows `-beta.N` changelog entries are listed
-  only while the Beta state is `public`. Announce last with
-  `pnpm release:notify:discord <V>-beta.<N> --platform windows`, which says
-  "for Windows" and links `/download/windows`. `docs/releases/0.39.7.md` is the
-  first run.
+  (set for 0.39.7; all three were unset before). A later Windows Beta moves the
+  stable GPUI pointer through `release:publish:gpui:windows` and needs no
+  Vercel change. Only a switch or a rollback changes these settings: write
+  down what they were first, then `pnpm release:web:redeploy` and
+  `pnpm release:web:check`. Windows `-beta.N` changelog entries are listed
+  only while the Beta state is `public`.
+- **Record and announce. OWNER ONLY.** `docs/releases/<V>.md` says Windows
+  Beta and owner-waived, never PASS. Then
+  `pnpm release:notify:discord <V>-beta.<N> --platform windows --dry-run`,
+  then the same without `--dry-run`. A Windows Beta entry says "for Windows"
+  and links `/download/windows`. `docs/releases/0.39.7.md` is the first run.
 - **Publish order: the feed first, then the download and changelog.** Upload
   the feed (`release:upload:gpui:windows`) and check it before running
   `release:publish:gpui:windows`, so the download pointer and the changelog

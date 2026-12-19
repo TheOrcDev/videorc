@@ -27,7 +27,12 @@ const BETA_RECORD_FILENAME = /^(\d+\.\d+\.\d+-beta\.[1-9]\d*)\.json$/
 const SIGN_RUN_URL = /^https:\/\/github\.com\/TheOrcDev\/videorc\/actions\/runs\/\d+$/
 // A PR comment, issue comment or committed file in the desktop repo.
 const EVIDENCE_URL = /^https:\/\/github\.com\/TheOrcDev\/videorc\/(?:pull|issues|blob)\/\S+$/
-const MIN_WAIVER_STATEMENT_LENGTH = 40
+// Every waiver statement carries this exact sentence. Outside it, the statement
+// may not mention a physical pass, a PC or hardware at all, so it can never
+// claim the test the waiver replaces (`physicalAcceptance.performed: false`).
+export const WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE =
+  'No physical acceptance pass ran on a Windows PC.'
+const PHYSICAL_CLAIM_WORDS = /physical|\bPCs?\b|hardware|real machine/i
 const FUTURE_SKEW_MS = 5 * 60 * 1000
 
 export class WindowsBetaAcceptanceRecordError extends Error {
@@ -186,11 +191,21 @@ export function assertWindowsBetaAcceptanceRecord(record, expectations) {
   }
   if (
     typeof record.statement !== 'string' ||
-    record.statement.trim().length < MIN_WAIVER_STATEMENT_LENGTH
+    !record.statement.includes(WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE)
   ) {
     throw new WindowsBetaAcceptanceRecordError(
       'acceptance-statement-missing',
-      'A Windows Beta owner waiver must say in its statement, in plain words, that it ships without a physical acceptance pass.'
+      `A Windows Beta owner waiver statement must say, word for word: "${WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE}"`
+    )
+  }
+  if (
+    PHYSICAL_CLAIM_WORDS.test(
+      record.statement.split(WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE).join(' ')
+    )
+  ) {
+    throw new WindowsBetaAcceptanceRecordError(
+      'acceptance-statement-claims-physical-pass',
+      'Outside the no-physical-pass sentence, a Windows Beta waiver statement may not mention a physical pass, a PC or hardware.'
     )
   }
 

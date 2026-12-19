@@ -115,6 +115,24 @@ describe('buildDiscordReleaseMessage', () => {
     }
   })
 
+  it('never calls a stable Windows release a Beta', () => {
+    const entry = {
+      version: '0.40.0',
+      channel: 'stable',
+      platforms: ['windows'],
+      title: 'Windows is stable',
+      highlights: ['Stable on Windows.']
+    }
+    for (const message of [
+      buildDiscordReleaseMessage(entry),
+      buildDiscordReleaseMessage(entry, { platform: 'windows' })
+    ]) {
+      assert.match(message, /\*\*Videorc 0\.40\.0: Windows is stable\*\*/)
+      assert.doesNotMatch(message, /Beta/)
+      assert.doesNotMatch(message, /Download the/)
+    }
+  })
+
   it('names Windows and Linux on a shared Alpha entry', () => {
     const message = buildDiscordReleaseMessage({
       version: '0.10.0-alpha.3',

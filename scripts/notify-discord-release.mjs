@@ -64,11 +64,12 @@ export function buildDiscordReleaseMessage(entry, { platform = null } = {}) {
     ? formatReleaseVersion(entry.version)
     : entry.version.replace(/-beta\.\d+$/, '')
   // A Beta for Linux or Windows alone names its platform and links its
-  // download, so macOS followers never read it as their update.
+  // download, so macOS followers never read it as their update. Windows gets
+  // the Beta label only on a Beta entry (a later stable Windows release is not
+  // a Beta); Linux keeps its earlier behaviour for every non-Alpha entry.
+  const solo = platforms.length === 1 ? platforms[0] : null
   const soloBeta =
-    !isAlpha && platforms.length === 1 && BETA_DOWNLOAD_URLS[platforms[0]] !== undefined
-      ? platforms[0]
-      : null
+    !isAlpha && (solo === 'linux' || (solo === 'windows' && entry.channel === 'beta')) ? solo : null
   const audience = isAlpha || soloBeta ? ` for ${formatPlatforms(platforms)}` : ''
   const highlights = entry.highlights
     .slice(0, MAX_HIGHLIGHTS)

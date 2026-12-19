@@ -132,6 +132,36 @@ describe('windows beta acceptance record', () => {
     rejects(validWaiver({ statement: 'ok' }), 'acceptance-statement-missing')
   })
 
+  it('refuses a statement that claims a physical pass, even beside the denial', () => {
+    // The reviewer's case: no denial, a physical claim instead.
+    rejects(
+      validWaiver({
+        statement:
+          'Physical acceptance passed and a clean Windows PC verified this installer today.'
+      }),
+      'acceptance-statement-missing'
+    )
+    for (const claim of [
+      'Physical acceptance passed later the same day.',
+      'A clean Windows PC verified this installer today.',
+      'It was installed on real hardware by the owner.'
+    ]) {
+      rejects(
+        validWaiver({
+          statement: `Windows 0.40.0 is a Beta on the release owner waiver. No physical acceptance pass ran on a Windows PC. ${claim}`
+        }),
+        'acceptance-statement-claims-physical-pass'
+      )
+    }
+    // A reworded denial is not the canonical sentence.
+    rejects(
+      validWaiver({
+        statement: 'Windows 0.40.0 is a Beta. No physical pass was done on any Windows computer.'
+      }),
+      'acceptance-statement-missing'
+    )
+  })
+
   it('needs a passing VM run with every check and a link to it', () => {
     const vm = validWaiver().virtualMachineAcceptance
     rejects(
