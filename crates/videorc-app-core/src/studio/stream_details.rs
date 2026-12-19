@@ -208,11 +208,11 @@ impl<B: StudioBackend> Studio<B> {
             object: "the stream details",
         };
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return;
         }
         let Some(draft) = self.details_now().draft else {
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::warning(crate::user_error::DETAILS_STILL_LOADING)
                     .description(crate::user_error::OFFLINE_NEXT_STEP)
                     .finish(),
@@ -244,7 +244,7 @@ impl<B: StudioBackend> Studio<B> {
                 self.edit_details(|state| state.draft = Some(saved));
                 if !validation.valid {
                     let count = validation.issues.len();
-                    self.post(vec![NoticeCommand::Show(
+                    self.post_press_answers(vec![NoticeCommand::Show(
                         ToastRequest::warning(crate::user_error::saved_needs_attention(count))
                             .id("stream-details-saved")
                             .finish(),

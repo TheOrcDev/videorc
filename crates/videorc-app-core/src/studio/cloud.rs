@@ -451,13 +451,18 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// `toastUserError(error, context, { id: CLOUD_TOAST_ID })`.
-    fn toast_cloud_error(&self, error: &RpcError, action: &'static str, object: &'static str) {
+    pub(super) fn toast_cloud_error(
+        &self,
+        error: &RpcError,
+        action: &'static str,
+        object: &'static str,
+    ) {
         let connected = self.is_connected();
         if let Some(NoticeCommand::Show(mut notice)) =
             backend_error_toast(error, connected, UserErrorContext { action, object })
         {
             notice.id = Some(CLOUD_TOAST_ID.to_string());
-            self.post(vec![NoticeCommand::Show(notice)]);
+            self.post_press_answers(vec![NoticeCommand::Show(notice)]);
         }
     }
 
@@ -523,7 +528,7 @@ impl<B: StudioBackend> Studio<B> {
         self.platform.next_run();
         self.end_x_for_talk_show(&session_id).await;
         if self.cloud_now().handed_off.contains(&session_id) {
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::error("Couldn't end the livestream")
                     .description("The show continues on another device.")
                     .id(CLOUD_TOAST_ID)
@@ -555,7 +560,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Some(owner) = terminal {
                 self.platform.retain(owner);
             }
-            self.post(vec![NoticeCommand::Show(
+            self.post_press_answers(vec![NoticeCommand::Show(
                 ToastRequest::error("Couldn't end the livestream")
                     .description("The cloud livestream has not stopped.")
                     .id(CLOUD_TOAST_ID)
@@ -584,7 +589,7 @@ impl<B: StudioBackend> Studio<B> {
         {
             Ok(answer) => {
                 if !answer["confirmed"].as_bool().unwrap_or(false) {
-                    self.post(vec![NoticeCommand::Show(
+                    self.post_press_answers(vec![NoticeCommand::Show(
                         ToastRequest::info(HAND_OFF_UNCONFIRMED)
                             .id(CLOUD_TOAST_ID)
                             .finish(),

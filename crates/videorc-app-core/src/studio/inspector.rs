@@ -312,6 +312,51 @@ pub fn start_blocked_reason_for(
     gate(intent.stream, &gates.stream_split)
 }
 
+/// `startBlockedReasonFor(intent)` while the talk-show room is open (plan
+/// 224 C-G6, `use-studio.tsx`): the connection, a session that owns the
+/// transport, nothing to start, then the room's own reasons. The runner
+/// composes from the room, so the scene's sources, the local recorder and
+/// the local destination checks never block here: the room's output profile
+/// (`talkShowOutputStartProblem`) and its recording or live state
+/// (`talkShowStartBlockedReason`) do.
+pub fn room_start_blocked_reason(
+    snapshot: &StudioSnapshot,
+    cloud: Option<&CloudStatus>,
+    intent: SessionStartIntent,
+) -> Option<String> {
+    if let Some(reason) = connection_blocked_reason(&snapshot.connection) {
+        return Some(reason.to_string());
+    }
+    if snapshot.session.is_session_active() {
+        return Some(start_blocked_copy::SESSION_RUNNING.to_string());
+    }
+    if !intent.record && !intent.stream {
+        return Some(start_blocked_copy::NO_OUTPUT.to_string());
+    }
+    let profile = cloud
+        .and_then(|status| status.show.as_ref())
+        .and_then(|show| show.output_profile.as_ref())
+        .and_then(|profile| {
+            serde_json::from_value::<crate::livestream::talk_show_outputs::ManagedOutputProfile>(
+                profile.clone(),
+            )
+            .ok()
+        });
+    crate::livestream::talk_show_outputs::talk_show_output_start_problem(
+        &snapshot.settings.capture_doc,
+        profile.as_ref(),
+        intent.stream,
+    )
+    .or_else(|| {
+        let facts = cloud.map(super::dashboard::talk_show_facts);
+        crate::guests::session::talk_show_start_blocked_reason(
+            facts.as_ref(),
+            intent.record,
+            intent.stream,
+        )
+    })
+}
+
 /// `sceneSourcesTurnedOff` over the capture config's sources in use, then
 /// `sceneSourceOffBlockedReason`; a scene made for an app whose window
 /// isn't there says why in S2's words (plan 210 D1), never "Screen is set

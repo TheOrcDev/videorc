@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use videorc_protocol::RecordingState;
 
 use super::inspector::{self, BlockedJump, StartGates};
-use super::session::{RECORDING_STOPS_TOO, session_is_live};
+use super::session::{RECORDING_STOPS_TOO, SessionStartIntent, session_is_live};
 use super::timecode::format_timecode;
 use super::{Connection, SessionView, StudioSnapshot};
 
@@ -310,11 +310,52 @@ impl TransportView {
         gates: &StartGates,
         go_live_pending: bool,
     ) -> Self {
+        Self::of(snapshot, gates, go_live_pending, None)
+    }
+
+    /// [`Self::from_snapshot`] while the talk-show room is open (plan 224
+    /// C-G6): `cloud` is the Studio's cloud status. The room composes the
+    /// program, so Record and Go Live wait only for the room's own reasons
+    /// ([`inspector::room_start_blocked_reason`]), never for the local
+    /// scene's sources, recorder or destination checks. Without a status
+    /// the room is taken as closed.
+    pub fn from_snapshot_in_room(
+        snapshot: &StudioSnapshot,
+        gates: &StartGates,
+        go_live_pending: bool,
+        cloud: Option<&crate::livestream::cloud_status::CloudStatus>,
+    ) -> Self {
+        let open = cloud.is_some_and(super::cloud::room_open);
+        Self::of(snapshot, gates, go_live_pending, cloud.filter(|_| open))
+    }
+
+    fn of(
+        snapshot: &StudioSnapshot,
+        gates: &StartGates,
+        go_live_pending: bool,
+        room: Option<&crate::livestream::cloud_status::CloudStatus>,
+    ) -> Self {
         let session = &snapshot.session;
         let connected = matches!(snapshot.connection, Connection::Connected { .. });
         let ready = connected && snapshot.bootstrapped;
-        let record_blocked = inspector::record_blocked_reason(snapshot, gates);
-        let go_live_blocked = inspector::live_stream_blocked_reason(snapshot, gates);
+        let (record_blocked, go_live_blocked) = match room {
+            Some(cloud) => (
+                inspector::room_start_blocked_reason(
+                    snapshot,
+                    Some(cloud),
+                    SessionStartIntent::RECORD,
+                ),
+                inspector::room_start_blocked_reason(
+                    snapshot,
+                    Some(cloud),
+                    SessionStartIntent::livestream(snapshot.settings.capture.record_enabled),
+                ),
+            ),
+            None => (
+                inspector::record_blocked_reason(snapshot, gates),
+                inspector::live_stream_blocked_reason(snapshot, gates),
+            ),
+        };
         let active = transport_active(session);
         let starting_livestream = session.intent.is_some_and(|intent| intent.stream);
         // `startsBusy`: a start in flight or Go Live's checks.
@@ -344,6 +385,18 @@ impl TransportView {
             RecordButtonState::Idle
         };
         let (stop_label, stop_note) = stop_control_of(snapshot);
+        // `visibleStartBlockedReason` over the room's reasons, while nothing
+        // runs or is on its way: the room's recording or legs on air hold
+        // the transport as a session does (Record reads Stop recording, Go
+        // Live End livestream), so no start reason shows under them.
+        let room_holds = room.is_some_and(|cloud| {
+            let talk = super::screen_views::talk_show_room(Some(cloud));
+            talk.recording || talk.live
+        });
+        let room_line =
+            (room.is_some() && !room_holds && !session.start_pending && !session.stop_pending)
+                .then(|| record_blocked.clone().or_else(|| go_live_blocked.clone()))
+                .flatten();
         let record_enabled = if record_starting {
             false
         } else if active {
@@ -380,10 +433,13 @@ impl TransportView {
             },
             blocked_reason: if active {
                 None
+            } else if room.is_some() {
+                room_line
             } else {
                 inspector::visible_start_blocked_reason(snapshot, gates)
             },
-            blocked_jump: if active {
+            // The room's reasons are fixed in the room, not on a page.
+            blocked_jump: if active || room.is_some() {
                 None
             } else {
                 inspector::blocked_jump(snapshot, gates)

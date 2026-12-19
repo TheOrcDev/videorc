@@ -321,7 +321,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         let ctx = context(copy::ACTION_CONNECT, platform_object(platform));
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
         // A debug parity seed's fake page: no provider is asked.
@@ -358,7 +358,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn disconnect_platform(&self, platform: &str) -> bool {
         let ctx = context(copy::ACTION_DISCONNECT, platform_object(platform));
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         match self
@@ -373,7 +373,7 @@ impl<B: StudioBackend> Studio<B> {
                         targets::forget_account(config, &platform_owned)
                     })
                     .await;
-                self.post(vec![NoticeCommand::Show(
+                self.post_press_answers(vec![NoticeCommand::Show(
                     ToastRequest::success(copy::disconnected(platform_label(platform))).finish(),
                 )]);
                 true
@@ -408,7 +408,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn save_manual_stream_key(&self, target_id: &str, stream_key: &str) -> bool {
         let ctx = crate::user_error::SAVE_THE_STREAM_KEY;
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         let answer = self
@@ -424,7 +424,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn restore_previous_stream_key(&self, target_id: &str) -> bool {
         let ctx = crate::user_error::RESTORE_THE_PREVIOUS_STREAM_KEY;
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return false;
         }
         let answer = self
@@ -500,7 +500,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn select_youtube_channel(&self, channel_id: &str, account_id: Option<String>) {
         let ctx = context("change", "the YouTube channel");
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return;
         }
         let answer = self
@@ -700,7 +700,7 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn start_x_live_authorization(&self) -> Option<String> {
         let ctx = context("start", "X Live approval");
         if !self.is_connected() {
-            self.post(vec![crate::user_error::toast_offline(ctx)]);
+            self.post_press_answers(vec![crate::user_error::toast_offline(ctx)]);
             return None;
         }
         // A debug parity seed's fake page: X is not asked.
@@ -736,20 +736,20 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
         let message = error.message.trim();
         if crate::notices::is_premium_upgrade_message(message) {
-            self.post(vec![NoticeCommand::Show(crate::notices::premium_upgrade(
+            self.post_press_answers(vec![NoticeCommand::Show(crate::notices::premium_upgrade(
                 message, None,
             ))]);
             return;
         }
         if let Some(command) = crate::user_error::backend_error_toast(error, connected, context) {
-            self.post(vec![command]);
+            self.post_press_answers(vec![command]);
         }
     }
 
     /// `showBrowserApproval`: until the accounts change, with the link to
     /// copy into the browser that is signed in.
     pub fn show_browser_approval(&self, title: &str, url: &str) {
-        self.post(vec![NoticeCommand::Show(
+        self.post_press_answers(vec![NoticeCommand::Show(
             ToastRequest::info(title)
                 .id(BROWSER_APPROVAL_TOAST_ID)
                 .description(BROWSER_APPROVAL_DESCRIPTION)

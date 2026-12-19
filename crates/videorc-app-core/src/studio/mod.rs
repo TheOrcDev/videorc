@@ -154,6 +154,7 @@ pub mod sources_page;
 pub mod sources_section;
 pub mod srt_input;
 mod stream_details;
+mod talk_show_start;
 pub mod warm_microphone;
 #[cfg(debug_assertions)]
 pub use stream_details::{SmokeDestinationsParitySeed, SmokeDiscordParitySeed};
@@ -2727,8 +2728,13 @@ impl<B: StudioBackend> Studio<B> {
         sources_page::screen_share_needs_asking(selected.as_deref(), state.as_deref())
     }
 
-    /// Record: a local take, never a stream.
+    /// Record: a local take, never a stream. While the talk-show room is
+    /// open, the cloud recording instead (plan 224 D10): the backend refuses
+    /// a local session then.
     pub async fn start_recording(&self) -> StartOutcome {
+        if self.talk_show_room_open() {
+            return self.start_cloud_recording().await;
+        }
         self.start(SessionStartIntent::RECORD, None).await
     }
 
@@ -2745,6 +2751,16 @@ impl<B: StudioBackend> Studio<B> {
         let Some(failure) = self.snapshot().session.start_failure else {
             return StartOutcome::Busy;
         };
+        // In an open talk-show room no local session starts: a refused Go
+        // Live is asked again through its dialog (its prepared destinations
+        // were settled when it failed), and a Record is the cloud's.
+        if self.talk_show_room_open() && failure.kind != SessionStartFailureKind::Resume {
+            if failure.intent.stream {
+                self.open_go_live().await;
+                return StartOutcome::Busy;
+            }
+            return self.start_cloud_recording().await;
+        }
         // `runStartSession`'s retry re-runs the exact start: Go Live to the
         // destinations it went to, and the cloud's Resume as a resume again
         // (the same `rpc`). Go Live's preflight (which reopens the dialog)
