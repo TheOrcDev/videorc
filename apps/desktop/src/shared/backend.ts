@@ -2627,6 +2627,12 @@ export interface WindowsD3d11MediaDiagnostics {
   cursorShapeUploads: number
   cursorCompositedFrames: number
   compositorCpuFallbackFrames: number
+  /** #3113: encoded outputs the D3D11 video processor converted to NV12. */
+  nv12VideoProcessorFrames?: number
+  /** Encoded outputs the compositor's shader pass converted to NV12. */
+  nv12ShaderFrames?: number
+  /** Why the shader pass converts: `default` (the video processor is opt-in), or e.g. `blt-failed`. */
+  nv12ShaderReason?: string
   previewPresents: number
   previewDrops: number
   previewBmpRequests: number

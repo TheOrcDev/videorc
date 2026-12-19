@@ -339,6 +339,7 @@ mod windows_d3d11_cpu_readback;
 mod windows_d3d11_device;
 #[allow(dead_code)]
 mod windows_d3d11_encoder_contract;
+mod windows_d3d11_nv12_converter;
 #[allow(dead_code)]
 mod windows_d3d11_preview;
 #[allow(dead_code)]
