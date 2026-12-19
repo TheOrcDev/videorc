@@ -481,6 +481,23 @@ struct PulseTimeline {
     /// The last delivery-stamped packet's stamp and lateness, for
     /// [`Self::place_delivery_stamped`].
     previous_late: Option<(i64, i64)>,
+    /// What [`Self::place_delivery_stamped`] decided, for the worker's
+    /// interval diagnostics line.
+    delivery: DeliveryPlacementCounts,
+}
+
+/// How delivery-stamped DirectShow packets were placed (#3214). A field
+/// bundle showed the worker stopping without saying what its timeline had
+/// done; these say it on the interval line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DeliveryPlacementCounts {
+    /// Late past the allowance, not (yet) confirmed: counted on, clock held.
+    held_late: u64,
+    /// Confirmed lost audio: the count jumped with the clock.
+    lost: u64,
+    /// Stamps fell more than the allowance behind the count: the clock was
+    /// re-anchored on the stamp.
+    resynced: u64,
 }
 
 impl PulseTimeline {
@@ -527,23 +544,55 @@ impl PulseTimeline {
     /// stopped ("PCM lies outside its captured packet clock interval"). Lost
     /// audio keeps every later stamp late at a normal cadence; a burst drains
     /// back to on time.
+    ///
+    /// The clock only slews toward stamps within the allowance (#3214, the
+    /// Iris Xe laptop's Cirrus Logic microphone at 1080p). Such a filter
+    /// stamps a buffer when its capture thread hands it over, so a stamp
+    /// past the allowance says when the thread ran, not when the audio was
+    /// captured:
+    /// - A late stamp the next buffer has not confirmed (a burst, or the
+    ///   first buffer after lost audio) is counted on and leaves the clock
+    ///   where it was. Slewed 1 ms toward each one, a 300 ms stall's burst
+    ///   left the clock 15 ms ahead of the count once the thread caught up.
+    /// - A stamp more than the allowance before the count means the count ran
+    ///   ahead of the device: a capture thread that handed over buffers 15 ms
+    ///   late for a while reads as lost audio at the device's own cadence,
+    ///   and the count moves on. When the thread catches up, the clock is
+    ///   re-anchored on the stamp. Slewing back 1 ms a packet put each
+    ///   packet's end past the moment its PCM was read, and the worker
+    ///   stopped ("PCM is ahead of its capture clock"); the microphone was
+    ///   silent for 7–9 s until the session opened it again.
     fn place_delivery_stamped(
         &mut self,
         stamp: i64,
         frames: usize,
         dropout_frames: i64,
     ) -> (i64, i64) {
-        let late = match (self.next, self.offset) {
-            (Some(next), Some(offset)) => stamp - (next + offset),
-            _ => 0,
+        let (Some(next), Some(offset)) = (self.next, self.offset) else {
+            self.previous_late = Some((stamp, 0));
+            return self.place_within(stamp, frames, dropout_frames);
         };
+        let late = stamp - (next + offset);
         let previous = self.previous_late.replace((stamp, late));
-        let confirmed = late > dropout_frames
-            && previous.is_some_and(|(previous_stamp, previous_late)| {
+        if late > dropout_frames {
+            let confirmed = previous.is_some_and(|(previous_stamp, previous_late)| {
                 previous_late > dropout_frames
                     && stamp - previous_stamp >= frames as i64 - dropout_frames
             });
-        let dropout_frames = if confirmed { dropout_frames } else { i64::MAX };
+            if confirmed {
+                self.delivery.lost += 1;
+                return self.place_within(stamp, frames, dropout_frames);
+            }
+            self.delivery.held_late += 1;
+            self.next = Some(next + frames as i64);
+            return (next, next + offset);
+        }
+        if late < -dropout_frames {
+            self.delivery.resynced += 1;
+            self.offset = Some(stamp - next);
+            self.next = Some(next + frames as i64);
+            return (next, stamp);
+        }
         self.place_within(stamp, frames, dropout_frames)
     }
 }
@@ -612,6 +661,16 @@ struct CaptureClock {
     last_sequence: Option<u64>,
     first_pts: Option<i64>,
     last_end_pts: Option<i64>,
+    /// Delivery-stamped packets mapped past the moment their PCM was read.
+    ahead: AheadClamps,
+}
+
+/// Delivery-stamped packets whose mapped end lay past the moment their PCM
+/// was read, by more than the anchor's uncertainty, and how far (#3214).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AheadClamps {
+    packets: u64,
+    max: Duration,
 }
 impl CaptureClock {
     fn push(&mut self, anchor: CaptureAnchor) -> Result<()> {
@@ -690,7 +749,7 @@ impl CaptureClock {
         // so the microsecond product overflows i64 (release test 147).
         let pts_us = i64::try_from(i128::from(clock_pts) * 1_000_000 / 48000)
             .context("PCM timestamp overflow")?;
-        let anchor = self
+        let anchor = *self
             .anchors
             .iter()
             .rev()
@@ -730,11 +789,23 @@ impl CaptureClock {
                 .checked_sub(Duration::from_micros((-delta_us) as u64))
         }
         .context("PCM capture timestamp overflow")?;
-        let end = start
+        let mut end = start
             .checked_add(Duration::from_secs_f64(packet.frames as f64 / 48000.0))
             .context("PCM capture timestamp overflow")?;
         if end > now + anchor.uncertainty + Duration::from_micros(25) {
-            bail!("PCM is ahead of its capture clock");
+            // An exact capture clock (AVFoundation, Pulse's own stamps) that
+            // runs ahead of the host is broken. A DirectShow packet is mapped
+            // through its smoothed stamp (`PulseTimeline`), and a
+            // delivery-stamped filter's stamp says when its capture thread
+            // ran, not when the audio was captured; the PCM in hand ended by
+            // now. It ends now, and the worker keeps the microphone (#3214:
+            // this stop silenced the field microphone for 7–9 s at a time).
+            if anchor.stamp_jitter.is_zero() {
+                bail!("PCM is ahead of its capture clock");
+            }
+            self.ahead.packets += 1;
+            self.ahead.max = self.ahead.max.max(end.saturating_duration_since(now));
+            end = now;
         }
         self.last_sequence = Some(packet.sequence);
         self.last_end_pts = Some(
@@ -1740,6 +1811,10 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-pcm".into())
             .spawn(move || {
+                // The session reads a closed queue as the stop and the
+                // failure slot as its reason: the queue stays open until the
+                // reason is recorded.
+                let keep_open = pcm_tx.clone();
                 let result = assemble_pcm(
                     protocol,
                     clock_pair,
@@ -1755,6 +1830,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                     fail(&assemble_failure, error.to_string());
                 }
                 assemble_stop.store(true, Ordering::Release);
+                drop(keep_open);
             })?,
     );
     Ok(CapturedInput {
@@ -1977,6 +2053,7 @@ fn assemble_pcm_with(
         last_sequence: None,
         first_pts: None,
         last_end_pts: None,
+        ahead: AheadClamps::default(),
     };
     let mut queued = VecDeque::<u8>::new();
     let mut diagnostics = CaptureDiagnostics::default();
@@ -1985,6 +2062,7 @@ fn assemble_pcm_with(
     let mut pulse = PulseTimeline::default();
     let mut last_diagnostic = time.now();
     let mut wall_watch = WallStepWatch::default();
+    let mut logged_dshow_format = false;
     let mut last_wall_check = time
         .now()
         .checked_sub(PULSE_WALL_CHECK_INTERVAL)
@@ -2012,6 +2090,19 @@ fn assemble_pcm_with(
                 false,
             );
             clock.push(dshow_anchor(&line, &clock_pair)?)?;
+            if !logged_dshow_format {
+                logged_dshow_format = true;
+                // Once per worker: what the device delivers, which a field
+                // bundle could not tell (#3214).
+                tracing::info!(
+                    rate = integer(&line, "rate=").unwrap_or_default(),
+                    channels = integer(&line, "channels=").unwrap_or_default(),
+                    bits = integer(&line, "bits=").unwrap_or_default(),
+                    format = integer(&line, "format=").unwrap_or_default(),
+                    packet_frames = integer(&line, "frames=").unwrap_or_default(),
+                    "DirectShow microphone format"
+                );
+            }
             continue;
         }
         if line.contains("VIDEORC_AVF_CLOCK_INVALID") {
@@ -2114,6 +2205,11 @@ fn assemble_pcm_with(
                 max_pcm_gap_frames = diagnostics.max_pcm_gap_frames,
                 stale_dropped_frames = diagnostics.stale_dropped_frames,
                 queue_full_dropped_frames = diagnostics.queue_full_dropped_frames,
+                held_late_packets = pulse.delivery.held_late,
+                lost_audio_events = pulse.delivery.lost,
+                clock_resyncs = pulse.delivery.resynced,
+                ahead_clamped_packets = clock.ahead.packets,
+                max_ahead_us = clock.ahead.max.as_micros() as u64,
                 "Capture worker interval diagnostics"
             );
             last_diagnostic = time.now();
@@ -2181,6 +2277,7 @@ mod tests {
                 last_sequence: None,
                 first_pts: None,
                 last_end_pts: None,
+                ahead: AheadClamps::default(),
             };
             let result = clock.interval(
                 PcmDescription {
@@ -2325,6 +2422,7 @@ mod tests {
             last_sequence: None,
             first_pts: None,
             last_end_pts: None,
+            ahead: AheadClamps::default(),
         }
     }
     fn pcm(n: u64, pts: i64, frames: usize) -> String {
@@ -2740,6 +2838,7 @@ mod tests {
             last_sequence: None,
             first_pts: None,
             last_end_pts: None,
+            ahead: AheadClamps::default(),
         };
         for (stamp, delay, callback) in records {
             clock
@@ -2793,6 +2892,7 @@ mod tests {
             last_sequence: None,
             first_pts: None,
             last_end_pts: None,
+            ahead: AheadClamps::default(),
         };
         exact
             .push(anchor(2595, 50.0, 325.9, Duration::ZERO))
@@ -2820,6 +2920,7 @@ mod tests {
             last_sequence: None,
             first_pts: None,
             last_end_pts: None,
+            ahead: AheadClamps::default(),
         };
         let count = late_ms.len() as i64;
         let mut timeline = PulseTimeline::default();
@@ -2998,6 +3099,249 @@ mod tests {
             "{position}"
         );
         assert_eq!(place(&mut timeline, 2_880 + 1_920).0, position + 960);
+    }
+
+    /// One 20 ms (960-frame) buffer from a delivery-stamped DirectShow
+    /// filter: stamped when the capture thread hands it over, less its
+    /// duration (plan 046 amendment 2026-10-28). Milliseconds on the run's
+    /// wall clock.
+    #[derive(Debug, Clone, Copy)]
+    struct Delivery {
+        stamp_ms: i64,
+        delivered_ms: i64,
+    }
+
+    /// A device whose buffer `k` holds audio from `20 k` ms and whose capture
+    /// thread hands it over `delay(k)` ms after its end, never before the
+    /// buffer ahead of it (1 ms apart at most, as the 1 ms clock stamps them).
+    fn deliveries(count: usize, delay: impl Fn(usize) -> i64) -> Vec<Delivery> {
+        let mut previous = i64::MIN;
+        (0..count)
+            .map(|k| {
+                let delivered_ms = (20 * k as i64 + 20 + delay(k)).max(previous + 1);
+                previous = delivered_ms;
+                Delivery {
+                    stamp_ms: delivered_ms - 20,
+                    delivered_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Runs `run` through the production clock records, placement and
+    /// interval mapping. Each PCM record is mapped `latency` after its
+    /// buffer's callback, as the assembler reads it. Returns each packet's
+    /// sample position and its mapped end, in µs on the run's clock, and the
+    /// packets the clock had to pull back to their read.
+    fn map_deliveries(
+        run: &[Delivery],
+        latency: Duration,
+    ) -> Result<(Vec<(i64, i64)>, AheadClamps)> {
+        let pair = ClockPair::sample().unwrap();
+        let wall_origin_100ns = pair.wall_ns as i64 / 100;
+        let mut clock = CaptureClock {
+            anchors: VecDeque::new(),
+            last_sequence: None,
+            first_pts: None,
+            last_end_pts: None,
+            ahead: AheadClamps::default(),
+        };
+        let mut timeline = PulseTimeline::default();
+        let mut mapped = Vec::new();
+        for (n, delivery) in run.iter().enumerate() {
+            let wall_100ns = wall_origin_100ns + delivery.delivered_ms * 10_000;
+            let line = format!(
+                "VIDEORC_DSHOW_CLOCK version=1 sample_100ns={} graph_100ns={} wall_before_100ns={wall_100ns} wall_after_100ns={wall_100ns} bytes=3840 frames=960 rate=48000 channels=2 bits=16 format=1",
+                delivery.stamp_ms * 10_000,
+                delivery.delivered_ms * 10_000,
+            );
+            clock.push(dshow_anchor(&line, &pair)?)?;
+            let (position, clock_pts) =
+                timeline.place_delivery_stamped(delivery.stamp_ms * 48, 960, DSHOW_DROPOUT_FRAMES);
+            let now =
+                pair.monotonic + Duration::from_millis(delivery.delivered_ms as u64) + latency;
+            let (_, end) = clock.interval_at(
+                PcmDescription {
+                    sequence: n as u64,
+                    pts: position,
+                    frames: 960,
+                },
+                clock_pts,
+                now,
+            )?;
+            let end_us = if end >= pair.monotonic {
+                end.duration_since(pair.monotonic).as_micros() as i64
+            } else {
+                -(pair.monotonic.duration_since(end).as_micros() as i64)
+            };
+            mapped.push((position, end_us));
+        }
+        Ok((mapped, clock.ahead))
+    }
+
+    /// The placement alone keeps every packet's end within the stamp jitter
+    /// of its read: the clock never had to pull one back.
+    fn assert_mapped_near_delivery(
+        run: &[Delivery],
+        (mapped, ahead): &(Vec<(i64, i64)>, AheadClamps),
+        latency_ms: i64,
+    ) {
+        assert_eq!(*ahead, AheadClamps::default(), "{mapped:?}");
+        for (n, (delivery, (_, end_us))) in run.iter().zip(mapped).enumerate() {
+            let read_us = (delivery.delivered_ms + latency_ms) * 1_000;
+            let allowed_us = read_us + DSHOW_STAMP_JITTER.as_micros() as i64;
+            assert!(
+                *end_us <= allowed_us,
+                "packet {n} ends {end_us} us, past its read at {read_us} us"
+            );
+        }
+    }
+
+    #[test]
+    fn a_delivery_delay_that_holds_then_recovers_keeps_pcm_on_its_clock() {
+        // #3214, the Iris Xe laptop's Cirrus Logic microphone at 1080p (GPU
+        // 3D engine 94 % busy): the worker stopped with "PCM is ahead of its
+        // capture clock", and the microphone was silent for 7-9 s until the
+        // session opened it again. A capture thread that hands buffers over
+        // 15 ms late for ten buffers stamps each of them 15 ms late: at the
+        // device's cadence that is lost audio, and the count moves on. When
+        // the thread catches up, every stamp sits 15 ms before the count, and
+        // the clock, slewing back 1 ms a packet, mapped the next packets'
+        // ends 14 ms past their callbacks: with the PCM read 1 ms after the
+        // callback, past the 10 ms jitter allowance.
+        let run = deliveries(150, |k| if (50..60).contains(&k) { 15 } else { 0 });
+        let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
+        assert_mapped_near_delivery(&run, &mapped, 1);
+        // What a delivery stamp cannot tell apart from lost audio still costs
+        // its 15 ms once, as a gap in the count; the count never runs back.
+        let steps: Vec<i64> = mapped
+            .0
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect();
+        let odd: Vec<_> = steps.iter().filter(|step| **step != 960).collect();
+        assert_eq!(odd, [&(960 + 15 * 48)], "{steps:?}");
+    }
+
+    #[test]
+    fn a_stall_burst_does_not_drag_the_clock_ahead_of_the_count() {
+        // A 300 ms capture-thread stall whose 15 held buffers arrive a
+        // millisecond apart, then the device's cadence again. Slewed 1 ms
+        // toward each late stamp, the clock ended 15 ms ahead of the count
+        // and the first buffers after the burst mapped past their callbacks.
+        let run = deliveries(120, |k| {
+            let normal = 20 * k as i64 + 20;
+            if (1_000..1_300).contains(&normal) {
+                1_300 - normal
+            } else {
+                0
+            }
+        });
+        let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
+        assert_mapped_near_delivery(&run, &mapped, 1);
+        assert!(
+            mapped.0.windows(2).all(|pair| pair[1].0 - pair[0].0 == 960),
+            "a stall is not lost audio: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_drain_after_a_stall_never_maps_pcm_into_the_future() {
+        // The held buffers come out one per 16 ms after a 200 ms stall: far
+        // enough apart to pass the device's cadence, so the count reads them
+        // as lost audio. The stamps then fall 4 ms a buffer behind the count.
+        let run = deliveries(150, |k| {
+            let normal = 20 * k as i64 + 20;
+            let drained = 1_200 + 16 * (k as i64 - 49);
+            if k >= 49 && drained > normal {
+                drained - normal
+            } else {
+                0
+            }
+        });
+        let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
+        assert_mapped_near_delivery(&run, &mapped, 1);
+    }
+
+    #[test]
+    fn lost_buffers_still_count_as_lost_audio_beside_held_and_resynced_ones() {
+        // Two of every five buffers lost for two seconds (the field bundle's
+        // 40 % before the stop): every loss lands in the count, exactly.
+        let lost = |k: usize| (50..150).contains(&k) && matches!(k % 5, 1 | 3);
+        let run: Vec<Delivery> = deliveries(200, |_| 0)
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| !lost(*k))
+            .map(|(_, delivery)| delivery)
+            .collect();
+        let mapped = map_deliveries(&run, Duration::from_millis(1)).unwrap();
+        assert_mapped_near_delivery(&run, &mapped, 1);
+        let gap: i64 = mapped
+            .0
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0 - 960)
+            .sum();
+        assert_eq!(gap, (50..150).filter(|k| lost(*k)).count() as i64 * 960);
+    }
+
+    #[test]
+    fn delivery_placement_counts_what_it_decided() {
+        let mut timeline = PulseTimeline::default();
+        let place = |timeline: &mut PulseTimeline, stamp: i64| {
+            timeline.place_delivery_stamped(stamp, 960, DSHOW_DROPOUT_FRAMES)
+        };
+        place(&mut timeline, 0);
+        place(&mut timeline, 960);
+        // 20 ms late, then confirmed at the device's cadence.
+        assert_eq!(place(&mut timeline, 2_880), (1_920, 1_920));
+        assert_eq!(place(&mut timeline, 3_840).1, 3_840);
+        // 15 ms early against the count: re-anchored on the stamp.
+        assert_eq!(place(&mut timeline, 4_800 - 720), (4_800, 4_080));
+        assert_eq!(
+            timeline.delivery,
+            DeliveryPlacementCounts {
+                held_late: 1,
+                lost: 1,
+                resynced: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_delivery_stamped_packet_ahead_of_its_read_ends_now_and_an_exact_one_still_stops() {
+        let now = Instant::now();
+        for (stamp_jitter, kept) in [(DSHOW_STAMP_JITTER, true), (Duration::ZERO, false)] {
+            let mut clock = CaptureClock {
+                anchors: VecDeque::from([CaptureAnchor {
+                    pts_us: 0,
+                    // 30 ms past the read, beyond the 12 ms uncertainty.
+                    captured_start: now + Duration::from_millis(10),
+                    input_duration: Some(Duration::from_millis(20)),
+                    uncertainty: Duration::from_millis(2) + stamp_jitter,
+                    stamp_jitter,
+                }]),
+                last_sequence: None,
+                first_pts: None,
+                last_end_pts: None,
+                ahead: AheadClamps::default(),
+            };
+            let result = clock.interval(
+                PcmDescription {
+                    sequence: 0,
+                    pts: 0,
+                    frames: 960,
+                },
+                now,
+            );
+            if kept {
+                assert_eq!(result.unwrap(), (0, now));
+                assert_eq!(clock.ahead.packets, 1);
+                assert_eq!(clock.ahead.max, Duration::from_millis(30));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("ahead of its capture clock"));
+            }
+        }
     }
 
     #[test]

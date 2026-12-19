@@ -688,10 +688,19 @@ struct ManagedProducer {
     stats: Arc<AudioCaptureStats>,
     stop: Option<mpsc::Sender<()>>,
     completion: Option<CompletionTicket>,
+    /// The capture's failure slot, when it has one: why a stopped capture
+    /// stopped (#3214: a field loss said only "stopped after 8.3 seconds").
+    failure: Option<ProducerFailure>,
     #[cfg(debug_assertions)]
     caption_injector: Option<crate::audio::CaptionContractTestAudioInjector>,
 }
 impl ManagedProducer {
+    /// What the capture recorded when it stopped, if anything.
+    fn failure_reason(&self) -> Option<String> {
+        self.failure
+            .as_ref()
+            .and_then(|failure| failure.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
     fn retire(mut self) -> CompletionTicket {
         self.stop.take();
         self.completion.take().expect("owned completion receipt")
@@ -820,6 +829,7 @@ impl ProducerSource {
                 stats: self.stats,
                 stop: Some(stop),
                 completion: Some(completion),
+                failure: self.failure,
                 #[cfg(debug_assertions)]
                 caption_injector: self.caption_injector,
             },
@@ -1475,6 +1485,9 @@ pub struct SourceLoss {
     pub generation: u64,
     pub device_name: String,
     pub after_ms: u64,
+    /// Why the capture stopped, as it recorded it (a capture worker's stop
+    /// reason), for the log; never shown as health copy.
+    pub detail: Option<String>,
 }
 
 /// A timeline loss that ended (plan 076): the source, which never stopped
@@ -3362,6 +3375,7 @@ fn push_microphone_loss(
     stats: &AudioCaptureStats,
     reason: SourceLossReason,
     generation: u64,
+    detail: Option<String>,
 ) {
     if let Some(after_ms) = stats.claim_source_loss_event() {
         let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -3373,6 +3387,7 @@ fn push_microphone_loss(
             generation,
             device_name,
             after_ms,
+            detail,
         });
     }
 }
@@ -6347,6 +6362,7 @@ fn run_bus_owned(
             Some(SourceLossReason::CaptureStopped) => {
                 *receiver = None;
                 microphone_fault = TimelineFault::default();
+                let detail = producer.as_ref().and_then(ManagedProducer::failure_reason);
                 {
                     let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
                     shared.owner_present = false;
@@ -6356,7 +6372,13 @@ fn run_bus_owned(
                     stats.mark_source_lost_at(Instant::now());
                 }
                 producer_stats = None;
-                push_microphone_loss(shared, &stats, SourceLossReason::CaptureStopped, generation);
+                push_microphone_loss(
+                    shared,
+                    &stats,
+                    SourceLossReason::CaptureStopped,
+                    generation,
+                    detail,
+                );
             }
             // Plan 076: buffers keep arriving but none place. The input is
             // healthy, so it stays open: reported once, re-anchored, and
@@ -6374,6 +6396,7 @@ fn run_bus_owned(
                         &stats,
                         SourceLossReason::TimelineRejected,
                         generation,
+                        None,
                     );
                 }
                 if microphone_fault.reanchor_after_output_catches_up(now, &stall) {
@@ -8364,6 +8387,31 @@ mod tests {
         );
     }
 
+    /// #3214: a microphone loss reads why its capture stopped from the
+    /// capture's failure slot, so the managed producer keeps the slot.
+    #[test]
+    fn a_managed_producer_keeps_its_capture_failure_slot_for_the_loss_reason() {
+        let (_frames, receiver) = mpsc::channel();
+        let failure: ProducerFailure = Arc::new(std::sync::Mutex::new(None));
+        let source = ProducerSource::system(
+            "microphone:windows-dshow:00".into(),
+            "Desk Mic".into(),
+            receiver,
+            Arc::new(AudioCaptureStats::default()),
+            failure.clone(),
+            Box::new(()),
+        );
+        let (stop, _stopped) = mpsc::channel();
+        let (_guard, completion) = completion_channel();
+        let (managed, _owner) = source.into_managed(stop, completion);
+        assert_eq!(managed.failure_reason(), None);
+        *failure.lock().unwrap() = Some("PCM is ahead of its capture clock".into());
+        assert_eq!(
+            managed.failure_reason().as_deref(),
+            Some("PCM is ahead of its capture clock")
+        );
+    }
+
     #[test]
     fn incident_worker_failure_requires_debug_build_and_both_opt_ins() {
         assert!(!super::incident_worker_open_failure_enabled(
@@ -9736,6 +9784,7 @@ mod tests {
             stats: Arc::new(AudioCaptureStats::default()),
             stop: None,
             completion: Some(completion),
+            failure: None,
             #[cfg(debug_assertions)]
             caption_injector: None,
         };
@@ -15558,6 +15607,7 @@ mod mix_tests {
                 stats: Arc::new(AudioCaptureStats::default()),
                 stop: None,
                 completion: Some(completion),
+                failure: None,
                 #[cfg(debug_assertions)]
                 caption_injector: None,
             },

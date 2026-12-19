@@ -7643,6 +7643,7 @@ async fn start_session_with_timeline(
                                     device_name,
                                     progress_beacon.media_micros() / 1_000,
                                     crate::session_audio::SourceLossReason::CaptureStopped,
+                                    None,
                                 );
                             }
                             // Stop already asked FFmpeg to close, or this
@@ -12029,6 +12030,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                 &source_loss_after_ms.device_name,
                 source_loss_after_ms.after_ms,
                 source_loss_after_ms.reason,
+                source_loss_after_ms.detail.as_deref(),
             );
             if microphone_auto_reopen_due(
                 source_loss_after_ms.reason,
@@ -12361,6 +12363,7 @@ fn emit_microphone_input_lost_health_event(
     device_name: &str,
     source_loss_after_ms: u64,
     reason: crate::session_audio::SourceLossReason,
+    detail: Option<&str>,
 ) {
     let timeline_rejected = reason == crate::session_audio::SourceLossReason::TimelineRejected;
     let message = if timeline_rejected {
@@ -12368,7 +12371,9 @@ fn emit_microphone_input_lost_health_event(
     } else {
         microphone_input_lost_message(device_name, source_loss_after_ms)
     };
-    state.emit_log("warn", &message);
+    // #3214: the log, which a support bundle keeps for the whole sitting,
+    // says why the capture stopped; the health copy stays plain.
+    state.emit_log("warn", microphone_loss_log_line(&message, detail));
     let _ = emit_health_event(
         state,
         Some(session_id),
@@ -12491,6 +12496,17 @@ async fn reopen_stopped_microphone(
                 "Microphone \"{device_name}\" could not be opened again after it stopped (attempt {attempt} of {MICROPHONE_AUTO_REOPEN_LIMIT})."
             ),
         );
+    }
+}
+
+/// The loss message, then the capture's own stop reason when it gave one.
+fn microphone_loss_log_line(message: &str, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => {
+            let detail: String = detail.chars().take(300).collect();
+            format!("{message} The capture stopped because: {detail}")
+        }
+        None => message.to_string(),
     }
 }
 
@@ -13320,6 +13336,7 @@ async fn monitor_session(
                 &source_loss_after_ms.device_name,
                 source_loss_after_ms.after_ms,
                 source_loss_after_ms.reason,
+                source_loss_after_ms.detail.as_deref(),
             );
         }
         state.emit_log(
@@ -33791,6 +33808,24 @@ mod tests {
         assert_eq!(
             microphone_input_lost_message("Desk Mic", 92_345),
             "Microphone \"Desk Mic\" stopped after 92.3 seconds. Videorc replaced the missing input with silence."
+        );
+    }
+
+    #[test]
+    fn a_microphone_loss_log_line_carries_the_capture_stop_reason_bounded() {
+        // #3214: the field bundle's loss said only "stopped after 8.3
+        // seconds"; the reason was in a tracing line the bundle had dropped.
+        let message = microphone_input_lost_message("Desk Mic", 8_300);
+        assert_eq!(
+            microphone_loss_log_line(&message, Some("PCM is ahead of its capture clock")),
+            format!("{message} The capture stopped because: PCM is ahead of its capture clock")
+        );
+        assert_eq!(microphone_loss_log_line(&message, None), message);
+        assert_eq!(microphone_loss_log_line(&message, Some("  ")), message);
+        let long = microphone_loss_log_line(&message, Some(&"x".repeat(1_000)));
+        assert_eq!(
+            long.len(),
+            message.len() + " The capture stopped because: ".len() + 300
         );
     }
 
