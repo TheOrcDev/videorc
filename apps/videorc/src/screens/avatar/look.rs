@@ -204,6 +204,58 @@ fn refusal(error: &videorc_app_core::client::RpcError) -> (String, String) {
     )
 }
 
+/// Import moves…'s context: "Couldn't import these moves".
+const IMPORT_THE_MOVES: UserErrorContext = UserErrorContext {
+    action: "import",
+    object: "these moves",
+};
+/// Electron gave the pack's decode and checks 60 s (`requestBackendAdmin`).
+const PET_IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The backend's refusal of the pack itself (`COHOST_PET_INVALID`).
+const PET_INVALID: &str = "cohost-pet-invalid";
+/// A pet folder that couldn't be read or copied, in plain words.
+const PET_FOLDER_UNREADABLE: &str = "Couldn't read that folder. Choose it again.";
+const PET_COPY_FAILED: &str = "Couldn't copy these moves into Videorc. Try again.";
+
+/// `cohost.pet.import` on an admin socket of its own (the method is
+/// admin-only), keeping the backend's code so the refusal can be read.
+async fn register_pet_pack(
+    bootstrap: &videorc_app_core::process::BackendBootstrap,
+    token: String,
+) -> Result<Value, videorc_app_core::client::RpcError> {
+    const METHOD: &str = "cohost.pet.import";
+    let socket = videorc_app_core::client::BackendSocket::connect(
+        &bootstrap.admin(),
+        PET_IMPORT_TIMEOUT,
+        PET_IMPORT_TIMEOUT,
+    )
+    .await
+    .map_err(|_| videorc_app_core::client::RpcError::not_connected(METHOD))?;
+    let result = socket
+        .request_with_timeout(METHOD, json!({ "folderToken": token }), PET_IMPORT_TIMEOUT)
+        .await;
+    socket.close().await;
+    result
+}
+
+/// Videorc away before the import could start.
+fn import_offline() -> String {
+    let copy = user_error_message(Failure::Offline, Some(IMPORT_THE_MOVES));
+    format!("{}. {}", copy.title, copy.description)
+}
+
+/// The importer's words for a refused `cohost.pet.import`: the backend's
+/// own sentence about the pack (what the folder lacks, as Electron showed
+/// it), else plain words, never a method, a code or a transport's text.
+pub(super) fn import_refusal(error: &videorc_app_core::client::RpcError) -> String {
+    let message = error.message.trim();
+    if error.code == PET_INVALID && !message.is_empty() && !message.contains("folder token") {
+        return message.to_string();
+    }
+    let copy = user_error_message(Failure::Rpc(error), Some(IMPORT_THE_MOVES));
+    format!("{}. {}", copy.title, copy.description)
+}
+
 impl AvatarScreen {
     // --- The look's controller (`use-buddy-look.ts`) ----------------------
 
@@ -665,7 +717,7 @@ impl AvatarScreen {
             prompt: Some("Import moves".into()),
         });
         let root = self.user_data_dir.join(pictures::BUDDY_ASSETS_FOLDER);
-        let backend = self.studio.backend().clone();
+        let backend = self.backend.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let folder = match picked.await {
@@ -679,18 +731,22 @@ impl AvatarScreen {
                 }
             };
             let job = runtime.spawn(async move {
+                // The admin credential of the backend that is ready now:
+                // `cohost.pet.import` is admin-only, as Electron's main
+                // registered the pack it copied (`requestBackendAdmin`).
+                let bootstrap = backend.borrow().bootstrap().cloned();
+                let Some(bootstrap) = bootstrap else {
+                    return Err(import_offline());
+                };
                 let pack_id = uuid::Uuid::new_v4().to_string();
                 let target = root.join(&persona_id).join("pets").join(&pack_id);
                 copy_pet_folder(&folder, &target)?;
                 let token = format!("{persona_id}/pets/{pack_id}");
-                match backend
-                    .request("cohost.pet.import", json!({ "folderToken": token }))
-                    .await
-                {
+                match register_pet_pack(&bootstrap, token).await {
                     Ok(summary) => Ok((pack_id, summary)),
                     Err(error) => {
                         let _ = std::fs::remove_dir_all(&target);
-                        Err(error.message)
+                        Err(import_refusal(&error))
                     }
                 }
             });
@@ -878,16 +934,21 @@ fn copy_pet_folder(source: &Path, target: &Path) -> Result<(), String> {
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     let mut visit = |folder: &Path, prefix: &str| -> Result<(), String> {
         let mut entries: Vec<_> = std::fs::read_dir(folder)
-            .map_err(|error| error.to_string())?
+            .map_err(|_| PET_FOLDER_UNREADABLE.to_string())?
             .filter_map(Result::ok)
             .collect();
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().to_string();
             let file = format!("{prefix}{name}");
-            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            let kind = entry
+                .file_type()
+                .map_err(|_| PET_FOLDER_UNREADABLE.to_string())?;
             if kind.is_file() && is_pet_file_name(&file) {
-                let size = entry.metadata().map_err(|error| error.to_string())?.len();
+                let size = entry
+                    .metadata()
+                    .map_err(|_| PET_FOLDER_UNREADABLE.to_string())?
+                    .len();
                 files.push((file, entry.path(), size));
             }
         }
@@ -909,7 +970,8 @@ fn copy_pet_folder(source: &Path, target: &Path) -> Result<(), String> {
         return Err(PACK_TOO_LARGE.into());
     }
     let copy = || -> Result<(), String> {
-        std::fs::create_dir_all(target.join("sources")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(target.join("sources"))
+            .map_err(|_| PET_COPY_FAILED.to_string())?;
         for (file, path, _) in &files {
             let parts = Path::new(file);
             if !parts
@@ -918,7 +980,7 @@ fn copy_pet_folder(source: &Path, target: &Path) -> Result<(), String> {
             {
                 return Err(PACK_TOO_LARGE.into());
             }
-            std::fs::copy(path, target.join(parts)).map_err(|error| error.to_string())?;
+            std::fs::copy(path, target.join(parts)).map_err(|_| PET_COPY_FAILED.to_string())?;
         }
         if !files
             .iter()
@@ -1691,6 +1753,54 @@ fn release_draft_pictures(pictures: &mut BTreeMap<String, Arc<Image>>, cx: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug hunt 2026-12-19 record 1.1: a refused Import moves… never shows
+    /// the backend's admission text, a code or a transport's words; the
+    /// pack's own refusal (what the folder lacks) still reads as written.
+    #[test]
+    fn import_refusal_is_plain_words_but_keeps_the_packs_own_reason() {
+        use videorc_app_core::client::RpcError;
+        let admission = RpcError::new(
+            "cohost.pet.import",
+            "forbidden-method",
+            "This backend method is restricted to Electron main.",
+        );
+        let text = import_refusal(&admission);
+        assert!(text.starts_with("Couldn't import these moves."), "{text}");
+        assert!(!text.contains("Electron"), "{text}");
+
+        let offline = import_refusal(&RpcError::not_connected("cohost.pet.import"));
+        assert!(offline.starts_with("Couldn't import these moves."), "{offline}");
+        assert!(!offline.contains("not-connected"), "{offline}");
+
+        let pack = RpcError::new(
+            PET_INVALID,
+            PET_INVALID,
+            "The manifest needs a neutral gaze frame.",
+        );
+        assert_eq!(import_refusal(&pack), "The manifest needs a neutral gaze frame.");
+
+        let token = RpcError::new(
+            "cohost.pet.import",
+            PET_INVALID,
+            "The folder token is not `<personaId>/pets/<packId>`.",
+        );
+        assert!(import_refusal(&token).starts_with("Couldn't import these moves."));
+    }
+
+    /// The copy's own failures read as plain words, never an io error.
+    #[test]
+    fn an_unreadable_pet_folder_is_plain_words() {
+        let missing = std::env::temp_dir().join(format!(
+            "videorc-no-such-pet-folder-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let target = missing.join("copy");
+        assert_eq!(
+            copy_pet_folder(&missing, &target),
+            Err(PET_FOLDER_UNREADABLE.to_string())
+        );
+    }
 
     fn row(id: &str, source: &str) -> PackRow {
         PackRow {

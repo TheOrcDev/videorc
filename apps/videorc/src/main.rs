@@ -942,6 +942,7 @@ fn main() -> Result<()> {
             screens::avatar::AvatarScreen::new(
                 studio.clone(),
                 core_handle.clone(),
+                backend_state.clone(),
                 paths.user_data_dir.clone(),
                 cx,
             )
