@@ -1749,3 +1749,14 @@ async fn the_library_follows_clean_cut_jobs() {
     );
     assert!(LIBRARY_EVENTS.contains(&CLEAN_CUT_STATUS_EVENT));
 }
+
+/// U18: a take nobody renamed shows its moment once.
+#[test]
+fn an_automatic_title_is_recognised_and_a_chosen_one_is_kept() {
+    assert!(is_automatic_title("Session 2026-12-12 18:49"));
+    assert!(is_automatic_title(" Session 2026-12-12 18:49 "));
+    assert!(!is_automatic_title("Session with Theo"));
+    assert!(!is_automatic_title("Session 2026-12-12"));
+    assert!(!is_automatic_title("My take 2026-12-12 18:49"));
+    assert!(!is_automatic_title(""));
+}

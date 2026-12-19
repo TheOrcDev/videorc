@@ -646,11 +646,7 @@ pub(super) fn background_slot_tile(
         .map(ImageSource::from);
     let pictured = picture.is_some();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
+    let (scrim, feather) = name_scrim(t);
 
     let tile_label = match status {
         BackgroundAssetSlotStatus::Empty => format!("Import into {name}"),
@@ -728,9 +724,13 @@ pub(super) fn background_slot_tile(
         .items_center()
         .gap(px(4.))
         .px(px(8.))
-        .pt(px(20.))
+        .pt(px(4.))
         .pb(px(4.))
-        .when(pictured, |strip| strip.bg(fade))
+        .when(pictured, |strip| {
+            strip
+                .bg(scrim)
+                .child(name_feather(feather, NAME_FEATHER_PX))
+        })
         .child(
             div()
                 .flex_1()
@@ -1002,11 +1002,7 @@ pub(super) fn replace_background_dialog(
         })
         .unwrap_or_default();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
+    let (scrim, feather) = name_scrim(t);
 
     let mut grid = Gallery::new("images-replace-grid").rows_of_five(true);
     let slot_ids: Vec<String> = panel.registry.slots.iter().map(|s| s.id.clone()).collect();
@@ -1058,9 +1054,13 @@ pub(super) fn replace_background_dialog(
                 .w_full()
                 .min_w(px(0.))
                 .px(px(6.))
-                .pt(px(12.))
+                .pt(px(4.))
                 .pb(px(4.))
-                .when(pictured, |strip| strip.bg(fade))
+                .when(pictured, |strip| {
+                    strip
+                        .bg(scrim)
+                        .child(name_feather(feather, NAME_FEATHER_PX / 2.))
+                })
                 .child(
                     div()
                         .min_w(px(0.))
@@ -1143,6 +1143,37 @@ pub(super) fn replace_background_dialog(
                 });
             }),
     )
+}
+
+/// How far the name strip's scrim feathers up into the picture.
+const NAME_FEATHER_PX: f32 = 16.;
+
+/// The name strip over a picture (UI audit U15): a near-opaque band of the
+/// theme's ground under the words, so 12 px text keeps AA over the
+/// brightest art, and a feather above it into the picture. The old fade ran
+/// from 95% to nothing across the words, so white text sat on half-clear
+/// ground over bright art.
+fn name_scrim(t: &Theme) -> (gpui::Hsla, gpui::Background) {
+    let band = with_alpha(t.background, 0.9);
+    (
+        hsla(band),
+        linear_gradient(
+            0.,
+            linear_color_stop(hsla(band), 0.),
+            linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
+        ),
+    )
+}
+
+/// The feather above the band: decoration, never a hit target.
+fn name_feather(feather: gpui::Background, height: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-height))
+        .h(px(height))
+        .bg(feather)
 }
 
 #[cfg(test)]

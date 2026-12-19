@@ -147,6 +147,15 @@ pub fn power_button_label(tab_label: &str, title: &str) -> String {
     format!("Open {tab_label} settings for {title}")
 }
 
+/// A power's button words (UI audit U11): "Open Chat settings", never the
+/// tab's bare name, so four rows don't read "Chat, Chat, Chat, Voice".
+pub fn power_button_text(tab_label: &str) -> String {
+    format!("Open {tab_label} settings")
+}
+
+/// U11: the button beside "Allow it under Cloud AI.": the consent dialog.
+pub const ALLOW_CLOUD_AI_ACTION: &str = "Allow cloud AI…";
+
 /// `CloudAiSection` (`buddy-tab.tsx`).
 pub const CLOUD_AI_TITLE: &str = "Cloud AI";
 pub const CLOUD_AI_DESCRIPTION: &str =
@@ -726,6 +735,12 @@ mod tests {
             "Its files are deleted from this computer and from your Videorc library, so no other computer gets them. Making it again uses one of your creations. Grum goes back to Still."
         );
         assert_eq!(counter(12, 600), "12/600");
+        assert_eq!(power_button_text("Chat"), "Open Chat settings");
+        assert_eq!(power_button_text("Voice"), "Open Voice settings");
+        assert!(
+            power_button_label("Chat", "Never miss a question")
+                .starts_with(&power_button_text("Chat"))
+        );
     }
 
     #[test]

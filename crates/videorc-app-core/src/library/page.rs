@@ -682,12 +682,17 @@ fn row_menu(
         } else {
             "waveform-muted"
         };
+        // U17: an item that can't run says why (a running cleanup says
+        // how far along it is).
         open.push(item(
             MenuId::NoiseCleanup,
             label,
             icon,
             cleanup.menu_action.is_none(),
-            None,
+            cleanup
+                .disabled_reason
+                .map(str::to_string)
+                .or_else(|| cleanup.detail.clone()),
         ));
     }
     open.extend([
@@ -829,9 +834,20 @@ fn row_view(
     let finalizing = is_finalizing(session);
     let stopped = separate_file_stopped(session);
     let clean_cut = session.clean_cut_of_session_id.is_some();
-    let title = library_title(&session.title);
+    // U18: a take nobody renamed is named by its moment, once: the title is
+    // the day and time, and the line under it says only the rest.
+    let automatic = is_automatic_title(&session.title);
+    let title = if automatic {
+        day_label(&session.started_at)
+    } else {
+        library_title(&session.title)
+    };
 
-    let mut meta = day_label(&session.started_at);
+    let mut meta = if automatic {
+        String::new()
+    } else {
+        day_label(&session.started_at)
+    };
     if file_path.is_none() && !live {
         meta.push_str(copy::NO_LOCAL_FILE);
     }
@@ -850,6 +866,7 @@ fn row_view(
     {
         meta.push_str(&format!(" · {note}"));
     }
+    let meta = meta.strip_prefix(" · ").map(str::to_string).unwrap_or(meta);
 
     let scene = if let Some(label) = session
         .recording_role

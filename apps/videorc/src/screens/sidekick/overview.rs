@@ -90,6 +90,20 @@ pub fn render_overview(
                 reason.clone(),
             )));
     }
+    // U11: "Allow it under Cloud AI." points below the fold, so the way to
+    // allow it is a button: the consent dialog, which says what cloud AI
+    // does and holds the same switch's Allow.
+    let allow_cloud_ai =
+        (view.status.reason.as_deref() == Some(words::CONSENT_OFF_REASON)).then(|| {
+            let entity = entity.clone();
+            Button::new("sidekick-allow-cloud-ai")
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Xs)
+                .label(words::ALLOW_CLOUD_AI_ACTION)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |screen, cx| screen.ask_consent(window, cx));
+                })
+        });
     if let Some(detail) = view.status.detail.as_ref() {
         status_words = status_words.child(div().w_full().child(static_text_with_id(
             "sidekick-live-status-detail",
@@ -189,7 +203,8 @@ pub fn render_overview(
                         .text_color(foreground)
                         .child(words::PAGE_TITLE),
                 )
-                .child(status_words),
+                .child(status_words)
+                .children(allow_cloud_ai.map(|button| div().flex().pt(px(4.)).child(button))),
         )
         .child(live_switch)
         .child(open_stream_manager);
@@ -284,7 +299,7 @@ pub fn render_overview(
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .accessibility_label(words::power_button_label(label, title))
-                        .label(label)
+                        .label(words::power_button_text(label))
                         .on_click(move |_, _, cx| {
                             let index = match tab_id.as_str() {
                                 "chat" => 1,
