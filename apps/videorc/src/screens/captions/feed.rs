@@ -15,12 +15,28 @@ use serde_json::Value;
 use videorc_app_core::account::entitlements::{EntitlementGate, cloud_ai_upload_gate};
 use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, methods};
 use videorc_app_core::livestream::captions_preflight;
+use videorc_app_core::client::RpcError;
 use videorc_app_core::protocol::{EntitlementsSnapshot, RecordingState};
+use videorc_app_core::user_error::{Failure, UserErrorContext, user_error_message};
 use videorc_app_core::{BackendClient, BackendEvent, Studio, StudioSnapshot};
 
 use super::burn::Burn;
 
 pub type AppStudio = Studio<BackendClient>;
+
+/// Electron's `toastUserError(error, { action: 'start', object: 'live
+/// captions' })` as the page's alert line: plain words, never the request's
+/// raw `captions.start failed: … (code)` text.
+pub fn start_error_text(error: &RpcError) -> String {
+    let copy = user_error_message(
+        Failure::Rpc(error),
+        Some(UserErrorContext {
+            action: "start",
+            object: "live captions",
+        }),
+    );
+    format!("{}. {}", copy.title, copy.description)
+}
 
 /// The one feed, for the page and the reader window.
 pub struct FeedGlobal(pub Entity<CaptionsFeed>);
@@ -391,7 +407,7 @@ impl CaptionsFeed {
                                 })
                             })
                         }
-                        Ok(Err(error)) => Some(error.to_string()),
+                        Ok(Err(error)) => Some(start_error_text(&error)),
                         Err(_) => Some("Live captions didn't start.".into()),
                     };
                 }
@@ -446,5 +462,31 @@ pub fn platform() -> &'static str {
         "win32"
     } else {
         "linux"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug hunt 2026-12-19 record 8.1: a refused `captions.start` never
+    /// shows the method, the backend's message or its code.
+    #[test]
+    fn start_error_text_is_plain_words() {
+        let refused = RpcError::new(
+            "captions.start",
+            "captions-start-failed",
+            "speech engine exited with status 3",
+        );
+        let text = start_error_text(&refused);
+        assert!(text.starts_with("Couldn't start live captions."), "{text}");
+        assert!(!text.contains("captions.start"), "{text}");
+        assert!(!text.contains("captions-start-failed"), "{text}");
+        assert!(!text.contains("status 3"), "{text}");
+
+        let offline = start_error_text(&RpcError::not_connected("captions.start"));
+        assert!(offline.starts_with("Couldn't start live captions."), "{offline}");
+        assert!(offline.contains("reconnecting"), "{offline}");
+        assert!(!offline.contains("not-connected"), "{offline}");
     }
 }
