@@ -117,6 +117,10 @@ pub mod copy {
     pub const THEME_DARK: &str = "Dark";
     pub const THEME_SYSTEM: &str = "System";
     pub const ANIMATE_SCENE_CHANGES: &str = "Animate scene changes";
+    /// The menu bar item's switch (macOS only).
+    pub const MENU_BAR_ITEM: &str = "Show Videorc in the menu bar";
+    pub const MENU_BAR_ITEM_DESCRIPTION: &str =
+        "Start and stop recording from the menu bar, even when Videorc's window is closed.";
 
     pub const CHAT: &str = "Chat";
     pub const CHAT_DESCRIPTION: &str =
@@ -308,6 +312,9 @@ pub struct GeneralInput<'a> {
     pub usage: &'a Loaded<UsageStats>,
     /// `srtInput.get`, `None` until it answered (plan 255).
     pub srt_input: Option<&'a videorc_protocol::SrtInputState>,
+    /// The Studio settings' `showMenuBarItem`
+    /// (`StudioSettings::show_menu_bar_item`); its row shows on macOS only.
+    pub show_menu_bar_item: bool,
     /// `firstRunReplayLocked`: a recording or livestream starts, runs or
     /// stops (the Clips ring alone is no session).
     pub session_active: bool,
@@ -352,11 +359,21 @@ pub struct GeneralView {
     pub usage_env_disabled: bool,
     /// The SRT input switch's state; `None` hides it (D9: macOS only).
     pub srt_input: Option<bool>,
+    /// Show Videorc in the menu bar's state; `None` hides it: only macOS has
+    /// the menu bar item so far (Windows' notification area and Linux's tray
+    /// come later).
+    pub menu_bar_item: Option<bool>,
     pub elsewhere: Vec<ElsewhereRow>,
 }
 
 /// The shell's word for what this build has not got yet.
 pub const NOT_IN_THIS_BUILD: &str = "Not in this build yet.";
+
+/// Whether this platform (`runtimeInfo.platform`) has the menu bar item:
+/// macOS (`darwin`) only so far.
+pub fn menu_bar_item_supported(platform: &str) -> bool {
+    platform == "darwin"
+}
 
 /// General's view.
 pub fn general_view(input: &GeneralInput<'_>) -> GeneralView {
@@ -411,6 +428,7 @@ pub fn general_view(input: &GeneralInput<'_>) -> GeneralView {
             .srt_input
             .filter(|state| state.supported)
             .map(|state| state.enabled),
+        menu_bar_item: menu_bar_item_supported(input.platform).then_some(input.show_menu_bar_item),
         elsewhere: vec![
             ElsewhereRow {
                 id: "account",
@@ -546,6 +564,7 @@ mod tests {
             chat,
             usage,
             srt_input: None,
+            show_menu_bar_item: true,
             session_active: false,
             first_run_ported: false,
             account_name: None,
@@ -579,6 +598,44 @@ mod tests {
             let mut on_macos = input(&chat, &usage);
             on_macos.srt_input = Some(&state);
             assert_eq!(general_view(&on_macos).srt_input, Some(enabled));
+        }
+    }
+
+    #[test]
+    fn the_menu_bar_switch_shows_only_on_macos_with_the_stored_state() {
+        let chat = Loaded::default();
+        let usage = Loaded::default();
+        for shown in [true, false] {
+            let mut mac = input(&chat, &usage);
+            mac.show_menu_bar_item = shown;
+            assert_eq!(general_view(&mac).menu_bar_item, Some(shown));
+        }
+        for platform in ["win32", "linux", ""] {
+            for shown in [true, false] {
+                let mut elsewhere = input(&chat, &usage);
+                elsewhere.platform = platform;
+                elsewhere.show_menu_bar_item = shown;
+                assert_eq!(
+                    general_view(&elsewhere).menu_bar_item,
+                    None,
+                    "{platform:?} has no menu bar item yet"
+                );
+            }
+        }
+        assert!(menu_bar_item_supported("darwin"));
+        assert!(!menu_bar_item_supported("win32") && !menu_bar_item_supported("linux"));
+    }
+
+    #[test]
+    fn the_menu_bar_switch_words_follow_the_copy_rules() {
+        assert_eq!(copy::MENU_BAR_ITEM, "Show Videorc in the menu bar");
+        assert_eq!(
+            copy::MENU_BAR_ITEM_DESCRIPTION,
+            "Start and stop recording from the menu bar, even when Videorc's window is closed."
+        );
+        for words in [copy::MENU_BAR_ITEM, copy::MENU_BAR_ITEM_DESCRIPTION] {
+            assert!(!words.contains('\u{2014}'), "no em dash: {words}");
+            assert!(!words.contains("..."), "one … character: {words}");
         }
     }
 

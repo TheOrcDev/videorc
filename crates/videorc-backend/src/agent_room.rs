@@ -378,7 +378,7 @@ pub async fn set_cloud_recording(
     let result = if on {
         context.recording_start().await
     } else {
-        context.recording_stop().await
+        context.recording_stop_of(None).await
     }
     .map_err(|error| ("cloud-recording-failed", format!("{error:#}")));
     answer(

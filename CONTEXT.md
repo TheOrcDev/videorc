@@ -477,6 +477,19 @@ The rule, and its switch in Settings → General → Notifications, that only an
 urgent notification pops up while a recording or a livestream runs.
 _Avoid_: Do not disturb, DND, focus mode
 
+**Menu bar item**:
+Videorc's icon in the macOS menu bar (plan 265). A click opens its menu,
+never a recording: the status bar's words and clock ("Recording 2:05"),
+then "Start recording", or while something runs "Stop recording" or "End
+livestream" (a talk show's livestream ends in the Studio), then "Open
+Videorc" and "Quit Videorc". Its icon turns red
+only while a recording or a livestream runs. The switch is "Show Videorc in
+the menu bar" in Settings → General. When the ports land, Windows calls the
+same place the notification area and Linux the system tray; copy takes the
+platform's word.
+_Avoid_: tray (on macOS), status bar icon (the status bar is the Studio's),
+menulet
+
 ### Agents
 
 **Agents**:

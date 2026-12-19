@@ -91,6 +91,40 @@ One verb pair on every surface (plan 174 S2.2). The strings live in
 | ⌘K                    | "Start recording", "Go live…"; while running "Stop recording", "End livestream" |
 | Shortcut labels       | "Record / stop recording", "Go Live / end livestream"                           |
 | An Upcoming event     | "Use for Go Live…"                                                              |
+| Menu bar item         | "Start recording"; while running "Stop recording", "End livestream" (below)     |
+
+### The menu bar item
+
+The macOS menu bar item (plan 265) speaks the Studio's words; its strings
+live in the core, never as literals in the app: its own in
+`desktop/status_item.rs`, the transport's in `studio/transport.rs`, "Start
+recording" in `livestream/go_live_copy.rs` (shared with ⌘K) and the
+setting's in `settings_page/mod.rs`.
+
+- The first line is the status bar's own words and clock, disabled: "Ready",
+  "Recording 2:05", "On air 12:04", "On air · Rec 12:04", "Starting…",
+  "Stopping…", "Videorc is reconnecting…".
+- The action is ⌘K's: "Start recording"; while something runs "Stop
+  recording" or "End livestream" (no "…": the confirmation does the asking),
+  and the Studio's "Stopping…", "Force stop" and "Cancel livestream" when
+  the Record button shows them.
+- Under it, a disabled line when there is one: the reason Start recording
+  is disabled, verbatim ("Videorc's recorder isn't available. Export a
+  support bundle from Health."), "Wait for Go Live's checks to finish."
+  while they run, "Starting Videorc's capture engine…" before the backend
+  has been read, or "Your recording stops too." while on air.
+- A talk show's livestream ends in the Studio: the item says "On air" for
+  it but offers no End livestream. While the local session rests ("Ready",
+  or "Failed" until the next status), the room's "On air" or "Recording"
+  takes its word.
+- Then "Open Videorc" and "Quit Videorc".
+- Its name for a screen reader: "Videorc, Ready", "Videorc, Recording",
+  "Videorc, On air". No clock.
+- The setting reads "Show Videorc in the menu bar" · "Start and stop
+  recording from the menu bar, even when Videorc's window is closed." It
+  shows on macOS only until the Windows ("notification area") and Linux
+  ("system tray") items land; each platform's word comes from a platform
+  helper, never a literal.
 
 ## Words to use
 

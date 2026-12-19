@@ -14762,7 +14762,13 @@ async fn handle_text_message_with_role(
                 let result = if command.method == "cloud.recording.start" {
                     context.recording_start().await
                 } else {
-                    context.recording_stop().await
+                    // `showId`, when given, holds the stop to that show
+                    // (plan 265: a queued menu bar click).
+                    let show_id = command
+                        .params
+                        .get("showId")
+                        .and_then(serde_json::Value::as_str);
+                    context.recording_stop_of(show_id).await
                 };
                 match result {
                     Ok(status) => ServerResponse::ok(command.id, status),

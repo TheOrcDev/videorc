@@ -437,6 +437,39 @@ pub fn watch_increase_contrast(
     }
 }
 
+/// Puts the menu bar item in the menu bar, its menu's commands sent on
+/// `sender` (plan 265). True when it shows. macOS only so far: Windows'
+/// notification area and Linux's tray answer false until they land.
+pub fn install_status_item(
+    sender: tokio::sync::mpsc::UnboundedSender<
+        videorc_app_core::desktop::status_item::StatusItemClick,
+    >,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::status_item::install(sender)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = sender;
+        false
+    }
+}
+
+/// Shows `model` on the menu bar item, when it is installed.
+pub fn update_status_item(model: &videorc_app_core::desktop::status_item::StatusItemModel) {
+    #[cfg(target_os = "macos")]
+    macos::status_item::update(model);
+    #[cfg(not(target_os = "macos"))]
+    let _ = model;
+}
+
+/// Takes the menu bar item out of the menu bar, when it is there.
+pub fn remove_status_item() {
+    #[cfg(target_os = "macos")]
+    macos::status_item::remove();
+}
+
 /// How this computer writes a day and a time (`format::day_label`), as
 /// `Intl.DateTimeFormat` with the system locale writes it in Electron: on
 /// macOS the system's own pattern for the user's region and 12/24-hour

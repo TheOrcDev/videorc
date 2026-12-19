@@ -169,6 +169,8 @@ What GPUI costs, also from the source:
   `Shell_NotifyIcon` nor `RegisterHotKey` appears in the snapshot). Videorc
   has no tray today; global shortcuts come from a small crate
   ([Electron's jobs](#every-electron-job-and-its-replacement)).
+  (2026-12-14: the macOS menu bar item is [plan 265](265-menu-bar-record.md),
+  built on AppKit outside GPUI.)
 
 ## GPUI today
 
@@ -592,7 +594,7 @@ silently or being dropped on import.
 | Proof surfaces | `:8025`, `:8069` | Gone: every platform has a real preview route |
 | App menu | `main/app-menu.ts:152` | `cx.set_menus` (`gpui-pre src/platform.rs:522`) |
 | Edit context menu with spelling | `main/context-menu.ts:67` | The input's own menu (gpui-component); spelling suggestions wait (D13) |
-| Tray, dock menu, login items | none today | None needed |
+| Tray, dock menu, login items | none today | None needed (2026-12-14: a macOS menu bar item is [plan 265](265-menu-bar-record.md); Windows and Linux follow it) |
 | Global shortcuts | `index.ts:931-1013`, `main/global-shortcut-lifecycle.ts` | The `global-hotkey` crate on macOS and Windows (as `videorc-rust` does); the GlobalShortcuts portal on Wayland (plan 257 S11) |
 | Shortcut recorder | `before-input-event` (`:3141`) | GPUI key and modifier events |
 | System notifications | watchdog (`:19712`), update ready (`main/updater.ts:381`) | GPUI's system notifications (`gpui-pre-macos src/system_notifications.rs`, `gpui-pre-windows src/system_notifications.rs`); in-app toasts and the notification centre are GPUI views |

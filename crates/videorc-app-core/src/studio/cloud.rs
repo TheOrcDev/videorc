@@ -17,7 +17,7 @@
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::screen_views::cloud_recording_active;
+use super::screen_views::{cloud_recording_active, talk_show_room};
 use super::{Studio, StudioBackend};
 use crate::client::RpcError;
 use crate::guests::session::{
@@ -641,7 +641,15 @@ impl<B: StudioBackend> Studio<B> {
     /// toast under the cloud's id: "Couldn't stop the cloud recording". A
     /// click while the request is out does nothing.
     pub async fn stop_cloud_recording(&self) -> bool {
+        self.stop_cloud_recording_of(None).await
+    }
+
+    /// [`Self::stop_cloud_recording`] for the show `expected` names, when the
+    /// caller saw one (the menu bar item's click): another show's recording
+    /// is left alone, with no toast (the click was for one that ended).
+    pub async fn stop_cloud_recording_of(&self, expected: Option<String>) -> bool {
         let mut waiting = false;
+        let mut other_show = false;
         let mut began = false;
         let mut show_id = None;
         self.edit_cloud(|state| {
@@ -655,6 +663,10 @@ impl<B: StudioBackend> Studio<B> {
                 .and_then(|status| status.show.as_ref())
                 .map(|show| show.id.clone())
                 .filter(|id| !id.is_empty());
+            if expected.is_some() && show_id != expected {
+                other_show = true;
+                return false;
+            }
             began = cloud_recording_active(state.status.as_ref())
                 && show_id
                     .as_ref()
@@ -662,7 +674,7 @@ impl<B: StudioBackend> Studio<B> {
             state.recording_stop_pending = began;
             began
         });
-        if waiting {
+        if waiting || other_show {
             return false;
         }
         if !began {
@@ -670,11 +682,25 @@ impl<B: StudioBackend> Studio<B> {
             return false;
         }
         let _pending = RecordingStopPending(&self.cloud_tx);
-        let stopped = match self.cloud_request(RECORDING_STOP, Value::Null).await {
+        // A named show goes with the request, so the backend stops only it:
+        // our status can lag a show the backend has already moved on from.
+        let params = expected
+            .as_ref()
+            .map_or(Value::Null, |show| json!({ "showId": show }));
+        let stopped = match self.cloud_request(RECORDING_STOP, params).await {
             Ok(status) => {
-                let stopped = status.show.as_ref().map(|show| &show.id) == show_id.as_ref()
-                    && !cloud_recording_active(Some(&status));
+                let answered_show = status.show.as_ref().map(|show| show.id.clone());
+                let stopped = answered_show == show_id && !cloud_recording_active(Some(&status));
+                let gone = expected
+                    .as_deref()
+                    .is_some_and(|expected| show_gone(Some(&status), expected));
                 self.commit_cloud(status).await;
+                // The backend sent nothing because the click's show is gone
+                // (another show, or its room closed while the cloud ended
+                // it, the status still naming it): not a failed stop.
+                if !stopped && gone {
+                    return false;
+                }
                 stopped
             }
             Err(error) => {
@@ -682,6 +708,14 @@ impl<B: StudioBackend> Studio<B> {
                     "Studio: \"{RECORDING_STOP}\" failed ({}).",
                     error.message
                 ));
+                // The show ended while the stop was out: the request failed
+                // with it, which is not a failed stop either.
+                if expected
+                    .as_deref()
+                    .is_some_and(|expected| show_gone(self.cloud_now().status.as_ref(), expected))
+                {
+                    return false;
+                }
                 false
             }
         };
@@ -862,11 +896,48 @@ impl<B: StudioBackend> Studio<B> {
     }
 }
 
+/// Whether the show `expected` names is gone from `status`: another show is
+/// the room's, or its room has closed. A room still closing is not gone (a
+/// Close that fails opens it again). Pure.
+fn show_gone(status: Option<&CloudStatus>, expected: &str) -> bool {
+    let show = status
+        .and_then(|status| status.show.as_ref())
+        .map(|show| show.id.as_str());
+    show != Some(expected) || talk_show_room(status).phase == "closed"
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn a_show_is_gone_once_another_holds_the_room_or_its_room_has_closed() {
+        let status = |value: serde_json::Value| -> CloudStatus {
+            serde_json::from_value(value).expect("a cloud status")
+        };
+        let open = status(json!({
+            "phase": "live", "show": { "id": "a", "kind": "talk" },
+            "room": { "phase": "open" }, "recording": { "active": true }
+        }));
+        assert!(!show_gone(Some(&open), "a"));
+        assert!(show_gone(Some(&open), "b"), "another show holds the room");
+        let closing = status(json!({
+            "phase": "live", "show": { "id": "a", "kind": "talk" },
+            "room": { "phase": "closing" }, "recording": { "active": true }
+        }));
+        assert!(
+            !show_gone(Some(&closing), "a"),
+            "a failed Close opens it again"
+        );
+        let closed = status(json!({
+            "phase": "live", "show": { "id": "a", "kind": "talk" },
+            "recording": { "active": true }
+        }));
+        assert!(show_gone(Some(&closed), "a"), "the room came down first");
+        assert!(show_gone(None, "a"));
+    }
     use crate::studio::test_support::Silent;
     use crate::studio::{Studio, StudioConfig};
 

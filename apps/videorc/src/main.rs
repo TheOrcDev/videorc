@@ -867,6 +867,9 @@ fn main() -> Result<()> {
                 preview.update(cx, |preview, cx| preview.stop(cx));
             });
             quit_keys.release_all();
+            // The menu bar item goes with the process, never through
+            // `removeStatusItem:`, which would forget its ⌘-drag position
+            // (plan 265).
             sleep::release(&quit_guard);
             let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
             quit_instance.borrow_mut().take();
@@ -992,6 +995,8 @@ fn main() -> Result<()> {
         let (window_bounds, window_min_size) =
             app::frames::initial_bounds_and_min_size((1180.0, 780.0), (960.0, 660.0), cx);
         let window_opening = std::time::Instant::now();
+        // The main window's dialogs, for the menu bar item's refused start.
+        let status_item_dialogs = app::status_item::DialogsSlot::default();
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(APP_ID.into()),
@@ -1223,6 +1228,7 @@ fn main() -> Result<()> {
                     )
                 });
                 palette.update(cx, |palette, _| palette.bind_dialogs(dialogs.clone()));
+                *status_item_dialogs.borrow_mut() = Some(dialogs.downgrade());
                 cloud_resume.update(cx, |slot, _| slot.bind_dialogs(dialogs.clone()));
                 let sounds = cx.new(|cx| {
                     SoundsPanel::new(
@@ -1283,6 +1289,16 @@ fn main() -> Result<()> {
             }
         };
         cx.activate(true);
+        // The menu bar item (plan 265): Start and stop recording with the
+        // window closed, on Show Videorc in the menu bar.
+        app::status_item::install(
+            app::status_item::Setup {
+                studio: studio.clone(),
+                runtime: core_handle.clone(),
+                dialogs: status_item_dialogs,
+            },
+            cx,
+        );
         // The Stream Manager's menu command and keys, and the window when it
         // was open at the last quit.
         screens::stream_manager::window::install(

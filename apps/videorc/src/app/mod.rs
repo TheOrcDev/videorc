@@ -1,7 +1,8 @@
 //! The app's own modules (lane L4): the command line, the store bridge, the
 //! main window's shell, and S2.6a's menu bar, global shortcuts, links,
 //! capture state, sleep guard, permissions, Videorc Camera, the saved
-//! window frame, Hide from stream, the quit while on air, and the
+//! window frame, Hide from stream, the quit while on air, the menu bar
+//! item (plan 265), and the
 //! recording posters every page shares (plan 260 L3). The
 //! preview's GPUI side (`src/preview/`, L1) and the smoke UI driver
 //! (`src/smoke/`, L6) join as their slices land. Phase 3 screens live
@@ -34,6 +35,7 @@ pub mod sleep;
 #[cfg(target_os = "macos")]
 pub mod speech;
 pub mod startup;
+pub mod status_item;
 pub mod tab_focus;
 pub mod titlebar;
 pub mod update_chip;

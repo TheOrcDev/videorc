@@ -758,6 +758,23 @@ struct InFlightStart {
     answer: watch::Receiver<Option<StartOutcome>>,
 }
 
+/// How a stop ended, for the callers that joined it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAnswer {
+    /// The stop answered (or nothing was running): true, false when the
+    /// request failed.
+    Answered(bool),
+    /// The session it was held to no longer ran, so it stopped nothing.
+    StoodDown,
+}
+
+/// A stop on its way, the session it is held to ([`Studio::stop_of`]), and
+/// how a second caller hears its answer.
+struct InFlightStop {
+    expected: Option<String>,
+    answer: watch::Receiver<Option<StopAnswer>>,
+}
+
 /// Clears the start (or stop) in flight when it ends.
 struct ClearInFlight<'a, T>(&'a Mutex<Option<T>>);
 
@@ -895,6 +912,9 @@ struct Inner {
     notices: SessionNotices,
     /// The record click-to-status clock.
     latency: latency::LatencyTracker,
+    /// The session the End livestream question was asked for, when its stop
+    /// named one ([`Studio::request_stop_of`]).
+    stop_question_session: Option<String>,
     /// S1.6b: the scenes' memory between events.
     scenes: scenes::ScenesCore,
     /// S1.6b part 5a: the live source switch, its proof timer (when, for
@@ -1246,7 +1266,7 @@ pub struct Studio<B: StudioBackend> {
     stop_lock: tokio::sync::Mutex<()>,
     /// The stop in flight, whose answer a second Stop gets
     /// (`stopSessionInFlightPromiseRef`).
-    stop_in_flight: Mutex<Option<watch::Receiver<Option<bool>>>>,
+    stop_in_flight: Mutex<Option<InFlightStop>>,
     /// One exclusion request at a time, each with the newest list.
     exclusion_lock: tokio::sync::Mutex<()>,
     /// Idle camera requests run in order, each reading the newest pick.
@@ -1383,6 +1403,7 @@ impl<B: StudioBackend> Studio<B> {
             exclusion: Exclusion::default(),
             notices: SessionNotices::new(),
             latency: latency::LatencyTracker::new(),
+            stop_question_session: None,
             scenes: scenes::ScenesCore::default(),
             live_sources: live_sources::LiveSources::default(),
             #[cfg(debug_assertions)]
@@ -3352,7 +3373,24 @@ impl<B: StudioBackend> Studio<B> {
     /// `requestStopSession`: a recording stops now; a livestream asks (the
     /// confirmation lands in the snapshot) or arms the hotkey.
     pub async fn request_stop(&self, origin: StopOrigin) -> StopOutcome {
-        let talk_show_live = cloud::talk_show_live_session_id(self.cloud_now().status.as_ref());
+        self.request_stop_of(origin, None).await
+    }
+
+    /// [`Self::request_stop`] for the session `session` names, when the
+    /// caller saw one (the menu bar item's click): a stop that runs only
+    /// after its session ended, and another began, never stops that one
+    /// ([`Self::stop_of`]). `None` stops whatever runs, as the Studio's
+    /// button does.
+    pub async fn request_stop_of(
+        &self,
+        origin: StopOrigin,
+        session: Option<String>,
+    ) -> StopOutcome {
+        // The session it names is over: neither stopped nor asked about.
+        if !self.stop_reaches(session.as_deref()) {
+            return StopOutcome::Stopped(true);
+        }
+        let talk_show_live = self.talk_show_stop_ends(session.as_deref());
         let request = {
             let mut inner = self.lock();
             // `requestStopSession` names the saved destinations that are on
@@ -3363,26 +3401,33 @@ impl<B: StudioBackend> Studio<B> {
                 .streaming
                 .map(|streaming| stop_destination_labels(&streaming))
                 .unwrap_or_default();
-            inner.session.request_stop_with_talk_show(
+            let request = inner.session.request_stop_with_talk_show(
                 origin,
                 platforms,
                 talk_show_live,
                 Instant::now(),
-            )
+            );
+            if matches!(request, StopRequest::Confirm(_)) {
+                // Every question is asked here, so this is always its own.
+                inner.stop_question_session = session.clone();
+            }
+            request
         };
         self.publish();
         self.post(SessionNotices::stop_requested(&request));
         match request {
-            StopRequest::Stop => StopOutcome::Stopped(self.stop().await),
+            StopRequest::Stop => StopOutcome::Stopped(self.stop_of(session).await),
             StopRequest::Armed => StopOutcome::Armed,
             StopRequest::Confirm(confirmation) => StopOutcome::Confirm(confirmation),
         }
     }
 
     /// `confirmStopSession`: "End livestream". Returns whether the stop
-    /// answered and the exit the app continues with, if it was leaving.
+    /// answered and the exit the app continues with, if it was leaving. A
+    /// question asked for a named session ([`Self::request_stop_of`]) stops
+    /// only that one.
     pub async fn confirm_stop(&self) -> (bool, Option<StopExit>) {
-        let exit = {
+        let (exit, session) = {
             let mut inner = self.lock();
             let had_question = inner.session.stop_confirmation().is_some();
             let exit = inner.session.confirm_stop();
@@ -3397,10 +3442,10 @@ impl<B: StudioBackend> Studio<B> {
                 Instant::now(),
                 epoch_ms(),
             );
-            exit
+            (exit, inner.stop_question_session.take())
         };
         self.publish();
-        (self.stop().await, exit)
+        (self.stop_of(session).await, exit)
     }
 
     /// `cancelStopSession`: "Keep streaming".
@@ -3425,30 +3470,79 @@ impl<B: StudioBackend> Studio<B> {
     /// stop answered (or nothing was running), false when the request
     /// failed.
     pub async fn stop(&self) -> bool {
+        self.stop_of(None).await
+    }
+
+    /// The live talk show a stop held to `expected` ends: the live one for an
+    /// unnamed stop, otherwise only the show `expected` names.
+    fn talk_show_stop_ends(&self, expected: Option<&str>) -> Option<String> {
+        cloud::talk_show_live_session_id(self.cloud_now().status.as_ref())
+            .filter(|show| expected.is_none_or(|expected| expected == show))
+    }
+
+    /// Whether a stop held to `expected` still has something to stop: the
+    /// local session or the live talk show it names still runs. An unnamed
+    /// stop always may.
+    fn stop_reaches(&self, expected: Option<&str>) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        if self.talk_show_stop_ends(Some(expected)).is_some() {
+            return true;
+        }
+        let inner = self.lock();
+        inner.session.is_active() && inner.session.status().session_id.as_deref() == Some(expected)
+    }
+
+    /// [`Self::stop`], held to `expected`'s session (or talk show) when one
+    /// is named: any other is left alone, checked at the call and again once
+    /// the stop has waited for any start in flight. A stop for one that
+    /// ended answers true.
+    pub async fn stop_of(&self, expected: Option<String>) -> bool {
         // A Stop while one is on its way answers with that stop's answer,
         // never a fresh `session.stop` after it failed
-        // (`stopSessionInFlightPromiseRef`).
-        let (answer, joined) = {
-            let mut in_flight = self
-                .stop_in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match in_flight.as_ref() {
-                Some(heard) => (None, Some(heard.clone())),
-                None => {
-                    let (answer, heard) = watch::channel(None);
-                    *in_flight = Some(heard);
-                    (Some(answer), None)
+        // (`stopSessionInFlightPromiseRef`). One held to another session is
+        // not this stop's answer when it stood down, or when this one names
+        // its own: this one then runs after it.
+        let answer = loop {
+            // Before the stop is marked: one for a session that ended never
+            // shows "Stopping…" on the next, nor takes its Go Live's run.
+            if !self.stop_reaches(expected.as_deref()) {
+                return true;
+            }
+            let (held_to, mut heard) = {
+                let mut in_flight = self
+                    .stop_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match in_flight.as_ref() {
+                    Some(stop) => (stop.expected.clone(), stop.answer.clone()),
+                    None => {
+                        let (answer, heard) = watch::channel(None);
+                        *in_flight = Some(InFlightStop {
+                            expected: expected.clone(),
+                            answer: heard,
+                        });
+                        break answer;
+                    }
                 }
+            };
+            let heard = match heard.wait_for(Option::is_some).await {
+                Ok(answer) => *answer,
+                Err(_) => None,
+            };
+            match heard {
+                Some(StopAnswer::StoodDown) if held_to != expected => continue,
+                Some(StopAnswer::Answered(_))
+                    if held_to.is_some() && expected.is_some() && held_to != expected =>
+                {
+                    continue;
+                }
+                Some(StopAnswer::StoodDown) => return true,
+                Some(StopAnswer::Answered(ok)) => return ok,
+                None => return false,
             }
         };
-        if let Some(mut heard) = joined {
-            return match heard.wait_for(Option::is_some).await {
-                Ok(ok) => ok.unwrap_or(false),
-                Err(_) => false,
-            };
-        }
-        let answer = answer.expect("set above");
         // Cleared however this stop ends, a dropped future included.
         let clear = ClearInFlight(&self.stop_in_flight);
         // Electron's `setStopRequestPending(true)` at the top of its stop: the
@@ -3457,7 +3551,7 @@ impl<B: StudioBackend> Studio<B> {
         // Live's "Cancel livestream", B-16). `stop_once` ends it on every
         // answered way out, `AbandonStop` on a dropped future.
         let marked = self.lock().session.begin_stop();
-        let ok = if marked {
+        let outcome = if marked {
             // Electron's `platformLifecycleRun.current += 1` at the top of
             // its stop, before it joins a start in flight: a Go Live whose
             // start this stop waits for installs its owner from the answer
@@ -3465,19 +3559,30 @@ impl<B: StudioBackend> Studio<B> {
             self.platform.next_run();
             let _abandon = AbandonStop(self);
             self.publish();
-            self.stop_once().await
+            self.stop_once(expected.as_deref()).await
         } else {
-            true
+            StopAnswer::Answered(true)
         };
         drop(clear);
-        answer.send_replace(Some(ok));
-        ok
+        answer.send_replace(Some(outcome));
+        match outcome {
+            StopAnswer::Answered(ok) => ok,
+            StopAnswer::StoodDown => true,
+        }
     }
 
-    async fn stop_once(&self) -> bool {
+    async fn stop_once(&self, expected: Option<&str>) -> StopAnswer {
         let _after_start = self.start_lock.lock().await;
         let _one_at_a_time = self.stop_lock.lock().await;
-        if cloud::talk_show_live_session_id(self.cloud_now().status.as_ref()).is_some() {
+        // Under the start lock every start has answered, so a running
+        // session carries its own id: one that is not `expected`, or a talk
+        // show that is not, began after the one this stop was for ended.
+        if !self.stop_reaches(expected) {
+            self.lock().session.end_stop();
+            self.publish();
+            return StopAnswer::StoodDown;
+        }
+        if self.talk_show_stop_ends(expected).is_some() {
             {
                 let mut inner = self.lock();
                 inner.end_live_audio();
@@ -3487,7 +3592,7 @@ impl<B: StudioBackend> Studio<B> {
             let ok = self.end_talk_show_livestream().await;
             self.lock().session.end_stop();
             self.publish();
-            return ok;
+            return StopAnswer::Answered(ok);
         }
         let requested_at_ms = {
             let mut inner = self.lock();
@@ -3497,7 +3602,7 @@ impl<B: StudioBackend> Studio<B> {
                 inner.session.end_stop();
                 drop(inner);
                 self.publish();
-                return true;
+                return StopAnswer::Answered(true);
             }
             // S1.6b part 5d: the stop drops the live audio queue (its reply
             // in flight is inert) and the mutes waiting on it.
@@ -3539,7 +3644,7 @@ impl<B: StudioBackend> Studio<B> {
         self.follow_live_audio().await;
         // YouTube's broadcasts complete once the stream stopped (S1.6c).
         self.finish_platform_stop(platforms, ok).await;
-        ok
+        StopAnswer::Answered(ok)
     }
 
     pub fn dismiss_start_failure(&self) {
@@ -5090,3 +5195,7 @@ mod tests {
         assert!(cleared.smoke_room_screen_privacy.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "stop_of_tests.rs"]
+mod stop_of_tests;

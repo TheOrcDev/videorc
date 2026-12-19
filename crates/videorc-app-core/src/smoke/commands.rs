@@ -282,6 +282,10 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     #[cfg(debug_assertions)]
     "shell-dialogs-parity-seed",
     #[cfg(debug_assertions)]
+    "status-item-activate",
+    #[cfg(debug_assertions)]
+    "status-item-state",
+    #[cfg(debug_assertions)]
     "stream-manager-cards-composer-seed",
     "studio-dock-slot",
     // Gallery: scroll Studio to the Vertical stream panel (GPUI window).
@@ -991,6 +995,37 @@ mod tests {
         assert!(!security::is_smoke_command(name));
         assert!(!APP_WINDOW_COMMANDS.contains(&name));
         assert!(!security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name));
+    }
+
+    /// The menu bar item's read-back and click are a debug build's own: allowed, window commands, and never in a
+    /// packaged app's harness.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_status_item_commands_are_debug_only_unpackaged_window_commands() {
+        for name in ["status-item-state", "status-item-activate"] {
+            assert!(security::is_smoke_command(name), "{name}");
+            assert!(APP_WINDOW_COMMANDS.contains(&name), "{name}");
+            assert!(!STUDIO_COMMANDS.contains(&name), "{name}");
+            assert!(
+                !security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name),
+                "{name}"
+            );
+        }
+    }
+
+    /// A release build has no menu bar item commands: the server refuses them before any handler. Run with
+    /// `cargo test --release -p videorc-app-core --lib smoke::`.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_has_no_status_item_commands() {
+        for name in ["status-item-state", "status-item-activate"] {
+            assert!(!security::is_smoke_command(name), "{name}");
+            assert!(!APP_WINDOW_COMMANDS.contains(&name), "{name}");
+            assert!(
+                !security::PACKAGED_SMOKE_COMMAND_NAMES.contains(&name),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(debug_assertions)]

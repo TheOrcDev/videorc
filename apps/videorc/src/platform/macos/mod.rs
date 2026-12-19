@@ -8,6 +8,7 @@ pub mod front_app;
 pub mod menu_inspect;
 pub mod speech;
 pub mod spelling;
+pub mod status_item;
 pub mod terminate;
 
 use std::ffi::c_void;
