@@ -43,6 +43,10 @@ pub(super) struct ChatOverlayState {
     /// `overlays.layout`, as last read or pushed; `None` until read on this
     /// connection.
     layout: Option<Value>,
+    /// One more on every layout set on this connection (pushed, saved or
+    /// read), so a read that answers late knows whether a newer one landed
+    /// while it was out (review of #3238).
+    layout_revision: u64,
     /// `overlays.layout.get` was asked on this connection (once: the push
     /// keeps it current, and a failed read never repeats every pass).
     layout_asked: bool,
@@ -59,6 +63,34 @@ impl ChatOverlayState {
     /// layout.
     pub(super) fn forget_connection(&mut self) {
         *self = Self::default();
+    }
+
+    /// The layout as the backend now says it (a push, a save's answer).
+    pub(super) fn set_layout(&mut self, layout: Value) {
+        self.layout = Some(layout);
+        self.layout_revision += 1;
+    }
+
+    /// How many layouts were set on this connection, for a read to start
+    /// from.
+    pub(super) fn layout_revision(&self) -> u64 {
+        self.layout_revision
+    }
+
+    /// A fresh `overlays.layout.get` answer that began at `revision_at_start`:
+    /// it replaces the layout held (a lag may have dropped a push), unless a
+    /// newer one was set while it was out. True when it was taken.
+    pub(super) fn adopt_layout_read(&mut self, revision_at_start: u64, layout: Value) -> bool {
+        if self.layout_revision != revision_at_start {
+            return false;
+        }
+        self.set_layout(layout);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn layout(&self) -> Option<&Value> {
+        self.layout.as_ref()
     }
 }
 
@@ -190,28 +222,51 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `overlays.layout`: the layout the backend pushed.
     pub(super) fn set_chat_overlay_layout(&self, layout: Value) {
-        let items = IdleProgramItems::of_layout(&layout);
-        self.chat_overlay_lock().layout = Some(layout);
+        self.chat_overlay_lock().set_layout(layout);
         self.chat_overlay_kick.notify_one();
-        if items.is_some() {
-            self.edit_remote(|remote| remote.idle_items = items);
-        }
+        self.sync_idle_items(None);
     }
 
-    /// Review of #3227: `overlays.layout.get`'s answer on this connection's
-    /// list read, for the empty Preview. A layout already held (pushed since,
-    /// or read by the box) is newer and stays.
-    pub(super) fn take_overlay_layout_read(&self, generation: u64, layout: Value) {
+    /// The layout revision a list read starts from
+    /// ([`Self::take_overlay_layout_read`]).
+    pub(super) fn overlay_layout_revision(&self) -> u64 {
+        self.chat_overlay_lock().layout_revision()
+    }
+
+    /// Review of #3227 and #3238: `overlays.layout.get`'s answer on this
+    /// connection's list read (after the bootstrap or a lag), for the empty
+    /// Preview. It replaces the layout held, since a lag may have dropped a
+    /// push, unless a newer layout was set after the read began.
+    pub(super) fn take_overlay_layout_read(
+        &self,
+        generation: u64,
+        revision_at_start: u64,
+        layout: Value,
+    ) {
         if self.remote_lock().generation() != generation {
             return;
         }
-        let held = self
+        if self
             .chat_overlay_lock()
-            .layout
-            .get_or_insert(layout)
-            .clone();
-        let items = IdleProgramItems::of_layout(&held);
-        self.take_list_read(generation, |remote| remote.idle_items = items);
+            .adopt_layout_read(revision_at_start, layout)
+        {
+            self.chat_overlay_kick.notify_one();
+        }
+        self.sync_idle_items(Some(generation));
+    }
+
+    /// The empty Preview's idle items, from the layout held now. Read under
+    /// the publisher's lock (the only order these two locks nest in), so
+    /// whichever set lands last, the items follow the layout held, never an
+    /// older one.
+    fn sync_idle_items(&self, generation: Option<u64>) {
+        self.edit_remote(|remote| {
+            if generation.is_some_and(|generation| generation != remote.generation()) {
+                return;
+            }
+            let layout = self.chat_overlay_lock().layout.clone();
+            remote.idle_items = layout.as_ref().and_then(IdleProgramItems::of_layout);
+        });
     }
 
     /// The box went on stream or came off it.
@@ -269,16 +324,16 @@ impl<B: StudioBackend> Studio<B> {
             ask
         };
         if ask && let Ok(layout) = self.overlay_layout().await {
-            let items = {
+            let taken = {
                 let mut state = self.chat_overlay_lock();
-                state.layout.is_none().then(|| {
-                    let items = IdleProgramItems::of_layout(&layout);
-                    state.layout = Some(layout);
-                    items
-                })
+                let none = state.layout.is_none();
+                if none {
+                    state.set_layout(layout);
+                }
+                none
             };
-            if let Some(items @ Some(_)) = items {
-                self.edit_remote(|remote| remote.idle_items = items);
+            if taken {
+                self.sync_idle_items(None);
             }
         }
         let layout = self.chat_overlay_lock().layout.clone();

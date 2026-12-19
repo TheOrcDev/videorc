@@ -459,8 +459,9 @@ pub(super) struct RemotePublisher {
     /// The Studio's chat box is on stream (`chat_overlay`).
     pub(super) chat_box_on_stream: bool,
     /// The backend's highlight card is on stream (`comments.highlight.status`
-    /// says `live`). Unheard is none: the backend only sets a card inside a
-    /// session and clears it when one starts or ends.
+    /// says `live`), read with the lists on each connection and after a lag,
+    /// then followed by its push. Unread is none: the backend only sets a card
+    /// inside a session and clears it when one starts or ends.
     pub(super) highlight_live: bool,
 }
 

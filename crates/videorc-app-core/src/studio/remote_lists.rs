@@ -62,6 +62,8 @@ pub(super) struct ListsHeard {
     pub(super) board: bool,
     pub(super) screen_hidden: bool,
     pub(super) buddy_live: bool,
+    /// `comments.highlight.status` (review of #3238).
+    pub(super) highlight: bool,
 }
 
 /// Audit U20: which of this connection's list reads answered (an event that
@@ -222,7 +224,10 @@ impl<B: StudioBackend> Studio<B> {
             }
             HIGHLIGHT_STATUS_EVENT => {
                 let live = highlight_live_of(payload);
-                self.edit_remote(|remote| remote.highlight_live = live);
+                self.edit_remote(|remote| {
+                    remote.heard.highlight = true;
+                    remote.highlight_live = live;
+                });
             }
             _ => {}
         }
@@ -335,10 +340,27 @@ impl<B: StudioBackend> Studio<B> {
             Err(error) => warn("the banners", &error),
         }
         // Review of #3227: the empty Preview needs the overlay items the idle
-        // run draws (the avatar, the chat box, the highlight).
+        // run draws (the avatar, the chat box, the highlight). Both are read
+        // again after a lag, which may have dropped their pushes (#3238).
+        let layout_revision = self.overlay_layout_revision();
         match self.overlay_layout().await {
-            Ok(layout) => self.take_overlay_layout_read(generation, layout),
+            Ok(layout) => self.take_overlay_layout_read(generation, layout_revision, layout),
             Err(error) => warn("the overlay layout", &error),
+        }
+        match self
+            .backend
+            .chat_request(crate::chat::highlight_driver::STATUS_METHOD, Value::Null)
+            .await
+        {
+            Ok(state) => {
+                let live = highlight_live_of(&state);
+                self.take_list_read(generation, |remote| {
+                    if !remote.heard.highlight {
+                        remote.highlight_live = live;
+                    }
+                });
+            }
+            Err(error) => warn("the highlight on stream", &error),
         }
         match self.backend.sounds_list().await {
             Ok(board) => {

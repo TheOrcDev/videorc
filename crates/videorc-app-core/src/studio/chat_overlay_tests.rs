@@ -139,3 +139,25 @@ fn the_box_is_on_while_a_livestream_or_a_recording_is_on_air_and_a_switch_is_on(
         "not connected: stale"
     );
 }
+
+/// Review of #3238: a list read's layout replaces the one held (a lag may
+/// have dropped a push), unless a newer layout was set while it was out.
+#[test]
+fn a_layout_read_gives_way_only_to_a_newer_set() {
+    let mut state = ChatOverlayState::default();
+    state.set_layout(json!({ "v": 1 }));
+    let started = state.layout_revision();
+    assert!(state.adopt_layout_read(started, json!({ "v": 2 })));
+    assert_eq!(state.layout(), Some(&json!({ "v": 2 })));
+
+    let started = state.layout_revision();
+    // A push (or a save) lands while the read is out.
+    state.set_layout(json!({ "v": 3 }));
+    assert!(!state.adopt_layout_read(started, json!({ "v": 2 })));
+    assert_eq!(state.layout(), Some(&json!({ "v": 3 })));
+
+    // A read on a fresh connection fills the empty slot.
+    state.forget_connection();
+    assert!(state.adopt_layout_read(state.layout_revision(), json!({ "v": 4 })));
+    assert_eq!(state.layout(), Some(&json!({ "v": 4 })));
+}
