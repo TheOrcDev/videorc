@@ -405,14 +405,18 @@ fn control_row(
 }
 
 /// The Microphone header's Mute (`MuteToggle size="icon"`): the kit's
-/// 28 px toggle with the speaker, the mute tone's wash and ink while muted.
+/// 28 px toggle with the microphone (struck while muted), the mute tone's
+/// wash and ink while muted.
 fn mute_button(
     muted: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> ChannelToggle {
     mute_toggle("mute-mic")
         .size(ChannelToggleSize::Icon)
-        .icons(IconName::SpeakerHighDuotone, IconName::SpeakerSlashDuotone)
+        .icons(
+            IconName::MicrophoneDuotone,
+            IconName::MicrophoneSlashDuotone,
+        )
         .pressed(muted)
         .accessibility_label(if muted {
             audio_mixer::copy::UNMUTE_MICROPHONE

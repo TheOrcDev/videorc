@@ -74,8 +74,8 @@ pub mod copy {
     /// `SCREEN_SHARE_DIALOG_PENDING_MESSAGE` (the backend's).
     pub const SHARE_DIALOG_PENDING: &str =
         "Waiting for you to choose a screen in the share dialog.";
-    /// The pickers' "no device" items (`noneLabel`).
-    pub const NONE: &str = "None";
+    /// The pickers' "no device" item (`noneLabel`): "Off" for every source,
+    /// the Screen as the Camera and the Microphone (the UI audit's U9).
     pub const OFF: &str = "Off";
     /// `SCREEN_SHARE_DIALOG_LOST_MESSAGE` (the backend's).
     pub const SHARE_DIALOG_LOST: &str =
@@ -998,7 +998,7 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
                     .map(str::to_string),
                 selected_device: find(selected_capture),
                 discovery_pending,
-                none_label: allow_capture_none.then_some(copy::NONE),
+                none_label: allow_capture_none.then_some(copy::OFF),
                 selection_label: None,
                 group_by_kind: true,
             }),
