@@ -952,14 +952,24 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             floating(
                 popup_glass(t),
                 progress,
-                div().flex().flex_col().children(rows),
+                // The rows scroll inside the glass, not the glass itself: a
+                // scrolling box moves all its children, fill included, so a
+                // scrolled long menu would draw see-through.
+                div()
+                    .id("menu-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
             )
-            .id("menu-scroll")
             .min_w(px(128.0))
             .when_some(width, |panel, width| panel.w(px(width)))
             .when(tabular, |panel| panel.tabular_nums())
             .max_h(max_height)
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .p(px(4.0))
             .text_color(hsla(t.popover_foreground)),
         )
