@@ -4,7 +4,8 @@
 //! `camera.rs`, the overlay item's and the banners' in `banners.rs`.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Role, SharedString, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, ElementId, Role, ScrollHandle, SharedString, Window, div,
+    prelude::*, px,
 };
 use videorc_app_core::desktop::accelerator::accelerator_display_keys;
 use videorc_app_core::editor::inspector::{
@@ -67,6 +68,7 @@ impl ScenePage {
     /// The column: the selection's sections, then Banners.
     pub(super) fn inspector_column(
         &mut self,
+        inspector_scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -90,7 +92,7 @@ impl ScenePage {
                 }
             }
             InspectorKind::Camera => {
-                column = column.children(self.camera_sections(&view, window, cx));
+                column = column.children(self.camera_sections(&view, inspector_scroll, window, cx));
             }
             InspectorKind::Overlay => {
                 column = column.child(self.overlay_section(&view, t, cx));
