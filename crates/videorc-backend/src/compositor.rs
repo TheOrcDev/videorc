@@ -32645,9 +32645,8 @@ mod live_background_metal_tests {
         )
     }
 
-    /// A 32 x 18 solid red screen image standing in for the capture: it
-    /// fills the stage (contain, at the stage's own aspect) and never moves.
-    fn screen_image() -> CompositorImageSource {
+    /// A solid red takeover that covers the stage and the background.
+    fn takeover_image() -> CompositorImageSource {
         CompositorImageSource {
             image_path: "screen.png".to_string(),
             file_revision: None,
@@ -32676,7 +32675,7 @@ mod live_background_metal_tests {
 
     /// A record-and-stream run under test: the recording leg at `primary`
     /// and the stream leg at `stream`, each on its own Metal compositor and
-    /// publishing raw YUV, the scene's screen a cached image inside the
+    /// publishing raw YUV, the scene's screen a held frame inside the
     /// background's stage, and the one live background renderer slot the
     /// loop hands every tick.
     struct RecordAndStream {
@@ -32711,11 +32710,7 @@ mod live_background_metal_tests {
             {
                 let mut compositor = state.compositor.lock().await;
                 compositor.stream_frame_store = Some(stream_store.clone());
-                let mut snapshot = scene_snapshot(live);
-                snapshot.active_screen = Some(stream_screen("screen-1"));
-                compositor
-                    .image_sources
-                    .insert("screen-1".to_string(), screen_image());
+                let snapshot = scene_snapshot(live);
                 for background in [&snapshot, simulcast.as_ref().unwrap_or(&snapshot)]
                     .into_iter()
                     .filter_map(|snapshot| snapshot.scene.as_ref())
@@ -32736,7 +32731,10 @@ mod live_background_metal_tests {
                 stream_gpu,
                 recording_store,
                 stream_store,
-                live_sources: CompositorLiveSources::default(),
+                live_sources: CompositorLiveSources {
+                    last_screen_frame: Some(screen_frame()),
+                    ..Default::default()
+                },
                 render_cache,
                 slot: None,
                 primary,
@@ -32811,12 +32809,16 @@ mod live_background_metal_tests {
             self.slot.as_ref()?.frame_at(at)
         }
 
-        /// Take the takeover screen off, as `update_compositor_active_screen`
-        /// commits it: the same scene at the next revision.
-        async fn take_off_the_takeover(&self) {
+        /// Switch the takeover at the next revision of the same scene.
+        async fn set_takeover(&self, active: bool) {
             let mut compositor = self.state.compositor.lock().await;
+            if active {
+                compositor
+                    .image_sources
+                    .insert("takeover".into(), takeover_image());
+            }
             let snapshot = compositor.scene.as_mut().expect("a committed scene");
-            snapshot.active_screen = None;
+            snapshot.active_screen = active.then(|| stream_screen("takeover"));
             snapshot.revision += 1;
         }
 
@@ -33174,8 +33176,8 @@ mod live_background_metal_tests {
     }
 
     /// Off is unchanged: with a picture background the stream leg takes the
-    /// path it always took. No renderer is made, the poster and the screen
-    /// upload once per leg and are reused, the frames never change, and the
+    /// path it always took. No renderer is made, the poster uploads
+    /// once per leg and is reused, the frames never change, and the
     /// stream frame is byte for byte what `try_gpu_compose` draws for the
     /// same inputs with no shared frame.
     #[tokio::test]
@@ -33193,7 +33195,7 @@ mod live_background_metal_tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
         let uploads = first_result.timings.immutable_texture_uploads;
-        assert!(uploads > 0, "the poster and the screen upload once");
+        assert!(uploads > 0, "the poster uploads once");
         assert_eq!(first_result.timings.immutable_texture_reuses, 0);
         for result in [second_result, third_result] {
             assert_eq!(result.timings.immutable_texture_uploads, 0);
@@ -33204,25 +33206,11 @@ mod live_background_metal_tests {
             return;
         };
         let snapshot = run.render_cache.snapshot.clone().expect("the scene");
-        let (screen, poster) = (screen_image(), poster());
+        let (screen, poster) = (screen_frame(), poster());
         let inputs = CompositorRenderInputs {
-            sequence: 3,
             width: half.0,
             height: half.1,
-            snapshot: Some(&snapshot),
-            active_image_source: Some(&screen),
-            background_image_source: Some(&poster),
-            camera_frame: None,
-            screen_frame: None,
-            caption_overlay: None,
-            highlight_overlay: None,
-            chat_overlay: None,
-            buddy_overlay: None,
-            buddy_leg: None,
-            banners: &[],
-            live_background: None,
-            shared_live_frame: None,
-            shared_live_output: None,
+            ..inputs(3, &snapshot, &poster, &screen, None)
         };
         let plain = try_gpu_compose(Some(&mut fresh), &inputs, true)
             .expect("metal frame")
@@ -33285,15 +33273,20 @@ mod live_background_metal_tests {
     async fn the_background_moves_again_after_a_takeover_comes_off() {
         let spec = spec(LiveBackgroundId::Silk, "satin", LiveBackgroundMotion::Calm);
         let half = (WIDTH / 2, HEIGHT / 2);
-        // The run starts with its takeover screen up.
         let Some(mut run) =
             RecordAndStream::start((WIDTH, HEIGHT), half, Some(spec.clone()), None).await
         else {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        let start = Instant::now();
-        let mut sequence = 0;
+        // Start the renderer before covering it. A takeover skips background
+        // rendering entirely, so a covered first tick would have no guard.
+        let mut sequence = 1;
+        let before = Instant::now();
+        run.tick(sequence, before).await;
+        assert!(run.shared_frame(before).is_some());
+        run.set_takeover(true).await;
+        let start = before + Duration::from_millis(100);
         // Ticks at 0 to 6.0 s under the takeover.
         run.run_timed(&mut sequence, start, 61, 10.0).await;
         assert_eq!(
@@ -33301,7 +33294,7 @@ mod live_background_metal_tests {
             Some(crate::live_background::GuardLevel::Full),
             "readings under a takeover never step the guard"
         );
-        run.take_off_the_takeover().await;
+        run.set_takeover(false).await;
         // Ticks at 6.1 to 7.9 s: the scene's sources come back.
         let off = start + Duration::from_millis(6100);
         run.run_timed(&mut sequence, off, 19, 10.0).await;
@@ -33348,7 +33341,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // 0 to 8.0 s: four windows over budget, two per step.
@@ -33400,7 +33392,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // Ticks at 0 to 8.0 s, every one late.
