@@ -1764,7 +1764,8 @@ fn an_automatic_title_is_recognised_and_a_chosen_one_is_kept() {
 /// U18 review: an automatic name shows its moment once, the rename field
 /// starts from the stored name (saving unchanged keeps the automatic one),
 /// Open in Stream Manager still gets the start, and search matches what the
-/// row says as well as the stored name.
+/// row says as well as the stored name. The Stream Manager's history gets
+/// the stored start and no name for an automatic take.
 #[test]
 fn an_automatic_name_shows_once_and_renames_and_searches_by_what_is_stored_and_shown() {
     let sessions = vec![
@@ -1784,12 +1785,17 @@ fn an_automatic_name_shows_once_and_renames_and_searches_by_what_is_stored_and_s
     assert_eq!(auto.stored_title, "Session 2026-07-01 12:00");
     assert_eq!(auto.started, day);
     assert!(!auto.meta.contains(&day), "the day once: {:?}", auto.meta);
+    // The Stream Manager's history: the raw start for its Session cell, and
+    // no name beside the start, so the bar says it once.
+    assert_eq!(auto.started_at, "2026-07-01T10:00:00Z");
+    assert_eq!(auto.history_title, "");
 
     let named = row("named");
     assert_eq!(named.title, "Weekly Dev Update");
     assert_eq!(named.stored_title, "Weekly Dev Update");
     assert!(named.meta.starts_with(&day));
     assert_eq!(named.started, day);
+    assert_eq!(named.history_title, "Weekly Dev Update");
 
     // Search: the stored name, and the day the row shows.
     let found = |query: &str| ids(&filter_sessions(&sessions, LibraryFilter::All, query));

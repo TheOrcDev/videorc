@@ -333,6 +333,12 @@ pub struct RowView {
     pub stored_title: String,
     /// When the take started, as the row's words say it ("12 Dec at 18:49").
     pub started: String,
+    /// When the take started, as stored (ISO): the Stream Manager's Session
+    /// cell reads its day from it.
+    pub started_at: String,
+    /// The name the Stream Manager's history shows beside the start: empty
+    /// for a take nobody named, so the start is said once.
+    pub history_title: String,
     pub meta: String,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
@@ -1010,6 +1016,12 @@ fn row_view(
         title,
         stored_title: library_title(&session.title),
         started: day_label(&session.started_at),
+        started_at: session.started_at.clone(),
+        history_title: if automatic {
+            String::new()
+        } else {
+            library_title(&session.title)
+        },
         meta,
         quality: quality_chip(session.quality_status.as_ref()),
         scene,

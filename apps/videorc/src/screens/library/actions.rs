@@ -14,8 +14,11 @@ impl LibraryScreen {
         let Some(row) = self.view().rows.into_iter().find(|r| r.id == id) else {
             return;
         };
-        let title = row.title.clone();
-        let started = row.started.clone();
+        let past = crate::screens::stream_manager::stats::PastSession {
+            title: row.history_title.clone(),
+            started: row.started.clone(),
+            started_at: row.started_at.clone(),
+        };
         let backend = self.studio.backend().clone();
         let session_id = id.clone();
         self.task(
@@ -37,7 +40,7 @@ impl LibraryScreen {
                     crate::screens::stream_manager::window::show(cx);
                     if let Some(window) = crate::screens::stream_manager::window::view(cx) {
                         let _ = window.update(cx, |manager, _, cx| {
-                            manager.open_history(id, title, started, messages, cx)
+                            manager.open_history(id, past, messages, cx)
                         });
                     }
                 }
