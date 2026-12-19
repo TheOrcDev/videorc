@@ -646,10 +646,9 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   validates every committed one): `app: gpui`, the identity
   `windows:gpui:<releaseId>:<sourceCommit>:sha256:<installerSha256>`, the sign
   run URL, the installer's name, SHA-256, size and publisher, basis
-  `virtual-machine-acceptance` with the VM run's result and link, a
-  `statement` that holds the exact sentence "No physical acceptance pass ran on
-  a Windows PC." and nowhere else mentions a physical pass, a PC or hardware,
-  and `physicalAcceptance.performed: false`.
+  `virtual-machine-acceptance` with the VM run's result and link, the one
+  fixed `statement` (`WINDOWS_BETA_OWNER_WAIVER_STATEMENT`, no free text: the
+  other fields carry the details), and `physicalAcceptance.performed: false`.
   `0.39.7-beta.1.json` is the first. Electron's `windows-alpha/` records are a
   different kind and are refused here.
 - **The web. OWNER ONLY.** videorc-web #228 is deployed, and production

@@ -16,7 +16,7 @@
   "decidedAt": "2026-12-19T11:20:00.000Z",
   "decidedBy": "release-owner",
   "basis": "virtual-machine-acceptance",
-  "statement": "Windows 0.39.7 is a Beta on the release owner's waiver. No physical acceptance pass ran on a Windows PC. The signed installer passed acceptance on a clean Windows 11 virtual machine, and the owner counted that as the waiver basis, as for Linux.",
+  "statement": "This Windows Beta ships on the release owner's waiver. No physical acceptance pass ran on a Windows PC. Its basis is the virtual machine acceptance run linked in this record.",
   "virtualMachineAcceptance": {
     "result": "PASS",
     "passedChecks": 7,

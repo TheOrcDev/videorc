@@ -27,12 +27,12 @@ const BETA_RECORD_FILENAME = /^(\d+\.\d+\.\d+-beta\.[1-9]\d*)\.json$/
 const SIGN_RUN_URL = /^https:\/\/github\.com\/TheOrcDev\/videorc\/actions\/runs\/\d+$/
 // A PR comment, issue comment or committed file in the desktop repo.
 const EVIDENCE_URL = /^https:\/\/github\.com\/TheOrcDev\/videorc\/(?:pull|issues|blob)\/\S+$/
-// Every waiver statement carries this exact sentence. Outside it, the statement
-// may not mention a physical pass, a PC or hardware at all, so it can never
-// claim the test the waiver replaces (`physicalAcceptance.performed: false`).
-export const WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE =
-  'No physical acceptance pass ran on a Windows PC.'
-const PHYSICAL_CLAIM_WORDS = /physical|\bPCs?\b|hardware|real machine/i
+// Every waiver statement is exactly this text (surrounding whitespace aside).
+// No free text: the record's structured fields carry the release, the
+// candidate and the VM run, so the statement can never claim the physical pass
+// the waiver replaces (`physicalAcceptance.performed: false`).
+export const WINDOWS_BETA_OWNER_WAIVER_STATEMENT =
+  "This Windows Beta ships on the release owner's waiver. No physical acceptance pass ran on a Windows PC. Its basis is the virtual machine acceptance run linked in this record."
 const FUTURE_SKEW_MS = 5 * 60 * 1000
 
 export class WindowsBetaAcceptanceRecordError extends Error {
@@ -191,21 +191,11 @@ export function assertWindowsBetaAcceptanceRecord(record, expectations) {
   }
   if (
     typeof record.statement !== 'string' ||
-    !record.statement.includes(WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE)
+    record.statement.trim() !== WINDOWS_BETA_OWNER_WAIVER_STATEMENT
   ) {
     throw new WindowsBetaAcceptanceRecordError(
-      'acceptance-statement-missing',
-      `A Windows Beta owner waiver statement must say, word for word: "${WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE}"`
-    )
-  }
-  if (
-    PHYSICAL_CLAIM_WORDS.test(
-      record.statement.split(WINDOWS_BETA_NO_PHYSICAL_PASS_SENTENCE).join(' ')
-    )
-  ) {
-    throw new WindowsBetaAcceptanceRecordError(
-      'acceptance-statement-claims-physical-pass',
-      'Outside the no-physical-pass sentence, a Windows Beta waiver statement may not mention a physical pass, a PC or hardware.'
+      'acceptance-statement-mismatch',
+      `A Windows Beta owner waiver statement must be exactly: "${WINDOWS_BETA_OWNER_WAIVER_STATEMENT}"`
     )
   }
 

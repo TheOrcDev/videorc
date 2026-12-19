@@ -10,6 +10,7 @@ import {
   compareWindowsBetaReleaseIds,
   loadValidatedWindowsBetaAcceptanceHistory,
   WINDOWS_BETA_OWNER_WAIVER_KIND,
+  WINDOWS_BETA_OWNER_WAIVER_STATEMENT,
   windowsBetaCandidateIdentity,
   windowsBetaInstallerFilename
 } from './windows-beta-acceptance-record.mjs'
@@ -49,8 +50,7 @@ function validWaiver(overrides = {}) {
     decidedAt: '2026-10-02T00:00:00.000Z',
     decidedBy: 'release-owner',
     basis: 'virtual-machine-acceptance',
-    statement:
-      'Windows 0.40.0 is a Beta on the release owner waiver. No physical acceptance pass ran on a Windows PC.',
+    statement: WINDOWS_BETA_OWNER_WAIVER_STATEMENT,
     virtualMachineAcceptance: {
       result: 'PASS',
       passedChecks: 7,
@@ -129,37 +129,31 @@ describe('windows beta acceptance record', () => {
       'acceptance-physicalAcceptance.performed-mismatch'
     )
     rejects(validWaiver({ status: 'PASS' }), 'acceptance-status-mismatch')
-    rejects(validWaiver({ statement: 'ok' }), 'acceptance-statement-missing')
+    rejects(validWaiver({ statement: 'ok' }), 'acceptance-statement-mismatch')
   })
 
-  it('refuses a statement that claims a physical pass, even beside the denial', () => {
-    // The reviewer's case: no denial, a physical claim instead.
-    rejects(
-      validWaiver({
-        statement:
-          'Physical acceptance passed and a clean Windows PC verified this installer today.'
-      }),
-      'acceptance-statement-missing'
+  it('accepts only the one canonical statement, surrounding whitespace aside', () => {
+    assert.equal(
+      assertWindowsBetaAcceptanceRecord(
+        validWaiver({ statement: `  ${WINDOWS_BETA_OWNER_WAIVER_STATEMENT}\n` }),
+        expectations
+      ).releaseId,
+      releaseId
     )
-    for (const claim of [
-      'Physical acceptance passed later the same day.',
-      'A clean Windows PC verified this installer today.',
-      'It was installed on real hardware by the owner.'
+    for (const statement of [
+      // The reviewers' cases: a physical claim, and the sentence quoted and denied.
+      'Physical acceptance passed and a clean Windows PC verified this installer today.',
+      `${WINDOWS_BETA_OWNER_WAIVER_STATEMENT} That sentence is incorrect: a Windows PC passed.`,
+      `The record used to say "${WINDOWS_BETA_OWNER_WAIVER_STATEMENT}", which is wrong.`,
+      // A reworded or partial denial.
+      'No physical acceptance pass ran on a Windows PC.',
+      WINDOWS_BETA_OWNER_WAIVER_STATEMENT.toLowerCase(),
+      WINDOWS_BETA_OWNER_WAIVER_STATEMENT.replace('No physical', 'A physical'),
+      '',
+      null
     ]) {
-      rejects(
-        validWaiver({
-          statement: `Windows 0.40.0 is a Beta on the release owner waiver. No physical acceptance pass ran on a Windows PC. ${claim}`
-        }),
-        'acceptance-statement-claims-physical-pass'
-      )
+      rejects(validWaiver({ statement }), 'acceptance-statement-mismatch')
     }
-    // A reworded denial is not the canonical sentence.
-    rejects(
-      validWaiver({
-        statement: 'Windows 0.40.0 is a Beta. No physical pass was done on any Windows computer.'
-      }),
-      'acceptance-statement-missing'
-    )
   })
 
   it('needs a passing VM run with every check and a link to it', () => {
