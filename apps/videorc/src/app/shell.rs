@@ -643,8 +643,6 @@ impl Shell {
             })
             .detach();
         }
-        // The View menu says Exit Full Screen while this window is in it.
-        super::menus::follow_full_screen(window, cx);
         let guests_visible = cloud_store.map(|store| {
             super::bridge::mirror(
                 cx,

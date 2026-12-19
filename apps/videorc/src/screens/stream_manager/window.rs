@@ -636,7 +636,6 @@ impl StreamManager {
                 note_place(window, cx);
             }
         });
-        crate::app::menus::follow_full_screen(window, cx);
         window
             .observe_window_visibility(|_, window, cx| note_place(window, cx))
             .detach();
