@@ -434,6 +434,8 @@ pub const REPLACE_THUMBNAIL: &str = "Replace thumbnail…";
 pub const CHOOSE_THUMBNAIL: &str = "Choose thumbnail…";
 pub const REMOVE_THUMBNAIL: &str = "Remove thumbnail";
 pub const THUMBNAIL_MISSING: &str = "The thumbnail file is missing. Choose it again.";
+/// A thumbnail import refused for a reason that isn't the image itself.
+pub const THUMBNAIL_IMPORT_FAILED: &str = "Couldn't use that image. Choose it again.";
 pub const NOT_SIXTEEN_NINE: &str = "This image isn't 16:9. YouTube will add bars.";
 pub const CHOOSE_CATEGORY: &str = "Choose a category…";
 pub const SEARCH_CATEGORIES: &str = "Search categories…";

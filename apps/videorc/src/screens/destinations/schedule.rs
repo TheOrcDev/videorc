@@ -607,6 +607,7 @@ impl DestinationsPanel {
             prompt: Some(page_copy::CHOOSE_THUMBNAIL.into()),
         });
         let studio = self.studio.clone();
+        let backend = self.backend.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let paths = picked.await;
@@ -616,9 +617,10 @@ impl DestinationsPanel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let path_str = path.to_string_lossy().to_string();
             let result = runtime
-                .spawn(async move { studio.import_scheduled_thumbnail_result(&path_str).await })
+                .spawn(super::thumbnail::import_thumbnail_file(
+                    studio, backend, path,
+                ))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let user_data_dir = this.user_data_dir.clone();

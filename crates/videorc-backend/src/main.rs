@@ -29705,6 +29705,82 @@ mod tests {
         }
     }
 
+    /// Plan 260 S1.5b: Choose thumbnail… (Stream details and Schedule) takes
+    /// the picked file's single-use `input-file` capability, issued on the
+    /// admin credential, never a path the Studio typed. The GPUI app sent a
+    /// raw `path` and every pick showed the refusal (0.39.5).
+    #[tokio::test]
+    async fn renderer_scheduled_thumbnail_import_takes_an_issued_capability_not_a_path() {
+        let state = test_state();
+        // Not an image: whatever the thumbnail root, the import stops at the
+        // decode and writes nothing; only the capability gate is under test.
+        let picked =
+            std::env::temp_dir().join(format!("videorc-thumbnail-pick-{}.png", Uuid::new_v4()));
+        std::fs::write(&picked, b"not an image").unwrap();
+
+        let raw = handle_text_message_with_role(
+            &state,
+            &serde_json::json!({
+                "id": "thumb-raw",
+                "method": "scheduledThumbnail.import",
+                "params": { "path": picked.display().to_string() }
+            })
+            .to_string(),
+            BackendRole::Renderer,
+        )
+        .await;
+        let refusal = raw.error.expect("a raw path is refused");
+        assert_eq!(refusal.code, "resource-capability-rejected");
+
+        let issued = handle_text_message(
+            &state,
+            &serde_json::json!({
+                "id": "thumb-issue",
+                "method": "resource.capability.issue",
+                "params": { "kind": "input-file", "path": picked.display().to_string() }
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(issued.ok, "{:?}", issued.error);
+        let capability = issued.payload.expect("issued")["capabilityId"]
+            .as_str()
+            .expect("capability id")
+            .to_string();
+
+        let import = |id: &'static str| {
+            let state = state.clone();
+            let capability = capability.clone();
+            async move {
+                handle_text_message_with_role(
+                    &state,
+                    &serde_json::json!({
+                        "id": id,
+                        "method": "scheduledThumbnail.import",
+                        "params": { "sourceCapability": capability }
+                    })
+                    .to_string(),
+                    BackendRole::Renderer,
+                )
+                .await
+            }
+        };
+        let first = import("thumb-capability").await;
+        let first_error = first.error.expect("not an image");
+        assert_eq!(
+            first_error.code, "thumbnail-import-failed",
+            "the capability passed the gate and reached the import: {}",
+            first_error.message
+        );
+        // Single use: the same capability is refused the second time.
+        let second = import("thumb-capability-again").await;
+        assert_eq!(
+            second.error.expect("used").code,
+            "resource-capability-rejected"
+        );
+        let _ = std::fs::remove_file(&picked);
+    }
+
     /// Plan 234: the Library's cloud download saves into the folder main
     /// issued as a capability; a raw folder from the renderer is refused
     /// before any download starts, and only main may ask for a finished
