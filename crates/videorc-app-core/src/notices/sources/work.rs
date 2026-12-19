@@ -10,7 +10,12 @@ use regex::Regex;
 
 use videorc_protocol::{CleanCutJob, CleanCutJobState, CleanCutMode};
 
+use super::devices::CURRENT_SESSION;
+use super::session::{recording_saved_key, take_actions};
 use super::{Door, HealthPage, Transport, reveal_label};
+
+/// The key prefix of a take's one entry ([`mp4_key`]).
+const TAKE_PREFIX: &str = "recording-saved";
 use crate::notices::toasts::{CleanCutReviewAsk, NoticeAction};
 use crate::notices::types::{Action, ActionKind, Input, ProgressState, Resolution};
 
@@ -50,27 +55,36 @@ fn progress(key: String, state: ProgressState, title: &str) -> Input {
 
 // --- MP4 export -------------------------------------------------------------
 
-/// `mp4Key`.
+/// `mp4Key`: the take's own entry (UI audit U8), the key "Recording saved"
+/// has, so the export runs and finishes on it and a stop leaves one entry
+/// per take, never "Recording saved" and "MP4 ready" side by side.
 pub fn mp4_key(session_id: &str) -> String {
-    format!("mp4:{session_id}")
+    recording_saved_key(Some(session_id))
 }
 
 /// `publishMp4Finalizing`: the export's progress line ("Saving MP4 · 42%"),
-/// an entry with a spinner and no toast.
+/// a spinner on the take's entry and no toast. The take's buttons stay, so
+/// "Recording saved"'s pop-up still answers while the MP4 is written.
 pub fn mp4_finalizing(session_id: &str, label: &str) -> Input {
     Input {
         detail: Some(MP4_SAFE.into()),
+        actions: take_actions(Some(session_id)),
         ..progress(mp4_key(session_id), ProgressState::Running, label)
     }
 }
 
-/// `publishMp4Ready`: rebuilt, never merged, so no running words stay.
+/// `publishMp4Ready`: the take's entry is "Recording saved" again, with
+/// Play and its file; rebuilt, never merged, so no running words stay.
+/// Idle, it waits behind the bell (the pop-up was Stop's answer).
 pub fn mp4_ready(session_id: &str) -> Input {
     Input {
-        actions: vec![reveal()],
-        ..progress(mp4_key(session_id), ProgressState::Done, "MP4 ready")
+        actions: take_actions(Some(session_id)),
+        ..progress(mp4_key(session_id), ProgressState::Done, MP4_DONE)
     }
 }
+
+/// The take's words once its MP4 is written: the same as Stop's answer.
+pub const MP4_DONE: &str = "Recording saved";
 
 /// `exportSpaceRefusal` (`lib/user-error.ts`): the backend's no-room
 /// refusal of an MP4 export, which says how much and what to do.
@@ -91,7 +105,10 @@ pub fn export_space_refusal(raw: Option<&str>) -> Option<String> {
 pub fn mp4_export_failed(session_id: &str, reason: Option<&str>) -> Input {
     Input {
         detail: Some(export_space_refusal(reason).unwrap_or_else(|| MP4_ORIGINAL_SAFE.into())),
-        actions: vec![action("retry", "Retry export", ActionKind::Fix)],
+        actions: vec![
+            action("retry", "Retry export", ActionKind::Fix),
+            action("play", "Play", ActionKind::Fix),
+        ],
         ..progress(
             mp4_key(session_id),
             ProgressState::Failed,
@@ -343,8 +360,10 @@ pub fn run_action(
 ) -> bool {
     let (prefix, id) = key.split_once(':').unwrap_or((key, ""));
     match (prefix, action_id) {
-        ("mp4", "reveal") => transport.reveal_session(id),
-        ("mp4", "retry") => transport.retry_mp4_export(id),
+        (TAKE_PREFIX, "reveal") if !id.is_empty() && id != CURRENT_SESSION => {
+            transport.reveal_session(id)
+        }
+        (TAKE_PREFIX, "retry") if !id.is_empty() => transport.retry_mp4_export(id),
         ("clean-cut", "review") => pages.open(Door::CleanCutReview { job_id: id.into() }),
         ("clean-cut-auto", "open-clean-cut") => pages.open(Door::CleanCut {
             session_id: id.into(),
@@ -386,25 +405,42 @@ mod tests {
             .count()
     }
 
-    /// Q290: a fresh "MP4 ready" entry's Show in Finder names the take's
-    /// reveal (Electron's `revealSession(sessionId)`); the bell greyed it
-    /// when nothing did.
+    /// Q290: a finished take's Show in Finder names the take's reveal
+    /// (Electron's `revealSession(sessionId)`); the bell greyed it when
+    /// nothing did.
     #[test]
-    fn a_fresh_mp4_ready_entry_reveals_its_take() {
+    fn a_finished_take_reveals_its_file() {
         let mut store = store();
         store.publish(mp4_ready("take-1"), 1_000);
-        let ready = entry(&store, "mp4:take-1");
-        assert_eq!(ready.actions.len(), 1);
+        let ready = entry(&store, "recording-saved:take-1");
+        assert_eq!(ready.actions.len(), 2);
         assert_eq!(
-            reveal_action(&ready.key, &ready.actions[0].id),
+            reveal_action(&ready.key, &ready.actions[1].id),
             Some(NoticeAction::RevealSession {
                 session_id: "take-1".into()
             })
         );
-        assert_eq!(reveal_action("mp4:take-1", "retry"), None);
-        assert_eq!(reveal_action("mp4:", "reveal"), None);
+        assert_eq!(reveal_action("recording-saved:take-1", "retry"), None);
+        assert_eq!(reveal_action("recording-saved:", "reveal"), None);
+        assert_eq!(reveal_action("recording-saved:session", "reveal"), None);
         assert_eq!(reveal_action("clip:save-1", "reveal"), None);
         assert_eq!(reveal_action("cloud-download:r1", "reveal"), None);
+    }
+
+    /// U8: Stop's "Recording saved", the export's spinner and the finished
+    /// MP4 are one entry per take, with Play and its file all along.
+    #[test]
+    fn a_take_and_its_mp4_export_are_one_entry() {
+        let mut store = store();
+        store.publish(super::super::session::recording_saved(Some("take-1")), 500);
+        store.publish(mp4_finalizing("take-1", "Saving MP4 · 12%"), 1_000);
+        store.publish(mp4_ready("take-1"), 2_000);
+        assert_eq!(store.snapshot().len(), 1);
+        let ready = entry(&store, "recording-saved:take-1");
+        assert_eq!(ready.title, "Recording saved");
+        let labels: Vec<_> = ready.actions.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["Play", reveal_label()]);
+        assert_eq!(store.count().unread, 1);
     }
 
     #[test]
@@ -413,21 +449,22 @@ mod tests {
         store.publish(mp4_finalizing("take-1", "Saving MP4 · 12%"), 1_000);
         store.publish(mp4_finalizing("take-1", "Saving MP4 · 98%"), 2_000);
         assert_eq!(store.snapshot().len(), 1);
-        let running = entry(&store, "mp4:take-1");
+        let running = entry(&store, "recording-saved:take-1");
         assert_eq!(running.state, State::Running);
         assert_eq!(running.title, "Saving MP4 · 98%");
         assert_eq!(running.detail.as_deref(), Some(MP4_SAFE));
-        assert!(running.actions.is_empty());
+        // The take's buttons stay while its MP4 is written.
+        assert_eq!(running.actions, take_actions(Some("take-1")));
         assert_eq!(store.count().unread, 0);
 
         store.publish(mp4_ready("take-1"), 3_000);
-        let ready = entry(&store, "mp4:take-1");
+        let ready = entry(&store, "recording-saved:take-1");
         assert_eq!(ready.state, State::Done);
         assert_eq!(ready.tone, Tone::Done);
-        assert_eq!(ready.title, "MP4 ready");
-        // E2E 2026-11-01: the running words never stay on "MP4 ready".
+        assert_eq!(ready.title, "Recording saved");
+        // E2E 2026-11-01: the running words never stay once it is done.
         assert_eq!(ready.detail, None);
-        assert_eq!(ready.actions, vec![reveal()]);
+        assert_eq!(ready.actions, take_actions(Some("take-1")));
         // Idle, it waits behind the bell (the owner, 2026-11-22).
         assert_eq!(shown(&store.take_effects()), 0);
         assert_eq!(store.count().unread, 1);
@@ -446,17 +483,23 @@ mod tests {
 
         let mut store = store();
         store.publish(mp4_export_failed("take-2", Some("ffmpeg exited 1")), 1_000);
-        let failed = entry(&store, "mp4:take-2");
+        let failed = entry(&store, "recording-saved:take-2");
         assert_eq!(failed.state, State::Failed);
         assert_eq!(failed.tone, Tone::Warning);
         assert_eq!(failed.title, "MP4 export failed");
         assert_eq!(failed.detail.as_deref(), Some(MP4_ORIGINAL_SAFE));
         assert_eq!(
             failed.actions,
-            vec![action("retry", "Retry export", ActionKind::Fix)]
+            vec![
+                action("retry", "Retry export", ActionKind::Fix),
+                action("play", "Play", ActionKind::Fix),
+            ]
         );
         store.publish(mp4_export_failed("take-3", Some(refusal)), 1_000);
-        assert_eq!(entry(&store, "mp4:take-3").detail.as_deref(), Some(refusal));
+        assert_eq!(
+            entry(&store, "recording-saved:take-3").detail.as_deref(),
+            Some(refusal)
+        );
     }
 
     #[test]
@@ -553,8 +596,10 @@ mod tests {
         let mut run = |key: &str, id: &str, clip: Option<&str>| {
             run_action(key, id, clip, &mut transport, &mut pages)
         };
-        assert!(run("mp4:take-1", "reveal", None));
-        assert!(run("mp4:take-1", "retry", None));
+        assert!(run("recording-saved:take-1", "reveal", None));
+        assert!(run("recording-saved:take-1", "retry", None));
+        assert!(!run("recording-saved:session", "reveal", None));
+        assert!(!run("mp4:take-1", "reveal", None));
         assert!(run("cloud-download:rec-1", "reveal", None));
         assert!(run("clip:s-1", "reveal", Some("ring-1")));
         assert!(!run("clip:s-1", "reveal", None));
