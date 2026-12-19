@@ -234,7 +234,7 @@ pub struct StatusItemModel {
 }
 
 /// A click on one of the menu's commands, with the session its Stop entry
-/// showed at the click.
+/// was for when the menu opened ([`OpenedStop`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusItemClick {
     pub command: StatusItemCommand,
@@ -249,6 +249,32 @@ pub fn stop_still_meant(shown: Option<&str>, current: Option<&str>) -> bool {
     match shown {
         None => true,
         Some(shown) => current == Some(shown),
+    }
+}
+
+/// The session an open menu's Stop stays with. The menu's words follow the
+/// Studio while it is open, so a recording that ends and another that begins
+/// under the pointer read as one Stop row: the click means the one the person
+/// opened the menu on (or the first one shown since), never the later one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenedStop(Option<String>);
+
+impl OpenedStop {
+    /// The menu opens while it shows `shown`.
+    pub fn open(&mut self, shown: Option<&str>) {
+        self.0 = shown.map(str::to_string);
+    }
+
+    /// The menu's model changed to one that shows `shown`.
+    pub fn follow(&mut self, shown: Option<&str>) {
+        if self.0.is_none() {
+            self.open(shown);
+        }
+    }
+
+    /// What a Stop clicked now is for.
+    pub fn session(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
@@ -478,18 +504,24 @@ fn snapshot_on_air(snapshot: &StudioSnapshot) -> bool {
 }
 
 /// The local session writes a file: a recording does, a livestream alone
-/// does not, and a start or a stop is read from what it asked for (this
-/// Studio's start, else the saved mode, as the stop control reads it).
+/// does not. A start or a stop is read from what this Studio's start asked
+/// for; for a session it did not start, from the file its status names; the
+/// saved mode only before any session is known.
 fn snapshot_records(snapshot: &StudioSnapshot) -> bool {
     let session = &snapshot.session;
     match session.status.state {
         RecordingState::Recording => true,
         RecordingState::Streaming => false,
-        _ => session
-            .intent
-            .map_or(snapshot.settings.capture.record_enabled, |intent| {
-                intent.record
-            }),
+        _ => match session.intent {
+            Some(intent) => intent.record,
+            // Never the Clips buffer's status, nor a session's that ended: a
+            // Record start hands the buffer over, and its last status lands
+            // in the middle of the start.
+            None if session.owns_transport() && session.status.session_id.is_some() => {
+                session.status.output_path.is_some()
+            }
+            None => snapshot.settings.capture.record_enabled,
+        },
     }
 }
 
@@ -517,9 +549,14 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 11, 8, 12, 0, 0).unwrap()
     }
 
+    /// As the backend reports it: a session that records names its file, also
+    /// while it stops.
     fn status(state: RecordingState, stream: bool) -> RecordingStatus {
+        let records =
+            state == RecordingState::Recording || (!stream && state != RecordingState::Streaming);
         RecordingStatus {
             state,
+            output_path: records.then(|| "/tmp/take.mkv".to_string()),
             session_id: Some("s".to_string()),
             stream_url: stream.then(|| "rtmp://127.0.0.1/live".to_string()),
             ..initial_status()
@@ -796,6 +833,77 @@ mod tests {
         // A recording's stop still does.
         snapshot.session.intent = Some(SessionStartIntent::RECORD);
         assert_eq!(model(&snapshot).icon, StatusItemIcon::Recording);
+    }
+
+    #[test]
+    fn a_session_started_elsewhere_is_read_from_the_file_its_status_names() {
+        // No intent of this Studio's, and the saved mode records.
+        for state in [RecordingState::Starting, RecordingState::Stopping] {
+            let mut snapshot = running(state.clone(), true);
+            snapshot.session.intent = None;
+            snapshot.settings.capture.record_enabled = true;
+            snapshot.session.status.output_path = None;
+            assert_eq!(
+                model(&snapshot).icon,
+                StatusItemIcon::Idle,
+                "{state:?}: it only streams"
+            );
+            snapshot.settings.capture.record_enabled = false;
+            snapshot.session.status.output_path = Some("/tmp/take.mkv".into());
+            assert_eq!(
+                model(&snapshot).icon,
+                StatusItemIcon::Recording,
+                "{state:?}: it writes a file"
+            );
+        }
+    }
+
+    #[test]
+    fn the_clips_buffer_s_last_status_never_dims_a_record_start() {
+        // Record hands the buffer over: its idle status, with no file, lands
+        // while the start is pending and takes the start's intent with it.
+        let mut snapshot = running(RecordingState::Idle, false);
+        snapshot.session.status.replay_only = true;
+        snapshot.session.status.output_path = None;
+        snapshot.session.start_pending = true;
+        snapshot.session.intent = None;
+        snapshot.settings.capture.record_enabled = true;
+        assert_eq!(model(&snapshot).icon, StatusItemIcon::Recording);
+    }
+
+    #[test]
+    fn a_stopping_status_that_names_no_session_is_read_from_the_saved_mode() {
+        // The backend's answer while the last session finalizes.
+        for (record_enabled, icon) in [
+            (true, StatusItemIcon::Recording),
+            (false, StatusItemIcon::Idle),
+        ] {
+            let mut snapshot = running(RecordingState::Stopping, false);
+            snapshot.session.status.session_id = None;
+            snapshot.session.status.output_path = None;
+            snapshot.session.intent = None;
+            snapshot.settings.capture.record_enabled = record_enabled;
+            assert_eq!(model(&snapshot).icon, icon, "{record_enabled}");
+        }
+    }
+
+    #[test]
+    fn an_open_menu_s_stop_stays_with_the_session_it_opened_on() {
+        let mut opened = OpenedStop::default();
+        opened.open(Some("a"));
+        // "a" ends and "b" begins while the menu is open.
+        opened.follow(None);
+        opened.follow(Some("b"));
+        assert_eq!(opened.session(), Some("a"));
+        // Opened again, it is "b"'s.
+        opened.open(Some("b"));
+        assert_eq!(opened.session(), Some("b"));
+        // Opened on Start recording: the first session shown since.
+        opened.open(None);
+        assert_eq!(opened.session(), None);
+        opened.follow(Some("c"));
+        opened.follow(Some("d"));
+        assert_eq!(opened.session(), Some("c"));
     }
 
     #[test]
