@@ -51,6 +51,19 @@ pub mod copy {
     pub const SEPARATE_SOURCES_UNSUPPORTED: &str =
         crate::studio::output_quality::SEPARATE_SOURCE_UNSUPPORTED;
 
+    /// A refused Videorc Camera switch in plain words: never the backend's
+    /// raw text (a storage error, a method name or a code).
+    pub fn virtual_camera_failed(error: &crate::client::RpcError) -> String {
+        let copy = crate::user_error::user_error_message(
+            crate::user_error::Failure::Rpc(error),
+            Some(crate::user_error::UserErrorContext {
+                action: "change",
+                object: "Videorc Camera",
+            }),
+        );
+        format!("{}. {}", copy.title, copy.description)
+    }
+
     pub fn not_curated(name: &str) -> String {
         format!(
             "\"{name}\" isn't a setting agents can change. get_settings lists the ones they can."
@@ -530,22 +543,14 @@ impl<B: StudioBackend> Studio<B> {
 
         // Apply: async virtual camera first so a failure changes nothing else.
         if let Some(on) = vcam_patch {
-            let method = if on {
-                "virtualCamera.enable"
-            } else {
-                "virtualCamera.disable"
-            };
+            // The backend's one switch (`virtualCamera.set { on }`), as the
+            // Output page and Electron's `use-virtual-camera.ts` send it.
             if let Err(error) = self
                 .backend
-                .virtual_camera_request(method, Value::Null)
+                .virtual_camera_request("virtualCamera.set", json!({ "on": on }))
                 .await
             {
-                let message = if error.message.trim().is_empty() {
-                    copy::UNAVAILABLE.to_string()
-                } else {
-                    error.message
-                };
-                return AgentIntentOutcome::refused(message);
+                return AgentIntentOutcome::refused(copy::virtual_camera_failed(&error));
             }
         }
 

@@ -132,8 +132,7 @@ pub trait StudioBackend: Send + Sync + 'static {
         async { Err(RpcError::not_connected(AgentsStatusGet::NAME)) }
     }
     /// Plan 214 E2: Videorc Camera requests (`virtualCamera.status`,
-    /// `virtualCamera.enable`, `virtualCamera.disable`) for `get_settings` /
-    /// `update_settings`.
+    /// `virtualCamera.set { on }`) for `get_settings` / `update_settings`.
     fn virtual_camera_request(
         &self,
         method: &'static str,
