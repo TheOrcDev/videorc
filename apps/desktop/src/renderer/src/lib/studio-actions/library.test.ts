@@ -154,6 +154,6 @@ describe('delete_recording and export_recording (plan 209 S15)', () => {
     ]) {
       expect(agentTool(name)!.buddy, name).toBe(true)
     }
-    expect(AGENT_TOOL_CATALOG.tools.length).toBeLessThanOrEqual(45)
+    expect(AGENT_TOOL_CATALOG.tools.length).toBeLessThanOrEqual(90)
   })
 })

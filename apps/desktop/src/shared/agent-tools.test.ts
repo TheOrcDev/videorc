@@ -74,7 +74,7 @@ describe('the agent tool catalog (plan 209 S1)', () => {
     expect(AGENT_TOOL_CATALOG.serverName).toBe('videorc')
   })
 
-  it('keeps unique snake_case names, at most 45, with 40 to 400 character descriptions', () => {
+  it('keeps unique snake_case names, at most 90, with 40 to 400 character descriptions', () => {
     const names = AGENT_TOOL_CATALOG.tools.map((tool) => tool.name)
     expect(new Set(names).size).toBe(names.length)
     expect(names.length).toBeGreaterThan(0)
@@ -342,12 +342,39 @@ describe('the agent tool catalog (plan 209 S1)', () => {
     const audio = agentTool('set_audio')!.inputSchema as {
       properties: Record<string, { properties: Record<string, unknown> }>
     }
+    // Owner request 12-16: Microphone sync rides on set_audio (D10).
     expect(Object.keys(audio.properties.microphone!.properties)).toEqual([
       'muted',
       'gainDb',
-      'deviceId'
+      'deviceId',
+      'syncOffsetMs',
+      // Plan 266 M1 (GPUI only: `gpuiOnly`, refused on Electron).
+      'noiseReduction',
+      'keepReady'
     ])
-    expect(Object.keys(audio.properties.systemAudio!.properties)).toEqual(['on', 'gainDb'])
+    expect(agentTool('set_audio')!.gpuiOnly).toEqual([
+      'microphone.noiseReduction',
+      'microphone.keepReady',
+      'systemAudio.echoGuard'
+    ])
+    const sync = { microphone: { syncOffsetMs: 0 } }
+    for (const ok of [-1000, 0, 1000, null]) {
+      sync.microphone.syncOffsetMs = ok as number
+      expect(validateAgentToolValue(agentTool('set_audio')!.inputSchema, sync, 'arguments')).toBe(
+        null
+      )
+    }
+    for (const bad of [1001, -1001, 12.5]) {
+      sync.microphone.syncOffsetMs = bad
+      expect(
+        validateAgentToolValue(agentTool('set_audio')!.inputSchema, sync, 'arguments')
+      ).not.toBe(null)
+    }
+    expect(Object.keys(audio.properties.systemAudio!.properties)).toEqual([
+      'on',
+      'gainDb',
+      'echoGuard'
+    ])
   })
 
   // Plan 211 D12: Buddy's tools follow the talk mode. `set_buddy` takes and
@@ -397,5 +424,61 @@ describe('the agent tool catalog (plan 209 S1)', () => {
     expect(validateAgentToolArguments(goLive, { allowNoSignal: 'yes' })).toBe(
       'arguments.allowNoSignal must be true or false.'
     )
+  })
+})
+
+describe('plan 266 tool sets, apps and ask first', () => {
+  it('puts every read in Look, keeps the 44 plan 209 tools in Electron and names every set', () => {
+    const look = AGENT_TOOL_CATALOG.tools.filter((tool) => tool.set === 'look')
+    expect(look.length).toBe(
+      AGENT_TOOL_CATALOG.tools.filter((tool) => tool.annotations.readOnlyHint).length
+    )
+    expect(look.filter((tool) => tool.since === 209).length).toBe(11)
+    expect(look.every((tool) => tool.annotations.readOnlyHint)).toBe(true)
+    const plan209 = AGENT_TOOL_CATALOG.tools.filter((tool) => tool.since === 209)
+    expect(plan209.length).toBe(44)
+    expect(plan209.every((tool) => tool.apps.includes('electron'))).toBe(true)
+    expect(agentTool('stop')!.set).toBe('run-the-show')
+    expect(agentTool('go_live')!.confirm).toBe('switch')
+    expect(agentTool('go_live')!.ask).toContain('{agent}')
+    expect(agentTool('notify')!.confirm).toBe('never')
+  })
+
+  it('fails a tool without a set, an ask without its sentence and an unknown gpuiOnly path', () => {
+    const broken = (edit: (tool: Record<string, unknown>) => void) => {
+      const raw = JSON.parse(fixtureText) as { tools: Record<string, unknown>[] }
+      edit(raw.tools.find((tool) => tool.name === 'set_audio')!)
+      return () => parseAgentToolCatalog(raw)
+    }
+    expect(broken((tool) => delete tool.set)).toThrow(/missing `set`/)
+    expect(
+      broken((tool) => {
+        tool.confirm = 'ask'
+      })
+    ).toThrow(/ask sentence/)
+    expect(
+      broken((tool) => {
+        tool.gpuiOnly = ['microphone.nope']
+      })
+    ).toThrow(/not an argument/)
+    expect(
+      broken((tool) => {
+        tool.set = 'look'
+      })
+    ).toThrow(/Look/)
+    expect(
+      broken((tool) => {
+        tool.gpuiOnly = ['microphone.syncOffsetMs']
+      })
+    ).not.toThrow()
+  })
+
+  it('leaves GPUI-only Studio tools out of the Electron executor list', () => {
+    const raw = JSON.parse(fixtureText) as { tools: Record<string, unknown>[] }
+    raw.tools.find((tool) => tool.name === 'notify')!.apps = ['gpui']
+    raw.tools.find((tool) => tool.name === 'notify')!.since = 266
+    const catalog = parseAgentToolCatalog(raw)
+    expect(studioAgentTools(catalog).map((tool) => tool.name)).not.toContain('notify')
+    expect(studioAgentTools(catalog).map((tool) => tool.name)).toContain('stop')
   })
 })

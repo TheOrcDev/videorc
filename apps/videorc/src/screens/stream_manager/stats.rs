@@ -14,11 +14,14 @@ use videorc_app_core::livestream::watchdog::{
     WatchdogAlert, WatchdogAlertFix, top_watchdog_alert as rank_top_watchdog_alert,
     watchdog_chip_label,
 };
+use videorc_app_core::stream_manager::activity::StreamFollows;
 use videorc_app_core::stream_manager::copy::{
     HISTORY_CHIP, ON_AIR_CHIP, RECORDING_CHIP, STATS_REGION,
 };
-use videorc_app_core::stream_manager::dashboard::{LiveDashboard, SessionChatTotals, SessionState};
-use videorc_app_core::stream_manager::format::{group_thousands, parse_time};
+use videorc_app_core::stream_manager::dashboard::{
+    LiveDashboard, PlatformAudience, SessionChatTotals, SessionState,
+};
+use videorc_app_core::stream_manager::format::{group_thousands, parse_time, plural};
 use videorc_app_core::studio::families::{
     DEFAULT_STAT_ORDER, StatsLayout, arranged_stat_ids, move_stat, set_stat_hidden,
 };
@@ -101,8 +104,23 @@ pub struct StatCell {
     pub id: &'static str,
     pub label: &'static str,
     pub value: String,
+    /// A short muted word after the value: "followers", "subs".
+    pub unit: Option<String>,
+    /// A signed change after the unit: "+4".
+    pub delta: Option<String>,
     pub spark: Vec<f32>,
     pub details: Vec<(String, String)>,
+}
+
+/// One cell's reading before it is placed.
+#[derive(Clone, Debug, Default)]
+struct Reading {
+    value: String,
+    unit: Option<String>,
+    delta: Option<String>,
+    spark: Vec<f32>,
+    details: Vec<(String, String)>,
+    shown: bool,
 }
 
 /// Top visible watchdog alert for the stats-bar chip and hover card (`P946`).
@@ -125,6 +143,8 @@ impl Default for StatsView {
     fn default() -> Self {
         Self::from_dashboard(
             &LiveDashboard::default(),
+            &StreamFollows::default(),
+            0,
             chrono::Utc::now().timestamp_millis(),
         )
     }
@@ -132,67 +152,62 @@ impl Default for StatsView {
 
 impl StatsView {
     /// Map the core's [`LiveDashboard`] at `now_ms` (for the ON AIR clock).
-    pub fn from_dashboard(board: &LiveDashboard, now_ms: i64) -> Self {
+    /// `follows` is what Activity lists this stream
+    /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]),
+    /// so the followers' "+N" is the follow rows the streamer can read; the
+    /// board's audience should already carry the live follows
+    /// (`with_live_follows`). `chat_per_minute` is the chat's last minute
+    /// ([`videorc_app_core::stream_manager::activity::chat_per_minute`]).
+    pub fn from_dashboard(
+        board: &LiveDashboard,
+        follows: &StreamFollows,
+        chat_per_minute: u64,
+        now_ms: i64,
+    ) -> Self {
         let chip = SessionChip::from_session(board.session);
         let alert = top_watchdog_alert(board);
-        let clock = clock_value(board, now_ms);
-        let (viewers, viewer_spark, viewer_details) = viewers_value(board);
-        let (followers, follower_details) = followers_value(board);
-        let (subs, sub_details) = subs_value(board);
-        let (tips, tip_details) = tips_value(board);
-        let (pace, pace_spark, pace_details) = chat_pace_value(board);
-        let by_id = [
-            ("session", "Clock", clock, Vec::new(), Vec::new()),
-            ("viewers", "Viewers", viewers, viewer_spark, viewer_details),
-            (
-                "followers",
-                "Followers",
-                followers,
-                Vec::new(),
-                follower_details,
-            ),
-            (
-                "supporters",
-                "Subs and members",
-                subs,
-                Vec::new(),
-                sub_details,
-            ),
-            ("tips", "Tips", tips, Vec::new(), tip_details),
-            ("chat", "Chat pace", pace, pace_spark, pace_details),
-        ];
+        let clock = Reading {
+            value: clock_value(board, now_ms),
+            shown: true,
+            ..Reading::default()
+        };
         // `statItems`: a stat with nothing measured yet isn't in the bar
         // (never a run of placeholders): viewers once counted or live,
-        // followers once reported, subs and tips once the session's totals
-        // arrive. The clock ("Off air") and chat pace always show.
+        // followers once a platform reports, subs and tips once the
+        // session's totals arrive. The clock ("Off air") and chat pace
+        // always show.
         let totals = matches!(board.chat_totals, Some(SessionChatTotals::Available { .. }));
-        let viewers_known = board.latest_viewers.is_some()
+        let mut viewers = viewers_value(board);
+        viewers.shown = board.latest_viewers.is_some()
             || !board.viewer_history.is_empty()
             || matches!(board.session, SessionState::Live);
-        let shows = |id: &str, value: &str| match id {
-            "viewers" => viewers_known,
-            "followers" => value != NO_VALUE,
-            "supporters" | "tips" => totals,
-            _ => true,
-        };
+        let followers = followers_value(board, follows);
+        let mut subs = subs_value(board);
+        subs.shown = totals;
+        let mut tips = tips_value(board);
+        tips.shown = totals;
+        let mut pace = chat_pace_value(board, chat_per_minute);
+        pace.shown = true;
+        let by_id = [
+            ("session", "Clock", clock),
+            ("viewers", "Viewers", viewers),
+            ("followers", "Followers", followers),
+            ("supporters", "Subs and members", subs),
+            ("tips", "Tips", tips),
+            ("chat", "Chat pace", pace),
+        ];
         let cells = DEFAULT_STAT_ORDER
             .iter()
-            .filter(|id| {
-                by_id
-                    .iter()
-                    .any(|(cell_id, _, value, _, _)| cell_id == *id && shows(cell_id, value))
-            })
-            .filter_map(|id| {
-                by_id
-                    .iter()
-                    .find(|(cell_id, _, _, _, _)| cell_id == id)
-                    .map(|(id, label, value, spark, details)| StatCell {
-                        id,
-                        label,
-                        value: value.clone(),
-                        spark: spark.clone(),
-                        details: details.clone(),
-                    })
+            .filter_map(|id| by_id.iter().find(|(cell_id, _, _)| cell_id == id))
+            .filter(|(_, _, reading)| reading.shown)
+            .map(|(id, label, reading)| StatCell {
+                id,
+                label,
+                value: reading.value.clone(),
+                unit: reading.unit.clone(),
+                delta: reading.delta.clone(),
+                spark: reading.spark.clone(),
+                details: reading.details.clone(),
             })
             .collect();
         Self { chip, alert, cells }
@@ -200,19 +215,18 @@ impl StatsView {
 
     /// Switch the bar into History mode (`P945`): shows the History chip,
     /// clears live watchdog alerts, and sets the session cell to the past
-    /// session's date and title detail.
-    #[allow(dead_code)]
-    pub fn apply_history(&mut self, title: &str, started: &str) {
+    /// session's day (read from its stored start) and title detail.
+    pub fn apply_history(&mut self, past: &PastSession) {
         self.chip = SessionChip::History;
         self.alert = None;
         if let Some(session) = self.cells.iter_mut().find(|cell| cell.id == "session") {
             // `sessionItem`'s history cell: "Session", never the live clock.
             session.label = "Session";
-            session.value = started.to_string();
-            session.details = if title.is_empty() {
+            session.value = history_date(&past.started_at);
+            session.details = if past.title.is_empty() {
                 Vec::new()
             } else {
-                vec![("Title".into(), title.to_string())]
+                vec![("Title".into(), past.title.clone())]
             };
         }
     }
@@ -242,6 +256,29 @@ fn top_watchdog_alert(board: &LiveDashboard) -> Option<StatsAlert> {
     })
 }
 
+/// A past session opened from the Library (⋯ → Open in Stream Manager).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PastSession {
+    /// Its name; empty when nobody named it, so the start is said once.
+    pub title: String,
+    /// Its start, in the Library row's words.
+    pub started: String,
+    /// Its start as stored (ISO), for the Session cell's day.
+    pub started_at: String,
+}
+
+impl PastSession {
+    /// The history bar's words: "Weekly Dev Update · Dec 12, 6:49 PM", or
+    /// the start alone for a take nobody named.
+    pub fn bar_text(&self) -> String {
+        if self.title.is_empty() {
+            self.started.clone()
+        } else {
+            format!("{} · {}", self.title, self.started)
+        }
+    }
+}
+
 /// `formatHistoryDate`: a past session's day, as "Nov 28" (the start in
 /// local time), or "History" when the start doesn't read as a time.
 pub fn history_date(iso: &str) -> String {
@@ -267,7 +304,7 @@ fn clock_value(board: &LiveDashboard, now_ms: i64) -> String {
     format_timecode(elapsed.max(0))
 }
 
-fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, String)>) {
+fn viewers_value(board: &LiveDashboard) -> Reading {
     let spark: Vec<f32> = board
         .viewer_history
         .iter()
@@ -276,6 +313,12 @@ fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, Strin
     let value = match &board.latest_viewers {
         Some(sample) => group_thousands(sample.total as i64),
         None => NO_VALUE.into(),
+    };
+    // "10 viewers" (audit U2): a number in the bar always says what it counts.
+    let unit = if board.latest_viewers.as_ref().is_some_and(|s| s.total == 1) {
+        "viewer"
+    } else {
+        "viewers"
     };
     let mut details = Vec::new();
     if let Some(sample) = &board.latest_viewers {
@@ -289,79 +332,190 @@ fn viewers_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, Strin
     if let Some(peak) = board.peak_viewers {
         details.push(("Peak".into(), group_thousands(peak as i64)));
     }
-    (value, spark, details)
+    Reading {
+        value,
+        unit: Some(unit.into()),
+        spark,
+        details,
+        ..Reading::default()
+    }
 }
 
-fn followers_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
-    let Some(audience) = &board.audience else {
-        return (NO_VALUE.into(), Vec::new());
-    };
-    let mut details = Vec::new();
-    let mut delta: i64 = 0;
-    let mut any_delta = false;
-    for p in audience
-        .platforms
-        .iter()
-        .filter(|p| p.metric == "followers")
-    {
-        if let Some(d) = p.delta {
-            delta += d;
-            any_delta = true;
-            let formatted = if d > 0 {
-                format!("+{}", group_thousands(d))
-            } else if d < 0 {
-                format!("−{}", group_thousands(-d))
-            } else {
-                "0".into()
-            };
-            details.push((platform_label(&p.platform).to_string(), formatted));
-        } else if let Some(total) = p.total {
-            details.push((
-                platform_label(&p.platform).to_string(),
-                group_thousands(total as i64),
-            ));
-        }
-    }
-    if !any_delta {
-        return (NO_VALUE.into(), details);
-    }
-    let value = if delta > 0 {
-        format!("+{}", group_thousands(delta))
-    } else if delta < 0 {
+fn signed(delta: i64) -> String {
+    if delta < 0 {
         format!("−{}", group_thousands(-delta))
     } else {
-        "0".into()
-    };
-    (value, details)
-}
-
-fn subs_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
-    let Some(audience) = &board.audience else {
-        return (NO_VALUE.into(), Vec::new());
-    };
-    let mut details = Vec::new();
-    let mut total: u64 = 0;
-    for p in &audience.platforms {
-        if let Some(count) = p
-            .subscribers
-            .or(p.total.filter(|_| p.metric == "subscribers"))
-        {
-            total += count;
-            details.push((
-                platform_label(&p.platform).to_string(),
-                group_thousands(count as i64),
-            ));
-        }
+        format!("+{}", group_thousands(delta))
     }
-    let value = if total == 0 {
-        NO_VALUE.into()
-    } else {
-        group_thousands(total as i64)
-    };
-    (value, details)
 }
 
-fn tips_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
+/// One platform's line in the Followers card: its total (or why there is
+/// none) and what this stream added. A platform's follows are the rows
+/// Activity lists; YouTube names no subscriber, so its change is the
+/// rounded difference YouTube reports.
+fn audience_detail(entry: &PlatformAudience, follows: &StreamFollows) -> (String, String) {
+    let metric = if entry.metric == "subscribers" {
+        "subscribers"
+    } else {
+        "followers"
+    };
+    let label = format!("{} {metric}", platform_label(&entry.platform));
+    let total = entry.total.map_or_else(
+        || NO_VALUE.to_string(),
+        |total| group_thousands(total as i64),
+    );
+    let gained = follows.for_platform(&entry.platform);
+    let note = match entry.capability.as_str() {
+        "pending" => Some("Reading…".to_string()),
+        "hidden" => Some("Hidden by the channel".to_string()),
+        "needs-reconnect" | "unavailable" => entry.message.clone(),
+        "delta-only" => Some(format!(
+            "{} this stream",
+            plural(gained as i64, "new follower", "new followers")
+        )),
+        _ if entry.metric == "subscribers" => entry
+            .delta
+            .filter(|delta| *delta != 0)
+            .map(|delta| format!("{} this stream", signed(delta))),
+        _ => (gained > 0).then(|| format!("{} this stream", signed(gained as i64))),
+    };
+    let value = match note {
+        Some(note) if entry.capability == "delta-only" => note,
+        Some(note) => format!("{total} · {note}"),
+        None => total,
+    };
+    (label, value)
+}
+
+/// `followersItem`: the real total over every platform that reports one
+/// (X, Twitch and Kick followers, YouTube subscribers), then "+N", the
+/// follows Activity lists this stream. Kick shares no total, so a stream
+/// with only Kick counts its new followers instead. Shown once any platform
+/// reports, with "…" while the first reads are pending and "–" with the
+/// reason when none can.
+fn followers_value(board: &LiveDashboard, follows: &StreamFollows) -> Reading {
+    let Some(audience) = &board.audience else {
+        return Reading::default();
+    };
+    let reporting: Vec<&PlatformAudience> = audience
+        .platforms
+        .iter()
+        .filter(|entry| entry.capability != "unavailable")
+        .collect();
+    if reporting.is_empty() {
+        return Reading::default();
+    }
+    let details: Vec<(String, String)> = audience
+        .platforms
+        .iter()
+        .map(|entry| audience_detail(entry, follows))
+        .collect();
+    let available: Vec<&&PlatformAudience> = reporting
+        .iter()
+        .filter(|entry| entry.capability == "available" && entry.total.is_some())
+        .collect();
+    let delta_only = reporting
+        .iter()
+        .any(|entry| entry.capability == "delta-only");
+    let gained = follows.total;
+    if available.is_empty() && delta_only {
+        return Reading {
+            value: group_thousands(gained as i64),
+            unit: Some(
+                if gained == 1 {
+                    "new follower"
+                } else {
+                    "new followers"
+                }
+                .into(),
+            ),
+            details,
+            shown: true,
+            ..Reading::default()
+        };
+    }
+    if available.is_empty() {
+        let pending = reporting.iter().all(|entry| entry.capability == "pending");
+        return Reading {
+            value: if pending {
+                "…".into()
+            } else {
+                NO_VALUE.into()
+            },
+            unit: Some("followers".into()),
+            details,
+            shown: true,
+            ..Reading::default()
+        };
+    }
+    let total: u64 = available.iter().filter_map(|entry| entry.total).sum();
+    Reading {
+        value: group_thousands(total as i64),
+        unit: Some(if total == 1 { "follower" } else { "followers" }.into()),
+        delta: (gained > 0).then(|| signed(gained as i64)),
+        details,
+        shown: true,
+        ..Reading::default()
+    }
+}
+
+/// `supportersUnit`: subs on Twitch, members on YouTube, supporters when
+/// both are read.
+fn supporters_unit(platforms: &[String], count: u64) -> &'static str {
+    let twitch = platforms.iter().any(|platform| platform == "twitch");
+    let youtube = platforms.iter().any(|platform| platform == "youtube");
+    match (twitch, youtube, count == 1) {
+        (false, true, true) => "member",
+        (false, true, false) => "members",
+        (true, true, true) => "supporter",
+        (true, true, false) => "supporters",
+        (_, _, true) => "sub",
+        (_, _, false) => "subs",
+    }
+}
+
+/// `supportersItem`: the subs and members this stream, from the session's
+/// chat totals (never a platform's subscriber total: YouTube's subscriber
+/// count is an audience size and sits under Followers), with Twitch's sub
+/// count and points on hover.
+fn subs_value(board: &LiveDashboard) -> Reading {
+    let Some(SessionChatTotals::Available {
+        supporters,
+        platforms,
+        ..
+    }) = &board.chat_totals
+    else {
+        return Reading {
+            value: NO_VALUE.into(),
+            ..Reading::default()
+        };
+    };
+    let mut details = vec![(
+        "New this stream".to_string(),
+        group_thousands(*supporters as i64),
+    )];
+    if let Some(twitch) = board.audience.as_ref().and_then(|audience| {
+        audience
+            .platforms
+            .iter()
+            .find(|entry| entry.platform == "twitch")
+    }) && let Some(subscribers) = twitch.subscribers
+    {
+        details.push(("Twitch subs".into(), group_thousands(subscribers as i64)));
+        details.push((
+            "Sub points".into(),
+            group_thousands(twitch.subscriber_points.unwrap_or(0) as i64),
+        ));
+    }
+    Reading {
+        value: group_thousands(*supporters as i64),
+        unit: Some(supporters_unit(platforms, *supporters).into()),
+        details,
+        ..Reading::default()
+    }
+}
+
+fn tips_value(board: &LiveDashboard) -> Reading {
     match &board.chat_totals {
         Some(SessionChatTotals::Available { tips, .. }) if !tips.is_empty() => {
             let mut details = Vec::new();
@@ -373,9 +527,18 @@ fn tips_value(board: &LiveDashboard) -> (String, Vec<(String, String)>) {
                     format_currency_micros(tip.amount_micros),
                 ));
             }
-            (format_currency_micros(micros), details)
+            Reading {
+                value: format_currency_micros(micros),
+                // "$15.50 tips" (audit U2).
+                unit: Some("tips".into()),
+                details,
+                ..Reading::default()
+            }
         }
-        _ => (NO_VALUE.into(), Vec::new()),
+        _ => Reading {
+            value: NO_VALUE.into(),
+            ..Reading::default()
+        },
     }
 }
 
@@ -388,22 +551,49 @@ fn format_currency_micros(micros: u64) -> String {
     }
 }
 
-fn chat_pace_value(board: &LiveDashboard) -> (String, Vec<f32>, Vec<(String, String)>) {
+/// `chatItem`: the messages in the last minute, "22 msg/min" (audit U2;
+/// it was the session's total), with that total and the chatters on hover.
+fn chat_pace_value(board: &LiveDashboard, per_minute: u64) -> Reading {
     match &board.chat_totals {
         Some(SessionChatTotals::Available {
             message_count,
             chatters,
             ..
-        }) => (
-            group_thousands(*message_count as i64),
-            Vec::new(),
-            vec![
-                ("Messages".into(), group_thousands(*message_count as i64)),
+        }) => Reading {
+            value: group_thousands(per_minute as i64),
+            unit: Some("msg/min".into()),
+            details: vec![
+                (
+                    "Messages in the last minute".into(),
+                    group_thousands(per_minute as i64),
+                ),
+                (
+                    "Messages this stream".into(),
+                    group_thousands(*message_count as i64),
+                ),
                 ("Chatters".into(), group_thousands(*chatters as i64)),
             ],
-        ),
-        _ => (NO_VALUE.into(), Vec::new(), Vec::new()),
+            ..Reading::default()
+        },
+        _ => Reading {
+            value: NO_VALUE.into(),
+            ..Reading::default()
+        },
     }
+}
+
+/// A cell's whole reading for assistive tech: "Followers: 1,204 followers,
+/// +4 this stream".
+fn cell_description(cell: &StatCell) -> String {
+    let mut words = format!("{}: {}", cell.label, cell.value);
+    if let Some(unit) = &cell.unit {
+        words.push(' ');
+        words.push_str(unit);
+    }
+    if let Some(delta) = &cell.delta {
+        words.push_str(&format!(", {delta} this stream"));
+    }
+    words
 }
 
 /// Whether `layout` matches `StatsLayout::default()` (disables "Reset stats").
@@ -426,36 +616,99 @@ fn placed_stat(layout: &StatsLayout, id: &str, neighbor: &str, after: bool) -> S
     move_stat(layout, id, ix + usize::from(after))
 }
 
-/// A 48×16 bar sparkline (Wide only). Needs ≥2 points.
-fn sparkline(id: &str, label: &str, points: &[f32], ink: gpui::Hsla) -> Option<AnyElement> {
+/// The sparkline's bars: always this many, so every bar has one width and
+/// one gap whatever the history holds (an hour of samples is up to 120).
+const SPARK_BARS: usize = 16;
+const SPARK_BAR_WIDTH: f32 = 3.;
+const SPARK_BAR_GAP: f32 = 1.;
+/// The bars' height above the 1 px baseline.
+const SPARK_BAR_HEIGHT: f32 = 15.;
+/// A bar that measured anything stays visible over the baseline.
+const SPARK_MIN_BAR: f32 = 2.;
+
+/// `points` (oldest first) as `bars` heights from 0 to 1, oldest left. More
+/// points than bars are averaged into equal runs; fewer sit at the right
+/// edge (the newest is always last) with empty slots before them. Heights
+/// are against the largest bar from zero, so a steady 10 viewers reads as
+/// steady bars, not as noise stretched to fill the box.
+fn spark_bars(points: &[f32], bars: usize) -> Vec<f32> {
+    if bars == 0 {
+        return Vec::new();
+    }
+    let n = points.len();
+    let mut slots = vec![0.0f32; bars];
+    if n <= bars {
+        slots[bars - n..].copy_from_slice(points);
+    } else {
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let start = index * n / bars;
+            let end = ((index + 1) * n / bars).max(start + 1);
+            let run = &points[start..end];
+            *slot = run.iter().sum::<f32>() / run.len() as f32;
+        }
+    }
+    let max = slots.iter().copied().fold(0.0f32, f32::max);
+    if max <= 0.0 || !max.is_finite() {
+        return vec![0.0; bars];
+    }
+    slots
+        .iter()
+        .map(|value| (value.max(0.0) / max).clamp(0.0, 1.0))
+        .collect()
+}
+
+/// The Wide stats bar's sparkline: [`SPARK_BARS`] even bars on a hairline
+/// baseline, filling its width, in the muted ink with the newest bar full
+/// strength (the shadcn chart's look, no axes: the number beside it is the
+/// reading). Needs two points.
+fn sparkline(id: &str, label: &str, points: &[f32], t: &Theme) -> Option<AnyElement> {
     if points.len() < 2 {
         return None;
     }
-    let min = points.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max = points.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let span = (max - min).max(1.0);
-    let bars = points.iter().map(move |value| {
-        let t = (value - min) / span;
-        let height = (2.0 + t * 14.0).round();
+    let muted = hsla(t.muted_foreground);
+    let heights = spark_bars(points, SPARK_BARS);
+    let newest = heights.iter().rposition(|height| *height > 0.0);
+    let bars = heights.into_iter().enumerate().map(move |(index, height)| {
+        let px_height = if height > 0.0 {
+            (height * SPARK_BAR_HEIGHT).round().max(SPARK_MIN_BAR)
+        } else {
+            0.0
+        };
+        let ink = if Some(index) == newest {
+            muted
+        } else {
+            muted.opacity(0.55)
+        };
         div()
-            .w(px(3.))
-            .h(px(height))
+            .flex_none()
+            .w(px(SPARK_BAR_WIDTH))
+            .h(px(px_height))
             .rounded_none()
             .bg(ink)
             .into_any_element()
     });
+    let width = SPARK_BARS as f32 * SPARK_BAR_WIDTH + (SPARK_BARS - 1) as f32 * SPARK_BAR_GAP;
     Some(
         div()
             .id(SharedString::from(format!("sparkline-{id}")))
             .role(Role::Image)
             .aria_label(format!("{label} sparkline"))
             .flex_none()
-            .w(px(48.))
-            .h(px(16.))
+            .w(px(width))
+            .h(px(SPARK_BAR_HEIGHT + 1.))
             .flex()
-            .items_end()
-            .gap(px(1.))
-            .children(bars)
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(SPARK_BAR_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_end()
+                    .gap(px(SPARK_BAR_GAP))
+                    .children(bars),
+            )
+            .child(div().flex_none().h(px(1.)).w_full().bg(hsla(t.border)))
             .into_any_element(),
     )
 }
@@ -475,6 +728,12 @@ fn alert_fix_button(
             crate::app::shell::run_watchdog_fix_in_main(raw.clone(), target.clone(), app);
         })
 }
+
+/// The alert card's first fix ("Switch scene"): the chip glass, which is
+/// the dark glass on the dark popover, not the chrome primary's silver slab
+/// (owner fix list 2026-12-17, item 8: a light button on a dark card).
+/// The rest stay outline. The Studio's alert cards wear the same.
+pub(crate) const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
 
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).
 fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
@@ -537,7 +796,7 @@ fn alert_chip(alert: &StatsAlert, t: &Theme) -> AnyElement {
                 .when(has_fixes, |card| {
                     let mut row = div().flex().flex_wrap().gap(px(6.)).pt(px(6.));
                     if let Some(fix) = &primary_fix {
-                        row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Default));
+                        row = row.child(alert_fix_button(&raw, fix, PRIMARY_FIX_VARIANT));
                     }
                     for fix in &more_fixes {
                         row = row.child(alert_fix_button(&raw, fix, ButtonVariant::Outline));
@@ -750,7 +1009,7 @@ impl RenderOnce for StatsBarElement {
             })
             .children(cells.into_iter().enumerate().map(|(index, cell)| {
                 let spark = if wide {
-                    sparkline(cell.id, cell.label, &cell.spark, muted)
+                    sparkline(cell.id, cell.label, &cell.spark, t)
                 } else {
                     None
                 };
@@ -776,6 +1035,7 @@ impl RenderOnce for StatsBarElement {
                 let drag_state_move = drag_state.clone();
                 let drag_state_drop = drag_state.clone();
                 let cell_label = cell.label;
+                let description = cell_description(&cell);
                 let details = cell.details;
                 let body = div()
                     .id(SharedString::from(format!("stat-{}", cell.id)))
@@ -793,18 +1053,37 @@ impl RenderOnce for StatsBarElement {
                     // `StatCell`: the value alone (15 px semibold, `text-subtle`
                     // when there's no reading); the label names it for assistive
                     // tech and its details.
-                    .aria_label(format!("{}: {}", cell.label, cell.value))
+                    .aria_label(description)
                     .child(
                         div()
                             .text_size(px(15.))
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .tabular_nums()
-                            .when(cell.value == OFF_AIR || cell.value == NO_VALUE, |value| {
-                                value.text_color(muted)
-                            })
+                            .when(
+                                cell.value == OFF_AIR
+                                    || cell.value == NO_VALUE
+                                    || cell.value == "…",
+                                |value| value.text_color(muted),
+                            )
                             .child(cell.value),
                     )
+                    .children(cell.unit.map(|unit| {
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(20.))
+                            .text_color(muted)
+                            .child(unit)
+                    }))
+                    .children(cell.delta.map(|delta| {
+                        div()
+                            .id(SharedString::from(format!("stat-delta-{}", cell.id)))
+                            .text_size(px(12.))
+                            .line_height(px(20.))
+                            .text_color(muted)
+                            .tabular_nums()
+                            .child(delta)
+                    }))
                     .children(spark)
                     .on_drag(drag, move |info: &StatDrag, _, _, cx| {
                         drag_state_start.update(cx, |state, cx| {
@@ -889,13 +1168,19 @@ impl RenderOnce for StatsBarElement {
                                 )
                                 .children(details.iter().enumerate().map(
                                     |(ix, (row_label, row_value))| {
+                                        // The label keeps its width and the
+                                        // value takes the rest, wrapping on
+                                        // the right rather than running past
+                                        // the card's edge ("Kick followers ·
+                                        // 1 new follower this stream"), as
+                                        // the Ready rows do.
                                         div()
                                             .flex()
-                                            .items_center()
+                                            .items_start()
                                             .justify_between()
                                             .gap(px(8.))
                                             .text_size(px(12.))
-                                            .child(div().text_color(muted).child(
+                                            .child(div().flex_none().text_color(muted).child(
                                                 static_text_with_id(
                                                     SharedString::from(format!(
                                                         "stat-detail-k-{stat_id}-{ix}"
@@ -905,6 +1190,9 @@ impl RenderOnce for StatsBarElement {
                                             ))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_right()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .tabular_nums()
                                                     .child(static_text_with_id(
@@ -987,6 +1275,27 @@ mod tests {
         AudienceSnapshot, PlatformAudience, TipTotal, ViewerPlatformCount, ViewerSample,
     };
 
+    /// Owner fix list 2026-12-17, item 8: "Switch scene" on the dark alert
+    /// card is the dark chip glass, not the chrome primary. In dark the
+    /// primary's ink is dark (its slab is light silver) and the chip glass's
+    /// ink is light (its fill is dark).
+    #[test]
+    fn the_alert_cards_first_fix_is_dark_glass_on_the_dark_card() {
+        use videorc_kit::theme::{Appearance, luminance};
+        assert_eq!(PRIMARY_FIX_VARIANT, ButtonVariant::Secondary);
+        for appearance in [Appearance::DARK, Appearance::DARK_INCREASE_CONTRAST] {
+            let t = appearance.theme();
+            assert!(
+                luminance(t.chrome_fill_ink) < 0.5,
+                "the primary is a light slab"
+            );
+            assert!(
+                luminance(t.secondary_foreground) > 0.5,
+                "the chip glass carries light ink on a dark fill"
+            );
+        }
+    }
+
     #[test]
     fn from_dashboard_populates_chips_cells_sparklines_details_and_alert() {
         let board = LiveDashboard {
@@ -1060,7 +1369,8 @@ mod tests {
         let now = parse_time("2026-11-30T00:15:05Z")
             .unwrap()
             .timestamp_millis();
-        let view = StatsView::from_dashboard(&board, now);
+        // 22 messages in the last minute; 88 this stream.
+        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 22, now);
         assert_eq!(view.chip, SessionChip::OnAir);
         assert_eq!(
             view.alert.as_ref().map(|a| a.card.title.as_str()),
@@ -1089,8 +1399,10 @@ mod tests {
                 "chat"
             ]
         );
+        // Audit U2: every number says what it counts.
         let viewers = view.cells.iter().find(|c| c.id == "viewers").unwrap();
         assert_eq!(viewers.value, "225");
+        assert_eq!(viewers.unit.as_deref(), Some("viewers"));
         assert_eq!(viewers.spark, vec![120.0, 190.0, 225.0]);
         assert!(
             viewers
@@ -1100,6 +1412,21 @@ mod tests {
         );
         let tips = view.cells.iter().find(|c| c.id == "tips").unwrap();
         assert_eq!(tips.value, "$15.50");
+        assert_eq!(tips.unit.as_deref(), Some("tips"));
+        // The pace is the last minute, never the session's total, which
+        // stays on hover.
+        let chat = view.cells.iter().find(|c| c.id == "chat").unwrap();
+        assert_eq!(chat.value, "22");
+        assert_eq!(chat.unit.as_deref(), Some("msg/min"));
+        assert_eq!(
+            chat.details,
+            vec![
+                ("Messages in the last minute".to_string(), "22".to_string()),
+                ("Messages this stream".to_string(), "88".to_string()),
+                ("Chatters".to_string(), "29".to_string()),
+            ]
+        );
+        assert_eq!(cell_description(chat), "Chat pace: 22 msg/min");
     }
 
     #[test]
@@ -1174,6 +1501,8 @@ mod tests {
         };
         let mut view = StatsView::from_dashboard(
             &board,
+            &StreamFollows::default(),
+            0,
             parse_time("2026-11-30T00:10:00Z")
                 .unwrap()
                 .timestamp_millis(),
@@ -1186,16 +1515,192 @@ mod tests {
             Some("open-audio")
         );
 
-        view.apply_history("Friday stream", "Nov 30");
+        view.apply_history(&PastSession {
+            title: "Friday stream".into(),
+            started: "Nov 30, 12:00 PM".into(),
+            started_at: "2026-11-30T12:00:00Z".into(),
+        });
         assert_eq!(view.chip, SessionChip::History);
         assert!(view.alert.is_none());
         let session = view.cells.iter().find(|c| c.id == "session").unwrap();
         assert_eq!(session.label, "Session");
-        assert_eq!(session.value, "Nov 30");
+        assert_eq!(session.value, history_date("2026-11-30T12:00:00Z"));
         assert_eq!(
             session.details,
             vec![("Title".to_string(), "Friday stream".to_string())]
         );
+    }
+
+    fn audience_entry(
+        platform: &str,
+        metric: &str,
+        capability: &str,
+        total: Option<u64>,
+    ) -> PlatformAudience {
+        PlatformAudience {
+            platform: platform.into(),
+            metric: metric.into(),
+            capability: capability.into(),
+            total,
+            delta: total.map(|_| 0),
+            ..PlatformAudience::default()
+        }
+    }
+
+    fn board_with(platforms: Vec<PlatformAudience>) -> LiveDashboard {
+        LiveDashboard {
+            session_id: Some("s".into()),
+            session: SessionState::Live,
+            started_at: Some("2026-12-17T10:00:00Z".into()),
+            audience: Some(AudienceSnapshot {
+                session_id: "s".into(),
+                platforms,
+                updated_at: "2026-12-17T10:30:00Z".into(),
+            }),
+            ..LiveDashboard::default()
+        }
+    }
+
+    fn cell<'a>(view: &'a StatsView, id: &str) -> &'a StatCell {
+        view.cells.iter().find(|cell| cell.id == id).unwrap()
+    }
+
+    /// Item 9 of the owner's 17 Dec list: the real total from every
+    /// platform, then "+N", the follows Activity lists this stream.
+    #[test]
+    fn followers_show_the_real_total_then_this_streams_follows() {
+        let mut youtube = audience_entry("youtube", "subscribers", "available", Some(5_600));
+        youtube.delta = Some(100);
+        let board = board_with(vec![
+            audience_entry("x", "followers", "available", Some(1_204)),
+            audience_entry("twitch", "followers", "available", Some(300)),
+            youtube,
+            audience_entry("kick", "followers", "delta-only", None),
+        ]);
+        let follows = StreamFollows {
+            total: 5,
+            by_platform: vec![("x".into(), 4), ("kick".into(), 1)],
+        };
+        let view = StatsView::from_dashboard(&board, &follows, 0, 0);
+        let followers = cell(&view, "followers");
+        assert_eq!(followers.value, "7,104");
+        assert_eq!(followers.unit.as_deref(), Some("followers"));
+        assert_eq!(followers.delta.as_deref(), Some("+5"));
+        assert_eq!(
+            cell_description(followers),
+            "Followers: 7,104 followers, +5 this stream"
+        );
+        assert_eq!(
+            followers.details,
+            vec![
+                ("X followers".into(), "1,204 · +4 this stream".into()),
+                ("Twitch followers".into(), "300".into()),
+                (
+                    "YouTube subscribers".into(),
+                    "5,600 · +100 this stream".into()
+                ),
+                ("Kick followers".into(), "1 new follower this stream".into()),
+            ]
+        );
+
+        // No follows yet: the total alone, never "+0".
+        let quiet = StatsView::from_dashboard(&board, &StreamFollows::default(), 0, 0);
+        assert_eq!(cell(&quiet, "followers").delta, None);
+
+        // Kick alone shares no total: its new followers are the reading.
+        let kick = board_with(vec![audience_entry(
+            "kick",
+            "followers",
+            "delta-only",
+            None,
+        )]);
+        let kick_view = StatsView::from_dashboard(
+            &kick,
+            &StreamFollows {
+                total: 2,
+                by_platform: vec![("kick".into(), 2)],
+            },
+            0,
+            0,
+        );
+        let kick_cell = cell(&kick_view, "followers");
+        assert_eq!(kick_cell.value, "2");
+        assert_eq!(kick_cell.unit.as_deref(), Some("new followers"));
+
+        // Pending reads hold the place; nothing reporting hides the stat.
+        let pending = board_with(vec![audience_entry("x", "followers", "pending", None)]);
+        let pending_view = StatsView::from_dashboard(&pending, &StreamFollows::default(), 0, 0);
+        assert_eq!(cell(&pending_view, "followers").value, "…");
+        let none = board_with(vec![audience_entry("x", "followers", "unavailable", None)]);
+        let none_view = StatsView::from_dashboard(&none, &StreamFollows::default(), 0, 0);
+        assert!(none_view.cells.iter().all(|cell| cell.id != "followers"));
+    }
+
+    /// Subs and members are this stream's supporters from the chat totals,
+    /// never YouTube's subscriber total.
+    #[test]
+    fn subs_and_members_count_this_streams_supporters() {
+        let mut twitch = audience_entry("twitch", "followers", "available", Some(300));
+        twitch.subscribers = Some(32);
+        twitch.subscriber_points = Some(40);
+        let mut board = board_with(vec![
+            twitch,
+            audience_entry("youtube", "subscribers", "available", Some(5_600)),
+        ]);
+        board.chat_totals = Some(SessionChatTotals::Available {
+            session_id: "s".into(),
+            revision: 1,
+            message_count: 10,
+            chatters: 4,
+            follows: 0,
+            supporters: 3,
+            bits: 0,
+            raids: 0,
+            platforms: vec!["twitch".into(), "youtube".into()],
+            tips: vec![],
+        });
+        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 0, 0);
+        let subs = cell(&view, "supporters");
+        assert_eq!(subs.value, "3");
+        assert_eq!(subs.unit.as_deref(), Some("supporters"));
+        assert_eq!(
+            subs.details,
+            vec![
+                ("New this stream".into(), "3".into()),
+                ("Twitch subs".into(), "32".into()),
+                ("Sub points".into(), "40".into()),
+            ]
+        );
+        assert_eq!(supporters_unit(&["youtube".into()], 1), "member");
+        assert_eq!(supporters_unit(&["twitch".into()], 2), "subs");
+    }
+
+    /// Item 4: an hour of samples is bucketed into a fixed row of even bars,
+    /// a short history sits at the right edge, and a steady count reads as
+    /// steady bars.
+    #[test]
+    fn sparkline_samples_bucket_into_a_fixed_row_of_bars() {
+        let hour: Vec<f32> = (0..120).map(|index| index as f32).collect();
+        let bars = spark_bars(&hour, SPARK_BARS);
+        assert_eq!(bars.len(), SPARK_BARS);
+        assert!(bars.windows(2).all(|pair| pair[0] <= pair[1]), "{bars:?}");
+        assert_eq!(*bars.last().unwrap(), 1.0);
+        // The first run of 7 or 8 samples (0..=6) averages to 3 of 115.5.
+        assert!((bars[0] - 3.0 / 115.5).abs() < 1e-4, "{}", bars[0]);
+
+        let short = spark_bars(&[5.0, 10.0, 10.0], SPARK_BARS);
+        assert_eq!(short.len(), SPARK_BARS);
+        assert!(short[..SPARK_BARS - 3].iter().all(|bar| *bar == 0.0));
+        assert_eq!(&short[SPARK_BARS - 3..], &[0.5, 1.0, 1.0]);
+
+        let steady = spark_bars(&[10.0; 40], SPARK_BARS);
+        assert!(steady.iter().all(|bar| *bar == 1.0));
+        assert!(
+            spark_bars(&[0.0, 0.0], SPARK_BARS)
+                .iter()
+                .all(|bar| *bar == 0.0)
+        );
+        assert!(spark_bars(&[1.0, 2.0], 0).is_empty());
     }
 
     /// `formatHistoryDate`: the day of a past session, "History" when unreadable.
@@ -1210,5 +1715,47 @@ mod tests {
         assert_eq!(history_date(noon), expected);
         assert!(expected.starts_with("Nov 2"));
         assert_eq!(history_date("not a time"), "History");
+    }
+
+    /// The history's Session cell reads the past session's day from its
+    /// stored start, never "History" for a readable one, and a take nobody
+    /// named says its start once.
+    #[test]
+    fn a_past_session_shows_its_day_and_its_start_once() {
+        let named = PastSession {
+            title: "Weekly Dev Update".into(),
+            started: "Nov 28, 12:00 PM".into(),
+            started_at: "2026-11-28T12:00:00Z".into(),
+        };
+        let mut stats = StatsView::default();
+        stats.apply_history(&named);
+        assert_eq!(stats.chip, SessionChip::History);
+        let session = stats
+            .cells
+            .iter()
+            .find(|cell| cell.id == "session")
+            .expect("the session cell");
+        assert_eq!(session.label, "Session");
+        assert_eq!(session.value, history_date("2026-11-28T12:00:00Z"));
+        assert_ne!(session.value, "History");
+        assert_eq!(
+            session.details,
+            vec![("Title".to_string(), "Weekly Dev Update".to_string())]
+        );
+        assert_eq!(named.bar_text(), "Weekly Dev Update · Nov 28, 12:00 PM");
+
+        let automatic = PastSession {
+            title: String::new(),
+            ..named
+        };
+        let mut stats = StatsView::default();
+        stats.apply_history(&automatic);
+        let session = stats
+            .cells
+            .iter()
+            .find(|cell| cell.id == "session")
+            .expect("the session cell");
+        assert!(session.details.is_empty());
+        assert_eq!(automatic.bar_text(), "Nov 28, 12:00 PM");
     }
 }

@@ -2,6 +2,7 @@
 //! the backend, never through a second settings file. Only the selected tab
 //! is device-local. The kit owns every control and section.
 mod about;
+pub mod agent_tool_sets;
 pub mod connect_agent;
 mod general;
 mod obs;
@@ -193,6 +194,8 @@ pub struct SettingsScreen {
     account: Option<videorc_app_core::protocol::VideorcAccountSnapshot>,
     /// Connect an agent… (P1424, P1425), made on first use.
     connect_agent: Option<gpui::Entity<connect_agent::ConnectAgentDialog>>,
+    /// Plan 266: an agent's Tool sets…, made on first use.
+    agent_tool_sets: Option<gpui::Entity<agent_tool_sets::AgentToolSetsDialog>>,
     /// The agent bridge as Settings last read it: the Agents section and the
     /// Connect dialog share this one answer (P1420).
     agent_bridge: Option<videorc_app_core::desktop::agent_bridge::BridgeInfo>,
@@ -418,6 +421,7 @@ impl SettingsScreen {
             setup: Default::default(),
             account: None,
             connect_agent: None,
+            agent_tool_sets: None,
             agent_bridge: None,
         };
         this.apply_theme(cx);
@@ -723,6 +727,7 @@ impl Render for SettingsScreen {
             .child(self.rename_dialog(cx))
             .child(self.pair_dialog(window, cx))
             .children(self.connect_agent.clone())
+            .children(self.agent_tool_sets.clone())
             .child(self.obs_dialog(window, cx))
             .child(self.setup_dialog(window, cx))
     }

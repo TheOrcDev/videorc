@@ -88,9 +88,15 @@
           hint: 'Which window the key brings to the front.'
         },
         'com.videorc.streamdeck.stream-manager-screen': {
+          // nameKey: the picked screen's name is saved with its id, so the
+          // plugin finds a re-plugged monitor that came back with a new id.
           fields: [
-            { key: 'presentingScreen', label: 'Presenting screen' },
-            { key: 'monitorScreen', label: 'Monitor screen' }
+            {
+              key: 'presentingScreen',
+              nameKey: 'presentingScreenName',
+              label: 'Presenting screen'
+            },
+            { key: 'monitorScreen', nameKey: 'monitorScreenName', label: 'Monitor screen' }
           ],
           hint:
             'The Presenting screen is the one viewers see. The Monitor screen is where ' +
@@ -115,8 +121,11 @@
         }
       }
 
-      function saveValue(key, value) {
-        settings = { ...settings, [key]: value }
+      // `name`: the picked option's label for a field with a nameKey; a typed
+      // value has none, so the saved name is cleared with it.
+      function saveValue(field, value, name) {
+        settings = { ...settings, [field.key]: value }
+        if (field.nameKey) settings[field.nameKey] = name || ''
         send({ event: 'setSettings', context: pluginUUID, payload: settings })
       }
 
@@ -141,8 +150,14 @@
           input.autocomplete = 'off'
           input.spellcheck = false
           input.className = 'hidden'
-          select.addEventListener('change', () => saveValue(field.key, select.value))
-          input.addEventListener('change', () => saveValue(field.key, input.value.trim()))
+          select.addEventListener('change', () =>
+            saveValue(
+              field,
+              select.value,
+              select.value ? select.selectedOptions[0]?.textContent : ''
+            )
+          )
+          input.addEventListener('change', () => saveValue(field, input.value.trim(), ''))
           wrapper.append(label, select, input)
           fieldsEl.appendChild(wrapper)
           controls.push({ field, select, input })

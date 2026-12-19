@@ -367,15 +367,18 @@ fn emote_box(size: (u32, u32), text_font_px: f64) -> Option<(f64, f64)> {
 }
 
 /// `wrapHighlightTokens`: greedy, each token measured on its own and one
-/// measured space apart, at most three lines, the head kept with a trailing
+/// measured space apart, at most `max_lines` lines ([`MAX_TEXT_LINES`] on
+/// every card but a big one short of room), the head kept with a trailing
 /// ellipsis on the cut line. An emote whose image did not load is laid out
 /// as its name.
 pub(crate) fn wrap_tokens(
     tokens: &[Token],
     text_font_px: f64,
     max_width_px: f64,
+    max_lines: usize,
     emotes: &DecodedImages,
 ) -> Vec<Line> {
+    let max_lines = max_lines.max(1);
     let font = Font::new(text_font_px as f32, TEXT_WEIGHT);
     // #1281: a word wider than the line (a pasted link) is cut to the
     // line's width with an ellipsis, never squeezed.
@@ -434,7 +437,7 @@ pub(crate) fn wrap_tokens(
             continue;
         }
         lines.push(std::mem::take(&mut current));
-        if lines.len() == MAX_TEXT_LINES {
+        if lines.len() == max_lines {
             overflow = true;
             break;
         }
@@ -959,6 +962,7 @@ mod tests {
             &[Token::Word(link.clone())],
             20.0,
             200.0,
+            MAX_TEXT_LINES,
             &DecodedImages::default(),
         );
         assert_eq!(lines.len(), 1);

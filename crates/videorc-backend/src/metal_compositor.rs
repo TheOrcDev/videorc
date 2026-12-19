@@ -102,6 +102,15 @@ struct KeyParams {
     // CHROMA_KEY_MATTE_*: (cell in keyed texels or 0 when skipped, radius in
     // cells, epsilon, clip black; clip white is 1 - clip black).
     float4 matte;
+    // The guided matte's motion-gated temporal average, mirroring
+    // scene_geometry's CHROMA_KEY_MATTE_TEMPORAL_KEEP and
+    // CHROMA_KEY_MATTE_MOTION_LUMA over the cell: (keep, luma motion low,
+    // luma motion high, history valid: 1 when the matte cells' history holds
+    // this camera's previous frame under the same key, look and level).
+    float4 matte_temporal;
+    // CHROMA_KEY_MATTE_MOTION_CHROMA: (colour motion low, high, reserved,
+    // reserved).
+    float4 matte_motion;
 };
 vertex VOut v_main(uint vid [[vertex_id]], const device float4* verts [[buffer(0)]]) {
     VOut out;
@@ -417,10 +426,14 @@ kernel void k_spill_blur(texture2d<float, access::read> means [[texture(0)]],
 // Guided luma matte refinement (scene_geometry::ChromaKeyMatte) between the
 // two passes, one thread per cell of matte.x x matte.x keyed texels.
 // Step 1: cell means of unkeyed luma I and speck-cleaned alpha p.
+// The cell's mean colour (the keyer's CbCr, /255) for the temporal average
+// is each keyed texel's mean over its block of camera texels, averaged.
 kernel void k_matte_cover(texture2d<float, access::read> guide [[texture(0)]],
                           texture2d<float, access::read> reduced [[texture(1)]],
                           texture2d<float, access::read> specks [[texture(2)]],
                           texture2d<float, access::write> cells [[texture(3)]],
+                          texture2d<float, access::read> cam [[texture(4)]],
+                          texture2d<float, access::write> colour [[texture(5)]],
                           constant KeyParams& p [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= cells.get_width() || gid.y >= cells.get_height()) {
@@ -430,8 +443,11 @@ kernel void k_matte_cover(texture2d<float, access::read> guide [[texture(0)]],
     uint speck_cell = uint(max(int(p.speck.x + 0.5), 1));
     int2 size = int2(reduced.get_width(), reduced.get_height());
     int2 origin = int2(gid) * cell;
+    int block = max(int(p.chroma_key2.w + 0.5), 1);
+    int2 cam_size = int2(cam.get_width(), cam.get_height());
     float sum_i = 0.0;
     float sum_p = 0.0;
+    float2 sum_c = float2(0.0);
     float count = 0.0;
     for (int j = 0; j < cell && origin.y + j < size.y; ++j) {
         for (int i = 0; i < cell && origin.x + i < size.x; ++i) {
@@ -439,11 +455,64 @@ kernel void k_matte_cover(texture2d<float, access::read> guide [[texture(0)]],
             sum_i += guide.read(pos).r;
             bool dropped = specks.read(pos / speck_cell).r > 0.5;
             sum_p += dropped ? 0.0 : reduced.read(pos).a;
+            int2 cam_origin = int2(pos) * block;
+            float2 texel_c = float2(0.0);
+            float texel_count = 0.0;
+            for (int v = 0; v < block && cam_origin.y + v < cam_size.y; ++v) {
+                for (int u = 0; u < block && cam_origin.x + u < cam_size.x; ++u) {
+                    float3 rgb = round(cam.read(uint2(cam_origin + int2(u, v))).rgb * 255.0);
+                    texel_c += float2(dot(rgb, float3(-43.0, -85.0, 128.0)),
+                                      dot(rgb, float3(128.0, -107.0, -21.0))) / (256.0 * 255.0);
+                    texel_count += 1.0;
+                }
+            }
+            sum_c += texel_c / max(texel_count, 1.0);
             count += 1.0;
         }
     }
     float inv = count > 0.0 ? (1.0 / count) : 0.0;
     cells.write(float4(sum_i * inv, sum_p * inv, 0.0, 0.0), gid);
+    colour.write(float4(sum_c * inv, 0.0, 0.0), gid);
+}
+// Step 1b: the motion-gated temporal average (scene_geometry's
+// ChromaKeyMatte::find_after). Where the guide luma of the cell's 3x3 cells
+// held still since the previous frame, the cell's alpha is blended with its
+// previous blended alpha; the newest frame weighs at least matte_temporal.x.
+// The output is the next frame's history.
+kernel void k_matte_temporal(texture2d<float, access::read> cells [[texture(0)]],
+                             texture2d<float, access::read> history [[texture(1)]],
+                             texture2d<float, access::write> blended [[texture(2)]],
+                             texture2d<float, access::read> colour [[texture(3)]],
+                             texture2d<float, access::read> colour_history [[texture(4)]],
+                             constant KeyParams& p [[buffer(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    int2 size = int2(cells.get_width(), cells.get_height());
+    if (int(gid.x) >= size.x || int(gid.y) >= size.y) {
+        return;
+    }
+    float2 now = cells.read(gid).rg;
+    if (p.matte_temporal.w < 0.5) {
+        blended.write(float4(now, 0.0, 0.0), gid);
+        return;
+    }
+    float luma_motion = 0.0;
+    float colour_motion = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uint2 at = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), size - 1));
+            luma_motion = max(luma_motion, abs(cells.read(at).r - history.read(at).r));
+            float2 moved = abs(colour.read(at).rg - colour_history.read(at).rg);
+            colour_motion = max(colour_motion, max(moved.x, moved.y));
+        }
+    }
+    float s = clamp(max((luma_motion - p.matte_temporal.y)
+                            / (p.matte_temporal.z - p.matte_temporal.y),
+                        (colour_motion - p.matte_motion.x) / (p.matte_motion.y - p.matte_motion.x)),
+                    0.0, 1.0);
+    float keep = p.matte_temporal.x;
+    float weight = keep + (1.0 - keep) * (s * s * (3.0 - 2.0 * s));
+    float alpha = history.read(gid).g * (1.0 - weight) + now.y * weight;
+    blended.write(float4(now.x, alpha, 0.0, 0.0), gid);
 }
 // Step 2: local linear coefficients (a, b) over the (2*R + 1)^2 cell window.
 kernel void k_matte_ab(texture2d<float, access::read> cells [[texture(0)]],
@@ -642,6 +711,11 @@ struct KeyParams {
     /// Guided luma matte refinement: (cell in keyed texels or 0 when skipped,
     /// radius in cells, epsilon, clip black).
     matte: [f32; 4],
+    /// The matte's temporal average: (keep, luma motion low and high over
+    /// the cell, history valid).
+    matte_temporal: [f32; 4],
+    /// (colour motion low, high, reserved, reserved).
+    matte_motion: [f32; 4],
 }
 
 /// Per-quad chroma key in shader units, converted once from
@@ -716,6 +790,19 @@ impl GpuChromaKey {
                 CHROMA_KEY_MATTE_PARAMS[1],
                 CHROMA_KEY_MATTE_CLIP,
             ],
+            // History valid is set by the caller that knows the slot.
+            matte_temporal: [
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[0],
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[1] / matte_cell.max(1) as f32,
+                CHROMA_KEY_MATTE_TEMPORAL_PARAMS[2] / matte_cell.max(1) as f32,
+                0.0,
+            ],
+            matte_motion: [
+                CHROMA_KEY_MATTE_MOTION_CHROMA[0],
+                CHROMA_KEY_MATTE_MOTION_CHROMA[1],
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -728,6 +815,15 @@ pub(crate) const CHROMA_KEY_MATTE_PARAMS: [f32; 2] = [3.0, 2.0e-3];
 /// Mirrors scene_geometry's CHROMA_KEY_MATTE_CLIP (the refined matte's clip
 /// black; clip white is `1 - ` it). Pinned equal by the compositor test.
 pub(crate) const CHROMA_KEY_MATTE_CLIP: f32 = 0.2;
+
+/// Mirrors scene_geometry's CHROMA_KEY_MATTE_TEMPORAL_KEEP and
+/// CHROMA_KEY_MATTE_MOTION_LUMA as `(keep, luma motion low, luma motion
+/// high)` for a 1-texel cell. Pinned equal by the compositor test.
+pub(crate) const CHROMA_KEY_MATTE_TEMPORAL_PARAMS: [f32; 3] = [0.35, 0.02, 0.06];
+
+/// Mirrors scene_geometry's CHROMA_KEY_MATTE_MOTION_CHROMA (15 and 30 CbCr
+/// units, /255). Pinned equal by the compositor test.
+pub(crate) const CHROMA_KEY_MATTE_MOTION_CHROMA: [f32; 2] = [15.0 / 255.0, 30.0 / 255.0];
 
 /// Mirrors `scene_geometry::chroma_key_matte_cell`: the guided matte cell in
 /// keyed texels (`1/1080` of the camera's short side over the block), or `0`
@@ -1488,9 +1584,9 @@ pub struct MetalSceneCompositor {
     /// The spill zone's two kernels between the two passes: `k_spill_cover`,
     /// `k_spill_blur`.
     spill_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 2],
-    /// Guided luma matte refinement's three kernels between the two passes:
-    /// `k_matte_cover`, `k_matte_ab`, `k_matte_blur`.
-    matte_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
+    /// Guided luma matte refinement's four kernels between the two passes:
+    /// `k_matte_cover`, `k_matte_temporal`, `k_matte_ab`, `k_matte_blur`.
+    matte_pipelines: [Retained<ProtocolObject<dyn MTLComputePipelineState>>; 4],
     /// Plan 233: the keyed cameras' textures, per source slot.
     keyed_cameras: Vec<Option<KeyedCameraTexture>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -1519,6 +1615,11 @@ pub struct MetalSceneCompositor {
     source_retention_capacity: MetalSourceRetentionCapacity,
     #[cfg(test)]
     force_next_pixel_buffer_import_failure: bool,
+    /// The camera the keyed slots' matte history belongs to
+    /// ([`Self::note_camera_identity`]).
+    keyed_camera_identity: Option<u64>,
+    #[cfg(test)]
+    force_next_render_encoder_failure: bool,
 }
 
 struct CachedTargetTexture {
@@ -1581,11 +1682,20 @@ struct KeyedCameraTexture {
     /// alpha, smoothed (R32Float, one texel a cell).
     spill_cell: usize,
     spill_cells: [Retained<MetalTexture>; 2],
-    /// Guided matte cell (keyed texels, or 0 when skipped) and its three
-    /// cell grids: `(I, p)` means, `(a, b)` coefficients, smoothed `(a, b)`
-    /// (RG32Float, one texel a cell; 1×1 placeholder when `matte_cell == 0`).
+    /// Guided matte cell (keyed texels, or 0 when skipped) and its four
+    /// cell grids: `(I, p)` means then `(a, b)` coefficients (one scratch
+    /// grid), smoothed `(a, b)`, this frame's `(I, p)` after the temporal
+    /// average, and the previous frame's (RG32Float, one texel a cell; 1×1
+    /// placeholder when `matte_cell == 0`). The last two swap after each key.
     matte_cell: usize,
-    matte_cells: [Retained<MetalTexture>; 3],
+    matte_cells: [Retained<MetalTexture>; 4],
+    /// The cells' mean colour (CbCr) this frame and the previous frame's,
+    /// for the temporal average's motion gate (RG16Float); they swap after
+    /// each key too.
+    matte_colour: [Retained<MetalTexture>; 2],
+    /// Whether the last key of this slot ran with a valid history.
+    #[cfg(test)]
+    keyed_with_history: bool,
 }
 
 impl KeyedCameraTexture {
@@ -2026,6 +2136,7 @@ impl MetalSceneCompositor {
         ];
         let matte_pipelines = [
             build_compute_pipeline(&device, &library, "k_matte_cover")?,
+            build_compute_pipeline(&device, &library, "k_matte_temporal")?,
             build_compute_pipeline(&device, &library, "k_matte_ab")?,
             build_compute_pipeline(&device, &library, "k_matte_blur")?,
         ];
@@ -2078,6 +2189,9 @@ impl MetalSceneCompositor {
             source_retention_capacity,
             #[cfg(test)]
             force_next_pixel_buffer_import_failure: false,
+            keyed_camera_identity: None,
+            #[cfg(test)]
+            force_next_render_encoder_failure: false,
         })
     }
 
@@ -2131,6 +2245,9 @@ impl MetalSceneCompositor {
     /// `waitUntilCompleted`, so no command buffer reads these textures here.
     /// Returns how many imports it released (0 on every call after the first).
     pub fn release_capture_imports(&mut self) -> usize {
+        // A parked leg resumes after a gap: its keyed cameras' matte history
+        // is not the frame before the next.
+        self.keyed_cameras.clear();
         let mut released = 0;
         for slot in &mut self.source_textures {
             if slot
@@ -2227,13 +2344,21 @@ impl MetalSceneCompositor {
         let key_pass_started_at = Instant::now();
         let mut keyed_camera_passes = 0u64;
         let mut keyed_camera_ready = vec![false; sources.len()];
+        let mut keyed_now = Vec::new();
         for (source_index, source) in sources.iter().enumerate() {
-            let Some(key) = source.chroma_key.as_ref() else {
+            let key = source
+                .chroma_key
+                .as_ref()
+                .filter(|_| source.texture.is_none());
+            let Some(key) = key else {
+                // Whatever sits at this layer now is not a keyed camera (a
+                // placeholder, a key turned off, another source after a scene
+                // or background change): its keyed slot and matte history go.
+                if let Some(slot) = self.keyed_cameras.get_mut(source_index) {
+                    *slot = None;
+                }
                 continue;
             };
-            if source.texture.is_some() {
-                continue;
-            }
             let source_texture_started_at = Instant::now();
             let source_texture = self.ensure_source_texture(source_index, source);
             let source_texture_elapsed_ms =
@@ -2258,6 +2383,9 @@ impl MetalSceneCompositor {
                 Ok(keyed) => {
                     keyed_camera_passes += u64::from(keyed);
                     keyed_camera_ready[source_index] = true;
+                    if keyed {
+                        keyed_now.push(source_index);
+                    }
                 }
                 Err(()) => {
                     encode_result = Err(());
@@ -2266,10 +2394,24 @@ impl MetalSceneCompositor {
             }
         }
         let key_pass_ms = key_pass_started_at.elapsed().as_secs_f64() * 1000.0;
-        let encoder = {
-            let target = self.latest_target()?;
-            let pass = clear_pass(&target.texture, background);
-            command_buffer.renderCommandEncoderWithDescriptor(&pass)?
+        #[cfg(test)]
+        let forced_failure = std::mem::take(&mut self.force_next_render_encoder_failure);
+        #[cfg(not(test))]
+        let forced_failure = false;
+        let encoder = self
+            .latest_target()
+            .filter(|_| !forced_failure)
+            .and_then(|target| {
+                let pass = clear_pass(&target.texture, background);
+                command_buffer.renderCommandEncoderWithDescriptor(&pass)
+            });
+        let Some(encoder) = encoder else {
+            // The command buffer never runs: the slots keyed into it hold
+            // neither this frame's picture nor its matte history.
+            for index in keyed_now {
+                self.keyed_cameras[index] = None;
+            }
+            return None;
         };
         encoder.setRenderPipelineState(&self.pipeline);
         unsafe { encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0) };
@@ -2666,7 +2808,7 @@ impl MetalSceneCompositor {
             )
             .ok_or(())
         };
-        let make_matte_cells = || {
+        let make_matte_grid = |format: MTLPixelFormat| {
             let (mw, mh) = if matte_cell > 0 {
                 (width.div_ceil(matte_cell), height.div_ceil(matte_cell))
             } else {
@@ -2676,11 +2818,13 @@ impl MetalSceneCompositor {
                 &self.device,
                 mw,
                 mh,
-                MTLPixelFormat::RG32Float,
+                format,
                 MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
             )
             .ok_or(())
         };
+        let make_matte_cells = || make_matte_grid(MTLPixelFormat::RG32Float);
+        let make_matte_colour = || make_matte_grid(MTLPixelFormat::RG16Float);
         let mut slot = match self.keyed_cameras[index].take().filter(|cached| {
             cached.width == width
                 && cached.height == height
@@ -2735,9 +2879,28 @@ impl MetalSceneCompositor {
                     make_matte_cells()?,
                     make_matte_cells()?,
                     make_matte_cells()?,
+                    make_matte_cells()?,
                 ],
+                matte_colour: [make_matte_colour()?, make_matte_colour()?],
+                #[cfg(test)]
+                keyed_with_history: false,
             },
         };
+        // The matte's history is this camera's previous frame when the slot
+        // last keyed the same camera (namespace and variant: a new revision
+        // is its next frame) at the same size, key, look and level. A new
+        // slot's history is unwritten, so it never counts.
+        let history_valid =
+            slot.content_key
+                .zip(source.content_key)
+                .is_some_and(|(previous, now)| {
+                    previous.namespace == now.namespace && previous.variant == now.variant
+                })
+                && slot.source_width == source.width
+                && slot.source_height == source.height
+                && slot.key == *key
+                && slot.camera_look == source.camera_look
+                && slot.level == level;
         let camera = match keyed_slot_id(source) {
             Some(id) => self.keyed_texture(id),
             None => self
@@ -2747,13 +2910,14 @@ impl MetalSceneCompositor {
                 .map(|cached| &*cached.texture),
         }
         .ok_or(())?;
-        let params = key.key_params(
+        let mut params = key.key_params(
             block as u32,
             speck_cell,
             spill_cell,
             matte_cell,
             source.camera_look,
         );
+        params.matte_temporal[3] = if history_valid { 1.0 } else { 0.0 };
         encode_key_reduce(
             command_buffer,
             &self.key_reduce_pipeline,
@@ -2781,10 +2945,12 @@ impl MetalSceneCompositor {
             encode_matte_passes(
                 command_buffer,
                 &self.matte_pipelines,
+                camera,
                 &slot.guide,
                 &slot.reduced,
                 &slot.speck_cells[2],
                 &slot.matte_cells,
+                &slot.matte_colour,
                 &params,
             )?;
         }
@@ -2797,11 +2963,20 @@ impl MetalSceneCompositor {
                 &slot.speck_cells[2],
                 &slot.spill_cells[1],
                 &slot.guide,
-                &slot.matte_cells[2],
+                &slot.matte_cells[1],
             ],
             &slot.finished,
             &params,
         )?;
+        // This frame's averaged cells and colour are the next frame's
+        // history. The compose drops this slot if its command buffer never
+        // runs (`compose_target_with_timings`).
+        slot.matte_cells.swap(2, 3);
+        slot.matte_colour.swap(0, 1);
+        #[cfg(test)]
+        {
+            slot.keyed_with_history = history_valid;
+        }
         slot.content_key = source.content_key;
         slot.source_width = source.width;
         slot.source_height = source.height;
@@ -3172,6 +3347,34 @@ impl MetalSceneCompositor {
     #[cfg(test)]
     pub(crate) fn force_next_pixel_buffer_import_failure(&mut self) {
         self.force_next_pixel_buffer_import_failure = true;
+    }
+
+    /// The next compose fails after its key pass, before its render pass:
+    /// its command buffer is never committed.
+    #[cfg(test)]
+    pub(crate) fn force_next_render_encoder_failure(&mut self) {
+        self.force_next_render_encoder_failure = true;
+    }
+
+    /// Whether keyed slot `index` holds a keyed camera, and whether its last
+    /// key averaged with a history.
+    #[cfg(test)]
+    pub(crate) fn keyed_camera_history(&self, index: usize) -> Option<bool> {
+        self.keyed_cameras
+            .get(index)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| slot.keyed_with_history)
+    }
+
+    /// The camera the scene's camera source is (its capture generation:
+    /// a new one on every start, switch, reconnect or recovery). A change
+    /// drops the keyed cameras, so a matte never averages one camera's
+    /// frames with another's.
+    pub fn note_camera_identity(&mut self, identity: Option<u64>) {
+        if self.keyed_camera_identity != identity {
+            self.keyed_camera_identity = identity;
+            self.keyed_cameras.clear();
+        }
     }
 }
 
@@ -3899,15 +4102,24 @@ fn encode_cell_passes(
     Ok(())
 }
 
-/// Guided luma matte refinement's three cell kernels (`k_matte_cover`,
-/// `k_matte_ab`, `k_matte_blur`) in one serial compute encoder.
+/// Guided luma matte refinement's four cell kernels (`k_matte_cover`,
+/// `k_matte_temporal`, `k_matte_ab`, `k_matte_blur`) in one serial compute
+/// encoder. `cells` are the slot's four matte grids and `colour` its two
+/// colour grids (`KeyedCameraTexture::matte_cells`, `matte_colour`): the
+/// cover writes this frame's means into `cells[0]` and colour into
+/// `colour[0]`; the temporal average writes `cells[2]` from them and the
+/// previous frame's `cells[3]` and `colour[1]`; the fit reads `cells[2]`
+/// into `cells[0]` and smooths it into `cells[1]`.
+#[allow(clippy::too_many_arguments)]
 fn encode_matte_passes(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-    pipelines: &[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 3],
+    pipelines: &[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 4],
+    camera: &MetalTexture,
     guide: &MetalTexture,
     reduced: &MetalTexture,
     specks: &MetalTexture,
-    cells: &[Retained<MetalTexture>; 3],
+    cells: &[Retained<MetalTexture>; 4],
+    colour: &[Retained<MetalTexture>; 2],
     params: &KeyParams,
 ) -> Result<(), ()> {
     let Some(params_ptr) = NonNull::new(std::ptr::from_ref(params) as *mut c_void) else {
@@ -3924,30 +4136,44 @@ fn encode_matte_passes(
         height: 8,
         depth: 1,
     };
-    // Step 1: cell means of (guide luma, speck-cleaned alpha).
+    let params_len = std::mem::size_of::<KeyParams>();
+    // Step 1: cell means of (guide luma, speck-cleaned alpha) and colour.
     encoder.setComputePipelineState(&pipelines[0]);
     unsafe {
         encoder.setTexture_atIndex(Some(guide), 0);
         encoder.setTexture_atIndex(Some(reduced), 1);
         encoder.setTexture_atIndex(Some(specks), 2);
         encoder.setTexture_atIndex(Some(&*cells[0]), 3);
-        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+        encoder.setTexture_atIndex(Some(camera), 4);
+        encoder.setTexture_atIndex(Some(&*colour[0]), 5);
+        encoder.setBytes_length_atIndex(params_ptr, params_len, 0);
     }
     encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
-    // Step 2: local linear coefficients (a, b).
+    // Step 1b: the temporal average against the previous frame's.
     encoder.setComputePipelineState(&pipelines[1]);
     unsafe {
         encoder.setTexture_atIndex(Some(&*cells[0]), 0);
-        encoder.setTexture_atIndex(Some(&*cells[1]), 1);
-        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+        encoder.setTexture_atIndex(Some(&*cells[3]), 1);
+        encoder.setTexture_atIndex(Some(&*cells[2]), 2);
+        encoder.setTexture_atIndex(Some(&*colour[0]), 3);
+        encoder.setTexture_atIndex(Some(&*colour[1]), 4);
+        encoder.setBytes_length_atIndex(params_ptr, params_len, 0);
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
+    // Step 2: local linear coefficients (a, b), into the scratch grid.
+    encoder.setComputePipelineState(&pipelines[2]);
+    unsafe {
+        encoder.setTexture_atIndex(Some(&*cells[2]), 0);
+        encoder.setTexture_atIndex(Some(&*cells[0]), 1);
+        encoder.setBytes_length_atIndex(params_ptr, params_len, 0);
     }
     encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
     // Step 3: smoothed (mean_a, mean_b).
-    encoder.setComputePipelineState(&pipelines[2]);
+    encoder.setComputePipelineState(&pipelines[3]);
     unsafe {
-        encoder.setTexture_atIndex(Some(&*cells[1]), 0);
-        encoder.setTexture_atIndex(Some(&*cells[2]), 1);
-        encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<KeyParams>(), 0);
+        encoder.setTexture_atIndex(Some(&*cells[0]), 0);
+        encoder.setTexture_atIndex(Some(&*cells[1]), 1);
+        encoder.setBytes_length_atIndex(params_ptr, params_len, 0);
     }
     encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
     encoder.endEncoding();
@@ -4643,6 +4869,7 @@ mod tests {
             "kernel void k_speck_ring(",
             "kernel void k_speck_drop(",
             "kernel void k_matte_cover(",
+            "kernel void k_matte_temporal(",
             "kernel void k_matte_ab(",
             "kernel void k_matte_blur(",
             "fragment float4 f_key_finish(",
@@ -4720,6 +4947,216 @@ mod tests {
             compose(&mut compositor, &unkeyed_frame).0,
             1,
             "a frame without a content key keys every compose"
+        );
+    }
+
+    /// W282: a keyed camera's matte averages with its history only while the
+    /// slot keys the same camera's next frame under the same key, look,
+    /// level and size. Every other change starts it afresh: a new camera
+    /// capture (`note_camera_identity`), another camera variant, the key
+    /// turned off or a placeholder at its layer, the camera moving to another
+    /// layer (a scene background turned on or off), a parked leg
+    /// (`release_capture_imports`), and a compose whose command buffer never
+    /// ran.
+    #[test]
+    fn keyed_camera_matte_history_follows_one_camera_and_resets_on_every_change_or_skips() {
+        let Some(mut compositor) = MetalSceneCompositor::new() else {
+            eprintln!("skipping: no Metal device available in this environment");
+            return;
+        };
+        // 720×720: a 1-texel guided matte cell at level 0.
+        const SIDE: usize = 720;
+        let camera: Vec<u8> = (0..SIDE * SIDE)
+            .flat_map(|index| {
+                if index % SIDE < SIDE / 2 {
+                    [0u8, 255, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        let wall = vec![128u8; SIDE * SIDE * 4];
+        let mut base = full_frame(&camera, SIDE, SIDE, false, SourceMask::None, [0.0; 4]);
+        base.kind = GpuSourceKind::Camera;
+        base.blend = true;
+        base.chroma_key = Some(green_key(24.0, 4.8, 0.1));
+        let background = full_frame(&wall, SIDE, SIDE, false, SourceMask::None, [0.0; 4]);
+        let mut revision = 0u64;
+        let mut frame = |variant: u64| {
+            revision += 1;
+            let mut source = base;
+            source.content_key = Some(GpuSourceContentKey {
+                namespace: 4,
+                revision,
+                variant,
+            });
+            source
+        };
+        let compose =
+            |compositor: &mut MetalSceneCompositor, out: usize, sources: &[GpuSource<'_>]| {
+                compositor
+                    .compose_bgra(out, out, [0.0, 0.0, 0.0, 1.0], sources)
+                    .expect("metal compose");
+            };
+        let history = |compositor: &MetalSceneCompositor, index: usize| {
+            compositor.keyed_camera_history(index)
+        };
+
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "the first frame has no history"
+        );
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(true),
+            "the next frame averages"
+        );
+
+        compositor.note_camera_identity(Some(7));
+        assert_eq!(
+            history(&compositor, 0),
+            None,
+            "a camera capture drops the slot"
+        );
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "a new capture starts afresh"
+        );
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        compositor.note_camera_identity(Some(7));
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(true),
+            "the same capture keeps it"
+        );
+        compositor.note_camera_identity(Some(8));
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "a reconnect starts afresh"
+        );
+
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "another camera variant"
+        );
+
+        let mut placeholder = frame(1);
+        placeholder.chroma_key = None;
+        placeholder.blend = false;
+        placeholder.content_key = None;
+        compose(&mut compositor, SIDE, &[placeholder]);
+        assert_eq!(
+            history(&compositor, 0),
+            None,
+            "a placeholder drops the slot"
+        );
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "the key back after a placeholder"
+        );
+        let mut unkeyed = frame(1);
+        unkeyed.chroma_key = None;
+        unkeyed.blend = false;
+        compose(&mut compositor, SIDE, &[unkeyed]);
+        assert_eq!(
+            history(&compositor, 0),
+            None,
+            "the key turned off drops the slot"
+        );
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "the key turned back on"
+        );
+
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        compose(&mut compositor, SIDE, &[background, frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            None,
+            "the background's layer holds no keyed slot"
+        );
+        assert_eq!(
+            history(&compositor, 1),
+            Some(false),
+            "the camera on a new layer"
+        );
+        compose(&mut compositor, SIDE, &[background, frame(1)]);
+        assert_eq!(history(&compositor, 1), Some(true));
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "back on layer 0, the camera does not inherit the layer's old history"
+        );
+
+        let mut rekeyed = frame(1);
+        rekeyed.chroma_key = Some(green_key(30.0, 4.8, 0.1));
+        compose(&mut compositor, SIDE, &[rekeyed]);
+        assert_eq!(history(&compositor, 0), Some(false), "a new key");
+        let mut looked = frame(1);
+        looked.chroma_key = rekeyed.chroma_key;
+        looked.camera_look = Some([0.1, 1.0, 1.0]);
+        compose(&mut compositor, SIDE, &[looked]);
+        assert_eq!(history(&compositor, 0), Some(false), "a new look");
+        let mut smaller = frame(1);
+        smaller.chroma_key = rekeyed.chroma_key;
+        smaller.camera_look = looked.camera_look;
+        compose(&mut compositor, SIDE / 2, &[smaller]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "a smaller slot keys at a reduced level, afresh"
+        );
+        let mut again = frame(1);
+        again.chroma_key = rekeyed.chroma_key;
+        again.camera_look = looked.camera_look;
+        compose(&mut compositor, SIDE, &[again]);
+        assert_eq!(history(&compositor, 0), Some(false), "a new level");
+
+        compositor.release_capture_imports();
+        assert_eq!(history(&compositor, 0), None, "a parked leg drops the slot");
+
+        let mut next = frame(1);
+        next.chroma_key = rekeyed.chroma_key;
+        next.camera_look = looked.camera_look;
+        compose(&mut compositor, SIDE, &[next]);
+        let mut failed = frame(1);
+        failed.chroma_key = rekeyed.chroma_key;
+        failed.camera_look = looked.camera_look;
+        compositor.force_next_render_encoder_failure();
+        assert!(
+            compositor
+                .compose_bgra(SIDE, SIDE, [0.0, 0.0, 0.0, 1.0], &[failed])
+                .is_none(),
+            "the forced failure fails the compose"
+        );
+        assert_eq!(
+            history(&compositor, 0),
+            None,
+            "a compose that never ran drops the slot"
+        );
+        let mut after = frame(1);
+        after.chroma_key = rekeyed.chroma_key;
+        after.camera_look = looked.camera_look;
+        compose(&mut compositor, SIDE, &[after]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "and the next frame starts afresh"
         );
     }
 

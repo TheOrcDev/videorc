@@ -695,6 +695,11 @@ impl PlaybackElement {
         }
     }
 
+    /// Whether the host shows the picture now (the CPU-ring element's twin).
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn send(&self, command: PlaybackCommand) {
         if let Some(feed) = &self.feed {
             feed.send(command);

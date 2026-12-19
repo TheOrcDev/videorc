@@ -875,6 +875,125 @@ async fn last_ack(
     backend.lock().acks.last().cloned().expect("an ack")
 }
 
+fn stored_audio(backend: &AgentFakeBackend) -> Value {
+    let state = backend.lock();
+    let raw = state.settings[keys::CAPTURE_CONFIG].as_str().unwrap();
+    serde_json::from_str::<Value>(raw).unwrap()["audio"].clone()
+}
+
+fn surface_sync(studio: &Studio<AgentFakeBackend>) -> (i32, bool) {
+    let microphone = studio.agent_surface().microphone;
+    (microphone.sync_offset_ms, microphone.sync_offset_user_set)
+}
+
+/// Owner request 12-16: `set_audio`'s `microphone.syncOffsetMs` is the
+/// Microphone sync slider's own write. A trim is user-set and reads back
+/// through `get_status` (the surface), also after a relaunch; null is the
+/// slider's Reset; anything out of range is refused and changes nothing.
+#[tokio::test]
+async fn set_audio_microphone_sync_is_the_sliders_write_and_reset() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    studio.handle_event(ready_event()).await;
+    assert_eq!(surface_sync(&studio), (0, false), "the default stays 0");
+
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": 120 } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.message.as_deref(),
+        Some(
+            "Microphone sync is +120 ms (was 0 ms). It applies from the next recording or stream."
+        )
+    );
+    assert_eq!(
+        ack.result,
+        Some(json!({ "microphone": {
+            "syncOffsetMs": 120,
+            "syncOffsetUserSet": true,
+            "previousSyncOffsetMs": 0
+        } }))
+    );
+    let audio = stored_audio(&backend);
+    assert_eq!(audio["microphoneSyncOffsetMs"], json!(120));
+    assert_eq!(audio["microphoneSyncOffsetUserSet"], json!(true));
+    assert_eq!(surface_sync(&studio), (120, true));
+
+    // Round trip: a Studio that reads the saved config back sees the trim.
+    let reread = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    reread.handle_event(ready_event()).await;
+    assert_eq!(surface_sync(&reread), (120, true));
+
+    // Out of range, a fraction or a string: refused before anything changes.
+    for bad in [json!(1001), json!(-1001), json!(12.5), json!("120")] {
+        let ack = last_ack(
+            &studio,
+            &backend,
+            "set_audio",
+            json!({ "microphone": { "muted": true, "syncOffsetMs": bad } }),
+        )
+        .await;
+        assert!(!ack.ok, "{bad}");
+        assert_eq!(
+            ack.message.as_deref(),
+            Some(crate::studio::agent_tools::copy::SYNC_OFFSET_RANGE)
+        );
+        assert!(
+            !studio.snapshot().settings.capture.audio.microphone_muted,
+            "{bad}"
+        );
+        assert_eq!(surface_sync(&studio), (120, true), "{bad}");
+    }
+
+    // The edges of the slider are fine; negative moves the voice earlier.
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": -1000 } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.result.unwrap()["microphone"]["previousSyncOffsetMs"],
+        json!(120)
+    );
+    assert_eq!(surface_sync(&studio), (-1000, true));
+
+    // null is Reset: 0 ms and the flag cleared, so the default rules again.
+    let ack = last_ack(
+        &studio,
+        &backend,
+        "set_audio",
+        json!({ "microphone": { "syncOffsetMs": null } }),
+    )
+    .await;
+    assert!(ack.ok, "{:?}", ack.message);
+    assert_eq!(
+        ack.message.as_deref(),
+        Some(
+            "Microphone sync is back to the default, 0 ms (was -1000 ms). It applies from the next recording or stream."
+        )
+    );
+    assert_eq!(
+        ack.result,
+        Some(json!({ "microphone": {
+            "syncOffsetMs": 0,
+            "syncOffsetUserSet": false,
+            "previousSyncOffsetMs": -1000
+        } }))
+    );
+    let audio = stored_audio(&backend);
+    assert_eq!(audio["microphoneSyncOffsetMs"], json!(0));
+    assert_ne!(audio["microphoneSyncOffsetUserSet"], json!(true));
+    assert_eq!(surface_sync(&studio), (0, false));
+}
+
 /// I14 (review 2026-11-28): `update_settings` writes the size and rate as
 /// the Output page does (`pickRecordingResolution`): always `preset: custom`,
 /// so a Record after it is never refused for a preset that names another
@@ -936,6 +1055,15 @@ async fn update_settings_writes_a_custom_preset_and_the_output_pages_rate() {
     );
 }
 
+/// A chosen recordings folder as `videorc.recordingsFolder` stores it, at an
+/// absolute path on every system: a stored folder is kept only when its path
+/// is absolute (`StoredFolder::from_stored`), and `/srv/...` is not on
+/// Windows (no drive), so a Unix path there reads as no folder at all.
+fn stored_folder(display_name: &str) -> Value {
+    let path = std::env::temp_dir().join("Media").join("Takes");
+    json!({ "path": path.to_string_lossy(), "displayName": display_name })
+}
+
 /// Plan 262 B1: `recordingFolder: "default"` is Output's Use default: the
 /// folder this app reads (`videorc.recordingsFolder`) goes, and Electron's
 /// record of one too, so the next start really records into the default.
@@ -946,7 +1074,7 @@ async fn update_settings_default_folder_forgets_the_chosen_folder() {
         let mut state = backend.lock();
         state.settings.insert(
             keys::RECORDINGS_FOLDER.into(),
-            Value::String(json!({"path": "/srv/Takes", "displayName": "Takes"}).to_string()),
+            Value::String(stored_folder("Takes").to_string()),
         );
         state.settings.insert(
             keys::SETTINGS.into(),
@@ -1000,13 +1128,9 @@ async fn get_settings_names_the_folder_this_app_records_into() {
     })
     .to_string();
     let cases = [
+        (Some(stored_folder("Takes")), electron.clone(), "Takes"),
         (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": "Takes"})),
-            electron.clone(),
-            "Takes",
-        ),
-        (
-            Some(json!({"path": "/srv/Media/Takes", "displayName": " "})),
+            Some(stored_folder(" ")),
             "{}".to_string(),
             crate::studio::recordings_folder::copy::CHOSEN_FOLDER,
         ),
@@ -1176,4 +1300,180 @@ async fn hide_all_banners_asks_banners_hide_with_no_id() {
         .map(|(_, params)| params.clone())
         .collect();
     assert_eq!(hides, [json!({}), json!({ "id": "banner-logo" })]);
+}
+
+/// Plan 266 M1, R3: `open_window` reaches the pages, never Settings.
+#[test]
+fn open_window_names_the_pages_but_never_settings() {
+    use crate::nav::PageId;
+    use crate::studio::agent_tools::agent_window_page;
+    assert_eq!(agent_window_page("library"), Some(PageId::Library));
+    assert_eq!(agent_window_page("health"), Some(PageId::Diagnostics));
+    assert_eq!(agent_window_page("scene"), Some(PageId::Layouts));
+    assert_eq!(agent_window_page("settings"), None);
+    assert_eq!(agent_window_page("remote"), None);
+    let catalog: Value = serde_json::from_str(include_str!(
+        "../../../../protocol-fixtures/agent-tools.json"
+    ))
+    .unwrap();
+    let open_window = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "open_window")
+        .unwrap();
+    for name in open_window["inputSchema"]["properties"]["window"]["enum"]
+        .as_array()
+        .unwrap()
+    {
+        let name = name.as_str().unwrap();
+        assert!(
+            matches!(name, "stream-manager" | "notes" | "preview")
+                || agent_window_page(name).is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// Plan 266 M2: the scene tools run through the dispatch and refuse in
+/// words until the scene library is read; set_layout says what it needs.
+#[tokio::test]
+async fn the_scene_tools_dispatch_and_refuse_in_words_before_the_library_loads() {
+    use crate::studio::agent_scene_edit::copy as scene_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (tool, args) in [
+        ("create_scene", json!({ "name": "Coding" })),
+        ("edit_scene", json!({ "sceneId": "s1", "name": "Coding" })),
+        ("delete_scene", json!({ "sceneId": "s1" })),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", tool, args), &cancelled)
+            .await;
+        assert!(!outcome.ok, "{tool}");
+        assert_eq!(
+            outcome.message.as_deref(),
+            Some(scene_copy::NOT_LOADED),
+            "{tool}"
+        );
+    }
+    let outcome = studio
+        .dispatch_agent_intent(&intent("i", "agent-1", "set_layout", json!({})), &cancelled)
+        .await;
+    assert_eq!(outcome.message.as_deref(), Some(scene_copy::LAYOUT_EMPTY));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent(
+                "i",
+                "agent-1",
+                "set_layout",
+                json!({ "preset": "screen-camera", "orientation": "vertical" }),
+            ),
+            &cancelled,
+        )
+        .await;
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some(scene_copy::LAYOUT_MISMATCH)
+    );
+}
+
+/// Plan 266 M5: the camera tools need a camera, say what they need, and the
+/// Ring light needs the app (no app listener here).
+#[tokio::test]
+async fn the_camera_tools_refuse_in_words_without_a_camera_or_the_app() {
+    use crate::studio::agent_camera::copy as camera_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (tool, args) in [
+        ("set_camera", json!({ "mirror": true })),
+        ("set_camera_background", json!({ "effect": "strong-blur" })),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", tool, args), &cancelled)
+            .await;
+        assert_eq!(
+            outcome.message.as_deref(),
+            Some(camera_copy::NO_CAMERA),
+            "{tool}"
+        );
+    }
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_ring_light", json!({})),
+            &cancelled,
+        )
+        .await;
+    assert_eq!(outcome.message.as_deref(), Some(camera_copy::RING_EMPTY));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_ring_light", json!({ "on": true })),
+            &cancelled,
+        )
+        .await;
+    assert!(!outcome.ok);
+}
+
+/// Plan 266 M10: `set_room_media` says what it needs and refuses with no
+/// Cloud room open, before touching the microphone or camera.
+#[tokio::test]
+async fn set_room_media_needs_a_change_and_an_open_room() {
+    use crate::studio::agent_camera::copy as camera_copy;
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = studio
+        .dispatch_agent_intent(
+            &intent("i", "agent-1", "set_room_media", json!({})),
+            &cancelled,
+        )
+        .await;
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some(camera_copy::ROOM_MEDIA_EMPTY)
+    );
+    for args in [
+        json!({ "microphone": true }),
+        json!({ "camera": false }),
+        json!({ "shareScreen": null }),
+    ] {
+        let outcome = studio
+            .dispatch_agent_intent(&intent("i", "agent-1", "set_room_media", args), &cancelled)
+            .await;
+        assert_eq!(outcome.message.as_deref(), Some(camera_copy::ROOM_NOT_OPEN));
+    }
+}
+
+/// Plan 266 M10: with nothing local running and no live room, `stop` still
+/// refuses in words.
+#[tokio::test]
+async fn stop_with_no_session_and_no_live_room_refuses() {
+    let backend = AgentFakeBackend::new(true);
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = studio
+        .dispatch_agent_intent(&intent("i", "agent-1", "stop", json!({})), &cancelled)
+        .await;
+    assert!(!outcome.ok);
+}
+
+/// Review #3155 (6): sharing puts the host's screen on stage, stopping takes
+/// the tile off, and a stop with nothing on stage changes nothing.
+#[test]
+fn room_media_share_puts_the_host_screen_on_stage_and_stop_takes_it_off() {
+    use crate::guests::stage_screens::screens_of;
+    use crate::guests::wire::{Stage, StageLayout};
+    use crate::studio::agent_camera::room_media_stage_for;
+    let stage = Stage {
+        layout: StageLayout::SideBySide,
+        on_stage: vec!["host:s1".into(), "g1".into()],
+        ..Stage::default()
+    };
+    let shared = room_media_stage_for(&stage, "host:s1", true).expect("a new stage");
+    assert_eq!(screens_of(&shared), vec!["host:s1".to_string()]);
+    let stopped = room_media_stage_for(&shared, "host:s1", false).expect("a new stage");
+    assert!(screens_of(&stopped).is_empty());
+    assert_eq!(room_media_stage_for(&stage, "host:s1", false), None);
 }

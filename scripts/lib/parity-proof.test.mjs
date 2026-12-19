@@ -49,8 +49,13 @@ import {
   waitForQuiet,
   withPreservedClipboard,
   withScrollIntoView,
-  platformModifiers
+  platformModifiers,
+  playerPictureProblem
 } from './parity-proof.mjs'
+import {
+  ROWS as LIBRARY_ROWS,
+  SCENARIOS as LIBRARY_SCENARIOS
+} from './parity-proof-library-cloud.mjs'
 import {
   ALL_ROWS,
   ALL_SCENARIOS,
@@ -300,6 +305,86 @@ test('a control row judges the first enabled control of its name, a text row the
   })
   assert.equal(verdicts[0].pass, true, verdicts[0].why)
   assert.equal(verdicts[1].pass, true, verdicts[1].why)
+})
+
+// Gap B5: P1353 is proven by the player's picture. A grid of 48 cells, as `session-player-sample` answers.
+const read = (litFraction, level) => ({ litFraction, meanLuma: level, grid: Array(48).fill(level) })
+
+test('a black slot or a frozen picture fails the player picture; a lit, moving one passes', () => {
+  assert.equal(playerPictureProblem({ samples: [read(0.9, 120), read(0.9, 128)] }), null)
+  // Black (or only the video ground): nothing lit, whatever moves.
+  assert.match(
+    playerPictureProblem({ samples: [read(0, 3), read(0, 7)] }),
+    /the slot is black in read 1 \(0\.0% lit/
+  )
+  assert.match(
+    playerPictureProblem({ samples: [read(0.9, 120), read(0.01, 5)] }),
+    /black in read 2/
+  )
+  // Lit but frozen.
+  assert.match(
+    playerPictureProblem({ samples: [read(0.9, 120), read(0.9, 120.5)] }),
+    /did not move between reads/
+  )
+  // Too few reads, a read that failed, a run that read nothing.
+  assert.match(playerPictureProblem({ samples: [read(0.9, 120)] }), /1 read\(s\), 2 needed/)
+  assert.match(playerPictureProblem(undefined), /0 read\(s\)/)
+  assert.match(
+    playerPictureProblem({ samples: [{ error: 'no-player' }, read(0.9, 120)] }),
+    /read 1: no-player/
+  )
+  assert.match(playerPictureProblem({ error: 'socket closed' }), /no picture read: socket closed/)
+  assert.match(
+    playerPictureProblem({ samples: [read(0.9, 120), { litFraction: 0.9, grid: [1] }] }),
+    /no grids to compare/
+  )
+})
+
+test('a picture row needs the moving picture as well as its node', () => {
+  const nodes = [{ role: 'group', label: 'Recording player', focus: true, enabled: true, depth: 1 }]
+  const row = {
+    row: 'P1353',
+    title: 'player',
+    kind: 'text',
+    states: ['p'],
+    label: '^Recording player$',
+    role: 'group',
+    picture: true
+  }
+  const verdict = (picture) =>
+    buildVerdicts({
+      rows: [row],
+      readState: () => ({ nodes, result: { picture }, shots: allShots, private: false })
+    })[0]
+  assert.equal(verdict({ samples: [read(0.8, 90), read(0.8, 100)] }).pass, true)
+  const black = verdict({ samples: [read(0, 7), read(0, 7)] })
+  assert.equal(black.pass, false)
+  assert.match(black.why, /the slot is black/)
+  // The tree alone (the old proof) no longer passes the line.
+  assert.equal(verdict(undefined).pass, false)
+})
+
+test('P1353 is proven by picture on macOS and Windows and its state plays a real take', () => {
+  const rows = LIBRARY_ROWS.filter((row) => row.row === 'P1353')
+  for (const platform of ['darwin', 'win32']) {
+    const here = rows.filter((row) => onPlatform(row, platform))
+    assert.equal(here.length, 1, platform)
+    assert.equal(here[0].picture, true, platform)
+    const [state] = here[0].states
+    const scenario = LIBRARY_SCENARIOS.find((entry) => entry.id === state)
+    assert.ok(scenario?.picture, `${state} reads the picture`)
+    assert.ok(onPlatform(scenario, platform), `${state} runs on ${platform}`)
+    assert.ok(
+      scenario.steps.some((step) => step.cmd?.[0] === 'studio-record'),
+      'a real take, not a seed'
+    )
+    assert.ok(scenario.steps.some((step) => step.click?.name === 'Play'))
+  }
+  // Linux has no window capture yet: its line is the tree's, and says so.
+  const linux = rows.filter((row) => onPlatform(row, 'linux'))
+  assert.equal(linux.length, 1)
+  assert.equal(linux[0].picture, undefined)
+  assert.match(linux[0].title, /no window capture on Linux/)
 })
 
 test('a private state is cited by name only: no node label and no error text is quoted', () => {

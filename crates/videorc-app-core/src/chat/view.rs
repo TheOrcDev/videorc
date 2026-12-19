@@ -437,6 +437,14 @@ pub fn row_line(row: &ChatRowView) -> (String, Vec<(std::ops::Range<usize>, RunS
     (text, runs)
 }
 
+/// The active row's focus ring: the list holds focus and the last input
+/// was the keyboard (focus-visible). A click selects a row, or puts it on
+/// stream, without a ring: an outline left by a click read as the highlight
+/// and stayed after the card ended (owner fix list, 2026-12-17).
+pub fn row_focus_ring(list_focused: bool, last_input_was_keyboard: bool, active: bool) -> bool {
+    list_focused && last_input_was_keyboard && active
+}
+
 impl ChatRowView {
     /// The row is a button: a click (Enter, Space) shows it on stream or
     /// takes it off. While its click is on the way it takes no other
@@ -750,7 +758,16 @@ mod tests {
         );
         assert_eq!(view.rows[1].phase, RowPhase::Live);
         assert_eq!(view.rows[1].description, "Takes it off the stream");
-        assert_eq!(view.rows[1].chips, [("On stream", StatusChip::Chrome)]);
+        assert_eq!(view.rows[1].chips, [("On stream", StatusChip::OnStream)]);
+    }
+
+    #[test]
+    fn only_the_keyboard_rings_the_active_row() {
+        assert!(row_focus_ring(true, true, true));
+        // A click (the last input a pointer) selects without a ring.
+        assert!(!row_focus_ring(true, false, true));
+        assert!(!row_focus_ring(false, true, true));
+        assert!(!row_focus_ring(true, true, false));
     }
 
     #[test]

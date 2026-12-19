@@ -47,6 +47,9 @@ use preview_frame_lease::presented_frame_store_unguarded;
 mod scene_switch_tests;
 #[path = "compositor_source_iso_batch.rs"]
 pub(crate) mod source_iso_batch;
+#[cfg(test)]
+#[path = "compositor_takeover_tests.rs"]
+mod takeover_tests;
 #[path = "compositor_unchanged_tick.rs"]
 mod unchanged_tick;
 use crate::diagnostics::{
@@ -83,9 +86,10 @@ use crate::scene_geometry::{
     ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
     SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
     camera_chroma_key, camera_mask, chroma_key_alpha_rgb, chroma_key_edge_despill_rgb,
-    chroma_key_guide_luma_u8, chroma_key_matte_cell, chroma_key_reduction_level,
-    chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
-    scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
+    chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8, chroma_key_matte_cell,
+    chroma_key_reduction_level, chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels,
+    scene_crop_from_transform, scene_source_fit, scene_source_rect_pixels,
+    scene_source_render_transform,
 };
 #[cfg(target_os = "macos")]
 pub use crate::source_mask::SourceMask;
@@ -1548,6 +1552,9 @@ struct LiveSourceFetchState {
     held_serves: u64,
     served_age_max_ms: u64,
     last_served_frame: Option<*const ()>,
+    /// B7: the screen's consecutive held serves this session (unused for
+    /// the camera).
+    hold_streak: crate::diagnostics::ScreenHoldStreak,
 }
 
 // The raw pointer is only ever compared for identity, never dereferenced, so
@@ -1569,14 +1576,17 @@ impl LiveSourceFetchState {
         self.blocking_refreshes = self.blocking_refreshes.saturating_add(1);
     }
 
-    fn record_serve(&mut self, frame_identity: *const (), captured_age_ms: u64) {
-        if self.last_served_frame == Some(frame_identity) {
+    /// Returns whether the serve held the frame served last time.
+    fn record_serve(&mut self, frame_identity: *const (), captured_age_ms: u64) -> bool {
+        let held = self.last_served_frame == Some(frame_identity);
+        if held {
             self.held_serves = self.held_serves.saturating_add(1);
         } else {
             self.fresh_serves = self.fresh_serves.saturating_add(1);
             self.last_served_frame = Some(frame_identity);
         }
         self.served_age_max_ms = self.served_age_max_ms.max(captured_age_ms);
+        held
     }
 }
 
@@ -2046,10 +2056,11 @@ impl CompositorLiveSources {
         if self.screen_frame_is_current()
             && let Some(frame) = self.last_screen_frame.as_ref()
         {
-            self.screen_fetch.record_serve(
+            let held = self.screen_fetch.record_serve(
                 frame.as_ptr().cast::<()>(),
                 frame.captured_at.elapsed().as_millis() as u64,
             );
+            self.screen_fetch.hold_streak.observe(held);
         }
         self.last_screen_frame.clone()
     }
@@ -8317,6 +8328,19 @@ use crate::metal_compositor::MetalSceneCompositor as GpuCompositor;
 #[cfg(not(target_os = "macos"))]
 enum GpuCompositor {}
 
+/// W282: which camera capture this tick's camera frames come from, so a
+/// keyed camera's matte history never carries over to another camera (a
+/// switch, a reconnect, a recovery: each starts a new capture generation).
+#[cfg(target_os = "macos")]
+fn note_gpu_camera_identity(gpu: Option<&mut GpuCompositor>, identity: Option<u64>) {
+    if let Some(gpu) = gpu {
+        gpu.note_camera_identity(identity);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn note_gpu_camera_identity(_gpu: Option<&mut GpuCompositor>, _identity: Option<u64>) {}
+
 /// Plan 190: the primary leg's live background renderer. Owned by the run
 /// beside its GPU compositor, made the first tick a live background shows,
 /// and holding nothing while none does.
@@ -9364,7 +9388,10 @@ fn try_gpu_compose_with_chrome(
     {
         renderer.release();
     }
-    let background_active = if let Some(scene) = scene {
+    // A takeover hides the scene, background included: nothing of it is
+    // drawn (or rendered) under the takeover (`takeover_rect_pixels`).
+    let scene_drawn = scene.filter(|_| inputs.active_image_source.is_none());
+    let background_active = if let Some(scene) = scene_drawn {
         if let Some(background) = scene.background.as_ref() {
             // Plan 190: a live background renders its own frame first (its
             // own command buffer on this leg's queue, at the tick's shared
@@ -9504,15 +9531,12 @@ fn try_gpu_compose_with_chrome(
             .map(|(bgra, dimensions)| (bgra, dimensions, source.content_revision))
     }) {
         let (bgra, (image_width, image_height), content_revision) = image;
-        // Screen-image stand-ins are screen-like: contain, never crop.
+        // The takeover covers the whole frame, cropped to its aspect.
         let (dest, crop) = gpu_source_placement(
             image_width,
             image_height,
-            scene_content_rect_pixels(stage_margin, inputs.width, inputs.height),
-            matches!(
-                compositor_scene_source_fit(&SceneSourceKind::Screen, layout),
-                CompositorSceneSourceFit::Contain
-            ),
+            takeover_rect_pixels(inputs.width, inputs.height),
+            TAKEOVER_CONTAIN,
             SceneCrop::none(),
             (0.0, 0.0),
             inputs.width,
@@ -9597,7 +9621,7 @@ fn try_gpu_compose_with_chrome(
         let (dest, crop) = gpu_source_placement(
             placeholder.width as u32,
             placeholder.height as u32,
-            scene_content_rect_pixels(stage_margin, inputs.width, inputs.height),
+            takeover_rect_pixels(inputs.width, inputs.height),
             false,
             SceneCrop::none(),
             (0.0, 0.0),
@@ -10707,10 +10731,10 @@ fn publish_compositor_frame(
     mut gpu: Option<&mut GpuCompositor>,
     frame_consumer: CompositorFrameConsumer,
     stream_output: Option<CompositorAuxiliaryOutput>,
-    stream_gpu: Option<&mut GpuCompositor>,
+    mut stream_gpu: Option<&mut GpuCompositor>,
     source_iso_output: Option<CompositorSourceIsoOutput>,
-    iso_screen_gpu: Option<&mut GpuCompositor>,
-    iso_camera_gpu: Option<&mut GpuCompositor>,
+    mut iso_screen_gpu: Option<&mut GpuCompositor>,
+    mut iso_camera_gpu: Option<&mut GpuCompositor>,
     caption_overlay_on_primary: bool,
     caption_overlay_on_aux: bool,
     highlight_overlay_on_primary: bool,
@@ -10729,6 +10753,15 @@ fn publish_compositor_frame(
     let scene_snapshot_started_at = Instant::now();
     render_cache.refresh_nonblocking(state);
     live_sources.adopt_for_scene(state, render_cache);
+    let camera_identity = live_sources
+        .camera
+        .as_ref()
+        .map(PreviewCameraFrameSource::generation);
+    note_gpu_camera_identity(gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(stream_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(iso_screen_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(iso_camera_gpu.as_deref_mut(), camera_identity);
+    note_gpu_camera_identity(program_leg.state.gpu.as_mut(), camera_identity);
     let frame_store = render_cache.frame_store.clone();
     let stream_frame_store = render_cache.stream_frame_store.clone();
     let snapshot = snapshot_with_transition(
@@ -12596,6 +12629,14 @@ fn linux_scene_layers(
     {
         return None;
     }
+    // A takeover covers the whole frame with nothing of the scene under it.
+    if let Some(image) = inputs.active_image_source {
+        return Some(vec![linux_layer(
+            linux_image_texture(2, image)?,
+            takeover_rect_pixels(inputs.width, inputs.height),
+            takeover_blit_options(),
+        )?]);
+    }
     let mut layers = Vec::with_capacity(scene.sources.len() + 1);
     let margin = if let Some(background) = &scene.background {
         if background.live.is_some() {
@@ -12613,53 +12654,41 @@ fn linux_scene_layers(
     } else {
         0.0
     };
-    if let Some(image) = inputs.active_image_source {
+    let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
+    // Inputs carry one screen/window capture and one camera. Two distinct
+    // devices of the same role cannot both be backed by that one frame.
+    let mut screen_device = None;
+    let mut camera_device = None;
+    for source in scene.sources.iter().filter(|source| {
+        source.visible
+            && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
+    }) {
+        let (previous, texture) = match source.kind {
+            SceneSourceKind::Screen | SceneSourceKind::Window => (
+                &mut screen_device,
+                linux_frame_texture(3, inputs.screen_frame?, false)?,
+            ),
+            SceneSourceKind::Camera => (
+                &mut camera_device,
+                linux_frame_texture(4, inputs.camera_frame?, true)?,
+            ),
+            SceneSourceKind::TestPattern => return None,
+        };
+        let device = (&source.kind, source.device_id.as_deref()?);
+        if *previous.get_or_insert(device) != device {
+            return None;
+        }
+        let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
+        let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
         layers.push(linux_layer(
-            linux_image_texture(2, image)?,
-            scene_content_rect_pixels(margin, inputs.width, inputs.height),
+            texture,
+            rect,
             scene_blit_options(
-                &SceneSourceKind::Screen,
+                &source.kind,
                 &snapshot.layout,
-                SceneCrop::none(),
+                scene_crop_from_transform(&transform),
             ),
         )?);
-    } else {
-        let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
-        // Inputs carry one screen/window capture and one camera. Two distinct
-        // devices of the same role cannot both be backed by that one frame.
-        let mut screen_device = None;
-        let mut camera_device = None;
-        for source in scene.sources.iter().filter(|source| {
-            source.visible
-                && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
-        }) {
-            let (previous, texture) = match source.kind {
-                SceneSourceKind::Screen | SceneSourceKind::Window => (
-                    &mut screen_device,
-                    linux_frame_texture(3, inputs.screen_frame?, false)?,
-                ),
-                SceneSourceKind::Camera => (
-                    &mut camera_device,
-                    linux_frame_texture(4, inputs.camera_frame?, true)?,
-                ),
-                SceneSourceKind::TestPattern => return None,
-            };
-            let device = (&source.kind, source.device_id.as_deref()?);
-            if *previous.get_or_insert(device) != device {
-                return None;
-            }
-            let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
-            let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
-            layers.push(linux_layer(
-                texture,
-                rect,
-                scene_blit_options(
-                    &source.kind,
-                    &snapshot.layout,
-                    scene_crop_from_transform(&transform),
-                ),
-            )?);
-        }
     }
     Some(layers)
 }
@@ -13053,6 +13082,37 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         fill_yuv420p(bytes, width, height, 16, 128, 128);
         return;
     };
+    // A takeover covers the whole frame and hides the scene: no background
+    // under it, cover fit over the full canvas (`takeover_rect_pixels`).
+    if let Some(image) = active_image_source {
+        if let Some((pixels, (image_width, image_height), format)) = cached_image_cpu_pixels(image)
+            && blit_rgba_to_yuv420p(
+                &RgbaSource {
+                    bytes: pixels,
+                    width: image_width,
+                    height: image_height,
+                    format,
+                },
+                bytes,
+                width,
+                height,
+                takeover_rect_pixels(width, height),
+                true,
+                takeover_blit_options(),
+            )
+        {
+            return;
+        }
+        fill_yuv420p(bytes, width, height, 16, 128, 128);
+        render_unavailable_source_rect(
+            bytes,
+            width,
+            height,
+            takeover_rect_pixels(width, height),
+            SceneMask::None,
+        );
+        return;
+    }
     let empty_scene = crate::scene::default_scene();
     let scene = snapshot.scene.as_ref().unwrap_or(&empty_scene);
     let background_active = render_scene_background(
@@ -13072,44 +13132,6 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
     };
     // The same rule as the Metal path (plan 235 D9 a).
     let stage = BackgroundStage::for_scene(scene, &snapshot.layout, stage_margin);
-
-    if let Some((pixels, (image_width, image_height), format)) =
-        active_image_source.and_then(cached_image_cpu_pixels)
-        && blit_rgba_to_yuv420p(
-            &RgbaSource {
-                bytes: pixels,
-                width: image_width,
-                height: image_height,
-                format,
-            },
-            bytes,
-            width,
-            height,
-            scene_content_rect_pixels(stage_margin, width, height),
-            needs_base,
-            scene_blit_options(
-                &SceneSourceKind::Screen,
-                &snapshot.layout,
-                SceneCrop::none(),
-            ),
-        )
-    {
-        return;
-    }
-
-    if active_image_source.is_some() {
-        if needs_base {
-            fill_yuv420p(bytes, width, height, 16, 128, 128);
-        }
-        render_unavailable_source_rect(
-            bytes,
-            width,
-            height,
-            scene_content_rect_pixels(stage_margin, width, height),
-            SceneMask::None,
-        );
-        return;
-    }
 
     for source in scene.sources.iter().filter(|source| {
         source.visible
@@ -13936,6 +13958,24 @@ impl BackgroundYuvCache {
     fn len(&self) -> usize {
         self.entries.lock().map_or(0, |entries| entries.len())
     }
+}
+
+/// Where a takeover draws: the whole output frame, edge to edge (owner fix
+/// list 2026-12-17, item 14). Never the background's stage inset: a
+/// takeover hides the scene, background included, on every leg and path
+/// (CPU, Metal, Linux GLES; Windows D3D11 keeps the same rule in
+/// `windows_d3d11_session.rs`).
+fn takeover_rect_pixels(width: u32, height: u32) -> PixelRect {
+    scene_content_rect_pixels(0.0, width, height)
+}
+
+/// How a takeover's picture fills [`takeover_rect_pixels`]: scaled to cover,
+/// so a picture of another aspect is cropped, never letterboxed with the
+/// scene showing beside it.
+const TAKEOVER_CONTAIN: bool = false;
+
+fn takeover_blit_options() -> SourceRenderOptions {
+    image_blit_options(SceneCrop::none(), TAKEOVER_CONTAIN)
 }
 
 fn scene_content_rect_pixels(stage_margin: f64, width: u32, height: u32) -> PixelRect {
@@ -14939,37 +14979,62 @@ struct KeyedLevelPlane {
 }
 
 impl KeyedLevelPlane {
+    /// One camera frame on its own: the CPU blit keeps no state between
+    /// frames, so its guided matte has no temporal average (the Metal key
+    /// pass's history, [`Self::build_after`]).
     fn build(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
+        Self::build_after(source, spec, look, level, None).0
+    }
+
+    /// [`Self::build`] for the camera's next frame after the one whose guided
+    /// matte is `previous`, as the Metal key pass keys a camera's frames in
+    /// turn; also returns this frame's matte for the frame after.
+    fn build_after(
+        source: &RgbaSource<'_>,
+        spec: &ChromaKeySpec,
+        look: crate::protocol::CameraLook,
+        level: u32,
+        previous: Option<&ChromaKeyMatte>,
+    ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
         let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
         let mut guide_luma = vec![0.0f32; level_width * level_height];
+        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
         // Pass 1: key every camera texel and average each block, premultiplied,
-        // while keeping the block's unkeyed BT.601 luma for the guided matte
-        // refinement pass.
+        // while keeping the block's unkeyed BT.601 luma and CbCr for the
+        // guided matte refinement pass.
         raw_texels
             .par_chunks_mut(level_width.max(1))
             .zip(guide_luma.par_chunks_mut(level_width.max(1)))
+            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
             .enumerate()
-            .for_each(|(level_y, (row, luma_row))| {
+            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
                 let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, (out, out_luma)) in
-                    row.iter_mut().zip(luma_row.iter_mut()).enumerate()
+                for (level_x, ((out, out_luma), out_chroma)) in row
+                    .iter_mut()
+                    .zip(luma_row.iter_mut())
+                    .zip(chroma_row.iter_mut())
+                    .enumerate()
                 {
                     let columns = level_x * block..((level_x + 1) * block).min(width);
                     let mut sum = [0.0f32; 4];
                     let mut luma_sum = 0.0f32;
+                    let mut chroma_sum = [0.0f32; 2];
                     for y in rows.clone() {
                         for x in columns.clone() {
                             let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
                             luma_sum += chroma_key_guide_luma_u8(r, g, b);
+                            let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
+                            chroma_sum[0] += cb;
+                            chroma_sum[1] += cr;
                             // The capture alpha threshold every CPU blit
                             // applies, and Hide edges (plan 227 B).
                             if a < 16
@@ -14995,6 +15060,7 @@ impl KeyedLevelPlane {
                     let count = (rows.len() * columns.len()) as f32;
                     *out = sum.map(|channel| channel / count.max(1.0));
                     *out_luma = luma_sum / count.max(1.0);
+                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
             });
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
@@ -15019,11 +15085,12 @@ impl KeyedLevelPlane {
         // while keeping edges snapped to the camera's full-resolution luma.
         let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
         let matte = (matte_cell > 0).then(|| {
-            ChromaKeyMatte::find(
+            ChromaKeyMatte::find_after(
                 level_width,
                 level_height,
                 matte_cell,
                 |x, y| guide_luma[y * level_width + x],
+                |x, y| guide_chroma[y * level_width + x],
                 |x, y| {
                     if specks.drops(x, y) {
                         0.0
@@ -15031,6 +15098,7 @@ impl KeyedLevelPlane {
                         raw_texels[y * level_width + x][3]
                     }
                 },
+                previous,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -15100,11 +15168,14 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
-        Self {
-            width: level_width,
-            height: level_height,
-            texels,
-        }
+        (
+            Self {
+                width: level_width,
+                height: level_height,
+                texels,
+            },
+            matte,
+        )
     }
 
     #[inline(always)]
@@ -19414,6 +19485,24 @@ mod tests {
                 crate::metal_compositor::CHROMA_KEY_MATTE_CLIP,
                 crate::scene_geometry::CHROMA_KEY_MATTE_CLIP as f32
             );
+            let [motion_low, motion_high] = crate::scene_geometry::CHROMA_KEY_MATTE_MOTION_LUMA;
+            assert_eq!(
+                crate::metal_compositor::CHROMA_KEY_MATTE_TEMPORAL_PARAMS,
+                [
+                    crate::scene_geometry::CHROMA_KEY_MATTE_TEMPORAL_KEEP as f32,
+                    motion_low as f32,
+                    motion_high as f32,
+                ]
+            );
+            for (metal, reference) in crate::metal_compositor::CHROMA_KEY_MATTE_MOTION_CHROMA
+                .into_iter()
+                .zip(crate::scene_geometry::CHROMA_KEY_MATTE_MOTION_CHROMA)
+            {
+                assert!(
+                    (f64::from(metal) - reference).abs() < 1e-7,
+                    "{metal} vs {reference}"
+                );
+            }
             for (width, height) in [
                 (3840, 2160),
                 (1920, 1080),
@@ -32556,8 +32645,7 @@ mod live_background_metal_tests {
         )
     }
 
-    /// A 32 x 18 solid red screen image standing in for the capture: it
-    /// fills the stage (contain, at the stage's own aspect) and never moves.
+    /// A 32 x 18 solid red takeover image: it covers the whole frame.
     fn screen_image() -> CompositorImageSource {
         CompositorImageSource {
             image_path: "screen.png".to_string(),
@@ -32587,9 +32675,14 @@ mod live_background_metal_tests {
 
     /// A record-and-stream run under test: the recording leg at `primary`
     /// and the stream leg at `stream`, each on its own Metal compositor and
-    /// publishing raw YUV, the scene's screen a cached image inside the
-    /// background's stage, and the one live background renderer slot the
-    /// loop hands every tick.
+    /// publishing raw YUV, the scene's screen source a solid red capture
+    /// frame inside the background's stage, and the one live background
+    /// renderer slot the loop hands every tick.
+    ///
+    /// The screen is the scene's own source, never a takeover: since #3187
+    /// a takeover covers the whole frame and hides the scene, background
+    /// included, so no live background is drawn (or built) under one.
+    /// [`RecordAndStream::start_under_takeover`] puts one up on purpose.
     struct RecordAndStream {
         state: AppState,
         recording_gpu: GpuCompositor,
@@ -32614,6 +32707,26 @@ mod live_background_metal_tests {
             live: Option<LiveBackgroundSpec>,
             simulcast: Option<CompositorSceneSnapshot>,
         ) -> Option<Self> {
+            Self::start_with(primary, stream, live, simulcast, false).await
+        }
+
+        /// [`RecordAndStream::start`] with a takeover screen up (a solid
+        /// red cached image over the whole frame).
+        async fn start_under_takeover(
+            primary: (u32, u32),
+            stream: (u32, u32),
+            live: Option<LiveBackgroundSpec>,
+        ) -> Option<Self> {
+            Self::start_with(primary, stream, live, None, true).await
+        }
+
+        async fn start_with(
+            primary: (u32, u32),
+            stream: (u32, u32),
+            live: Option<LiveBackgroundSpec>,
+            simulcast: Option<CompositorSceneSnapshot>,
+            takeover: bool,
+        ) -> Option<Self> {
             let recording_gpu = new_gpu_compositor(false)?;
             let stream_gpu = new_gpu_compositor(false)?;
             let state = test_state();
@@ -32623,10 +32736,12 @@ mod live_background_metal_tests {
                 let mut compositor = state.compositor.lock().await;
                 compositor.stream_frame_store = Some(stream_store.clone());
                 let mut snapshot = scene_snapshot(live);
-                snapshot.active_screen = Some(stream_screen("screen-1"));
-                compositor
-                    .image_sources
-                    .insert("screen-1".to_string(), screen_image());
+                if takeover {
+                    snapshot.active_screen = Some(stream_screen("screen-1"));
+                    compositor
+                        .image_sources
+                        .insert("screen-1".to_string(), screen_image());
+                }
                 for background in [&snapshot, simulcast.as_ref().unwrap_or(&snapshot)]
                     .into_iter()
                     .filter_map(|snapshot| snapshot.scene.as_ref())
@@ -32641,13 +32756,19 @@ mod live_background_metal_tests {
             }
             let recording_store = compositor_frame_store(&state).await;
             let render_cache = CompositorRenderCache::refresh_initial(&state).await;
+            // The scene's screen source draws the capture frame on air: with
+            // no preview capture bound, the frame the live sources hold.
+            let live_sources = CompositorLiveSources {
+                last_screen_frame: Some(screen_frame()),
+                ..CompositorLiveSources::default()
+            };
             Some(Self {
                 state,
                 recording_gpu,
                 stream_gpu,
                 recording_store,
                 stream_store,
-                live_sources: CompositorLiveSources::default(),
+                live_sources,
                 render_cache,
                 slot: None,
                 primary,
@@ -33104,7 +33225,7 @@ mod live_background_metal_tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
         let uploads = first_result.timings.immutable_texture_uploads;
-        assert!(uploads > 0, "the poster and the screen upload once");
+        assert!(uploads > 0, "the poster uploads once");
         assert_eq!(first_result.timings.immutable_texture_reuses, 0);
         for result in [second_result, third_result] {
             assert_eq!(result.timings.immutable_texture_uploads, 0);
@@ -33115,16 +33236,16 @@ mod live_background_metal_tests {
             return;
         };
         let snapshot = run.render_cache.snapshot.clone().expect("the scene");
-        let (screen, poster) = (screen_image(), poster());
+        let (screen, poster) = (screen_frame(), poster());
         let inputs = CompositorRenderInputs {
             sequence: 3,
             width: half.0,
             height: half.1,
             snapshot: Some(&snapshot),
-            active_image_source: Some(&screen),
+            active_image_source: None,
             background_image_source: Some(&poster),
             camera_frame: None,
-            screen_frame: None,
+            screen_frame: Some(&screen),
             caption_overlay: None,
             highlight_overlay: None,
             chat_overlay: None,
@@ -33191,14 +33312,16 @@ mod live_background_metal_tests {
     /// guard was fed through the takeover and put the background on its
     /// poster for good. Here every reading is 60 % of a frame for three guard
     /// windows under the takeover and for 1.9 s after it comes off; the same
-    /// background still moves on the recording and the stream.
+    /// background still moves on the recording and the stream. Since #3187 a
+    /// takeover hides the background, so under it the renderer is never even
+    /// asked and the guard has nothing to read.
     #[tokio::test]
     async fn the_background_moves_again_after_a_takeover_comes_off() {
         let spec = spec(LiveBackgroundId::Silk, "satin", LiveBackgroundMotion::Calm);
         let half = (WIDTH / 2, HEIGHT / 2);
         // The run starts with its takeover screen up.
         let Some(mut run) =
-            RecordAndStream::start((WIDTH, HEIGHT), half, Some(spec.clone()), None).await
+            RecordAndStream::start_under_takeover((WIDTH, HEIGHT), half, Some(spec.clone())).await
         else {
             eprintln!("skipping: Metal compositor unavailable");
             return;
@@ -33209,8 +33332,8 @@ mod live_background_metal_tests {
         run.run_timed(&mut sequence, start, 61, 10.0).await;
         assert_eq!(
             run.guard_level(),
-            Some(crate::live_background::GuardLevel::Full),
-            "readings under a takeover never step the guard"
+            None,
+            "under a takeover the background is not drawn, so no reading steps a guard"
         );
         run.take_off_the_takeover().await;
         // Ticks at 6.1 to 7.9 s: the scene's sources come back.
@@ -33259,7 +33382,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // 0 to 8.0 s: four windows over budget, two per step.
@@ -33311,7 +33433,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // Ticks at 0 to 8.0 s, every one late.

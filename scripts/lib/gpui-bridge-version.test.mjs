@@ -9,7 +9,16 @@ import {
   GPUI_MACOS_FEED_BASE_URL,
   GPUI_MACOS_FEED_TIMEOUT_MS,
   GPUI_MACOS_FEED_URL,
+  GPUI_WINDOWS_FEED_FILE,
   MACOS_BRIDGE_FLOOR_VERSION,
+  WINDOWS_BRIDGE_FLOOR_VERSION,
+  evaluateWindowsBridgeFeedPreflight,
+  GPUI_WINDOWS_FEED_STORAGE_SUFFIX,
+  isReleaseStorageHostname,
+  storageNotFoundProblem,
+  isWindowsBridgeVersion,
+  windowsBridgeMarkerProblem,
+  windowsDesktopPackageScript,
   bridgeAboveLiveGpuiProblems,
   bridgeHandoffProblems,
   checkBridgeVersionAgainstLiveGpuiFeed,
@@ -283,5 +292,225 @@ describe('the bridge build version stays above the live GPUI feed (plan 262 B2)'
       assert.equal(isAtOrAboveBridgeFloor(atOrAbove), true, atOrAbove)
       assert.equal(macosDesktopReleaseScript(atOrAbove), 'dist:release:bridge', atOrAbove)
     }
+  })
+})
+
+/** What release storage answers for a missing feed file (2026-12-17, the GPUI Windows feed). */
+const STORAGE_404 =
+  '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchKey</Code>' +
+  '<Message>The specified key does not exist.</Message>' +
+  '<Resource>/releases/updates/gpui/windows/latest.yml</Resource></Error>'
+/** The host the route's redirect lands on (a Neon branch endpoint, the shape measured 2026-12-17). */
+const STORAGE_HOST = 'br-fixture-dust-a1b2c3d4.storage.c-6.eu-central-1.aws.neon.tech'
+/** A 404 as fetch hands it back after following the route's redirect to storage. */
+const storage404 = (body = STORAGE_404, overrides = {}) => ({
+  ok: false,
+  status: 404,
+  redirected: true,
+  url: `https://${STORAGE_HOST}/releases/updates/gpui/windows/latest.yml?X-Amz-Signature=fixture`,
+  text: async () => body,
+  ...overrides
+})
+
+describe('the Windows bridge build (Windows gaps B2, B3)', () => {
+  const neverCalled = async () => {
+    throw new Error('the GPUI feed must not be read')
+  }
+
+  it('has no Windows floor until the owner sets one: no release is a bridge', async () => {
+    assert.equal(WINDOWS_BRIDGE_FLOOR_VERSION, null)
+    const desktopVersion = JSON.parse(readFileSync(desktopPackage, 'utf8')).version
+    for (const version of [desktopVersion, '0.39.3', '0.40.0', '1.0.0', '99.0.0']) {
+      assert.equal(isWindowsBridgeVersion(version), false, version)
+      assert.equal(windowsDesktopPackageScript(version), 'package:windows:unsigned', version)
+      const skipped = await evaluateWindowsBridgeFeedPreflight({ version, fetchImpl: neverCalled })
+      assert.equal(skipped.ok, true)
+      assert.equal(skipped.skipped, true)
+      assert.match(skipped.note, /no Windows bridge floor is set/)
+    }
+  })
+
+  it('with a floor: picks the bridge package at and above it, the ordinary one below', () => {
+    const floor = '0.41.0'
+    for (const below of ['0.40.9', '0.40.99', '0.4.100', '', null, 'not-a-version']) {
+      assert.equal(windowsDesktopPackageScript(below, floor), 'package:windows:unsigned')
+    }
+    for (const atOrAbove of ['0.41.0', '0.41.0-beta.1', '0.41.1', '0.42.0', '1.0.0']) {
+      assert.equal(
+        windowsDesktopPackageScript(atOrAbove, floor),
+        'package:windows:unsigned:bridge',
+        atOrAbove
+      )
+    }
+  })
+
+  it('reads latest.yml from the GPUI feed, and needs the bridge strictly above it', async () => {
+    assert.equal(GPUI_WINDOWS_FEED_FILE, 'latest.yml')
+    const requested = []
+    const feedAt = (yaml) => async (url) => {
+      requested.push(url)
+      return { ok: true, status: 200, statusText: 'OK', text: async () => yaml }
+    }
+    const refused = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: feedAt('version: 0.41.0\npath: Videorc-0.41.0-win-x64.exe\n')
+    })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.url, 'https://www.videorc.com/api/updates/gpui/latest.yml')
+    assert.match(refused.problems.join(' '), /at or below the live GPUI feed version 0\.41\.0/)
+    const accepted = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: feedAt('version: 0.40.2\n')
+    })
+    assert.equal(accepted.ok, true)
+    assert.equal(accepted.liveGpuiVersion, '0.40.2')
+    assert.deepEqual(requested, [
+      'https://www.videorc.com/api/updates/gpui/latest.yml',
+      'https://www.videorc.com/api/updates/gpui/latest.yml'
+    ])
+    // A dark Windows feed (storage's NoSuchKey behind the route's redirect)
+    // lets the bridge ship, as on macOS (Q4).
+    const dark = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.41.0',
+      floorVersion: '0.41.0',
+      fetchImpl: async () => storage404()
+    })
+    assert.equal(dark.ok, true)
+    assert.equal(dark.feedDark, true)
+    // Below the floor: never read.
+    const below = await evaluateWindowsBridgeFeedPreflight({
+      version: '0.40.9',
+      floorVersion: '0.41.0',
+      fetchImpl: neverCalled
+    })
+    assert.equal(below.skipped, true)
+  })
+
+  it('names the wrong marker state for the validator', () => {
+    assert.equal(windowsBridgeMarkerProblem({ version: '0.39.3', markerPresent: false }), null)
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.39.3', markerPresent: true }),
+      /no Windows bridge floor is set/
+    )
+    const floor = '0.41.0'
+    assert.equal(
+      windowsBridgeMarkerProblem({ version: '0.41.0', markerPresent: true, floorVersion: floor }),
+      null
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.41.0', markerPresent: false, floorVersion: floor }),
+      /missing resources\\bridge-to-gpui.*package:windows:unsigned:bridge/
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: '0.40.5', markerPresent: true, floorVersion: floor }),
+      /below 0\.41\.0/
+    )
+    assert.match(
+      windowsBridgeMarkerProblem({ version: 'x', markerPresent: false, floorVersion: floor }),
+      /could not read/
+    )
+  })
+
+  it('fails closed on a 404 that is not storage saying the Windows feed key is missing', async () => {
+    const preflight = (response) =>
+      evaluateWindowsBridgeFeedPreflight({
+        version: '0.41.0',
+        floorVersion: '0.41.0',
+        fetchImpl: async () => response
+      })
+    const refused = async (response, pattern) => {
+      const result = await preflight(response)
+      assert.equal(result.ok, false)
+      assert.equal(result.feedDark, undefined)
+      assert.match(result.problems.join(' '), pattern)
+      // The signed query of the storage address is never repeated.
+      assert.doesNotMatch(result.problems.join(' '), /X-Amz-Signature/)
+    }
+    // The website's own 404 (no redirect), whatever the body says.
+    for (const body of [
+      '',
+      '<!DOCTYPE html><title>404: This page could not be found.</title>',
+      STORAGE_404
+    ]) {
+      await refused(
+        {
+          ok: false,
+          status: 404,
+          redirected: false,
+          url: GPUI_MACOS_FEED_BASE_URL + 'latest.yml',
+          text: async () => body
+        },
+        /no redirect to release storage/
+      )
+    }
+    // A NoSuchKey that was not redirected at all (redirected missing).
+    await refused({ ok: false, status: 404, text: async () => STORAGE_404 }, /no redirect/)
+    // Redirected, but to a host that is not release storage, or not over https.
+    await refused(
+      storage404(STORAGE_404, {
+        url: 'https://example.com/releases/updates/gpui/windows/latest.yml'
+      }),
+      /example\.com, not a release storage host/
+    )
+    await refused(
+      storage404(STORAGE_404, { url: `http://${STORAGE_HOST}/x` }),
+      /not a release storage host/
+    )
+    await refused(
+      storage404(STORAGE_404, { url: `https://${STORAGE_HOST}.evil.example/x` }),
+      /not a release storage host/
+    )
+    // Storage, but another error or another key: a route pointed at the wrong file.
+    await refused(storage404('<Error><Code>AccessDenied</Code></Error>'), /without NoSuchKey/)
+    await refused(
+      storage404(
+        STORAGE_404.replace('/updates/gpui/windows/latest.yml', '/updates/gpui/latest.yml')
+      ),
+      /NoSuchKey for \/releases\/updates\/gpui\/latest\.yml, not a key ending in/
+    )
+    await refused(
+      storage404(
+        STORAGE_404.replace(
+          '/updates/gpui/windows/latest.yml',
+          '/updates/gpui/windows/latest-mac.yml'
+        )
+      ),
+      /the route may point at the wrong file/
+    )
+    await refused(storage404('<Error><Code>NoSuchKey</Code></Error>'), /no named key/)
+    // The one dark answer: redirected to storage, NoSuchKey for the Windows feed key.
+    assert.equal(
+      storageNotFoundProblem({
+        response: storage404(),
+        body: STORAGE_404,
+        resourceSuffix: GPUI_WINDOWS_FEED_STORAGE_SUFFIX
+      }),
+      null
+    )
+    assert.equal((await preflight(storage404())).feedDark, true)
+    for (const host of [
+      STORAGE_HOST,
+      'acct123.r2.cloudflarestorage.com',
+      'videorc.fsn1.your-objectstorage.com'
+    ]) {
+      assert.equal(isReleaseStorageHostname(host), true, host)
+    }
+    for (const host of [
+      'www.videorc.com',
+      'x.aws.neon.tech.evil.com',
+      'r2.cloudflarestorage.com.evil',
+      ''
+    ]) {
+      assert.equal(isReleaseStorageHostname(host), false, host)
+    }
+    // The macOS check keeps its rule: any 404 is a dark feed there.
+    const mac = await evaluateMacosBridgeFeedPreflight({
+      version: '0.39.0',
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => '' })
+    })
+    assert.equal(mac.ok, true)
+    assert.equal(mac.feedDark, true)
   })
 })

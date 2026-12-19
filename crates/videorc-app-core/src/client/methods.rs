@@ -184,7 +184,13 @@ method!(
     /// Plan 209 S6: marks this renderer socket as the Studio's agent-intent
     /// listener so `get_status` reports `studioOpen: true` and relayed
     /// `agent.intent` events reach it. Connection-scoped.
-    AgentIntentListen, "agent.intent.listen", () => Value
+    AgentIntentListen, "agent.intent.listen", AgentIntentListenParams => Value
+);
+method!(
+    /// Plan 266 D2: the streamer's Allow or Deny on an agent's ask card
+    /// (`{confirmId, allow}`). Renderer-only; a late id answers `taken:
+    /// false`.
+    AgentConfirmAnswer, "agent.confirm.answer", AgentConfirmAnswerParams => Value
 );
 method!(
     /// Plan 209 S6: the ack of a relayed `agent.intent` (`{intentId, ok,
@@ -237,6 +243,30 @@ pub struct RemoteIntentAckParams {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// `agent.intent.listen`'s params (plan 266 D5): the GPUI Studio names
+/// itself, so the backend shows it GPUI-only tools and sends it ask cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentIntentListenParams {
+    pub app: String,
+}
+
+impl Default for AgentIntentListenParams {
+    fn default() -> Self {
+        Self {
+            app: "gpui".to_string(),
+        }
+    }
+}
+
+/// `agent.confirm.answer`'s params (plan 266 D2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfirmAnswerParams {
+    pub confirm_id: String,
+    pub allow: bool,
 }
 
 /// `agent.intent.ack`'s params: the ticket id, outcome, optional plain

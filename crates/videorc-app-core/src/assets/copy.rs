@@ -36,6 +36,10 @@ pub const REMOVE_TITLE_PREFIX: &str = "Remove ";
 pub const REMOVE_BACKGROUND: &str = "Remove background";
 pub const REMOVE_APPLIED_DESCRIPTION: &str = "This empties the library slot and removes the background from the current scene, including a running recording or stream. Other scenes keep their copy.";
 pub const REMOVE_SLOT_DESCRIPTION: &str = "The imported image is deleted from this computer. The slot stays empty until you restore its built-in background or import another.";
+/// Plan 264 C2: removing a built-in picture (asked only when a camera shows
+/// it): nothing is deleted, the slot can get it back.
+pub const REMOVE_BUILTIN_SLOT_DESCRIPTION: &str =
+    "The slot stays empty until you restore its built-in background or import another.";
 
 pub const REPLACE_WHICH: &str = "Replace which background?";
 pub const REPLACE_PREFIX: &str = "Replace ";

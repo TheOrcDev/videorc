@@ -110,6 +110,64 @@ pub fn smoke_reset_flush_state(cx: &mut App) {
     }
 }
 
+const NOTES_NOT_LOADED: &str =
+    "Notes couldn't load its text. Ask the streamer to press Retry in the Notes window.";
+
+/// Plan 266 M8: an agent reads Notes, appends a line, or replaces the text.
+/// The open window's text changes as typing would (and is saved); with the
+/// window closed, the file. Answers the text as it now is.
+pub fn agent_notes(
+    append: Option<String>,
+    replace: Option<String>,
+    cx: &mut App,
+) -> Result<String, String> {
+    let Some(open) = cx.try_global::<Open>() else {
+        return Err("Notes isn't available in this copy of Videorc.".to_string());
+    };
+    let next_text = |current: &str| -> Option<String> {
+        if let Some(text) = &replace {
+            return Some(notes::clamp_text(text));
+        }
+        let line = append.as_ref()?;
+        let joined = if current.is_empty() || current.ends_with('\n') {
+            format!("{current}{line}")
+        } else {
+            format!("{current}\n{line}")
+        };
+        Some(notes::clamp_text(&joined))
+    };
+    if let Some(window) = open.window {
+        return window
+            .update(cx, |this, window, cx| {
+                // Review #3155 (16): after a failed load the window holds no
+                // text of the file; reading or writing it would answer the
+                // wrong words or hide the file behind the agent's.
+                if this.load_failed {
+                    return Err(NOTES_NOT_LOADED.to_string());
+                }
+                let current = this.text.read(cx).value().to_string();
+                let Some(next) = next_text(&current) else {
+                    return Ok(current);
+                };
+                this.text
+                    .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+                this.flush_save(cx);
+                match this.save {
+                    SaveState::Failed => Err(SAVE_FAILED.to_string()),
+                    _ => Ok(next),
+                }
+            })
+            .unwrap_or_else(|_| Err("Notes went away.".to_string()));
+    }
+    let prefs = open.frame.prefs();
+    let (current, scale) = notes::view::load(&prefs)?;
+    let Some(next) = next_text(&current) else {
+        return Ok(current);
+    };
+    notes::view::save(&prefs, &next, scale)?;
+    Ok(next)
+}
+
 /// The open window's view, for the smoke window commands.
 pub fn view(cx: &App) -> Option<WindowHandle<Notes>> {
     cx.try_global::<Open>().and_then(|open| open.window)

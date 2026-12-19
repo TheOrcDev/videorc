@@ -64,7 +64,8 @@ use videorc_app_core::client::methods::{
     CompositorStatusGet, PreviewSurfaceCreate, PreviewSurfaceDestroy, PreviewSurfaceUpdateBounds,
     SceneLoadFromCaptureConfig,
 };
-use videorc_app_core::client::{BackendSocket, RpcError, codes};
+use videorc_app_core::client::socket::decode_result;
+use videorc_app_core::client::{BackendSocket, Method, RpcError, codes};
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::scene_switch::{
     is_scene_reload_superseded, scene_reload_retry_delay,
@@ -642,6 +643,15 @@ impl Telemetry {
         }
     }
 
+    /// A new surface starts a new rate window. The time no surface was up
+    /// (the feed rested while no Preview showed) holds no frame intervals:
+    /// kept in the window, a rest of 40 s made a 10 fps Preview read
+    /// about 1 fps in the log, the Health page and `previewPresentFps`
+    /// (#3113).
+    pub(crate) fn restart_commit_window(&mut self) {
+        self.commits.clear();
+    }
+
     /// S3.1b: one presented frame's source-to-present latency.
     pub(crate) fn note_latency(&mut self, ms: f64) {
         if self.latencies.len() >= LATENCY_WINDOW {
@@ -976,6 +986,47 @@ impl Drop for Feed {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Feed {
+    /// A feed with no task behind it: the test reads the orders it is sent.
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<FeedCommand>) {
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let feed = Self {
+            commands,
+            telemetry: Arc::new(Mutex::new(Telemetry::default())),
+            task: None,
+        };
+        (feed, inbox)
+    }
+}
+
+/// The backing `preview.surface.create` names when the feed reads `orders`
+/// in turn and creates the surface at the first recreate: the sinks it
+/// holds by then, through the same `client_surface` the create uses.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn backing_named_at_recreate(
+    orders: impl IntoIterator<Item = FeedCommand>,
+) -> Option<videorc_protocol::PreviewSurfaceBacking> {
+    let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+    let mut carried = Carried {
+        bounds: None,
+        suspended: false,
+        parked: false,
+        resting: false,
+        cpu_presenter: None,
+        texture: None,
+        stats: Stats::new(false),
+    };
+    for order in orders {
+        if matches!(order, FeedCommand::RecreateSurface) {
+            return client_surface(FrameSource::CpuRing, &carried.cpu_sinks())
+                .map(|client| client.backing);
+        }
+        carried.idle_command(order, &telemetry);
+    }
+    None
+}
+
 /// What ended a session.
 enum Exit {
     Stop,
@@ -1292,8 +1343,9 @@ struct FrameReady {
     received_at: Instant,
 }
 
-/// What a [`Lease`] asks of its socket (the backend's lease socket; a
-/// scripted one in the tests).
+/// What the feed asks of a backend socket: a [`Lease`]'s calls on the lease
+/// socket and the surface create on the control socket (a scripted one in
+/// the tests).
 trait LeaseSocket {
     fn request(
         &self,
@@ -1738,21 +1790,47 @@ fn surface_source(
     }
 }
 
-async fn create_surface(
-    control: &BackendSocket,
+/// #3114: what this app draws the Preview on, for `preview.surface.create`.
+/// The CPU ring is drawn by the app itself, on the sinks the feed has
+/// configured now (GPUI's image, or the Linux subsurface). It never reads
+/// the reader's telemetry, which takes a new sink order only when it next
+/// wakes. Without it the backend would name the Electron proof surface
+/// until the first present report. The native lease (macOS) claims its
+/// CAMetalLayer by presenting, so it names nothing.
+fn client_surface(
+    frame_source: FrameSource,
+    sinks: &CpuSinks,
+) -> Option<videorc_protocol::PreviewClientSurface> {
+    (frame_source == FrameSource::CpuRing).then(|| videorc_protocol::PreviewClientSurface {
+        transport: PreviewTransport::CpuSharedMemory,
+        backing: sinks.backing(),
+    })
+}
+
+/// Creates the backend's surface. Every surface the feed makes comes
+/// through here: a session's first (after a connect or a reconnect) and each
+/// one made again within a session.
+async fn create_surface<S: LeaseSocket>(
+    control: &S,
     config: &FeedConfig,
     bounds: &PreviewSurfaceBounds,
+    sinks: &CpuSinks,
     telemetry: &Arc<Mutex<Telemetry>>,
 ) -> Result<PreviewSurfaceStatus> {
     let source = surface_source(config.scene.current().as_ref(), &config.source);
-    let status = control
-        .call::<PreviewSurfaceCreate>(&PreviewSurfaceCreateParams {
-            bounds: bounds.clone(),
-            target_fps: config.target_fps,
-            source,
-        })
+    let client_surface = client_surface(config.frame_source, sinks);
+    let params = serde_json::to_value(PreviewSurfaceCreateParams {
+        bounds: bounds.clone(),
+        target_fps: config.target_fps,
+        source,
+        client_surface,
+    })
+    .context("preview.surface.create")?;
+    let answer = control
+        .request(PreviewSurfaceCreate::NAME, params)
         .await
         .context("preview.surface.create")?;
+    let status = decode_result::<PreviewSurfaceCreate>(answer).context("preview.surface.create")?;
     set_surface(telemetry, &status);
     config.logger.log(
         Level::Info,
@@ -1781,6 +1859,13 @@ async fn create_surface(
                 .map(|m| format!(": {m}"))
                 .unwrap_or_default()
         );
+    }
+    // Rates count from this surface's first frame (#3113). The telemetry
+    // outlives a surface and a connection, so without this a surface made
+    // after a rest or a reconnect is rated over the frames and the gap
+    // before it. The count of frames presented carries on.
+    if let Ok(mut t) = telemetry.lock() {
+        t.restart_commit_window();
     }
     Ok(status)
 }
@@ -1979,6 +2064,10 @@ struct ScenePolicy {
     /// still held its slot (`scene-reload-superseded`): each is tried again
     /// after `scene_reload_retry_delay`, as the renderer's reload effect does.
     superseded: u32,
+    /// Win11 VM grind: the commits refused in a row because they named a
+    /// picture the backend hasn't registered yet (see
+    /// `scene_waits_for_a_background`).
+    background_waits: u32,
 }
 
 impl ScenePolicy {
@@ -2016,6 +2105,15 @@ impl ScenePolicy {
         self.committed = Some(params);
         self.held = false;
         self.superseded = 0;
+        self.background_waits = 0;
+    }
+
+    /// The commit named a picture still being registered: the same scene is
+    /// tried again after [`BACKGROUND_WAIT`], as a change would be.
+    fn background_wait(&mut self) -> Duration {
+        self.background_waits = self.background_waits.saturating_add(1);
+        self.due = Some(tokio::time::Instant::now() + BACKGROUND_WAIT);
+        BACKGROUND_WAIT
     }
 
     /// #1639: the engine refused the commit because a session still held its
@@ -2054,6 +2152,46 @@ fn retry_superseded_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
         Level::Info,
         &format!(
             "[preview] the Studio's scene waits: a session still holds the engine (scene-reload-superseded); trying again in {} ms",
+            wait.as_millis()
+        ),
+    );
+}
+
+/// How soon a commit naming a picture the backend doesn't know yet is tried
+/// again, and how many times (10 s in all) before it is the warning it was.
+/// Registering every bundled picture took about 4.6 s on the Win11 VM, so the
+/// retry is short and steady, not the superseded backoff (1, 3, 7 s).
+const BACKGROUND_WAIT: Duration = Duration::from_millis(250);
+const BACKGROUND_WAITS: u32 = 40;
+
+/// Win11 VM grind (2026-12-17): at each READY the app registers its pictures
+/// one by one (`bundled_backgrounds`), and the first commit can name one (a
+/// live background's still) before it is registered. The backend refuses it
+/// (`managed-background-rejected`, "... is not registered.") and the Preview
+/// waited about 5 s for the watchdog's resync on every launch with a live
+/// background. Such a commit is tried again every [`BACKGROUND_WAIT`]; a
+/// picture that never registers is a warning after [`BACKGROUND_WAITS`].
+fn scene_waits_for_a_background(error: &anyhow::Error, policy: &ScenePolicy) -> bool {
+    policy.background_waits < BACKGROUND_WAITS
+        && error.chain().any(|cause| {
+            cause.downcast_ref::<RpcError>().is_some_and(|error| {
+                error.code == "managed-background-rejected"
+                    && error.message.contains("is not registered")
+            })
+        })
+}
+
+/// The commit named a picture still being registered: try again soon, and
+/// say so once per streak.
+fn retry_background_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
+    let wait = policy.background_wait();
+    if policy.background_waits > 1 {
+        return;
+    }
+    config.logger.log(
+        Level::Info,
+        &format!(
+            "[preview] the Studio's scene waits: its background picture is still being registered; trying again in {} ms",
             wait.as_millis()
         ),
     );
@@ -2338,6 +2476,7 @@ async fn session_body(
         Some(params) => match commit_scene(control, &params, config, telemetry, "connected").await {
             Ok(_) => policy.committed(params),
             Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+            Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
             Err(error) => config.logger.log(
                 Level::Warn,
                 &format!("[preview] the Studio's scene was not committed: {error:#}"),
@@ -2371,7 +2510,14 @@ async fn session_body(
     let mut surface_up = !carried.held();
     let mut startup = SurfaceStartup::default();
     if surface_up {
-        create_surface(control, config, &sent_bounds, telemetry).await?;
+        create_surface(
+            control.as_ref(),
+            config,
+            &sent_bounds,
+            &carried.cpu_sinks(),
+            telemetry,
+        )
+        .await?;
         drain_if_pending(lease, config, telemetry).await;
         startup = SurfaceStartup::start(false, cpu.is_some());
     } else {
@@ -2402,7 +2548,14 @@ async fn session_body(
     loop {
         if !surface_up && !carried.held() {
             sent_bounds = carried.bounds.clone().unwrap_or_else(default_bounds);
-            create_surface(control, config, &sent_bounds, telemetry).await?;
+            create_surface(
+                control.as_ref(),
+                config,
+                &sent_bounds,
+                &carried.cpu_sinks(),
+                telemetry,
+            )
+            .await?;
             surface_up = true;
             bounds_sent_at = Instant::now();
             last_presented = None;
@@ -2536,6 +2689,7 @@ async fn session_body(
                     match commit_scene(control, &params, config, telemetry, "the Studio's scene changed").await {
                         Ok(_) => policy.committed(params),
                         Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+                        Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
                         Err(error) => config.logger.log(Level::Warn, &format!("[preview] the Studio's scene was not committed: {error:#}")),
                     }
                 }
@@ -2718,8 +2872,16 @@ async fn session_body(
             _ = log_tick.tick() => {
                 let t = telemetry.lock().map(|t| t.clone()).unwrap_or_default();
                 let interval = t.commit_interval();
+                // #3113: "presented" is a frame copied to GPUI's image. The
+                // presenter counts what the UI took out of its mailbox, which
+                // is before the image is built and painted: the two counts
+                // show the mailbox keeping up, not how often GPUI painted.
+                let painted = carried.cpu_sinks().image_stats().map(|image| format!(
+                    "; GPUI image: {} copied, {} taken by the UI, {} replaced before the UI took them",
+                    image.copied, image.taken, image.replaced
+                )).unwrap_or_default();
                 config.logger.log(Level::Info, &format!(
-                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}",
+                    "[preview] {} frames presented (+{} in 10 s, {:.2}/s), commit interval p95 {:.2} ms, skipped {}, dropped {}, {}x{}; layer {}, texture {}{}; scene revision {} (shown {}); the backend's status says {:?} on {:?}{painted}",
                     t.presented,
                     t.presented - presented_at_last_log,
                     t.present_fps().unwrap_or(0.0),
@@ -3165,6 +3327,58 @@ fn finish_present(
 mod tests {
     use super::*;
 
+    /// #3114: the CPU ring names the app's own drawing on the sinks the
+    /// feed configured, never the reader's telemetry (which may still name
+    /// an earlier sink), so the backend never calls it the Electron proof
+    /// surface; the native lease names nothing and claims its layer by
+    /// presenting.
+    #[test]
+    fn create_names_the_apps_own_cpu_preview() {
+        use videorc_protocol::{PreviewClientSurface, PreviewSurfaceBacking};
+        let none = CpuSinks::default();
+        assert_eq!(
+            client_surface(FrameSource::CpuRing, &none),
+            Some(PreviewClientSurface {
+                transport: PreviewTransport::CpuSharedMemory,
+                backing: PreviewSurfaceBacking::GpuiImage,
+            })
+        );
+        let presenter = crate::gpui_image::Presenter::start();
+        #[cfg(target_os = "linux")]
+        let client = crate::CpuPresenterClient::Image(presenter.client());
+        #[cfg(not(target_os = "linux"))]
+        let client = presenter.client();
+        let image = CpuSinks {
+            texture: None,
+            presenter: Some(client),
+        };
+        assert_eq!(
+            client_surface(FrameSource::CpuRing, &image).map(|client| client.backing),
+            Some(image.backing())
+        );
+        assert_eq!(client_surface(FrameSource::NativeLease, &image), None);
+        // Linux's child surfaces are named by what the display server draws.
+        #[cfg(target_os = "linux")]
+        for backing in [
+            crate::linux::Backing::WaylandSubsurface,
+            crate::linux::Backing::X11ChildWindow,
+        ] {
+            let child = CpuSinks {
+                texture: None,
+                presenter: Some(crate::CpuPresenterClient::Child(
+                    crate::linux::PresenterClient::for_test(backing),
+                )),
+            };
+            assert_eq!(
+                client_surface(FrameSource::CpuRing, &child),
+                Some(PreviewClientSurface {
+                    transport: PreviewTransport::CpuSharedMemory,
+                    backing: backing.protocol(),
+                })
+            );
+        }
+    }
+
     /// A lease socket that answers like the backend's lease control
     /// (`handle_preview_frame_lease_control`): one lease per socket, busy
     /// while it is held. A `new_backend` takes a held lease back inside an
@@ -3414,6 +3628,158 @@ mod tests {
         t.note_cpu_frame(1, Some(41), Some(true), true);
         let report = t.present_params();
         assert_eq!(report.presented_frame_id, Some(8001));
+    }
+
+    /// #3113: a 10 fps Preview after a 40 s rest read 1 fps; a new
+    /// surface's window counts only its own frames.
+    #[test]
+    fn a_new_surface_rates_only_its_own_frames() {
+        let start = Instant::now();
+        let mut t = Telemetry::default();
+        for frame in 0..200_u64 {
+            t.note_commit(start + Duration::from_millis(33 * frame));
+        }
+        // The feed rested 40 s, then a new surface shows 10 fps.
+        let resumed = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let mut stale = t.clone();
+        t.restart_commit_window();
+        for frame in 0..30_u64 {
+            let at = resumed + Duration::from_millis(100 * frame);
+            t.note_commit(at);
+            stale.note_commit(at);
+        }
+        let fps = t.present_fps().unwrap();
+        assert!((fps - 10.0).abs() < 0.01, "{fps}");
+        let p95 = t.commit_interval().p95.unwrap();
+        assert!((p95 - 100.0).abs() < 1.0, "{p95}");
+        // Without the restart the rest is counted as frames' time.
+        assert!(stale.present_fps().unwrap() < 5.0);
+        let params = t.present_params();
+        assert!(params.present_fps.is_some_and(|fps| fps > 9.9));
+    }
+
+    /// A control socket that answers `preview.surface.create` with `state`
+    /// and keeps what it was asked.
+    struct ScriptedControlSocket {
+        state: &'static str,
+        asked: Mutex<Option<Value>>,
+    }
+
+    impl ScriptedControlSocket {
+        fn answering(state: &'static str) -> Self {
+            Self {
+                state,
+                asked: Mutex::new(None),
+            }
+        }
+    }
+
+    impl LeaseSocket for ScriptedControlSocket {
+        async fn request(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> std::result::Result<Value, RpcError> {
+            assert_eq!(method, "preview.surface.create");
+            *self.asked.lock().unwrap() = Some(params);
+            Ok(json!({
+                "state": self.state,
+                "source": "screen",
+                "transport": "cpu-shared-memory",
+                "targetFps": 30,
+                "width": 640,
+                "height": 360,
+                "framesRendered": 0,
+                "updatedAt": "2026-12-16T00:00:00Z",
+            }))
+        }
+        async fn close(&self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn surface_config() -> FeedConfig {
+        let (_scene, rx) = watch::channel(None);
+        FeedConfig {
+            frame_source: FrameSource::CpuRing,
+            scene: SceneFeed::following(rx),
+            source: PreviewSurfaceSource::Screen,
+            target_fps: 30,
+            record_stats: false,
+            logger: Logger::silent(),
+        }
+    }
+
+    /// #3113: the telemetry outlives a connection. A session's first
+    /// surface, made after the backend came back, is rated over its own
+    /// frames: not the frames before the disconnect, nor the time offline.
+    /// The count of frames presented carries on. The same create names the
+    /// surface the app draws on (#3114), from the sinks configured now.
+    #[tokio::test]
+    async fn a_surface_made_after_a_reconnect_rates_only_its_own_frames() {
+        let start = Instant::now();
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        {
+            let mut t = telemetry.lock().unwrap();
+            for frame in 0..200_u64 {
+                t.note_commit(start + Duration::from_millis(33 * frame));
+            }
+            t.presented = 200;
+            assert!(t.present_fps().unwrap() > 29.0);
+        }
+        // The backend was gone 40 s; the new session creates its surface.
+        let reconnected = start + Duration::from_millis(33 * 200) + Duration::from_secs(40);
+        let control = ScriptedControlSocket::answering("live");
+        let status = create_surface(
+            &control,
+            &surface_config(),
+            &default_bounds(),
+            &CpuSinks::default(),
+            &telemetry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.state, PreviewSurfaceState::Live);
+        assert_eq!(
+            control.asked.lock().unwrap().as_ref().unwrap()["clientSurface"],
+            json!({ "transport": "cpu-shared-memory", "backing": "gpui-image" })
+        );
+        let mut t = telemetry.lock().unwrap();
+        assert!(t.surface_live);
+        assert_eq!(t.present_fps(), None, "no frame of the new surface yet");
+        assert_eq!(t.presented, 200, "the frames presented carry on");
+        for frame in 0..30_u64 {
+            t.note_commit(reconnected + Duration::from_millis(100 * frame));
+        }
+        let fps = t.present_fps().unwrap();
+        assert!((fps - 10.0).abs() < 0.01, "{fps}");
+        let p95 = t.commit_interval().p95.unwrap();
+        assert!((p95 - 100.0).abs() < 1.0, "{p95}");
+    }
+
+    /// A create the backend answers with no live surface fails, and the
+    /// window of the frames before it is kept.
+    #[tokio::test]
+    async fn a_surface_that_is_not_live_keeps_the_rate_window() {
+        let start = Instant::now();
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        {
+            let mut t = telemetry.lock().unwrap();
+            for frame in 0..30_u64 {
+                t.note_commit(start + Duration::from_millis(100 * frame));
+            }
+        }
+        let refused = create_surface(
+            &ScriptedControlSocket::answering("failed"),
+            &surface_config(),
+            &default_bounds(),
+            &CpuSinks::default(),
+            &telemetry,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(telemetry.lock().unwrap().present_fps().is_some());
     }
 
     #[test]
@@ -3702,6 +4068,40 @@ mod tests {
         assert!(!scene_reload_was_superseded(&anyhow!(
             "the scene was not applied: idle"
         )));
+    }
+
+    /// Win11 VM grind: a commit naming a picture still being registered is
+    /// tried again every 250 ms for 10 s; other refusals stay warnings.
+    #[test]
+    fn a_picture_still_being_registered_is_waited_for_ten_seconds() {
+        let unregistered = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "managed-background-rejected",
+            "scene.load_from_capture_config failed: Managed background asset live-silk-satin is not registered.",
+        ))
+        .context("scene.load_from_capture_config");
+        let mut policy = ScenePolicy::default();
+        for _ in 0..40 {
+            assert!(scene_waits_for_a_background(&unregistered, &policy));
+            assert_eq!(policy.background_wait(), Duration::from_millis(250));
+        }
+        assert!(!scene_waits_for_a_background(&unregistered, &policy));
+        // These waits leave the superseded backoff alone, and a commit that
+        // lands starts the count again.
+        assert_eq!(policy.superseded, 0);
+        policy.committed(scene(videorc_protocol::LayoutPreset::ScreenOnly));
+        assert!(scene_waits_for_a_background(&unregistered, &policy));
+
+        let other = anyhow::Error::new(RpcError::new(
+            "scene.load_from_capture_config",
+            "managed-background-rejected",
+            "Background path is outside the managed folder.",
+        ));
+        assert!(!scene_waits_for_a_background(
+            &other,
+            &ScenePolicy::default()
+        ));
+        assert!(!scene_reload_was_superseded(&unregistered));
     }
 
     /// S3.1b: the renderer's reload effect: a change commits once its wait

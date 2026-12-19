@@ -185,7 +185,7 @@ impl CpuSinks {
 
     /// What the surface's status names as the backing: the presenter's
     /// surface when one shows, else the UI's image.
-    fn backing(&self) -> PreviewSurfaceBacking {
+    pub(crate) fn backing(&self) -> PreviewSurfaceBacking {
         if let Some(presenter) = &self.presenter {
             #[cfg(target_os = "linux")]
             return presenter.protocol_backing();
@@ -193,6 +193,19 @@ impl CpuSinks {
             return presenter.backing().protocol();
         }
         PreviewSurfaceBacking::GpuiImage
+    }
+
+    /// The GPUI image presenter's counts (what the UI took out of its mailbox
+    /// against what was copied to it), when one is the sink: `None` for Linux's
+    /// child surfaces and the texture route.
+    pub(crate) fn image_stats(&self) -> Option<crate::gpui_image::ImageStats> {
+        #[cfg(target_os = "linux")]
+        return match self.presenter.as_ref()? {
+            crate::CpuPresenterClient::Image(image) => Some(image.stats()),
+            crate::CpuPresenterClient::Child(_) => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        return self.presenter.as_ref().map(|presenter| presenter.stats());
     }
 }
 

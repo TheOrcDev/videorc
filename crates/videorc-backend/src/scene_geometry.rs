@@ -1340,6 +1340,55 @@ pub fn chroma_key_matte_clip(q: f32) -> f32 {
     ((q - black) / (1.0 - 2.0 * black)).clamp(0.0, 1.0)
 }
 
+/// Motion-gated temporal average of the guided matte's cell alpha: the
+/// least weight the camera's newest frame gets where nothing moved.
+///
+/// The owner's 4K green-screen recording of 2026-12-16 (W282, after the
+/// clip) still showed the left head edge boiling: on the 36 frames where
+/// the head held still, the edge (6 px wide, 10-90) moved 2.25 px std from
+/// frame to frame, lumps that changed shape every frame against the sunlit
+/// wall. Each camera frame brings fresh chroma noise (sensor, 4:2:0, the
+/// camera's compression blocks) to the raw key; the guided fit's offset `b`
+/// is the window's mean raw alpha, so that noise moves the whole local
+/// edge, and no spatial window wide enough to average it keeps the edge
+/// sharp. Over frames it averages away: where the camera's picture held
+/// still the cell's alpha is blended with the cell's previous (already
+/// blended) alpha, the newest frame weighted at least this much (about
+/// three frames of memory); where the luma or the colour moved, the newest
+/// frame alone counts. Mirrored by the Metal key pass (`k_matte_temporal`,
+/// `metal_compositor::CHROMA_KEY_MATTE_TEMPORAL_PARAMS`).
+pub const CHROMA_KEY_MATTE_TEMPORAL_KEEP: f64 = 0.35;
+/// The luma change (`0..=1`, the largest over a cell's 3×3 cells, frame to
+/// frame) where the newest frame starts to win, and where it alone counts,
+/// for a 1-texel cell; a cell of `n` texels a side divides both by `n` (its
+/// mean's noise falls as its side grows). Sensor noise on a cell's mean
+/// luma stays under the first; an edge moving half a texel a frame passes
+/// the second.
+pub const CHROMA_KEY_MATTE_MOTION_LUMA: [f64; 2] = [0.02, 0.06];
+/// The colour change (`0..=1` CbCr, `/255` of the keyer's CbCr units: the
+/// larger of the two, the largest over the 3×3 cells) where the newest
+/// frame starts to win, and where it alone counts: 15 and 30 units. A
+/// camera's block chroma error (about 4 units) stays under the first; a
+/// hand or a shirt crossing the screen (50 to 100 units) passes the second
+/// even when its luma matches the screen's.
+pub const CHROMA_KEY_MATTE_MOTION_CHROMA: [f64; 2] = [15.0 / 255.0, 30.0 / 255.0];
+
+/// The newest frame's weight in the temporal matte average for a cell
+/// whose 3×3 neighbourhood's guide luma moved by `luma_motion` and whose
+/// colour moved by `chroma_motion` (both `0..=1`), on a matte of `cell`
+/// texels a side.
+#[inline]
+pub fn chroma_key_matte_temporal_weight(luma_motion: f32, chroma_motion: f32, cell: usize) -> f32 {
+    let [luma_low, luma_high] =
+        CHROMA_KEY_MATTE_MOTION_LUMA.map(|value| value as f32 / cell.max(1) as f32);
+    let [chroma_low, chroma_high] = CHROMA_KEY_MATTE_MOTION_CHROMA.map(|value| value as f32);
+    let keep = CHROMA_KEY_MATTE_TEMPORAL_KEEP as f32;
+    let s = ((luma_motion - luma_low) / (luma_high - luma_low))
+        .max((chroma_motion - chroma_low) / (chroma_high - chroma_low))
+        .clamp(0.0, 1.0);
+    keep + (1.0 - keep) * (s * s * (3.0 - 2.0 * s))
+}
+
 /// Guided matte cell side in keyed texels for a `source_width` ×
 /// `source_height` camera keyed at `block` × `block` reduction, or `0` when
 /// guided matte refinement is skipped.
@@ -1360,6 +1409,19 @@ pub fn chroma_key_guide_luma_u8(r: u8, g: u8, b: u8) -> f32 {
     (77.0 * f32::from(r) + 150.0 * f32::from(g) + 29.0 * f32::from(b)) / (256.0 * 255.0)
 }
 
+/// The keyer's CbCr (`-43/-85/128`, `128/-107/-21`) of 8-bit RGB in
+/// `/255` units, the temporal matte average's colour, mirroring the Metal
+/// shader's `dot(texel.rgb, float3(-43, -85, 128) / 256)` and
+/// `dot(texel.rgb, float3(128, -107, -21) / 256)`.
+#[inline]
+pub fn chroma_key_guide_chroma_u8(r: u8, g: u8, b: u8) -> [f32; 2] {
+    let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+    [
+        (-43.0 * r - 85.0 * g + 128.0 * b) / (256.0 * 255.0),
+        (128.0 * r - 107.0 * g - 21.0 * b) / (256.0 * 255.0),
+    ]
+}
+
 /// Fast guided luma matte table on the keyed picture's cell grid.
 pub struct ChromaKeyMatte {
     cell: usize,
@@ -1367,9 +1429,16 @@ pub struct ChromaKeyMatte {
     cells_height: usize,
     /// Smoothed linear coefficients `[mean_a, mean_b]` per cell.
     ab: Vec<[f32; 2]>,
+    /// The cell means `[I, p]` the fit used, `p` after the temporal
+    /// average, and the cells' mean colour `[Cb, Cr]`: the next frame's
+    /// history.
+    means: Vec<[f32; 2]>,
+    chroma: Vec<[f32; 2]>,
 }
 
 impl ChromaKeyMatte {
+    /// One frame on its own (the keyed planes go through [`Self::find_after`]).
+    #[cfg(test)]
     pub fn find(
         width: usize,
         height: usize,
@@ -1377,29 +1446,84 @@ impl ChromaKeyMatte {
         luma_at: impl Fn(usize, usize) -> f32,
         alpha_at: impl Fn(usize, usize) -> f32,
     ) -> Self {
+        Self::find_after(
+            width,
+            height,
+            cell,
+            luma_at,
+            |_, _| [0.0; 2],
+            alpha_at,
+            None,
+        )
+    }
+
+    /// The matte for the camera's next frame after `previous`, the same
+    /// camera's matte one frame earlier: each cell's alpha is averaged with
+    /// it where the guide luma (`luma_at`) and the colour (`chroma_at`,
+    /// [`chroma_key_guide_chroma_u8`]) held still
+    /// ([`CHROMA_KEY_MATTE_TEMPORAL_KEEP`]). A `previous` of another size or
+    /// cell is ignored; `None` is the frame on its own.
+    pub fn find_after(
+        width: usize,
+        height: usize,
+        cell: usize,
+        luma_at: impl Fn(usize, usize) -> f32,
+        chroma_at: impl Fn(usize, usize) -> [f32; 2],
+        alpha_at: impl Fn(usize, usize) -> f32,
+        previous: Option<&ChromaKeyMatte>,
+    ) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
         let cell_count = cells_width * cells_height;
-        // Step 1: cell means of (I, p).
+        // Step 1: cell means of (I, p) and of the colour.
         let mut means = vec![[0.0f32; 2]; cell_count];
-        for (index, out) in means.iter_mut().enumerate() {
+        let mut chroma = vec![[0.0f32; 2]; cell_count];
+        for (index, (out, out_chroma)) in means.iter_mut().zip(chroma.iter_mut()).enumerate() {
             let (cx, cy) = (index % cells_width, index / cells_width);
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
             let mut sum_i = 0.0f32;
             let mut sum_p = 0.0f32;
+            let mut sum_c = [0.0f32; 2];
             for y in cy * cell..y_end {
                 for x in cx * cell..x_end {
                     sum_i += luma_at(x, y);
                     sum_p += alpha_at(x, y);
+                    let [cb, cr] = chroma_at(x, y);
+                    sum_c[0] += cb;
+                    sum_c[1] += cr;
                 }
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
-            *out = if count > 0.0 {
-                [sum_i / count, sum_p / count]
-            } else {
-                [0.0, 0.0]
-            };
+            if count > 0.0 {
+                *out = [sum_i / count, sum_p / count];
+                *out_chroma = sum_c.map(|sum| sum / count);
+            }
+        }
+        // Step 1b: the temporal average where the picture held still (the
+        // Metal pass's `k_matte_temporal`).
+        if let Some(history) = previous.filter(|previous| {
+            previous.cell == cell
+                && previous.cells_width == cells_width
+                && previous.cells_height == cells_height
+        }) {
+            let current = means.clone();
+            for (index, out) in means.iter_mut().enumerate() {
+                let (cx, cy) = (index % cells_width, index / cells_width);
+                let (mut luma_motion, mut chroma_motion) = (0.0f32, 0.0f32);
+                for ny in cy.saturating_sub(1)..=(cy + 1).min(cells_height - 1) {
+                    for nx in cx.saturating_sub(1)..=(cx + 1).min(cells_width - 1) {
+                        let at = ny * cells_width + nx;
+                        luma_motion =
+                            luma_motion.max((current[at][0] - history.means[at][0]).abs());
+                        chroma_motion = chroma_motion
+                            .max((chroma[at][0] - history.chroma[at][0]).abs())
+                            .max((chroma[at][1] - history.chroma[at][1]).abs());
+                    }
+                }
+                let weight = chroma_key_matte_temporal_weight(luma_motion, chroma_motion, cell);
+                out[1] = history.means[index][1] * (1.0 - weight) + out[1] * weight;
+            }
         }
         // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells via
         // separable 1D box passes (mathematically identical to the Metal
@@ -1425,6 +1549,8 @@ impl ChromaKeyMatte {
             cells_width,
             cells_height,
             ab,
+            means,
+            chroma,
         }
     }
 

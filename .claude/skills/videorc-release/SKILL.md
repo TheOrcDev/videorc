@@ -1,6 +1,6 @@
 ---
 name: videorc-release
-description: Cut and publish coordinated Videorc desktop releases for the signed and notarized macOS Beta, the signed Windows 11 x64 Alpha, and the owner-waived Linux x64 Alpha, including version/changelog preparation, protected Windows candidate and promotion workflows, release storage publication (Neon target origin), updater verification, and release records. Use when the user asks to cut, ship, publish, deploy, or make a new Videorc desktop release or update. Target both macOS and Windows by default unless the user explicitly narrows the platform.
+description: Cut and publish coordinated Videorc desktop releases for the signed and notarized macOS Beta, the signed Windows 11 x64 Alpha, and the owner-waived Linux x64 Beta (Alpha before 0.39.2), including version/changelog preparation, protected Windows candidate and promotion workflows, release storage publication (Neon target origin), updater verification, and release records. Use when the user asks to cut, ship, publish, deploy, or make a new Videorc desktop release or update. Target both macOS and Windows by default unless the user explicitly narrows the platform.
 ---
 
 # Videorc release
@@ -8,9 +8,13 @@ description: Cut and publish coordinated Videorc desktop releases for the signed
 Ship one new numeric desktop version on the supported tracks:
 
 - macOS arm64 Beta: `<version>-beta.<N>`;
-- Windows 11 x64 Alpha: `<version>-alpha.1`;
-- Linux x64 Alpha: the same `<version>-alpha.1`, public under an owner waiver
-  (no physical acceptance yet; announce only once the download is public).
+- Windows 11 x64 Alpha: `<version>-alpha.1` (Electron, the public Windows app);
+- GPUI Windows 11 x64 Beta: `<version>-beta.<N>`, the first being
+  `0.39.7-beta.1`, being prepared and not public until the owner publishes it.
+  See `gpui.md`, "Windows (gaps B1)".
+- Linux x64 Beta (from 0.39.2, owner 2026-12-16; Alpha before): `<version>-beta.1`,
+  public under an owner waiver (no physical acceptance; announce only once the
+  download is public). See `gpui.md`, "Linux Beta (from 0.39.2)".
 
 Target macOS and Windows unless the user explicitly requests a platform-only
 release. Do not silently skip Windows because macOS can be released locally.
@@ -298,6 +302,10 @@ From the switch (`0.39.1-alpha.1`, plan 262) on, Linux releases dispatch
 previous-version link is the already public Electron `0.37.1-alpha.1`, so the
 switch needs no new `app=electron` build.
 
+From 0.39.2 Linux is a Beta: release id `<version>-beta.1`, public under
+`releases/linux-beta/`, a `videorc-linux-beta-owner-waiver` record under
+`docs/acceptance/linux-beta/`. Follow `gpui.md`, "Linux Beta (from 0.39.2)".
+
 Once the Linux download is public, preview then send its Discord
 announcement (see section 6). Hold that post until then. Never print
 `VIDEORC_DISCORD_RELEASE_WEBHOOK`.
@@ -323,7 +331,9 @@ announcement (see section 6). Hold that post until then. Never print
   that platform is publicly live. Preview with
   `pnpm release:notify:discord <releaseId> --dry-run`, then send with
   `pnpm release:notify:discord <releaseId>`. Hold the Windows post until
-  public promotion. Hold the Linux post until its download is public. If one
+  public promotion. Hold the Linux post until its download is public. When
+  the Linux Beta shares the macOS entry (0.39.2-beta.1), post it with
+  `--platform linux` so it says "for Linux" and links the Linux Beta. If one
   Alpha entry names both Windows and Linux, send that post only when every
   named platform is publicly live. Never print
   `VIDEORC_DISCORD_RELEASE_WEBHOOK`.
@@ -384,8 +394,13 @@ and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
   `release:publish:gpui:linux-changelog` then publishes the entry that tells
   Electron AppImage users. The Electron `0.37.1-alpha.1` AppImage stays the
   previous version (Q5). Cloud on Linux is checked after the switch (Q7).
-- **Windows:** unchanged. It stays on the Electron Alpha (sections 3 and 4,
-  `docs/releases/windows-alpha-runbook.md`).
+- **Windows:** the Electron Alpha stays the public Windows app (sections 3 and
+  4, `docs/releases/windows-alpha-runbook.md`) until the owner switches. The
+  first GPUI Windows Beta, `0.39.7-beta.1`, is being prepared on the GPUI
+  Windows lane (`gpui.md`, "Windows (gaps B1)"). The Windows bridge build and
+  `crossover-proof-windows` exist (#3178), but `WINDOWS_BRIDGE_FLOOR_VERSION` is
+  unset, so no Windows bridge is released. The updater's way back is
+  `docs/gpui/windows-updater.md` (#3179).
 - **Rollback (Q4):** `VIDEORC_GPUI_UPDATE_FEED` off, so the web route itself
   answers `404`, plus the web app setting and manifest key back to Electron.
   Never delete feed objects.
@@ -393,12 +408,16 @@ and answered plan 262's switch questions on 14 December 2026 (Q1 to Q8):
   raise it with the owner on 2027-01-15 if it is not done.
 
 After the switch a coordinated release is the GPUI app on macOS, the GPUI
-AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha. Sections 1
+AppImage on Linux (both in `gpui.md`) and the Electron Windows Alpha, plus the
+GPUI Windows Beta once the owner publishes one. Sections 1
 and 2 then apply only to Electron Mac releases for installs held by an HTML
 banner, and each is a bridge build (`gpui.md`, "Electron Mac releases after the
 switch"). Agents build, sign, notarise and staple GPUI candidates; uploads, the
 feed switch, web env changes, workflow changes, the version bumps, the Electron
-bridge release and announcements stay the owner's.
+bridge release and announcements stay the owner's. One standing exception: an
+agent may dispatch the GPUI Windows candidate (`sign-windows-alpha.yml -f app=gpui`)
+and approve the `windows-alpha-release` environment for that run, never
+weakening its reviewer rule. Its feed upload and publish stay the owner's.
 
 ## Hard-won rules
 

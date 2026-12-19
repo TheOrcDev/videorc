@@ -11,9 +11,12 @@
 // bridge release itself is the owner's (`.claude/skills/videorc-release/gpui.md`,
 // "The order", step 1): an ordinary release never carries the marker.
 //
-// The base config is read and extended here, not through `extends`, because
-// electron-builder replaces an extending config's `mac.extraResources` array
-// instead of adding to it.
+// The base config is read and extended here, not through `extends`. Through
+// `extends`, electron-builder ADDS an extending config's `mac.extraResources`
+// to the base list (builder-util `deepAssign` concatenates arrays; the Windows
+// bridge config relies on that, and its test resolves it with electron-builder's
+// own `getConfig`); reading the YAML here keeps this config one plain object
+// that `updater-bridge.test.ts` can compare with the base directly.
 //
 // The marker file itself is written to one fixed, ignored place
 // (node_modules/.cache), so loading this config twice leaves nothing behind.

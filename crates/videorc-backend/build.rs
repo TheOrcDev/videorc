@@ -41,7 +41,7 @@ fn main() {
         .any(|feature| feature == "crt-static");
     if windows_room && !static_crt {
         println!(
-            "cargo::warning=the windows-room feature needs RUSTFLAGS=\"-C target-feature=+crt-static\"; without it the link fails with LNK2038"
+            "cargo::warning=the windows-room feature needs the static CRT (-C target-feature=+crt-static), which .cargo/config.toml sets for x86_64-pc-windows-msvc; a RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment replaces it, and the link fails with LNK2038"
         );
     }
     // Plan 260 S1.8 (S0.8's finding): libwebrtc's Objective-C categories (for

@@ -12,7 +12,7 @@ describe('buildDiscordReleaseMessage', () => {
       title: 'A calmer permission grant, a steadier preview',
       highlights: ['Grant no longer errors', 'Preview no longer stretches']
     })
-    assert.match(message, /🚀 \*\*Videorc 0\.9\.17 — A calmer permission grant/)
+    assert.match(message, /🚀 \*\*Videorc 0\.9\.17: A calmer permission grant/)
     assert.ok(!message.includes('beta'))
     assert.match(message, /• Grant no longer errors/)
     assert.match(message, /• Preview no longer stretches/)
@@ -31,7 +31,7 @@ describe('buildDiscordReleaseMessage', () => {
 
     assert.match(
       message,
-      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Windows — The first Windows test build\*\*/
+      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Windows: The first Windows test build\*\*/
     )
     assert.match(
       message,
@@ -66,11 +66,71 @@ describe('buildDiscordReleaseMessage', () => {
 
     assert.match(
       message,
-      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Linux — The first Linux test build\*\*/
+      /🚀 \*\*Videorc 0\.10\.0 Alpha 1 for Linux: The first Linux test build\*\*/
     )
     assert.match(message, /Download the Linux Alpha: https:\/\/www\.videorc\.com\/download/)
     assert.doesNotMatch(message, /download\/windows/)
     assert.doesNotMatch(message, /Update from Settings/)
+  })
+
+  it('scopes a shared macOS and Linux Beta entry to its Linux Beta post', () => {
+    const entry = {
+      version: '0.39.2-beta.1',
+      channel: 'beta',
+      platforms: ['macos', 'linux'],
+      title: 'Vertical streams go out full size',
+      highlights: ['Vertical streams go out full size']
+    }
+    const mac = buildDiscordReleaseMessage(entry)
+    assert.match(mac, /\*\*Videorc 0\.39\.2: Vertical streams/)
+    assert.doesNotMatch(mac, /Linux/)
+    const linux = buildDiscordReleaseMessage(entry, { platform: 'linux' })
+    assert.match(linux, /\*\*Videorc 0\.39\.2 for Linux: Vertical streams/)
+    assert.match(linux, /Download the Linux Beta: https:\/\/www\.videorc\.com\/download$/)
+    assert.doesNotMatch(linux, /Alpha/)
+    assert.throws(
+      () => buildDiscordReleaseMessage(entry, { platform: 'windows' }),
+      /does not list windows/
+    )
+  })
+
+  it('labels a Windows-only Beta and links the Windows download', () => {
+    const entry = {
+      version: '0.39.7-beta.1',
+      channel: 'beta',
+      platforms: ['windows'],
+      title: 'The new Videorc comes to Windows',
+      highlights: ['The new Videorc app is now a Windows Beta.']
+    }
+    for (const message of [
+      buildDiscordReleaseMessage(entry),
+      buildDiscordReleaseMessage(entry, { platform: 'windows' })
+    ]) {
+      assert.match(message, /\*\*Videorc 0\.39\.7 for Windows: The new Videorc/)
+      assert.match(
+        message,
+        /Download the Windows Beta: https:\/\/www\.videorc\.com\/download\/windows$/
+      )
+      assert.doesNotMatch(message, /Alpha/)
+    }
+  })
+
+  it('never calls a stable Windows release a Beta', () => {
+    const entry = {
+      version: '0.40.0',
+      channel: 'stable',
+      platforms: ['windows'],
+      title: 'Windows is stable',
+      highlights: ['Stable on Windows.']
+    }
+    for (const message of [
+      buildDiscordReleaseMessage(entry),
+      buildDiscordReleaseMessage(entry, { platform: 'windows' })
+    ]) {
+      assert.match(message, /\*\*Videorc 0\.40\.0: Windows is stable\*\*/)
+      assert.doesNotMatch(message, /Beta/)
+      assert.doesNotMatch(message, /Download the/)
+    }
   })
 
   it('names Windows and Linux on a shared Alpha entry', () => {

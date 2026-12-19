@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{FontWeight, Role, SharedString, div, prelude::*, px};
+use gpui::{Focusable, FontWeight, Role, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
     noise::{self, NoiseCleanupAction, latest_job_for_session},
@@ -810,10 +810,15 @@ impl Render for LibraryScreen {
                 Dialog::new("library-rename", &self.rename_dialog, copy::RENAME_TITLE)
                     .description(copy::RENAME_DESCRIPTION)
                     .size(DialogSize::Sm)
-                    .child(
+                    // The name field takes focus as it opens (Radix's first
+                    // field), so typing renames at once.
+                    .initial_focus(self.rename_input.focus_handle(cx))
+                    // Enter renames (Win11 VM grind B1).
+                    .child(crate::screens::dialogs::submit_on_enter(
+                        cx.listener(|this, _, window, cx| this.rename(window, cx)),
                         Input::new("library-name", &self.rename_input)
                             .accessibility_label(copy::RECORDING_NAME_LABEL),
-                    )
+                    ))
                     .footer(
                         Button::new("library-rename-cancel")
                             .label(copy::CANCEL)
@@ -821,12 +826,14 @@ impl Render for LibraryScreen {
                                 this.rename_dialog.close(window, cx)
                             })),
                     )
-                    .footer(
+                    // Enter on the focused button renames too (never Cancel).
+                    .footer(crate::screens::dialogs::submit_on_enter(
+                        cx.listener(|this, _, window, cx| this.rename(window, cx)),
                         Button::new("library-rename-save")
                             .label(copy::RENAME)
                             .disabled(!rename.can_submit)
                             .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
-                    ),
+                    )),
             );
         }
         if let Some(delete) = view.delete {
@@ -1024,51 +1031,64 @@ impl LibraryScreen {
             .on_click(
                 cx.listener(move |this, _, _, cx| this.external_recording(play_id.clone(), cx)),
             );
-        let noise = row.noise.as_ref().map(|noise| {
-            let direct = noise.direct_action;
-            let glyph_ink = if direct.is_some() {
-                ink
-            } else {
-                hsla(with_alpha(t.foreground, 0.5))
-            };
-            let glyph = if noise.premium_locked {
-                icon(IconName::LockKey, 16., glyph_ink).into_any_element()
-            } else if noise.busy {
-                Spinner::new(SharedString::from(format!("noise-spin-{id}")))
-                    .size(16.)
-                    .into_any_element()
-            } else {
-                icon(IconName::WaveformSlash, 16., glyph_ink).into_any_element()
-            };
-            let label = noise.direct_label.clone().unwrap_or_default();
-            let mut button = Button::new(SharedString::from(format!("noise-{id}")))
-                .variant(ButtonVariant::Outline)
-                .disabled(direct.is_none())
-                .accessibility_label(if direct == Some(NoiseCleanupAction::OpenOutput) {
-                    format!("Open cleaned copy for {}", row.title)
+        // U18: Reduce noise lives in the row's ⋯ menu. The row keeps a
+        // button only while it says something: a cleanup that runs (its
+        // spinner) or a cleaned copy to open.
+        let noise = row
+            .noise
+            .as_ref()
+            .filter(|noise| {
+                noise.busy || noise.direct_action == Some(NoiseCleanupAction::OpenOutput)
+            })
+            .map(|noise| {
+                let direct = noise.direct_action;
+                let glyph_ink = if direct.is_some() {
+                    ink
                 } else {
-                    format!("Clean up noise in {}", row.title)
-                })
-                .child(glyph);
-            button = if wide {
-                button.child(label)
-            } else {
-                button.size(ButtonSize::Icon)
-            };
-            if let Some(help) = noise
-                .disabled_reason
-                .map(str::to_string)
-                .or_else(|| noise.detail.clone())
-            {
-                button = button.tooltip(help);
-            }
-            let noise_id = id.clone();
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(action) = direct {
-                    this.noise_action(&noise_id, action, window, cx);
+                    hsla(with_alpha(t.foreground, 0.5))
+                };
+                let glyph = if noise.premium_locked {
+                    icon(IconName::LockKey, 16., glyph_ink).into_any_element()
+                } else if noise.busy {
+                    Spinner::new(SharedString::from(format!("noise-spin-{id}")))
+                        .size(16.)
+                        .into_any_element()
+                } else {
+                    icon(IconName::WaveformSlash, 16., glyph_ink).into_any_element()
+                };
+                let label = noise.direct_label.clone().unwrap_or_default();
+                let mut button = Button::new(SharedString::from(format!("noise-{id}")))
+                    .variant(ButtonVariant::Outline)
+                    .disabled(direct.is_none())
+                    .accessibility_label(if direct == Some(NoiseCleanupAction::OpenOutput) {
+                        format!("Open cleaned copy for {}", row.title)
+                    } else {
+                        format!("Clean up noise in {}", row.title)
+                    })
+                    .child(glyph);
+                button = if wide {
+                    button.child(label)
+                } else {
+                    button.size(ButtonSize::Icon)
+                };
+                if let Some(help) = noise
+                    .disabled_reason
+                    .map(str::to_string)
+                    .or_else(|| noise.detail.clone())
+                {
+                    // U17: the reason is read with the button, not only on hover.
+                    if direct.is_none() {
+                        button = button.accessibility_description(help.clone());
+                    }
+                    button = button.tooltip(help);
                 }
-            }))
-        });
+                let noise_id = id.clone();
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(action) = direct {
+                        this.noise_action(&noise_id, action, window, cx);
+                    }
+                }))
+            });
         let actions = div()
             .flex()
             .items_center()

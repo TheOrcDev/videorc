@@ -1077,6 +1077,10 @@ impl OutputPanel {
                 self.field_refusal = None;
                 let studio = self.studio.clone();
                 self.run_studio(async move {
+                    // `patchVideo` marks the output chosen (issue #3115).
+                    let _ = studio.stage_settings(&[
+                        videorc_app_core::studio::families::mark_output_chosen_by_user(),
+                    ]);
                     let _ = studio
                         .update_capture_config(|config| {
                             capture_config::set_path(
@@ -1233,11 +1237,8 @@ impl OutputPanel {
         };
         let studio = self.studio.clone();
         self.run_studio(async move {
-            let _ = studio
-                .update_capture_config(|config| {
-                    capture_config::set_path(config, &["video"], Some(video));
-                })
-                .await;
+            // Chosen (issue #3115): no later performance check moves it.
+            let _ = studio.choose_output_video(video).await;
         });
         self.push_model(cx);
     }
@@ -1250,11 +1251,7 @@ impl OutputPanel {
         let video = pick_recording_resolution(&snapshot.settings.capture.video, width, height);
         let studio = self.studio.clone();
         self.run_studio(async move {
-            let _ = studio
-                .update_capture_config(|config| {
-                    capture_config::set_path(config, &["video"], Some(video));
-                })
-                .await;
+            let _ = studio.choose_output_video(video).await;
         });
         self.push_model(cx);
     }

@@ -8,7 +8,9 @@ mod program;
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, SharedString, Window, div, prelude::*, px,
+};
 use videorc_app_core::guests::view::{
     self as guests, CloudRoomFacts, GUEST_NAME_MAX_CHARS, GuestsAccess, ManagedOutputProfile,
     NEW_LINK_AFTER_BAN, RoomPerson, ScreenShareAction, Tone, ban_guest_copy, close_room_asks_first,
@@ -43,6 +45,7 @@ use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 use videorc_kit::tooltip::tooltip;
 
+use crate::screens::dialogs::submit_on_enter;
 use crate::screens::studio::show_stage::PERSON_ROW_PX;
 use crate::screens::studio::talk_show_host::TalkShowRoomHost;
 
@@ -565,6 +568,20 @@ impl GuestsPanel {
         cx.notify();
     }
 
+    /// Save in Rename guest, from the button or Enter: only what the button
+    /// would take (not while a guest action is in flight, and only a new
+    /// name), so Enter never closes the dialog under a write or on nothing.
+    fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Pending::Rename { name, input, .. }) = &self.pending else {
+            return;
+        };
+        let typed: String = input.read(cx).value().to_string();
+        if self.busy || renamed_guest_name(name, &typed).is_none() {
+            return;
+        }
+        self.run_pending(window, cx);
+    }
+
     fn run_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending.take() else {
             return;
@@ -805,7 +822,10 @@ impl Render for GuestsPanel {
             .as_ref()
             .and_then(|r| r.invite_url.clone())
             .unwrap_or_default();
-        let no_link = invite_url.is_empty();
+        // U12: a closed room's link lets nobody in, so Copy waits with New
+        // link, and the reason is on screen as well as on hover.
+        let no_link = invite_url.is_empty() || !room_open;
+        let link_reason = !disabled && no_link;
         let invite_input = self.invite_input(&invite_url, window, cx);
         let mut invite = PanelSection::new("guests-invite").title(INVITE_SECTION);
         if let Some(line) = &limits_line {
@@ -842,7 +862,7 @@ impl Render for GuestsPanel {
                             })
                             .variant(ButtonVariant::Secondary)
                             .disabled(disabled || no_link)
-                            .when(!disabled && no_link, |b| {
+                            .when(link_reason, |b| {
                                 b.tooltip(guests::OPEN_THE_ROOM_FIRST)
                                     .accessibility_description(guests::OPEN_THE_ROOM_FIRST)
                             })
@@ -875,6 +895,17 @@ impl Render for GuestsPanel {
                             }),
                     ),
             )
+            .when(link_reason, |section| {
+                section.child(
+                    div()
+                        .type_scale(text::META)
+                        .text_color(hsla(t.muted_foreground))
+                        .child(videorc_kit::label::static_text_with_id(
+                            "guests-invite-reason",
+                            guests::OPEN_THE_ROOM_FIRST,
+                        )),
+                )
+            })
             .child(
                 SettingsGroup::new().row(
                     SettingsRow::new("guests-door", guests::DOOR_SWITCH_LABEL)
@@ -1089,11 +1120,20 @@ fn moderation_dialogs(
                 Dialog::new("guest-rename-dialog", &panel.rename, RENAME_TITLE)
                     .size(DialogSize::Sm)
                     .description(RENAME_DESCRIPTION)
-                    .child(
+                    // Typing renames at once (Win11 VM grind B2).
+                    .initial_focus(input.focus_handle(cx))
+                    // Enter saves, as the button does (B1).
+                    .child(submit_on_enter(
+                        {
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
+                            }
+                        },
                         Input::new("guest-rename-name", input)
                             .accessibility_label(RENAME_NAME)
                             .disabled(panel.busy),
-                    )
+                    ))
                     .footer(
                         Button::new("guest-rename-cancel")
                             .label(CANCEL)
@@ -1105,14 +1145,20 @@ fn moderation_dialogs(
                                 }
                             }),
                     )
-                    .footer(
+                    .footer(submit_on_enter(
+                        {
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
+                            }
+                        },
                         Button::new("guest-rename-save")
                             .label(SAVE)
                             .disabled(panel.busy || next.is_none())
                             .on_click(move |_, window, cx| {
-                                entity.update(cx, |this, cx| this.run_pending(window, cx))
+                                entity.update(cx, |this, cx| this.submit_rename(window, cx))
                             }),
-                    )
+                    ))
                     .into_any_element(),
             );
         }

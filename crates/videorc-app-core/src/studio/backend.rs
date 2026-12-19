@@ -15,7 +15,8 @@ use videorc_protocol::{
 
 use crate::client::methods::Method;
 use crate::client::methods::{
-    AgentIntentAck, AgentIntentAckParams, AgentIntentListen, AgentSurfacePublish, AgentsStatusGet,
+    AgentConfirmAnswer, AgentConfirmAnswerParams, AgentIntentAck, AgentIntentAckParams,
+    AgentIntentListen, AgentIntentListenParams, AgentSurfacePublish, AgentsStatusGet,
     AudioProcessingUpdate, CloudShowResume, DevicesList, HealthPing, PreviewScreenStart,
     RecordingStatusGet, RemoteIntentAck, RemoteIntentAckParams, RemoteSurfacePublish, SceneGet,
     SessionHealthEventsList, SessionLogsList, SessionStart, SessionStop, SessionsList,
@@ -99,6 +100,14 @@ pub trait StudioBackend: Send + Sync + 'static {
     /// (`agent.intent.listen`). Connection-scoped.
     fn agent_intent_listen(&self) -> impl Future<Output = Result<(), RpcError>> + Send {
         async { Err(RpcError::not_connected(AgentIntentListen::NAME)) }
+    }
+    /// Plan 266 D2: the streamer's answer on an agent's ask card.
+    fn agent_confirm_answer(
+        &self,
+        params: AgentConfirmAnswerParams,
+    ) -> impl Future<Output = Result<(), RpcError>> + Send {
+        let _ = params;
+        async { Err(RpcError::not_connected(AgentConfirmAnswer::NAME)) }
     }
     /// Plan 209 S6: the ack of a relayed `agent.intent` (`agent.intent.ack`).
     fn agent_intent_ack(
@@ -551,7 +560,13 @@ impl StudioBackend for BackendClient {
     }
 
     async fn agent_intent_listen(&self) -> Result<(), RpcError> {
-        self.call::<AgentIntentListen>(&()).await.map(|_| ())
+        self.call::<AgentIntentListen>(&AgentIntentListenParams::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn agent_confirm_answer(&self, params: AgentConfirmAnswerParams) -> Result<(), RpcError> {
+        self.call::<AgentConfirmAnswer>(&params).await.map(|_| ())
     }
 
     async fn agent_intent_ack(&self, params: AgentIntentAckParams) -> Result<(), RpcError> {

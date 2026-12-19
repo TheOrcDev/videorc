@@ -44,6 +44,10 @@ pub struct ScreenInfo {
     pub size: (f64, f64),
     /// Points to pixels.
     pub scale: f64,
+    /// How far past its standard white it can light, as a multiple of
+    /// it: EDR's potential headroom on macOS, 1.0 for a screen without
+    /// extended range (and on Linux and Windows).
+    pub headroom: f64,
 }
 
 /// What the light should light now.
@@ -117,6 +121,7 @@ pub(crate) mod tests {
             main,
             size: (1512.0, 982.0),
             scale: 2.0,
+            headroom: 1.0,
         }
     }
 

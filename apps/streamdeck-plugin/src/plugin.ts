@@ -28,6 +28,7 @@ import {
   streamManagerScreenKeyNotice,
   streamManagerScreenKeyLit,
   streamManagerScreenKeyTitle,
+  streamManagerScreensRemembered,
   systemAudioKeyLit,
   takeoverKeyIntent,
   takeoverKeyLit,
@@ -102,9 +103,39 @@ abstract class VideorcAction<TSettings extends JsonObject> extends SingletonActi
     client.on('disconnected', this.refresh)
   }
 
+  /** Settings the key should hold now that Videorc's state or describe
+   * changed (a re-plugged screen found by name), or null to keep them. */
+  protected rememberedSettings(_settings: TSettings): TSettings | null {
+    return null
+  }
+
+  /** The key's settings after `rememberedSettings`, saved when they change. */
+  private remember(
+    key: { id: string; setSettings(settings: TSettings): Promise<void> },
+    settings: TSettings
+  ): TSettings {
+    const next = this.rememberedSettings(settings)
+    if (!next) return settings
+    this.settingsById.set(key.id, next)
+    key
+      .setSettings(next)
+      .catch((error: unknown) =>
+        streamDeck.logger.warn(`Saving the key's settings failed: ${String(error)}`)
+      )
+    return next
+  }
+
+  /** A visible key's latest settings, `fallback` before it has any. */
+  protected settingsOf(id: string, fallback: TSettings): TSettings {
+    return this.settingsById.get(id) ?? fallback
+  }
+
   private refresh = (): void => {
     for (const visible of this.actions) {
-      const settings = this.settingsById.get(visible.id) ?? ({} as TSettings)
+      const settings = this.remember(
+        visible,
+        this.settingsById.get(visible.id) ?? ({} as TSettings)
+      )
       if (visible.isKey()) this.updatePressed(visible, settings)
       void visible.setTitle(this.renderTitle(client.state, client.connected, settings))
     }
@@ -133,8 +164,9 @@ abstract class VideorcAction<TSettings extends JsonObject> extends SingletonActi
 
   override onWillAppear(ev: WillAppearEvent<TSettings>): void {
     this.settingsById.set(ev.action.id, ev.payload.settings)
-    if (ev.action.isKey()) this.updatePressed(ev.action, ev.payload.settings)
-    void ev.action.setTitle(this.renderTitle(client.state, client.connected, ev.payload.settings))
+    const settings = this.remember(ev.action, ev.payload.settings)
+    if (ev.action.isKey()) this.updatePressed(ev.action, settings)
+    void ev.action.setTitle(this.renderTitle(client.state, client.connected, settings))
   }
 
   override onWillDisappear(ev: WillDisappearEvent<TSettings>): void {
@@ -144,8 +176,9 @@ abstract class VideorcAction<TSettings extends JsonObject> extends SingletonActi
   /** The property inspector picked something: the title follows at once. */
   override onDidReceiveSettings(ev: DidReceiveSettingsEvent<TSettings>): void {
     this.settingsById.set(ev.action.id, ev.payload.settings)
-    if (ev.action.isKey()) this.updatePressed(ev.action, ev.payload.settings)
-    void ev.action.setTitle(this.renderTitle(client.state, client.connected, ev.payload.settings))
+    const settings = this.remember(ev.action, ev.payload.settings)
+    if (ev.action.isKey()) this.updatePressed(ev.action, settings)
+    void ev.action.setTitle(this.renderTitle(client.state, client.connected, settings))
   }
 
   /** The property inspector asks for options when it opens. */
@@ -426,6 +459,12 @@ class StreamManagerScreen extends VideorcAction<StreamManagerScreenSettings> {
   protected intentFor(settings: StreamManagerScreenSettings): Record<string, unknown> | null {
     return streamManagerScreenKeyIntent(settings)
   }
+  // A re-plugged monitor comes back with a new display id: find it by name.
+  protected override rememberedSettings(
+    settings: StreamManagerScreenSettings
+  ): StreamManagerScreenSettings | null {
+    return streamManagerScreensRemembered(settings, client.describe?.screens)
+  }
   private readonly pressed = new Map<string, KeyDownEvent<StreamManagerScreenSettings>>()
   // An older Videorc (no screen list) or a Wayland session (no tap): the
   // title says why, so the press stays quiet instead of alerting each time.
@@ -435,7 +474,11 @@ class StreamManagerScreen extends VideorcAction<StreamManagerScreenSettings> {
   private readonly gesture = createHoldGesture({
     onTap: (id) =>
       this.release(id, async (ev) => {
-        if (this.allows('tap')) await this.send(ev.action, this.intentFor(ev.payload.settings))
+        if (this.allows('tap')) {
+          // The settings this key holds now, found again by name if needed.
+          const settings = this.settingsOf(ev.action.id, ev.payload.settings)
+          await this.send(ev.action, this.intentFor(settings))
+        }
       }),
     onHold: (id) =>
       this.release(id, async (ev) => {

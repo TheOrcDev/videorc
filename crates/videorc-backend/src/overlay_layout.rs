@@ -154,6 +154,88 @@ pub fn overlay_snap_rect(
     OverlayRect::new(round6(x.max(0.0)), round6(y.max(0.0)), round6(w), round6(h))
 }
 
+/// The canvas safe area an overlay stays inside on an orientation, as
+/// `(side, top, bottom)` margins in canvas units (the snaps' margins).
+pub(crate) fn overlay_safe_margins(orientation: OverlayOrientation) -> (f64, f64, f64) {
+    match orientation {
+        OverlayOrientation::Horizontal => (
+            LANDSCAPE_SIDE_MARGIN,
+            LANDSCAPE_EDGE_MARGIN,
+            LANDSCAPE_EDGE_MARGIN,
+        ),
+        OverlayOrientation::Vertical => (
+            PORTRAIT_SIDE_MARGIN,
+            PORTRAIT_TOP_MARGIN,
+            PORTRAIT_BOTTOM_MARGIN,
+        ),
+    }
+}
+
+/// Where a highlight card at a size may draw: its rect and how tall it may
+/// grow, in canvas units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HighlightCardBounds {
+    /// The placed rect, its width scaled by the size inside the safe area.
+    /// The card wraps to this width and the compositor blits into it.
+    pub rect: OverlayRect,
+    /// The tallest the card may be: from the rect's anchored edge (its
+    /// bottom when it hugs the bottom, else its top) to the far safe margin.
+    pub max_height: f64,
+}
+
+/// The card's room at a size (owner fix list, 2026-12-17): the placed rect's
+/// width times `scale`, kept on the edge it hugs (its gravity never changes,
+/// so the compositor still anchors it to the same corner) and inside the
+/// canvas safe area. A rect the streamer placed outside the margins keeps
+/// its own edges; the width never shrinks below the placed one. The height is
+/// left as placed; `max_height` bounds the card instead.
+pub fn highlight_card_bounds(
+    rect: OverlayRect,
+    orientation: OverlayOrientation,
+    scale: f64,
+) -> HighlightCardBounds {
+    use videorc_protocol::overlay_layout::CENTER_GRAVITY_BAND;
+    // Off the gravity band's edge, so rounding never moves the centre into it.
+    const BAND_CLEARANCE: f64 = 0.001;
+    let (side, top, bottom) = overlay_safe_margins(orientation);
+    let scale = if scale.is_finite() {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
+    let left_edge = side.min(rect.x);
+    let right = rect.x + rect.w;
+    let right_edge = (1.0 - side).max(right);
+    let wanted = rect.w * scale;
+    let (x, w) = match rect.horizontal_gravity() {
+        OverlayHorizontalGravity::Left => {
+            let gravity_room = 2.0 * (0.5 - CENTER_GRAVITY_BAND - BAND_CLEARANCE - rect.x);
+            let w = wanted.min((right_edge - rect.x).min(gravity_room).max(rect.w));
+            (rect.x, w)
+        }
+        OverlayHorizontalGravity::Right => {
+            let gravity_room = 2.0 * (right - 0.5 - CENTER_GRAVITY_BAND - BAND_CLEARANCE);
+            let w = wanted.min((right - left_edge).min(gravity_room).max(rect.w));
+            (right - w, w)
+        }
+        OverlayHorizontalGravity::Center => {
+            let center = rect.x + rect.w / 2.0;
+            let room = 2.0 * (center - left_edge).min(right_edge - center);
+            let w = wanted.min(room.max(rect.w));
+            (center - w / 2.0, w)
+        }
+    };
+    let max_height = if rect.bottom_gravity() {
+        rect.y + rect.h - top.min(rect.y)
+    } else {
+        (1.0 - bottom).max(rect.y + rect.h) - rect.y
+    };
+    HighlightCardBounds {
+        rect: OverlayRect::new(round6(x), rect.y, round6(w), rect.h),
+        max_height: max_height.max(rect.h),
+    }
+}
+
 pub(crate) fn round6(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
@@ -733,6 +815,99 @@ mod tests {
             (actual - expected).abs() < 1e-6,
             "expected {expected}, got {actual}"
         );
+    }
+
+    /// Owner fix list, 2026-12-17: Small is the placed rect as it was; a
+    /// bigger card widens it on the edge it hugs, inside the safe area, and
+    /// the compositor still anchors it to the same corner.
+    #[test]
+    fn a_bigger_highlight_card_widens_its_rect_inside_the_safe_area() {
+        const SNAPS: [OverlaySnap; 6] = [
+            OverlaySnap::TopLeft,
+            OverlaySnap::TopRight,
+            OverlaySnap::BottomLeft,
+            OverlaySnap::BottomRight,
+            OverlaySnap::BottomCenter,
+            OverlaySnap::TopCenter,
+        ];
+        for orientation in [OverlayOrientation::Horizontal, OverlayOrientation::Vertical] {
+            let (side, top, bottom) = overlay_safe_margins(orientation);
+            for snap in SNAPS {
+                let placed = overlay_snap_rect(OverlayItem::Highlight, orientation, snap);
+                let small = highlight_card_bounds(placed, orientation, 1.0);
+                assert_eq!(small.rect, placed, "{orientation:?} {snap:?}");
+                let mut last_width = placed.w;
+                for scale in [1.25, 1.5] {
+                    let bounds = highlight_card_bounds(placed, orientation, scale);
+                    let rect = bounds.rect;
+                    let at = format!("{orientation:?} {snap:?} x{scale}");
+                    assert_eq!(
+                        rect.horizontal_gravity(),
+                        placed.horizontal_gravity(),
+                        "{at}"
+                    );
+                    assert_eq!(rect.bottom_gravity(), placed.bottom_gravity(), "{at}");
+                    assert!(rect.x >= side - 1e-6, "{at}: {rect:?}");
+                    assert!(rect.x + rect.w <= 1.0 - side + 1e-6, "{at}: {rect:?}");
+                    assert!(rect.w >= last_width - 1e-6, "{at}: never narrower");
+                    assert!(rect.w <= placed.w * scale + 1e-6, "{at}");
+                    assert_eq!((rect.y, rect.h), (placed.y, placed.h), "{at}");
+                    // The card may grow from its anchored edge to the far margin.
+                    let room = if placed.bottom_gravity() {
+                        placed.y + placed.h - top
+                    } else {
+                        1.0 - bottom - placed.y
+                    };
+                    assert_close(bounds.max_height, room);
+                    last_width = rect.w;
+                }
+            }
+        }
+        // 16:9 from the bottom-left corner: 60% wide, then 75% and 90%.
+        let placed = overlay_snap_rect(
+            OverlayItem::Highlight,
+            OverlayOrientation::Horizontal,
+            OverlaySnap::BottomLeft,
+        );
+        let at = |scale| highlight_card_bounds(placed, OverlayOrientation::Horizontal, scale);
+        assert_close(at(1.25).rect.w, 0.75);
+        assert_close(at(1.5).rect.w, 0.9);
+        // The right corner keeps its right edge.
+        let right = overlay_snap_rect(
+            OverlayItem::Highlight,
+            OverlayOrientation::Horizontal,
+            OverlaySnap::BottomRight,
+        );
+        let wide = highlight_card_bounds(right, OverlayOrientation::Horizontal, 1.5).rect;
+        assert_close(wide.x + wide.w, right.x + right.w);
+    }
+
+    #[test]
+    fn a_placed_rect_outside_the_margins_keeps_its_edges() {
+        // Dragged flush to the left edge and nearly full width.
+        let placed = OverlayRect::new(0.0, 0.7, 0.4, 0.26);
+        let bounds = highlight_card_bounds(placed, OverlayOrientation::Horizontal, 1.5);
+        assert_close(bounds.rect.x, 0.0);
+        assert_eq!(
+            bounds.rect.horizontal_gravity(),
+            placed.horizontal_gravity()
+        );
+        // A wide rect grows only as far as its left anchor allows.
+        let wide = OverlayRect::new(0.0, 0.7, 0.9, 0.26);
+        let bounds = highlight_card_bounds(wide, OverlayOrientation::Horizontal, 1.5);
+        assert!(
+            bounds.rect.w > 0.9 && bounds.rect.w < 0.96,
+            "{:?}",
+            bounds.rect
+        );
+        assert_eq!(bounds.rect.horizontal_gravity(), wide.horizontal_gravity());
+        // One already at that limit never shrinks.
+        let full = OverlayRect::new(0.0, 0.7, bounds.rect.w, 0.26);
+        let again = highlight_card_bounds(full, OverlayOrientation::Horizontal, 1.5);
+        assert_close(again.rect.w, full.w);
+        // An unusable scale is Small.
+        let small = highlight_card_bounds(placed, OverlayOrientation::Horizontal, f64::NAN);
+        assert_eq!(small.rect, placed);
     }
 
     #[test]

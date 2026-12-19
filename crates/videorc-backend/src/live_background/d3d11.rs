@@ -2069,9 +2069,8 @@ mod tests {
         }
     }
 
-    /// The luma plane of an NV12 target, top-down, through a staging copy
-    /// (the first `height` rows of the mapped texture, at its pitch).
-    fn read_nv12_luma(
+    /// Tight Y and interleaved UV rows, excluding the staging pitch padding.
+    fn read_nv12(
         device: &ID3D11Device5,
         context: &ID3D11DeviceContext4,
         texture: &ID3D11Texture2D,
@@ -2090,15 +2089,16 @@ mod tests {
         let staging = staging.expect("staging NV12 texture");
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let (width, height) = (desc.Width as usize, desc.Height as usize);
-        let mut out = Vec::with_capacity(width * height);
-        // SAFETY: the copy and map run on this test's only thread; the luma
-        // rows are read within their pitch before the unmap.
+        let rows = height + height / 2;
+        let mut out = Vec::with_capacity(width * rows);
+        // SAFETY: NV12 has height luma rows followed by height/2 chroma
+        // rows at the same pitch. Both are read before unmapping.
         unsafe {
             context.CopyResource(&staging, texture);
             context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .expect("map staging NV12 texture");
-            for row in 0..height {
+            for row in 0..rows {
                 let start = mapped
                     .pData
                     .cast::<u8>()
@@ -2153,13 +2153,13 @@ mod tests {
             }
         };
         let (canvas, stream) = ((640_u32, 360_u32), (320_u32, 180_u32));
-        let nv12_target = |size: (u32, u32)| -> Option<ID3D11Texture2D> {
+        let target = |size: (u32, u32), format| -> Option<ID3D11Texture2D> {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: size.0,
                 Height: size.1,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -2173,12 +2173,18 @@ mod tests {
             unsafe { raw_device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
             texture
         };
-        let (Some(primary_target), Some(stream_target)) =
-            (nv12_target(canvas), nv12_target(stream))
-        else {
+        let (Some(primary_target), Some(stream_target)) = (
+            target(canvas, DXGI_FORMAT_NV12),
+            target(stream, DXGI_FORMAT_NV12),
+        ) else {
             eprintln!("skipping: this adapter makes no NV12 render target");
             return;
         };
+        let preview = target(
+            canvas,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        )
+        .expect("BGRA preview");
         let dimensions = |(width, height): (u32, u32)| {
             WindowsD3d11OutputDimensions::new(width, height).expect("even dimensions")
         };
@@ -2280,6 +2286,25 @@ mod tests {
                     texture: &stream_target,
                 },
             ];
+            // Fail the optional Preview view before drawing the reference.
+            // On tick two the cached surfaces still contain the previous
+            // picture, so returning success without redrawing cannot pass.
+            let read = |target| read_nv12(&raw_device, &raw_context, target);
+            compositor.fail_next_preview_srv = true;
+            compositor
+                .compose(
+                    &device,
+                    &plan,
+                    &sources,
+                    WindowsD3d11GpuTargets {
+                        preview_bgra: Some(&preview),
+                        encoded_nv12: &targets,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("Preview SRV fallback: {}", error.detail));
+            assert!(!compositor.fail_next_preview_srv, "no sharing attempted");
+            let fallback_primary = read(&primary_target);
+            let fallback_stream = read(&stream_target);
             compositor
                 .compose(
                     &device,
@@ -2291,7 +2316,38 @@ mod tests {
                     },
                 )
                 .unwrap_or_else(|error| panic!("compose: {}", error.detail));
-            stream_luma.push(read_nv12_luma(&raw_device, &raw_context, &stream_target));
+            let primary = read(&primary_target);
+            let stream_frame = read(&stream_target);
+            assert!(
+                fallback_primary == primary,
+                "stale primary after SRV failure"
+            );
+            assert!(
+                fallback_stream == stream_frame,
+                "stale stream after SRV failure"
+            );
+            // Repeat the same tick with Preview. The matching primary can
+            // reuse it, while the smaller stream needs its own scene pass.
+            compositor
+                .compose(
+                    &device,
+                    &plan,
+                    &sources,
+                    WindowsD3d11GpuTargets {
+                        preview_bgra: Some(&preview),
+                        encoded_nv12: &targets,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("compose with preview: {}", error.detail));
+            assert!(
+                read(&primary_target) == primary,
+                "primary NV12 changed with Preview"
+            );
+            assert!(
+                read(&stream_target) == stream_frame,
+                "stream NV12 changed with Preview"
+            );
+            stream_luma.push(stream_frame);
         }
         assert_eq!(
             board.snapshot().0.map(|status| status.rendering),

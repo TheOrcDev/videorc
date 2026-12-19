@@ -847,7 +847,15 @@ impl CommandPalette {
                     "facetime",
                     "other apps",
                 ])
-                .context("Output"),
+                // U17: a row that can't run says why where it says where.
+                .context(
+                    videorc_app_core::studio::virtual_camera::palette_disabled_reason(
+                        &camera,
+                        connected,
+                        crate::app::hotkeys::node_platform(),
+                    )
+                    .unwrap_or("Output"),
+                ),
             );
         }
         rows.push(
@@ -1036,9 +1044,9 @@ impl CommandPalette {
                 "Windows",
                 open_or_close(self.windows.preview, "Preview"),
                 Command::Preview,
-                // A Preview window exists on macOS and Linux (none on Windows
-                // yet).
-                cfg!(any(target_os = "macos", target_os = "linux")),
+                // Every platform has a Preview window: macOS's layer, Linux's
+                // child and Windows' GPUI image (`preview/windows.rs`, gap L1).
+                true,
             )
             .keywords(&["monitor", "stage", "window"])
             .shortcut(shortcut_accelerator("preview-window")),
@@ -2014,6 +2022,22 @@ mod tests {
             assert_check_row(nodes, label, "MenuItemRadio", label == theme);
         }
         assert_check_row(nodes, "Chat in Studio", "MenuItemCheckBox", chat);
+    }
+
+    /// Gap L1: the Preview row opens the Preview window on every platform
+    /// (Windows has one since plan 260 S2.3b), never a dead row.
+    #[gpui::test]
+    fn the_preview_row_is_enabled_on_every_platform(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        let row = window.update(|_, cx| {
+            palette
+                .read(cx)
+                .catalogue()
+                .into_iter()
+                .find(|row| row.id == "preview")
+                .map(|row| (row.enabled, row.command == Command::Preview))
+        });
+        assert_eq!(row, Some((true, true)));
     }
 
     /// W194: the check glyph on the theme in use and on Chat in Studio is

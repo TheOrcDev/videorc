@@ -122,6 +122,18 @@ pub struct ToolStatus {
     pub message: Option<String>,
 }
 
+/// The backend's `message` for a tool probe that ran out of time. Not a
+/// final "missing": on a cold first launch Windows Defender scans the new
+/// `ffmpeg.exe`, and the same probe answers once the scan is done (B11).
+pub const TOOL_STATUS_TIMED_OUT_MESSAGE: &str = "Timed out while checking FFmpeg.";
+
+impl ToolStatus {
+    /// The probe ran out of time: the tool may well be there, so ask again.
+    pub fn timed_out(&self) -> bool {
+        !self.available && self.message.as_deref() == Some(TOOL_STATUS_TIMED_OUT_MESSAGE)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum FeatureId {
@@ -2825,6 +2837,13 @@ pub struct WindowsD3d11MediaDiagnostics {
     pub texture_import_frames: u64,
     #[serde(default)]
     pub camera_upload_frames: u64,
+    /// Render ticks that drew the captured screen frame already on air
+    /// because capture had nothing new. Blank ticks, resume bootstraps and
+    /// ticks while the capture source has failed or is retiring are not
+    /// counted. The quality gate reads it to tell a still screen from a
+    /// freeze (Win11 grind B7).
+    #[serde(default)]
+    pub repeated_capture_frames: u64,
     #[serde(default)]
     pub cursor_shape_uploads: u64,
     #[serde(default)]
@@ -2978,6 +2997,32 @@ pub struct WindowsD3d11MediaStageTimingDiagnostics {
     pub encoder_dropped_inputs: u64,
     #[serde(default)]
     pub preview_present: WindowsD3d11StageTimingDiagnostics,
+    /// The CPU preview ring's read-back step for one offered Preview frame,
+    /// within `preview_present` (#3113): the maps below and their
+    /// bookkeeping.
+    #[serde(default)]
+    pub preview_readback: WindowsD3d11StageTimingDiagnostics,
+    /// The read-back's GPU half pass and its copy to staging, recorded within
+    /// `compose` ahead of the fence signal, which hands them to the GPU with
+    /// the frame (the copy has no flush of its own).
+    #[serde(default)]
+    pub preview_readback_submit: WindowsD3d11StageTimingDiagnostics,
+    /// The read-back's non-blocking maps of earlier copies and the row copy
+    /// out of the one the GPU finished.
+    #[serde(default)]
+    pub preview_readback_map: WindowsD3d11StageTimingDiagnostics,
+    /// Read-back maps that finished. Counted before the frame is offered to
+    /// the CPU preview ring, which counts the frames it writes itself.
+    #[serde(default)]
+    pub preview_readback_frames: u64,
+    /// Read-back maps that found the copy still being drawn (it stays
+    /// pending for a later step).
+    #[serde(default)]
+    pub preview_readback_still_drawing: u64,
+    /// Frames due a read-back copy that got none because every staging
+    /// texture held a copy not yet read.
+    #[serde(default)]
+    pub preview_readback_staging_full: u64,
     /// Loop iterations that opened or closed a capture, encoder or preview,
     /// kept out of `loop_busy` and `slowest_loop`.
     #[serde(default)]
@@ -4504,6 +4549,23 @@ pub struct PreviewSurfaceCreateParams {
     pub target_fps: u32,
     #[serde(default)]
     pub source: PreviewSurfaceSource,
+    /// #3114: what the client draws the Preview on itself. Absent: the
+    /// Electron app's proof surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_surface: Option<PreviewClientSurface>,
+}
+
+/// #3114: the surface a client draws the Preview on itself whenever no
+/// backend presenter shows it. The GPUI app sends its CPU route
+/// (`cpu-shared-memory` on `gpui-image`, or on its Linux subsurface); the
+/// Electron app sends none and stays `electron-proof-surface` on
+/// `electron-browser-window`. The backend accepts only a client-drawn
+/// identity here: a native surface is claimed by its first presented frame.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewClientSurface {
+    pub transport: PreviewTransport,
+    pub backing: PreviewSurfaceBacking,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

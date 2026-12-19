@@ -7,6 +7,9 @@
 //! `cargo run` chain the spawned child is only the wrapper, so this is the
 //! only way to learn the real backend's PID before READY), then
 //! `READY {host, port, token, adminToken, pid, ...}` once the listener is up.
+//! In between, as each startup step ends, `BOOT {step, ms}` (B10): the wait
+//! for READY runs while these keep coming, up to a hard ceiling, so a slow
+//! first launch is not killed while it is still starting ([`ReadyDeadline`]).
 //!
 //! Stopping mirrors `stopBackend`: `POST /process/shutdown/prepare` with the
 //! admin credential (the backend latches shutdown and finalizes any capture),
@@ -23,7 +26,7 @@
 //! Moved here from `videorc-dev-client` in plan 220 S2.1a; the supervisor
 //! ([`crate::supervisor`]) drives one of these per backend generation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -45,7 +48,21 @@ use crate::ledger::{
 
 const OWNERSHIP_PREFIX: &str = "OWNERSHIP ";
 const READY_PREFIX: &str = "READY ";
+/// B10: a startup step the backend finished (its `boot_clock.rs`):
+/// `BOOT {"step":"database","ms":19900}`.
+const BOOT_PREFIX: &str = "BOOT ";
 const OWNERSHIP_TOKEN_ENV: &str = "VIDEORC_BACKEND_OWNERSHIP_TOKEN";
+/// Asks the backend for its [`BOOT_PREFIX`] lines (its `BOOT_PROGRESS_ENV`).
+const BOOT_PROGRESS_ENV: &str = "VIDEORC_BACKEND_BOOT_PROGRESS";
+/// B10: how long a starting backend may go with no sign of progress (its
+/// `OWNERSHIP` line, a `BOOT` step) before it counts as hung. Today's whole
+/// READY limit: no step gets less time than the whole start used to.
+pub const READY_STALL_LIMIT: Duration = Duration::from_secs(90);
+/// B10: the most a start may take however steadily it progresses, so a
+/// backend that keeps reporting steps but never says READY still restarts.
+pub const READY_CEILING: Duration = Duration::from_secs(300);
+/// Past this, each further step of a slow start is logged as it arrives.
+pub const SLOW_START_LOG_AFTER: Duration = Duration::from_secs(30);
 /// Who hosts the talk show's room (the backend's `room_host::CLIENT_ROOM_ENV`).
 pub const ROOM_HOST_ENV: &str = "VIDEORC_ROOM_HOST";
 /// This app holds no room itself: the backend does.
@@ -323,7 +340,13 @@ pub struct BackendLaunch {
     /// `VIDEORC_APP_VERSION`: the desktop app's version, which keys the
     /// performance check. `None` leaves it unset.
     pub app_version: Option<String>,
+    /// B10: the stall limit. A start that sends no sign of progress
+    /// (`OWNERSHIP`, a `BOOT` step) for this long is ended; each sign
+    /// restarts it, up to [`Self::ready_ceiling`] after the spawn.
     pub ready_timeout: Duration,
+    /// B10: the hard limit on the whole start, however steadily it
+    /// progresses. Never shorter than `ready_timeout`.
+    pub ready_ceiling: Duration,
     /// Echo the backend's stderr lines to this process's stderr.
     pub echo_stderr: bool,
     /// Every stderr line also goes here (the app log).
@@ -342,6 +365,7 @@ impl std::fmt::Debug for BackendLaunch {
             .field("path_prepend", &self.path_prepend)
             .field("app_version", &self.app_version)
             .field("ready_timeout", &self.ready_timeout)
+            .field("ready_ceiling", &self.ready_ceiling)
             .field("echo_stderr", &self.echo_stderr)
             .field("stderr_sink", &self.stderr_sink.is_some())
             .finish()
@@ -372,7 +396,8 @@ impl BackendLaunch {
             extra_env: Vec::new(),
             path_prepend: Vec::new(),
             app_version: None,
-            ready_timeout: Duration::from_secs(90),
+            ready_timeout: READY_STALL_LIMIT,
+            ready_ceiling: READY_CEILING,
             echo_stderr: false,
             stderr_sink: None,
         }
@@ -467,6 +492,117 @@ pub struct SpawnOptions {
     /// abandoned at once (SIGTERM, [`PRE_BOOTSTRAP_KILL_GRACE`], SIGKILL)
     /// instead of running out its ready timeout.
     pub cancel: Option<watch::Receiver<bool>>,
+    /// B10: each startup step the backend reports before READY, as it
+    /// arrives (the supervisor logs the ones of a slow start).
+    pub on_step: Option<StartupStepSink>,
+}
+
+/// B10: one startup step the backend finished before READY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupStep {
+    pub name: String,
+    /// How long the step itself took, as the backend measured it.
+    pub took: Duration,
+    /// When it arrived, counted from the spawn.
+    pub since_spawn: Duration,
+}
+
+pub type StartupStepSink = Arc<dyn Fn(&StartupStep) + Send + Sync>;
+
+/// B10: why a start that never said READY was given up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyExpiry {
+    /// No sign of progress for the stall limit: hung.
+    Stalled,
+    /// Still progressing, but the whole start ran past the ceiling.
+    Ceiling,
+}
+
+/// B10: when a starting backend is given up on. Pure: every time is counted
+/// from the spawn. A sign of progress moves the stall deadline; nothing
+/// moves the ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyDeadline {
+    stall: Duration,
+    ceiling: Duration,
+    last_progress: Duration,
+    /// Any sign of progress came: only then may the ceiling's words say the
+    /// start was still making progress.
+    progressed: bool,
+}
+
+impl ReadyDeadline {
+    pub fn new(stall: Duration, ceiling: Duration) -> Self {
+        Self {
+            stall,
+            ceiling: ceiling.max(stall),
+            last_progress: Duration::ZERO,
+            progressed: false,
+        }
+    }
+
+    /// The backend showed progress `since_spawn` after the spawn.
+    pub fn progress(&mut self, since_spawn: Duration) {
+        self.last_progress = self.last_progress.max(since_spawn);
+        self.progressed = true;
+    }
+
+    /// When (after the spawn) the start is given up on, and why.
+    pub fn ends_at(&self) -> (Duration, ReadyExpiry) {
+        let stalled = self.last_progress.saturating_add(self.stall);
+        if stalled < self.ceiling {
+            (stalled, ReadyExpiry::Stalled)
+        } else {
+            (self.ceiling, ReadyExpiry::Ceiling)
+        }
+    }
+
+    /// Whether the start is over at `since_spawn`, and why.
+    pub fn expired(&self, since_spawn: Duration) -> Option<ReadyExpiry> {
+        let (at, why) = self.ends_at();
+        (since_spawn >= at).then_some(why)
+    }
+
+    /// The log's words for a start given up at `since_spawn`.
+    pub fn describe(
+        &self,
+        why: ReadyExpiry,
+        last_step: Option<&str>,
+        since_spawn: Duration,
+    ) -> String {
+        let step = match last_step {
+            Some(step) => format!("last step: {step}"),
+            None => "no step reported".to_string(),
+        };
+        match why {
+            ReadyExpiry::Stalled => format!(
+                "the backend did not print READY: no startup progress for {} s ({step}, {:.1} s after spawn)",
+                self.stall.as_secs(),
+                since_spawn.as_secs_f64()
+            ),
+            ReadyExpiry::Ceiling if self.progressed => format!(
+                "the backend did not print READY within the {} s startup ceiling, though it was still making progress ({step})",
+                self.ceiling.as_secs()
+            ),
+            ReadyExpiry::Ceiling => format!(
+                "the backend did not print READY within the {} s startup ceiling and showed no startup progress ({step})",
+                self.ceiling.as_secs()
+            ),
+        }
+    }
+}
+
+/// A `BOOT` line's step: its name and how long it took. A malformed line is
+/// no sign of progress.
+fn parse_boot_step(json: &str) -> Option<(String, Duration)> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let name = value
+        .get("step")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 64)?;
+    let ms = value.get("ms").and_then(Value::as_u64)?;
+    Some((name.to_string(), Duration::from_millis(ms)))
 }
 
 /// A startup that never reached READY, and what it left behind. Every PID
@@ -621,25 +757,36 @@ impl Startup {
     }
 
     /// Reads `OWNERSHIP` and `READY`, recording the real backend the moment
-    /// it names itself.
+    /// it names itself. B10: the wait for READY runs while the backend
+    /// shows progress (`OWNERSHIP`, then a `BOOT` line per step), within
+    /// [`BackendLaunch::ready_ceiling`]; see [`ReadyDeadline`].
+    #[allow(clippy::too_many_arguments)]
     async fn handshake(
         &mut self,
         lines: &mut Lines<BufReader<ChildStdout>>,
         launch: &BackendLaunch,
+        spawned_at: Instant,
         ownership_token: &str,
         recorder: Option<&OwnershipRecorder>,
+        on_step: Option<&StartupStepSink>,
         stderr_tail: &Arc<Mutex<VecDeque<String>>>,
     ) -> Result<BackendBootstrap> {
-        let deadline = Instant::now() + launch.ready_timeout;
+        let mut deadline = ReadyDeadline::new(launch.ready_timeout, launch.ready_ceiling);
+        let mut last_step: Option<String> = None;
+        // B10 review: only a step not seen before is progress, as only the
+        // first OWNERSHIP line is; a start stuck printing one step again
+        // and again is hung at the stall limit, not alive until the ceiling.
+        let mut steps_seen: HashSet<String> = HashSet::new();
         let bootstrap = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let since_spawn = spawned_at.elapsed();
+            if let Some(why) = deadline.expired(since_spawn) {
                 bail!(
-                    "the backend did not print READY within {:?}; stderr tail:\n{}",
-                    launch.ready_timeout,
+                    "{}; stderr tail:\n{}",
+                    deadline.describe(why, last_step.as_deref(), since_spawn),
                     tail_text(stderr_tail)
                 );
             }
+            let remaining = deadline.ends_at().0.saturating_sub(since_spawn);
             let line = match tokio::time::timeout(remaining, lines.next_line()).await {
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => {
@@ -691,6 +838,26 @@ impl Startup {
                 self.ownership = Some(parsed);
                 if parsed.pid != wrapper_pid {
                     self.own_backend(parsed.pid, recorder)?;
+                }
+                // The process is running: the cargo chain's build, or an
+                // antivirus holding the spawn, is behind it.
+                deadline.progress(spawned_at.elapsed());
+                continue;
+            }
+            if let Some(json) = trimmed.strip_prefix(BOOT_PREFIX) {
+                if let Some((name, took)) = parse_boot_step(json)
+                    && steps_seen.insert(name.clone())
+                {
+                    let since_spawn = spawned_at.elapsed();
+                    deadline.progress(since_spawn);
+                    if let Some(on_step) = on_step {
+                        on_step(&StartupStep {
+                            name: name.clone(),
+                            took,
+                            since_spawn,
+                        });
+                    }
+                    last_step = Some(name);
                 }
                 continue;
             }
@@ -927,6 +1094,9 @@ fn backend_command(launch: &BackendLaunch, ownership_token: &str) -> Result<Comm
         // in dev and smokes) when System audio came on mid-take.
         .env("VIDEORC_SYSTEM_AUDIO_EXCLUDE_HOST_APP", "0")
         .env(OWNERSHIP_TOKEN_ENV, ownership_token)
+        // B10: a `BOOT` line per startup step, so a slow but progressing
+        // start is waited for (`Startup::handshake`).
+        .env(BOOT_PROGRESS_ENV, "1")
         // S4.M1: a backend that outlives this app with a session running is
         // found here by the next app of this profile.
         .env(
@@ -1024,8 +1194,10 @@ impl BackendProcess {
             result = startup.handshake(
                 &mut stdout_lines,
                 &launch,
+                started_at,
                 &ownership_token,
                 options.recorder.as_ref(),
+                options.on_step.as_ref(),
                 &stderr_tail,
             ) => Some(result),
         };
@@ -1615,6 +1787,78 @@ mod tests {
         assert!(BackendOwnership::parse(&json!({"token": token, "pid": 1}), token).is_err());
         let no_parent = BackendOwnership::parse(&json!({"token": token, "pid": 5}), token).unwrap();
         assert_eq!(no_parent.parent_pid, None);
+    }
+
+    #[test]
+    fn a_progressing_start_is_waited_for_and_a_stalled_one_is_not() {
+        let secs = Duration::from_secs;
+        let mut deadline = ReadyDeadline::new(secs(90), secs(300));
+        // Nothing yet: hung at the stall limit, as the old 90 s limit.
+        assert_eq!(deadline.ends_at(), (secs(90), ReadyExpiry::Stalled));
+        assert_eq!(deadline.expired(secs(89)), None);
+        assert_eq!(deadline.expired(secs(90)), Some(ReadyExpiry::Stalled));
+        // The Win11 VM's generation 1: steps keep coming past 90 s, READY at
+        // about 140 s. Every step moves the stall deadline.
+        for step in [7, 27, 60, 85, 110, 130] {
+            deadline.progress(secs(step));
+            assert_eq!(deadline.expired(secs(step)), None);
+        }
+        assert_eq!(deadline.expired(secs(140)), None);
+        assert_eq!(deadline.ends_at(), (secs(220), ReadyExpiry::Stalled));
+        // A step from the past never pulls the deadline in.
+        deadline.progress(secs(10));
+        assert_eq!(deadline.ends_at().0, secs(220));
+        // Then it stops progressing: hung 90 s after its last step.
+        assert_eq!(deadline.expired(secs(219)), None);
+        assert_eq!(deadline.expired(secs(220)), Some(ReadyExpiry::Stalled));
+    }
+
+    #[test]
+    fn the_ceiling_holds_however_steadily_a_start_progresses() {
+        let secs = Duration::from_secs;
+        let mut deadline = ReadyDeadline::new(secs(90), secs(300));
+        for step in (10..=290).step_by(10) {
+            deadline.progress(secs(step));
+        }
+        assert_eq!(deadline.ends_at(), (secs(300), ReadyExpiry::Ceiling));
+        assert_eq!(deadline.expired(secs(299)), None);
+        assert_eq!(deadline.expired(secs(300)), Some(ReadyExpiry::Ceiling));
+        assert!(
+            deadline
+                .describe(ReadyExpiry::Ceiling, Some("database"), secs(300))
+                .contains("300 s startup ceiling, though it was still making progress (last step: database)")
+        );
+        // A ceiling shorter than the stall limit is the stall limit.
+        let short = ReadyDeadline::new(secs(20), secs(5));
+        assert_eq!(short.ends_at(), (secs(20), ReadyExpiry::Ceiling));
+        // B10 review: with no progress seen, the ceiling never claims any.
+        let words = short.describe(ReadyExpiry::Ceiling, None, secs(20));
+        assert!(
+            words
+                .contains("20 s startup ceiling and showed no startup progress (no step reported)"),
+            "{words}"
+        );
+        assert!(!words.contains("still making progress"), "{words}");
+        assert!(
+            ReadyDeadline::new(secs(90), secs(300))
+                .describe(ReadyExpiry::Stalled, None, secs(90))
+                .contains("no startup progress for 90 s (no step reported, 90.0 s after spawn)")
+        );
+    }
+
+    #[test]
+    fn a_boot_line_is_a_step_only_when_well_formed() {
+        assert_eq!(
+            parse_boot_step(r#"{"step":"database","ms":19900}"#),
+            Some(("database".to_string(), Duration::from_millis(19_900)))
+        );
+        assert_eq!(parse_boot_step("{not json}"), None);
+        assert_eq!(parse_boot_step(r#"{"step":"","ms":1}"#), None);
+        assert_eq!(parse_boot_step(r#"{"step":"database"}"#), None);
+        assert_eq!(
+            parse_boot_step(&format!(r#"{{"step":"{}","ms":1}}"#, "x".repeat(65))),
+            None
+        );
     }
 
     #[test]

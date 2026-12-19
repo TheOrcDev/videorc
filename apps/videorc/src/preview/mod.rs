@@ -31,6 +31,10 @@ mod scene;
 mod scene_follower;
 #[cfg(not(target_os = "macos"))]
 mod windows;
+// The Library's player paints its recording the way the Windows Preview
+// paints the program (gap B5).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) use windows::{PreviewImage, WakeGate, render_image};
 
 #[cfg(target_os = "macos")]
 use gpui::AppContext;
@@ -207,7 +211,6 @@ pub struct Preview {
     frame: Option<frame::PreviewFrame>,
     /// The output's size (`captureConfig.video`): the floating window keeps
     /// its aspect, so a vertical preset makes it portrait.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     output: (u32, u32),
     /// Close Preview, or its window closed by hand (P131): no window and no
     /// docked video; the Studio says so and offers both places to open it.
@@ -1268,6 +1271,17 @@ impl Preview {
         self.apply_windows_visibility();
     }
 
+    /// Audit U20: the Studio's empty state stands over the docked slot. GPUI
+    /// draws it over the slot's video on macOS and the CPU routes; Linux's
+    /// child sits above the window's drawing, so its picture is covered
+    /// while the empty state shows.
+    pub fn set_empty_cover(&mut self, on: bool) {
+        #[cfg(target_os = "linux")]
+        self.set_linux_empty_cover(on);
+        #[cfg(not(target_os = "linux"))]
+        let _ = on;
+    }
+
     /// The docked slot, for the Studio page and Scene canvas: the video where
     /// the layer shows, and the words while no frame does. `corner_ground` is
     /// the opaque colour around the slot's rounded corners so macOS's square
@@ -1907,7 +1921,6 @@ fn check_holds_preview(snapshot: &videorc_app_core::StudioSnapshot) -> bool {
 }
 
 /// The output's size (`captureConfig.video`'s width and height).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn output_size(snapshot: &videorc_app_core::StudioSnapshot) -> (u32, u32) {
     let video = videorc_app_core::livestream::plan::recording_video(&snapshot.settings.capture_doc);
     (video.width, video.height)

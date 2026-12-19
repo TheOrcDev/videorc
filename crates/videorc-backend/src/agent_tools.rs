@@ -20,8 +20,9 @@ use serde_json::Value;
 /// The catalog as shipped, byte for byte.
 pub const CATALOG_JSON: &str = include_str!("../../../protocol-fixtures/agent-tools.json");
 
-/// D10: about forty tools, never two hundred eighty.
-pub const MAX_TOOLS: usize = 45;
+/// Plan 266 Q4: about 86 tools, listed per agent's tool sets (D3), never
+/// two hundred eighty (plan 209 D10).
+pub const MAX_TOOLS: usize = 90;
 pub const MAX_TOOL_NAME_CHARS: usize = 40;
 /// Every description says when to use the tool and what the streamer sees,
 /// in one to three sentences.
@@ -59,6 +60,108 @@ pub struct AgentTool {
     /// The notice sentence, with `{agent}` and `{field}` placeholders filled
     /// from the call's arguments, then its structured result (`fill_notice`).
     pub notice: Option<String>,
+    /// Plan 266 D3: the tool set it belongs to. `tools/list` lists only the
+    /// calling agent's sets; a call outside them is refused (`not-allowed`).
+    pub set: AgentToolSet,
+    /// Plan 266 D5: the Studio apps that can run it. While an Electron
+    /// Studio is attached a GPUI-only tool is hidden and refused
+    /// (`not-in-this-app`).
+    pub apps: Vec<AgentApp>,
+    /// Plan 266 R7: argument paths (`microphone.noiseReduction`) an Electron
+    /// Studio can't run. Stripped from Electron's `tools/list` and refused
+    /// there with `not-in-this-app`, never ignored.
+    pub gpui_only: Vec<String>,
+    /// Plan 266 R5: the plan that added the tool (209 or 266). Agents saved
+    /// before plan 266 keep exactly the `since: 209` tools.
+    pub since: u32,
+    /// Plan 266 D2: whether the streamer is asked first, in the Studio.
+    pub confirm: AgentToolConfirm,
+    /// Plan 266 D2: ask only when one of these arguments holds one of the
+    /// listed values (`true` matches any value given). `None`: every call
+    /// that `confirm` covers asks.
+    pub ask_when: Option<serde_json::Map<String, Value>>,
+    /// Plan 266 R3: these argument values ask too, but only for agents with
+    /// the switch on (a chat command's reply is public; its delete always
+    /// asks through `confirm` and `askWhen`).
+    pub switch_when: Option<serde_json::Map<String, Value>>,
+    /// The ask card's sentence ("{agent} wants to delete a scene."), filled
+    /// like the notice. Present exactly when `confirm` is not `never`.
+    pub ask: Option<String>,
+}
+
+/// Plan 266 D3: the tool sets a streamer turns on per agent.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentToolSet {
+    Look,
+    RunTheShow,
+    Arrange,
+    ChatAndSidekick,
+    GoLive,
+    Library,
+    Setup,
+    CloudRoom,
+}
+
+impl AgentToolSet {
+    pub const ALL: [AgentToolSet; 8] = [
+        AgentToolSet::Look,
+        AgentToolSet::RunTheShow,
+        AgentToolSet::Arrange,
+        AgentToolSet::ChatAndSidekick,
+        AgentToolSet::GoLive,
+        AgentToolSet::Library,
+        AgentToolSet::Setup,
+        AgentToolSet::CloudRoom,
+    ];
+
+    /// The sets that hold the 44 tools agents had before plan 266: agents
+    /// connected before it (and clients that don't name sets) keep every
+    /// tool they could call.
+    pub const LEGACY: [AgentToolSet; 7] = [
+        AgentToolSet::Look,
+        AgentToolSet::RunTheShow,
+        AgentToolSet::Arrange,
+        AgentToolSet::ChatAndSidekick,
+        AgentToolSet::GoLive,
+        AgentToolSet::Library,
+        AgentToolSet::Setup,
+    ];
+
+    /// The set's name in Settings and in refusal sentences.
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentToolSet::Look => "Look",
+            AgentToolSet::RunTheShow => "Run the show",
+            AgentToolSet::Arrange => "Arrange",
+            AgentToolSet::ChatAndSidekick => "Chat and Sidekick",
+            AgentToolSet::GoLive => "Go live",
+            AgentToolSet::Library => "Library",
+            AgentToolSet::Setup => "Setup",
+            AgentToolSet::CloudRoom => "Cloud room",
+        }
+    }
+}
+
+/// Plan 266 D5: which Studio app runs a tool.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentApp {
+    Gpui,
+    Electron,
+}
+
+/// Plan 266 D2: when the streamer is asked first.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentToolConfirm {
+    /// Runs when called (plan 209 D2).
+    Never,
+    /// Always asks (narrowed by `askWhen`).
+    Ask,
+    /// Asks only for agents with "Ask before public or hard-to-undo
+    /// actions" on (Q1), narrowed by `askWhen`; `stop` asks only while live.
+    Switch,
 }
 
 /// MCP tool annotations. All hints, honest ones (D2).
@@ -153,8 +256,219 @@ pub fn parse_catalog(json: &str) -> Result<AgentToolCatalog, String> {
                 tool.name
             ));
         }
+        check_plan_266_fields(tool)?;
     }
     Ok(catalog)
+}
+
+/// The object schema under a list schema's `items`, or the schema itself.
+fn through_items(schema: &Value) -> &Value {
+    schema.get("items").unwrap_or(schema)
+}
+
+/// `a.b` names `properties.a.properties.b` in an object schema; a list on
+/// the way is stepped through (`destinations.quality`: each item's).
+fn schema_has_path(schema: &Value, path: &str) -> bool {
+    // `a.b=value`: one value of an enum argument is GPUI only (R7).
+    if let Some((path, value)) = path.split_once('=') {
+        return schema_at(schema, path).is_some_and(|at| {
+            at.get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(value)))
+        });
+    }
+    schema_at(schema, path).is_some()
+}
+
+fn schema_at<'a>(schema: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut at = schema;
+    for part in path.split('.') {
+        at = through_items(at).get("properties")?.get(part)?;
+    }
+    Some(at)
+}
+
+/// Remove `a.b` from an object schema (and from its `required`), stepping
+/// through lists.
+fn strip_schema_path(schema: &mut Value, path: &str) {
+    if let Some((path, value)) = path.split_once('=') {
+        strip_enum_value(schema, path, value);
+        return;
+    }
+    let mut parts: Vec<&str> = path.split('.').collect();
+    let Some(last) = parts.pop() else {
+        return;
+    };
+    let mut at = schema;
+    for part in parts {
+        if at.get("items").is_some() {
+            at = &mut at["items"];
+        }
+        match at
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut(part))
+        {
+            Some(next) => at = next,
+            None => return,
+        }
+    }
+    if at.get("items").is_some() {
+        at = &mut at["items"];
+    }
+    if let Some(properties) = at.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove(last);
+    }
+    if let Some(required) = at.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|name| name.as_str() != Some(last));
+    }
+}
+
+/// Whether `a.b` is present (and not null) in a call's arguments; through
+/// a list, in any of its items.
+/// Remove one value from the enum at `a.b`, stepping through lists.
+fn strip_enum_value(schema: &mut Value, path: &str, value: &str) {
+    let mut at = schema;
+    for part in path.split('.') {
+        if at.get("items").is_some() {
+            at = &mut at["items"];
+        }
+        match at
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut(part))
+        {
+            Some(next) => at = next,
+            None => return,
+        }
+    }
+    if let Some(values) = at.get_mut("enum").and_then(Value::as_array_mut) {
+        values.retain(|v| v.as_str() != Some(value));
+    }
+}
+
+fn arguments_have_path(arguments: &Value, path: &str) -> bool {
+    if let Some((path, value)) = path.split_once('=') {
+        return arguments_have_value(arguments, path, value);
+    }
+    if let Some(items) = arguments.as_array() {
+        return items.iter().any(|item| arguments_have_path(item, path));
+    }
+    match path.split_once('.') {
+        None => arguments.get(path).is_some_and(|value| !value.is_null()),
+        Some((first, rest)) => arguments
+            .get(first)
+            .is_some_and(|next| arguments_have_path(next, rest)),
+    }
+}
+
+fn arguments_have_value(arguments: &Value, path: &str, value: &str) -> bool {
+    if let Some(items) = arguments.as_array() {
+        return items
+            .iter()
+            .any(|item| arguments_have_value(item, path, value));
+    }
+    match path.split_once('.') {
+        None => arguments.get(path).and_then(Value::as_str) == Some(value),
+        Some((first, rest)) => arguments
+            .get(first)
+            .is_some_and(|next| arguments_have_value(next, rest, value)),
+    }
+}
+
+/// Plan 266: `apps`, `confirm`, `askWhen` and `ask` agree with each other
+/// and with the input schema.
+fn check_plan_266_fields(tool: &AgentTool) -> Result<(), String> {
+    let name = &tool.name;
+    if tool.apps.is_empty() {
+        return Err(format!("Tool `{name}` must name at least one app."));
+    }
+    if tool.apps.len() == 2 && tool.apps[0] == tool.apps[1] {
+        return Err(format!("Tool `{name}` names an app twice."));
+    }
+    if tool.since != 209 && tool.since != 266 {
+        return Err(format!("Tool `{name}`: since is 209 or 266."));
+    }
+    if tool.since == 209 && !tool.apps.contains(&AgentApp::Electron) {
+        return Err(format!(
+            "Tool `{name}`: a plan 209 tool still runs in the Electron Studio."
+        ));
+    }
+    for path in &tool.gpui_only {
+        if !schema_has_path(&tool.input_schema, path) {
+            return Err(format!(
+                "Tool `{name}`: gpuiOnly names `{path}`, which is not an argument."
+            ));
+        }
+    }
+    let asks = tool.confirm != AgentToolConfirm::Never || tool.switch_when.is_some();
+    if asks != tool.ask.is_some() {
+        return Err(format!(
+            "Tool `{name}`: a tool that can ask carries an ask sentence and only it does."
+        ));
+    }
+    if tool
+        .ask
+        .as_deref()
+        .is_some_and(|text| !text.contains("{agent}"))
+    {
+        return Err(format!("Tool `{name}`: the ask sentence names the agent."));
+    }
+    for (label, when) in [("switchWhen", &tool.switch_when)] {
+        let Some(when) = when else {
+            continue;
+        };
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object);
+        for (field, values) in when {
+            if !properties.is_some_and(|properties| properties.contains_key(field))
+                || !values.as_array().is_some_and(|values| !values.is_empty())
+            {
+                return Err(format!(
+                    "Tool `{name}`: {label}.{field} must be an argument with the values that ask."
+                ));
+            }
+        }
+    }
+    if let Some(when) = &tool.ask_when {
+        if tool.confirm == AgentToolConfirm::Never {
+            return Err(format!(
+                "Tool `{name}`: askWhen needs confirm ask or switch."
+            ));
+        }
+        if when.is_empty() {
+            return Err(format!(
+                "Tool `{name}`: askWhen names at least one argument."
+            ));
+        }
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object);
+        for (field, values) in when {
+            if !properties.is_some_and(|properties| properties.contains_key(field)) {
+                return Err(format!(
+                    "Tool `{name}`: askWhen names `{field}`, which is not an argument."
+                ));
+            }
+            if !values.as_array().is_some_and(|values| !values.is_empty()) {
+                return Err(format!(
+                    "Tool `{name}`: askWhen.{field} must list the values that ask."
+                ));
+            }
+        }
+    }
+    // The read tools never ask, and every read is in Look.
+    let read = tool.annotations.read_only_hint;
+    if read && asks {
+        return Err(format!("Tool `{name}`: a read never asks first."));
+    }
+    if read != (tool.set == AgentToolSet::Look) {
+        return Err(format!(
+            "Tool `{name}`: every read tool is in Look, and only reads are."
+        ));
+    }
+    Ok(())
 }
 
 pub fn is_snake_case_name(name: &str) -> bool {
@@ -173,13 +487,138 @@ impl AgentToolCatalog {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
-    /// The `tools/list` result's `tools` array.
+    /// The whole catalog's `tools/list` array (tests and the MCPB manifest
+    /// read the fixture itself).
+    #[cfg(test)]
     pub fn mcp_tools(&self) -> Vec<Value> {
         self.tools.iter().map(AgentTool::mcp_tool).collect()
     }
+
+    /// Plan 266 D3 and D5: the `tools/list` an agent with these sets gets
+    /// while `attached` is the Studio app (`None`: no Studio attached, the
+    /// whole catalog filtered by sets).
+    pub fn mcp_tools_for(&self, grant: &AgentGrant, attached: Option<AgentApp>) -> Vec<Value> {
+        self.tools
+            .iter()
+            .filter(|tool| tool.granted(grant) && tool.runs_in_app(attached))
+            .map(|tool| tool.mcp_tool_for(attached))
+            .collect()
+    }
 }
 
+/// What one agent may call (plan 266 D3, R5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGrant {
+    pub sets: Vec<AgentToolSet>,
+    /// R5: an agent saved before plan 266 keeps exactly the `since: 209`
+    /// tools until the streamer changes its sets.
+    pub plan_209_only: bool,
+}
+
+impl AgentGrant {
+    pub fn sets(sets: &[AgentToolSet]) -> Self {
+        Self {
+            sets: sets.to_vec(),
+            plan_209_only: false,
+        }
+    }
+
+    /// The grant of an agent saved before plan 266.
+    #[cfg(test)]
+    pub fn plan_209() -> Self {
+        Self {
+            sets: AgentToolSet::LEGACY.to_vec(),
+            plan_209_only: true,
+        }
+    }
+}
+
+/// Plan 266 M10 (R1): the tools that always ask while a Cloud room is open.
+pub const ROOM_ALWAYS_ASKS: [&str; 2] = ["go_live", "stop"];
+
 impl AgentTool {
+    /// Plan 266 D3, R5: whether an agent with this grant may call it.
+    pub fn granted(&self, grant: &AgentGrant) -> bool {
+        grant.sets.contains(&self.set) && (!grant.plan_209_only || self.since == 209)
+    }
+
+    /// The MCP `Tool` for the attached Studio app: on Electron, without the
+    /// arguments only the GPUI Studio runs (R7).
+    pub fn mcp_tool_for(&self, attached: Option<AgentApp>) -> Value {
+        let mut tool = self.mcp_tool();
+        if attached == Some(AgentApp::Electron) {
+            for path in &self.gpui_only {
+                strip_schema_path(&mut tool["inputSchema"], path);
+            }
+        }
+        tool
+    }
+
+    /// R7: the first GPUI-only argument this call gives, if any.
+    pub fn gpui_only_argument(&self, arguments: &Value) -> Option<&str> {
+        self.gpui_only
+            .iter()
+            .find(|path| arguments_have_path(arguments, path))
+            .map(String::as_str)
+    }
+
+    /// Plan 266 D5: whether `attached` (the Studio app, if any) can run it.
+    pub fn runs_in_app(&self, attached: Option<AgentApp>) -> bool {
+        attached.is_none_or(|app| self.apps.contains(&app))
+    }
+
+    /// Plan 266 D2: whether this call waits for the streamer's Allow.
+    /// `ask_first` is the agent's "Ask before public or hard-to-undo
+    /// actions" switch; `live` says a livestream runs (only `stop` reads it).
+    #[cfg(test)]
+    pub fn asks_for(&self, arguments: &Value, ask_first: bool, live: bool) -> bool {
+        self.asks_for_in(arguments, ask_first, live, false)
+    }
+
+    /// `asks_for` with the Cloud room's state: M10 (R1) — with a room open,
+    /// `go_live` and `stop` always ask, switch or not.
+    pub fn asks_for_in(
+        &self,
+        arguments: &Value,
+        ask_first: bool,
+        live: bool,
+        in_room: bool,
+    ) -> bool {
+        if in_room && ROOM_ALWAYS_ASKS.contains(&self.name.as_str()) {
+            return true;
+        }
+        let covered = match self.confirm {
+            AgentToolConfirm::Never => false,
+            AgentToolConfirm::Ask => true,
+            AgentToolConfirm::Switch => ask_first && (self.name != "stop" || live),
+        };
+        let always = covered
+            && self
+                .ask_when
+                .as_ref()
+                .is_none_or(|when| when_matches(when, arguments));
+        let switched = ask_first
+            && self
+                .switch_when
+                .as_ref()
+                .is_some_and(|when| when_matches(when, arguments));
+        always || switched
+    }
+
+    /// The ask card's sentence, filled like the notice (`fill_notice`).
+    #[cfg(test)]
+    pub fn fill_ask(&self, agent: &str, arguments: &Value) -> Option<String> {
+        let text = self.ask.as_ref()?;
+        Some(fill_placeholders(text, agent, arguments, None))
+    }
+
+    /// `fill_ask` with the facts the card reads from Videorc's state
+    /// (`agent_confirm::ask_facts`): the arguments first, then the facts.
+    pub fn fill_ask_with(&self, agent: &str, arguments: &Value, facts: &Value) -> Option<String> {
+        let text = self.ask.as_ref()?;
+        Some(fill_placeholders(text, agent, arguments, Some(facts)))
+    }
+
     /// The MCP `Tool` wire shape: name, title, description, both schemas and
     /// the annotations. The catalog's own fields (`runsIn`, `buddy`, …) stay
     /// inside Videorc.
@@ -210,26 +649,47 @@ impl AgentTool {
         arguments: &Value,
         result: Option<&Value>,
     ) -> Option<String> {
-        let mut text = self.notice.as_ref()?.replace("{agent}", agent);
-        for fields in [Some(arguments), result].into_iter().flatten() {
-            let Some(fields) = fields.as_object() else {
-                continue;
-            };
-            for (key, value) in fields {
-                let placeholder = format!("{{{key}}}");
-                if !text.contains(&placeholder) {
-                    continue;
-                }
-                let shown = match value {
-                    Value::String(text) => text.clone(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                text = text.replace(&placeholder, &shown);
-            }
-        }
-        Some(text)
+        let text = self.notice.as_ref()?;
+        Some(fill_placeholders(text, agent, arguments, result))
     }
+}
+
+/// Any listed argument holds one of its values (`true`: any value given).
+fn when_matches(when: &serde_json::Map<String, Value>, arguments: &Value) -> bool {
+    when.iter().any(|(field, values)| {
+        let Some(given) = arguments.get(field) else {
+            return false;
+        };
+        values.as_array().is_some_and(|values| {
+            values.iter().any(|value| {
+                value == given
+                    || (value == &Value::Bool(true)
+                        && !matches!(given, Value::Null | Value::Bool(false)))
+            })
+        })
+    })
+}
+
+fn fill_placeholders(text: &str, agent: &str, arguments: &Value, result: Option<&Value>) -> String {
+    let mut text = text.replace("{agent}", agent);
+    for fields in [Some(arguments), result].into_iter().flatten() {
+        let Some(fields) = fields.as_object() else {
+            continue;
+        };
+        for (key, value) in fields {
+            let placeholder = format!("{{{key}}}");
+            if !text.contains(&placeholder) {
+                continue;
+            }
+            let shown = match value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            text = text.replace(&placeholder, &shown);
+        }
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +1108,14 @@ mod tests {
             "onAir",
             "rateFamily",
             "notice",
+            "set",
+            "apps",
+            "gpuiOnly",
+            "since",
+            "confirm",
+            "askWhen",
+            "switchWhen",
+            "ask",
         ];
         // serde_json sorts object keys; compare the sets.
         let mut expected: Vec<&str> = expected.to_vec();
@@ -1166,12 +1634,17 @@ mod tests {
             curated,
             [
                 "captionsLanguage",
+                "captionsOutputs",
+                "captionsStyle",
+                "captionsTextSize",
                 "chatInStudio",
                 "clips",
                 "frameRate",
                 "keepOriginalRecording",
+                "openStreamManagerOnLive",
                 "recordingFolder",
                 "resolution",
+                "saveRecording",
                 "separateSourceRecordings",
                 "theme",
                 "videorcCamera",
@@ -1218,6 +1691,489 @@ mod tests {
         );
     }
 
+    /// Owner request 12-16: Microphone sync rides on `set_audio` (D10 keeps
+    /// the catalog near forty tools). The slider's range, whole ms, and null
+    /// for Reset; anything else is refused before the Studio hears of it.
+    #[test]
+    fn set_audio_takes_microphone_sync_in_the_sliders_range() {
+        let catalog = catalog();
+        let tool = catalog.tool("set_audio").unwrap();
+        for ok in [
+            serde_json::json!(-1000),
+            serde_json::json!(0),
+            serde_json::json!(160),
+            serde_json::json!(1000),
+            Value::Null,
+        ] {
+            assert!(
+                tool.validate_arguments(
+                    &serde_json::json!({ "microphone": { "syncOffsetMs": ok } })
+                )
+                .is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            serde_json::json!(1001),
+            serde_json::json!(-1001),
+            serde_json::json!(12.5),
+            serde_json::json!("120"),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                tool.validate_arguments(
+                    &serde_json::json!({ "microphone": { "syncOffsetMs": bad } })
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // Read back through get_status, as the Studio's slider shows it.
+        let status = catalog.tool("get_status").unwrap();
+        let microphone = &status.output_schema["properties"]["microphone"]["properties"];
+        assert_eq!(microphone["syncOffsetMs"]["type"], "integer");
+        assert_eq!(microphone["syncOffsetUserSet"]["type"], "boolean");
+        assert!(catalog.tools.len() <= MAX_TOOLS);
+    }
+
+    /// Plan 266 M0: Look holds the eleven reads; the legacy sets hold the 44
+    /// tools agents had before plan 266, so an existing agent loses none.
+    #[test]
+    fn the_tool_sets_hold_what_the_plan_says() {
+        let catalog = catalog();
+        let look = catalog.mcp_tools_for(&AgentGrant::sets(&[AgentToolSet::Look]), None);
+        let reads = catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.annotations.read_only_hint)
+            .count();
+        assert_eq!(look.len(), reads, "Look is every read tool");
+        // Plan 209's eleven reads are Look's first eleven.
+        let plan_209_look = catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.set == AgentToolSet::Look && tool.since == 209)
+            .count();
+        assert_eq!(plan_209_look, 11);
+        assert!(
+            look.iter()
+                .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+        );
+        let before_266 = [
+            "get_status",
+            "get_picture",
+            "list_scenes",
+            "list_sources",
+            "list_assets",
+            "read_chat",
+            "list_destinations",
+            "list_recordings",
+            "get_recording",
+            "get_settings",
+            "get_scene_layout",
+            "start_recording",
+            "stop",
+            "save_clip",
+            "add_marker",
+            "switch_scene",
+            "set_audio",
+            "set_banner",
+            "set_takeover",
+            "play_sound",
+            "stop_sounds",
+            "set_highlight",
+            "send_chat_message",
+            "remove_chat_message",
+            "buddy_say",
+            "set_buddy",
+            "update_stream_info",
+            "set_destinations",
+            "schedule_stream",
+            "update_settings",
+            "rename_recording",
+            "delete_recording",
+            "export_recording",
+            "start_clean_cut",
+            "open_window",
+            "notify",
+            "go_live",
+            "set_sources",
+            "set_captions",
+            "set_background",
+            "edit_banner",
+            "move_on_scene",
+            "set_scene_item",
+            "hide_screen",
+        ];
+        assert_eq!(before_266.len(), 44);
+        for name in before_266 {
+            let tool = catalog.tool(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(AgentToolSet::LEGACY.contains(&tool.set), "{name}");
+            assert_eq!(tool.apps, [AgentApp::Gpui, AgentApp::Electron], "{name}");
+        }
+        let legacy = catalog.mcp_tools_for(&AgentGrant::plan_209(), None);
+        let legacy_names: Vec<&str> = legacy
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for name in before_266 {
+            assert!(legacy_names.contains(&name), "{name}");
+        }
+        // Stop is never out of reach of an agent that can start a recording.
+        assert_eq!(catalog.tool("stop").unwrap().set, AgentToolSet::RunTheShow);
+        assert_eq!(
+            catalog.tool("start_recording").unwrap().set,
+            AgentToolSet::RunTheShow
+        );
+        assert_eq!(
+            serde_json::to_value(AgentToolSet::ChatAndSidekick).unwrap(),
+            "chat-and-sidekick"
+        );
+    }
+
+    /// Plan 266 Q1: the switch covers the public and hard-to-undo tools
+    /// agents already had; `stop` asks only while live.
+    #[test]
+    fn the_ask_first_switch_covers_the_public_and_hard_to_undo_tools() {
+        let catalog = catalog();
+        let switch: Vec<&str> = catalog
+            .tools
+            .iter()
+            .filter(|tool| tool.confirm == AgentToolConfirm::Switch)
+            .map(|tool| tool.name.as_str())
+            .collect();
+        for name in [
+            "go_live",
+            "stop",
+            "schedule_stream",
+            "delete_recording",
+            "send_chat_message",
+            "remove_chat_message",
+        ] {
+            assert!(switch.contains(&name), "{name}");
+        }
+        let go_live = catalog.tool("go_live").unwrap();
+        assert!(!go_live.asks_for(&serde_json::json!({}), false, false));
+        assert!(go_live.asks_for(&serde_json::json!({}), true, false));
+        let stop = catalog.tool("stop").unwrap();
+        assert!(!stop.asks_for(&serde_json::json!({}), true, false));
+        assert!(stop.asks_for(&serde_json::json!({}), true, true));
+        // M10 (R1): with a Cloud room open both always ask, switch or not.
+        assert!(go_live.asks_for_in(&serde_json::json!({}), false, false, true));
+        assert!(stop.asks_for_in(&serde_json::json!({}), false, false, true));
+        assert!(!catalog.tool("get_status").unwrap().asks_for_in(
+            &serde_json::json!({}),
+            true,
+            true,
+            true
+        ));
+        assert_eq!(
+            catalog
+                .tool("send_chat_message")
+                .unwrap()
+                .fill_ask("Cursor", &serde_json::json!({ "text": "hi all" })),
+            Some("Cursor wants to post in chat: hi all".to_string())
+        );
+        assert_eq!(
+            catalog
+                .tool("notify")
+                .unwrap()
+                .fill_ask("Cursor", &serde_json::json!({})),
+            None
+        );
+    }
+
+    #[test]
+    fn ask_when_narrows_which_calls_ask() {
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["confirm"] = serde_json::json!("ask");
+        notify["ask"] = serde_json::json!("{agent} wants to say {message}.");
+        notify["askWhen"] = serde_json::json!({ "message": ["loud", true] });
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        let tool = catalog.tool("notify").unwrap();
+        assert!(tool.asks_for(&serde_json::json!({ "message": "x" }), false, false));
+        assert!(!tool.asks_for(&serde_json::json!({}), false, false));
+        assert_eq!(
+            tool.fill_ask("Cursor", &serde_json::json!({ "message": "hello" })),
+            Some("Cursor wants to say hello.".to_string())
+        );
+
+        // Each rule fails the catalog in words.
+        let mut broken = raw.clone();
+        let tools = broken["tools"].as_array_mut().unwrap();
+        let notify = tools
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["askWhen"] = serde_json::json!({ "nope": [true] });
+        assert!(
+            parse_catalog(&broken.to_string())
+                .unwrap_err()
+                .contains("not an argument")
+        );
+        let mut broken = raw.clone();
+        let tools = broken["tools"].as_array_mut().unwrap();
+        let notify = tools
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["ask"] = Value::Null;
+        assert!(
+            parse_catalog(&broken.to_string())
+                .unwrap_err()
+                .contains("ask sentence")
+        );
+        let mut broken = raw.clone();
+        let tools = broken["tools"].as_array_mut().unwrap();
+        let notify = tools
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["apps"] = serde_json::json!([]);
+        assert!(parse_catalog(&broken.to_string()).is_err());
+        let mut broken = raw.clone();
+        let tools = broken["tools"].as_array_mut().unwrap();
+        let status = tools
+            .iter_mut()
+            .find(|tool| tool["name"] == "get_status")
+            .unwrap();
+        status["set"] = serde_json::json!("setup");
+        assert!(
+            parse_catalog(&broken.to_string())
+                .unwrap_err()
+                .contains("Look")
+        );
+    }
+
+    /// Plan 266 R3: `switchWhen` asks only for agents with the switch on;
+    /// `askWhen` under `confirm: ask` always asks.
+    #[test]
+    fn switch_when_asks_only_with_the_switch_and_ask_when_always() {
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["confirm"] = serde_json::json!("ask");
+        notify["askWhen"] = serde_json::json!({ "message": ["delete"] });
+        notify["switchWhen"] = serde_json::json!({ "message": ["save"] });
+        notify["ask"] = serde_json::json!("{agent} wants to {message}.");
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        let tool = catalog.tool("notify").unwrap();
+        let call = |message: &str| serde_json::json!({ "message": message });
+        assert!(tool.asks_for(&call("delete"), false, false));
+        assert!(tool.asks_for(&call("delete"), true, false));
+        assert!(!tool.asks_for(&call("save"), false, false));
+        assert!(tool.asks_for(&call("save"), true, false));
+        assert!(!tool.asks_for(&call("list"), true, false));
+        // switchWhen alone (confirm never) still needs its sentence.
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["confirm"] = serde_json::json!("never");
+        notify["askWhen"] = Value::Null;
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        assert!(
+            catalog
+                .tool("notify")
+                .unwrap()
+                .asks_for(&call("save"), true, false)
+        );
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["ask"] = Value::Null;
+        assert!(parse_catalog(&raw.to_string()).is_err());
+    }
+
+    /// Plan 266 D5: a GPUI-only tool is hidden while an Electron Studio is
+    /// attached, listed with a GPUI Studio or none.
+    #[test]
+    fn a_gpui_only_tool_is_hidden_from_an_electron_studio() {
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["apps"] = serde_json::json!(["gpui"]);
+        notify["since"] = serde_json::json!(266);
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        let names = |attached| -> Vec<String> {
+            catalog
+                .mcp_tools_for(&AgentGrant::sets(&AgentToolSet::ALL), attached)
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(names(None).contains(&"notify".to_string()));
+        assert!(names(Some(AgentApp::Gpui)).contains(&"notify".to_string()));
+        assert!(!names(Some(AgentApp::Electron)).contains(&"notify".to_string()));
+        let tool = catalog.tool("notify").unwrap();
+        assert!(!tool.runs_in_app(Some(AgentApp::Electron)));
+        assert!(tool.runs_in_app(None));
+    }
+
+    /// Plan 266 R5: an agent saved before plan 266 keeps exactly the 44;
+    /// a plan 266 tool in one of its sets stays out until the streamer
+    /// changes its sets. Every tool names its set.
+    #[test]
+    fn the_plan_209_grant_admits_exactly_the_44() {
+        let catalog = catalog();
+        let old = catalog.mcp_tools_for(&AgentGrant::plan_209(), None);
+        assert_eq!(old.len(), 44);
+        for tool in &catalog.tools {
+            assert_eq!(
+                tool.granted(&AgentGrant::plan_209()),
+                tool.since == 209,
+                "{}",
+                tool.name
+            );
+        }
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let notify = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "notify")
+            .unwrap();
+        notify["since"] = serde_json::json!(266);
+        let newer = parse_catalog(&raw.to_string()).unwrap();
+        let tool = newer.tool("notify").unwrap();
+        assert!(!tool.granted(&AgentGrant::plan_209()));
+        assert!(tool.granted(&AgentGrant::sets(&AgentToolSet::LEGACY)));
+        // A tool without a set fails the catalog.
+        let mut setless: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        setless["tools"][0].as_object_mut().unwrap().remove("set");
+        assert!(parse_catalog(&setless.to_string()).is_err());
+    }
+
+    /// Plan 266 R7: an Electron Studio never sees a GPUI-only argument, and
+    /// a call that gives one is caught before the relay.
+    /// Review #3155 (14): `open_window`'s Mac and Linux pages are GPUI-only
+    /// values: Electron's list keeps only its three windows, and a call for
+    /// a page is a GPUI-only argument there (`not-in-this-app`).
+    #[test]
+    fn open_window_pages_are_gpui_only_values() {
+        let catalog = super::catalog();
+        let tool = catalog.tool("open_window").unwrap();
+        let electron = tool.mcp_tool_for(Some(AgentApp::Electron));
+        assert_eq!(
+            electron["inputSchema"]["properties"]["window"]["enum"],
+            serde_json::json!(["stream-manager", "notes", "preview"])
+        );
+        let gpui = tool.mcp_tool_for(Some(AgentApp::Gpui));
+        assert_eq!(
+            gpui["inputSchema"]["properties"]["window"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(
+            tool.gpui_only_argument(&serde_json::json!({ "window": "library" })),
+            Some("window=library")
+        );
+        assert_eq!(
+            tool.gpui_only_argument(&serde_json::json!({ "window": "notes" })),
+            None
+        );
+    }
+
+    #[test]
+    fn gpui_only_arguments_are_stripped_for_electron_and_found_in_calls() {
+        let mut raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        let set_audio = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "set_audio")
+            .unwrap();
+        set_audio["gpuiOnly"] = serde_json::json!(["microphone.syncOffsetMs"]);
+        let catalog = parse_catalog(&raw.to_string()).unwrap();
+        let tool = catalog.tool("set_audio").unwrap();
+        let electron = tool.mcp_tool_for(Some(AgentApp::Electron));
+        assert!(
+            electron["inputSchema"]["properties"]["microphone"]["properties"]
+                .get("syncOffsetMs")
+                .is_none()
+        );
+        assert!(
+            electron["inputSchema"]["properties"]["microphone"]["properties"]
+                .get("muted")
+                .is_some()
+        );
+        let gpui = tool.mcp_tool_for(Some(AgentApp::Gpui));
+        assert!(
+            gpui["inputSchema"]["properties"]["microphone"]["properties"]
+                .get("syncOffsetMs")
+                .is_some()
+        );
+        assert_eq!(
+            tool.gpui_only_argument(
+                &serde_json::json!({ "microphone": { "muted": true, "syncOffsetMs": 40 } })
+            ),
+            Some("microphone.syncOffsetMs")
+        );
+        assert_eq!(
+            tool.gpui_only_argument(&serde_json::json!({ "microphone": { "muted": true } })),
+            None
+        );
+        set_audio_bad_path(raw);
+        // Through a list: each destination's quality and orientation.
+        let destinations = super::catalog().tool("set_destinations").unwrap();
+        assert!(
+            destinations
+                .gpui_only_argument(&serde_json::json!({
+                    "destinations": [{ "id": "a", "on": true }, { "id": "b", "quality": null }]
+                }))
+                .is_none(),
+            "null is no argument"
+        );
+        assert_eq!(
+            destinations.gpui_only_argument(&serde_json::json!({
+                "destinations": [{ "id": "a", "on": true }, { "id": "b", "orientation": "vertical" }]
+            })),
+            Some("destinations.orientation")
+        );
+        let electron = destinations.mcp_tool_for(Some(AgentApp::Electron));
+        assert!(
+            electron["inputSchema"]["properties"]["destinations"]["items"]["properties"]
+                .get("quality")
+                .is_none()
+        );
+    }
+
+    fn set_audio_bad_path(mut raw: Value) {
+        let set_audio = raw["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "set_audio")
+            .unwrap();
+        set_audio["gpuiOnly"] = serde_json::json!(["microphone.nope"]);
+        assert!(
+            parse_catalog(&raw.to_string())
+                .unwrap_err()
+                .contains("not an argument")
+        );
+    }
+
     #[test]
     fn mcp_tool_shape_keeps_catalog_fields_inside_videorc() {
         let catalog = catalog();
@@ -1227,7 +2183,21 @@ mod tests {
         assert_eq!(wire["title"], "Show a notice");
         assert_eq!(wire["annotations"]["readOnlyHint"], false);
         assert_eq!(wire["outputSchema"]["type"], "object");
-        for internal in ["runsIn", "buddy", "onAir", "rateFamily", "notice"] {
+        for internal in [
+            "runsIn",
+            "buddy",
+            "onAir",
+            "rateFamily",
+            "notice",
+            "set",
+            "apps",
+            "gpuiOnly",
+            "since",
+            "confirm",
+            "askWhen",
+            "switchWhen",
+            "ask",
+        ] {
             assert!(
                 wire.get(internal).is_none(),
                 "catalog-only field {internal} stays inside Videorc"

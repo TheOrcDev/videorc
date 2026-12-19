@@ -599,6 +599,51 @@ export function rowSpecProblem(spec) {
   return null
 }
 
+/** At least this share of the player's slot must be lit (`session-player-sample`'s `litFraction`): black is not. */
+export const PICTURE_MIN_LIT = 0.2
+/** At least one grid cell's mean luma (0-255) must change this much between the first and the last read. */
+export const PICTURE_MIN_CHANGE = 2
+
+/**
+ * Gap B5: why the player's slot shows no moving picture, or null when it does. `picture` is what a scenario's
+ * `picture` step recorded: `{ samples: [session-player-sample answers, oldest first] }`. Every read must be lit (a
+ * black slot, or one showing only the video ground, fails) and the grid must change between the first and the last
+ * read (a picture that froze fails). Pure.
+ */
+export function playerPictureProblem(
+  picture,
+  { minLit = PICTURE_MIN_LIT, minChange = PICTURE_MIN_CHANGE } = {}
+) {
+  const samples = Array.isArray(picture?.samples) ? picture.samples : []
+  if (picture?.error) return `no picture read: ${String(picture.error).slice(0, 100)}`
+  if (samples.length < 2) return `no moving picture proven: ${samples.length} read(s), 2 needed`
+  for (const [index, sample] of samples.entries()) {
+    if (sample?.error) return `read ${index + 1}: ${String(sample.error).slice(0, 100)}`
+    const lit = Number(sample?.litFraction)
+    if (!Number.isFinite(lit)) return `read ${index + 1} has no litFraction`
+    if (lit < minLit) {
+      return `the slot is black in read ${index + 1} (${(lit * 100).toFixed(1)}% lit, ${minLit * 100}% needed)`
+    }
+  }
+  const first = samples[0].grid
+  const last = samples.at(-1).grid
+  if (
+    !Array.isArray(first) ||
+    !Array.isArray(last) ||
+    first.length === 0 ||
+    first.length !== last.length
+  ) {
+    return 'the reads have no grids to compare'
+  }
+  const change = Math.max(
+    ...first.map((value, cell) => Math.abs(Number(last[cell]) - Number(value)))
+  )
+  if (!(change >= minChange)) {
+    return `the picture did not move between reads (largest cell change ${change.toFixed(2)}, ${minChange} needed)`
+  }
+  return null
+}
+
 /**
  * One verdict per parity line. `rows` are specs { row, title, kind: 'control'|'text', states: [ids], label: regex
  * source, words: [plain strings], role: string|null }. A `words` row passes only when the state's node names carry
@@ -686,6 +731,12 @@ export function buildVerdicts({ rows, readState }) {
     }
     if (found && spec.disabled === true && found.node.enabled !== false) {
       reasons.push('node is not disabled')
+    }
+    // `picture: true` (P1353, gap B5): the node alone proves nothing about the video; the state's `picture` step must
+    // have read a lit slot whose picture moved.
+    if (spec.picture) {
+      const pictureProblem = playerPictureProblem(result.picture)
+      if (pictureProblem) reasons.push(pictureProblem)
     }
 
     let tab = 'n/a'

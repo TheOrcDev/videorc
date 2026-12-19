@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use crate::app::bundled_backgrounds::camera_images;
 use serde_json::Value;
 use videorc_app_core::StudioSnapshot;
 use videorc_app_core::editor::inspector::{
@@ -32,7 +33,7 @@ use videorc_app_core::studio::Connection;
 #[cfg(debug_assertions)]
 use videorc_app_core::studio::SmokeSceneBannersParitySeed;
 use videorc_app_core::studio::camera_background_view::{
-    BackgroundDraft, BackgroundSectionView, background_section_view, bundled_images,
+    BackgroundDraft, BackgroundSectionView, background_section_view,
 };
 use videorc_app_core::studio::capture_config::simulcast_armed;
 use videorc_app_core::studio::transport::transport_active;
@@ -214,6 +215,8 @@ pub struct EditorState {
     /// `overlays.layout.get` (the saved layout; display goes through
     /// `overlay_layout_for_display`).
     pub overlay_layout: Option<Value>,
+    /// `comments.highlight.size.get`: the highlight card's size, once read.
+    pub highlight_size: Option<&'static str>,
     /// The per-source aspect preference (`aspectPreferences`, default on).
     pub aspect_locks: HashMap<String, bool>,
     /// "Overlays on" Vertical (P513); back to Horizontal when the leg goes.
@@ -600,7 +603,7 @@ impl EditorModel {
 
         // The camera's Background (plan 258 S5): the shown background is
         // the draft mid-drag, else the one stored for this camera.
-        // Share the bundled Images catalogue with Studio's Background picker.
+        // Share the Images library with Studio's Background picker.
         let camera_id = capture_sources
             .get("cameraId")
             .and_then(Value::as_str)
@@ -613,7 +616,7 @@ impl EditorModel {
         let background_view = (inspector.kind == InspectorKind::Camera).then(|| {
             background_section_view(
                 &camera_background,
-                &bundled_images(&videorc_app_core::bundled::current().backgrounds),
+                &camera_images(&snapshot.background_registry),
                 camera_id.is_some(),
                 room_open,
                 platform,

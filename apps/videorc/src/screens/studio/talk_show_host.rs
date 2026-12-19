@@ -61,6 +61,7 @@ use super::quick_settings::{ViewerPoll, viewer_poll};
 use super::room_picture::{self, background_with_encoded};
 use super::transport::AppStudio;
 use crate::app::bridge::Mirror;
+use crate::screens::chat_media::release_render_image;
 
 /// Waits `wait` before a tile poller's next round, or less when the room
 /// changes (`wake`): true when it did, so the poller takes the fastest pace
@@ -195,7 +196,7 @@ pub struct TalkShowRoomHost {
     /// R3: each person's latest picture (camera or screen) and the Program
     /// monitor's, with its cursor, while the room publishes them.
     /// Decoded once off the main thread and drawn as a `RenderImage`: a
-    /// replaced or removed one goes through `cx.drop_image`, so its texture
+    /// replaced or removed one goes through `release_render_image`, so its texture
     /// leaves the GPU (an `Image` source would keep every frame's decode in
     /// the asset cache and its texture in the atlas for good).
     frames: HashMap<(String, RemoteSource), (FrameCursor, Arc<RenderImage>)>,
@@ -812,7 +813,7 @@ impl TalkShowRoomHost {
             return;
         }
         if let Some((_, old)) = self.gallery_frame.take() {
-            cx.drop_image(old, None);
+            release_render_image(old, cx);
         }
         if let Some(identity) = identity {
             let (w, h, bgra) =
@@ -847,7 +848,7 @@ impl TalkShowRoomHost {
         let wanted = self.room_open() && self.room_media.as_ref().is_some_and(|media| media.camera);
         if !wanted {
             if let Some((_, frame)) = self.own_camera.take() {
-                cx.drop_image(frame, None);
+                release_render_image(frame, cx);
                 cx.notify();
             }
             return None;
@@ -878,13 +879,13 @@ impl TalkShowRoomHost {
         match poll {
             Ok(ViewerPoll::Frame(cursor, image)) => {
                 if let Some((_, before)) = self.own_camera.replace((cursor, image)) {
-                    cx.drop_image(before, None);
+                    release_render_image(before, cx);
                 }
                 cx.notify();
             }
             Ok(ViewerPoll::Empty) => {
                 if let Some((_, before)) = self.own_camera.take() {
-                    cx.drop_image(before, None);
+                    release_render_image(before, cx);
                     cx.notify();
                 }
             }
@@ -932,7 +933,7 @@ impl TalkShowRoomHost {
             .collect();
         for key in &gone {
             if let Some((_, frame)) = self.frames.remove(key) {
-                cx.drop_image(frame, None);
+                release_render_image(frame, cx);
             }
         }
         if !gone.is_empty() {
@@ -974,13 +975,13 @@ impl TalkShowRoomHost {
             HostPoll::Frame(cursor, image) => {
                 // The frame it replaces leaves the GPU.
                 if let Some((_, before)) = self.frames.insert((identity, source), (cursor, image)) {
-                    cx.drop_image(before, None);
+                    release_render_image(before, cx);
                 }
                 cx.notify();
             }
             HostPoll::Empty => {
                 if let Some((_, before)) = self.frames.remove(&(identity, source)) {
-                    cx.drop_image(before, None);
+                    release_render_image(before, cx);
                     cx.notify();
                 }
             }
@@ -1197,12 +1198,12 @@ impl TalkShowRoomHost {
             }
             if !self.frames.is_empty() {
                 for (_, (_, frame)) in self.frames.drain() {
-                    cx.drop_image(frame, None);
+                    release_render_image(frame, cx);
                 }
                 dropped = true;
             }
             if let Some((_, frame)) = self.own_camera.take() {
-                cx.drop_image(frame, None);
+                release_render_image(frame, cx);
                 dropped = true;
             }
             self.sync_polling_active();

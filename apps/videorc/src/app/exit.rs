@@ -6,7 +6,11 @@
 //! - **Held:** the app's Quit (⌘Q and the menu), the main window's close
 //!   button, Close Window (⌘W) on the main window, and on macOS the Dock's
 //!   Quit, a logout and a restart (`NSApplication terminate:`, answered by
-//!   `platform::macos::terminate`).
+//!   `platform::macos::terminate`). On Windows a sign-out, shutdown or
+//!   restart (Windows Update's too) waits while on air: the main window
+//!   carries the reason Windows shows on its "Videorc is preventing you from
+//!   signing out" screen, and the question goes up behind it
+//!   (`platform::windows::window_hooks`, gap M8).
 //! - **Asked by:** whatever shows the End livestream question, registered
 //!   with [`ExitGuard::set_answerer`] (`main.rs`: the Studio's stop
 //!   request, which the shell's End livestream dialog shows). It ends the
@@ -47,7 +51,20 @@ pub fn exit_kind(exit: StopExit) -> AppExitKind {
 /// The guard, the main window and whoever asks.
 pub struct ExitGuard {
     guard: Arc<Mutex<LiveExitGuard>>,
+    /// Windows: whether a livestream is on air, as the guard last read it,
+    /// for the main window's sign-out reason (gap M8).
+    #[cfg(target_os = "windows")]
+    on_air: Arc<tokio::sync::watch::Sender<bool>>,
     answerer: Option<Answerer>,
+    /// Windows: takes back the question a sign-out raised when the person
+    /// pressed Cancel on Windows' screen (`main.rs`: the Studio's stop
+    /// request, withdrawn only while it is still that exit's).
+    #[cfg(target_os = "windows")]
+    withdrawer: Option<Answerer>,
+    /// Windows (B8): the supervisor's hold, told about every session end
+    /// straight from the window procedure.
+    #[cfg(target_os = "windows")]
+    session_end: Option<videorc_app_core::SupervisorSessionEnd>,
     main_window: Option<AnyWindowHandle>,
 }
 
@@ -63,6 +80,10 @@ impl ExitGuard {
     ) {
         let guard = Arc::new(Mutex::new(LiveExitGuard::default()));
         let follower = guard.clone();
+        #[cfg(target_os = "windows")]
+        let on_air = Arc::new(tokio::sync::watch::Sender::new(false));
+        #[cfg(target_os = "windows")]
+        let on_air_follower = on_air.clone();
         runtime.spawn(async move {
             loop {
                 let event = match events.recv().await {
@@ -81,11 +102,19 @@ impl ExitGuard {
                     BackendEvent::ConnectionClosed { .. } => guard.transport_lost(),
                     _ => {}
                 }
+                #[cfg(target_os = "windows")]
+                publish_on_air(&on_air_follower, &guard);
             }
         });
         cx.set_global(Self {
             guard,
+            #[cfg(target_os = "windows")]
+            on_air,
             answerer: None,
+            #[cfg(target_os = "windows")]
+            withdrawer: None,
+            #[cfg(target_os = "windows")]
+            session_end: None,
             main_window: None,
         });
         // The Dock's Quit, a logout and a restart ask the same question.
@@ -109,6 +138,8 @@ impl ExitGuard {
         }
         let main = window.window_handle();
         cx.global_mut::<Self>().main_window = Some(main);
+        #[cfg(target_os = "windows")]
+        Self::hold_session_end(window, cx);
         window.on_window_should_close(cx, move |_, cx| {
             if !Self::may_exit(AppExitKind::Close, cx) {
                 return false;
@@ -127,6 +158,70 @@ impl ExitGuard {
             cx.defer(move |cx| Self::close_others(main, cx));
             true
         });
+    }
+
+    /// Windows (gap M8): while on air the main window holds a sign-out,
+    /// shutdown or restart with the reason Windows shows, and the End
+    /// livestream question goes up behind Windows' screen, as a quit's does.
+    /// Windows asks inside its own message, so the hook only sends; the
+    /// question goes up on the app's next turn. Cancel on Windows' screen
+    /// takes that question back, so a later "End livestream and quit" never
+    /// quits after a sign-out the person called off.
+    ///
+    /// B8: Windows ends the backend before it asks, so every query and its
+    /// answer also go straight to the supervisor, which holds restarts
+    /// until Windows answers (a send, safe inside the window procedure).
+    #[cfg(target_os = "windows")]
+    fn hold_session_end(window: &Window, cx: &mut App) {
+        use crate::platform::windows::window_hooks::{self, SessionEnd};
+        use videorc_app_core::session_end::SessionEndSignal;
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<SessionEnd>();
+        let supervisor = cx.global::<Self>().session_end.clone();
+        let held = window_hooks::hold_session_end(
+            window,
+            Box::new(move |event| {
+                let signal = match event {
+                    SessionEnd::Query => Some(SessionEndSignal::Query),
+                    SessionEnd::End { ending } => Some(SessionEndSignal::End { ending }),
+                    SessionEnd::Asked | SessionEnd::Cancelled => None,
+                };
+                if let (Some(supervisor), Some(signal)) = (&supervisor, signal) {
+                    supervisor.signal(signal);
+                }
+                let _ = events.send(event);
+            }),
+        );
+        if let Err(error) = held {
+            eprintln!("[videorc-app] a sign-out while live can't ask first: {error}");
+        }
+        cx.spawn(async move |cx| {
+            while let Some(event) = received.recv().await {
+                cx.update(|cx| match event {
+                    SessionEnd::Asked => {
+                        Self::may_exit(AppExitKind::Quit, cx);
+                    }
+                    SessionEnd::Cancelled => Self::withdraw_question(AppExitKind::Quit, cx),
+                    // The supervisor heard these in the window procedure.
+                    SessionEnd::Query | SessionEnd::End { .. } => {}
+                });
+            }
+        })
+        .detach();
+        let mut on_air = cx.global::<Self>().on_air.subscribe();
+        cx.spawn(async move |_| {
+            loop {
+                let now = *on_air.borrow_and_update();
+                if let Err(error) = window_hooks::set_on_air(now) {
+                    eprintln!(
+                        "[videorc-app] the sign-out reason didn't follow the livestream: {error}"
+                    );
+                }
+                if on_air.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Every window but the main one closes.
@@ -228,6 +323,35 @@ impl ExitGuard {
             } else {
                 guard.transport_lost();
             }
+            #[cfg(target_os = "windows")]
+            publish_on_air(&this.on_air, &guard);
+        }
+    }
+
+    /// Windows: what takes back the question a cancelled sign-out raised.
+    #[cfg(target_os = "windows")]
+    pub fn set_withdrawer(withdrawer: Answerer, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().withdrawer = Some(withdrawer);
+        }
+    }
+
+    /// Windows (B8): the supervisor's hold. Set before the main window opens.
+    #[cfg(target_os = "windows")]
+    pub fn set_session_end(session_end: videorc_app_core::SupervisorSessionEnd, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().session_end = Some(session_end);
+        }
+    }
+
+    /// Windows: the sign-out that asked was cancelled; its question goes.
+    #[cfg(target_os = "windows")]
+    fn withdraw_question(kind: AppExitKind, cx: &mut App) {
+        let withdrawer = cx
+            .try_global::<Self>()
+            .and_then(|this| this.withdrawer.clone());
+        if let Some(withdrawer) = withdrawer {
+            withdrawer(kind, cx);
         }
     }
 
@@ -323,4 +447,11 @@ impl ExitGuard {
         }
         let _ = active.update(cx, |_, window, _| window.remove_window());
     }
+}
+
+/// Windows: the guard's on-air reading, sent only when it changed.
+#[cfg(target_os = "windows")]
+fn publish_on_air(on_air: &tokio::sync::watch::Sender<bool>, guard: &LiveExitGuard) {
+    let now = guard.livestream_on_air();
+    on_air.send_if_modified(|was| std::mem::replace(was, now) != now);
 }

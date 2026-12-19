@@ -278,6 +278,7 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "scroll-studio",
     "session-player-geometry",
     "session-player-open",
+    "session-player-sample",
     #[cfg(debug_assertions)]
     "shell-dialogs-parity-seed",
     #[cfg(debug_assertions)]

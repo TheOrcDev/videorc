@@ -247,6 +247,37 @@ fn windows_d3d11_next_render_tick_due(
         .unwrap_or(started_at + interval)
 }
 
+/// The takeover as a D3D11 layer: the whole output frame, edge to edge,
+/// scaled to cover (a picture of another aspect is cropped, never
+/// letterboxed), whatever the scene's background stage inset (owner fix
+/// list 2026-12-17, item 14; the compositor's `takeover_rect_pixels` is the
+/// same rule). The caller draws nothing of the scene under it.
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_takeover_layer(
+    image_size: (u32, u32),
+    output_targets: crate::windows_d3d11_compositor::WindowsD3d11SceneOutputTargets,
+) -> Result<crate::windows_d3d11_compositor::WindowsD3d11SceneLayerInput, String> {
+    use crate::windows_d3d11_compositor::{
+        WindowsD3d11Crop, WindowsD3d11LayerEffects, WindowsD3d11NormalizedTransform,
+        WindowsD3d11OutputDimensions, WindowsD3d11SceneFit, WindowsD3d11SceneLayerInput,
+        WindowsD3d11SceneMask, WindowsD3d11SceneSourceKind,
+    };
+    Ok(WindowsD3d11SceneLayerInput {
+        source_id: 20,
+        source_kind: WindowsD3d11SceneSourceKind::Image,
+        source_dimensions: WindowsD3d11OutputDimensions::new(image_size.0, image_size.1)
+            .map_err(|error| error.to_string())?,
+        transform: WindowsD3d11NormalizedTransform::full_canvas(),
+        crop: WindowsD3d11Crop::none(),
+        fit: WindowsD3d11SceneFit::Cover,
+        mirror_x: false,
+        mask: WindowsD3d11SceneMask::None,
+        effects: WindowsD3d11LayerEffects::default(),
+        z_index: 0,
+        output_targets,
+    })
+}
+
 /// The Buddy's pet as a D3D11 layer (plan 168 S-B4): the untransformed
 /// square (plus the draw's translation) normalized to the leg's output, the
 /// atlas cell as the crop, and the 2x2 turn about the pivot for `SceneVs`.
@@ -846,6 +877,15 @@ struct WindowsD3d11CfrTick {
     repeated_source: bool,
 }
 
+/// Win11 grind B7: whether a tick drew the captured screen frame already on
+/// air because capture had nothing new, the only ticks a still screen
+/// explains. A blank tick or a resume bootstrap (`source_sequence` 0) drew no
+/// captured frame, and a tick while the capture source has failed or is
+/// being retired holds a frame for a fault, not a still screen.
+fn tick_held_screen_frame(tick: &WindowsD3d11CfrTick, capture_faulted: bool) -> bool {
+    tick.repeated_source && tick.source_sequence != 0 && !capture_faulted
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct WindowsD3d11CfrSequencer {
     output_sequence: u64,
@@ -990,6 +1030,21 @@ fn take_over_from_privacy_stand_in(
     true
 }
 
+/// #3113: whether the preview store's CPU copies may slow to the direct
+/// path's pace (10 a second). Only while the session's own capture draws the
+/// screen: the store's frames are then a stand-in nobody draws. Hidden, and
+/// until the first native frame after a Show, the loop composes from the
+/// store, and after a screen switch or a capture loss it draws the store for
+/// good; then the store copies every frame again.
+#[cfg(any(target_os = "windows", test))]
+fn preview_store_copies_may_slow(
+    native_capture: bool,
+    privacy_hidden: bool,
+    privacy_resume_pending: bool,
+) -> bool {
+    native_capture && !privacy_hidden && !privacy_resume_pending
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use std::collections::BTreeSet;
@@ -1042,7 +1097,7 @@ mod runtime {
 
     use super::{
         WindowsD3d11CfrSequencer, WindowsD3d11CfrTick, WindowsD3d11SessionPlan,
-        WindowsD3d11StartupEvidence, windows_d3d11_terminal_source_error,
+        WindowsD3d11StartupEvidence, tick_held_screen_frame, windows_d3d11_terminal_source_error,
     };
 
     /// Plan 210 D8: a native capture frame's time on `Instant`'s clock, from
@@ -2782,6 +2837,8 @@ mod runtime {
         let mut last_camera_upload: Option<(u64, WindowsD3d11UploadPixels)> = None;
         let mut retained_capture_ticket: Option<WindowsD3d11TextureLeaseTicket> = None;
         let mut cfr = WindowsD3d11CfrSequencer::default();
+        // B7: this session's longest run of ticks holding the screen frame.
+        let mut screen_hold_streak = crate::diagnostics::ScreenHoldStreak::default();
         let mut pending_capture: Option<crate::windows_d3d11_device::WindowsD3d11CapturePoll> =
             None;
         let resuming = live_sources.bootstrap.is_some();
@@ -2810,6 +2867,12 @@ mod runtime {
         let mut capture_frame: Option<
             FrameHandle<crate::preview_screen::PreviewScreenPixelFormat>,
         > = None;
+        // #3113: held while the preview store's CPU copies are slowed, with
+        // the store it slows; dropping it restores every copy.
+        let mut slowed_store_copies: Option<(
+            (crate::source_registry::SourceKey, u64),
+            Arc<crate::preview_screen::PreviewScreenDirectD3d11ConsumerLease>,
+        )> = None;
         // Plan 210 S7 (Hide screen): the native texture route only runs while
         // the screen is visible. Hidden, this loop composes from the gated
         // BGRA store, the one `screen.hide` covers synchronously; the capture
@@ -2972,6 +3035,7 @@ mod runtime {
                     }
                     Ok(Err(error)) => {
                         native_retirement = None;
+                        crate::diagnostics::mark_session_capture_disturbed();
                         update_snapshot(&snapshot, |current| {
                             current.capture_source_error =
                                 Some(format!("Previous capture cleanup: {error}"))
@@ -2987,6 +3051,32 @@ mod runtime {
                         break;
                     }
                 }
+            }
+            // #3113: on an Iris Xe the store's full-size copies (8 MB a frame
+            // at 1080p) took 86 ms each at p95 while this capture drew the
+            // take: GPU time the take and the Preview were short of.
+            let slow_source = super::preview_store_copies_may_slow(
+                native_capture,
+                privacy_hidden,
+                privacy_resume_pending,
+            )
+            .then(|| {
+                committed
+                    .as_ref()
+                    .and_then(|current| current.capture.as_ref())
+            })
+            .flatten()
+            .and_then(|source| {
+                source
+                    .source_key()
+                    .cloned()
+                    .map(|key| ((key, source.generation()), source))
+            });
+            if slow_source.as_ref().map(|(identity, _)| identity)
+                != slowed_store_copies.as_ref().map(|(identity, _)| identity)
+            {
+                slowed_store_copies =
+                    slow_source.map(|(identity, source)| (identity, source.slow_cpu_copies()));
             }
             let mut new_capture_sequence = None;
             if native_capture && !privacy_hidden && pending_capture.is_none() {
@@ -3067,10 +3157,15 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // This iteration already reads the BGRA store below.
+                    // Restore its full copy rate before taking that frame.
+                    slowed_store_copies = None;
                     update_snapshot(&snapshot, |current| current.capture_route_bgra = true);
                     native_retire_required = true;
                     retained_capture_ticket = None;
                     cfr.replace_source();
+                    // B7: the session keeps the plain freeze rule.
+                    crate::diagnostics::mark_session_capture_disturbed();
                     update_snapshot(&snapshot, |current| {
                         current.capture_source_error = Some(error.to_string())
                     });
@@ -3543,10 +3638,14 @@ mod runtime {
             crate::diagnostics::RECORDING_FRAME_ACCOUNTING.record_compositor_tick(0);
             update_snapshot(&snapshot, |current| {
                 current.composed_frames = current.composed_frames.saturating_add(1);
-                if tick.repeated_source {
+                let capture_faulted =
+                    current.capture_source_error.is_some() || current.capture_cleanup_pending;
+                let held = tick_held_screen_frame(&tick, capture_faulted);
+                if held {
                     current.repeated_capture_frames =
                         current.repeated_capture_frames.saturating_add(1);
                 }
+                screen_hold_streak.observe(held);
                 current.camera_upload_frames = camera_upload_frames;
                 current.preview_sequence = preview_sequence;
                 current.primary_sequence = Some(primary_sequence);
@@ -3841,6 +3940,19 @@ mod runtime {
                 } else {
                     WindowsD3d11SceneOutputTargets::AUXILIARY
                 };
+                // A takeover covers the whole frame, edge to edge, and hides
+                // the scene: no background and no source under it (owner fix
+                // list 2026-12-17, item 14; the compositor's
+                // `takeover_rect_pixels` is the same rule).
+                if committed.takeover_active {
+                    if let Some(image) = committed.takeover.as_ref() {
+                        layers.push(super::windows_d3d11_takeover_layer(
+                            (image.width, image.height),
+                            targets,
+                        )?);
+                    }
+                    continue;
+                }
                 // Plan 190 S4: the primary leg's live background is a frame
                 // at its Full internal size; every other background is its
                 // prepared picture.
@@ -3894,36 +4006,6 @@ mod runtime {
                 } else {
                     0.0
                 };
-                if committed.takeover_active {
-                    if let Some(image) = committed.takeover.as_ref() {
-                        layers.push(WindowsD3d11SceneLayerInput {
-                            source_id: 20,
-                            source_kind: WindowsD3d11SceneSourceKind::Image,
-                            source_dimensions: WindowsD3d11OutputDimensions::new(
-                                image.width,
-                                image.height,
-                            )
-                            .map_err(|error| error.to_string())?,
-                            transform: WindowsD3d11NormalizedTransform {
-                                x: stage_margin as f32,
-                                y: stage_margin as f32,
-                                width: (1.0 - 2.0 * stage_margin) as f32,
-                                height: (1.0 - 2.0 * stage_margin) as f32,
-                            },
-                            crop: WindowsD3d11Crop::none(),
-                            fit: windows_scene_fit(scene_source_fit(
-                                &SceneSourceKind::Screen,
-                                layout,
-                            )),
-                            mirror_x: false,
-                            mask: WindowsD3d11SceneMask::None,
-                            effects: WindowsD3d11LayerEffects::default(),
-                            z_index: 0,
-                            output_targets: targets,
-                        });
-                    }
-                    continue;
-                }
                 for (order, source) in scene
                     .sources
                     .iter()
@@ -6314,6 +6396,32 @@ mod tests {
     }
 
     #[test]
+    fn b7_only_ticks_that_hold_a_captured_screen_frame_count_as_held() {
+        let mut sequencer = WindowsD3d11CfrSequencer::default();
+        let fresh = sequencer.advance(Some(41)).unwrap().unwrap();
+        let held = sequencer.advance(None).unwrap().unwrap();
+        // A fresh capture frame is not a hold.
+        assert!(!super::tick_held_screen_frame(&fresh, false));
+        // The captured frame already on air, capture healthy: a hold.
+        assert!(super::tick_held_screen_frame(&held, false));
+        // The same tick while the capture source failed or is retiring.
+        assert!(!super::tick_held_screen_frame(&held, true));
+
+        // No captured frame drawn at all: a blank tick after the source
+        // was replaced, and a resume bootstrap.
+        sequencer.replace_source();
+        let blank = sequencer.advance_blank().unwrap().unwrap();
+        assert_eq!((blank.source_sequence, blank.repeated_source), (0, true));
+        assert!(!super::tick_held_screen_frame(&blank, false));
+        let bootstrap = WindowsD3d11CfrTick {
+            output_sequence: 1,
+            source_sequence: 0,
+            repeated_source: true,
+        };
+        assert!(!super::tick_held_screen_frame(&bootstrap, false));
+    }
+
+    #[test]
     fn windows_d3d11_cfr_replacement_resets_only_the_source_fence() {
         let mut sequencer = WindowsD3d11CfrSequencer::default();
         assert_eq!(
@@ -6380,6 +6488,20 @@ mod tests {
             Some(shown_at + ms(16)),
             Some(shown_at)
         ));
+    }
+
+    /// #3113: the preview store copies every frame again whenever the loop
+    /// may compose from it.
+    #[test]
+    fn windows_d3d11_preview_store_copies_slow_only_while_the_native_capture_draws() {
+        assert!(preview_store_copies_may_slow(true, false, false));
+        // A screen switch or a capture loss: the store is the screen.
+        assert!(!preview_store_copies_may_slow(false, false, false));
+        // Hidden: the loop draws the store's still.
+        assert!(!preview_store_copies_may_slow(true, true, false));
+        // Shown, before the first native frame after the Show.
+        assert!(!preview_store_copies_may_slow(true, false, true));
+        assert!(!preview_store_copies_may_slow(false, true, true));
     }
 
     #[test]
@@ -6855,6 +6977,59 @@ mod tests {
         })
         .unwrap()
         .layers[0]
+    }
+
+    /// Owner fix list 2026-12-17, item 14, the D3D11 twin on every host: the
+    /// takeover's planned box is the whole canvas on 16:9 and 9:16 and the
+    /// picture is cut to cover it (cropped, never letterboxed or stretched),
+    /// on every output.
+    #[test]
+    fn windows_d3d11_takeover_covers_the_whole_canvas_at_its_own_aspect() {
+        use crate::windows_d3d11_compositor::{
+            WindowsD3d11SceneOutputTargets, WindowsD3d11SceneSourceKind,
+        };
+        for canvas in [(1280_u32, 720_u32), (720, 1280)] {
+            for image in [(1920_u32, 1080_u32), (1080, 1920), (800, 800), (4000, 600)] {
+                let layer =
+                    windows_d3d11_takeover_layer(image, WindowsD3d11SceneOutputTargets::ALL)
+                        .unwrap();
+                let planned = plan_one_layer(layer, canvas);
+                let what = format!("{image:?} on {canvas:?}");
+                assert_eq!(planned.source_kind, WindowsD3d11SceneSourceKind::Image);
+                assert_eq!(planned.output_targets, WindowsD3d11SceneOutputTargets::ALL);
+                // Cover: the box is the whole canvas and the picture's
+                // middle is cut to the canvas's aspect (one side whole).
+                assert_eq!(
+                    planned.destination,
+                    crate::windows_d3d11_compositor::WindowsD3d11PixelRect {
+                        x: 0,
+                        y: 0,
+                        width: canvas.0,
+                        height: canvas.1,
+                    },
+                    "{what}: edge to edge"
+                );
+                let [u, v, uv_width, uv_height] = planned.source_uv;
+                assert!(
+                    (uv_width - 1.0).abs() < 1e-4 || (uv_height - 1.0).abs() < 1e-4,
+                    "{what}: one side of the picture is whole: {:?}",
+                    planned.source_uv
+                );
+                assert!(
+                    (u - (1.0 - uv_width) / 2.0).abs() < 1e-4
+                        && (v - (1.0 - uv_height) / 2.0).abs() < 1e-4,
+                    "{what}: the cut is centred: {:?}",
+                    planned.source_uv
+                );
+                let shown_aspect = f64::from(uv_width) * f64::from(image.0)
+                    / (f64::from(uv_height) * f64::from(image.1));
+                let canvas_aspect = f64::from(canvas.0) / f64::from(canvas.1);
+                assert!(
+                    (shown_aspect / canvas_aspect - 1.0).abs() < 0.01,
+                    "{what}: the part shown keeps the picture's aspect (no stretch)"
+                );
+            }
+        }
     }
 
     /// Plan 168 S-B4/S-B5, the D3D11 twin on every host: the planned sprite

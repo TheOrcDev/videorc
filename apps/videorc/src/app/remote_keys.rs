@@ -86,15 +86,43 @@ fn run(key: AppRemoteIntent, cx: &mut App) {
         } => stream_manager::window::screen_swap(presenting, monitor, cx),
         // Plan 263 R7: the ring light key answers with its own reason.
         AppRemoteAction::RingLight(verb) => crate::ring_light::remote(*verb, cx),
+        // Plan 266 M8: the bell's list (JSON rides the message).
+        AppRemoteAction::NotificationList => match cx
+            .try_global::<crate::screens::notifications::Shared>()
+            .map(|shared| shared.0.clone())
+        {
+            Some(hub) => (true, Some(hub.read(cx).agent_list().to_string())),
+            None => (false, None),
+        },
+        // Plan 266 M8: an agent's Notes (the text rides the message).
+        AppRemoteAction::Notes { append, replace } => {
+            match notes::window::agent_notes(append.clone(), replace.clone(), cx) {
+                Ok(text) => (true, Some(text)),
+                Err(reason) => (false, Some(reason)),
+            }
+        }
+        // Plan 266 M5: an agent's Ring light settings.
+        AppRemoteAction::RingLightSettings {
+            brightness_percent,
+            width_permille,
+            warmth_kelvin,
+        } => crate::ring_light::agent_settings(
+            *brightness_percent,
+            *width_permille,
+            *warmth_kelvin,
+            cx,
+        ),
         action => {
             let done = match action {
                 AppRemoteAction::WindowFront(window) => window_front(*window, cx),
                 AppRemoteAction::StreamManagerFrontOrClose => {
                     stream_manager::window::front_or_close(cx)
                 }
-                AppRemoteAction::StreamManagerScreenSwap { .. } | AppRemoteAction::RingLight(_) => {
-                    unreachable!()
-                }
+                AppRemoteAction::StreamManagerScreenSwap { .. }
+                | AppRemoteAction::RingLight(_)
+                | AppRemoteAction::RingLightSettings { .. }
+                | AppRemoteAction::Notes { .. }
+                | AppRemoteAction::NotificationList => unreachable!(),
             };
             if done {
                 accepted()
@@ -118,6 +146,21 @@ fn window_front(window: RemoteWindow, cx: &mut App) -> bool {
         RemoteWindow::Comments => {
             stream_manager::window::show(cx);
             stream_manager::window::handle(cx).is_some()
+        }
+        // Plan 266 M1: an agent's open_window on a page, as its sidebar row
+        // opens it; the main window comes up.
+        RemoteWindow::Page(page) => {
+            crate::app::exit::ExitGuard::show_main_window(cx);
+            let Some(main) = crate::app::exit::ExitGuard::main_window(cx)
+                .and_then(|handle| handle.downcast::<crate::app::shell::Shell>())
+            else {
+                return false;
+            };
+            main.update(cx, |shell, window, cx| {
+                shell.open_page(page, window, cx);
+                window.activate_window();
+            })
+            .is_ok()
         }
         RemoteWindow::Preview => {
             let preview = cx

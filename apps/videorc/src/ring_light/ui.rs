@@ -48,6 +48,19 @@ pub const EDGES_LABEL: &str = "Edges";
 pub const AUTO_ON_LABEL: &str = "Turn on when I record or go live";
 pub const CAMERA_SCREEN_LINE: &str = "Your camera is on this screen.";
 pub const MORE_LIGHT_LINE: &str = "For more light, turn up your screen's brightness.";
+/// Under Brightness on a screen with extended range (EDR): the top of the
+/// slider lights past its standard white (`Look::intensity`).
+pub const BOOST_LINE: &str = "The top of the slider uses your screen's full brightness.";
+
+/// The line under Brightness for a screen that can light `headroom` times
+/// its standard white.
+pub fn brightness_line(headroom: Option<f64>) -> &'static str {
+    if headroom.is_some_and(|headroom| headroom > 1.0) {
+        BOOST_LINE
+    } else {
+        MORE_LIGHT_LINE
+    }
+}
 
 /// "Studio Display was disconnected. The ring light comes back when you
 /// connect it."
@@ -87,6 +100,9 @@ pub struct RingLightPanel {
     placement: Placement,
     open: bool,
     sliders: Option<Sliders>,
+    /// Audit U5: the Studio's control says "Ring light" beside its bulb
+    /// while the row has room (the Studio page says when).
+    words: bool,
     _observe: Subscription,
 }
 
@@ -117,7 +133,16 @@ impl RingLightPanel {
             placement,
             open: false,
             sliders: None,
+            words: true,
             _observe: observe,
+        }
+    }
+
+    /// Audit U5: whether the Studio's control has room for its words.
+    pub fn set_words_shown(&mut self, words: bool, cx: &mut Context<Self>) {
+        if self.words != words {
+            self.words = words;
+            cx.notify();
         }
     }
 
@@ -222,6 +247,12 @@ impl RingLightPanel {
             _ => None,
         });
         let capture_note = core.capture_note();
+        let brightness_words = brightness_line(picked.as_ref().and_then(|picked| {
+            screens
+                .iter()
+                .find(|screen| &screen.id == picked)
+                .map(|screen| screen.headroom)
+        }));
         let camera_on_picked = picked
             .as_ref()
             .is_some_and(|picked| camera_screen(&screens, core.camera_builtin()) == Some(picked));
@@ -351,7 +382,7 @@ impl RingLightPanel {
                                 .accessibility_label(BRIGHTNESS_LABEL)
                                 .disabled(disabled),
                         )
-                        .child(line("ring-light-more-light", MORE_LIGHT_LINE.to_string())),
+                        .child(line("ring-light-more-light", brightness_words.to_string())),
                 )
                 .child(
                     div()
@@ -483,9 +514,22 @@ impl Render for RingLightPanel {
             }
             Placement::Studio => {
                 let toggle = self.controller.clone();
-                let mut item = ToggleItem::new("on", LABEL)
-                    .child(icon(IconName::Lightbulb, 16., hsla(t.foreground)))
-                    .disabled(reason.is_some());
+                let bulb = icon(IconName::Lightbulb, 16., hsla(t.foreground));
+                let mut item = if self.words {
+                    // Audit U5: the bulb and its name, a chip with a
+                    // leading mark.
+                    ToggleItem::new("on", LABEL).chip(true).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(bulb)
+                            .child(LABEL),
+                    )
+                } else {
+                    ToggleItem::new("on", LABEL).child(bulb)
+                }
+                .disabled(reason.is_some());
                 item = item.tooltip(
                     reason
                         .clone()
@@ -559,6 +603,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_brightness_line_says_what_the_top_of_the_slider_does() {
+        assert_eq!(brightness_line(Some(5.0)), BOOST_LINE);
+        assert_eq!(brightness_line(Some(1.0)), MORE_LIGHT_LINE);
+        assert_eq!(brightness_line(None), MORE_LIGHT_LINE);
+    }
+
     /// `docs/ui-copy.md`: sentence case, no em dash, a full stop on a line.
     #[test]
     fn the_copy_is_sentence_case_without_em_dashes() {
@@ -568,13 +619,19 @@ mod tests {
             AUTO_ON_LABEL,
             CAMERA_SCREEN_LINE,
             MORE_LIGHT_LINE,
+            BOOST_LINE,
             SHOWS_IN_CAPTURE,
         ] {
             assert!(!words.contains('\u{2014}'), "{words}");
             let mut chars = words.chars();
             assert!(chars.next().is_some_and(char::is_uppercase), "{words}");
         }
-        for line in [CAMERA_SCREEN_LINE, MORE_LIGHT_LINE, SHOWS_IN_CAPTURE] {
+        for line in [
+            CAMERA_SCREEN_LINE,
+            MORE_LIGHT_LINE,
+            BOOST_LINE,
+            SHOWS_IN_CAPTURE,
+        ] {
             assert!(line.ends_with('.'), "{line}");
         }
     }

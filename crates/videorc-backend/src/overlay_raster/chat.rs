@@ -210,6 +210,7 @@ fn layout(state: &ChatBoxState, emotes: &DecodedImages) -> Option<Layout> {
                 &message.tokens(),
                 metrics.text_font_px,
                 metrics.max_text_width_px,
+                card::MAX_TEXT_LINES,
                 emotes,
             );
             let height_px = identity_height_px

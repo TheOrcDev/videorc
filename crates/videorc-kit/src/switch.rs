@@ -11,7 +11,7 @@ use gpui::{App, ElementId, IntoElement, SharedString, Window, div, prelude::*, p
 use crate::{
     chrome::{self, Direction, box_shadow},
     theme::{Appearance, faded_over, ground, hsla, is_forced, resolve, with_alpha},
-    tokens::{Color, Shadow, Stop},
+    tokens::{Color, Shadow, Stop, Theme},
 };
 
 type ChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -146,6 +146,22 @@ pub(crate) fn knob(stops: &'static [Stop], drop: Color, ring: Color, size: f32) 
         .child(chrome::bead(stops))
 }
 
+/// A disabled track's fill: its own tone (the chrome's flat face on, the
+/// recessed input off) faded to half over the ground.
+fn disabled_track(t: &Theme, on: bool, ground: Color) -> Color {
+    let track = if on {
+        t.chrome_fill_flat
+    } else {
+        with_alpha(t.input, 0.9)
+    };
+    faded_over(track, ground, 0.5)
+}
+
+/// A disabled track's rim: the hairline over the ground, never faded.
+fn disabled_rim(t: &Theme, ground: Color) -> Color {
+    faded_over(t.border, ground, 1.0)
+}
+
 impl RenderOnce for Switch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = resolve(self.appearance, window, cx);
@@ -208,20 +224,22 @@ impl RenderOnce for Switch {
                 );
         }
         if self.disabled {
-            // Flat and pre-blended over the ground, as Chromium's group fade
-            // reads: the track's tone and a plain knob.
-            let track = if on {
-                t.chrome_fill_flat
-            } else {
-                with_alpha(t.input, 0.9)
-            };
-            return switch.bg(hsla(faded_over(track, ground, 0.5))).child(
-                div()
-                    .ml(px(offset))
-                    .size(px(size))
-                    .rounded_full()
-                    .bg(hsla(faded_over(t.knob, ground, 0.5))),
-            );
+            // Flat and pre-blended over the ground: only the track's fill and
+            // the knob fade. The hairline rim stays at full strength, so a
+            // disabled switch keeps its track and never reads as a lone dot.
+            // The 1 px rim takes 1 px of the padding.
+            return switch
+                .p(px(1.0))
+                .border_1()
+                .border_color(hsla(disabled_rim(t, ground)))
+                .bg(hsla(disabled_track(t, on, ground)))
+                .child(
+                    div()
+                        .ml(px(offset))
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(hsla(faded_over(t.knob, ground, 0.5))),
+                );
         }
         if on {
             switch
@@ -244,6 +262,39 @@ impl RenderOnce for Switch {
                 t.knob_ring,
                 size,
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::contrast_ratio;
+
+    /// A disabled switch keeps its track (the UI audit's U1: disabled, the
+    /// faded off track vanished and left a grey dot). Off and on, in every
+    /// appearance, the rim is told from the ground at least as well as an
+    /// enabled off track is, and better than the faded fill.
+    #[test]
+    fn a_disabled_track_keeps_its_rim() {
+        for appearance in Appearance::ALL {
+            let t = appearance.theme();
+            let ground = t.glass_solid;
+            let rim = contrast_ratio(disabled_rim(t, ground), ground);
+            let enabled_off =
+                contrast_ratio(faded_over(with_alpha(t.input, 0.9), ground, 1.0), ground);
+            assert!(
+                rim >= enabled_off,
+                "{appearance:?}: rim {rim:.2} under an enabled track's {enabled_off:.2}"
+            );
+            let off = contrast_ratio(disabled_track(t, false, ground), ground);
+            assert!(rim > off, "{appearance:?}: rim {rim:.2}, off fill {off:.2}");
+            // On keeps its faded chrome face, told from the ground.
+            let on = disabled_track(t, true, ground);
+            assert!(
+                contrast_ratio(on, ground) > off,
+                "{appearance:?}: on reads as off"
+            );
         }
     }
 }

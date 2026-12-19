@@ -778,6 +778,16 @@ impl PreviewScreenFrameSource {
         self.generation
     }
 
+    /// Slows this capture's CPU copies to the direct path's pace while the
+    /// lease is held (#3113). The Windows D3D11 session takes it while its
+    /// own capture draws the screen: this store's frames are then only its
+    /// stand-in, and a full-size copy of every frame costs a weak GPU what
+    /// the take and the Preview need.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn slow_cpu_copies(&self) -> Arc<PreviewScreenDirectD3d11ConsumerLease> {
+        PreviewScreenDirectD3d11ConsumerLease::acquire(&self.shared)
+    }
+
     /// The store's newest frame, when it belongs to this source's capture
     /// generation (plan 210 S3). A frame the next window published into the
     /// same store is `None` here, so a compositor still on the previous
@@ -996,7 +1006,9 @@ fn frame_capture_generation(
 
 /// Refcount lease on the Windows Graphics Capture D3D11 frame store's
 /// direct-recording consumer. While held, the capture thread throttles its
-/// CPU preview readback (the recording reads textures directly). Released
+/// CPU preview readback (the recording reads textures directly, or the
+/// Windows D3D11 session draws from its own capture: see
+/// [`PreviewScreenFrameSource::slow_cpu_copies`]). Released
 /// exactly once: explicitly by the recording stop path, or by `Drop` as the
 /// safety net when the bridge writer thread outlives stop. Releasing twice is
 /// a no-op, so the explicit release and the drop can both happen.
@@ -3284,8 +3296,157 @@ pub(crate) async fn follow_display_size(state: &AppState, devices: &[crate::prot
             restart_resized_display(state, &refused).await;
         }
     }
+    // Windows follows in `follow_windows_display_size`, which needs the
+    // listing before the change too.
     #[cfg(not(target_os = "macos"))]
     let _ = (state, devices);
+}
+
+/// What a display listing change means for the running Windows screen
+/// capture (gaps H1). Windows has no in-place resize: WGC sizes its frame
+/// pool once and FFmpeg's ddagrab opens at one size, so the captured
+/// display's new size needs a restart. A recording or stream draws no
+/// screen while a restart reopens the capture, so inside a session the
+/// restart waits for the session to end. The listed size before and after
+/// the change decides, not the running size: the FFmpeg fallback reports
+/// the session size as its native size.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsDisplayFollow {
+    Unchanged,
+    Restart,
+    AfterSession,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn listed_display_size(devices: &[crate::protocol::Device], source_id: &str) -> Option<(u32, u32)> {
+    let listed = devices.iter().find(|device| {
+        matches!(device.kind, crate::protocol::DeviceKind::Screen) && device.id == source_id
+    })?;
+    Some((
+        listed.width.filter(|width| *width > 0)?,
+        listed.height.filter(|height| *height > 0)?,
+    ))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_display_follow(
+    source: &SelectedScreenSource,
+    before: &[crate::protocol::Device],
+    after: &[crate::protocol::Device],
+    in_session: bool,
+) -> WindowsDisplayFollow {
+    if source.source_kind != PreviewScreenSourceKind::Screen || source.display_id.is_none() {
+        return WindowsDisplayFollow::Unchanged;
+    }
+    // A display that left the list (or lists no size) is the capture's own
+    // failure to report, not a size to follow.
+    let (Some(was), Some(is)) = (
+        listed_display_size(before, &source.source_id),
+        listed_display_size(after, &source.source_id),
+    ) else {
+        return WindowsDisplayFollow::Unchanged;
+    };
+    if was == is {
+        WindowsDisplayFollow::Unchanged
+    } else if in_session {
+        WindowsDisplayFollow::AfterSession
+    } else {
+        WindowsDisplayFollow::Restart
+    }
+}
+
+/// A recording or stream owns the capture, or its lock is busy (a session
+/// starting or stopping): either way, not now.
+#[cfg(target_os = "windows")]
+fn capture_session_running(state: &AppState) -> bool {
+    match state.recording.try_lock() {
+        Ok(recording) => recording.is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Follows the captured display's new size on Windows: restarts the capture
+/// under the held last frame, on the screen transition FIFO, the way macOS
+/// restarts a display whose resize was refused. Runs on its own task, so the
+/// device watch never waits for a session to end.
+#[cfg(target_os = "windows")]
+pub(crate) async fn follow_windows_display_size(
+    state: &AppState,
+    before: &[crate::protocol::Device],
+    after: &[crate::protocol::Device],
+) {
+    let Some(expected) = preview_screen_restart_snapshot(state).await else {
+        return;
+    };
+    let source = &expected.config.source;
+    let decision = windows_display_follow(source, before, after, capture_session_running(state));
+    if decision == WindowsDisplayFollow::Unchanged {
+        return;
+    }
+    tracing::info!(
+        "[videorc-capture-sizing] kind={:?} source_id={} listed={:?}->{:?} follow={}",
+        source.source_kind,
+        source.source_id,
+        listed_display_size(before, &source.source_id),
+        listed_display_size(after, &source.source_id),
+        if decision == WindowsDisplayFollow::Restart {
+            "restart"
+        } else {
+            "after-session"
+        },
+    );
+    let restart_state = state.clone();
+    state.spawn_process_task(async move {
+        // A later change or a source pick replaces the generation; the
+        // restart then finds a stale snapshot and does nothing.
+        while restart_followed_windows_display(&restart_state, &expected).await {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+/// `true` while a session holds the capture; the caller retries later.
+#[cfg(target_os = "windows")]
+async fn restart_followed_windows_display(
+    state: &AppState,
+    expected: &PreviewScreenRestartSnapshot,
+) -> bool {
+    // Cheap answers first, so a wait through a long take never queues on
+    // the fence each second, and a capture the user replaced ends it.
+    if preview_screen_restart_snapshot(state).await.as_ref() != Some(expected) {
+        return false;
+    }
+    if capture_session_running(state) {
+        return true;
+    }
+    let attempt = {
+        // Session start takes this fence and then drains earlier source
+        // transitions, so no session can start between the check and the
+        // queued restart.
+        let _session_start_source_transition_fence = state
+            .session_start_source_transition_fence
+            .clone()
+            .lock_owned()
+            .await;
+        if state.process_shutdown_requested() {
+            return false;
+        }
+        if capture_session_running(state) {
+            return true;
+        }
+        let transition = acquire_preview_screen_transition(state).await;
+        let prepared = begin_forced_screen_restart(state, expected, None).await;
+        let attempt = prepared.map(|prepared| {
+            queue_forced_preview_screen_restart(state, prepared, "display-resized")
+        });
+        drop(transition);
+        attempt
+    };
+    if let Some(attempt) = attempt {
+        let _ = complete_force_restart_preview_screen(state, attempt).await;
+    }
+    false
 }
 
 /// Admits the resize on the FIFO like any screen transition, so no start,
@@ -6097,6 +6258,13 @@ fn matched_protected_window_ids_of(
         .clone()
 }
 
+/// Windows and Linux capture a screen or window at its own size, so the
+/// source's native size is the size of the frames it delivers. macOS may
+/// scale a capture below the display's size (the native size is the
+/// display's, not the frame's) and follows a display resize itself
+/// (`queue_display_resize`).
+const NATIVE_SIZE_IS_FRAME_SIZE: bool = !cfg!(target_os = "macos");
+
 fn apply_screen_snapshot_to_status(
     status: &mut PreviewScreenStatus,
     snapshot: &ScreenSharedSnapshot,
@@ -6113,6 +6281,12 @@ fn apply_screen_snapshot_to_status(
         status.height = Some(frame.height);
         status.actual_width = Some(frame.width);
         status.actual_height = Some(frame.height);
+        if NATIVE_SIZE_IS_FRAME_SIZE {
+            // Sources' size line reads the native size. A display or window
+            // that changes size mid-session changes it here too.
+            status.native_width = Some(frame.width);
+            status.native_height = Some(frame.height);
+        }
         status.iosurface_available =
             Some(frame.source_iosurface.is_some() || frame.source_pixel_buffer.is_some());
         status.d3d11_texture_available = Some(snapshot.latest_d3d11_frame.is_some());
@@ -9961,6 +10135,46 @@ mod tests {
         assert_eq!(status.matched_protected_window_ids, None);
     }
 
+    /// A display set from 1024x768 to 1280x800 mid-session (the Win11 VM
+    /// check of #3182): the status's size follows the frames, so Sources
+    /// says the new size. On macOS the native size stays the display's
+    /// (the capture may be scaled below it); its resize path updates it.
+    #[test]
+    fn the_status_size_follows_a_display_that_changes_size() {
+        let shared = Arc::new(StdMutex::new(PreviewScreenShared::default()));
+        let publish = |sequence: u64, width: u32, height: u32| {
+            shared.lock().unwrap().frame_store.publish(
+                sequence,
+                width,
+                height,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                vec![0; (width * height * 4) as usize],
+            );
+        };
+        let mut status = idle_status(None);
+        status.native_width = Some(1024);
+        status.native_height = Some(768);
+
+        publish(1, 1024, 768);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!((status.width, status.height), (Some(1024), Some(768)));
+        assert_eq!(
+            (status.native_width, status.native_height),
+            (Some(1024), Some(768))
+        );
+
+        publish(2, 1280, 800);
+        apply_screen_snapshot_to_status(&mut status, &screen_shared_snapshot(&shared), 30);
+        assert_eq!((status.width, status.height), (Some(1280), Some(800)));
+        let expected_native = if NATIVE_SIZE_IS_FRAME_SIZE {
+            (Some(1280), Some(800))
+        } else {
+            (Some(1024), Some(768))
+        };
+        assert_eq!((status.native_width, status.native_height), expected_native);
+    }
+
     /// Plan 210 S3: a frame's screen rectangle attributes it to a target
     /// while a swap is in flight, whichever side of the completion it lands.
     #[test]
@@ -10182,6 +10396,107 @@ mod tests {
         assert_eq!(
             screen_swap_eligibility(&active, &portal, &key(&video), true),
             Err("the next source is not a ScreenCaptureKit window or display")
+        );
+    }
+
+    #[test]
+    fn a_windows_display_restarts_at_a_new_listed_size_and_waits_out_a_session() {
+        use crate::protocol::{Device, DeviceKind, DeviceStatus};
+        use WindowsDisplayFollow::{AfterSession, Restart, Unchanged};
+
+        let screen = |id: &str, size: Option<(u32, u32)>| Device {
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            id: id.to_string(),
+            name: "Generic PnP Monitor".to_string(),
+            kind: DeviceKind::Screen,
+            status: DeviceStatus::Available,
+            detail: None,
+            width: size.map(|(width, _)| width),
+            height: size.map(|(_, height)| height),
+        };
+        let captured = "screen:windows-dxgi:0000000000012345:0";
+        let other = "screen:windows-dxgi:0000000000012345:1";
+        let display = SelectedScreenSource {
+            source_id: captured.to_string(),
+            source_kind: PreviewScreenSourceKind::Screen,
+            callback_cadence: ScreenCaptureCallbackCadence::DamageDriven,
+            display_id: Some(0),
+            window_id: None,
+        };
+        let before = [
+            screen(captured, Some((1920, 1080))),
+            screen(other, Some((2560, 1440))),
+        ];
+        let resized = [
+            screen(captured, Some((1280, 720))),
+            screen(other, Some((2560, 1440))),
+        ];
+
+        // The captured display changed size: restart now, or after the take.
+        assert_eq!(
+            windows_display_follow(&display, &before, &resized, false),
+            Restart
+        );
+        assert_eq!(
+            windows_display_follow(&display, &before, &resized, true),
+            AfterSession
+        );
+        // No size change (a camera or mic plug), with or without a session.
+        assert_eq!(
+            windows_display_follow(&display, &before, &before, false),
+            Unchanged
+        );
+        assert_eq!(
+            windows_display_follow(&display, &before, &before, true),
+            Unchanged
+        );
+        // Another display changed size: not this capture's.
+        let other_resized = [
+            screen(captured, Some((1920, 1080))),
+            screen(other, Some((3840, 2160))),
+        ];
+        assert_eq!(
+            windows_display_follow(&display, &before, &other_resized, false),
+            Unchanged
+        );
+        // Unplugged or listed without a size: nothing to follow.
+        assert_eq!(
+            windows_display_follow(
+                &display,
+                &before,
+                &[screen(other, Some((2560, 1440)))],
+                false
+            ),
+            Unchanged
+        );
+        assert_eq!(
+            windows_display_follow(&display, &before, &[screen(captured, None)], false),
+            Unchanged
+        );
+        assert_eq!(
+            windows_display_follow(&display, &[], &resized, false),
+            Unchanged
+        );
+        // A window capture or a display with no output index never restarts.
+        let window = SelectedScreenSource {
+            source_kind: PreviewScreenSourceKind::Window,
+            display_id: None,
+            ..display.clone()
+        };
+        assert_eq!(
+            windows_display_follow(&window, &before, &resized, false),
+            Unchanged
+        );
+        let desktop = SelectedScreenSource {
+            display_id: None,
+            ..display.clone()
+        };
+        assert_eq!(
+            windows_display_follow(&desktop, &before, &resized, false),
+            Unchanged
         );
     }
 

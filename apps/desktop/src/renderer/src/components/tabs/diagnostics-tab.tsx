@@ -245,9 +245,7 @@ export function DiagnosticsTab(): ReactElement {
           <Alert data-testid="health-ffmpeg-missing" variant="warning">
             <AlertTitle>Videorc&apos;s recorder isn&apos;t available</AlertTitle>
             <AlertDescription>
-              {import.meta.env.DEV
-                ? 'For local development, install FFmpeg with “brew install ffmpeg”.'
-                : 'It ships with Videorc, so this usually means the install is damaged. Reinstall Videorc.'}
+              {ffmpegMissingCopy(import.meta.env.DEV, platform ?? 'darwin')}
             </AlertDescription>
           </Alert>
         ) : null}
@@ -1252,6 +1250,14 @@ function formatOptionalCounter(value?: number): string {
 
 function formatFrameLag(value?: number): string {
   return typeof value === 'number' ? plural(Math.round(value), 'frame') : NO_VALUE
+}
+
+/** The missing recorder's next step. "brew install ffmpeg" only helps a
+ *  macOS development build; everywhere else FFmpeg ships with Videorc (B11). */
+export function ffmpegMissingCopy(development: boolean, platform: string): string {
+  return development && isMacPlatform(platform)
+    ? 'For local development, install FFmpeg with “brew install ffmpeg”.'
+    : 'It ships with Videorc, so this usually means the install is damaged. Reinstall Videorc.'
 }
 
 export function formatSlowestPhase(snapshot: Parameters<typeof slowestTimelinePhase>[0]): string {

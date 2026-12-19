@@ -32,7 +32,8 @@ export const CI_SCOPE_EVENTS_WITH_DIFF = Object.freeze(['pull_request', 'push'])
 const DOCS_RECORD_PREFIXES = Object.freeze([
   'docs/releases/',
   'docs/acceptance/windows-alpha/',
-  'docs/acceptance/linux-alpha/'
+  'docs/acceptance/linux-alpha/',
+  'docs/acceptance/linux-beta/'
 ])
 
 const VERSION_RELEASE_FILES = Object.freeze(['apps/desktop/package.json'])

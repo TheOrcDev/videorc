@@ -46,17 +46,15 @@ pub mod copy {
     }
 }
 
-/// `releaseTrackLabel`: Development unpackaged; Alpha on Windows and Linux,
-/// Beta on macOS.
-pub fn release_track_label(platform: &str, packaged: bool) -> &'static str {
+/// `releaseTrackLabel`: Development unpackaged; Beta on every platform once
+/// packaged (Linux from 0.39.2, owner 2026-12-16; the GPUI Windows app ships
+/// as a Beta from 0.39.7). Electron's Windows build is still an Alpha, but
+/// that is Electron's label, not this app's.
+pub fn release_track_label(_platform: &str, packaged: bool) -> &'static str {
     if !packaged {
         return "Development";
     }
-    if platform == "win32" || platform == "linux" {
-        "Alpha"
-    } else {
-        "Beta"
-    }
+    "Beta"
 }
 
 /// The update row's one control.
@@ -426,7 +424,10 @@ mod tests {
     fn the_track_and_the_links_are_electrons() {
         assert_eq!(release_track_label("darwin", false), "Development");
         assert_eq!(release_track_label("darwin", true), "Beta");
-        assert_eq!(release_track_label("win32", true), "Alpha");
+        assert_eq!(release_track_label("win32", true), "Beta");
+        assert_eq!(release_track_label("win32", false), "Development");
+        assert_eq!(release_track_label("linux", true), "Beta");
+        assert_eq!(release_track_label("linux", false), "Development");
         assert_eq!(
             web_link("https://www.videorc.com", "download"),
             "https://www.videorc.com/download"

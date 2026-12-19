@@ -19,9 +19,10 @@
 //!
 //! On Linux the sink is the live preview's presenter ([`crate::linux`]): a
 //! `wl_subsurface` or an X11 child window above GPUI's drawing, so the
-//! display server draws the video and GPUI never redraws per frame. Windows
-//! has no presenter yet (plan 260 S2.3b brings the live preview's): the
-//! sound and the controls work and the slot says the picture is missing.
+//! display server draws the video and GPUI never redraws per frame. On
+//! Windows it is the live preview's image presenter ([`crate::gpui_image`],
+//! plan 260 B1): the reader copies each frame into its one-frame mailbox and
+//! the app paints the newest as a GPUI image in the player's slot (gap B5).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,9 +54,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How often the feed reads the presenter's count and, until the ring is
 /// known, asks for it.
 const TICK: Duration = Duration::from_millis(100);
-
-/// Whether this platform draws the player's picture (Linux's presenter).
-pub const DRAWS_PICTURE: bool = cfg!(target_os = "linux");
 
 /// What the UI reads: the backend's status, what was presented, and the
 /// connection (the macOS element's view, field for field).
@@ -441,15 +439,23 @@ async fn session(
     outcome
 }
 
-/// The player's element, owned by the UI thread: on Linux its own
-/// presenter, which the Library page places on the player's slot.
-// Windows keeps the placement for the presenter S2.3b brings.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// The player's element, owned by the UI thread: its own presenter, which
+/// the Library page places on the player's slot (Linux's child, Windows'
+/// GPUI image).
 pub struct PlaybackElement {
     feed: Option<PlaybackFeed>,
     #[cfg(target_os = "linux")]
     presenter: Option<crate::linux::Presenter>,
+    /// Windows: the mailbox the app paints from. Made with the element, so
+    /// the app sets its waker before the first frame can arrive.
+    #[cfg(not(target_os = "linux"))]
+    image: crate::gpui_image::Presenter,
+    /// The image presenter is the reader's sink.
+    #[cfg(not(target_os = "linux"))]
+    image_attached: bool,
     rect: Option<LayerRect>,
+    /// X11 places in device pixels; GPUI's image needs only the points.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     scale: f64,
     visible: bool,
     logger: Logger,
@@ -466,6 +472,10 @@ impl PlaybackElement {
             feed: Some(feed),
             #[cfg(target_os = "linux")]
             presenter: None,
+            #[cfg(not(target_os = "linux"))]
+            image: crate::gpui_image::Presenter::start(),
+            #[cfg(not(target_os = "linux"))]
+            image_attached: false,
             rect: None,
             scale: 1.0,
             visible: true,
@@ -475,8 +485,8 @@ impl PlaybackElement {
 
     /// Linux: builds the presenter's child in `window` (a subsurface under
     /// Wayland, a child window under X11), above GPUI's drawing, and hands
-    /// it to the frame reader. Windows has no presenter yet: nothing to
-    /// attach, the sound and the controls work without the picture.
+    /// it to the frame reader. Windows: hands the image presenter to the
+    /// reader; the app paints its frames (see [`Self::image_presenter`]).
     #[cfg(target_os = "linux")]
     pub fn attach(&mut self, window: &dyn crate::linux::NativeHost) -> Result<(), String> {
         self.presenter = None;
@@ -500,7 +510,33 @@ impl PlaybackElement {
 
     #[cfg(not(target_os = "linux"))]
     pub fn attach<W: ?Sized>(&mut self, _window: &W) -> Result<(), String> {
+        self.image.set_hidden(!self.visible);
+        if let Some(rect) = self.rect {
+            self.image.set_placement(rect);
+        }
+        let sinks = CpuSinks {
+            presenter: Some(self.image.client()),
+            ..CpuSinks::default()
+        };
+        self.image_attached = true;
+        self.send(PlaybackCommand::Sinks(sinks));
         Ok(())
+    }
+
+    /// Windows: the mailbox of frames for the slot. The app sets its waker
+    /// before [`Self::attach`] and paints [`gpui_image::Presenter::take_latest`]
+    /// on each wake; a hidden or unplaced slot is never woken for.
+    ///
+    /// [`gpui_image::Presenter::take_latest`]: crate::gpui_image::Presenter::take_latest
+    #[cfg(not(target_os = "linux"))]
+    pub fn image_presenter(&self) -> &crate::gpui_image::Presenter {
+        &self.image
+    }
+
+    /// Whether the host shows the picture now (the open recording's first
+    /// frame reached the presenter).
+    pub fn visible(&self) -> bool {
+        self.visible
     }
 
     /// Takes the child out of its window; the playback stays.
@@ -509,6 +545,10 @@ impl PlaybackElement {
         #[cfg(target_os = "linux")]
         {
             self.presenter = None;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.image_attached = false;
         }
         self.rect = None;
     }
@@ -520,7 +560,7 @@ impl PlaybackElement {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            self.image_attached
         }
     }
 
@@ -534,6 +574,10 @@ impl PlaybackElement {
         if let Some(presenter) = self.presenter.as_mut() {
             return presenter.set_placement(crate::linux::Placement { rect, scale });
         }
+        #[cfg(not(target_os = "linux"))]
+        if self.image_attached {
+            return self.image.set_placement(rect);
+        }
         false
     }
 
@@ -545,6 +589,8 @@ impl PlaybackElement {
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.set_hidden(!visible);
         }
+        #[cfg(not(target_os = "linux"))]
+        self.image.set_hidden(!visible);
         // Shown: the frame it only acknowledged while hidden, again (it goes
         // to the presenter after the unhide, on the same command channel).
         if shown_now {
@@ -616,6 +662,55 @@ mod tests {
     fn a_ring_is_read_only_once_the_backend_has_one() {
         assert!(ring_of(json!({ "open": true, "ringsCreated": 0, "framesWritten": 0 })).is_none());
         assert!(ring_of(json!(null)).is_none());
+    }
+
+    /// Gap B5: Windows' element hands its slot to the GPUI image presenter,
+    /// so the reader's frames reach a mailbox the app paints, and the host's
+    /// hide (a new recording opening) is the presenter's.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn windows_paints_through_the_image_presenter_on_the_slot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_state, state_rx) = watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let mut element =
+            PlaybackElement::start(runtime.handle(), state_rx, Logger::new(None, false)).unwrap();
+        let rect = LayerRect::new(24.0, 80.0, 640.0, 360.0);
+        element.set_visible(false);
+        // Placed before the attach: the attach hands the place over.
+        assert!(
+            !element.place(rect, 2.0),
+            "nothing to move before the attach"
+        );
+        assert!(!element.attached());
+        element.attach(&()).unwrap();
+        assert!(element.attached());
+        let presenter = element.image_presenter();
+        assert_eq!(presenter.placement(), Some(rect));
+        assert!(presenter.hidden(), "hidden until the first frame is shown");
+        assert!(!presenter.shows());
+        element.set_visible(true);
+        assert!(element.visible());
+        assert!(element.image_presenter().shows());
+        // A frame the reader hands over lands in the mailbox the app takes.
+        let pixels = vec![0x40_u8; 16 * 2];
+        let report = element
+            .image_presenter()
+            .client()
+            .present(&pixels, 4, 2, 16, 3);
+        assert!(report.shown);
+        assert_eq!(
+            element.image_presenter().take_latest().map(|f| f.frame_id),
+            Some(3)
+        );
+        element.detach();
+        assert!(!element.attached());
+        element.stop();
     }
 
     #[test]

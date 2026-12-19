@@ -1966,6 +1966,7 @@ mod runtime {
         frame_pool: Direct3D11CaptureFramePool,
         session: GraphicsCaptureSession,
         frame_arrived_token: i64,
+        item_closed_token: Option<i64>,
         callback_count: Arc<AtomicU64>,
         drained_callback_count: u64,
         diagnostics: WindowsD3d11CaptureDiagnostics,
@@ -2136,6 +2137,18 @@ mod runtime {
                     format!("registering WGC FrameArrived callback failed: {error}"),
                 )
             })?;
+            // B7: Windows closes a capture item when its display or window goes
+            // away. The pool then delivers nothing more and raises no error,
+            // so mark the session's capture disturbed: its quality check keeps
+            // the plain freeze rule. A failed registration only loses that.
+            let item_closed_token = item
+                .Closed(
+                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(|_item, _args| {
+                        crate::diagnostics::mark_session_capture_disturbed();
+                        Ok(())
+                    }),
+                )
+                .ok();
             // Cursor exclusion was set and read back before this call. No GPU
             // work occurs in FrameArrived; the media thread drains frames.
             session.StartCapture().map_err(|error| {
@@ -2151,6 +2164,7 @@ mod runtime {
                 frame_pool,
                 session,
                 frame_arrived_token,
+                item_closed_token,
                 callback_count,
                 drained_callback_count: 0,
                 diagnostics: WindowsD3d11CaptureDiagnostics::for_plan(plan),
@@ -2248,6 +2262,9 @@ mod runtime {
 
     impl Drop for WindowsD3d11WgcMonitorCapture {
         fn drop(&mut self) {
+            if let Some(token) = self.item_closed_token.take() {
+                let _ = self.item.RemoveClosed(token);
+            }
             let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
             let _ = self
                 .session

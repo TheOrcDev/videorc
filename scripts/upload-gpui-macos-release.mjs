@@ -22,6 +22,14 @@
 // into a folder that can then be served as a loopback feed. --upload is the
 // owner's: it needs the release upload credentials of the release skill in the
 // environment and --confirm-version equal to the feed's version.
+//
+// Windows (gaps B1): `pnpm release:upload:gpui:windows -- --dir <candidate dir>`
+// (the same as `--platform windows`), with the same modes. <candidate dir> is the
+// GPUI signing job's workflow artifact (`gpui-windows-release.mjs`): the signed
+// installer, `latest.yml`, `release.json`, its `.sha256` and the signing job's
+// record, all checked against each other before a plan is made. It writes
+// `updates/gpui/windows/` only. Authenticode is re-read when this runs on
+// Windows; elsewhere the signing job's record, bound by SHA-256, stands for it.
 import path from 'node:path'
 
 import { createFakeS3Target } from './lib/fake-s3-target.mjs'
@@ -29,23 +37,31 @@ import {
   describeGpuiUploadOrigins,
   formatGpuiUploadPlan,
   planGpuiMacUpload,
+  planGpuiWindowsUpload,
   publishGpuiMacUpload,
   verifyGpuiMacUpload,
   zippedAppNotarization
 } from './lib/gpui-release-upload.mjs'
+import { authenticodeReader } from './lib/gpui-windows-release.mjs'
 import { planReleaseUploadOrigins } from './lib/release-upload-origins.mjs'
 
-const log = (line) => console.log(`[release:upload:gpui:macos] ${line}`)
-const USAGE =
-  'pnpm release:upload:gpui:macos -- --dir <feed dir> [--fake-target DIR] [--verify] [--upload --confirm-version X.Y.Z] [--allow-unnotarized] [--json]'
+let tag = 'release:upload:gpui:macos'
+const log = (line) => console.log(`[${tag}] ${line}`)
+const USAGE = [
+  'pnpm release:upload:gpui:macos -- --dir <feed dir> [--fake-target DIR] [--verify] [--upload --confirm-version X.Y.Z] [--allow-unnotarized] [--json]',
+  'pnpm release:upload:gpui:windows -- --dir <candidate dir> [--release-id X.Y.Z-beta.N] [--fake-target DIR] [--verify] [--upload --confirm-version X.Y.Z] [--json]'
+].join('\n')
 
 function parseArgs(argv) {
   const options = {}
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--') continue
-    if (['--dir', '--fake-target', '--confirm-version'].includes(arg)) {
+    if (
+      ['--dir', '--fake-target', '--confirm-version', '--platform', '--release-id'].includes(arg)
+    ) {
       if (index + 1 >= argv.length) throw new Error(`${arg} needs a value`)
+      if (options[arg.slice(2)] !== undefined) throw new Error(`${arg} is given twice`)
       options[arg.slice(2)] = argv[++index]
     } else if (arg === '--upload') options.upload = true
     else if (arg === '--verify') options.verify = true
@@ -65,7 +81,18 @@ async function main() {
     console.log(USAGE)
     return
   }
+  const platform = options.platform ?? 'macos'
+  if (!['macos', 'windows'].includes(platform)) {
+    throw new Error(`--platform is macos or windows\n${USAGE}`)
+  }
+  tag = `release:upload:gpui:${platform}`
   if (!options.dir) throw new Error(`--dir is required\n${USAGE}`)
+  if (platform === 'windows' && options.allowUnnotarized) {
+    throw new Error('--allow-unnotarized is a macOS flag: a Windows candidate has no ticket')
+  }
+  if (platform === 'macos' && options['release-id']) {
+    throw new Error('--release-id is for Windows: the macOS feed is named by its version')
+  }
   if (options.upload && options['fake-target']) {
     throw new Error('--upload and --fake-target are different targets: pick one')
   }
@@ -75,8 +102,21 @@ async function main() {
   if (options.upload && options.verify)
     throw new Error('--verify reads back; run it after --upload')
 
-  const plan = await planGpuiMacUpload({ dir: path.resolve(options.dir) })
-  if (options.allowUnnotarized) {
+  const plan =
+    platform === 'windows'
+      ? await planGpuiWindowsUpload({
+          dir: path.resolve(options.dir),
+          expect: { releaseId: options['release-id'] },
+          readSignature: authenticodeReader()
+        })
+      : await planGpuiMacUpload({ dir: path.resolve(options.dir) })
+  if (platform === 'windows') {
+    log(
+      process.platform === 'win32'
+        ? `the installer's Authenticode signature was re-read here: Valid, timestamped, the manifest's publisher`
+        : `WARNING not Windows: Authenticode is not re-read here (the signing job's record, bound by SHA-256, says Valid)`
+    )
+  } else if (options.allowUnnotarized) {
     log('WARNING --allow-unnotarized: the zipped app was not checked for a ticket')
   } else {
     const zip = plan.artifacts[0].path
@@ -141,7 +181,7 @@ async function main() {
         log(`[${target}] ${result.action} ${artifact.objectKey}`)
     })
     log(
-      `FAKE TARGET: published into ${fake.root} (serve it as the feed root; nothing left this Mac)`
+      `FAKE TARGET: published into ${fake.root} (serve it as the feed root; nothing left this computer)`
     )
     return
   }
@@ -173,17 +213,15 @@ async function main() {
   })
   if (originPlan.blocked.length) {
     log(
-      `WARNING published WITHOUT ${originPlan.blocked.map((origin) => origin.name).join(', ')}. Run the same command again once it answers: the zip is reused where it is, the feed file skipped where it matches.`
+      `WARNING published WITHOUT ${originPlan.blocked.map((origin) => origin.name).join(', ')}. Run the same command again once it answers: the ${platform === 'windows' ? 'installer' : 'zip'} is reused where it is, the feed file skipped where it matches.`
     )
   }
   log(
-    `PASS: ${plan.version} is under ${plan.prefix}/ on ${originPlan.reachable.map((origin) => origin.name).join(', ')}. The feed stays dark until VIDEORC_GPUI_UPDATE_FEED is on.`
+    `PASS: ${plan.version} is under ${plan.prefix}/ on ${originPlan.reachable.map((origin) => origin.name).join(', ')}. ${platform === 'windows' ? 'With VIDEORC_GPUI_UPDATE_FEED on, every GPUI Windows install reads it at its next check.' : 'The feed stays dark until VIDEORC_GPUI_UPDATE_FEED is on.'}`
   )
 }
 
 main().catch((error) => {
-  console.error(
-    `[release:upload:gpui:macos] FAIL (${error instanceof Error ? error.message : error})`
-  )
+  console.error(`[${tag}] FAIL (${error instanceof Error ? error.message : error})`)
   process.exitCode = 1
 })

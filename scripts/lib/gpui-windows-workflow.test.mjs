@@ -49,7 +49,7 @@ test('every pnpm script the GPUI Windows job calls exists', () => {
     }
   }
   for (const name of [
-    'package:backend',
+    'package:backend:gpui:windows',
     'package:gpui:windows',
     'smoke:first-run',
     'smoke:recording-native-preview',
@@ -214,7 +214,7 @@ test('W199: the release build takes the static CRT from .cargo/config.toml and p
   // the config's target rustflags and bring VCRUNTIME140.dll back.
   assert.doesNotMatch(text, /RUSTFLAGS/)
   const build = steps.find((step) => step.id === 'release-build')
-  assert.match(build.run, /pnpm package:backend/)
+  assert.match(build.run, /pnpm package:backend:gpui:windows/)
   assert.match(build.run, /cargo build --release --locked -p videorc-app --bin Videorc/)
   // package:gpui:windows runs scripts/lib/windows-pe-imports.mjs on the staging folder.
   const pack = steps.find((step) => step.id === 'package')

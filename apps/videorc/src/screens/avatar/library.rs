@@ -4,6 +4,7 @@
 //! Alive on one that does not move uses it, then opens the Alive creator.
 //! Nothing toasts: the card and the look are the confirmation.
 
+use crate::screens::dialogs::submit_on_enter;
 use gpui::{
     AnyElement, Context, Focusable, ImageSource, ObjectFit, SharedString, Window, div, img,
     prelude::*, px,
@@ -537,11 +538,19 @@ pub fn edit_dialog(
                 .flex_col()
                 .gap(px(6.))
                 .child(field_label(words::NAME_LABEL))
-                .child(
+                // Enter saves, as the button does, and never closes the
+                // dialog under a save in flight (`save_edit` waits for the
+                // backend's answer; Win11 VM grind B1). The Edit personality
+                // mode's Textareas keep Enter for a new line.
+                .child(submit_on_enter(
+                    {
+                        let entity = entity.clone();
+                        move |_, _, cx| entity.update(cx, |screen, cx| screen.save_edit(cx))
+                    },
                     Input::new("avatar-library-name", &edit.name)
                         .accessibility_label(words::NAME_LABEL)
                         .invalid(text_length(name.trim()) > NAME_MAX_CHARS),
-                )
+                ))
                 .child(help(words::NAME_HELP.into())),
         );
     } else {
@@ -626,12 +635,17 @@ pub fn edit_dialog(
                 .disabled(saving)
                 .on_click(move |_, _, cx| cancel.update(cx, |screen, cx| screen.close_edit(cx))),
         )
-        .footer(
+        // Enter on the focused button saves too (never Cancel).
+        .footer(submit_on_enter(
+            {
+                let entity = entity.clone();
+                move |_, _, cx| entity.update(cx, |screen, cx| screen.save_edit(cx))
+            },
             Button::new("avatar-library-save")
                 .label(if saving { words::SAVING } else { words::SAVE })
                 .disabled(!can_save || saving)
                 .on_click(move |_, _, cx| entity.update(cx, |screen, cx| screen.save_edit(cx))),
-        )
+        ))
         .into_any_element()
 }
 

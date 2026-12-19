@@ -142,6 +142,220 @@ fn the_check_words_match_the_renderers() {
 }
 
 #[test]
+fn a_recording_at_risk_is_amber_and_says_why_in_plain_words() {
+    // U6: a recording that may stutter needs a look; it has not failed.
+    let repeated = json!({
+        "recordingAtRisk": true,
+        "activeOutputMode": "record",
+        "recordingRiskReasons": [
+            "12 duplicate frame(s) re-fed to the encoder across 10 burst(s), max run 3 (compositor under-run)",
+            "encoder source freshness over 100ms budget (p95 age 140ms)",
+        ],
+    });
+    assert_eq!(recording_check(f(&repeated)), words("At risk", Tone::Warn));
+    // U7: one plain sentence leads; the raw reasons are only copied.
+    assert_eq!(
+        recording_risk_summary(f(&repeated)),
+        "Videorc repeated 12 frames because the picture was late. Close heavy apps or lower the frame rate. 1 more cause is in Copy details."
+    );
+    assert_eq!(
+        recording_risk_details(f(&repeated)).as_deref(),
+        Some(
+            "12 duplicate frame(s) re-fed to the encoder across 10 burst(s), max run 3 (compositor under-run)\nencoder source freshness over 100ms budget (p95 age 140ms)"
+        )
+    );
+    let overview = overview_metrics(f(&repeated), f(&Value::Null));
+    assert_eq!(
+        overview[0],
+        metric(
+            "Why the recording is at risk",
+            recording_risk_summary(f(&repeated))
+        )
+    );
+    assert!(
+        overview
+            .iter()
+            .all(|metric| metric.label != "Scene version")
+    );
+    // Not at risk, or at risk with no reasons: nothing to copy, and no
+    // sentence that points at it.
+    let unnamed = json!({"recordingAtRisk": true});
+    assert_eq!(recording_risk_summary(f(&unnamed)), RISK_NO_REASON);
+    assert_eq!(recording_risk_details(f(&unnamed)), None);
+    assert_eq!(
+        recording_risk_details(f(&json!({"recordingRiskReasons": ["x"]}))),
+        None
+    );
+}
+
+/// U7 review: every cause the backend names (in its own words, as
+/// `classify_recording_risk` writes them) reads as its own plain sentence,
+/// and a reason this build doesn't know is never guessed at.
+#[test]
+fn every_backend_risk_cause_has_its_own_plain_sentence() {
+    let cases: [(&str, &str); 19] = [
+        (
+            "encoder behind real-time (0.90x)",
+            "The encoder is slower than real time. Lower the bitrate or the resolution.",
+        ),
+        (
+            "capture video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "Your screen or camera is sending fewer frames than the frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "render video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "Videorc is drawing fewer frames than the frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "recording output video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "The recording is getting fewer frames than its frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "stream output video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "The stream is getting fewer frames than its frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "encoder dropped 7 frame(s)",
+            "The encoder dropped 7 frames, so the recording has gaps. Lower the bitrate or the resolution.",
+        ),
+        (
+            "recording output queue dropped 1 frame(s) before delivery",
+            "Videorc dropped 1 frame on the way to the recording, so it has gaps. Lower the bitrate or the resolution.",
+        ),
+        (
+            "4 duplicate frame(s) re-fed to the encoder (compositor under-run)",
+            "Videorc repeated 4 frames because the picture was late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "3 synthetic filler frame(s) fed (no real source ready)",
+            "Videorc filled in 3 frames because no source had a picture ready. Check that your camera and screen are still sending.",
+        ),
+        (
+            "encoder source freshness over 100ms budget (p95 age 140ms)",
+            "The picture is arriving late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "compositor tick cadence over 100ms budget (p95 gap 120ms)",
+            "The picture is arriving late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "encoder writer deadline over 100ms budget (p95 lag 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "recording encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "stream encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "microphone dropped 5 frame(s)",
+            "The microphone dropped audio. Check it in Sources, or close heavy apps.",
+        ),
+        (
+            "microphone capture gap (coverage 80%)",
+            "The microphone dropped audio. Check it in Sources, or close heavy apps.",
+        ),
+        (
+            "duplicate capture of FaceTime HD Camera",
+            "Videorc is capturing FaceTime HD Camera twice. Use each source once.",
+        ),
+        (
+            "second encoded leg (1080x1920) is starved: 100 frame(s) encoded against 600 on the recording leg",
+            "The second stream is falling behind the recording and is missing frames. Lower its resolution or bitrate.",
+        ),
+    ];
+    for (reason, sentence) in cases {
+        assert_ne!(risk_cause(reason), RiskCause::Other, "{reason}");
+        assert_eq!(risk_sentence(&risk_cause(reason)), sentence, "{reason}");
+        assert!(
+            !sentence.contains('\u{2014}'),
+            "no em-dash in UI copy: {sentence}"
+        );
+    }
+    // Never a guess: a reason this build can't read says only what is known.
+    assert_eq!(risk_cause("gpu caught fire"), RiskCause::Other);
+    assert_eq!(risk_sentence(&RiskCause::Other), RISK_UNKNOWN);
+
+    // Frame loss before the file leads over a late picture, whatever the
+    // backend's order; a second stream behind is never "the picture is late".
+    let stats = json!({"recordingRiskReasons": [
+        "encoder source freshness over 100ms budget (p95 age 140ms)",
+        "recording output queue dropped 9 frame(s) before delivery",
+        "4 duplicate frame(s) re-fed to the encoder",
+    ]});
+    assert_eq!(
+        recording_risk_summary(f(&stats)),
+        "Videorc dropped 9 frames on the way to the recording, so it has gaps. Lower the bitrate or the resolution. 2 more causes are in Copy details."
+    );
+    let starved = json!({"recordingRiskReasons": [
+        "second encoded leg is starved: 100 frame(s) encoded against 600 on the recording leg",
+    ]});
+    assert!(recording_risk_summary(f(&starved)).starts_with("The second stream is falling behind"));
+    // Two microphone reasons are one cause.
+    let mic = json!({"recordingRiskReasons": [
+        "microphone dropped 5 frame(s)", "microphone capture gap (coverage 80%)",
+    ]});
+    assert_eq!(
+        recording_risk_summary(f(&mic)),
+        "The microphone dropped audio. Check it in Sources, or close heavy apps."
+    );
+}
+
+/// The patterns above are the backend's words: this fails when
+/// `classify_recording_risk` changes a reason or adds a cause, so a new one
+/// gets its own sentence instead of the unknown one.
+#[test]
+fn the_risk_patterns_are_the_backends_words() {
+    const BACKEND: &str = include_str!("../../../videorc-backend/src/diagnostics.rs");
+    let start = BACKEND.find("pub fn classify_recording_risk").unwrap();
+    let end = BACKEND.find("fn starved_stream_leg_reason").unwrap();
+    let body = &BACKEND[start..end];
+    for words in [
+        "encoder behind real-time",
+        "encoder dropped {} frame(s)",
+        "recording output queue dropped",
+        "duplicate frame(s) re-fed to the encoder",
+        "synthetic filler frame(s) fed",
+        "\"encoder source freshness\"",
+        "\"compositor tick cadence\"",
+        "\"encoder writer deadline\"",
+        "\"encoder writer loop\"",
+        "\"recording encoder writer loop\"",
+        "\"stream encoder writer loop\"",
+        "\"capture\"",
+        "\"render\"",
+        "\"recording output\"",
+        "\"stream output\"",
+        "\"microphone dropped {} frame(s)\"",
+        "\"microphone capture gap",
+        "\"duplicate capture of {}\"",
+    ] {
+        assert!(body.contains(words), "the backend no longer says {words}");
+    }
+    assert!(BACKEND.contains("{label} video cadence"));
+    assert!(BACKEND.contains("{label} over {budget_ms:.0}ms budget"));
+    assert!(BACKEND.contains("\"second encoded leg{} is starved"));
+    let emitters = [
+        "reasons.push(",
+        "push_ms_budget_risk(",
+        "push_video_cadence_risk(",
+    ]
+    .map(|call| body.matches(call).count());
+    assert_eq!(
+        emitters,
+        [9, 6, 4],
+        "a risk cause was added or removed: give it its own sentence in `risk_cause`"
+    );
+}
+
+#[test]
 fn the_camera_format_and_the_stream_delivery_rows_read_as_electron_writes_them() {
     let stats = json!({
         "previewCameraSelectedFormatWidth": 1280,
@@ -527,16 +741,25 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         linux_desktop: None,
         now,
     });
-    assert_eq!(view.checks.len(), 13);
-    // #2786: the log judges the very checks the page shows.
+    assert_eq!(view.checks.len(), 14);
+    // #2786: the log judges the very checks the page shows, all but the
+    // recorder, which moves with the backend's health, not the stats.
+    let stats_checks: Vec<HealthCheck> = view
+        .checks
+        .iter()
+        .filter(|check| check.id != RECORDER_CHECK_ID)
+        .cloned()
+        .collect();
     assert_eq!(
         page_checks(&telemetry, f(&sources), true, "darwin", now),
-        view.checks
+        stats_checks
     );
+    assert_eq!(view.checks[3].label, "Recorder");
+    assert_eq!(view.checks[3].value, "Ready");
     assert_eq!(telemetry.diagnostics_revision(), 1);
     assert_eq!(
         copy::show_all_checks(view.checks.len()),
-        "Show all checks (13)"
+        "Show all checks (14)"
     );
     let attention: Vec<(&str, &str)> = view
         .checks
@@ -578,6 +801,13 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
     assert_eq!(encoder[0], metric("FFmpeg", "Ready · 7.1"));
     let overview = &view.groups[0].metrics;
     assert_eq!(overview[0], metric("Output mode", "Idle"));
+    // U7: no raw ids on the page, and nothing to copy while nothing is at risk.
+    assert!(
+        overview
+            .iter()
+            .all(|metric| metric.label != "Scene version")
+    );
+    assert_eq!(view.groups[0].copy_details, None);
     // `0 || undefined`: no stream, so the placeholder.
     assert_eq!(
         overview
@@ -1012,7 +1242,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         now,
     };
     let view = health_page(&inputs("linux"));
-    let tail: Vec<(&str, &str)> = view.checks[13..]
+    let tail: Vec<(&str, &str)> = view.checks[14..]
         .iter()
         .map(|check| (check.label, check.value.as_str()))
         .collect();
@@ -1024,7 +1254,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
             ("Screen portal", "Ready")
         ]
     );
-    assert_eq!(view.checks[12].label, "File repair");
+    assert_eq!(view.checks[13].label, "File repair");
     let issues: Vec<&str> = view.linux_issues.iter().map(|issue| issue.id).collect();
     assert_eq!(issues, ["device-groups"]);
     let preview = view
@@ -1046,7 +1276,7 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
     );
 
     let mac = health_page(&inputs("darwin"));
-    assert_eq!(mac.checks.len(), 13);
+    assert_eq!(mac.checks.len(), 14);
     assert!(mac.linux_issues.is_empty());
     let preview = mac
         .groups
@@ -1331,4 +1561,146 @@ fn judging_the_checks_for_the_log_costs_microseconds() {
     }
     let per_call = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
     eprintln!("page_checks + observe: {per_call:.2} µs per stats ({lines} lines built)");
+}
+
+/// B11: "brew install ffmpeg" only on a macOS development build.
+#[test]
+fn the_brew_hint_is_for_macos_development_builds_only() {
+    assert_eq!(ffmpeg_missing_copy(true, true), copy::FFMPEG_MISSING_DEV);
+    assert_eq!(
+        ffmpeg_missing_copy(true, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, true),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+    assert_eq!(
+        ffmpeg_missing_copy(false, false),
+        copy::FFMPEG_MISSING_PACKAGED
+    );
+}
+
+/// B11: a timed-out probe still being asked again reads as checking.
+#[test]
+fn a_timed_out_ffmpeg_probe_reads_as_checking() {
+    let mut summary = summary(false);
+    let mut health = summary.backend.clone().unwrap();
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    summary.set_backend(health);
+    assert_eq!(format_ffmpeg_status(&summary), "Checking…");
+    assert!(!summary.ffmpeg_missing());
+    assert_eq!(format_ffmpeg_status(&self::summary(false)), "Missing");
+}
+
+/// The Win11 VM check of a12fc28: the summary read "Everything looks
+/// healthy" above "Videorc's recorder isn't available", and while the
+/// probe was still checking. The recorder is a chip, and the verdict
+/// follows it: Missing needs attention, Checking is never healthy.
+#[test]
+fn the_verdict_follows_the_recorder() {
+    let now = Instant::now();
+    let mut telemetry = HealthTelemetry::default();
+    telemetry.apply(
+        DIAGNOSTICS_STATS_EVENT,
+        json!({"bottleneck": "none", "droppedFrames": 0, "skippedFrames": 0,
+            "duplicateCaptureSources": [], "backendRssBytes": 104_857_600}),
+        now,
+    );
+    let log = RecordingLog::default();
+    let sources = json!({});
+    let page = |summary: &HealthSummary| {
+        health_page(&PageInputs {
+            telemetry: &telemetry,
+            summary,
+            capture_sources: f(&sources),
+            native_preview_surface_enabled: false,
+            platform: "win32",
+            development: false,
+            pipeline: None,
+            device_warnings: &[],
+            recording_log: &log,
+            app_log: &[],
+            crash: None,
+            record_latency: &Default::default(),
+            camera: Default::default(),
+            linux_keyring: None,
+            linux_desktop: None,
+            now,
+        })
+    };
+    let recorder = |view: &HealthPageView| {
+        let chip = view
+            .checks
+            .iter()
+            .find(|check| check.id == RECORDER_CHECK_ID)
+            .expect("a recorder chip");
+        (chip.label, chip.value.clone(), chip.tone)
+    };
+
+    let ready = page(&summary(true));
+    assert_eq!(
+        recorder(&ready),
+        ("Recorder", "Ready".to_string(), Tone::Good)
+    );
+    assert_eq!(
+        ready.verdict,
+        HealthVerdict {
+            variant: VerdictVariant::Success,
+            title: "Everything looks healthy".to_string(),
+            description: None,
+        }
+    );
+
+    let missing = page(&summary(false));
+    assert_eq!(
+        recorder(&missing),
+        ("Recorder", "Missing".to_string(), Tone::Error)
+    );
+    assert_eq!(missing.verdict.variant, VerdictVariant::Destructive);
+    assert_eq!(missing.verdict.title, "1 thing needs attention: Recorder");
+    assert_eq!(missing.ffmpeg_missing, Some(copy::FFMPEG_MISSING_PACKAGED));
+
+    // A timed-out probe still being asked again (B11).
+    let mut timed_out = summary(false);
+    let mut health = timed_out.backend.clone().unwrap();
+    health.ffmpeg.message = Some(videorc_protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string());
+    timed_out.set_backend(health);
+    // And before the backend answered at all.
+    for summary in [timed_out, HealthSummary::default()] {
+        let checking = page(&summary);
+        assert_eq!(
+            recorder(&checking),
+            ("Recorder", "Checking…".to_string(), Tone::Neutral)
+        );
+        assert_eq!(
+            checking.verdict,
+            HealthVerdict {
+                variant: VerdictVariant::Pending,
+                title: copy::CHECKING_RECORDER.to_string(),
+                description: None,
+            }
+        );
+        assert_eq!(checking.ffmpeg_missing, None);
+    }
+}
+
+/// A check that needs a look still leads while the recorder is checked.
+#[test]
+fn a_check_needing_a_look_outranks_a_recorder_being_checked() {
+    let verdict = health_verdict(
+        &[
+            check(RECORDER_CHECK_ID, "Recorder", Tone::Neutral),
+            check("encoder", "Encoder", Tone::Warn),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(verdict.variant, VerdictVariant::Warning);
+    assert_eq!(verdict.title, "1 thing needs attention: Encoder");
+    // Another neutral check is not a pending recorder.
+    assert_eq!(
+        health_verdict(&[check("memory", "Memory", Tone::Neutral)], &[], None).variant,
+        VerdictVariant::Success
+    );
 }

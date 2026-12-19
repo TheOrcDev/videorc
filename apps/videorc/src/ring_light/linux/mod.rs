@@ -201,6 +201,7 @@ fn x11_screens(monitors: &[x11::Monitor]) -> Vec<LinuxScreen> {
                     f64::from(monitor.height) / scale,
                 ),
                 scale,
+                headroom: 1.0,
             },
             connector: monitor.name.clone(),
             gpui: None,
@@ -242,6 +243,7 @@ fn wayland_screens(probe: &wayland::Probe, cx: &App) -> Vec<LinuxScreen> {
                         f64::from(f32::from(bounds.size.height)),
                     ),
                     scale: f64::from(output.map_or(1, |output| output.scale)),
+                    headroom: 1.0,
                 },
                 connector,
                 gpui: Some((display.id(), bounds)),
@@ -464,9 +466,9 @@ fn frame_for(state: &Shared, want: &Want) -> Result<Frame, String> {
             let band = if compositor {
                 None
             } else {
-                let short = pixels.width.min(pixels.height) as f32;
+                let short = f64::from(pixels.width.min(pixels.height));
                 Some((
-                    (short * want.look.width).round().max(1.0) as u32,
+                    videorc_app_core::ring_light::band_pixels(short, want.look.width),
                     want.look.edges,
                 ))
             };
@@ -1065,6 +1067,7 @@ mod tests {
                 main: true,
                 size: (1920.0, 1080.0),
                 scale: 1.0,
+                headroom: 1.0,
             },
             connector: connector.into(),
             gpui: Some((

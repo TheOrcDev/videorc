@@ -12,7 +12,9 @@ use gpui::{
     AnyElement, App, IntoElement, Role, SharedString, Toggled, Window, div, prelude::*, px,
 };
 use videorc_app_core::buddy::community::{X_SELF_LINK_REASON, chat_row_person};
-use videorc_app_core::chat::highlight::{RowHighlight, RowPhase, StatusChip};
+use videorc_app_core::chat::highlight::{
+    RowHighlight, RowPhase, RowSurface, StatusChip, row_surface,
+};
 use videorc_app_core::chat::model::{LiveChatMessage, LiveChatProviderState};
 use videorc_app_core::stream_manager::pane::{
     RowAction, RowMenuInputs, copy_text, row_menu, row_menu_label,
@@ -20,7 +22,7 @@ use videorc_app_core::stream_manager::pane::{
 use videorc_app_core::stream_manager::removal::{
     ModerationOperation, remove_from_chat_available, remove_from_chat_blocked_reason,
 };
-use videorc_app_core::stream_manager::rows::ManagerRow;
+use videorc_app_core::stream_manager::rows::{ManagerRow, RowMark};
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
     ChatPlatform,
@@ -32,7 +34,9 @@ use videorc_kit::{
     icon::{IconName, icon},
     kebab_menu::{KebabMenu, KebabMenuItem, KebabReveal},
     platform_glyph::{PlatformMark, VerifiedCheck, VerifiedKind},
+    theme::hsla,
     tokens::{Theme, radius},
+    tooltip::tooltip,
 };
 
 use super::person_card::PersonCardTarget;
@@ -103,8 +107,11 @@ pub(super) fn chat_row(
     pictures: &HashMap<String, Picture>,
     painted_images: &super::image_proof::PaintedImages,
     callbacks: &RowCallbacks,
+    mark: Option<RowMark>,
 ) -> AnyElement {
-    let view = ManagerRow::new(message, highlight, live, mention_names);
+    let surface = row_surface(&highlight);
+    let mut view = ManagerRow::new(message, highlight, live, mention_names);
+    view.mark = mark;
     let highlightable = view.row.highlightable;
     let person = chat_row_person(message);
     let person_target = person.as_ref().map(|p| PersonCardTarget {
@@ -172,13 +179,6 @@ pub(super) fn chat_row(
 
     let author = view.row.author.clone();
     let body = row_body(&view, &message.platform, live, pictures, painted_images);
-    let chips = view.row.chips.iter().map(|(label, chip)| {
-        Badge::new(*label).variant(match chip {
-            StatusChip::Neutral => BadgeVariant::Default,
-            StatusChip::Chrome => BadgeVariant::Chrome,
-            StatusChip::Destructive => BadgeVariant::Destructive,
-        })
-    });
     let message_id = message.id.clone();
     let on_select = callbacks.on_select.clone();
     let on_highlight = callbacks.on_highlight.clone();
@@ -191,7 +191,11 @@ pub(super) fn chat_row(
         .gap(px(2.))
         .px(px(4.))
         .py(px(4.))
-        .rounded(px(radius::CHIP))
+        .rounded(px(radius::ROW))
+        // On stream: the kit's muted fill, never an outline; it goes with
+        // the card (owner fix list, 2026-12-17).
+        .when(surface == RowSurface::OnStream, |row| row.bg(hsla(t.muted)))
+        // The keyboard's ring only: a click selects the row without one.
         .when(active_focused, |row| row.shadow(vec![focus_ring(t)]))
         // The body is the click (`comment-row.tsx`'s plate); the ⋯ menu
         // beside it keeps its own.
@@ -224,7 +228,6 @@ pub(super) fn chat_row(
                 })
                 .child(body),
         )
-        .children(chips)
         .child(
             KebabMenu::new(
                 SharedString::from(format!("chat-row-menu-{}", view.row.id)),
@@ -274,6 +277,43 @@ fn person_menu(target: PersonCardTarget, on_person: OnPerson, on_mark_as_bot: On
         .item(MenuItem::new(MARK_AS_BOT).on_select(move |window, cx| {
             on_mark_as_bot(bot_target.clone(), window, cx);
         }))
+}
+
+/// `CohostMarks`' flag chip (`comment-row.tsx`): the flag's kind in a
+/// badge, destructive when high and outlined otherwise, its reason on hover,
+/// and a suggested action's words beside it. Only flags reach the rows.
+fn flag_chip(row_id: &str, mark: &RowMark) -> AnyElement {
+    let chip = div()
+        .id(SharedString::from(format!("chat-row-flag-{row_id}")))
+        .flex_none()
+        .max_w(px(160.))
+        .aria_label(format!("{}: {}", mark.text, mark.hint))
+        .child(Badge::new(mark.text.clone()).variant(if mark.high {
+            BadgeVariant::Destructive
+        } else {
+            BadgeVariant::Outline
+        }));
+    let chip = if mark.hint.is_empty() {
+        chip
+    } else {
+        chip.tooltip(tooltip(mark.hint.clone()))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .child(chip)
+        .when(!mark.action.is_empty(), |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .opacity(0.7)
+                    .child(mark.action.clone()),
+            )
+        })
+        .into_any_element()
 }
 
 /// `CommentContent` at the Stream Manager's comfortable density: the 40 px
@@ -361,6 +401,7 @@ fn row_body(
             line.child(Badge::new("First chat").variant(BadgeVariant::Outline))
         })
         .when(view.mentioned, |line| line.child(Badge::new("@you")))
+        .children(view.mark.as_ref().map(|mark| flag_chip(&view.row.id, mark)))
         .child(div().flex_1())
         .when(!view.time.is_empty(), |line| {
             line.child(
@@ -376,6 +417,13 @@ fn row_body(
                     .child(view.time.clone()),
             )
         })
+        // The highlight's chips sit just before the platform mark, so the
+        // mark never moves when one shows (owner fix list, 2026-12-17).
+        .children(view.row.chips.iter().map(|(label, chip)| {
+            div()
+                .flex_none()
+                .child(Badge::new(*label).variant(status_chip_variant(*chip)))
+        }))
         // The platform mark closes the line on the far right (plan 165).
         .child(
             div()
@@ -414,6 +462,16 @@ fn row_body(
                 )),
         )
         .into_any_element()
+}
+
+/// A highlight chip's Badge: On stream is the kit's green-dot status chip,
+/// dark like every other chip on the dark app.
+pub(super) fn status_chip_variant(chip: StatusChip) -> BadgeVariant {
+    match chip {
+        StatusChip::Neutral => BadgeVariant::Default,
+        StatusChip::OnStream => BadgeVariant::Success,
+        StatusChip::Destructive => BadgeVariant::Destructive,
+    }
 }
 
 /// `ChatPlatformIcon`'s platform: the backend's id, anything else custom.

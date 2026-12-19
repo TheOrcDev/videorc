@@ -108,6 +108,142 @@ pub mod copy {
     pub fn connected_count(count: usize) -> String {
         format!("{count} connected right now.")
     }
+
+    // Plan 266: tool sets and Ask first.
+    pub const TOOL_SETS: &str = "Tool sets";
+    pub const TOOL_SETS_DESCRIPTION: &str =
+        "What this agent may do in Videorc. You can change it later.";
+    pub const EDIT_TOOL_SETS: &str = "Tool sets…";
+    pub const ASK_FIRST: &str = "Ask before public or hard-to-undo actions";
+    pub const ASK_FIRST_DESCRIPTION: &str = "Going live, posting in chat, deleting a recording and the like wait for your Allow in Videorc.";
+    pub const SAVE: &str = "Save";
+    pub const SAVING: &str = "Saving…";
+    pub const NO_SET: &str = "Turn on at least one tool set.";
+    pub const ASKS_FIRST: &str = "Asks first";
+    /// R5: an agent connected before tool sets keeps the tools it had.
+    pub const PLAN_209_NOTE: &str = "Connected before tool sets, so it keeps exactly the tools it had, also when you save. Give it the newer tools to let it use everything in its sets.";
+    /// The note's own button (review #3155 A): the one step that widens it.
+    pub const GIVE_NEWER_TOOLS: &str = "Give it the newer tools";
+
+    /// `Tool sets for {name}`.
+    pub fn tool_sets_title(name: &str) -> String {
+        format!("Tool sets for {name}")
+    }
+}
+
+/// Plan 266 D3: the tool sets, in the catalog's order, with what each lets
+/// an agent do.
+pub const TOOL_SETS: [(&str, &str, &str); 8] = [
+    (
+        "look",
+        "Look",
+        "Read what's happening, the picture, scenes, chat and your Library.",
+    ),
+    (
+        "run-the-show",
+        "Run the show",
+        "Record and stop, switch scenes, audio, banners, takeovers, sounds and captions.",
+    ),
+    (
+        "arrange",
+        "Arrange",
+        "Move and show things on the picture, and choose the screen and camera.",
+    ),
+    (
+        "chat-and-sidekick",
+        "Chat and Sidekick",
+        "Post and remove chat messages, and run Sidekick.",
+    ),
+    (
+        "go-live",
+        "Go live",
+        "Go live, the stream's title and destinations, and scheduling.",
+    ),
+    (
+        "library",
+        "Library",
+        "Rename, export, clean up and delete recordings.",
+    ),
+    (
+        "setup",
+        "Setup",
+        "Scenes, the camera, assets, chat commands and settings.",
+    ),
+    (
+        "cloud-room",
+        "Cloud room",
+        "The Cloud talk show's room, guests and stage.",
+    ),
+];
+
+/// Plan 266 Q2 (decided): a new agent's sets, and its switch (Q1: on).
+pub const NEW_AGENT_SETS: [&str; 4] = ["look", "run-the-show", "arrange", "chat-and-sidekick"];
+pub const NEW_AGENT_ASKS_FIRST: bool = true;
+
+/// `sets` with `set` turned on or off, in the catalog's order.
+pub fn toggled_sets(sets: &[String], set: &str, on: bool) -> Vec<String> {
+    TOOL_SETS
+        .iter()
+        .map(|(id, _, _)| *id)
+        .filter(|id| {
+            if *id == set {
+                on
+            } else {
+                sets.iter().any(|s| s.as_str() == *id)
+            }
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// A new agent's sets as the Connect sheet starts them.
+pub fn new_agent_sets() -> Vec<String> {
+    NEW_AGENT_SETS.iter().map(|set| set.to_string()).collect()
+}
+
+/// `agents.create`'s params from the Connect sheet: it always names the
+/// sets and the switch (an absent field is Electron's plan 209 agent).
+pub fn create_params(name: &str, client: &str, sets: &[String], ask_first: bool) -> Value {
+    serde_json::json!({
+        "name": name,
+        "client": client,
+        "toolSets": sets,
+        "askFirst": ask_first,
+    })
+}
+
+/// `agents.update`'s params from an agent's Tool sets sheet.
+/// `agents.update`'s params. `toolSets` goes only when the sets differ from
+/// what the sheet opened with (`opened`): R5 widens a pre-266 agent's grant
+/// only when the streamer changes its sets, never on a Save that only
+/// flips the switch.
+pub fn update_params(id: &str, sets: &[String], opened: &[String], ask_first: bool) -> Value {
+    let chosen: std::collections::BTreeSet<&String> = sets.iter().collect();
+    let before: std::collections::BTreeSet<&String> = opened.iter().collect();
+    if chosen == before {
+        serde_json::json!({ "id": id, "askFirst": ask_first })
+    } else {
+        serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
+    }
+}
+
+/// R5 (review #3155 A): the note's "Give it the newer tools": the sets as
+/// chosen, sent on purpose, so the agent gets every tool in them.
+pub fn widen_params(id: &str, sets: &[String], ask_first: bool) -> Value {
+    serde_json::json!({ "id": id, "toolSets": sets, "askFirst": ask_first })
+}
+
+/// The row's line: its sets' names, and "Asks first" when the switch is on.
+pub fn sets_summary(agent: &AgentSummary) -> String {
+    let mut words: Vec<&str> = TOOL_SETS
+        .iter()
+        .filter(|(id, _, _)| agent.tool_sets.iter().any(|set| set.as_str() == *id))
+        .map(|(_, label, _)| *label)
+        .collect();
+    if agent.ask_first {
+        words.push(copy::ASKS_FIRST);
+    }
+    words.join(" · ")
 }
 
 /// `agents.status`'s agent.
@@ -122,6 +258,15 @@ pub struct AgentSummary {
     pub last_action: Option<LastAction>,
     #[serde(default)]
     pub last_used_at: Option<String>,
+    /// Plan 266 D3: the agent's tool sets.
+    #[serde(default)]
+    pub tool_sets: Vec<String>,
+    /// Plan 266 Q1: "Ask before public or hard-to-undo actions".
+    #[serde(default)]
+    pub ask_first: bool,
+    /// Plan 266 R5: keeps exactly plan 209's tools until its sets are saved.
+    #[serde(default)]
+    pub plan_209_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -667,5 +812,77 @@ mod tests {
         assert!(!tool_titles().is_empty(), "the catalog's titles");
         let first = &tool_titles()[0];
         assert_eq!(tool_title(&first.0), first.1);
+    }
+
+    #[test]
+    fn tool_sets_start_at_q2_and_toggle_in_the_catalogs_order() {
+        let sets = new_agent_sets();
+        assert_eq!(
+            sets,
+            ["look", "run-the-show", "arrange", "chat-and-sidekick"]
+        );
+        const { assert!(NEW_AGENT_ASKS_FIRST) };
+        let sets = toggled_sets(&sets, "setup", true);
+        assert_eq!(sets.last().map(String::as_str), Some("setup"));
+        let sets = toggled_sets(&sets, "go-live", true);
+        assert_eq!(
+            sets,
+            [
+                "look",
+                "run-the-show",
+                "arrange",
+                "chat-and-sidekick",
+                "go-live",
+                "setup"
+            ]
+        );
+        let sets = toggled_sets(&sets, "look", false);
+        assert!(!sets.iter().any(|set| set == "look"));
+        assert_eq!(
+            create_params(
+                "Claude Desktop",
+                "claude-desktop",
+                &["look".to_string()],
+                true
+            ),
+            json!({ "name": "Claude Desktop", "client": "claude-desktop", "toolSets": ["look"], "askFirst": true })
+        );
+        assert_eq!(
+            update_params("a", &["setup".to_string()], &["look".to_string()], false),
+            json!({ "id": "a", "toolSets": ["setup"], "askFirst": false })
+        );
+        // Review #3155 (8): only the switch changed, so no `toolSets`: a
+        // pre-266 agent keeps its plan 209 grant (R5).
+        assert_eq!(
+            update_params(
+                "a",
+                &["look".to_string(), "setup".to_string()],
+                &["setup".to_string(), "look".to_string()],
+                true
+            ),
+            json!({ "id": "a", "askFirst": true })
+        );
+        // Review #3155 A: the note's button sends the sets even unchanged.
+        assert_eq!(
+            widen_params("a", &["look".to_string()], false),
+            json!({ "id": "a", "toolSets": ["look"], "askFirst": false })
+        );
+        let agent: AgentSummary = serde_json::from_value(json!({
+            "id": "a", "name": "Cursor", "toolSets": ["arrange", "look"], "askFirst": true,
+        }))
+        .unwrap();
+        assert_eq!(sets_summary(&agent), "Look · Arrange · Asks first");
+        let old: AgentSummary =
+            serde_json::from_value(json!({ "id": "b", "name": "Codex" })).unwrap();
+        assert!(old.tool_sets.is_empty() && !old.ask_first && !old.plan_209_only);
+        // The sets match the backend's catalog names.
+        let catalog: Value = serde_json::from_str(include_str!(
+            "../../../../protocol-fixtures/agent-tools.json"
+        ))
+        .unwrap();
+        for tool in catalog["tools"].as_array().unwrap() {
+            let set = tool["set"].as_str().unwrap();
+            assert!(TOOL_SETS.iter().any(|(id, _, _)| *id == set), "{set}");
+        }
     }
 }

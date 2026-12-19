@@ -9,7 +9,8 @@
 //! A text value gives way first: the label keeps its width and the value
 //! truncates ("Microphone" beside "Microphone (HD Pro Webcam C920)", never
 //! "Mic…"). A control value (a Stop button) keeps its width instead, and the
-//! label truncates.
+//! label truncates. A key chip after a text value ([`NavigableRow::keys`])
+//! keeps its width too, and the words give way first.
 
 use std::rc::Rc;
 
@@ -42,6 +43,7 @@ pub struct NavigableRow {
     icon: Option<AnyElement>,
     leading: Option<AnyElement>,
     hint: Vec<SharedString>,
+    keys: Option<AnyElement>,
     on_navigate: Option<NavigateHandler>,
     grouped: bool,
     appearance: Option<Appearance>,
@@ -77,6 +79,7 @@ impl NavigableRow {
             icon: None,
             leading: None,
             hint: Vec::new(),
+            keys: None,
             on_navigate: None,
             grouped: false,
             appearance: None,
@@ -102,6 +105,14 @@ impl NavigableRow {
     /// a row that navigates, since only a button takes focus.
     pub fn hint(mut self, lines: impl IntoIterator<Item = impl Into<SharedString>>) -> Self {
         self.hint = lines.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The key that opens the value's home, after a text value
+    /// (`ShortcutKeys`): "In Stream Manager" then its chip. The chip keeps
+    /// its width and the words give way first, so the label keeps its own.
+    pub fn keys(mut self, keys: impl IntoElement) -> Self {
+        self.keys = Some(keys.into_any_element());
         self
     }
 
@@ -204,6 +215,7 @@ impl RenderOnce for NavigableRow {
                     .into_any_element(),
                 Value::Control(control) => control,
             })
+            .children(self.keys.map(|keys| div().flex_none().child(keys)))
             .when(navigates, |value| {
                 value.child(icon(IconName::CaretRight, 14.0, hsla(t.muted_foreground)))
             });

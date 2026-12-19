@@ -15,8 +15,9 @@ use crate::ffmpeg_work::MaintenanceDeferral;
 use crate::protocol::{RepairFileParams, RepairRestoreParams};
 use crate::repair::{
     GateStatus, MAINTENANCE_CANCELLED, QualityExpectations, QualityIssue, QualityThresholds,
-    QualityVerdict, analyze_recording_cancellable, backup_path_for, gate_recording_cancellable,
-    issue_reasons, probe_repair_encoder, restore_from_backup, select_repair_plan,
+    QualityVerdict, StillSourceEvidence, analyze_recording_cancellable, backup_path_for,
+    gate_recording_cancellable, issue_reasons, probe_repair_encoder, restore_from_backup,
+    select_repair_plan,
 };
 use crate::state::AppState;
 
@@ -41,10 +42,44 @@ fn expectations_from(params: &RepairFileParams) -> QualityExpectations {
     QualityExpectations {
         intended_fps: params.intended_fps,
         expect_audio: params.expect_audio.unwrap_or(true),
-        // Manual/batch repair runs have no live session counters.
+        // Manual/batch repair runs have no live session counters; the
+        // evidence the session stored is added by `with_session_evidence`.
         pipeline_reported_freezes: false,
         pipeline_reported_audio_loss: false,
+        still_source: None,
     }
+}
+
+/// Win11 grind B7: the manual Check quality and Repair read the freeze
+/// evidence the recording session stored with its quality job, so they give
+/// the post-recording gate's answer. A file no session recorded keeps the
+/// plain exact-repeat rule.
+fn with_session_evidence(
+    mut expectations: QualityExpectations,
+    stored: Option<(bool, Option<StillSourceEvidence>)>,
+) -> QualityExpectations {
+    if let Some((pipeline_reported_freezes, still_source)) = stored {
+        expectations.pipeline_reported_freezes = pipeline_reported_freezes;
+        expectations.still_source = still_source;
+    }
+    expectations
+}
+
+fn session_expectations(state: &AppState, params: &RepairFileParams) -> QualityExpectations {
+    let stored = match state
+        .database
+        .session_freeze_evidence_for_path(&params.path)
+    {
+        Ok(stored) => stored,
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Could not read the recording's stored freeze evidence: {error:#}"),
+            );
+            None
+        }
+    };
+    with_session_evidence(expectations_from(params), stored)
 }
 
 fn emit_status(state: &AppState, path: &str, status: &str) {
@@ -92,7 +127,7 @@ pub async fn assess_file(
 ) -> Result<FileAssessment, String> {
     let path = params.path.clone();
     let ffmpeg_path = resolve_ffmpeg_path(params.ffmpeg_path.clone());
-    let expectations = expectations_from(&params);
+    let expectations = session_expectations(&state, &params);
     let _maintenance = match state.ffmpeg_work.try_begin_maintenance() {
         Ok(permit) => permit,
         Err(deferral) => {
@@ -153,7 +188,7 @@ pub async fn assess_file(
 pub async fn repair_file(state: AppState, params: RepairFileParams) -> Result<GateStatus, String> {
     let path = params.path.clone();
     let ffmpeg_path = resolve_ffmpeg_path(params.ffmpeg_path.clone());
-    let expectations = expectations_from(&params);
+    let expectations = session_expectations(&state, &params);
     let _maintenance = match state.ffmpeg_work.try_begin_maintenance() {
         Ok(permit) => permit,
         Err(deferral) => {
@@ -283,6 +318,37 @@ mod tests {
         let expectations = expectations_from(&params);
         assert!(expectations.expect_audio);
         assert_eq!(expectations.intended_fps, Some(30.0));
+    }
+
+    #[test]
+    fn b7_stored_session_evidence_reaches_the_manual_check() {
+        let params = RepairFileParams {
+            path: "/m/a.mp4".to_string(),
+            ffmpeg_path: None,
+            expect_audio: None,
+            intended_fps: Some(30.0),
+        };
+        let evidence = StillSourceEvidence {
+            camera_in_scene: false,
+            screen_held_frames: 700,
+            longest_screen_hold_frames: 0,
+        };
+        let expectations =
+            with_session_evidence(expectations_from(&params), Some((false, Some(evidence))));
+        assert_eq!(expectations.still_source, Some(evidence));
+        assert!(!expectations.pipeline_reported_freezes);
+        assert!(crate::repair::still_screen_explains_repeats(&expectations));
+
+        // The session's own freeze report reaches it too, and wins.
+        let expectations =
+            with_session_evidence(expectations_from(&params), Some((true, Some(evidence))));
+        assert!(expectations.pipeline_reported_freezes);
+        assert!(!crate::repair::still_screen_explains_repeats(&expectations));
+
+        // A file no session recorded: no evidence, the plain rule.
+        let expectations = with_session_evidence(expectations_from(&params), None);
+        assert_eq!(expectations.still_source, None);
+        assert!(!crate::repair::still_screen_explains_repeats(&expectations));
     }
 
     #[test]

@@ -142,6 +142,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         platform::windows::set_app_user_model_id(APP_ID);
+        // The toast identity's name and icon, before any toast (the installer
+        // writes them; an older install gets them here).
+        platform::windows::ensure_toast_identity(APP_ID);
         app::update_feed::capture_startup_env();
     }
     // A launch as the update helper (plan 260 S5.2) installs the update the
@@ -494,6 +497,9 @@ fn main() -> Result<()> {
             }
         }
     });
+    // B8: Windows ended the backend for a sign-out. If the person cancels,
+    // the session it ended is reported as Windows' doing, not a surprise.
+    runtime.spawn(studio.clone().follow_session_end(supervisor.state()));
     let mut connection_lines = client.state();
     runtime.spawn(async move {
         loop {
@@ -567,8 +573,14 @@ fn main() -> Result<()> {
             }
         });
     }
-    // The bundled pictures, registered with the backend at every READY.
-    app::bundled_backgrounds::install(runtime.handle(), supervisor.state(), logger.clone());
+    // The bundled and imported pictures, registered with the backend at
+    // every READY (plan 264 C1: imports too, for the camera background).
+    app::bundled_backgrounds::install(
+        runtime.handle(),
+        supervisor.state(),
+        logger.clone(),
+        &paths.user_data_dir,
+    );
     // Videorc Camera's extension: activated when the backend's switch is on.
     let camera_controller = camera::Camera::install(
         runtime.handle(),
@@ -659,6 +671,9 @@ fn main() -> Result<()> {
     let smoke_preview = preview_slot.clone();
     let remote_preview = preview_slot.clone();
     let studio_state = studio.watch();
+    // B8: Windows' session end reaches the supervisor's hold.
+    #[cfg(target_os = "windows")]
+    let session_end = supervisor.session_end();
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
@@ -749,6 +764,25 @@ fn main() -> Result<()> {
             }),
             cx,
         );
+        // Windows: Cancel on its sign-out screen takes back the quit question
+        // the sign-out raised, only while it is still that question (gap M8).
+        #[cfg(target_os = "windows")]
+        {
+            ExitGuard::set_session_end(session_end.clone(), cx);
+            let withdraw_studio = studio.clone();
+            ExitGuard::set_withdrawer(
+                Rc::new(move |kind, _| {
+                    let origin = match kind {
+                        AppExitKind::Quit => StopOrigin::Quit,
+                        AppExitKind::Close => StopOrigin::CloseWindow,
+                    };
+                    if withdraw_studio.cancel_stop_from(origin) {
+                        eprintln!("[videorc-app] the sign-out was cancelled: question withdrawn");
+                    }
+                }),
+                cx,
+            );
+        }
         menus::install(cx);
         app::updater::install(cx, updater.clone(), studio.clone());
         cx.set_global(screens::settings::connect_agent::AgentBridge(

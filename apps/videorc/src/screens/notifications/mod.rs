@@ -65,7 +65,10 @@ fn hub_reads(event: &str) -> bool {
             | "replay.saveFailed"
             | "replay.state"
             | sources::app::AGENTS_ACTIVITY_EVENT
+            | sources::app::AGENT_CONFIRM_EVENT
+            | sources::app::AGENT_CONFIRM_CLOSED_EVENT
             | videorc_app_core::library::CLEAN_CUT_STATUS_EVENT
+            | videorc_app_core::studio::performance_check::COMPLETED_EVENT
     )
 }
 
@@ -95,9 +98,72 @@ pub struct Hub {
     clean_cut_announced: Vec<String>,
     /// "Videorc Cloud is on" showed in this run (`cloudAnnounceShownRef`).
     cloud_announced: bool,
+    /// What the "too heavy" entry's button applies, while the entry is
+    /// there (`publishOutputTooHeavy`'s `apply`).
+    too_heavy: TooHeavySlot,
+}
+
+/// The bell's one "too heavy" entry. Each saying of it has its own number,
+/// so a press answers only the saying it was made on (review of #3118): a
+/// later notice for another output or check can offer the same preset under
+/// the same key, and an earlier press must not clear it.
+#[derive(Default)]
+struct TooHeavySlot {
+    said: u64,
+    offer: Option<videorc_app_core::studio::performance_check::TooHeavyOffer>,
+}
+
+impl TooHeavySlot {
+    fn say(&mut self, offer: videorc_app_core::studio::performance_check::TooHeavyOffer) {
+        self.said += 1;
+        self.offer = Some(offer);
+    }
+    fn retire(&mut self) {
+        self.said += 1;
+        self.offer = None;
+    }
+    /// What a press carries: which saying it answers, and its offer.
+    fn pressed(
+        &self,
+    ) -> Option<(
+        u64,
+        videorc_app_core::studio::performance_check::TooHeavyOffer,
+    )> {
+        self.offer.clone().map(|offer| (self.said, offer))
+    }
+    /// The Studio staged a press's write. True when the entry is still the
+    /// saying that press was made on: it is then done and may be cleared.
+    fn answered(&mut self, said: u64) -> bool {
+        let same = self.offer.is_some() && self.said == said;
+        if same {
+            self.offer = None;
+        }
+        same
+    }
 }
 
 impl Hub {
+    /// Plan 266 M8: the bell's entries for an agent, newest first: title,
+    /// detail, tone and state; nothing else of the store.
+    pub fn agent_list(&self) -> serde_json::Value {
+        let mut entries: Vec<&Entry> = self.store.snapshot().iter().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        serde_json::Value::Array(
+            entries
+                .into_iter()
+                .take(50)
+                .map(|entry| {
+                    serde_json::json!({
+                        "title": entry.title,
+                        "detail": entry.detail,
+                        "tone": entry.tone,
+                        "state": entry.state,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn new(
         studio: Arc<Studio<BackendClient>>,
         runtime: tokio::runtime::Handle,
@@ -166,6 +232,7 @@ impl Hub {
             clean_cut_reviews: HashMap::new(),
             clean_cut_announced: Vec::new(),
             cloud_announced: false,
+            too_heavy: TooHeavySlot::default(),
         };
         this.backend(initial_backend);
         this.refresh();
@@ -396,6 +463,43 @@ impl Hub {
         self.flush(cx);
     }
 
+    /// Plan 266 D2: an agent's call waits for the streamer. The card is a
+    /// kit toast that waits (no timer of its own: the backend closes it at
+    /// its deadline with `agent.confirm.closed`); Allow runs the call, Deny
+    /// or closing the card refuses it. It is the streamer's answer to a
+    /// question, so it pops up whatever the quiet rule says.
+    pub(super) fn ask_for_agent(&mut self, ask: sources::app::AgentAsk, cx: &mut Context<Self>) {
+        use sources::app::agent_ask_copy as copy;
+        let answer = {
+            let studio = self.studio.clone();
+            let runtime = self.runtime.clone();
+            let confirm_id = ask.confirm_id.clone();
+            move |allow: bool| {
+                let studio = studio.clone();
+                let confirm_id = confirm_id.clone();
+                runtime.spawn(async move {
+                    let _ = studio.answer_agent_ask(confirm_id, allow).await;
+                });
+            }
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let deny = answer.clone();
+        let close = answer.clone();
+        let mut toast = ToastData::new(ToastKind::Info, ask.sentence.clone())
+            .description(copy::description(ask.seconds_left(now_ms)))
+            .cancel(copy::DENY, move |_, _| deny(false))
+            .action(copy::ALLOW, move |_, _| answer(true));
+        toast.timeout = Some(None);
+        toast.on_close = Some(Rc::new(move |_, _| close(false)));
+        cx.emit(Delivery::PressToast {
+            id: ask.toast_id(),
+            toast,
+        });
+    }
+
     pub fn press_toast(&mut self, id: String, toast: ToastData, cx: &mut Context<Self>) {
         self.pressed();
         cx.emit(Delivery::PressToast {
@@ -434,8 +538,8 @@ impl Hub {
         {
             return Some(action);
         }
-        // "Recording saved"'s Play and Open in Library, a cleaned copy's
-        // Play and reveal (`session_press`), and "MP4 ready"'s reveal.
+        // A take's Play and Show in Finder (Open in Library when it has
+        // no id), a cleaned copy's Play and reveal (`session_press`).
         if let Some(action) = sources::session::session_action(key, id)
             .or_else(|| sources::work::reveal_action(key, id))
         {
@@ -458,6 +562,7 @@ impl Hub {
     fn can_run(&self, key: &str, id: &str) -> bool {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
             || (id == "reveal" && self.clip_paths.contains_key(key))
+            || (self.too_heavy_press(key, id) && self.too_heavy.offer.is_some())
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
     }
@@ -502,6 +607,7 @@ impl Hub {
                     cx.reveal_path(std::path::Path::new(path));
                 }
             }
+            _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key, cx),
             "open-permissions" => cx.emit(Navigate::Settings(
                 videorc_app_core::settings_page::SettingsTab::Permissions,
             )),
@@ -540,6 +646,78 @@ impl Hub {
         }
         self.flush(cx);
         Some(kind)
+    }
+    /// The "too heavy" entry's "Use …" (`AppPress::UseLighterPreset`).
+    fn too_heavy_press(&self, key: &str, id: &str) -> bool {
+        sources::app::app_press(key, id) == Some(sources::app::AppPress::UseLighterPreset)
+    }
+    /// `publishOutputTooHeavy`'s `run`: the lighter output is chosen
+    /// (`applyVideoPreset`), and nothing is left to say. The Studio judges
+    /// the press where it stages the write (`use_lighter_output`: no active
+    /// session, Record on, and the output and check the notice was said
+    /// about still current), so the entry is cleared only once that write is
+    /// staged. A press that changes nothing (Record began, a newer check, an
+    /// output picked meanwhile) leaves it.
+    fn use_lighter_preset(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some((said, offer)) = self.too_heavy.pressed() else {
+            return;
+        };
+        self.busy.insert(key.to_owned());
+        cx.notify();
+        let studio = self.studio.clone();
+        let task = self
+            .runtime
+            .spawn(async move { studio.use_lighter_output(&offer).await });
+        let key = key.to_owned();
+        cx.spawn(async move |entity, cx| {
+            let staged = matches!(task.await, Ok(Ok(true)));
+            let _ = entity.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                // The entry may have been said again meanwhile, for another
+                // output or check: only the saying this press answered is
+                // cleared.
+                if staged && this.too_heavy.answered(said) {
+                    this.store.clear(&key, now());
+                    this.flush(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// `performanceCheckTooHeavyToast` on `performance.check.completed`:
+    /// said once per finished check, for a chosen output this computer
+    /// measurably cannot hold.
+    pub(super) fn output_too_heavy(&mut self, payload: serde_json::Value) {
+        use videorc_app_core::studio::performance_check::{TooHeavyEntry, too_heavy_entry};
+        let Ok(state) =
+            serde_json::from_value::<videorc_app_core::protocol::PerformanceCheckState>(payload)
+        else {
+            return;
+        };
+        let chosen = self.studio.snapshot().settings.capture.video;
+        let notice = match too_heavy_entry(&chosen, &state) {
+            TooHeavyEntry::Unchanged => return,
+            // A later check verified the chosen output, names nothing
+            // lighter, or is stale: an earlier suggestion is superseded.
+            TooHeavyEntry::Retire => {
+                self.too_heavy.retire();
+                self.store.clear(sources::app::OUTPUT_TOO_HEAVY_KEY, now());
+                return;
+            }
+            TooHeavyEntry::Say(notice, offer) => {
+                self.too_heavy.say(offer);
+                notice
+            }
+        };
+        self.store.publish(
+            sources::app::output_too_heavy(
+                &notice.title,
+                &notice.description,
+                &notice.action_label,
+            ),
+            now(),
+        );
     }
     fn perform(&mut self, action: NoticeAction, key: Option<String>, cx: &mut Context<Self>) {
         match action {
@@ -682,9 +860,6 @@ impl Centre {
     }
     pub fn toasts(&self) -> Entity<Toaster> {
         self.toaster.clone()
-    }
-    pub fn unread_count(&self, cx: &gpui::App) -> u32 {
-        self.hub.read(cx).store.count().unread
     }
     fn act(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
         if self.hub.update(cx, |hub, cx| hub.run(key, id, cx)) == Some(ActionKind::Door) {
@@ -854,6 +1029,55 @@ mod tests {
 
     fn cancel_label(toast: &ToastData) -> Option<&str> {
         toast.cancel.as_ref().map(|(label, _)| &**label)
+    }
+
+    /// Review of #3118: a press answers the saying it was made on. A later
+    /// notice under the same key, even with the same output, check and
+    /// preset, is another saying and stays.
+    #[test]
+    fn a_press_clears_only_the_too_heavy_notice_it_was_made_on() {
+        use videorc_app_core::studio::performance_check::TooHeavyOffer;
+        let offer = |width: u32, fps: u32| TooHeavyOffer {
+            chosen: serde_json::from_value(serde_json::json!({
+                "preset": "custom",
+                "width": width,
+                "height": width * 9 / 16,
+                "fps": fps,
+                "bitrateKbps": 30000
+            }))
+            .unwrap(),
+            checked_at: "2026-12-16T00:00:00Z".into(),
+            preset: serde_json::from_value(serde_json::json!("tutorial-720p30")).unwrap(),
+        };
+        let mut slot = super::TooHeavySlot::default();
+        assert!(slot.pressed().is_none(), "no entry, nothing to press");
+
+        // The press's write is staged while its entry still stands.
+        slot.say(offer(3840, 30));
+        let (said, carried) = slot.pressed().unwrap();
+        assert_eq!(carried, offer(3840, 30));
+        assert!(slot.answered(said));
+        assert!(slot.pressed().is_none());
+        assert!(!slot.answered(said), "answered once");
+
+        // 4K60 was picked and a notice with the same suggestion replaced
+        // the entry before the first press's write came back.
+        slot.say(offer(3840, 30));
+        let (first, _) = slot.pressed().unwrap();
+        slot.say(offer(3840, 60));
+        assert!(!slot.answered(first));
+        assert_eq!(slot.pressed().unwrap().1, offer(3840, 60));
+        // The same notice said again is still another saying.
+        let (second, _) = slot.pressed().unwrap();
+        slot.say(offer(3840, 60));
+        assert!(!slot.answered(second));
+        assert!(slot.pressed().is_some());
+
+        // A check that retired the entry leaves an earlier press nothing.
+        let (third, _) = slot.pressed().unwrap();
+        slot.retire();
+        assert!(!slot.answered(third));
+        assert!(slot.pressed().is_none());
     }
 
     #[test]

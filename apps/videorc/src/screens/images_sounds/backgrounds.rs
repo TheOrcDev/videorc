@@ -1,12 +1,14 @@
 //! Background-slot gallery tiles, Adjust-style popover, and "Replace which
 //! background?" dialog (issue #2681; parity P588, P1293, P1294).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{
     Anchor, AnyElement, Context, Entity, ImageSource, KeyDownEvent, ObjectFit, SharedString,
     Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use serde_json::Value;
 use videorc_app_core::assets::{
     self, BACKGROUND_STYLE_FIELDS, BackgroundAsset, BackgroundAssetKind, BackgroundAssetRegistry,
     BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
@@ -15,6 +17,11 @@ use videorc_app_core::assets::{
     default_background_style, live_background_looks, live_background_shown_look,
     live_background_style_fields, normalize_live_settings, resolve_asset_disk_path, slot_asset,
     slot_display_status, slot_name,
+};
+use videorc_app_core::studio::camera_background_view::{
+    CAMERA_PICTURE_TURNS_OFF, ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE,
+    USE_AS_CAMERA_BACKGROUND, choice_id, picture_file, picture_leaving_with_slot,
+    use_as_camera_background_reason,
 };
 use videorc_kit::badge::{Badge, BadgeVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
@@ -29,7 +36,7 @@ use videorc_kit::power_slider::PowerSlider;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::slider::{SliderEvent, SliderState};
-use videorc_kit::theme::{hsla, with_alpha};
+use videorc_kit::theme::{Appearance, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
 
 use super::images::ImagesPanel;
@@ -40,6 +47,45 @@ use super::images::ImagesPanel;
 pub(super) struct PendingBackgroundReplace {
     pub asset: BackgroundAsset,
     pub chosen_slot_id: String,
+}
+
+/// Plan 264 C1: what Images' camera door ("Use as camera background" in a
+/// picture tile's ⋯, and the "On camera" badge) knows about the selected
+/// camera: whether there is one, its Background, whether a talk-show room
+/// is open and the platform (the stage runs on macOS first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct CameraDoor {
+    pub camera_selected: bool,
+    pub background: Value,
+    pub room_open: bool,
+    pub platform: &'static str,
+    /// Plan 264 C2: the pictures any camera shows (not only the selected
+    /// one), so Remove and Replace can warn before turning them off.
+    pub pictures_in_use: BTreeSet<String>,
+}
+
+impl CameraDoor {
+    /// Plan 264 C2: some camera shows this picture as its Background.
+    pub fn in_use(&self, asset_id: &str) -> bool {
+        self.pictures_in_use.contains(asset_id)
+    }
+
+    /// The selected camera's Background is this picture.
+    pub fn on_camera(&self, asset_id: &str) -> bool {
+        self.camera_selected
+            && choice_id(&self.background) == Some(ChoiceId::Image(asset_id.to_string()))
+    }
+
+    /// Why "Use as camera background" waits for this picture, or none.
+    pub fn reason(&self, asset_id: &str) -> Option<&'static str> {
+        use_as_camera_background_reason(
+            &self.background,
+            asset_id,
+            self.camera_selected,
+            self.room_open,
+            Some(self.platform),
+        )
+    }
 }
 
 /// Which background the Adjust-style popover is currently editing.
@@ -65,7 +111,13 @@ pub(super) fn radio_step(index: usize, count: usize, key: &str) -> Option<usize>
 
 /// Exact Electron copy for the P1293 remove confirmation dialog
 /// (`tabs/assets-tab.tsx:310-323`).
-pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (String, &'static str) {
+/// Plan 264 C2: `builtin` (a curated picture, asked only when a camera
+/// shows it) says nothing is deleted from the computer.
+pub(super) fn remove_background_confirm_copy(
+    applied: bool,
+    builtin: bool,
+    name: &str,
+) -> (String, &'static str) {
     if applied {
         (
             assets::REMOVE_APPLIED_TITLE.to_string(),
@@ -79,7 +131,11 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
         };
         (
             format!("{}{label}?", assets::REMOVE_TITLE_PREFIX),
-            assets::REMOVE_SLOT_DESCRIPTION,
+            if builtin {
+                assets::REMOVE_BUILTIN_SLOT_DESCRIPTION
+            } else {
+                assets::REMOVE_SLOT_DESCRIPTION
+            },
         )
     }
 }
@@ -88,6 +144,16 @@ pub(super) fn remove_background_confirm_copy(applied: bool, name: &str) -> (Stri
 /// (`background-replace-dialog.tsx:108-111`).
 pub(super) fn replace_dialog_description(asset_name: &str) -> String {
     format!("All ten slots are in use, so \"{asset_name}\" takes the place of the one you pick.")
+}
+
+/// Plan 264 C2: `description`, with the camera line after it when a camera
+/// shows the picture that goes.
+pub(super) fn replace_with_camera_line(description: String, camera: bool) -> String {
+    if camera {
+        format!("{description} {CAMERA_PICTURE_TURNS_OFF}")
+    } else {
+        description
+    }
 }
 
 /// Exact Electron confirm button label (`background-replace-dialog.tsx:163`).
@@ -560,6 +626,7 @@ pub(super) fn background_slot_tile(
     t: &Theme,
     panel: Entity<ImagesPanel>,
     sliders: Option<&BackgroundStyleSliders>,
+    camera: &CameraDoor,
 ) -> AnyElement {
     let asset = slot_asset(slot, registry);
     let status = slot_display_status(slot, registry);
@@ -579,11 +646,7 @@ pub(super) fn background_slot_tile(
         .map(ImageSource::from);
     let pictured = picture.is_some();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
+    let (scrim, feather) = name_scrim(t);
 
     let tile_label = match status {
         BackgroundAssetSlotStatus::Empty => format!("Import into {name}"),
@@ -661,9 +724,13 @@ pub(super) fn background_slot_tile(
         .items_center()
         .gap(px(4.))
         .px(px(8.))
-        .pt(px(20.))
+        .pt(px(4.))
         .pb(px(4.))
-        .when(pictured, |strip| strip.bg(fade))
+        .when(pictured, |strip| {
+            strip
+                .bg(scrim)
+                .child(name_feather(feather, NAME_FEATHER_PX))
+        })
         .child(
             div()
                 .flex_1()
@@ -672,7 +739,11 @@ pub(super) fn background_slot_tile(
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(hsla(t.foreground))
+                .text_color(hsla(if pictured {
+                    t.video_ground_foreground
+                } else {
+                    t.foreground
+                }))
                 .child(name.clone()),
         );
 
@@ -682,14 +753,29 @@ pub(super) fn background_slot_tile(
     ) {
         let (badge_label, badge_variant) = status_badge(status);
         strip = strip.child(
-            div()
-                .flex_none()
-                .child(Badge::new(badge_label).variant(badge_variant)),
+            div().flex_none().child(
+                Badge::new(badge_label)
+                    .variant(badge_variant)
+                    .when(pictured, |badge| badge.appearance(picture_chrome())),
+            ),
         );
     }
 
     if let Some(asset) = asset {
-        let mut actions = div().flex_none().flex().items_center().gap(px(2.));
+        // The actions keep the app's theme (their menus and popover do), so
+        // over the dark band they sit on a chip of the theme's ground: shown
+        // with them, always while the slot is in use, else on hover.
+        let chip = hsla(t.background);
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(radius::CHIP))
+            .when(pictured && active, |actions| actions.bg(chip))
+            .when(pictured && !active, |actions| {
+                actions.group_hover(KEBAB_HOST, move |style| style.bg(chip))
+            });
         if active && let Some(sliders) = sliders {
             actions = actions.child(background_style_popover(
                 SharedString::from(format!("bg-style-{slot_id}")),
@@ -709,6 +795,34 @@ pub(super) fn background_slot_tile(
             .then(|| disk_path.filter(|path| path.is_file()))
             .flatten();
 
+        // Plan 264 C1: the picture behind the person on the camera only;
+        // the scene's background (and so the screen) stays as it is.
+        // The slot's status is not enough: a reloaded registry reads every
+        // filled slot as ready, so the copy itself must be on disk.
+        let camera_reason = if matches!(
+            status,
+            BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
+        ) && picture_file(asset, bundled_dir, imported_dir).is_some()
+        {
+            camera.reason(&asset_id)
+        } else {
+            Some(PICTURE_UNAVAILABLE)
+        };
+        let mut camera_item = KebabMenuItem::new("use-on-camera", USE_AS_CAMERA_BACKGROUND, {
+            let panel = panel.clone();
+            let asset_id = asset_id.clone();
+            move |_, cx| {
+                let asset_id = asset_id.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.use_as_camera_background(asset_id, cx);
+                });
+            }
+        })
+        .icon(|color| icon(IconName::VideoCamera, 14., color))
+        .disabled(offline || camera_reason.is_some());
+        if let Some(reason) = camera_reason {
+            camera_item = camera_item.disabled_reason(reason);
+        }
         let rename_item = KebabMenuItem::new("rename", assets::RENAME_ELLIPSIS, {
             let panel = panel.clone();
             let asset_id = asset_id.clone();
@@ -729,7 +843,7 @@ pub(super) fn background_slot_tile(
             move |window, cx| {
                 let slot_id = slot_id.clone();
                 panel.update(cx, |panel, cx| {
-                    panel.import_background(Some(slot_id), window, cx);
+                    panel.request_replace_background_image(slot_id, window, cx);
                 });
             }
         })
@@ -777,6 +891,7 @@ pub(super) fn background_slot_tile(
             KebabMenu::new(
                 SharedString::from(format!("bg-actions-{slot_id}")),
                 vec![
+                    camera_item,
                     rename_item,
                     replace_item,
                     reveal_item,
@@ -805,9 +920,17 @@ pub(super) fn background_slot_tile(
         .rounded(px(radius::ROW))
         .child(card);
 
-    if active || pending {
-        wrapper = wrapper.child(
-            div().absolute().top(px(6.)).left(px(6.)).child(
+    let on_camera = asset.is_some_and(|asset| camera.on_camera(&asset.id));
+    if active || pending || on_camera {
+        let mut badges = div()
+            .absolute()
+            .top(px(6.))
+            .left(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        if active || pending {
+            badges = badges.child(
                 Badge::new(if pending {
                     "Applying…"
                 } else {
@@ -818,8 +941,12 @@ pub(super) fn background_slot_tile(
                 } else {
                     BadgeVariant::Default
                 }),
-            ),
-        );
+            );
+        }
+        if on_camera {
+            badges = badges.child(Badge::new(ON_CAMERA_BADGE).variant(BadgeVariant::Outline));
+        }
+        wrapper = wrapper.child(badges);
     }
 
     if asset.is_none() {
@@ -883,15 +1010,18 @@ pub(super) fn replace_background_dialog(
     let pending = panel.pending_replace.as_ref();
     let chosen_slot = pending.and_then(|pending| panel.registry.slot(&pending.chosen_slot_id));
     let chosen_name = chosen_slot.map(|slot| slot_name(slot, &panel.registry));
+    // Plan 264 C2: the slot picked holds a picture a camera shows, and no
+    // other slot holds it, so it leaves the library.
+    let camera_line = pending
+        .and_then(|pending| picture_leaving_with_slot(&panel.registry, &pending.chosen_slot_id))
+        .is_some_and(|asset_id| panel.camera_door.in_use(asset_id));
     let description = pending
-        .map(|pending| replace_dialog_description(&pending.asset.name))
+        .map(|pending| {
+            replace_with_camera_line(replace_dialog_description(&pending.asset.name), camera_line)
+        })
         .unwrap_or_default();
 
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
+    let (scrim, feather) = name_scrim(t);
 
     let mut grid = Gallery::new("images-replace-grid").rows_of_five(true);
     let slot_ids: Vec<String> = panel.registry.slots.iter().map(|s| s.id.clone()).collect();
@@ -943,9 +1073,13 @@ pub(super) fn replace_background_dialog(
                 .w_full()
                 .min_w(px(0.))
                 .px(px(6.))
-                .pt(px(12.))
+                .pt(px(4.))
                 .pb(px(4.))
-                .when(pictured, |strip| strip.bg(fade))
+                .when(pictured, |strip| {
+                    strip
+                        .bg(scrim)
+                        .child(name_feather(feather, NAME_FEATHER_PX / 2.))
+                })
                 .child(
                     div()
                         .min_w(px(0.))
@@ -953,7 +1087,11 @@ pub(super) fn replace_background_dialog(
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(hsla(t.foreground))
+                        .text_color(hsla(if pictured {
+                            t.video_ground_foreground
+                        } else {
+                            t.foreground
+                        }))
                         .child(name),
                 ),
         );
@@ -1030,8 +1168,69 @@ pub(super) fn replace_background_dialog(
     )
 }
 
+/// How far the name strip's scrim feathers up into the picture.
+const NAME_FEATHER_PX: f32 = 16.;
+
+/// The name strip over a picture (UI audit U15): picture chrome, not theme
+/// chrome, so it is the same fixed dark band in both themes (the video
+/// ground at 85%, about 13:1 for its 12 px words over the brightest art),
+/// with a feather above it into the picture. The old fade ran from 95% to
+/// nothing across the words, so white text sat on half-clear ground over
+/// bright art.
+fn name_scrim(t: &Theme) -> (gpui::Hsla, gpui::Background) {
+    let band = with_alpha(t.video_ground, NAME_BAND_ALPHA);
+    (
+        hsla(band),
+        linear_gradient(
+            0.,
+            linear_color_stop(hsla(band), 0.),
+            linear_color_stop(hsla(with_alpha(t.video_ground, 0.)), 1.),
+        ),
+    )
+}
+
+/// How much of the video ground the name band paints.
+const NAME_BAND_ALPHA: f32 = 0.85;
+
+/// The dark column the band's badge draws in, whatever the app's theme.
+fn picture_chrome() -> Appearance {
+    Appearance::of(gpui::WindowAppearance::Dark, false)
+}
+
+/// The feather above the band: decoration, never a hit target.
+fn name_feather(feather: gpui::Background, height: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-height))
+        .h(px(height))
+        .bg(feather)
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// U15 review: the name band is picture chrome, the same in every theme,
+    /// and its words keep AA over the brightest art (pure white).
+    #[test]
+    fn the_name_band_keeps_aa_over_white_art_in_every_theme() {
+        use videorc_kit::theme::{contrast_ratio, faded_over};
+        use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            let band = faded_over(theme.video_ground, 0xffffffff, super::NAME_BAND_ALPHA);
+            let ratio = contrast_ratio(theme.video_ground_foreground, band);
+            assert!(ratio >= 4.5, "{ratio:.2}:1 over white");
+            // Fixed: the light column's band is as dark as the dark one's.
+            assert_eq!(theme.video_ground, DARK.video_ground);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1084,19 +1283,40 @@ mod tests {
 
     #[test]
     fn confirm_and_replace_dialog_copy_matches_electron_parity_lines() {
-        let (applied_title, applied_desc) = remove_background_confirm_copy(true, "Code Demo");
+        let (applied_title, applied_desc) =
+            remove_background_confirm_copy(true, false, "Code Demo");
         assert_eq!(applied_title, "Remove applied background?");
         assert_eq!(applied_desc, assets::REMOVE_APPLIED_DESCRIPTION);
 
-        let (imported_title, imported_desc) = remove_background_confirm_copy(false, "Brick Wall");
+        let (imported_title, imported_desc) =
+            remove_background_confirm_copy(false, false, "Brick Wall");
         assert_eq!(imported_title, "Remove Brick Wall?");
         assert_eq!(imported_desc, assets::REMOVE_SLOT_DESCRIPTION);
+        // Plan 264 C2: a built-in a camera shows: nothing is deleted.
+        let (builtin_title, builtin_desc) = remove_background_confirm_copy(false, true, "Focus");
+        assert_eq!(builtin_title, "Remove Focus?");
+        assert_eq!(builtin_desc, assets::REMOVE_BUILTIN_SLOT_DESCRIPTION);
+        assert!(!builtin_desc.contains("deleted"));
+        // Applied wins, whatever the kind.
+        assert_eq!(
+            remove_background_confirm_copy(true, true, "Focus").1,
+            assets::REMOVE_APPLIED_DESCRIPTION
+        );
 
         assert_eq!(
             replace_dialog_description("Studio Wall"),
             "All ten slots are in use, so \"Studio Wall\" takes the place of the one you pick."
         );
         assert_eq!(replace_confirm_label(Some("Focus")), "Replace Focus");
+        // Plan 264 C2: the camera line rides after the description.
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), true),
+            format!("Pick one. {CAMERA_PICTURE_TURNS_OFF}")
+        );
+        assert_eq!(
+            replace_with_camera_line("Pick one.".to_string(), false),
+            "Pick one."
+        );
         assert_eq!(replace_confirm_label(None), "Replace background");
     }
 }

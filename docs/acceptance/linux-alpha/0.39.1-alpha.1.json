@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-linux-alpha-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.39.1-alpha.1",
+  "sourceCommit": "0816f865385a3110a7a8028f1a85101a730b80ea",
+  "candidateIdentity": "linux:gpui:0.39.1-alpha.1:0816f865385a3110a7a8028f1a85101a730b80ea:sha256:9591522ab0d07f46a9738373d4860434382ade2d06837da97e8a2fb4d7499cfb",
+  "candidateStoragePrefix": "candidates/linux-alpha/0.39.1-alpha.1/0816f865385a3110a7a8028f1a85101a730b80ea/gpui",
+  "artifact": {
+    "filename": "Videorc-0.39.1-linux-x64.AppImage",
+    "sha256": "9591522ab0d07f46a9738373d4860434382ade2d06837da97e8a2fb4d7499cfb",
+    "sizeBytes": 199469560
+  },
+  "decidedAt": "2026-12-16T11:24:00.000Z",
+  "decidedBy": "release-owner",
+  "basis": "field-use-by-alpha-testers",
+  "physicalAcceptance": {
+    "performed": false
+  }
+}

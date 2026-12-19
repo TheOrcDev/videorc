@@ -37,7 +37,7 @@ use videorc_kit::tooltip::tooltip;
 use super::thumbnail::{ThumbnailProbe, fit_preview_box, scheduled_thumbnail_path};
 use super::{DestinationsPanel, DestinationsTab};
 use crate::screens::broadcast_fields::{privacy_from_value, privacy_value};
-use crate::screens::dialogs::after_open_change;
+use crate::screens::dialogs::{after_open_change, hold_on_enter, submit_on_enter};
 
 /// Debounce before asking the backend to confirm a wall time (`150 ms`).
 const RESOLVE_TIME_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -897,12 +897,14 @@ impl DestinationsPanel {
                     .tabular_nums()
                     .child(details::title_counter(&title_text)),
             )
-            .child(
+            // Enter in a field keeps the form (Ctrl+Enter sends it); left to
+            // the Dialog it closed the form with all of it lost.
+            .child(hold_on_enter(
                 Input::new("schedule-title-input", &editor.title)
                     .accessibility_label(page_copy::TITLE)
                     .disabled(editor.saving)
                     .invalid(title_issue.is_some()),
-            )
+            ))
             .when_some(title_issue, |field, error| field.error(error));
 
         let description_field = KitField::new("schedule-description")
@@ -950,12 +952,12 @@ impl DestinationsPanel {
         });
         let mut start_field = KitField::new("schedule-start")
             .label(copy::DATE_AND_TIME)
-            .child(
+            .child(hold_on_enter(
                 Input::new("schedule-start-input", &editor.start)
                     .accessibility_label(copy::DATE_AND_TIME)
                     .disabled(editor.saving)
                     .invalid(editor.time_error.is_some()),
-            );
+            ));
         if let Some(err) = &editor.time_error {
             start_field = start_field.error(err.clone());
         } else if let Some(summary) = start_summary.filter(|s| !s.is_empty()) {
@@ -965,12 +967,12 @@ impl DestinationsPanel {
         let planned_end_field = is_x.then(|| {
             let mut field = KitField::new("schedule-end")
                 .label(copy::PLANNED_END)
-                .child(
+                .child(hold_on_enter(
                     Input::new("schedule-end-input", &editor.planned_end)
                         .accessibility_label(copy::PLANNED_END)
                         .disabled(editor.saving)
                         .invalid(planned_end_err.is_some()),
-                );
+                ));
             if let Some(err) = planned_end_err {
                 field = field.error(err);
             } else {
@@ -1382,7 +1384,16 @@ impl DestinationsPanel {
             } else {
                 draft_btn.into_any_element()
             };
-            dialog = dialog.footer(draft_el);
+            // Enter on the focused button saves the draft (never Cancel).
+            dialog = dialog.footer(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.submit_schedule(false, window, cx));
+                    }
+                },
+                draft_el,
+            ));
         }
 
         let submit_btn = Button::new("schedule-submit")
@@ -1407,7 +1418,18 @@ impl DestinationsPanel {
             submit_btn.into_any_element()
         };
 
-        dialog.footer(submit_el).into_any_element()
+        // Enter on the focused button sends it, as Ctrl+Enter does.
+        dialog
+            .footer(submit_on_enter(
+                {
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.submit_schedule(true, window, cx));
+                    }
+                },
+                submit_el,
+            ))
+            .into_any_element()
     }
 
     pub(super) fn schedule_discard_dialog(

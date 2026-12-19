@@ -7,8 +7,12 @@
 //
 //   pnpm release:publish:gpui:macos -- --record <gpui-release.json> --dmg <Videorc-X.Y.Z-mac-arm64.dmg>
 //        --release-id X.Y.Z-beta.N                                   dry run (the default; --dry-run says so)
-//   pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-alpha.N
+//   pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N)
 //                                                                     the Linux entry in changelog.json only
+//   pnpm release:publish:gpui:windows -- --candidate <dir> --release-id X.Y.Z-beta.N [--source-commit SHA]
+//                                                                     the Windows download, its manifest and
+//                                                                     changelog (gaps B1); <dir> is the GPUI
+//                                                                     signing job's artifact
 //
 //   either, plus one of:
 //     --dry-run                     print every key and body; no network (the default)
@@ -23,8 +27,9 @@
 // release's entry merged into --remote-changelog (or an empty document). A real
 // run reads every reachable origin's changelog first, keeps every entry on any of
 // them, adds this release's entry (which must list the platform) and withholds
-// other platforms' unpublished entries. Electron's download manifest
-// (`releases/macos/latest/release.json`) and every update feed are refused.
+// other platforms' unpublished entries. Electron's download manifests
+// (`releases/macos/latest/release.json`, `releases/windows/latest/release.json`,
+// `releases/windows/pilot/release.json`) and every update feed are refused.
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,6 +41,7 @@ import {
   formatGpuiPublishPlan,
   planGpuiLinuxChangelog,
   planGpuiMacosDownload,
+  planGpuiWindowsDownload,
   prepareGpuiChangelog,
   publishGpuiDownload,
   readPublishedChangelogs,
@@ -43,13 +49,15 @@ import {
   withChangelog
 } from './lib/gpui-download-publish.mjs'
 import { describeGpuiUploadOrigins } from './lib/gpui-release-upload.mjs'
+import { authenticodeReader } from './lib/gpui-windows-release.mjs'
 import { planReleaseUploadOrigins } from './lib/release-upload-origins.mjs'
 import { readRemoteTextObject } from './lib/windows-release-publication.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const USAGE = [
   'pnpm release:publish:gpui:macos -- --record <gpui-release.json> --dmg <dmg> --release-id X.Y.Z-beta.N [mode]',
-  'pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-alpha.N [mode]',
+  'pnpm release:publish:gpui:linux-changelog -- --release-id X.Y.Z-beta.N (or X.Y.Z-alpha.N) [mode]',
+  'pnpm release:publish:gpui:windows -- --candidate <dir> --release-id X.Y.Z-beta.N [--source-commit SHA] [mode]',
   'mode: --dry-run (default) [--remote-changelog FILE] | --fake-target DIR | --verify [--fake-target DIR] | --upload --confirm-release-id <id>',
   'also: --changelog-dir DIR, --allow-unnotarized, --json'
 ].join('\n')
@@ -58,6 +66,8 @@ const VALUE_FLAGS = [
   '--platform',
   '--record',
   '--dmg',
+  '--candidate',
+  '--source-commit',
   '--release-id',
   '--fake-target',
   '--confirm-release-id',
@@ -120,6 +130,9 @@ async function main() {
   let plan
   if (platform === 'macos') {
     if (!options.record || !options.dmg) throw new Error(`macOS needs --record and --dmg\n${USAGE}`)
+    if (options.candidate || options['source-commit']) {
+      throw new Error('--candidate and --source-commit are for Windows')
+    }
     plan = await planGpuiMacosDownload({
       dmgPath: resolve(options.dmg),
       recordPath: resolve(options.record),
@@ -142,15 +155,37 @@ async function main() {
       }
       log(`the DMG is stapled; Gatekeeper: ${verdict.source}`)
     }
-  } else if (platform === 'linux') {
+  } else if (platform === 'windows') {
     if (options.record || options.dmg) {
       throw new Error(
-        "Linux publishes the changelog only: the AppImage's release.json is the owner-waiver path"
+        'Windows reads a GPUI candidate folder: --candidate <dir>, not --record or --dmg'
+      )
+    }
+    if (!options.candidate) throw new Error(`Windows needs --candidate <dir>\n${USAGE}`)
+    if (options.allowUnnotarized) throw new Error('--allow-unnotarized is a macOS flag')
+    plan = planGpuiWindowsDownload({
+      candidateDir: resolve(options.candidate),
+      readSignature: authenticodeReader(),
+      releaseId: options['release-id'],
+      sourceCommit: options['source-commit'] ?? null
+    })
+    log(
+      process.platform === 'win32'
+        ? "the installer's Authenticode signature was re-read here: Valid, timestamped, the manifest's publisher"
+        : "WARNING not Windows: Authenticode is not re-read here (the signing job's record, bound by SHA-256, says Valid)"
+    )
+  } else if (platform === 'linux') {
+    if (options.candidate || options['source-commit']) {
+      throw new Error('--candidate and --source-commit are for Windows')
+    }
+    if (options.record || options.dmg) {
+      throw new Error(
+        'Linux publishes the changelog only: the AppImage and its release.json are pnpm release:publish:gpui:linux-download'
       )
     }
     plan = planGpuiLinuxChangelog({ releaseId: options['release-id'] })
   } else {
-    throw new Error(`--platform is macos or linux\n${USAGE}`)
+    throw new Error(`--platform is macos, linux or windows\n${USAGE}`)
   }
 
   const entries = await loadChangelogEntries(
@@ -267,7 +302,7 @@ async function main() {
     )
   }
   log(
-    `PASS: ${plan.releaseId} on ${targets.map((origin) => origin.name).join(', ')}.${platform === 'macos' ? ' The download page serves it once videorc-web reads releases/macos/gpui/latest/release.json (B4).' : ''}`
+    `PASS: ${plan.releaseId} on ${targets.map((origin) => origin.name).join(', ')}.${platform === 'macos' ? ' The download page serves it once videorc-web reads releases/macos/gpui/latest/release.json (B4).' : platform === 'windows' ? ' The Windows download page serves it only once videorc-web reads releases/windows/gpui/latest/release.json and accepts a -beta.N id.' : ''}`
   )
 }
 

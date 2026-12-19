@@ -126,8 +126,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Same backend recipe as the Electron package (package:backend).
-          pnpm package:backend
+          # The backend with the talk show's room (windows-room, gaps B4): the
+          # GPUI app hosts guests through it. The static CRT libwebrtc needs
+          # comes from .cargo/config.toml (W199); package:gpui:windows checks
+          # the staged backend answers backendRoom true.
+          pnpm package:backend:gpui:windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p videorc-app --bin Videorc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -167,6 +170,15 @@ jobs:
           Write-Host "Installer $($installer[0].Name): $($installer[0].Length) bytes, Authenticode $($signature.Status) (unsigned by design)."
           "installer=$($installer[0].FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Check the staged package (FFmpeg, version, PE imports)
+        # Gaps B6: the same check the signing job runs, with --allow-unsigned
+        # (this build is unsigned by design).
+        id: package-check
+        shell: pwsh
+        run: |
+          node scripts/check-gpui-packaged-app.mjs --windows --app target/gpui-package/windows/win-unpacked --allow-unsigned
+          exit $LASTEXITCODE
+
       - name: Silent install (/S) and check what landed
         id: install
         shell: pwsh
@@ -192,7 +204,7 @@ jobs:
             problems = @()
           }
           if ($process.ExitCode -ne 0) { $record.problems += "installer exited $($process.ExitCode)" }
-          foreach ($name in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'Uninstall Videorc.exe', 'resources\version.txt')) {
+          foreach ($name in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe', 'Uninstall Videorc.exe', 'resources\version.txt', 'resources\ffmpeg\bin\ffmpeg.exe', 'resources\ffmpeg\bin\ffprobe.exe', 'resources\ffmpeg\bin\ffmpeg-capture.exe')) {
             $path = Join-Path $installDir $name
             $record.files[$name] = Test-Path -LiteralPath $path
             if (-not $record.files[$name]) { $record.problems += "missing $name" }

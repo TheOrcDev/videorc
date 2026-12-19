@@ -2091,6 +2091,8 @@ pub fn commit_finished_source_iso_roles(
                         expect_audio: role.expect_audio,
                     }),
                     pipeline_reported_freezes: false,
+                    // The Screen and Camera files keep the plain rule (B7).
+                    still_source: None,
                 },
                 control,
                 export_permit,

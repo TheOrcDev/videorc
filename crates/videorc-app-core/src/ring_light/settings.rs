@@ -24,9 +24,11 @@ pub const MIN_BRIGHTNESS: f32 = 0.10;
 pub const MAX_BRIGHTNESS: f32 = 1.00;
 pub const DEFAULT_BRIGHTNESS: f32 = 0.80;
 
-/// The band's width as a share of the monitor's short side.
+/// The band's width as a share of the monitor's short side. The widest
+/// band is a quarter of it on each lit edge, for the most light a screen
+/// without extended range can give (owner, 12-15).
 pub const MIN_WIDTH: f32 = 0.02;
-pub const MAX_WIDTH: f32 = 0.15;
+pub const MAX_WIDTH: f32 = 0.25;
 pub const DEFAULT_WIDTH: f32 = 0.06;
 
 /// Which edges light up. Never empty: an empty set reads as all four.
@@ -110,7 +112,7 @@ pub struct RingLightSettings {
     pub display: Option<DisplayId>,
     /// 0.10 to 1.00.
     pub brightness: f32,
-    /// 0.02 to 0.15 of the monitor's short side.
+    /// 0.02 to 0.25 of the monitor's short side.
     pub width: f32,
     /// 2700 to 6500.
     pub warmth_kelvin: u32,
@@ -215,8 +217,17 @@ impl RingLightSettings {
     /// These settings with every value inside its range (after a setter
     /// took a value straight from a slider).
     pub fn clamped(mut self) -> Self {
-        self.brightness = self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
-        self.width = self.width.clamp(MIN_WIDTH, MAX_WIDTH);
+        // `NaN.clamp` is NaN: a value that is not a number takes its default.
+        self.brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+        } else {
+            DEFAULT_BRIGHTNESS
+        };
+        self.width = if self.width.is_finite() {
+            self.width.clamp(MIN_WIDTH, MAX_WIDTH)
+        } else {
+            DEFAULT_WIDTH
+        };
         self.warmth_kelvin = self.warmth_kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
         if self.edges.is_empty() {
             self.edges = Edges::ALL;
@@ -390,5 +401,14 @@ mod tests {
         assert_eq!(settings.width, MIN_WIDTH);
         assert_eq!(settings.warmth_kelvin, MIN_KELVIN);
         assert_eq!(settings.edges, Edges::ALL);
+
+        let not_numbers = RingLightSettings {
+            brightness: f32::NAN,
+            width: f32::INFINITY,
+            ..RingLightSettings::default()
+        }
+        .clamped();
+        assert_eq!(not_numbers.brightness, DEFAULT_BRIGHTNESS);
+        assert_eq!(not_numbers.width, DEFAULT_WIDTH);
     }
 }

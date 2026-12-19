@@ -17,6 +17,9 @@ impl Hub {
                 attempt: Some(attempt),
             },
             BackendState::Failed { .. } => B::Failed,
+            // B8: Windows ended the engine for a sign-out or shutdown; it
+            // is not recovering, and Cancel brings it back fresh.
+            BackendState::SessionEnding { .. } => B::EndedByWindows,
             _ => return,
         };
         sources::app::publish_backend_lifecycle(&mut self.store, state, now());
@@ -108,6 +111,17 @@ impl Hub {
                 self.store.publish(input, now());
             }
             BackendEvent::Untyped { event, payload } => match event.as_str() {
+                // Plan 266 D2: an agent waits for the streamer's Allow.
+                sources::app::AGENT_CONFIRM_EVENT => {
+                    if let Some(ask) = sources::app::agent_ask(&payload) {
+                        self.ask_for_agent(ask, cx);
+                    }
+                }
+                sources::app::AGENT_CONFIRM_CLOSED_EVENT => {
+                    for id in sources::app::agent_asks_closed(&payload) {
+                        cx.emit(Delivery::Dismiss(sources::app::agent_ask_toast_id(&id)));
+                    }
+                }
                 "cloud.state" => {
                     if let Ok(next) = serde_json::from_value::<CloudStatus>(payload) {
                         sources::cloud::publish_cloud_status(
@@ -188,6 +202,10 @@ impl Hub {
                     {
                         self.clean_cut_ready(&job);
                     }
+                }
+                // Issue #3115: a finished check found the chosen output too heavy.
+                videorc_app_core::studio::performance_check::COMPLETED_EVENT => {
+                    self.output_too_heavy(payload);
                 }
                 // P1443 (`AgentsWatcher`): an agent's on-air action, named.
                 sources::app::AGENTS_ACTIVITY_EVENT => {
@@ -580,6 +598,76 @@ mod tests {
         );
     }
 
+    /// B8: Windows ends the engine about 100 ms before it asks Videorc
+    /// whether it may sign out, so "Videorc is recovering" is up when the
+    /// state becomes `SessionEnding`. The real Hub withdraws it, and the
+    /// fresh start after Cancel never says "Videorc recovered".
+    #[gpui::test]
+    fn a_windows_sign_out_withdraws_the_recovering_card(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+        use videorc_app_core::supervisor::ExitSummary;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+        let titles = |cx: &mut gpui::TestAppContext| {
+            rig.hub.read_with(cx, |hub, _| {
+                hub.store
+                    .snapshot()
+                    .iter()
+                    .map(|entry| entry.title.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let feed = |state: BackendState, cx: &mut gpui::TestAppContext| {
+            rig.hub.update(cx, |hub, _| hub.backend(state));
+        };
+
+        feed(
+            BackendState::Restarting {
+                generation: 1,
+                attempt: 1,
+                delay: Duration::from_millis(500),
+                exit: ExitSummary {
+                    code: Some(1_073_807_364),
+                    signal: None,
+                },
+            },
+            cx,
+        );
+        assert_eq!(titles(cx), ["Videorc is recovering"]);
+        feed(BackendState::SessionEnding { generation: 1 }, cx);
+        assert!(titles(cx).is_empty(), "{:?}", titles(cx));
+        // Cancel: a fresh start, then ready.
+        feed(
+            BackendState::Starting {
+                generation: 2,
+                attempt: None,
+            },
+            cx,
+        );
+        feed(
+            BackendState::Ready {
+                generation: 2,
+                bootstrap: videorc_app_core::BackendBootstrap {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    token: "t".into(),
+                    admin_token: "a".into(),
+                    pid: 2,
+                    start: None,
+                    parent_pid: None,
+                    managed_asset_roots: None,
+                },
+            },
+            cx,
+        );
+        assert!(
+            titles(cx).is_empty(),
+            "no \"Videorc recovered\": {:?}",
+            titles(cx)
+        );
+    }
+
     /// W189: a refused Sidekick Live switch (`buddy-live-on`, on no id list)
     /// posted by its click handler as the press's answer pops as a toast
     /// through the real Hub, and nothing is filed behind the bell.
@@ -689,13 +777,14 @@ mod tests {
         assert_eq!(pressed, ids.map(String::from).to_vec(), "marked, each pops");
     }
 
-    /// Q290: after a take, "Recording saved" (Play, Open in Library) and
-    /// "MP4 ready" (Show in Finder) arrive through the real Hub with every
-    /// button enabled, and each press asks the shell for the take's action
-    /// (Electron's `openFinishedRecording`, `openLibrary`, `revealSession`).
-    /// The bell greyed all three: none of them named an action it ran.
+    /// Q290, U8: after a take, its one entry, "Recording saved" (Play, Show
+    /// in Finder), arrives through the real Hub with every button enabled,
+    /// and each press asks the shell for the take's action (Electron's
+    /// `openFinishedRecording`, `revealSession`). The MP4 export runs and
+    /// finishes on the same entry: never "Recording saved" and "MP4 ready"
+    /// side by side.
     #[gpui::test]
-    fn a_takes_recording_saved_and_mp4_ready_buttons_are_enabled(cx: &mut gpui::TestAppContext) {
+    fn a_take_is_one_recording_saved_entry_with_enabled_buttons(cx: &mut gpui::TestAppContext) {
         use super::super::Navigate;
         use videorc_app_core::BackendEvent;
         use videorc_app_core::notices::NoticeAction;
@@ -719,6 +808,22 @@ mod tests {
                 session_id: Some("take-1".into()),
                 activity: SessionActivity::Recording,
             });
+            let finalizing: RecordingFinalizationEvent =
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": "take-1", "state": "finalizing", "progressPercent": 40,
+                    "updatedAt": "2026-12-12T17:46:00.000Z"
+                }))
+                .unwrap();
+            hub.event(
+                BackendEvent::RecordingFinalization(Box::new(finalizing)),
+                cx,
+            );
+            hub.flush(cx);
+            assert_eq!(
+                hub.store.snapshot().len(),
+                1,
+                "the export is the take's entry"
+            );
             let finalized: RecordingFinalizationEvent = serde_json::from_value(serde_json::json!({
                 "sessionId": "take-1", "state": "finalized", "updatedAt": "2026-12-12T17:47:00.000Z"
             }))
@@ -728,6 +833,14 @@ mod tests {
             hub.flush(cx);
         });
 
+        let titles = rig.hub.read_with(cx, |hub, _| {
+            hub.store
+                .snapshot()
+                .iter()
+                .map(|entry| entry.title.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(titles, ["Recording saved"], "one entry per take");
         let buttons = rig.hub.read_with(cx, |hub, _| {
             hub.store
                 .snapshot()
@@ -741,17 +854,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        let mut labels: Vec<_> = buttons.iter().map(|(_, _, label)| label.as_str()).collect();
-        labels.sort_unstable();
-        let mut expected = vec![
-            "Play",
-            "Open in Library",
-            videorc_app_core::notices::sources::reveal_label(),
-        ];
-        expected.sort_unstable();
+        let labels: Vec<_> = buttons.iter().map(|(_, _, label)| label.as_str()).collect();
         assert_eq!(
-            labels, expected,
-            "Recording saved and MP4 ready, with their buttons"
+            labels,
+            ["Play", videorc_app_core::notices::sources::reveal_label()],
+            "Recording saved, with Play and its file"
         );
         for (key, id, label) in &buttons {
             assert!(
@@ -764,12 +871,9 @@ mod tests {
         }
         cx.run_until_parked();
         let asked = asked.borrow();
-        assert_eq!(asked.len(), 3, "each press asks the shell once");
+        assert_eq!(asked.len(), 2, "each press asks the shell once");
         for action in [
             NoticeAction::PlayRecording {
-                session_id: Some("take-1".into()),
-            },
-            NoticeAction::OpenLibrary {
                 session_id: Some("take-1".into()),
             },
             NoticeAction::RevealSession {

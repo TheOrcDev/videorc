@@ -1217,6 +1217,7 @@ impl StudioSmoke {
                         session_id: Some("smoke-rec-1".to_string()),
                         output_path: Some(output_path),
                         at: Instant::now(),
+                        ended_by_windows: false,
                     }));
                     seed.microphone_notice = Some(None);
                 }

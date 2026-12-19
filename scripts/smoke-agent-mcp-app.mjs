@@ -589,10 +589,19 @@ try {
     fail(`the bridge did not answer initialize itself: ${JSON.stringify(offInit)}`)
   }
   const offList = await offBridge.request('tools/list')
-  const catalogNames = catalog.tools.map((tool) => tool.name)
+  // Plan 266 D5: the Studio app attached; R7: offline, the bridge lists only
+  // Look, as this platform's app runs it.
+  const studioApp = process.env.VIDEORC_APP === 'gpui' ? 'gpui' : 'electron'
+  const platformApp = process.platform === 'win32' ? 'electron' : 'gpui'
+  const catalogNames = catalog.tools
+    .filter((tool) => tool.apps.includes(studioApp))
+    .map((tool) => tool.name)
+  const lookNames = catalog.tools
+    .filter((tool) => tool.set === 'look' && tool.apps.includes(platformApp))
+    .map((tool) => tool.name)
   const offNames = offList.result?.tools?.map((tool) => tool.name)
-  if (JSON.stringify(offNames) !== JSON.stringify(catalogNames)) {
-    fail(`the bridge's tools/list is not the catalog: ${JSON.stringify(offNames)}`)
+  if (JSON.stringify(offNames) !== JSON.stringify(lookNames)) {
+    fail(`the bridge's offline tools/list is not Look: ${JSON.stringify(offNames)}`)
   }
   // S22: the prompts are fixed text the bridge serves with Videorc's Agents off.
   const offPrompts = await offBridge.request('prompts/list')
@@ -621,9 +630,21 @@ try {
     fail(`the backend wrote agents.json at ${enabled.discoveryPath}, not in the smoke profile`)
   }
   const port = enabled.port
+  // Plan 266: every set, no asking, so the smoke reaches every tool.
   const created = await request(renderer, timeoutMs, 'agents.create', {
     name: 'Smoke agent',
-    client: 'other'
+    client: 'other',
+    toolSets: [
+      'look',
+      'run-the-show',
+      'arrange',
+      'chat-and-sidekick',
+      'go-live',
+      'library',
+      'setup',
+      'cloud-room'
+    ],
+    askFirst: false
   })
   const agentToken = created.token
   if (!/^vrc_agent_[0-9a-f]{64}$/.test(agentToken ?? '')) fail('agents.create returned no token')
@@ -636,7 +657,21 @@ try {
     fail('tools/list differs from the catalog after connecting')
   }
   for (const tool of listed.result.tools) {
-    for (const internal of ['runsIn', 'buddy', 'onAir', 'rateFamily', 'notice']) {
+    for (const internal of [
+      'runsIn',
+      'buddy',
+      'onAir',
+      'rateFamily',
+      'notice',
+      'set',
+      'apps',
+      'gpuiOnly',
+      'since',
+      'confirm',
+      'askWhen',
+      'switchWhen',
+      'ask'
+    ]) {
       if (internal in tool) fail(`tools/list leaks the catalog field ${internal}`)
     }
   }
