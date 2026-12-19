@@ -144,6 +144,7 @@ impl Default for StatsView {
         Self::from_dashboard(
             &LiveDashboard::default(),
             &StreamFollows::default(),
+            0,
             chrono::Utc::now().timestamp_millis(),
         )
     }
@@ -155,8 +156,14 @@ impl StatsView {
     /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]),
     /// so the followers' "+N" is the follow rows the streamer can read; the
     /// board's audience should already carry the live follows
-    /// (`with_live_follows`).
-    pub fn from_dashboard(board: &LiveDashboard, follows: &StreamFollows, now_ms: i64) -> Self {
+    /// (`with_live_follows`). `chat_per_minute` is the chat's last minute
+    /// ([`videorc_app_core::stream_manager::activity::chat_per_minute`]).
+    pub fn from_dashboard(
+        board: &LiveDashboard,
+        follows: &StreamFollows,
+        chat_per_minute: u64,
+        now_ms: i64,
+    ) -> Self {
         let chip = SessionChip::from_session(board.session);
         let alert = top_watchdog_alert(board);
         let clock = Reading {
@@ -179,7 +186,7 @@ impl StatsView {
         subs.shown = totals;
         let mut tips = tips_value(board);
         tips.shown = totals;
-        let mut pace = chat_pace_value(board);
+        let mut pace = chat_pace_value(board, chat_per_minute);
         pace.shown = true;
         let by_id = [
             ("session", "Clock", clock),
@@ -285,6 +292,12 @@ fn viewers_value(board: &LiveDashboard) -> Reading {
         Some(sample) => group_thousands(sample.total as i64),
         None => NO_VALUE.into(),
     };
+    // "10 viewers" (audit U2): a number in the bar always says what it counts.
+    let unit = if board.latest_viewers.as_ref().is_some_and(|s| s.total == 1) {
+        "viewer"
+    } else {
+        "viewers"
+    };
     let mut details = Vec::new();
     if let Some(sample) = &board.latest_viewers {
         for entry in &sample.platforms {
@@ -299,6 +312,7 @@ fn viewers_value(board: &LiveDashboard) -> Reading {
     }
     Reading {
         value,
+        unit: Some(unit.into()),
         spark,
         details,
         ..Reading::default()
@@ -493,6 +507,8 @@ fn tips_value(board: &LiveDashboard) -> Reading {
             }
             Reading {
                 value: format_currency_micros(micros),
+                // "$15.50 tips" (audit U2).
+                unit: Some("tips".into()),
                 details,
                 ..Reading::default()
             }
@@ -513,16 +529,26 @@ fn format_currency_micros(micros: u64) -> String {
     }
 }
 
-fn chat_pace_value(board: &LiveDashboard) -> Reading {
+/// `chatItem`: the messages in the last minute, "22 msg/min" (audit U2;
+/// it was the session's total), with that total and the chatters on hover.
+fn chat_pace_value(board: &LiveDashboard, per_minute: u64) -> Reading {
     match &board.chat_totals {
         Some(SessionChatTotals::Available {
             message_count,
             chatters,
             ..
         }) => Reading {
-            value: group_thousands(*message_count as i64),
+            value: group_thousands(per_minute as i64),
+            unit: Some("msg/min".into()),
             details: vec![
-                ("Messages".into(), group_thousands(*message_count as i64)),
+                (
+                    "Messages in the last minute".into(),
+                    group_thousands(per_minute as i64),
+                ),
+                (
+                    "Messages this stream".into(),
+                    group_thousands(*message_count as i64),
+                ),
                 ("Chatters".into(), group_thousands(*chatters as i64)),
             ],
             ..Reading::default()
@@ -1321,7 +1347,8 @@ mod tests {
         let now = parse_time("2026-11-30T00:15:05Z")
             .unwrap()
             .timestamp_millis();
-        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), now);
+        // 22 messages in the last minute; 88 this stream.
+        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 22, now);
         assert_eq!(view.chip, SessionChip::OnAir);
         assert_eq!(
             view.alert.as_ref().map(|a| a.card.title.as_str()),
@@ -1350,8 +1377,10 @@ mod tests {
                 "chat"
             ]
         );
+        // Audit U2: every number says what it counts.
         let viewers = view.cells.iter().find(|c| c.id == "viewers").unwrap();
         assert_eq!(viewers.value, "225");
+        assert_eq!(viewers.unit.as_deref(), Some("viewers"));
         assert_eq!(viewers.spark, vec![120.0, 190.0, 225.0]);
         assert!(
             viewers
@@ -1361,6 +1390,21 @@ mod tests {
         );
         let tips = view.cells.iter().find(|c| c.id == "tips").unwrap();
         assert_eq!(tips.value, "$15.50");
+        assert_eq!(tips.unit.as_deref(), Some("tips"));
+        // The pace is the last minute, never the session's total, which
+        // stays on hover.
+        let chat = view.cells.iter().find(|c| c.id == "chat").unwrap();
+        assert_eq!(chat.value, "22");
+        assert_eq!(chat.unit.as_deref(), Some("msg/min"));
+        assert_eq!(
+            chat.details,
+            vec![
+                ("Messages in the last minute".to_string(), "22".to_string()),
+                ("Messages this stream".to_string(), "88".to_string()),
+                ("Chatters".to_string(), "29".to_string()),
+            ]
+        );
+        assert_eq!(cell_description(chat), "Chat pace: 22 msg/min");
     }
 
     #[test]
@@ -1436,6 +1480,7 @@ mod tests {
         let mut view = StatsView::from_dashboard(
             &board,
             &StreamFollows::default(),
+            0,
             parse_time("2026-11-30T00:10:00Z")
                 .unwrap()
                 .timestamp_millis(),
@@ -1510,7 +1555,7 @@ mod tests {
             total: 5,
             by_platform: vec![("x".into(), 4), ("kick".into(), 1)],
         };
-        let view = StatsView::from_dashboard(&board, &follows, 0);
+        let view = StatsView::from_dashboard(&board, &follows, 0, 0);
         let followers = cell(&view, "followers");
         assert_eq!(followers.value, "7,104");
         assert_eq!(followers.unit.as_deref(), Some("followers"));
@@ -1533,7 +1578,7 @@ mod tests {
         );
 
         // No follows yet: the total alone, never "+0".
-        let quiet = StatsView::from_dashboard(&board, &StreamFollows::default(), 0);
+        let quiet = StatsView::from_dashboard(&board, &StreamFollows::default(), 0, 0);
         assert_eq!(cell(&quiet, "followers").delta, None);
 
         // Kick alone shares no total: its new followers are the reading.
@@ -1550,6 +1595,7 @@ mod tests {
                 by_platform: vec![("kick".into(), 2)],
             },
             0,
+            0,
         );
         let kick_cell = cell(&kick_view, "followers");
         assert_eq!(kick_cell.value, "2");
@@ -1557,10 +1603,10 @@ mod tests {
 
         // Pending reads hold the place; nothing reporting hides the stat.
         let pending = board_with(vec![audience_entry("x", "followers", "pending", None)]);
-        let pending_view = StatsView::from_dashboard(&pending, &StreamFollows::default(), 0);
+        let pending_view = StatsView::from_dashboard(&pending, &StreamFollows::default(), 0, 0);
         assert_eq!(cell(&pending_view, "followers").value, "…");
         let none = board_with(vec![audience_entry("x", "followers", "unavailable", None)]);
-        let none_view = StatsView::from_dashboard(&none, &StreamFollows::default(), 0);
+        let none_view = StatsView::from_dashboard(&none, &StreamFollows::default(), 0, 0);
         assert!(none_view.cells.iter().all(|cell| cell.id != "followers"));
     }
 
@@ -1587,7 +1633,7 @@ mod tests {
             platforms: vec!["twitch".into(), "youtube".into()],
             tips: vec![],
         });
-        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 0);
+        let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 0, 0);
         let subs = cell(&view, "supporters");
         assert_eq!(subs.value, "3");
         assert_eq!(subs.unit.as_deref(), Some("supporters"));
