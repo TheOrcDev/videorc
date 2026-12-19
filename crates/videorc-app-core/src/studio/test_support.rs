@@ -182,6 +182,100 @@ impl StudioBackend for ScriptedLivestream {
     }
 }
 
+/// A backend that answers nothing but `livestream_request`, which records
+/// each method and its params and answers `answer`.
+pub(crate) struct RecordingLivestream {
+    pub requests: std::sync::Mutex<Vec<(String, Value)>>,
+    pub answer: Result<Value, RpcError>,
+}
+
+impl RecordingLivestream {
+    pub(crate) fn answering(answer: Result<Value, RpcError>) -> Self {
+        Self {
+            requests: std::sync::Mutex::new(Vec::new()),
+            answer,
+        }
+    }
+
+    pub(crate) fn requests(&self) -> Vec<(String, Value)> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl StudioBackend for RecordingLivestream {
+    async fn health(&self) -> Result<BackendHealth, RpcError> {
+        Silent.health().await
+    }
+
+    async fn devices(&self) -> Result<DeviceList, RpcError> {
+        Silent.devices().await
+    }
+
+    async fn recording_status(&self) -> Result<RecordingStatus, RpcError> {
+        Silent.recording_status().await
+    }
+
+    async fn scene(&self) -> Result<Scene, RpcError> {
+        Silent.scene().await
+    }
+
+    async fn settings_get(
+        &self,
+        params: UiSettingsGetParams,
+    ) -> Result<UiSettingsSnapshot, RpcError> {
+        Silent.settings_get(params).await
+    }
+
+    async fn settings_set(
+        &self,
+        params: UiSettingsSetParams,
+    ) -> Result<UiSettingsChange, RpcError> {
+        Silent.settings_set(params).await
+    }
+
+    async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_start(params).await
+    }
+
+    async fn session_stop(&self, params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
+        Silent.session_stop(params).await
+    }
+
+    async fn audio_processing_update(
+        &self,
+        params: AudioProcessingUpdateParams,
+    ) -> Result<AudioProcessingUpdateResult, RpcError> {
+        Silent.audio_processing_update(params).await
+    }
+
+    async fn remote_intent_ack(&self, params: RemoteIntentAckParams) -> Result<(), RpcError> {
+        Silent.remote_intent_ack(params).await
+    }
+
+    async fn remote_surface_publish(&self, snapshot: Value) -> Result<(), RpcError> {
+        Silent.remote_surface_publish(snapshot).await
+    }
+
+    async fn preview_screen_start(
+        &self,
+        params: PreviewScreenStartParams,
+    ) -> Result<PreviewScreenStatus, RpcError> {
+        Silent.preview_screen_start(params).await
+    }
+
+    async fn livestream_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((method.to_string(), params));
+        self.answer.clone()
+    }
+}
+
 /// The snapshot a new Studio publishes: waiting for the backend.
 pub(crate) fn fresh_snapshot() -> StudioSnapshot {
     Studio::new(Arc::new(Silent), StudioConfig::default()).snapshot()
