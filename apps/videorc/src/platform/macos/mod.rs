@@ -120,9 +120,9 @@ impl WindowStateObserver {
         let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| on_change());
         let center = NSNotificationCenter::defaultCenter();
         let queue = NSOperationQueue::mainQueue();
-        // SAFETY: AppKit's constant notification names; no object, so every
-        // window's; the block runs on the main queue, where it was made.
-        let tokens = unsafe {
+        // SAFETY: AppKit's constant notification names, read once; extern
+        // statics, so reading them is unsafe.
+        let names = unsafe {
             [
                 NSWindowDidEnterFullScreenNotification,
                 NSWindowDidExitFullScreenNotification,
@@ -133,17 +133,21 @@ impl WindowStateObserver {
                 NSApplicationDidHideNotification,
                 NSApplicationDidBecomeActiveNotification,
             ]
-            .into_iter()
-            .map(|name| {
+        };
+        let mut tokens = Vec::with_capacity(names.len());
+        for name in names {
+            // SAFETY: no object, so every window's; the block runs on the
+            // main queue, where it was made.
+            let token = unsafe {
                 center.addObserverForName_object_queue_usingBlock(
                     Some(name),
                     None,
                     Some(&queue),
                     &block,
                 )
-            })
-            .collect()
-        };
+            };
+            tokens.push(token);
+        }
         Self { tokens }
     }
 }
