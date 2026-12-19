@@ -3111,33 +3111,38 @@ mod tests {
     #[test]
     fn look_opens_on_the_studios_orientation_and_shape() {
         use super::{CameraShape, Orientation, look_of};
-        use videorc_app_core::protocol::LayoutSettings;
-        let layout = |preset: &str, shape: &str| -> LayoutSettings {
-            serde_json::from_value(serde_json::json!({
-                "layoutPreset": preset,
-                "cameraCorner": "bottom-right",
-                "cameraSize": "medium",
-                "cameraShape": shape,
-            }))
-            .expect("a layout")
+        use videorc_app_core::protocol::{
+            CameraShape as Wire, LayoutPreset, LayoutSettings, default_layout_settings,
+        };
+        let layout = |preset: LayoutPreset, shape: Wire| -> LayoutSettings {
+            LayoutSettings {
+                layout_preset: preset,
+                camera_shape: shape,
+                ..default_layout_settings()
+            }
         };
         assert_eq!(
-            look_of(&layout("vertical-camera-top", "circle")),
+            look_of(&layout(LayoutPreset::VerticalCameraTop, Wire::Circle)),
             (Orientation::Vertical, CameraShape::Circle)
         );
         assert_eq!(
-            look_of(&layout("screen-camera", "rounded")),
+            look_of(&layout(LayoutPreset::ScreenCamera, Wire::Rounded)),
             (Orientation::Horizontal, CameraShape::Rounded)
         );
-        for shape in [
-            CameraShape::Rectangle,
-            CameraShape::Rounded,
-            CameraShape::Circle,
+        assert_eq!(
+            look_of(&layout(LayoutPreset::ScreenCamera, Wire::Rectangle)).1,
+            CameraShape::Rectangle
+        );
+        // Each shape's patch word is the wire's own.
+        for (shape, wire) in [
+            (CameraShape::Rectangle, Wire::Rectangle),
+            (CameraShape::Rounded, Wire::Rounded),
+            (CameraShape::Circle, Wire::Circle),
         ] {
-            let parsed = layout("screen-camera", shape.id());
-            assert_eq!(look_of(&parsed).1, shape);
+            assert_eq!(serde_json::to_value(&wire).unwrap(), shape.id());
         }
     }
+
     use gpui::{Bounds, Pixels, TestAppContext, div, prelude::*, px, relative};
 
     /// A window `height` tall holding the card as `render` builds it (no
