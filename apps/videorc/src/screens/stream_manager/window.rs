@@ -55,7 +55,7 @@ use super::panes::{PaneKey, Panes, composer_available, key_runs};
 use super::person_card::PersonCardHost;
 use super::rows::OnPerson;
 use videorc_app_core::stream_manager::activity::{
-    ActivityItem, activity_items, follows_this_stream, with_live_follows,
+    ActivityItem, activity_items, chat_per_minute, follows_this_stream, with_live_follows,
 };
 use videorc_app_core::stream_manager::cards::KeyFocus;
 
@@ -657,7 +657,8 @@ impl StreamManager {
         let stats = {
             let (board, items) = board_and_activity(&dashboard.borrow(), &studio);
             let follows = follows_this_stream(&items, board.started_at.as_deref());
-            StatsView::from_dashboard(&board, &follows, now)
+            let pace = chat_per_minute(studio.live_chat_now().messages.as_slice(), now);
+            StatsView::from_dashboard(&board, &follows, pace, now)
         };
         let stats_layout = studio.read_ui_settings(families::stats_layout);
         cx.spawn(async move |this, cx| {
@@ -678,7 +679,8 @@ impl StreamManager {
                     // followers' "+N", so they always agree (item 7).
                     let (board, items) = board_and_activity(&board, &sm.studio);
                     let follows = follows_this_stream(&items, board.started_at.as_deref());
-                    let next = StatsView::from_dashboard(&board, &follows, now);
+                    let pace = chat_per_minute(sm.studio.live_chat_now().messages.as_slice(), now);
+                    let next = StatsView::from_dashboard(&board, &follows, pace, now);
                     let changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
