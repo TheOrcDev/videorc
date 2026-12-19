@@ -1,8 +1,8 @@
 //! `Studio::stop_of` (plan 265): a stop held to the session its caller saw
 //! (the menu bar item's click) never stops another one.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use videorc_protocol::ui_settings::{
@@ -20,10 +20,16 @@ use crate::client::{BackendEvent, RpcError};
 use crate::studio::session::{StopOrigin, initial_status};
 use crate::studio::test_support::Silent;
 
-/// Counts `session.stop`, which answers idle; everything else as `Silent`.
+/// Counts `session.stop`, which answers idle, and names the livestream and
+/// cloud requests it hears; everything else as `Silent`.
 #[derive(Default)]
 struct CountsStops {
     stops: AtomicUsize,
+    livestream: Mutex<Vec<String>>,
+    /// Holds each `session.stop` until the test lets go.
+    gate: tokio::sync::Mutex<()>,
+    /// The next `session.stop` fails.
+    fail_next: AtomicBool,
 }
 
 impl StudioBackend for CountsStops {
@@ -56,6 +62,10 @@ impl StudioBackend for CountsStops {
     }
     async fn session_stop(&self, _params: SessionStopParams) -> Result<RecordingStatus, RpcError> {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        let _let_go = self.gate.lock().await;
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(RpcError::new("session.stop", "failed", "It did not stop."));
+        }
         Ok(initial_status())
     }
     async fn audio_processing_update(
@@ -76,15 +86,44 @@ impl StudioBackend for CountsStops {
     ) -> Result<PreviewScreenStatus, RpcError> {
         Silent.preview_screen_start(params).await
     }
+    async fn livestream_request(&self, method: &str, _params: Value) -> Result<Value, RpcError> {
+        self.livestream.lock().unwrap().push(method.to_string());
+        Err(RpcError::not_connected(method))
+    }
 }
 
 fn recording_event(id: &str) -> BackendEvent {
+    running_event(id, RecordingState::Recording)
+}
+
+fn running_event(id: &str, state: RecordingState) -> BackendEvent {
     BackendEvent::RecordingStatus(Box::new(RecordingStatus {
-        state: RecordingState::Recording,
+        stream_url: matches!(state, RecordingState::Streaming)
+            .then(|| "rtmp://127.0.0.1/live".to_string()),
+        state,
         session_id: Some(id.to_string()),
         started_at: Some("2026-12-16T10:00:00Z".to_string()),
         ..initial_status()
     }))
+}
+
+/// Until a stop is marked (it waits on the start lock the test holds).
+async fn until_stop_pending(studio: &Studio<CountsStops>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !studio.snapshot().session.stop_pending {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stop waits on the start lock");
+}
+
+fn live_talk_show(id: &str) -> crate::livestream::cloud_status::CloudStatus {
+    crate::livestream::cloud_status::CloudStatus::from_value(&serde_json::json!({
+        "show": { "id": id, "state": "live" },
+        "room": { "phase": "open", "live": true }
+    }))
+    .expect("a cloud status")
 }
 
 /// A Studio whose backend reports a recording named `id`.
@@ -144,14 +183,7 @@ async fn the_check_runs_after_a_start_in_flight_has_answered() {
                 .await
         }
     });
-    // The stop is marked and waits behind the start.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !studio.snapshot().session.stop_pending {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the stop waits on the start lock");
+    until_stop_pending(&studio).await;
     studio.handle_event(recording_event("b")).await;
     drop(start);
     assert_eq!(stop.await.unwrap(), StopOutcome::Stopped(true));
@@ -164,4 +196,170 @@ async fn the_check_runs_after_a_start_in_flight_has_answered() {
         studio.snapshot().session.phase.is_active(),
         "b still records"
     );
+}
+
+#[tokio::test]
+async fn a_question_asked_for_one_livestream_never_ends_the_next() {
+    let (backend, studio) = recording("a").await;
+    studio
+        .handle_event(running_event("a", RecordingState::Streaming))
+        .await;
+    let asked = studio
+        .request_stop_of(StopOrigin::MenuBar, Some("a".to_string()))
+        .await;
+    assert!(matches!(asked, StopOutcome::Confirm(_)), "{asked:?}");
+    // "End livestream" is answered while a start holds the start lock, and
+    // "b" is live before it lets go.
+    let start = studio.start_lock.lock().await;
+    let confirm = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.confirm_stop().await }
+    });
+    until_stop_pending(&studio).await;
+    studio
+        .handle_event(running_event("b", RecordingState::Streaming))
+        .await;
+    drop(start);
+    assert_eq!(confirm.await.unwrap(), (true, None));
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 0, "b stays live");
+    assert!(studio.snapshot().session.phase.is_active());
+}
+
+#[tokio::test]
+async fn a_question_s_session_never_reaches_the_next_question() {
+    let (backend, studio) = recording("a").await;
+    studio
+        .handle_event(running_event("a", RecordingState::Streaming))
+        .await;
+    studio
+        .request_stop_of(StopOrigin::MenuBar, Some("a".to_string()))
+        .await;
+    studio.cancel_stop();
+    studio
+        .handle_event(running_event("b", RecordingState::Streaming))
+        .await;
+    // The Studio's own button asks about "b", and its answer stops "b".
+    studio.request_stop(StopOrigin::Button).await;
+    assert_eq!(studio.confirm_stop().await, (true, None));
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stop_for_an_ended_livestream_asks_nothing_about_the_next() {
+    let (backend, studio) = recording("b").await;
+    studio
+        .handle_event(running_event("b", RecordingState::Streaming))
+        .await;
+    let outcome = studio
+        .request_stop_of(StopOrigin::MenuBar, Some("a".to_string()))
+        .await;
+    assert_eq!(outcome, StopOutcome::Stopped(true));
+    assert!(studio.snapshot().session.stop_confirmation.is_none());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stop_that_joined_one_for_an_ended_session_still_stops() {
+    let (backend, studio) = recording("a").await;
+    let start = studio.start_lock.lock().await;
+    let stale = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.stop_of(Some("a".to_string())).await }
+    });
+    until_stop_pending(&studio).await;
+    studio.handle_event(recording_event("b")).await;
+    // The Studio's own Stop, for "b", while the stale one still waits.
+    let mut genuine = std::pin::pin!(studio.stop());
+    assert!(
+        futures_util::poll!(genuine.as_mut()).is_pending(),
+        "it joins the stop on its way"
+    );
+    drop(start);
+    assert!(genuine.await);
+    assert!(stale.await.unwrap());
+    assert_eq!(
+        backend.stops.load(Ordering::SeqCst),
+        1,
+        "b is stopped, once"
+    );
+    assert!(!studio.snapshot().session.phase.is_active());
+}
+
+#[tokio::test]
+async fn a_stop_for_one_session_never_takes_another_one_s_answer() {
+    let (backend, studio) = recording("a").await;
+    backend.fail_next.store(true, Ordering::SeqCst);
+    let gate = backend.gate.lock().await;
+    let mut first = std::pin::pin!(studio.stop_of(Some("a".to_string())));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1, "a's stop is out");
+    // "b", started elsewhere, replaces "a" before that answer lands.
+    studio.handle_event(recording_event("b")).await;
+    let mut second = std::pin::pin!(studio.stop_of(Some("b".to_string())));
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    drop(gate);
+    assert_eq!(futures_util::join!(first, second), (false, true));
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 2, "b's own stop ran");
+}
+
+#[tokio::test]
+async fn two_stops_for_one_session_send_one_stop() {
+    let (backend, studio) = recording("a").await;
+    let start = studio.start_lock.lock().await;
+    let mut first = std::pin::pin!(studio.stop_of(Some("a".to_string())));
+    let mut second = std::pin::pin!(studio.stop_of(Some("a".to_string())));
+    let mut unnamed = std::pin::pin!(studio.stop());
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    assert!(futures_util::poll!(unnamed.as_mut()).is_pending());
+    drop(start);
+    assert_eq!(
+        futures_util::join!(first, second, unnamed),
+        (true, true, true)
+    );
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stop_for_an_ended_session_never_ends_a_talk_show_begun_since() {
+    let (backend, studio) = recording("a").await;
+    let start = studio.start_lock.lock().await;
+    let stop = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.stop_of(Some("a".to_string())).await }
+    });
+    until_stop_pending(&studio).await;
+    studio
+        .handle_event(BackendEvent::RecordingStatus(Box::new(initial_status())))
+        .await;
+    studio.commit_cloud(live_talk_show("show-b")).await;
+    backend.livestream.lock().unwrap().clear();
+    drop(start);
+    assert!(stop.await.unwrap());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+    assert!(
+        !backend
+            .livestream
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "cloud.show.legs.end"),
+        "the talk show stays on air"
+    );
+    assert!(!studio.snapshot().session.stop_pending);
+
+    // A stop that names the show, and one that names nothing, still end it.
+    for named in [Some("show-b".to_string()), None] {
+        backend.livestream.lock().unwrap().clear();
+        studio.stop_of(named.clone()).await;
+        assert!(
+            backend
+                .livestream
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "cloud.show.legs.end"),
+            "{named:?}"
+        );
+    }
 }

@@ -498,6 +498,29 @@ try {
     (s) => s?.visible === false,
     'the main window closed before Stop recording'
   )
+  // A menu left open over one recording's end and the next one's start: its
+  // Stop was for the first, so the second keeps going.
+  const firstSession = (await studioState()).status?.sessionId
+  assert.ok(firstSession, 'the recording must have a session id')
+  await smokeCommand('status-item-activate', { title: 'Stop recording', phase: 'open' })
+  await smokeCommand('studio-stop')
+  await waitItem(
+    (i) => reads(i, { icon: 'idle', title: 'Start recording' }),
+    'the item idle while its menu is open'
+  )
+  await smokeCommand('studio-record')
+  await waitItem(
+    (i) => reads(i, { icon: 'recording', title: 'Stop recording' }),
+    'the next recording while the menu is open'
+  )
+  await smokeCommand('status-item-activate', { title: 'Stop recording', phase: 'pick' })
+  // A stop would read "stopping" within a moment of the click.
+  for (let reads = 0; reads < 10; reads += 1) {
+    const still = await studioState()
+    assert.equal(still.phase, 'recording', 'a Stop for an ended recording must not stop the next')
+    assert.notEqual(still.status?.sessionId, firstSession, 'the next recording has its own id')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
   const stopped = await smokeCommand('status-item-activate', { title: 'Stop recording' })
   assert.equal(stopped.command, 'stop', `"Stop recording" ran ${JSON.stringify(stopped)}`)
   await waitStudio(idle, 'the recording the menu bar stopped', 30_000)
@@ -528,7 +551,7 @@ try {
   pass(
     'S5',
     '"Stop recording" from the menu bar',
-    `recording -> idle; "${statusLine(item).title}"; start and stop with the main window closed left it closed`
+    `recording -> idle; "${statusLine(item).title}"; a menu left open never stopped the next recording; start and stop with the main window closed left it closed`
   )
 
   // ── S6: on air, "End livestream" asks and never ends it silently ──

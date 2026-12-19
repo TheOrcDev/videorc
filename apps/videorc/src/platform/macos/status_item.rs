@@ -22,18 +22,23 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, Sel};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSColor, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSArray, NSNumber, NSString, NSUserDefaults};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::desktop::status_item::{
-    APP_NAME, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemIcon, StatusItemModel,
-    fallback_title,
+    APP_NAME, OpenedStop, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemIcon,
+    StatusItemModel, fallback_title,
 };
+
+use crate::smoke::StatusItemClickPhase;
 
 /// Keeps the person's ⌘-drag position across launches.
 const AUTOSAVE_NAME: &str = "videorc.menu-bar-item";
@@ -72,11 +77,11 @@ define_class!(
             // `NSInteger` property.
             let tag: isize = unsafe { msg_send![sender, tag] };
             if let Some(command) = StatusItemCommand::from_tag(tag) {
-                // The session the menu showed at the click: the Stop runs
-                // later, on the GPUI side, and must not reach a newer one.
+                // The session the menu opened on: the Stop runs later, on
+                // the GPUI side, and must not reach a newer one.
                 let _ = self.ivars().sender.send(StatusItemClick {
                     command,
-                    stop_session: shown_stop_session(),
+                    stop_session: opened_stop_session(),
                 });
             }
         }
@@ -91,11 +96,53 @@ impl StatusItemTarget {
     }
 }
 
+define_class!(
+    /// The menu's delegate: AppKit asks it as the menu opens, and the Stop
+    /// entry stays with the session shown then ([`OpenedStop`]). GPUI's main
+    /// queue runs while a menu tracks, so [`update`] can change the rows
+    /// under the pointer.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "VideorcGpuiStatusItemMenuDelegate"]
+    pub struct StatusItemMenuDelegate;
+
+    unsafe impl NSObjectProtocol for StatusItemMenuDelegate {}
+
+    unsafe impl NSMenuDelegate for StatusItemMenuDelegate {
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            INSTALLED.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && let Some(installed) = slot.as_mut()
+                {
+                    let shown = installed
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.stop_session.as_deref());
+                    installed.opened.open(shown);
+                }
+            });
+        }
+    }
+);
+
+impl StatusItemMenuDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSObject's designated initializer on a fresh allocation.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 /// What is in the menu bar while the item shows.
 struct Installed {
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     target: Retained<StatusItemTarget>,
+    /// Kept here: the menu holds its delegate weakly.
+    _delegate: Retained<StatusItemMenuDelegate>,
+    /// What the open menu's Stop is for.
+    opened: OpenedStop,
     /// The model the menu and the button show now.
     model: Option<StatusItemModel>,
     /// The picture's state, and whether an SF Symbol drew it (false: the
@@ -107,18 +154,17 @@ thread_local! {
     static INSTALLED: RefCell<Option<Installed>> = const { RefCell::new(None) };
 }
 
-/// The session the shown model's Stop entry acts on. Never panics on a
+/// The session the menu's Stop entry was for as it opened. Never panics on a
 /// borrowed slot (a click delivered while the item is being changed reads
 /// nothing, and the Stop acts as the Studio's own button does).
-fn shown_stop_session() -> Option<String> {
+fn opened_stop_session() -> Option<String> {
     INSTALLED.with(|cell| {
         cell.try_borrow()
             .ok()?
             .as_ref()?
-            .model
-            .as_ref()?
-            .stop_session
-            .clone()
+            .opened
+            .session()
+            .map(str::to_string)
     })
 }
 
@@ -141,6 +187,8 @@ pub fn install(sender: UnboundedSender<StatusItemClick>) -> bool {
     // Our entries say whether they are enabled; AppKit's validation would
     // ask the responder chain (GPUI's delegate) instead.
     menu.setAutoenablesItems(false);
+    let delegate = StatusItemMenuDelegate::new(mtm);
+    menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     item.setMenu(Some(&menu));
     item.setVisible(true);
     let target = StatusItemTarget::new(sender);
@@ -149,6 +197,8 @@ pub fn install(sender: UnboundedSender<StatusItemClick>) -> bool {
             item,
             menu,
             target,
+            _delegate: delegate,
+            opened: OpenedStop::default(),
             model: None,
             icon: None,
         });
@@ -215,6 +265,7 @@ pub fn update(model: &StatusItemModel) {
             }
             _ => rebuild(&installed.menu, &installed.target, &model.entries, mtm),
         }
+        installed.opened.follow(model.stop_session.as_deref());
         installed.model = Some(model.clone());
     });
 }
@@ -465,10 +516,12 @@ fn read_entries(menu: &NSMenu, target: &StatusItemTarget) -> Value {
     Value::Array(rows)
 }
 
-/// The smoke's `status-item-activate`: picks the entry named `title` as a
-/// click would (`performActionForItemAtIndex:`), refusing one that is
-/// missing, dimmed, or a line of words.
-pub fn activate(title: &str) -> Result<Value, String> {
+/// The smoke's `status-item-activate`: opens the menu as far as its delegate
+/// goes, then picks the entry named `title` as a click would
+/// (`performActionForItemAtIndex:`), refusing one that is missing, dimmed, or
+/// a line of words. `phase` does only the opening or only the pick, so the
+/// smoke can change the session in between as a menu left open sees it.
+pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, String> {
     if MainThreadMarker::new().is_none() {
         return Err("status-item-activate must run on the macOS main thread.".into());
     }
@@ -477,6 +530,15 @@ pub fn activate(title: &str) -> Result<Value, String> {
     let menu = INSTALLED
         .with_borrow(|slot| slot.as_ref().map(|installed| installed.menu.clone()))
         .ok_or("The menu bar item is not in the menu bar.")?;
+    if phase != StatusItemClickPhase::Pick {
+        // `performActionForItemAtIndex:` opens nothing, so AppKit asks the
+        // menu's own delegate nothing: ask it here.
+        let delegate = menu
+            .delegate()
+            .ok_or("The menu bar item's menu has no delegate.")?;
+        // SAFETY: our delegate implements it; main thread.
+        let _: () = unsafe { msg_send![&*delegate, menuWillOpen: &*menu] };
+    }
     for index in 0..menu.numberOfItems() {
         let Some(item) = menu.itemAtIndex(index) else {
             continue;
@@ -493,6 +555,9 @@ pub fn activate(title: &str) -> Result<Value, String> {
             .then(|| StatusItemCommand::from_tag(item.tag()))
             .flatten()
             .ok_or_else(|| format!("The menu bar item's \"{title}\" entry is not a command."))?;
+        if phase == StatusItemClickPhase::Open {
+            return Ok(json!({ "opened": title, "command": command.as_str() }));
+        }
         menu.performActionForItemAtIndex(index);
         return Ok(json!({ "activated": title, "command": command.as_str() }));
     }
@@ -595,7 +660,7 @@ mod tests {
             "status-item-state must run on the macOS main thread."
         );
         assert_eq!(
-            activate("Start recording").unwrap_err(),
+            activate("Start recording", StatusItemClickPhase::Whole).unwrap_err(),
             "status-item-activate must run on the macOS main thread."
         );
     }

@@ -61,7 +61,13 @@
   that session is still the one running (`stop_still_meant`), checked again
   by the Studio once the stop has waited for any start in flight
   (`Studio::request_stop_of`, `stop_of`): a click queued before its session
-  ended never stops the next one. The room's Stop recording is held to its
+  ended never stops the next one, and never ends a talk show begun since. The
+  session is the one the menu opened on (`OpenedStop`, set from the menu's
+  `menuWillOpen:`): the main queue runs while a menu tracks (probed on macOS
+  26, 2026-12-19), so a recording can end and another begin under the pointer.
+  The End livestream question keeps the session through its answer
+  (`stop_question_session`), and a Studio Stop that joined a stop which stood
+  down runs after it instead of taking its answer. The room's Stop recording is held to its
   show the same way (`with_room_show`, `stop_cloud_recording_of`). A Cancel
   livestream clicked before the start has a session id cancels the start in
   flight, as the Studio's button does (B-16).
