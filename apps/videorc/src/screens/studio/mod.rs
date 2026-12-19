@@ -77,8 +77,8 @@ use alerts::{CloudResumeSlot, PreviewNotes, StudioRequest};
 use audio::AudioSection;
 use chat::ChatSection;
 use layout::{
-    INSPECTOR_MAX_PX, StageFit, StudioLayout, StudioSection, reveal_offset, ring_light_words_fit,
-    stage_fit, stage_footprint, stage_slot_aspect, stage_slot_share,
+    INSPECTOR_MAX_PX, StageFit, StudioLayout, StudioSection, reveal_offset, stage_fit,
+    stage_footprint, stage_slot_aspect, stage_slot_share,
 };
 use preview_empty::PreviewEmpty;
 use quick_settings::QuickSettingsSection;
@@ -134,9 +134,6 @@ pub struct StudioPage {
     talk_show_host: Entity<TalkShowRoomHost>,
     /// The page's width at the last paint, for the breakpoint.
     width: f32,
-    /// Audit U5: the foot row's ring light control has room for its words,
-    /// as last told to it.
-    ring_words: Option<bool>,
     /// Audit U19: the stage's box at the last paint, written by its canvas.
     stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Audit U19: what the stage's height cap reads, from the last paint.
@@ -278,7 +275,6 @@ impl StudioPage {
             show_stage,
             talk_show_host,
             width: 0.,
-            ring_words: None,
             stage_bounds: Rc::new(Cell::new(None)),
             stage_measure: None,
             space_held: false,
@@ -412,16 +408,7 @@ impl StudioPage {
         if flips {
             cx.notify();
         }
-        // Audit U5: "Ring light" beside the bulb while the row has room.
-        let words = ring_light_words_fit(width, size::GUTTER);
-        let words_flip = self.ring_words != Some(words);
-        if words_flip {
-            self.ring_words = Some(words);
-            if let Some(panel) = crate::ring_light::studio_control(cx) {
-                panel.update(cx, |panel, cx| panel.set_words_shown(words, cx));
-            }
-        }
-        flips || words_flip
+        flips
     }
 
     /// Audit U19: what the stage's cap reads now, from the stage's box, the
@@ -551,6 +538,9 @@ struct PermissionFix {
     action: SystemAccessAction,
     label: String,
 }
+
+/// The docked frame's Close (`preview-stage.tsx:417`).
+const DOCKED_CLOSE_LABEL: &str = "Close";
 
 /// Audit U19: what the stage's height cap reads at a paint (see
 /// [`layout::stage_fit`]): the stage's width, the scroll's visible height,
@@ -1049,8 +1039,8 @@ impl StudioPage {
     }
 
     /// `preview-stage.tsx`'s dock control under the video: "Pop out" and
-    /// Close Preview while docked; "Show here", Bring to front, Close
-    /// Preview and (macOS) Keep on top while the Preview floats; the detached card's
+    /// Close while docked; "Show here", Bring to front, Close Preview and
+    /// (macOS) Keep on top while the Preview floats; the detached card's
     /// buttons while it is closed or has no native surface (P131). Retry
     /// preview while the open Preview failed (P146) and the permission fix
     /// while it waits for a grant (P133) join the row.
@@ -1258,13 +1248,12 @@ impl StudioPage {
                 .children(pin_row)
         } else {
             // The docked frame's row: the fix before Pop out, then Close
-            // Preview (P140, `preview-stage.tsx:407-418`; audit U5 names
-            // what it closes, as the floating card's): the Preview closes
-            // where it is.
+            // (P140, `preview-stage.tsx:407-418`): the Preview closes where
+            // it is.
             let shut = self.preview.clone();
             row.children(extras).child(button).child(
                 Button::new("preview-close-docked")
-                    .label(CLOSE_PREVIEW_LABEL)
+                    .label(DOCKED_CLOSE_LABEL)
                     .variant(ButtonVariant::Secondary)
                     .on_click(move |_, _, cx| shut.update(cx, |preview, cx| preview.close(cx))),
             )
