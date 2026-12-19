@@ -11343,6 +11343,7 @@ pub(crate) async fn stop_cohost_for_session_end_if_matching_before_emit<F>(
     state: &AppState,
     expected_session_id: &str,
     lifecycle_delivery: &OwnedMutexGuard<()>,
+    listen_stop: ListenStop,
     before_state_emit: F,
 ) where
     F: std::future::Future<Output = ()>,
@@ -11351,6 +11352,7 @@ pub(crate) async fn stop_cohost_for_session_end_if_matching_before_emit<F>(
         state,
         expected_session_id,
         lifecycle_delivery,
+        listen_stop,
         before_state_emit,
     )
     .await;
@@ -11360,6 +11362,7 @@ async fn stop_cohost_for_session_end_if_matching_impl<F>(
     state: &AppState,
     expected_session_id: &str,
     lifecycle_delivery: &OwnedMutexGuard<()>,
+    listen_stop: ListenStop,
     before_state_emit: F,
 ) where
     F: std::future::Future<Output = ()>,
@@ -11372,13 +11375,14 @@ async fn stop_cohost_for_session_end_if_matching_impl<F>(
     let stopped = report.is_some();
     let snapshot = engine.snapshot();
     drop(engine);
+    // The lines waiting for the bubble go with it, as in
+    // `stop_cohost_under_lifecycle_fence`.
+    crate::buddy_overlay::clear_queue(state).await;
     save_session_report(state, report);
     if stopped {
         crate::captions::retire_buddy_speech(state).await;
         clear_transcript(state);
-        // The recording monitor retires its capture next: the listen task
-        // drains there (`finish_captions_for_capture`) instead of aborting.
-        crate::captions::stop_listen_with(state, ListenStop::DrainWithCapture).await;
+        crate::captions::stop_listen_with(state, listen_stop).await;
     }
     before_state_emit.await;
     if stopped {
@@ -18502,6 +18506,7 @@ mod tests {
             &state,
             "rec-1",
             &fence,
+            ListenStop::DrainWithCapture,
             std::future::ready(()),
         )
         .await;
@@ -18523,6 +18528,65 @@ mod tests {
         crate::captions::install_listen_only_test_task(&state).await;
         stop_cohost(&state).await;
         assert!(!crate::captions::caption_task_alive_for_test(&state).await);
+    }
+
+    /// Plan 265: End livestream in a talk show stops Sidekick by its show. The
+    /// room stays open, so the lines waiting for the bubble go at once and
+    /// listening ends; a stop for another show leaves both alone.
+    #[tokio::test]
+    async fn a_show_s_own_stop_drops_its_waiting_lines_and_ends_listening() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let mut layout = crate::overlay_layout::load_overlay_layout(&state.database);
+        layout.buddy.show_on_stream = true;
+        crate::overlay_layout::save_overlay_layout(&state.database, &layout).unwrap();
+        {
+            let mut engine = state.cohost.lock().await;
+            engine.settings = enabled_settings();
+            engine.start_session("sh_a".to_string(), true, None, Instant::now());
+        }
+        crate::captions::install_listen_only_test_task(&state).await;
+        for n in 0..3 {
+            let line = CohostUtterance {
+                id: format!("utt-{n}"),
+                text: format!("Hi {n}"),
+                state: CohostUtteranceState::Laugh,
+                trigger: CohostUtteranceTrigger {
+                    kind: CohostUtteranceTriggerKind::Greeting,
+                    event_id: None,
+                    message_id: None,
+                },
+                destination_ids: Vec::new(),
+                status: CohostUtteranceStatus::BubbleOnly,
+                at: "2026-12-20T12:00:00Z".to_string(),
+                expires_at: None,
+                milestone: None,
+            };
+            crate::buddy_overlay::queue_for_utterance(&state, &line, None).await;
+        }
+        assert_eq!(crate::buddy_overlay::waiting_lines(&state).await, 2);
+        for (show, waiting, listens) in [("sh_b", 2, true), ("sh_a", 0, false)] {
+            let fence = state.live_chat_persistence.begin_delivery().await;
+            stop_cohost_for_session_end_if_matching_before_emit(
+                &state,
+                show,
+                &fence,
+                ListenStop::Abort,
+                std::future::ready(()),
+            )
+            .await;
+            drop(fence);
+            assert_eq!(
+                crate::buddy_overlay::waiting_lines(&state).await,
+                waiting,
+                "{show}"
+            );
+            assert_eq!(
+                crate::captions::caption_task_alive_for_test(&state).await,
+                listens,
+                "{show}"
+            );
+        }
     }
 
     // --- Plan 119 S1: the Buddy report -------------------------------------------
@@ -19016,6 +19080,7 @@ mod tests {
             &state,
             "s-b",
             &fence,
+            ListenStop::DrainWithCapture,
             std::future::ready(()),
         )
         .await;

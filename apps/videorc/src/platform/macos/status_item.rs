@@ -37,7 +37,6 @@ use videorc_app_core::desktop::status_item::{
     APP_NAME, OpenedStop, StatusItemClick, StatusItemCommand, StatusItemEntry, StatusItemIcon,
     StatusItemModel, fallback_title,
 };
-use videorc_app_core::studio::StopTarget;
 
 use crate::smoke::StatusItemClickPhase;
 
@@ -82,7 +81,7 @@ define_class!(
                 // later, on the GPUI side, and must not reach a newer one.
                 let _ = self.ivars().sender.send(StatusItemClick {
                     command,
-                    stop_target: opened_stop_target(),
+                    opened: opened_stop(),
                 });
             }
         }
@@ -116,11 +115,11 @@ define_class!(
                 if let Ok(mut slot) = cell.try_borrow_mut()
                     && let Some(installed) = slot.as_mut()
                 {
-                    let shown = installed
+                    installed.opened = installed
                         .model
                         .as_ref()
-                        .and_then(|model| model.stop_target.as_ref());
-                    installed.opened.open(shown);
+                        .map(OpenedStop::on)
+                        .unwrap_or_default();
                 }
             });
         }
@@ -157,9 +156,11 @@ thread_local! {
 
 /// What the menu's Stop entry was for as it opened. Never panics on a
 /// borrowed slot (a click delivered while the item is being changed reads
-/// nothing, and the Stop acts as the Studio's own button does).
-fn opened_stop_target() -> Option<StopTarget> {
-    INSTALLED.with(|cell| cell.try_borrow().ok()?.as_ref()?.opened.target().cloned())
+/// nothing, and a Stop then does nothing).
+fn opened_stop() -> OpenedStop {
+    INSTALLED
+        .with(|cell| Some(cell.try_borrow().ok()?.as_ref()?.opened.clone()))
+        .unwrap_or_default()
 }
 
 /// Each fallback is said once per run, not at every state change.
@@ -259,7 +260,6 @@ pub fn update(model: &StatusItemModel) {
             }
             _ => rebuild(&installed.menu, &installed.target, &model.entries, mtm),
         }
-        installed.opened.follow(model.stop_target.as_ref());
         installed.model = Some(model.clone());
     });
 }
@@ -604,7 +604,7 @@ mod tests {
                 Ok(StatusItemClick {
                     command,
                     // No item in this thread: no session known.
-                    stop_target: None,
+                    opened: OpenedStop::default(),
                 })
             );
         }
@@ -647,6 +647,7 @@ mod tests {
             entries: Vec::new(),
             pulse: false,
             stop_target: None,
+            offers_stop: false,
         });
         remove();
         assert_eq!(

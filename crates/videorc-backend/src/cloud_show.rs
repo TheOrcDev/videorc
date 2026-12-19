@@ -16051,7 +16051,8 @@ mod tests {
             .current();
         let end = harness.context.legs_end_of(Some("sh_other")).await.unwrap();
         assert_eq!(end.ended, None);
-        assert!(!end.chat_ends(), "the show on air keeps its chat");
+        let sent = serde_json::to_value(&end).unwrap();
+        assert_eq!(sent.get("endedShowId"), None);
         assert!(end.status.room.as_ref().unwrap().live);
         assert!(web.managed.lock().unwrap().legs_ends.is_empty());
         {
@@ -16067,7 +16068,9 @@ mod tests {
         // Its own show ends as any End livestream does.
         let end = harness.context.legs_end_of(Some("sh_abc")).await.unwrap();
         assert_eq!(end.ended.as_deref(), Some("sh_abc"));
-        assert!(end.chat_ends());
+        let sent = serde_json::to_value(&end).unwrap();
+        assert_eq!(sent["endedShowId"], "sh_abc");
+        assert_eq!(sent["show"]["id"], "sh_abc", "beside the status's fields");
         assert!(!end.status.room.as_ref().unwrap().live);
         assert_eq!(web.managed.lock().unwrap().legs_ends.len(), 1);
 
@@ -16115,7 +16118,9 @@ mod tests {
                 Ok(end) => {
                     assert!(!refused);
                     assert_eq!(end.ended.as_deref(), Some("sh_abc"));
-                    assert!(!end.chat_ends(), "the chat is the next show's now");
+                    let sent = serde_json::to_value(&end).unwrap();
+                    assert_eq!(sent["endedShowId"], "sh_abc");
+                    assert_eq!(sent["show"]["id"], "sh_next");
                 }
                 Err(_) => assert!(refused),
             }

@@ -15399,15 +15399,16 @@ async fn handle_text_message_with_role(
                 };
                 match context.legs_end_of(show_id).await {
                     Ok(end) => {
-                        if end.chat_ends() {
-                            live_chat::stop_live_chat(state).await;
+                        if let Some(ended) = end.ended.as_deref() {
+                            // Session-matched: a show that took the room since
+                            // keeps its chat. Listening ends at once, as on
+                            // any explicit stop.
+                            stop_talk_show_chat(state, ended, captions::ListenStop::Abort).await;
+                            if end.status.show.is_some() {
+                                forget_cloud_show_services(state, ended);
+                            }
                         }
-                        if let Some(ended) = end.ended.as_deref()
-                            && end.status.show.is_some()
-                        {
-                            forget_cloud_show_services(state, ended);
-                        }
-                        ServerResponse::ok(command.id, end.status)
+                        ServerResponse::ok(command.id, end)
                     }
                     Err(error) => ServerResponse::error(
                         command.id,
@@ -19250,8 +19251,9 @@ fn cloud_show_reattach_may_follow(skipped: Option<&'static str>) -> bool {
     matches!(skipped, Some("not-live" | "another-device-owns-the-show"))
 }
 
-async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
-    if live_chat::stop_live_chat_for_session(state, show_id)
+/// Ends the chat and Sidekick of the talk show `show_id`, and no other's.
+async fn stop_talk_show_chat(state: &AppState, show_id: &str, listen_stop: captions::ListenStop) {
+    if live_chat::stop_live_chat_for_session(state, show_id, listen_stop)
         .await
         .is_none()
     {
@@ -19261,6 +19263,7 @@ async fn stop_talk_show_chat(state: &AppState, show_id: &str) {
             state,
             show_id,
             &delivery,
+            listen_stop,
             std::future::ready(()),
         )
         .await;
@@ -19400,7 +19403,7 @@ async fn release_cloud_show_services(state: &AppState) {
     };
     tracing::info!("Cloud show services released: {reason}.");
     // Session-matched: a successor show's chat is never stopped here.
-    stop_talk_show_chat(state, &show_id).await;
+    stop_talk_show_chat(state, &show_id, captions::ListenStop::DrainWithCapture).await;
     // Forget only the identity that was armed, not one a new Go Live wrote
     // while this ran.
     if load_cloud_show_services(state)
@@ -20003,7 +20006,12 @@ async fn reattach_cloud_show_services(state: &AppState) -> Option<&'static str> 
             && status.room.as_ref().is_some_and(|room| room.live)
     };
     if !still_owned {
-        stop_talk_show_chat(state, &identity.show_id).await;
+        stop_talk_show_chat(
+            state,
+            &identity.show_id,
+            captions::ListenStop::DrainWithCapture,
+        )
+        .await;
     }
     None
 }
@@ -20127,7 +20135,12 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .show
                             .map(|show| show.id);
                         if let Some(show_id) = show_id {
-                            stop_talk_show_chat(&state, &show_id).await;
+                            stop_talk_show_chat(
+                                &state,
+                                &show_id,
+                                captions::ListenStop::DrainWithCapture,
+                            )
+                            .await;
                         }
                         state
                             .cloud_live_hold
@@ -32140,11 +32153,11 @@ mod tests {
     async fn externally_ended_show_stops_its_chat_without_stopping_a_replacement() {
         let state = test_state();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("sh_ended", "target")).await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert!(state.live_chat.lock().await.session_id().is_none());
         live_chat::start_live_chat(&state, fake_live_chat_start_params("replacement", "target"))
             .await;
-        stop_talk_show_chat(&state, "sh_ended").await;
+        stop_talk_show_chat(&state, "sh_ended", captions::ListenStop::DrainWithCapture).await;
         assert_eq!(
             state.live_chat.lock().await.session_id(),
             Some("replacement")
@@ -32275,7 +32288,7 @@ mod tests {
 
         // The room's own End still stops it, and without a room `session.stop`
         // ends the chat that came with its capture, as before.
-        stop_talk_show_chat(&state, SHOW).await;
+        stop_talk_show_chat(&state, SHOW, captions::ListenStop::DrainWithCapture).await;
         assert_eq!(chat_session().await, None);
         *state.cloud_show.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         live_chat::start_live_chat(&state, fake_live_chat_start_params("local-1", "target")).await;

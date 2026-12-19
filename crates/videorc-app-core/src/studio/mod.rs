@@ -3165,6 +3165,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut inner = self.lock();
             inner.live_audio_start = None;
             inner.live_audio_start_in_flight = true;
+            inner.session.mark_start_sent();
         }
         let start_in_flight = LiveAudioStartInFlight(&self.inner);
         let answer = match via.rpc {
@@ -3736,6 +3737,7 @@ impl<B: StudioBackend> Studio<B> {
             requested_at_ms: Some(requested_at_ms),
             expected_session_id: expected.clone(),
         };
+        self.lock().session.mark_stop_sent(expected.clone());
         let result = self.backend.session_stop(params).await;
         let (ok, stood_down, effects) = {
             let mut inner = self.lock();

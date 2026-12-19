@@ -151,6 +151,7 @@ import type {
   ClearBuddyOverlayParams,
   CloudSettingsPatch,
   CloudHandOffAnswer,
+  CloudLegsEnd,
   CloudStatus,
   CloudControllerFacts,
   CloudPresentationAccepted,
@@ -842,7 +843,7 @@ export interface BackendRpcMethodMap {
    * End livestream in a talk show (D17): the legs end, the room stays.
    * `showId`, when given, holds it to that show (plan 265).
    */
-  'cloud.show.legs.end': BackendRpcDefinition<{ showId?: string } | undefined, CloudStatus>
+  'cloud.show.legs.end': BackendRpcDefinition<{ showId?: string } | undefined, CloudLegsEnd>
   /**
    * Plan 243 C2: stop feeding the show and keep it live for another device
    * (D7). R2 A-M5: `confirmed` says whether videorc.com was told; the local
@@ -7265,6 +7266,17 @@ const cloudStatusSchema = objectSchema(
   { allowUnknown: false }
 ) as RuntimeSchema<CloudStatus>
 
+/** The cloud status, with the show End livestream ended beside its fields. */
+const cloudLegsEndSchema = runtimeSchema<CloudLegsEnd>('a cloud status', (value, path) => {
+  if (typeof value !== 'object' || value === null) return cloudStatusSchema.parse(value, path)
+  const { endedShowId, ...status } = value as Record<string, unknown>
+  const ended = optionalSchema(boundedString).parse(endedShowId, `${path}.endedShowId`)
+  return {
+    ...cloudStatusSchema.parse(status, path),
+    ...(ended === undefined ? {} : { endedShowId: ended })
+  }
+})
+
 const cloudSettingsPatchSchema = objectSchema(
   {
     enabled: optionalSchema(booleanSchema),
@@ -8726,7 +8738,7 @@ const runtimeContracts = {
   },
   'cloud.return.set': { params: cloudOpenFlagSchema, result: cloudStatusSchema },
   'cloud.show.goLive': { params: cloudTalkGoLiveParamsSchema, result: cloudStatusSchema },
-  'cloud.show.legs.end': { params: roomStopParamsSchema, result: cloudStatusSchema },
+  'cloud.show.legs.end': { params: roomStopParamsSchema, result: cloudLegsEndSchema },
   'cloud.show.handOff': {
     params: undefinedSchema,
     result: objectSchema(

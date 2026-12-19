@@ -1106,6 +1106,25 @@ describe('backend RPC contract', () => {
     }
   )
 
+  it('reads the show End livestream ended beside the cloud status', () => {
+    const status = {
+      phase: 'live',
+      entitled: true,
+      settings: { enabled: true, holdMaxSeconds: 300, holdMaxChoices: [300] },
+      show: { id: 'sh_b', nodeId: 'n', resumable: true },
+      connected: true,
+      directFallbackAvailable: true
+    }
+    const read = (value: unknown) => validateBackendRpcResult('cloud.show.legs.end', value)
+    expect(read(status)).toEqual(status)
+    expect(read({ ...status, endedShowId: 'sh_a' })).toEqual({ ...status, endedShowId: 'sh_a' })
+    expect(() => read({ ...status, endedShowId: 7 })).toThrow()
+    expect(() => read({ ...status, unexpected: true })).toThrow()
+    expect(() =>
+      validateBackendRpcResult('cloud.status', { ...status, endedShowId: 'a' })
+    ).toThrow()
+  })
+
   it('validates every destructive contract named in the runtime registry', () => {
     expect(runtimeValidatedBackendRpcMethods).toEqual(
       expect.arrayContaining([

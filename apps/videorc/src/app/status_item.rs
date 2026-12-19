@@ -24,7 +24,9 @@ use chrono::Utc;
 use gpui::{App, AsyncApp, WeakEntity};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use videorc_app_core::desktop::status_item::{StatusItemClick, StatusItemCommand, StatusItemModel};
+use videorc_app_core::desktop::status_item::{
+    OpenedStop, StatusItemClick, StatusItemCommand, StatusItemModel,
+};
 use videorc_app_core::studio::{StopOutcome, StopTarget};
 use videorc_app_core::{StartOutcome, StopOrigin};
 
@@ -260,28 +262,27 @@ fn call_for(command: StatusItemCommand) -> MenuCall {
 
 /// Whether a click still means its row: a menu opened on one kind of row can
 /// show another under the pointer by the click. Start recording is never for
-/// a person who opened it to stop something, Stop never for the room's
-/// recording, nor the room's Stop recording for a local session. Which
+/// a person who opened it to stop something, a Stop never for one who opened
+/// it on Start recording, Stop never for the room's recording, nor the room's
+/// Stop recording for a local session or a show the menu did not name. Which
 /// session a Stop is for is the Studio's to check. Pure.
-fn click_means_its_row(call: MenuCall, stop_target: Option<&StopTarget>) -> bool {
+fn click_means_its_row(call: MenuCall, opened: &OpenedStop) -> bool {
     match call {
-        MenuCall::Start => stop_target.is_none(),
-        MenuCall::Stop(_) => !matches!(stop_target, Some(StopTarget::Show(_))),
-        MenuCall::StopCloudRecording => {
-            matches!(stop_target, None | Some(StopTarget::Show(_)))
-        }
+        MenuCall::Start => !opened.offered,
+        MenuCall::Stop(_) => matches!(
+            opened.target,
+            Some(StopTarget::Session(_) | StopTarget::Start(_))
+        ),
+        MenuCall::StopCloudRecording => matches!(opened.target, Some(StopTarget::Show(_))),
         MenuCall::ShowMainWindow | MenuCall::Quit => true,
     }
 }
 
 /// One command from the menu.
 fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
-    let StatusItemClick {
-        command,
-        stop_target,
-    } = click;
+    let StatusItemClick { command, opened } = click;
     let call = call_for(command);
-    if !click_means_its_row(call, stop_target.as_ref()) {
+    if !click_means_its_row(call, &opened) {
         eprintln!(
             "[videorc-app] {}: the menu bar's row changed before the click; ignored",
             command.as_str()
@@ -315,7 +316,7 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
             // since.
             let job = setup
                 .runtime
-                .spawn(async move { studio.request_stop_of(origin, stop_target).await });
+                .spawn(async move { studio.request_stop_of(origin, opened.target).await });
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let Ok(outcome) = job.await else {
                     return;
@@ -329,7 +330,7 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
             .detach();
         }
         MenuCall::StopCloudRecording => {
-            let show = match stop_target {
+            let show = match opened.target {
                 Some(StopTarget::Show(show)) => Some(show),
                 _ => None,
             };
@@ -408,6 +409,7 @@ mod tests {
             }],
             pulse: false,
             stop_target: None,
+            offers_stop: false,
         }
     }
 
@@ -540,16 +542,31 @@ mod tests {
         let session = StopTarget::Session("a".into());
         let start = StopTarget::Start(1);
         let show = StopTarget::Show("show-a".into());
+        let opened = |target: Option<&StopTarget>, offered| OpenedStop {
+            target: target.cloned(),
+            offered,
+        };
         let targets = [None, Some(&session), Some(&start), Some(&show)];
-        let means = |call| targets.map(|target| click_means_its_row(call, target));
+        let means = |call| {
+            targets.map(|target| click_means_its_row(call, &opened(target, target.is_some())))
+        };
         assert_eq!(means(MenuCall::Start), [true, false, false, false]);
+        // Opened on a dimmed "Stopping…" or "Starting…": the Start recording
+        // that follows is what the person waited for.
+        for target in [&session, &start, &show] {
+            assert!(click_means_its_row(
+                MenuCall::Start,
+                &opened(Some(target), false)
+            ));
+        }
         assert_eq!(
             means(MenuCall::Stop(StopOrigin::MenuBar)),
-            [true, true, true, false]
+            [false, true, true, false],
+            "opened on Start recording, it stops nothing"
         );
         assert_eq!(
             means(MenuCall::StopCloudRecording),
-            [true, false, false, true]
+            [false, false, false, true]
         );
         assert_eq!(means(MenuCall::ShowMainWindow), [true; 4]);
         assert_eq!(means(MenuCall::Quit), [true; 4]);

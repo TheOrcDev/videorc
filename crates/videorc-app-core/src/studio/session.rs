@@ -620,7 +620,26 @@ pub struct SessionState {
     start_intent: Option<SessionStartIntent>,
     /// The session the last start became, once it answered.
     started_session: Option<String>,
+    /// The start's request went out, once it has ([`Self::mark_start_sent`]).
+    start_sent: Option<StartSent>,
     stop_pending: bool,
+    /// How many statuses have been read, so an answer can tell whether one
+    /// was heard after its request went out.
+    reports: u64,
+    stop_sent: Option<StopSent>,
+}
+
+/// What ran here as a start's request went out.
+#[derive(Debug, Clone)]
+struct StartSent {
+    running: Option<String>,
+}
+
+/// What `session.stop` was held to, and what had been heard, as it went out.
+#[derive(Debug, Clone)]
+struct StopSent {
+    reports: u64,
+    session: Option<String>,
 }
 
 /// `idle_status()` on the backend, as the Studio starts.
@@ -671,7 +690,10 @@ impl SessionState {
             start_number: 0,
             start_intent: None,
             started_session: None,
+            start_sent: None,
             stop_pending: false,
+            reports: 0,
+            stop_sent: None,
         }
     }
 
@@ -790,14 +812,40 @@ impl SessionState {
         }
     }
 
-    /// The session pushed while the start ran is that start's, though its
-    /// request never said so: it was dropped, its answer is unknown (the
-    /// deadline, a lost connection), or it failed after the session ran (a
-    /// cloud Resume waits for the show). Not for a start the backend refused:
-    /// a session that runs then is another's (#1270).
+    /// The start's request goes out now. A session already running is another
+    /// client's: the backend has one slot, so it can't become this start's.
+    pub fn mark_start_sent(&mut self) {
+        if self.start_pending {
+            self.start_sent = Some(StartSent {
+                running: self.running_session(),
+            });
+        }
+    }
+
+    /// The session that runs, the Clips buffer left out.
+    fn running_session(&self) -> Option<String> {
+        self.status
+            .session_id
+            .clone()
+            .filter(|_| self.is_active() && !self.status.replay_only)
+    }
+
+    /// The session that began after the start's request went out: the start's
+    /// own, as far as the statuses can say. None for a start never sent.
+    fn session_since_start_sent(&self) -> Option<String> {
+        let sent = self.start_sent.as_ref()?;
+        self.running_session()
+            .filter(|id| sent.running.as_ref() != Some(id))
+    }
+
+    /// The session pushed while the start's request was out is that start's,
+    /// though its answer never said so: it was dropped, its answer is unknown
+    /// (the deadline, a lost connection), or it failed after the session ran
+    /// (a cloud Resume waits for the show). Not for a start the backend
+    /// refused: a session that runs then is another's (#1270).
     pub fn adopt_started_session(&mut self) {
-        if self.is_active() && !self.status.replay_only {
-            self.started_session = self.status.session_id.clone();
+        if let Some(id) = self.session_since_start_sent() {
+            self.started_session = Some(id);
         }
     }
 
@@ -810,6 +858,7 @@ impl SessionState {
         incoming: RecordingStatus,
         now: Instant,
     ) -> Vec<SessionEffect> {
+        self.reports += 1;
         // A `stopping` that arrives after the same session's terminal status
         // is the reordered tail of a stop (the event and the answer to
         // `session.stop` travel on different lanes): the terminal status
@@ -1050,6 +1099,7 @@ impl SessionState {
         self.start_number += 1;
         self.start_intent = Some(intent);
         self.started_session = None;
+        self.start_sent = None;
         self.start_resumes = false;
         self.active_intent = Some(intent);
         self.start_failure = None;
@@ -1147,9 +1197,11 @@ impl SessionState {
             idle.message = Some(READY_TO_START_MESSAGE.to_string());
             self.apply_status(idle);
         }
-        // A session pushed while the start ran is this start's: it keeps its
-        // intent.
-        if !self.is_active() {
+        // A session that began once the request was out is this start's: it
+        // keeps its intent. Any other is another client's.
+        if !self.is_active()
+            || (self.status.session_id.is_some() && self.session_since_start_sent().is_none())
+        {
             self.active_intent = None;
         }
         self.adopt_started_session();
@@ -1289,15 +1341,36 @@ impl SessionState {
         true
     }
 
-    /// The answer to `session.stop`.
+    /// `session.stop` goes out now, held to `session` when it names one.
+    pub fn mark_stop_sent(&mut self, session: Option<String>) {
+        self.stop_sent = Some(StopSent {
+            reports: self.reports,
+            session,
+        });
+    }
+
+    /// The answer to `session.stop`. One that left another session running
+    /// is only a reading of that session: a status heard since the request
+    /// went out is newer, and stays.
     pub fn finish_stop(&mut self, response: RecordingStatus, now: Instant) -> Vec<SessionEffect> {
         self.stop_pending = false;
+        let sent = self.stop_sent.take();
+        if sent.is_some_and(|sent| {
+            sent.reports != self.reports
+                && sent.session.is_some()
+                && is_active_state(&response.state)
+                && response.session_id.is_some()
+                && response.session_id != sent.session
+        }) {
+            return Vec::new();
+        }
         self.apply_reported_status(response, now)
     }
 
     /// `session.stop` failed, or was not needed.
     pub fn end_stop(&mut self) {
         self.stop_pending = false;
+        self.stop_sent = None;
     }
 
     /// `health.event` `recording-stop-finalize-overrun` (B-16).
@@ -1455,13 +1528,74 @@ mod tests {
         // The next press starts again.
         assert!(session.begin_start(SessionStartIntent::RECORD));
 
-        // A session pushed while the start ran stays, with its intent.
+        // A session pushed once the request was out stays, with its intent.
+        session.mark_start_sent();
         session.apply_reported_status(status(RecordingState::Recording, Some("s1")), now);
         assert!(session.abandon_start());
         assert_eq!(session.phase(), SessionPhase::Recording);
         assert_eq!(session.active_intent(), Some(SessionStartIntent::RECORD));
         // An answered start leaves nothing to abandon.
         assert!(!session.abandon_start());
+    }
+
+    #[test]
+    fn only_a_session_begun_since_the_request_is_the_start_s() {
+        let now = Instant::now();
+        let running = |id| status(RecordingState::Recording, Some(id));
+        // Another client's session, while ours had asked for nothing yet.
+        let mut session = SessionState::new();
+        assert!(session.begin_start(SessionStartIntent::livestream(false)));
+        let start = session.stop_target().expect("the start");
+        session.apply_reported_status(running("theirs"), now);
+        assert!(session.abandon_start());
+        assert_eq!(session.active_intent(), None);
+        assert!(!session.reaches(&start));
+        session.apply_reported_status(status(RecordingState::Idle, Some("theirs")), now);
+
+        // It ran before the request went out, and still does: not ours.
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let start = session.stop_target().expect("the start");
+        session.apply_reported_status(running("theirs-2"), now);
+        session.mark_start_sent();
+        assert!(session.abandon_start());
+        assert!(!session.reaches(&start));
+        session.apply_reported_status(status(RecordingState::Idle, Some("theirs-2")), now);
+
+        // It began once the request was out.
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let start = session.stop_target().expect("the start");
+        session.mark_start_sent();
+        session.apply_reported_status(running("ours"), now);
+        assert!(session.abandon_start());
+        assert!(session.reaches(&start));
+    }
+
+    #[test]
+    fn a_stop_s_answer_about_another_session_never_hides_a_newer_status() {
+        let now = Instant::now();
+        let recording = |id| status(RecordingState::Recording, Some(id));
+        // The stop was for "a"; the backend runs "b" and says so.
+        for newer in [true, false] {
+            let mut session = SessionState::new();
+            session.apply_reported_status(recording("a"), now);
+            assert!(session.begin_stop());
+            session.mark_stop_sent(Some("a".to_string()));
+            if newer {
+                session.apply_reported_status(recording("b"), now);
+                session.apply_reported_status(status(RecordingState::Idle, Some("b")), now);
+            }
+            session.finish_stop(recording("b"), now);
+            assert!(!session.stop_pending());
+            assert_eq!(session.is_active(), !newer);
+        }
+        // Its own session's answer always counts.
+        let mut session = SessionState::new();
+        session.apply_reported_status(recording("a"), now);
+        assert!(session.begin_stop());
+        session.mark_stop_sent(Some("a".to_string()));
+        session.apply_reported_status(status(RecordingState::Stopping, Some("a")), now);
+        session.finish_stop(status(RecordingState::Idle, Some("a")), now);
+        assert!(!session.is_active());
     }
 
     #[test]

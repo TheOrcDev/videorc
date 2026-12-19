@@ -6140,6 +6140,11 @@ export interface CloudStatus {
    */
   controller?: CloudControllerFacts
 }
+/** End livestream's answer: the status, and the show whose livestream it ended. */
+export interface CloudLegsEnd extends CloudStatus {
+  /** Absent when nothing was ended; the status can name another show by then. */
+  endedShowId?: string
+}
 
 /** Plan 249 S24: what a controller grant tells this computer. */
 export type CloudControllerFacts = {

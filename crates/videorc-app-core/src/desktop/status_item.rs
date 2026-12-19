@@ -228,42 +228,44 @@ pub struct StatusItemModel {
     /// What the stop entry acts on, as the menu showed it: the local session
     /// (or the start that becomes it) for Stop, the talk show for the room's
     /// Stop recording ([`Self::with_room_show`]). A click queued before that
-    /// one ended never stops the next (`Studio::request_stop_of`). None while
-    /// no stop shows.
+    /// one ended never stops the next (`Studio::request_stop_of`). A dimmed
+    /// "Starting…" names its start too: the Stop that takes its place is that
+    /// start's. None while neither shows.
     pub stop_target: Option<StopTarget>,
+    /// The primary row offers a stop. False while it is a dimmed "Starting…"
+    /// or "Stopping…", which nobody opens the menu to pick.
+    pub offers_stop: bool,
 }
 
-/// A click on one of the menu's commands, with what its Stop entry was for
-/// when the menu opened ([`OpenedStop`]).
+/// A click on one of the menu's commands, with what the menu offered to stop
+/// when it opened ([`OpenedStop`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusItemClick {
     pub command: StatusItemCommand,
-    pub stop_target: Option<StopTarget>,
+    pub opened: OpenedStop,
 }
 
 /// What an open menu's Stop stays with. The menu's words follow the
 /// Studio while it is open, so a recording that ends and another that begins
 /// under the pointer read as one Stop row: the click means the one the person
-/// opened the menu on (or the first one shown since), never the later one.
+/// opened the menu on, never a later one. A menu opened on Start recording
+/// has none, so a Stop that shows up under the pointer stops nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpenedStop(Option<StopTarget>);
+pub struct OpenedStop {
+    /// What its Stop row is for.
+    pub target: Option<StopTarget>,
+    /// [`StatusItemModel::offers_stop`] as it opened: a Start recording that
+    /// takes that row's place is not what the person came for.
+    pub offered: bool,
+}
 
 impl OpenedStop {
-    /// The menu opens while it shows `shown`.
-    pub fn open(&mut self, shown: Option<&StopTarget>) {
-        self.0 = shown.cloned();
-    }
-
-    /// The menu's model changed to one that shows `shown`.
-    pub fn follow(&mut self, shown: Option<&StopTarget>) {
-        if self.0.is_none() {
-            self.open(shown);
+    /// The menu opens on `model`.
+    pub fn on(model: &StatusItemModel) -> Self {
+        Self {
+            target: model.stop_target.clone(),
+            offered: model.offers_stop,
         }
-    }
-
-    /// What a Stop clicked now is for.
-    pub fn target(&self) -> Option<&StopTarget> {
-        self.0.as_ref()
     }
 }
 
@@ -299,16 +301,13 @@ impl StatusItemModel {
             snapshot_records(snapshot),
             talk_show,
         );
-        let shows_stop = model.entries.iter().any(|entry| {
-            matches!(
-                entry,
-                StatusItemEntry::Action {
-                    command: StatusItemCommand::Stop,
-                    ..
-                }
-            )
+        let starting = transport.record_state == RecordButtonState::Starting;
+        let shows_session = model.entries.iter().any(|entry| {
+            matches!(entry, StatusItemEntry::Action { command, .. }
+                if *command == StatusItemCommand::Stop
+                    || (starting && *command == StatusItemCommand::Record))
         });
-        model.stop_target = shows_stop
+        model.stop_target = shows_session
             .then(|| snapshot.session.stop_target.clone())
             .flatten();
         model
@@ -347,6 +346,10 @@ impl StatusItemModel {
             ON_AIR_WORD
         } else if rests && room_recording.is_some() {
             RECORDING_WORD
+        } else if rests && transport.record_state == RecordButtonState::Starting {
+            // A start the status does not show yet, or one taking over from
+            // the Clips buffer, whose own statuses rest.
+            STARTING_LABEL
         } else {
             status.label
         };
@@ -436,6 +439,10 @@ impl StatusItemModel {
             entries,
             pulse: status.pulse,
             stop_target: None,
+            offers_stop: match room_recording {
+                Some(outputs) => !outputs.stopping,
+                None => transport.record_state == RecordButtonState::Running,
+            },
         }
     }
 
@@ -462,10 +469,16 @@ impl StatusItemModel {
     /// would; why not otherwise (the smoke's `status-item-activate`, and a
     /// platform without a native read-back).
     pub fn activate(&self, title: &str) -> Result<StatusItemCommand, String> {
-        let entry = self
+        // The status line may say the same word as a row ("Starting…"): the
+        // row is the command.
+        let mut named = self
             .entries
             .iter()
-            .find(|entry| entry.title() == Some(title))
+            .filter(|entry| entry.title() == Some(title));
+        let entry = named
+            .clone()
+            .find(|entry| matches!(entry, StatusItemEntry::Action { .. }))
+            .or_else(|| named.next())
             .ok_or_else(|| format!("The menu bar item has no \"{title}\" entry."))?;
         match entry {
             StatusItemEntry::Action {
@@ -507,7 +520,9 @@ fn snapshot_on_air(snapshot: &StudioSnapshot) -> bool {
 fn snapshot_records(snapshot: &StudioSnapshot) -> bool {
     let session = &snapshot.session;
     match session.status.state {
-        RecordingState::Recording => true,
+        // The Clips buffer's own status can land while the start that takes
+        // it over is pending: what that start asked for is read below.
+        RecordingState::Recording if !session.status.replay_only => true,
         RecordingState::Streaming => false,
         _ => match session.pending_intent.or(session.intent) {
             Some(intent) => intent.record,
@@ -700,7 +715,7 @@ mod tests {
         snapshot.session.start_pending = true;
         snapshot.session.intent = Some(SessionStartIntent::RECORD);
         let item = model(&snapshot);
-        assert_eq!(shape(&item), with_tail(&["[Ready]", "Starting… (off)"]));
+        assert_eq!(shape(&item), with_tail(&["[Starting…]", "Starting… (off)"]));
         assert_eq!(item.icon, StatusItemIcon::Recording, "Record is lit");
         assert_eq!(
             item.activate("Starting…"),
@@ -858,7 +873,7 @@ mod tests {
 
     #[test]
     fn the_clips_buffer_s_last_status_never_hides_what_a_start_asked_for() {
-        // A start hands the buffer over: its idle status, with no file, lands
+        // A start hands the buffer over: its statuses, with no file, land
         // while the start is pending. What the start asked for is the
         // picture, whatever the saved switch says.
         for (intent, icon) in [
@@ -877,7 +892,11 @@ mod tests {
             };
             session.apply_reported_status(buffer(RecordingState::Recording), Instant::now());
             assert!(session.begin_start(intent));
-            for state in [RecordingState::Stopping, RecordingState::Idle] {
+            for state in [
+                RecordingState::Recording,
+                RecordingState::Stopping,
+                RecordingState::Idle,
+            ] {
                 session.apply_reported_status(buffer(state.clone()), Instant::now());
                 let mut snapshot = ready_snapshot();
                 set_status(&mut snapshot, session.status().clone());
@@ -887,6 +906,7 @@ mod tests {
                 snapshot.settings.capture.record_enabled = !intent.record;
                 let item = model(&snapshot);
                 assert_eq!(item.icon, icon, "{intent:?} {state:?}");
+                assert_eq!(item.label, "Videorc, Starting…", "{intent:?} {state:?}");
                 assert_eq!(
                     primary(&item),
                     (STARTING_LABEL, StatusItemCommand::Record, false),
@@ -914,22 +934,32 @@ mod tests {
 
     #[test]
     fn an_open_menu_s_stop_stays_with_the_session_it_opened_on() {
-        let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| StopTarget::Session(id.to_string()));
-        let mut opened = OpenedStop::default();
-        opened.open(Some(&a));
-        // "a" ends and "b" begins while the menu is open.
-        opened.follow(None);
-        opened.follow(Some(&b));
-        assert_eq!(opened.target(), Some(&a));
-        // Opened again, it is "b"'s.
-        opened.open(Some(&b));
-        assert_eq!(opened.target(), Some(&b));
-        // Opened on Start recording: the first session shown since.
-        opened.open(None);
-        assert_eq!(opened.target(), None);
-        opened.follow(Some(&c));
-        opened.follow(Some(&d));
-        assert_eq!(opened.target(), Some(&c));
+        let opened = OpenedStop::on(&model(&running(RecordingState::Recording, false)));
+        assert_eq!(opened.target, Some(StopTarget::Session("s".into())));
+        assert!(opened.offered);
+        // Opened on Start recording: no session, whatever begins since.
+        let opened = OpenedStop::on(&model(&ready_snapshot()));
+        assert_eq!(opened, OpenedStop::default());
+        // Opened while a stop runs: that session's, but no stop on offer.
+        let mut stopping = running(RecordingState::Recording, false);
+        stopping.session.stop_pending = true;
+        let opened = OpenedStop::on(&model(&stopping));
+        assert_eq!(opened.target, Some(StopTarget::Session("s".into())));
+        assert!(!opened.offered);
+    }
+
+    #[test]
+    fn a_dimmed_starting_row_names_its_start() {
+        let mut session = SessionState::new();
+        assert!(session.begin_start(SessionStartIntent::RECORD));
+        let mut snapshot = ready_snapshot();
+        set_status(&mut snapshot, session.status().clone());
+        snapshot.session.start_pending = session.start_pending();
+        snapshot.session.intent = session.active_intent();
+        snapshot.session.pending_intent = session.pending_intent();
+        snapshot.session.stop_target = session.stop_target();
+        let item = model(&snapshot);
+        assert_eq!(item.stop_target, Some(StopTarget::Start(1)));
     }
 
     #[test]

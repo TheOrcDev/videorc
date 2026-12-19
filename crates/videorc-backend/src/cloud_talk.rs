@@ -1656,26 +1656,16 @@ pub(crate) fn runner_on_stage(host: &str, participants: &[RunnerParticipant]) ->
     on_stage
 }
 
-/// What [`CloudShowContext::legs_end_of`] did.
-#[derive(Debug, Clone)]
+/// What [`CloudShowContext::legs_end_of`] did, as `cloud.show.legs.end`
+/// answers it: the status, with `endedShowId` beside its fields.
+#[derive(Debug, Clone, Serialize)]
 pub struct LegsEnd {
+    #[serde(flatten)]
     pub status: CloudStatus,
     /// The show whose platform legs ended; none when the show it was held to
-    /// is gone and nothing was sent.
+    /// is gone and nothing was sent. The status can name another show by then.
+    #[serde(rename = "endedShowId", skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
-}
-
-impl LegsEnd {
-    /// Whether the live chat is still the ended show's to stop: no other show
-    /// took the room while the answer was out.
-    pub fn chat_ends(&self) -> bool {
-        self.ended.is_some()
-            && self
-                .status
-                .show
-                .as_ref()
-                .is_none_or(|show| Some(&show.id) == self.ended.as_ref())
-    }
 }
 
 /// What End livestream reads when the runner refused `legs.end` or never

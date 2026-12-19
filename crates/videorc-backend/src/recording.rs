@@ -13076,7 +13076,13 @@ async fn monitor_session(
     // RPC or to the much longer media-finalization tail. Retire it as soon as
     // this monitor has successfully removed its own recording slot. The
     // expected-session check preserves a replacement capture's chat/co-host.
-    let _ = crate::live_chat::stop_live_chat_for_session(&state, &session_id).await;
+    let _ = crate::live_chat::stop_live_chat_for_session(
+        &state,
+        &session_id,
+        // The listen task drains in `finish_captions_for_capture` below.
+        crate::captions::ListenStop::DrainWithCapture,
+    )
+    .await;
     let mut encoder_bridge_lifecycle = EncoderBridgeLifecycleSnapshot::default();
     let mut encoder_bridge_teardown_duration_ms = 0_u64;
     let mut encoder_bridge_detached_writers = 0_usize;

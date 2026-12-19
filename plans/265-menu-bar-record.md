@@ -70,6 +70,12 @@
   The target is the one the menu opened on (`OpenedStop`, set from the menu's
   `menuWillOpen:`): the main queue runs while a menu tracks (probed on macOS
   26, 2026-12-19), so a recording can end and another begin under the pointer.
+  A menu opened on Start recording has no target, so the Stop recording that
+  takes its place stops nothing; one opened on a dimmed "Starting…" has that
+  start, and a Start recording that takes the place of a dimmed row works.
+  A start owns a session only when that session began after its request went
+  out (`mark_start_sent`): one refused before that (an SRT Camera with no
+  signal) never hands its Cancel another client's recording.
   The End livestream question keeps the target through its answer
   (`stop_question_target`). A stop that joins one on its way takes its answer
   only when that one was sent for the same session; otherwise it runs after
@@ -84,7 +90,9 @@
   and the backend checks `showId` under the lock it takes the show's control
   from (`recording_stop_of`, `legs_end_of`). An answer settles only the show
   it was sent for, so a show that took the room meanwhile keeps its
-  destinations, its chat and "on air". The app assumes the backend it ships
+  destinations, its chat and "on air"; `endedShowId` in the answer names the
+  show that did end, so its YouTube broadcast completes though the status has
+  moved on. The app assumes the backend it ships
   with; `--backend` with an older build ignores both names, as it would any
   newer parameter.
 - **D5. SF Symbols, red only while recording or on air.** A stream-only

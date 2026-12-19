@@ -532,6 +532,7 @@ async fn cancel_of_a_start_that_failed(adopts: bool) -> Vec<Option<String>> {
         async move { studio.stop_of(clicked).await }
     });
     until_stop_pending(&studio).await;
+    studio.lock().session.mark_start_sent();
     studio
         .handle_event(running_event("a", RecordingState::Streaming))
         .await;
@@ -552,6 +553,37 @@ async fn a_cancel_still_stops_a_start_whose_answer_was_lost() {
     );
     // Refused: the session that runs is another's.
     assert_eq!(cancel_of_a_start_that_failed(false).await, []);
+}
+
+#[tokio::test]
+async fn a_cancel_of_a_start_never_sent_leaves_another_client_s_session() {
+    let backend = Arc::new(CountsStops::default());
+    let studio = Arc::new(Studio::new(backend.clone(), StudioConfig::default()));
+    let start = studio.start_lock.lock().await;
+    assert!(
+        studio
+            .lock()
+            .session
+            .begin_start(SessionStartIntent::livestream(false))
+    );
+    studio.publish();
+    let clicked = studio.snapshot().session.stop_target;
+    let stop = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.stop_of(clicked).await }
+    });
+    until_stop_pending(&studio).await;
+    // Another client's session starts while this one still prepares, and
+    // then the start is refused before its request (an SRT Camera with no
+    // signal).
+    studio
+        .handle_event(running_event("theirs", RecordingState::Recording))
+        .await;
+    assert!(studio.lock().session.abandon_start());
+    drop(start);
+    assert!(stop.await.unwrap());
+    assert_eq!(*backend.named.lock().unwrap(), []);
+    assert!(studio.snapshot().session.phase.is_active());
 }
 
 #[tokio::test]
