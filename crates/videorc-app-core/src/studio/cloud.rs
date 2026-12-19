@@ -101,6 +101,9 @@ pub struct CloudState {
     /// `autoResumedRef`: the connection this app already sent its own
     /// resume to.
     auto_resumed: Option<u64>,
+    /// The show a status ended, its platform cleanup not yet taken up: a
+    /// stop in flight does it ([`Studio::settle_show_ended_meanwhile`]).
+    ended_show: Option<String>,
     checked_at_ms: u64,
 }
 
@@ -292,13 +295,13 @@ impl<B: StudioBackend> Studio<B> {
     /// stopped, sent before the session stops so its stop completes nothing,
     /// and drops the session's platform owner; this computer back on air
     /// (Continue here) ends the latch. A show that ended (not handed off,
-    /// no stop running) gives its owner back to be settled.
+    /// no stop running) gives its owner back to be settled; while a stop runs
+    /// the show waits in `ended_show` for that stop.
     fn commit_cloud_status(&self, next: CloudStatus) -> Option<Owner> {
-        let (recording_session, stopping, generation) = {
+        let (recording_session, generation) = {
             let inner = self.lock();
             (
                 inner.session.status().session_id.clone(),
-                inner.session.stop_pending(),
                 inner.bootstrap_generation,
             )
         };
@@ -309,7 +312,6 @@ impl<B: StudioBackend> Studio<B> {
             .map(|show| show.id.clone())
             .filter(|id| !id.is_empty() && room_open(&next));
         let mut latched = None;
-        let mut terminal = None;
         self.edit_cloud(|state| {
             let previous = state.status.take();
             let stopped_before = previous
@@ -329,8 +331,21 @@ impl<B: StudioBackend> Studio<B> {
             } else if on_air_here(Some(&next)) && !on_air_here(previous.as_ref()) {
                 state.handed_off.clear();
             }
-            terminal = cloud_terminal_owner(previous.as_ref(), &next)
-                .filter(|id| !state.handed_off.contains(id));
+            if let Some(ended) = cloud_terminal_owner(previous.as_ref(), &next) {
+                state.ended_show = Some(ended);
+            } else if state.ended_show.is_some()
+                && state.ended_show == talk_show_live_session_id(Some(&next))
+            {
+                // On air again: nothing of it is due.
+                state.ended_show = None;
+            }
+            if state
+                .ended_show
+                .as_ref()
+                .is_some_and(|id| state.handed_off.contains(id))
+            {
+                state.ended_show = None;
+            }
             match open_show {
                 Some(show) => state.held_room = Some((show, generation)),
                 // Closed, ended or taken over under the connection that held
@@ -351,9 +366,47 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(handed_off) = latched {
             self.platform.drop_handed_off(&handed_off);
         }
-        let terminal = terminal.filter(|_| !stopping)?;
+        // Read after the edit: a stop that ends now finds the show above, or
+        // this does, never neither.
+        if self.lock().session.stop_pending() {
+            return None;
+        }
+        self.claim_ended_show()
+    }
+
+    /// The owner of the show a status ended, for whoever settles it.
+    fn claim_ended_show(&self) -> Option<Owner> {
+        let mut ended = None;
+        self.edit_cloud(|state| {
+            ended = state.ended_show.take();
+            false
+        });
+        let ended = ended?;
         self.platform.next_run();
-        self.platform.claim(&terminal)
+        self.platform.claim(&ended)
+    }
+
+    /// The end of a stop: the platform cleanup of a show that ended while it
+    /// ran, unless the stop did it. Without this the show's broadcasts would
+    /// stay up until the next start.
+    pub(super) async fn settle_show_ended_meanwhile(&self) {
+        if let Some(owner) = self.claim_ended_show() {
+            self.settle_cloud_terminal(owner).await;
+        }
+    }
+
+    /// Whether a status heard since this stop began ended the show `show`.
+    fn show_ended_meanwhile(&self, show: &str) -> bool {
+        self.with_cloud(|state| state.ended_show.as_deref() == Some(show))
+    }
+
+    /// The stop completes the show `show` itself.
+    async fn complete_stopped_show(&self, show: &str) {
+        self.edit_cloud(|state| {
+            state.ended_show.take_if(|ended| ended == show);
+            false
+        });
+        self.complete_talk_show_after_legs_end(show).await;
     }
 
     /// `commitCloudStatus`, then the ended show's platform cleanup.
@@ -592,18 +645,26 @@ impl<B: StudioBackend> Studio<B> {
         let (ended, ended_show) = match self.request_legs_end(params).await {
             Ok(answer) => answer,
             Err(error) => {
-                // The show ended while the request was out, and the request
-                // failed with it: not a failed stop.
+                // The show ended, or its legs went down with its room still
+                // open, while the request was out, and only the answer was
+                // lost: not a failed stop.
                 let now = self.cloud_now().status;
-                if expected.is_some_and(|show| show_gone(now.as_ref(), show)) {
+                let gone = expected.is_some_and(|show| show_gone(now.as_ref(), show));
+                let over = self.show_ended_meanwhile(&session_id)
+                    || now.is_some_and(|now| show_over(state.status.as_ref(), &now, &session_id));
+                if gone || over {
                     self.config.logger.warn(format!(
                         "Studio: \"{SHOW_LEGS_END}\" failed for a show that is over ({}).",
                         error.message
                     ));
-                    if now.is_some_and(|now| show_over(state.status.as_ref(), &now, &session_id)) {
-                        self.complete_talk_show_after_legs_end(&session_id).await;
+                    if over {
+                        self.complete_stopped_show(&session_id).await;
                     }
-                    return TalkShowEnd::Gone;
+                    return if gone {
+                        TalkShowEnd::Gone
+                    } else {
+                        TalkShowEnd::Ended
+                    };
                 }
                 self.toast_cloud_error(&error, "end", "the livestream");
                 return TalkShowEnd::Failed;
@@ -629,8 +690,8 @@ impl<B: StudioBackend> Studio<B> {
             // can land ahead of this answer.
             let over = show_over(state.status.as_ref(), &ended, &session_id);
             self.commit_cloud(ended).await;
-            if over {
-                self.complete_talk_show_after_legs_end(&session_id).await;
+            if over || self.show_ended_meanwhile(&session_id) {
+                self.complete_stopped_show(&session_id).await;
             }
             return TalkShowEnd::Gone;
         }
@@ -656,7 +717,7 @@ impl<B: StudioBackend> Studio<B> {
                 self.report_still_settling(&message);
             }
         } else {
-            self.complete_talk_show_after_legs_end(&session_id).await;
+            self.complete_stopped_show(&session_id).await;
         }
         TalkShowEnd::Ended
     }
@@ -796,15 +857,15 @@ impl<B: StudioBackend> Studio<B> {
                     "Studio: \"{RECORDING_STOP}\" failed ({}).",
                     error.message
                 ));
-                // The show ended while the stop was out: the request failed
-                // with it, which is not a failed stop either.
-                if expected
+                // Nothing was stopped either way, but when the show ended while
+                // the stop was out the request failed with it: no toast.
+                let gone = expected
                     .as_deref()
-                    .is_some_and(|expected| show_gone(self.cloud_now().status.as_ref(), expected))
-                {
-                    return false;
+                    .is_some_and(|expected| show_gone(self.cloud_now().status.as_ref(), expected));
+                if !gone {
+                    self.toast_recording_not_stopped();
                 }
-                false
+                return false;
             }
         };
         if !stopped {
@@ -1485,6 +1546,83 @@ mod tests {
             assert_eq!(
                 backend.calls().last().map(String::as_str),
                 Some(crate::livestream::methods::YOUTUBE_TRANSITION)
+            );
+            assert!(studio.platform.claim("show-a").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn legs_already_down_complete_the_show_though_the_answer_was_lost() {
+        // The runner says every leg is down, with the room still open, and
+        // only then the request fails.
+        let timed_out = RpcError::new(SHOW_LEGS_END, "cloud-legs-end-failed", "No answer");
+        for named in [true, false] {
+            let (backend, studio) = show_a_on_air(Err(timed_out.clone())).await;
+            let mut notices = studio.notices();
+            let gate = backend.legs_gate.lock().await;
+            let mut end = std::pin::pin!(async {
+                if named {
+                    confirm_end_of_show_a(&studio).await
+                } else {
+                    studio.stop().await
+                }
+            });
+            assert!(futures_util::poll!(end.as_mut()).is_pending());
+            studio
+                .commit_cloud(
+                    CloudStatus::from_value(&json!({
+                        "connected": true,
+                        "show": { "id": "show-a", "state": "live" },
+                        "room": { "phase": "open", "live": false }
+                    }))
+                    .unwrap(),
+                )
+                .await;
+            drop(gate);
+            assert!(end.await);
+            assert_eq!(
+                backend.calls().last().map(String::as_str),
+                Some(crate::livestream::methods::YOUTUBE_TRANSITION)
+            );
+            assert!(studio.platform.claim("show-a").is_none());
+            while let Ok(command) = notices.try_recv() {
+                let said = format!("{command:?}");
+                assert!(!said.contains("Couldn't end"), "{said}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_show_that_ends_before_its_stop_reads_it_is_still_completed() {
+        // The stop is marked and waits for the start lock; the show ends by
+        // itself meanwhile, with or without another taking the room.
+        for next in [false, true] {
+            let (backend, studio) = show_a_on_air(Err(RpcError::not_connected("unused"))).await;
+            let start = studio.start_lock.lock().await;
+            let mut end = std::pin::pin!(confirm_end_of_show_a(&studio));
+            assert!(futures_util::poll!(end.as_mut()).is_pending());
+            assert!(studio.snapshot().session.stop_pending);
+            studio
+                .commit_cloud(
+                    CloudStatus::from_value(&json!({ "phase": "off", "endReason": "host" }))
+                        .unwrap(),
+                )
+                .await;
+            if next {
+                studio
+                    .commit_cloud(live_talk_show_status("show-b", true, "open"))
+                    .await;
+            }
+            drop(start);
+            assert!(end.await);
+            assert!(!backend.calls().iter().any(|method| method == SHOW_LEGS_END));
+            assert!(
+                backend
+                    .calls()
+                    .iter()
+                    .any(|method| method == crate::livestream::methods::YOUTUBE_TRANSITION),
+                "{:?}",
+                backend.calls()
             );
             assert!(studio.platform.claim("show-a").is_none());
         }

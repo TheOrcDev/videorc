@@ -255,7 +255,8 @@ pub struct OpenedStop {
     /// What its Stop row is for.
     pub target: Option<StopTarget>,
     /// [`StatusItemModel::offers_stop`] as it opened: a Start recording that
-    /// takes that row's place is not what the person came for.
+    /// takes that row's place is not what the person came for, nor is a
+    /// Force stop that takes a dimmed row's.
     pub offered: bool,
 }
 
@@ -940,12 +941,31 @@ mod tests {
         // Opened on Start recording: no session, whatever begins since.
         let opened = OpenedStop::on(&model(&ready_snapshot()));
         assert_eq!(opened, OpenedStop::default());
-        // Opened while a stop runs: that session's, but no stop on offer.
+        // Opened while a stop runs: that session's, for the Stop recording a
+        // failed stop brings back, but no stop on offer.
         let mut stopping = running(RecordingState::Recording, false);
         stopping.session.stop_pending = true;
         let opened = OpenedStop::on(&model(&stopping));
         assert_eq!(opened.target, Some(StopTarget::Session("s".into())));
         assert!(!opened.offered);
+        // The room's the same.
+        let item = StatusItemModel::from_snapshot(
+            &ready_snapshot(),
+            Some(&room(true, false, true)),
+            false,
+            now(),
+        )
+        .with_room_show(Some("show-a".into()));
+        let opened = OpenedStop::on(&item);
+        assert_eq!(opened.target, Some(StopTarget::Show("show-a".into())));
+        assert!(!opened.offered);
+        // A Force stop the person did see is on offer.
+        let item = model(&running(RecordingState::Stopping, false));
+        assert_eq!(
+            primary(&item),
+            ("Force stop", StatusItemCommand::Stop, true)
+        );
+        assert!(OpenedStop::on(&item).offered);
     }
 
     #[test]

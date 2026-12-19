@@ -635,7 +635,8 @@ struct StartSent {
     running: Option<String>,
 }
 
-/// What `session.stop` was held to, and what had been heard, as it went out.
+/// The session `session.stop` was for, and what had been heard, as it went
+/// out.
 #[derive(Debug, Clone)]
 struct StopSent {
     reports: u64,
@@ -764,7 +765,10 @@ impl SessionState {
 
     /// What a stop asked for now is for; none while nothing runs. While a
     /// start is pending it is that start, whatever the status says: the
-    /// Clips buffer it takes over from still reports its own.
+    /// Clips buffer it takes over from still reports its own. None for a
+    /// status that names no session while no start here has one either (a
+    /// Studio that connected as the backend finalizes another's): there is
+    /// nothing a stop could be held to.
     pub fn stop_target(&self) -> Option<StopTarget> {
         if self.start_pending {
             return Some(StopTarget::Start(self.start_number));
@@ -772,10 +776,13 @@ impl SessionState {
         if !self.is_active() {
             return None;
         }
-        Some(match &self.status.session_id {
-            Some(id) => StopTarget::Session(id.clone()),
-            None => StopTarget::Start(self.start_number),
-        })
+        match &self.status.session_id {
+            Some(id) => Some(StopTarget::Session(id.clone())),
+            None => self
+                .started_session
+                .is_some()
+                .then_some(StopTarget::Start(self.start_number)),
+        }
     }
 
     /// `target`, named by its session once its start has answered.
@@ -1341,7 +1348,7 @@ impl SessionState {
         true
     }
 
-    /// `session.stop` goes out now, held to `session` when it names one.
+    /// `session.stop` goes out now, for `session` when one is known.
     pub fn mark_stop_sent(&mut self, session: Option<String>) {
         self.stop_sent = Some(StopSent {
             reports: self.reports,
@@ -1349,18 +1356,21 @@ impl SessionState {
         });
     }
 
-    /// The answer to `session.stop`. One that left another session running
-    /// is only a reading of that session: a status heard since the request
-    /// went out is newer, and stays.
+    /// The answer to `session.stop`. A status heard since the request went
+    /// out is newer than one about another session, and another session that
+    /// began since is newer than this one's end: both stay.
     pub fn finish_stop(&mut self, response: RecordingStatus, now: Instant) -> Vec<SessionEffect> {
         self.stop_pending = false;
         let sent = self.stop_sent.take();
+        let others = |status: &RecordingStatus, session: &String| {
+            is_active_state(&status.state)
+                && status.session_id.as_ref().is_some_and(|id| id != session)
+        };
         if sent.is_some_and(|sent| {
             sent.reports != self.reports
-                && sent.session.is_some()
-                && is_active_state(&response.state)
-                && response.session_id.is_some()
-                && response.session_id != sent.session
+                && sent.session.is_some_and(|session| {
+                    others(&response, &session) || others(&self.status, &session)
+                })
         }) {
             return Vec::new();
         }
@@ -1588,7 +1598,22 @@ mod tests {
             assert!(!session.stop_pending());
             assert_eq!(session.is_active(), !newer);
         }
-        // Its own session's answer always counts.
+        // Its own session's end comes after another one began: that one
+        // stays, and nothing of it ends.
+        for id in [Some("a"), None] {
+            let mut session = SessionState::new();
+            session.apply_reported_status(recording("a"), now);
+            assert!(session.begin_stop());
+            session.mark_stop_sent(Some("a".to_string()));
+            session.apply_reported_status(status(RecordingState::Idle, Some("a")), now);
+            session.apply_reported_status(recording("b"), now);
+            let effects = session.finish_stop(status(RecordingState::Idle, id), now);
+            assert!(effects.is_empty(), "{effects:?}");
+            assert!(!session.stop_pending());
+            assert_eq!(session.status().session_id.as_deref(), Some("b"));
+            assert!(session.is_active());
+        }
+        // Otherwise its own session's answer counts.
         let mut session = SessionState::new();
         session.apply_reported_status(recording("a"), now);
         assert!(session.begin_stop());

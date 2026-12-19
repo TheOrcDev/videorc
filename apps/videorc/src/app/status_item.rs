@@ -29,6 +29,7 @@ use videorc_app_core::desktop::status_item::{
 };
 use videorc_app_core::studio::{StopOutcome, StopTarget};
 use videorc_app_core::{StartOutcome, StopOrigin};
+use videorc_protocol::RecordingState;
 
 use crate::app::exit::ExitGuard;
 use crate::app::shell::until_next_clock_tick;
@@ -265,14 +266,19 @@ fn call_for(command: StatusItemCommand) -> MenuCall {
 /// a person who opened it to stop something, a Stop never for one who opened
 /// it on Start recording, Stop never for the room's recording, nor the room's
 /// Stop recording for a local session or a show the menu did not name. Which
-/// session a Stop is for is the Studio's to check. Pure.
-fn click_means_its_row(call: MenuCall, opened: &OpenedStop) -> bool {
+/// session a Stop is for is the Studio's to check. `forces` is a Stop that is
+/// a Force stop by now: only for a menu that opened with a stop on offer, not
+/// one whose dimmed row it replaced. Pure.
+fn click_means_its_row(call: MenuCall, opened: &OpenedStop, forces: bool) -> bool {
     match call {
         MenuCall::Start => !opened.offered,
-        MenuCall::Stop(_) => matches!(
-            opened.target,
-            Some(StopTarget::Session(_) | StopTarget::Start(_))
-        ),
+        MenuCall::Stop(_) => {
+            (opened.offered || !forces)
+                && matches!(
+                    opened.target,
+                    Some(StopTarget::Session(_) | StopTarget::Start(_))
+                )
+        }
         MenuCall::StopCloudRecording => matches!(opened.target, Some(StopTarget::Show(_))),
         MenuCall::ShowMainWindow | MenuCall::Quit => true,
     }
@@ -282,7 +288,8 @@ fn click_means_its_row(call: MenuCall, opened: &OpenedStop) -> bool {
 fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
     let StatusItemClick { command, opened } = click;
     let call = call_for(command);
-    if !click_means_its_row(call, &opened) {
+    let forces = setup.studio.snapshot().session.status.state == RecordingState::Stopping;
+    if !click_means_its_row(call, &opened, forces) {
         eprintln!(
             "[videorc-app] {}: the menu bar's row changed before the click; ignored",
             command.as_str()
@@ -548,7 +555,8 @@ mod tests {
         };
         let targets = [None, Some(&session), Some(&start), Some(&show)];
         let means = |call| {
-            targets.map(|target| click_means_its_row(call, &opened(target, target.is_some())))
+            targets
+                .map(|target| click_means_its_row(call, &opened(target, target.is_some()), false))
         };
         assert_eq!(means(MenuCall::Start), [true, false, false, false]);
         // Opened on a dimmed "Stopping…" or "Starting…": the Start recording
@@ -556,9 +564,31 @@ mod tests {
         for target in [&session, &start, &show] {
             assert!(click_means_its_row(
                 MenuCall::Start,
-                &opened(Some(target), false)
+                &opened(Some(target), false),
+                false
             ));
         }
+        // So is the Stop a failed stop brings back, but never a Force stop,
+        // which is for a menu that opened with a stop on offer.
+        let stop = MenuCall::Stop(StopOrigin::MenuBar);
+        for target in [&session, &start] {
+            assert!(click_means_its_row(
+                stop,
+                &opened(Some(target), false),
+                false
+            ));
+            assert!(!click_means_its_row(
+                stop,
+                &opened(Some(target), false),
+                true
+            ));
+            assert!(click_means_its_row(stop, &opened(Some(target), true), true));
+        }
+        assert!(click_means_its_row(
+            MenuCall::StopCloudRecording,
+            &opened(Some(&show), false),
+            true
+        ));
         assert_eq!(
             means(MenuCall::Stop(StopOrigin::MenuBar)),
             [false, true, true, false],

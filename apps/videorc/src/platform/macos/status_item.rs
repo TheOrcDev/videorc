@@ -524,15 +524,6 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
     let menu = INSTALLED
         .with_borrow(|slot| slot.as_ref().map(|installed| installed.menu.clone()))
         .ok_or("The menu bar item is not in the menu bar.")?;
-    if phase != StatusItemClickPhase::Pick {
-        // `performActionForItemAtIndex:` opens nothing, so AppKit asks the
-        // menu's own delegate nothing: ask it here.
-        let delegate = menu
-            .delegate()
-            .ok_or("The menu bar item's menu has no delegate.")?;
-        // SAFETY: our delegate implements it; main thread.
-        let _: () = unsafe { msg_send![&*delegate, menuWillOpen: &*menu] };
-    }
     for index in 0..menu.numberOfItems() {
         let Some(item) = menu.itemAtIndex(index) else {
             continue;
@@ -549,6 +540,17 @@ pub fn activate(title: &str, phase: StatusItemClickPhase) -> Result<Value, Strin
             .then(|| StatusItemCommand::from_tag(item.tag()))
             .flatten()
             .ok_or_else(|| format!("The menu bar item's \"{title}\" entry is not a command."))?;
+        if phase != StatusItemClickPhase::Pick {
+            // Only once the row is known to be there, so a refused request
+            // leaves the last opening as it was.
+            // `performActionForItemAtIndex:` opens nothing, so AppKit asks the
+            // menu's own delegate nothing: ask it here.
+            let delegate = menu
+                .delegate()
+                .ok_or("The menu bar item's menu has no delegate.")?;
+            // SAFETY: our delegate implements it; main thread.
+            let _: () = unsafe { msg_send![&*delegate, menuWillOpen: &*menu] };
+        }
         if phase == StatusItemClickPhase::Open {
             return Ok(json!({ "opened": title, "command": command.as_str() }));
         }

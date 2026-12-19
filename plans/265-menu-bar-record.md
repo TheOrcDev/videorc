@@ -73,6 +73,10 @@
   A menu opened on Start recording has no target, so the Stop recording that
   takes its place stops nothing; one opened on a dimmed "Starting…" has that
   start, and a Start recording that takes the place of a dimmed row works.
+  One opened on a dimmed row never sends the Force stop that takes its place;
+  the Stop recording a failed stop brings back works. A status that names no session, with no start
+  of this Studio's behind it, has no target, and a named stop never goes out
+  unnamed.
   A start owns a session only when that session began after its request went
   out (`mark_start_sent`): one refused before that (an SRT Camera with no
   signal) never hands its Cancel another client's recording.
@@ -92,7 +96,9 @@
   it was sent for, so a show that took the room meanwhile keeps its
   destinations, its chat and "on air"; `endedShowId` in the answer names the
   show that did end, so its YouTube broadcast completes though the status has
-  moved on. The app assumes the backend it ships
+  moved on. A show that ends by itself while any stop runs waits for that stop
+  (`ended_show`), which completes it however it ends, also when the request
+  failed after the legs went down. The app assumes the backend it ships
   with; `--backend` with an older build ignores both names, as it would any
   newer parameter.
 - **D5. SF Symbols, red only while recording or on air.** A stream-only

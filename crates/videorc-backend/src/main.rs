@@ -16207,10 +16207,12 @@ async fn handle_text_message_with_role(
                 Ok(recording::SessionStop::Stopped(status)) => {
                     // Plan 184 C4: the desktop's Stop ends the cloud show this
                     // session fed. YouTube's `complete` stays with the renderer.
-                    // A named session that had already ended answers with no
-                    // id: its show, never another session's.
-                    let stopped = status.session_id.as_deref().or(named.as_deref());
-                    cloud_show_session_stopped(state, stopped).await;
+                    cloud_show_session_stopped(
+                        state,
+                        status.session_id.as_deref(),
+                        named.as_deref(),
+                    )
+                    .await;
                     ServerResponse::ok(command.id, status)
                 }
                 Err(error) => {
@@ -19127,7 +19129,7 @@ async fn handle_text_message_with_role(
         }
         "recording.stop" => match stop_recording(state.clone()).await {
             Ok(status) => {
-                cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                cloud_show_session_stopped(state, status.session_id.as_deref(), None).await;
                 ServerResponse::ok(command.id, status)
             }
             Err(error) => {
@@ -20474,15 +20476,33 @@ async fn cloud_show_announce_seen(state: &AppState) -> Result<cloud_show::CloudS
     Ok(status)
 }
 
-/// After a stop: end the show the stopped session fed. With no session id
-/// (an older status), the show with a feeding session is the one that stopped.
-async fn cloud_show_session_stopped(state: &AppState, session_id: Option<&str>) {
+/// The session whose cloud show a stop ends. `stopped` is the one the backend
+/// stopped; `named` the one the stop asked for, which answers with no id once
+/// it had already ended. That one counts only while it feeds the show: the
+/// name alone says nothing was stopped, so it settles no failure of another
+/// session's show. With neither (an older status), the feeding session is the
+/// one that stopped. Pure.
+fn session_whose_show_ends(
+    stopped: Option<&str>,
+    named: Option<&str>,
+    feeding: Option<String>,
+) -> Option<String> {
+    match (stopped, named) {
+        (Some(stopped), _) => Some(stopped.to_string()),
+        (None, Some(named)) => feeding.filter(|feeding| feeding == named),
+        (None, None) => feeding,
+    }
+}
+
+/// After a stop: end the show the stopped session fed
+/// ([`session_whose_show_ends`]).
+async fn cloud_show_session_stopped(state: &AppState, stopped: Option<&str>, named: Option<&str>) {
     let feeding = state
         .cloud_show
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .feeding_session();
-    let Some(session_id) = session_id.map(str::to_string).or(feeding) else {
+    let Some(session_id) = session_whose_show_ends(stopped, named, feeding) else {
         return;
     };
     let Some(context) = cloud_context(state) else {
@@ -21250,6 +21270,20 @@ mod tests {
                 "params": { "pid": pid },
             })
             .to_string()
+        }
+
+        #[test]
+        fn a_stop_settles_only_the_show_of_the_session_it_stopped() {
+            let feeding = |id: &str| Some(id.to_string());
+            let ends = session_whose_show_ends;
+            assert_eq!(ends(Some("a"), Some("a"), None), feeding("a"));
+            assert_eq!(ends(Some("a"), None, feeding("b")), feeding("a"));
+            // The named session had already ended: only a show it still feeds.
+            assert_eq!(ends(None, Some("a"), feeding("a")), feeding("a"));
+            assert_eq!(ends(None, Some("a"), feeding("b")), None);
+            assert_eq!(ends(None, Some("a"), None), None, "no failure is settled");
+            assert_eq!(ends(None, None, feeding("b")), feeding("b"));
+            assert_eq!(ends(None, None, None), None);
         }
 
         #[test]

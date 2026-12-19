@@ -587,6 +587,28 @@ async fn a_cancel_of_a_start_never_sent_leaves_another_client_s_session() {
 }
 
 #[tokio::test]
+async fn a_named_stop_never_goes_out_unnamed() {
+    // A Studio that connects as the backend finalizes another's recording:
+    // the status names no session, and no start here has one.
+    let backend = Arc::new(CountsStops::default());
+    let studio = Studio::new(backend.clone(), StudioConfig::default());
+    let _ = studio.lock().session.apply_reported_status(
+        RecordingStatus {
+            state: RecordingState::Stopping,
+            ..initial_status()
+        },
+        Instant::now(),
+    );
+    assert_eq!(studio.lock().session.stop_target(), None);
+    assert!(studio.stop_of(Some(StopTarget::Start(0))).await);
+    assert_eq!(*backend.named.lock().unwrap(), []);
+    assert!(!studio.snapshot().session.stop_pending);
+    // The Studio's own button still asks for whatever runs.
+    assert!(studio.stop().await);
+    assert_eq!(*backend.named.lock().unwrap(), [None]);
+}
+
+#[tokio::test]
 async fn a_stop_shown_for_a_status_that_names_no_session_reaches_it() {
     let (backend, studio) = recording("a").await;
     let shown = {

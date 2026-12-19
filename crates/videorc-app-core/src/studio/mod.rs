@@ -3648,7 +3648,11 @@ impl<B: StudioBackend> Studio<B> {
             Some(true) => {
                 let _abandon = AbandonStop(self);
                 self.publish();
-                self.stop_once(target).await
+                let answer = self.stop_once(target).await;
+                // The show ended by itself while this stop ran, and the stop
+                // did not complete it.
+                self.settle_show_ended_meanwhile().await;
+                answer
             }
         };
         drop(clear);
@@ -3688,7 +3692,14 @@ impl<B: StudioBackend> Studio<B> {
             let mut inner = self.lock();
             // Under the start lock every start has answered, so what runs
             // now is not `target` when it began after that one ended.
-            let stood_down = target.is_some_and(|target| !inner.session.reaches(target));
+            let named = target.and_then(|target| match inner.session.resolve_stop_target(target) {
+                StopTarget::Session(id) => Some(id),
+                StopTarget::Start(_) | StopTarget::Show(_) => None,
+            });
+            // Nor does a named stop go out with no session to name: the
+            // backend would end whatever runs by then.
+            let unnamed = named.is_none() && inner.session.status().session_id.is_none();
+            let stood_down = target.is_some_and(|target| unnamed || !inner.session.reaches(target));
             if stood_down || !inner.session.is_active() {
                 // Nothing to stop (nothing runs, the start it waited for was
                 // refused, or another one runs): the stop marked at the
@@ -3716,10 +3727,6 @@ impl<B: StudioBackend> Studio<B> {
                 inner
                     .latency
                     .take_click_epoch_ms(LatencyKind::Stop, Instant::now(), epoch_ms());
-            let named = target.and_then(|target| match inner.session.resolve_stop_target(target) {
-                StopTarget::Session(id) => Some(id),
-                StopTarget::Start(_) | StopTarget::Show(_) => None,
-            });
             (
                 requested_at_ms,
                 inner.session.status().session_id.clone(),
@@ -3731,13 +3738,14 @@ impl<B: StudioBackend> Studio<B> {
         // A named stop is named to the backend too: another session may hold
         // its one slot by the time the request lands there.
         let expected = target.and(session_id.clone().or(named));
+        let stops = expected.clone().or_else(|| session_id.clone());
         // X's broadcasts end before the stream does (S1.6c).
         let platforms = self.begin_platform_stop(session_id).await;
         let params = SessionStopParams {
             requested_at_ms: Some(requested_at_ms),
             expected_session_id: expected.clone(),
         };
-        self.lock().session.mark_stop_sent(expected.clone());
+        self.lock().session.mark_stop_sent(stops);
         let result = self.backend.session_stop(params).await;
         let (ok, stood_down, effects) = {
             let mut inner = self.lock();
