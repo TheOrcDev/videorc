@@ -307,7 +307,7 @@ export const ROWS = [
   },
   {
     row: 'P482',
-    title: 'Resolve: "Screen / window" picker (none label "None"), searchable',
+    title: 'Resolve: "Screen / window" picker (none label "Off"), searchable',
     kind: 'control',
     states: ['resolve-with-background'],
     label: '^Screen / window$',
