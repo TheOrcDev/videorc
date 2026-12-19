@@ -1,5 +1,5 @@
 // Parity proof scenarios and rows for the Go Live dialog (P814-P840, the lines not proved yet on Windows): the
-// dialog and its stream details, the destinations summary and rows (ready, needs attention, scheduled, chat, Sign in
+// dialog and its stream details, the destinations summary and rows (ready, needs reconnect, scheduled, chat, Sign in
 // to Videorc, Reconnect then Check again, Use stream key, Go live without, Left out and Add back, none on), captions,
 // the plan lock, the general and chat alerts, the simulcast, Live Producer, output and overlay advice, Cancel, the
 // primary and its blocked reason, Ctrl+Enter, the privacy step, and a partial setup with its stream key fallback.
@@ -88,6 +88,8 @@ const TITLE = {
   wait: 350
 }
 const seed = (params) => ({ cmd: ['studio-go-live', { action: 'seed', ...params }], wait: 1200 })
+/** The YouTube row's ⋯ menu (audit U22: a not-ready row's other answers). */
+const MORE_YOUTUBE = { click: { name: 'More for YouTube', role: 'button' }, wait: 700 }
 const CANCEL = [
   { key: 'Escape', wait: 300 },
   { cmd: ['studio-go-live', { action: 'cancel' }], optional: true, wait: 400 }
@@ -175,12 +177,23 @@ export const SCENARIOS = [
       }
     })
   ]),
-  // P816 (warn), P818 (Needs attention), P821-P823, P838: YouTube signed out of its account.
+  // P816 (warn), P818 (Needs reconnect), P821, P822-P823 (the ⋯ trigger), P838: YouTube signed out of its account.
   state('gl-reconnect', [
     configure([custom, youtubeOauth]),
     TITLE,
     seed({ preflight: signInAgain([custom]) })
   ]),
+  // P822, P823: the row's one fix is Reconnect, so Use stream key and Go live without sit in its ⋯ menu (audit U22).
+  state(
+    'gl-reconnect-more',
+    [
+      configure([custom, youtubeOauth]),
+      TITLE,
+      seed({ preflight: signInAgain([custom]) }),
+      MORE_YOUTUBE
+    ],
+    { close: [{ key: 'Escape', wait: 300 }, ...CANCEL] }
+  ),
   // P821: Reconnect YouTube… (the page is captured) turns into Check again.
   state('gl-check-again', [
     { cmd: ['os-integration-parity-seed', { interceptUrls: true }], wait: 300 },
@@ -194,7 +207,8 @@ export const SCENARIOS = [
     configure([custom, youtubeOauth]),
     TITLE,
     seed({ preflight: signInAgain([custom]) }),
-    { click: { name: 'Go live without YouTube', role: 'button' }, wait: 1500 }
+    MORE_YOUTUBE,
+    { click: { name: 'Go live without YouTube', role: 'menu-item' }, wait: 1500 }
   ]),
   // P825: no destination is on.
   state('gl-empty', [
@@ -380,6 +394,7 @@ const text = (row, title, states, label, role = null, extra = {}) => ({
 })
 const READY = ['gl-ready']
 const RECONNECT = ['gl-reconnect']
+const MORE = ['gl-reconnect-more']
 
 export const ROWS = [
   text('P814', 'Dialog "Go live"', READY, '^Go live$', 'dialog'),
@@ -405,16 +420,16 @@ export const ROWS = [
   text('P817', 'Row "Scheduled: Friday build"', ['gl-scheduled'], '^Scheduled: Friday build$'),
   text('P818', 'Row "YouTube"', READY, '^YouTube$'),
   text('P818', 'Row "Ready"', READY, '^Ready$'),
-  text('P818', 'Row "Needs attention"', RECONNECT, '^Needs attention$'),
+  text('P818', 'Row "Needs reconnect"', RECONNECT, '^Needs reconnect$'),
   text('P818', 'Row problem', RECONNECT, '^Sign in to YouTube again\\.$'),
-  text('P819', 'Chat "Read"', READY, '^Read$'),
-  text('P819', 'Chat "Send"', READY, '^Send$'),
+  text('P819', 'Row "Chat needs sign-in"', READY, '^Chat needs sign-in$'),
   text('P819', 'Chat line', READY, '^Sign in to Videorc to read and send Twitch chat\\.$'),
   control('P820', '"Sign in to Videorc"', READY, '^Sign in to Videorc$', 'button'),
   control('P821', '"Reconnect YouTube…"', RECONNECT, '^Reconnect YouTube…$', 'button'),
   control('P821', '"Check again"', ['gl-check-again'], '^Check again$', 'button'),
-  control('P822', '"Use stream key"', RECONNECT, '^Use stream key$', 'button'),
-  control('P823', '"Go live without YouTube"', RECONNECT, '^Go live without YouTube$', 'button'),
+  control('P822', '⋯ "More for YouTube"', RECONNECT, '^More for YouTube$', 'button'),
+  control('P822', '"Use stream key" in ⋯', MORE, '^Use stream key$', 'menu-item'),
+  control('P823', '"Go live without YouTube" in ⋯', MORE, '^Go live without YouTube$', 'menu-item'),
   text('P824', 'Excluded "Left out"', ['gl-excluded'], '^Left out$'),
   text(
     'P824',
@@ -501,7 +516,8 @@ export const ROWS = [
     'P838',
     'Blocked primary with its reason',
     RECONNECT,
-    '^Go live on 2 destinations$',
+    // Audit U3: the primary counts only the ready destinations (1 of 2).
+    '^Go live on 1 destination$',
     'button',
     {
       disabled: true,
