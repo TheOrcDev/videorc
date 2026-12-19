@@ -356,6 +356,22 @@ impl HealthScreen {
                     .on_click(cx.listener(|this, _, window, cx| this.confirm.open(window, cx))),
             );
         }
+        // U7: the raw reasons behind the plain sentence, for a problem
+        // report; the support bundle keeps them too.
+        if let Some(details) = group.copy_details.clone() {
+            section = section.child(
+                div().flex().child(
+                    Button::new(SharedString::from(format!("{id}-copy-details")))
+                        .label(h::COPY_RISK_DETAILS_LABEL)
+                        .icon(IconName::Copy)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))
+                        }),
+                ),
+            );
+        }
         section
     }
 

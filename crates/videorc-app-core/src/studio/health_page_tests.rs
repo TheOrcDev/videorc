@@ -142,6 +142,78 @@ fn the_check_words_match_the_renderers() {
 }
 
 #[test]
+fn a_recording_at_risk_is_amber_and_says_why_in_plain_words() {
+    // U6: a recording that may stutter needs a look; it has not failed.
+    let repeated = json!({
+        "recordingAtRisk": true,
+        "activeOutputMode": "record",
+        "encoderBridgeRepeatedFrames": 12,
+        "recordingRiskReasons": [
+            "12 duplicate frame(s) re-fed to the encoder across 10 burst(s), max run 3 (compositor under-run)",
+            "encoder source freshness over 100ms budget (p95 age 140ms)",
+        ],
+    });
+    assert_eq!(recording_check(f(&repeated)), words("At risk", Tone::Warn));
+    // U7: one plain sentence leads; the raw reasons are only copied.
+    assert_eq!(
+        recording_risk_summary(f(&repeated)),
+        "Videorc repeated 12 frames because the picture was late. Close heavy apps or lower the frame rate."
+    );
+    assert_eq!(
+        recording_risk_details(f(&repeated)).as_deref(),
+        Some(
+            "12 duplicate frame(s) re-fed to the encoder across 10 burst(s), max run 3 (compositor under-run)\nencoder source freshness over 100ms budget (p95 age 140ms)"
+        )
+    );
+    let overview = overview_metrics(f(&repeated), f(&Value::Null));
+    assert_eq!(
+        overview[0],
+        metric(
+            "Why the recording is at risk",
+            recording_risk_summary(f(&repeated))
+        )
+    );
+    assert!(
+        overview
+            .iter()
+            .all(|metric| metric.label != "Scene version")
+    );
+
+    // The strongest cause leads, each with what to do about it.
+    let dropped =
+        json!({"recordingAtRisk": true, "droppedFrames": 1, "encoderBridgeRepeatedFrames": 4});
+    assert!(recording_risk_summary(f(&dropped)).starts_with("The encoder dropped 1 frame because"));
+    let filled = json!({"recordingAtRisk": true, "encoderBridgeSyntheticFrames": 3});
+    assert!(recording_risk_summary(f(&filled)).starts_with("Videorc filled in 3 frames"));
+    let mic = json!({"recordingAtRisk": true, "micCaptureCoverage": 0.5});
+    assert!(recording_risk_summary(f(&mic)).starts_with("The microphone dropped audio."));
+    let slow = json!({"recordingAtRisk": true, "encoderSpeed": 0.9});
+    assert!(recording_risk_summary(f(&slow)).starts_with("The encoder is slower than real time."));
+    let late = json!({"recordingAtRisk": true});
+    assert_eq!(
+        recording_risk_summary(f(&late)),
+        "The picture is arriving late. Close heavy apps or lower the frame rate."
+    );
+    // Not at risk, or at risk with no reasons: nothing to copy.
+    assert_eq!(recording_risk_details(f(&late)), None);
+    assert_eq!(
+        recording_risk_details(f(&json!({"recordingRiskReasons": ["x"]}))),
+        None
+    );
+    for sentence in [
+        recording_risk_summary(f(&repeated)),
+        recording_risk_summary(f(&dropped)),
+        recording_risk_summary(f(&filled)),
+        recording_risk_summary(f(&late)),
+    ] {
+        assert!(
+            !sentence.contains('\u{2014}'),
+            "no em-dash in UI copy: {sentence}"
+        );
+    }
+}
+
+#[test]
 fn the_camera_format_and_the_stream_delivery_rows_read_as_electron_writes_them() {
     let stats = json!({
         "previewCameraSelectedFormatWidth": 1280,
@@ -587,6 +659,13 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
     assert_eq!(encoder[0], metric("FFmpeg", "Ready · 7.1"));
     let overview = &view.groups[0].metrics;
     assert_eq!(overview[0], metric("Output mode", "Idle"));
+    // U7: no raw ids on the page, and nothing to copy while nothing is at risk.
+    assert!(
+        overview
+            .iter()
+            .all(|metric| metric.label != "Scene version")
+    );
+    assert_eq!(view.groups[0].copy_details, None);
     // `0 || undefined`: no stream, so the placeholder.
     assert_eq!(
         overview

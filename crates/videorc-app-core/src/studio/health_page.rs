@@ -435,9 +435,57 @@ pub fn slowdown_advice(bottleneck: &str) -> Option<&'static str> {
 pub const RECORDING_AT_RISK_ADVICE: &str =
     "Your recording may stutter or have gaps. Technical details below say why.";
 
+/// What the "Why the recording is at risk" row says: one plain sentence for
+/// the strongest cause the backend counted, with what to do about it. The
+/// backend's raw reasons stay in the support bundle and behind the group's
+/// copy button (UI audit U7).
+pub fn recording_risk_summary(stats: Fields) -> String {
+    let count = |key: &str| stats.count(key) as i64;
+    let dropped = count("droppedFrames");
+    if dropped > 0 {
+        return format!(
+            "The encoder dropped {} because it fell behind. Lower the bitrate or the resolution.",
+            plural(dropped, "frame")
+        );
+    }
+    let repeated = count("encoderBridgeRepeatedFrames");
+    if repeated > 0 {
+        return format!(
+            "Videorc repeated {} because the picture was late. Close heavy apps or lower the frame rate.",
+            plural(repeated, "frame")
+        );
+    }
+    let filled = count("encoderBridgeSyntheticFrames");
+    if filled > 0 {
+        return format!(
+            "Videorc filled in {} because no source had a picture ready. Check your sources, or close heavy apps.",
+            plural(filled, "frame")
+        );
+    }
+    if count("micDroppedFrames") > 0
+        || stats
+            .num("micCaptureCoverage")
+            .is_some_and(|coverage| coverage < 0.95)
+    {
+        return "The microphone dropped audio. Check it in Sources, or close heavy apps."
+            .to_string();
+    }
+    if stats.num("encoderSpeed").is_some_and(|speed| speed < 0.98) {
+        return "The encoder is slower than real time. Lower the bitrate or the resolution."
+            .to_string();
+    }
+    "The picture is arriving late. Close heavy apps or lower the frame rate.".to_string()
+}
+
+/// The label of the copy button under the recording's risk: the raw reasons
+/// for a problem report.
+pub const COPY_RISK_DETAILS_LABEL: &str = "Copy details";
+
 pub fn recording_check(stats: Fields) -> CheckWords {
+    // A recording that may stutter needs attention (amber); red is for a
+    // recording that failed (UI audit U6).
     if stats.flag("recordingAtRisk") {
-        return words("At risk", Tone::Error);
+        return words("At risk", Tone::Warn);
     }
     if stats.flag("recordingProtected") {
         return words("Protected", Tone::Good);
@@ -1587,6 +1635,9 @@ pub struct MetricGroupView {
     /// P082: the Alerts group's rows (the alert's title, then when it
     /// opened and cleared), oldest first.
     pub history: Vec<(String, String)>,
+    /// U7: the raw words behind a plain sentence in this group, for the
+    /// group's "Copy details" button (a problem report). Never shown.
+    pub copy_details: Option<String>,
 }
 
 impl MetricGroupView {
@@ -1607,6 +1658,7 @@ impl MetricGroupView {
             note: String::new(),
             action: None,
             history: Vec::new(),
+            copy_details: None,
         }
     }
 }
@@ -2035,6 +2087,7 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     let mut overview = MetricGroupView::new("overview", "Overview");
     overview.attention = needs(&["recording", "slowdown", "encoder"]);
     overview.metrics = overview_metrics(stats, stream);
+    overview.copy_details = recording_risk_details(stats);
     groups.push(overview);
 
     let mut start_stop = MetricGroupView::new("start-and-stop", "Start and stop");
@@ -2135,17 +2188,22 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     }
 }
 
+/// The backend's raw reasons for the recording's risk, one per line, for the
+/// Overview's copy button; none while the recording is not at risk.
+pub fn recording_risk_details(stats: Fields) -> Option<String> {
+    if !stats.flag("recordingAtRisk") {
+        return None;
+    }
+    let reasons = stats.strings("recordingRiskReasons");
+    (!reasons.is_empty()).then(|| reasons.join("\n"))
+}
+
 fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
     let mut metrics = Vec::new();
     if stats.flag("recordingAtRisk") {
-        let reasons = stats.strings("recordingRiskReasons").join("; ");
         metrics.push(metric(
             "Why the recording is at risk",
-            if reasons.is_empty() {
-                NO_VALUE.to_string()
-            } else {
-                reasons
-            },
+            recording_risk_summary(stats),
         ));
     }
     let queue = |role: &str| {
@@ -2169,13 +2227,6 @@ fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
         metric(
             "Target frame rate",
             truthy(stats.num("targetFps")).map_or_else(|| NO_VALUE.to_string(), format_frame_rate),
-        ),
-        metric(
-            "Scene version",
-            stats.num("activeSceneRevision").map_or_else(
-                || NO_VALUE.to_string(),
-                |revision| (revision as i64).to_string(),
-            ),
         ),
         metric(
             "Capture FPS",
