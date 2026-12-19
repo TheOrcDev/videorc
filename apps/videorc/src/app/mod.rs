@@ -23,6 +23,7 @@ pub mod frames;
 pub mod hide;
 pub mod hotkeys;
 pub mod links;
+pub mod managed_folders;
 pub mod menus;
 pub mod permissions;
 pub mod posters;

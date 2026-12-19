@@ -642,6 +642,12 @@ fn main() -> Result<()> {
     links::receive(&deep_links, &args.links, LinkSource::CommandLine);
 
     let backend_state = supervisor.state();
+    // The backend's Screens, Banners and support-bundles folders (not the
+    // app's data folder on Linux).
+    let managed_folders = app::managed_folders::ManagedFolders::new(
+        backend_state.clone(),
+        paths.user_data_dir.clone(),
+    );
     let connection_state = client.state();
     // P1517: resume any waiting OAuth/deep-link completions once the backend connects.
     {
@@ -987,6 +993,7 @@ fn main() -> Result<()> {
                 core_handle.clone(),
                 health_logger.clone(),
                 paths.clone(),
+                managed_folders.clone(),
                 settings_permissions.clone(),
                 camera_controller.clone(),
                 cx,
@@ -1177,6 +1184,7 @@ fn main() -> Result<()> {
                         core_handle.clone(),
                         talk_show.clone(),
                         paths.user_data_dir.clone(),
+                        managed_folders.clone(),
                         cx,
                     )
                 });
@@ -1246,7 +1254,7 @@ fn main() -> Result<()> {
                         core_handle.clone(),
                         global_keys.clone(),
                         preview.clone(),
-                        paths.user_data_dir.clone(),
+                        managed_folders.clone(),
                         window,
                         cx,
                     )

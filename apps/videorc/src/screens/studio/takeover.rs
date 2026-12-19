@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, Context, EventEmitter, Hsla, Window, div, prelude::*, px};
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::{StudioBackend, connection_blocked_reason};
-use videorc_app_core::{BackendClient, StudioSnapshot};
+use videorc_app_core::{BackendClient, BackendEvent, StudioSnapshot};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::{self, TypeScale, hsla};
@@ -99,6 +99,30 @@ impl TakeoverLink {
     }
 }
 
+/// The backend's takeover news (`use-studio.tsx` follows both): the list
+/// after an import, rename, reorder or delete anywhere, and the takeover on
+/// air after a Stream Deck, phone remote or agent flips it.
+pub const EVENTS: [&str; 2] = ["screens.changed", "screens.active.changed"];
+
+/// What one takeover event says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverNews {
+    Screens(Vec<StreamScreen>),
+    Active(Option<StreamScreen>),
+}
+
+impl TakeoverNews {
+    /// The news in `event`, or None for another event or a payload that
+    /// doesn't read (the next refresh puts it right).
+    pub fn of(event: &str, payload: serde_json::Value) -> Option<Self> {
+        match event {
+            "screens.changed" => serde_json::from_value(payload).ok().map(Self::Screens),
+            "screens.active.changed" => serde_json::from_value(payload).ok().map(Self::Active),
+            _ => None,
+        }
+    }
+}
+
 pub struct TakeoverSection {
     backend: Arc<BackendClient>,
     runtime: tokio::runtime::Handle,
@@ -121,6 +145,33 @@ impl TakeoverSection {
                 section.refresh(cx);
             }
             cx.notify();
+        })
+        .detach();
+        let mut events = backend.subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                // Only the takeover news hops to the UI thread.
+                if !crate::app::backend_events::is_named(&event, &EVENTS) {
+                    continue;
+                }
+                let BackendEvent::Untyped { event, payload } = event else {
+                    continue;
+                };
+                let Some(news) = TakeoverNews::of(&event, payload) else {
+                    continue;
+                };
+                if this
+                    .update(cx, |section, cx| section.apply(news, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
         })
         .detach();
         let mut section = Self {
@@ -160,6 +211,14 @@ impl TakeoverSection {
             .ok();
         })
         .detach();
+    }
+
+    fn apply(&mut self, news: TakeoverNews, cx: &mut Context<Self>) {
+        match news {
+            TakeoverNews::Screens(screens) => self.screens = screens,
+            TakeoverNews::Active(active) => self.active = active,
+        }
+        cx.notify();
     }
 
     /// Puts `id` on air, or returns to the scene when it already is.
@@ -305,6 +364,34 @@ mod tests {
             status,
             created_at: String::new(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_list_and_the_takeover_on_air_follow_their_events() {
+        let intro = screen("a", "Intro", StreamScreenStatus::Ready);
+        let list = serde_json::to_value(vec![intro.clone()]).unwrap();
+        assert_eq!(
+            TakeoverNews::of("screens.changed", list),
+            Some(TakeoverNews::Screens(vec![intro.clone()]))
+        );
+        let on_air = serde_json::to_value(Some(intro.clone())).unwrap();
+        assert_eq!(
+            TakeoverNews::of("screens.active.changed", on_air),
+            Some(TakeoverNews::Active(Some(intro)))
+        );
+        // Back to the scene: the active takeover is null.
+        assert_eq!(
+            TakeoverNews::of("screens.active.changed", serde_json::Value::Null),
+            Some(TakeoverNews::Active(None))
+        );
+        assert_eq!(
+            TakeoverNews::of("banners.changed", serde_json::json!([])),
+            None
+        );
+        // Both are on the Studio's include list, so the socket hears them.
+        for name in EVENTS {
+            assert!(videorc_app_core::studio::STUDIO_EVENTS.contains(&name));
         }
     }
 

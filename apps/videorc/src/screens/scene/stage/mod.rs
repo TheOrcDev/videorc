@@ -156,10 +156,11 @@ fn banner_file_name(value: &str) -> bool {
         && !value.contains("..")
 }
 
-/// A banner file (its image or its thumbnail) under the managed `Banners`
-/// folder; None for anything but a bare basename.
-pub(super) fn banner_file(user_data_dir: &std::path::Path, file: &str) -> Option<PathBuf> {
-    banner_file_name(file).then(|| user_data_dir.join("Banners").join(file))
+/// A banner file (its image or its thumbnail) under the backend's managed
+/// `Banners` folder (`ManagedFolders::banners`, `~/.videorc/Banners` on
+/// Linux); None for anything but a bare basename.
+pub(super) fn banner_file(banners_dir: &std::path::Path, file: &str) -> Option<PathBuf> {
+    banner_file_name(file).then(|| banners_dir.join(file))
 }
 
 impl Entry {
@@ -706,8 +707,8 @@ impl ScenePage {
                 aspect_locked: true,
                 grabs_body: !banner_fills_canvas(fit),
                 // The full image, not the thumbnail: a strip may span the
-                // canvas (`<userData>/Banners/<imageFile>`).
-                picture: banner_file(&self.user_data_dir, &banner.image_file).map(|path| {
+                // canvas (`<Banners>/<imageFile>`).
+                picture: banner_file(&self.folders.banners(), &banner.image_file).map(|path| {
                     ItemPicture {
                         file: PictureFile::File(path),
                         buddy: false,
@@ -1562,6 +1563,21 @@ fn draft_of(active: &Active) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A banner's file joins the backend's `Banners` folder as given (on
+    /// Linux `~/.videorc/Banners`, never the app's `~/.config/Videorc`), and
+    /// only a bare basename does.
+    #[test]
+    fn a_banner_file_is_in_the_backends_banners_folder() {
+        let banners = std::path::Path::new("/home/streamer/.videorc/Banners");
+        assert_eq!(
+            banner_file(banners, "b1.png"),
+            Some(PathBuf::from("/home/streamer/.videorc/Banners/b1.png"))
+        );
+        assert_eq!(banner_file(banners, "../videorc.sqlite3"), None);
+        assert_eq!(banner_file(banners, "a/b.png"), None);
+        assert_eq!(banner_file(banners, ""), None);
+    }
 
     /// Electron holds the selection on the live canvas only (the floating
     /// preview shows no selection at rest), and nothing with no selection.

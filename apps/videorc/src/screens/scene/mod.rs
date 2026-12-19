@@ -95,9 +95,12 @@ pub struct ScenePage {
     stage: stage::Stage,
     /// The layout undo slot holds an entry (Undo shows, ⌘Z works).
     undo_available: bool,
-    /// Where the banner images and the avatar's pictures are (the stage
-    /// draws them on the schematic).
+    /// Where the avatar's pictures are (the stage draws them on the
+    /// schematic).
     user_data_dir: PathBuf,
+    /// Where the backend keeps the banner images (not the app's data folder
+    /// on Linux).
+    folders: crate::app::managed_folders::ManagedFolders,
     /// The avatar's own idle picture, as Settings last said; None draws the
     /// golem (`buddyStateImageUrl`).
     avatar_picture: Option<PathBuf>,
@@ -183,7 +186,7 @@ impl ScenePage {
         runtime: tokio::runtime::Handle,
         hotkeys: crate::app::hotkeys::Hotkeys,
         preview: Entity<Preview>,
-        user_data_dir: PathBuf,
+        folders: crate::app::managed_folders::ManagedFolders,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -270,7 +273,8 @@ impl ScenePage {
             preview,
             stage: stage::Stage::new(),
             undo_available: false,
-            user_data_dir,
+            user_data_dir: folders.user_data_dir().to_path_buf(),
+            folders,
             avatar_picture: None,
             scroll: ScrollHandle::new(),
             lead_scroll: ScrollHandle::new(),
