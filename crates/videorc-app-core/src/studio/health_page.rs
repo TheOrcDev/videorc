@@ -435,9 +435,186 @@ pub fn slowdown_advice(bottleneck: &str) -> Option<&'static str> {
 pub const RECORDING_AT_RISK_ADVICE: &str =
     "Your recording may stutter or have gaps. Technical details below say why.";
 
+/// One cause the backend names in `recordingRiskReasons`
+/// (`classify_recording_risk`, `diagnostics.rs`), most harmful first: the
+/// first one found leads the row.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RiskCause {
+    /// Frames the encoder dropped: gaps in the file.
+    EncoderDropped(i64),
+    /// Frames dropped before they reached the recording's encoder.
+    QueueDropped(i64),
+    /// Filler frames fed because no source had a picture.
+    Filler(i64),
+    /// Frames repeated because the composed picture was late.
+    Repeated(i64),
+    /// The second encoded output (the vertical or split stream) is behind.
+    SecondStreamBehind,
+    /// One source captured twice.
+    CapturedTwice(String),
+    /// The microphone dropped audio or left a gap.
+    Microphone,
+    /// The encoder runs slower than real time.
+    EncoderSlow,
+    /// The encoder takes too long per frame (its deadline or its loop).
+    EncoderBusy,
+    /// An output gets fewer frames than its frame rate.
+    RecordingCadence,
+    StreamCadence,
+    /// The screen or camera sends fewer frames than the frame rate.
+    CaptureCadence,
+    /// Videorc draws fewer frames than the frame rate.
+    RenderCadence,
+    /// The picture reaches the encoder late (freshness, the compositor's tick).
+    PictureLate,
+    /// A reason this build doesn't know: never guessed at.
+    Other,
+}
+
+/// The first whole number in a reason ("encoder dropped 12 frame(s)": 12).
+fn first_count(reason: &str) -> i64 {
+    reason
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|digits| !digits.is_empty())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Reads one backend reason. The patterns are the backend's own words, held
+/// to `diagnostics.rs` by a test.
+pub fn risk_cause(reason: &str) -> RiskCause {
+    let count = first_count(reason);
+    if reason.starts_with("encoder dropped ") {
+        RiskCause::EncoderDropped(count)
+    } else if reason.starts_with("recording output queue dropped ") {
+        RiskCause::QueueDropped(count)
+    } else if reason.contains(" synthetic filler frame(s) fed") {
+        RiskCause::Filler(count)
+    } else if reason.contains(" duplicate frame(s) re-fed to the encoder") {
+        RiskCause::Repeated(count)
+    } else if reason.starts_with("second encoded leg") {
+        RiskCause::SecondStreamBehind
+    } else if let Some(sources) = reason.strip_prefix("duplicate capture of ") {
+        RiskCause::CapturedTwice(sources.to_string())
+    } else if reason.starts_with("microphone ") {
+        RiskCause::Microphone
+    } else if reason.starts_with("encoder behind real-time") {
+        RiskCause::EncoderSlow
+    } else if reason.starts_with("encoder writer deadline")
+        || reason.contains("encoder writer loop over")
+    {
+        RiskCause::EncoderBusy
+    } else if reason.starts_with("recording output video cadence") {
+        RiskCause::RecordingCadence
+    } else if reason.starts_with("stream output video cadence") {
+        RiskCause::StreamCadence
+    } else if reason.starts_with("capture video cadence") {
+        RiskCause::CaptureCadence
+    } else if reason.starts_with("render video cadence") {
+        RiskCause::RenderCadence
+    } else if reason.starts_with("encoder source freshness")
+        || reason.starts_with("compositor tick cadence")
+    {
+        RiskCause::PictureLate
+    } else {
+        RiskCause::Other
+    }
+}
+
+/// What a cause means to the streamer, and what to do about it.
+pub fn risk_sentence(cause: &RiskCause) -> String {
+    const LOWER_ENCODE: &str = "Lower the bitrate or the resolution.";
+    const LIGHTEN: &str = "Close heavy apps or lower the frame rate.";
+    match cause {
+        RiskCause::EncoderDropped(n) => format!(
+            "The encoder dropped {}, so the recording has gaps. {LOWER_ENCODE}",
+            plural(*n, "frame")
+        ),
+        RiskCause::QueueDropped(n) => format!(
+            "Videorc dropped {} on the way to the recording, so it has gaps. {LOWER_ENCODE}",
+            plural(*n, "frame")
+        ),
+        RiskCause::Filler(n) => format!(
+            "Videorc filled in {} because no source had a picture ready. Check that your camera and screen are still sending.",
+            plural(*n, "frame")
+        ),
+        RiskCause::Repeated(n) => format!(
+            "Videorc repeated {} because the picture was late. {LIGHTEN}",
+            plural(*n, "frame")
+        ),
+        RiskCause::SecondStreamBehind => "The second stream is falling behind the recording and is missing frames. Lower its resolution or bitrate.".to_string(),
+        RiskCause::CapturedTwice(sources) => format!(
+            "Videorc is capturing {sources} twice. Use each source once."
+        ),
+        RiskCause::Microphone => {
+            "The microphone dropped audio. Check it in Sources, or close heavy apps.".to_string()
+        }
+        RiskCause::EncoderSlow => {
+            format!("The encoder is slower than real time. {LOWER_ENCODE}")
+        }
+        RiskCause::EncoderBusy => {
+            format!("The encoder is taking too long on each frame. {LOWER_ENCODE}")
+        }
+        RiskCause::RecordingCadence => {
+            format!("The recording is getting fewer frames than its frame rate. {LIGHTEN}")
+        }
+        RiskCause::StreamCadence => {
+            format!("The stream is getting fewer frames than its frame rate. {LIGHTEN}")
+        }
+        RiskCause::CaptureCadence => {
+            format!("Your screen or camera is sending fewer frames than the frame rate. {LIGHTEN}")
+        }
+        RiskCause::RenderCadence => {
+            format!("Videorc is drawing fewer frames than the frame rate. {LIGHTEN}")
+        }
+        RiskCause::PictureLate => format!("The picture is arriving late. {LIGHTEN}"),
+        RiskCause::Other => RISK_UNKNOWN.to_string(),
+    }
+}
+
+/// The words for a risk this build can't read: what is known, and where the
+/// rest is, never a guess at the cause.
+pub const RISK_UNKNOWN: &str =
+    "Videorc measured a problem that may affect this recording. Copy details has what it measured.";
+
+/// The words while the backend flags the risk but names no reason yet.
+pub const RISK_NO_REASON: &str = "Your recording may stutter or have gaps.";
+
+/// What the "Why the recording is at risk" row says: the most harmful cause
+/// the backend named, in one plain sentence with what to do, and how many
+/// more there are. The backend's raw reasons stay in the support bundle and
+/// behind the group's copy button (UI audit U7).
+pub fn recording_risk_summary(stats: Fields) -> String {
+    let mut causes: Vec<RiskCause> = stats
+        .strings("recordingRiskReasons")
+        .into_iter()
+        .map(risk_cause)
+        .collect();
+    causes.sort();
+    causes.dedup_by(|a, b| std::mem::discriminant(a) == std::mem::discriminant(b));
+    let Some(lead) = causes.first() else {
+        return RISK_NO_REASON.to_string();
+    };
+    let sentence = risk_sentence(lead);
+    match causes.len() - 1 {
+        0 => sentence,
+        1 => format!("{sentence} 1 more cause is in Copy details."),
+        more => format!("{sentence} {more} more causes are in Copy details."),
+    }
+}
+
+/// "Copied", for a moment after Copy details.
+pub const COPIED_RISK_DETAILS_LABEL: &str = "Copied";
+
+/// The label of the copy button under the recording's risk: the raw reasons
+/// for a problem report.
+pub const COPY_RISK_DETAILS_LABEL: &str = "Copy details";
+
 pub fn recording_check(stats: Fields) -> CheckWords {
+    // A recording that may stutter needs attention (amber); red is for a
+    // recording that failed (UI audit U6).
     if stats.flag("recordingAtRisk") {
-        return words("At risk", Tone::Error);
+        return words("At risk", Tone::Warn);
     }
     if stats.flag("recordingProtected") {
         return words("Protected", Tone::Good);
@@ -1587,6 +1764,9 @@ pub struct MetricGroupView {
     /// P082: the Alerts group's rows (the alert's title, then when it
     /// opened and cleared), oldest first.
     pub history: Vec<(String, String)>,
+    /// U7: the raw words behind a plain sentence in this group, for the
+    /// group's "Copy details" button (a problem report). Never shown.
+    pub copy_details: Option<String>,
 }
 
 impl MetricGroupView {
@@ -1607,6 +1787,7 @@ impl MetricGroupView {
             note: String::new(),
             action: None,
             history: Vec::new(),
+            copy_details: None,
         }
     }
 }
@@ -2035,6 +2216,7 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     let mut overview = MetricGroupView::new("overview", "Overview");
     overview.attention = needs(&["recording", "slowdown", "encoder"]);
     overview.metrics = overview_metrics(stats, stream);
+    overview.copy_details = recording_risk_details(stats);
     groups.push(overview);
 
     let mut start_stop = MetricGroupView::new("start-and-stop", "Start and stop");
@@ -2135,17 +2317,22 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
     }
 }
 
+/// The backend's raw reasons for the recording's risk, one per line, for the
+/// Overview's copy button; none while the recording is not at risk.
+pub fn recording_risk_details(stats: Fields) -> Option<String> {
+    if !stats.flag("recordingAtRisk") {
+        return None;
+    }
+    let reasons = stats.strings("recordingRiskReasons");
+    (!reasons.is_empty()).then(|| reasons.join("\n"))
+}
+
 fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
     let mut metrics = Vec::new();
     if stats.flag("recordingAtRisk") {
-        let reasons = stats.strings("recordingRiskReasons").join("; ");
         metrics.push(metric(
             "Why the recording is at risk",
-            if reasons.is_empty() {
-                NO_VALUE.to_string()
-            } else {
-                reasons
-            },
+            recording_risk_summary(stats),
         ));
     }
     let queue = |role: &str| {
@@ -2169,13 +2356,6 @@ fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
         metric(
             "Target frame rate",
             truthy(stats.num("targetFps")).map_or_else(|| NO_VALUE.to_string(), format_frame_rate),
-        ),
-        metric(
-            "Scene version",
-            stats.num("activeSceneRevision").map_or_else(
-                || NO_VALUE.to_string(),
-                |revision| (revision as i64).to_string(),
-            ),
         ),
         metric(
             "Capture FPS",

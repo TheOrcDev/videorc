@@ -9,6 +9,7 @@ use videorc_app_core::StudioSnapshot;
 use videorc_app_core::desktop::global_shortcuts::{
     DEFAULT_SCREEN_HIDE_SHORTCUT, GlobalShortcutsConfig, scene_shortcut_bindings,
 };
+use videorc_app_core::editor::inspector::copy as inspector_copy;
 use videorc_app_core::editor::inspector::{
     HideScreenView, LayoutInput, LayoutSectionView, hide_screen_view, layout_section_view,
 };
@@ -164,8 +165,26 @@ pub struct ScenesList {
     pub error: Option<&'static str>,
     pub rows: Vec<SceneRow>,
     /// One line under the rows when scenes need the camera while it is off
-    /// or gone (`SceneGalleryReason`).
+    /// or gone (`SceneGalleryReason`), unless the Layout segment right under
+    /// it already says so ([`gallery_camera_reason`]).
     pub camera_reason: Option<String>,
+}
+
+/// The Scenes list's camera line, or nothing when the Layout segment under
+/// it shows its own "Choose a camera in Sources" with Open Sources: one
+/// notice and one door, at the Layout segment it explains (the UI audit's
+/// U13). A camera that is gone (chosen but not there) or a Layout hint about
+/// something else keeps the list's line.
+fn gallery_camera_reason(
+    reason: Option<String>,
+    layout_hint: Option<(&'static str, bool)>,
+) -> Option<String> {
+    let layout_says_it = matches!(
+        layout_hint,
+        Some((hint, true)) if hint == inspector_copy::NO_CAMERA_HINT
+            || hint == inspector_copy::NO_CAMERA_HINT_VERTICAL
+    );
+    reason.filter(|_| !layout_says_it)
 }
 
 /// The whole page.
@@ -309,14 +328,6 @@ impl SceneModel {
             })
             .collect();
 
-        let list = ScenesList {
-            read_only: view.read_only,
-            keys_line: scene_slot_keys_line(Some(&shortcuts_value), platform),
-            error: view.error,
-            rows,
-            camera_reason: gaps.reason.clone(),
-        };
-
         let layout = layout_section_view(&LayoutInput {
             layout: &capture["layout"],
             sources: &capture["sources"],
@@ -334,6 +345,13 @@ impl SceneModel {
                 .on_stream()
                 .is_some_and(|scene| matches!(scene.shows, SceneShows::None)),
         });
+        let list = ScenesList {
+            read_only: view.read_only,
+            keys_line: scene_slot_keys_line(Some(&shortcuts_value), platform),
+            error: view.error,
+            rows,
+            camera_reason: gallery_camera_reason(gaps.reason.clone(), layout.hint),
+        };
 
         let hide_accelerator = shortcuts
             .screen_hide_toggle
@@ -358,7 +376,36 @@ impl SceneModel {
 
 #[cfg(test)]
 mod tests {
-    use super::copy;
+    use super::{copy, gallery_camera_reason, inspector_copy};
+
+    /// U13: "Camera is off" once, at the Layout segment, when its hint says
+    /// it with a door; the list's line stays for anything else.
+    #[test]
+    fn the_camera_line_shows_once_at_the_layout() {
+        let reason =
+            || Some("Camera is off. Choose one in Sources to use Camera only.".to_string());
+        for hint in [
+            inspector_copy::NO_CAMERA_HINT,
+            inspector_copy::NO_CAMERA_HINT_VERTICAL,
+        ] {
+            assert_eq!(gallery_camera_reason(reason(), Some((hint, true))), None);
+        }
+        // No Layout hint (a camera chosen but gone), the screen's hint, or
+        // the live hint with no door: the list keeps its line.
+        assert_eq!(gallery_camera_reason(reason(), None), reason());
+        assert_eq!(
+            gallery_camera_reason(reason(), Some((inspector_copy::NO_SCREEN_HINT, true))),
+            reason()
+        );
+        assert_eq!(
+            gallery_camera_reason(reason(), Some((inspector_copy::LIVE_SWITCH_HINT, false))),
+            reason()
+        );
+        assert_eq!(
+            gallery_camera_reason(None, Some((inspector_copy::NO_CAMERA_HINT, true))),
+            None
+        );
+    }
 
     #[test]
     fn delete_line_names_the_next_scene_or_keeps_the_stream() {

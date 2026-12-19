@@ -44,15 +44,17 @@ export { matchesFilter }
 
 export const APP_NAME = 'Videorc'
 /**
- * What the installer and Settings -> Apps call the product. Windows is an
- * Alpha until its GPUI release lane exists (coordinator decision 2026-12-17,
- * Win11 VM grind B6), so this matches Settings > About's track badge
- * (`release_track_label`); W199 had named it "Beta". Display text only: the
+ * What the installer and Settings -> Apps call the product: plain Videorc, as
+ * on macOS and Linux. #3167 named it "Videorc Alpha" while Windows was an
+ * Alpha; the GPUI Windows app ships as a Beta from 0.39.7, and Settings >
+ * About's track badge (`release_track_label`) carries the track. Display
+ * text only (the wizard title, branding, the installer's ProductName and
+ * FileDescription, the Uninstall DisplayName): the
  * install folder, the Start menu shortcut, the executable, the
  * AppUserModelID and the Uninstall GUID keep `APP_NAME`'s identity, so a
  * later update replaces this install.
  */
-export const PRODUCT_NAME = `${APP_NAME} Alpha`
+export const PRODUCT_NAME = APP_NAME
 export const APP_ID = 'dev.theorcdev.videorc'
 export const PUBLISHER = 'TheOrcDev'
 export const URL_SCHEME = 'videorc'
@@ -77,7 +79,7 @@ export const WER_HELPER_MODULES_KEY =
  * (`videorc_app_core::desktop::windows_toast_identity`, same names).
  */
 export const AUMID_REG_KEY = `Software\\Classes\\AppUserModelId\\${APP_ID}`
-/** What toasts call the app: GPUI's `set_app_identity` name, never `PRODUCT_NAME`. */
+/** What toasts call the app: GPUI's `set_app_identity` name. */
 export const TOAST_DISPLAY_NAME = APP_NAME
 /** The toast icon, relative to the install (a 256 px PNG `bundleCopies` ships). */
 export const TOAST_ICON = 'resources\\videorc-logo.png'

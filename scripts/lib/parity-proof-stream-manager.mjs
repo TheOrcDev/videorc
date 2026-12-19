@@ -433,7 +433,7 @@ export const ROWS = [
     title: 'Viewers stat cell',
     kind: 'text',
     states: ['sm-live-wide'],
-    label: '^Viewers: 225$'
+    label: '^Viewers: 225 viewers$'
   },
   {
     row: 'P947',
@@ -454,14 +454,16 @@ export const ROWS = [
     title: 'Tips stat cell',
     kind: 'text',
     states: ['sm-live-wide'],
-    label: '^Tips: \\$15\\.50$'
+    label: '^Tips: \\$15\\.50 tips$'
   },
   {
     row: 'P947',
     title: 'Chat pace stat cell',
     kind: 'text',
     states: ['sm-live-wide'],
-    label: '^Chat pace: 88$'
+    // Audit U2: messages in the last minute, not the session's 88. The seeded
+    // chat is dated 2026-11-30, so a run's last minute holds none.
+    label: '^Chat pace: 0 msg/min$'
   },
   {
     row: 'P948',

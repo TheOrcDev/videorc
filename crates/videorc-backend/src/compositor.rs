@@ -32660,8 +32660,7 @@ mod live_background_metal_tests {
         )
     }
 
-    /// A 32 x 18 solid red screen image standing in for the capture: it
-    /// fills the stage (contain, at the stage's own aspect) and never moves.
+    /// A 32 x 18 solid red takeover image: it covers the whole frame.
     fn screen_image() -> CompositorImageSource {
         CompositorImageSource {
             image_path: "screen.png".to_string(),
@@ -32691,9 +32690,14 @@ mod live_background_metal_tests {
 
     /// A record-and-stream run under test: the recording leg at `primary`
     /// and the stream leg at `stream`, each on its own Metal compositor and
-    /// publishing raw YUV, the scene's screen a cached image inside the
-    /// background's stage, and the one live background renderer slot the
-    /// loop hands every tick.
+    /// publishing raw YUV, the scene's screen source a solid red capture
+    /// frame inside the background's stage, and the one live background
+    /// renderer slot the loop hands every tick.
+    ///
+    /// The screen is the scene's own source, never a takeover: since #3187
+    /// a takeover covers the whole frame and hides the scene, background
+    /// included, so no live background is drawn (or built) under one.
+    /// [`RecordAndStream::start_under_takeover`] puts one up on purpose.
     struct RecordAndStream {
         state: AppState,
         recording_gpu: GpuCompositor,
@@ -32718,6 +32722,26 @@ mod live_background_metal_tests {
             live: Option<LiveBackgroundSpec>,
             simulcast: Option<CompositorSceneSnapshot>,
         ) -> Option<Self> {
+            Self::start_with(primary, stream, live, simulcast, false).await
+        }
+
+        /// [`RecordAndStream::start`] with a takeover screen up (a solid
+        /// red cached image over the whole frame).
+        async fn start_under_takeover(
+            primary: (u32, u32),
+            stream: (u32, u32),
+            live: Option<LiveBackgroundSpec>,
+        ) -> Option<Self> {
+            Self::start_with(primary, stream, live, None, true).await
+        }
+
+        async fn start_with(
+            primary: (u32, u32),
+            stream: (u32, u32),
+            live: Option<LiveBackgroundSpec>,
+            simulcast: Option<CompositorSceneSnapshot>,
+            takeover: bool,
+        ) -> Option<Self> {
             let recording_gpu = new_gpu_compositor(false)?;
             let stream_gpu = new_gpu_compositor(false)?;
             let state = test_state();
@@ -32727,10 +32751,12 @@ mod live_background_metal_tests {
                 let mut compositor = state.compositor.lock().await;
                 compositor.stream_frame_store = Some(stream_store.clone());
                 let mut snapshot = scene_snapshot(live);
-                snapshot.active_screen = Some(stream_screen("screen-1"));
-                compositor
-                    .image_sources
-                    .insert("screen-1".to_string(), screen_image());
+                if takeover {
+                    snapshot.active_screen = Some(stream_screen("screen-1"));
+                    compositor
+                        .image_sources
+                        .insert("screen-1".to_string(), screen_image());
+                }
                 for background in [&snapshot, simulcast.as_ref().unwrap_or(&snapshot)]
                     .into_iter()
                     .filter_map(|snapshot| snapshot.scene.as_ref())
@@ -32745,13 +32771,19 @@ mod live_background_metal_tests {
             }
             let recording_store = compositor_frame_store(&state).await;
             let render_cache = CompositorRenderCache::refresh_initial(&state).await;
+            // The scene's screen source draws the capture frame on air: with
+            // no preview capture bound, the frame the live sources hold.
+            let live_sources = CompositorLiveSources {
+                last_screen_frame: Some(screen_frame()),
+                ..CompositorLiveSources::default()
+            };
             Some(Self {
                 state,
                 recording_gpu,
                 stream_gpu,
                 recording_store,
                 stream_store,
-                live_sources: CompositorLiveSources::default(),
+                live_sources,
                 render_cache,
                 slot: None,
                 primary,
@@ -33208,7 +33240,7 @@ mod live_background_metal_tests {
         assert_eq!(first, second);
         assert_eq!(second, third);
         let uploads = first_result.timings.immutable_texture_uploads;
-        assert!(uploads > 0, "the poster and the screen upload once");
+        assert!(uploads > 0, "the poster uploads once");
         assert_eq!(first_result.timings.immutable_texture_reuses, 0);
         for result in [second_result, third_result] {
             assert_eq!(result.timings.immutable_texture_uploads, 0);
@@ -33219,16 +33251,16 @@ mod live_background_metal_tests {
             return;
         };
         let snapshot = run.render_cache.snapshot.clone().expect("the scene");
-        let (screen, poster) = (screen_image(), poster());
+        let (screen, poster) = (screen_frame(), poster());
         let inputs = CompositorRenderInputs {
             sequence: 3,
             width: half.0,
             height: half.1,
             snapshot: Some(&snapshot),
-            active_image_source: Some(&screen),
+            active_image_source: None,
             background_image_source: Some(&poster),
             camera_frame: None,
-            screen_frame: None,
+            screen_frame: Some(&screen),
             caption_overlay: None,
             highlight_overlay: None,
             chat_overlay: None,
@@ -33295,14 +33327,16 @@ mod live_background_metal_tests {
     /// guard was fed through the takeover and put the background on its
     /// poster for good. Here every reading is 60 % of a frame for three guard
     /// windows under the takeover and for 1.9 s after it comes off; the same
-    /// background still moves on the recording and the stream.
+    /// background still moves on the recording and the stream. Since #3187 a
+    /// takeover hides the background, so under it the renderer is never even
+    /// asked and the guard has nothing to read.
     #[tokio::test]
     async fn the_background_moves_again_after_a_takeover_comes_off() {
         let spec = spec(LiveBackgroundId::Silk, "satin", LiveBackgroundMotion::Calm);
         let half = (WIDTH / 2, HEIGHT / 2);
         // The run starts with its takeover screen up.
         let Some(mut run) =
-            RecordAndStream::start((WIDTH, HEIGHT), half, Some(spec.clone()), None).await
+            RecordAndStream::start_under_takeover((WIDTH, HEIGHT), half, Some(spec.clone())).await
         else {
             eprintln!("skipping: Metal compositor unavailable");
             return;
@@ -33313,8 +33347,8 @@ mod live_background_metal_tests {
         run.run_timed(&mut sequence, start, 61, 10.0).await;
         assert_eq!(
             run.guard_level(),
-            Some(crate::live_background::GuardLevel::Full),
-            "readings under a takeover never step the guard"
+            None,
+            "under a takeover the background is not drawn, so no reading steps a guard"
         );
         run.take_off_the_takeover().await;
         // Ticks at 6.1 to 7.9 s: the scene's sources come back.
@@ -33363,7 +33397,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // 0 to 8.0 s: four windows over budget, two per step.
@@ -33415,7 +33448,6 @@ mod live_background_metal_tests {
             eprintln!("skipping: Metal compositor unavailable");
             return;
         };
-        run.take_off_the_takeover().await;
         let start = Instant::now();
         let mut sequence = 0;
         // Ticks at 0 to 8.0 s, every one late.

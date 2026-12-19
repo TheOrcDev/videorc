@@ -776,6 +776,29 @@ pub fn follows_this_stream(items: &[ActivityItem], started_at: Option<&str>) -> 
     follows
 }
 
+/// How far back the stats bar's chat pace looks.
+pub const CHAT_PACE_WINDOW_MS: i64 = 60_000;
+
+/// `chatActivity`'s pace: the viewers' messages (chat and paid, never
+/// notices, follows, moderation or removed rows) received in the last
+/// minute up to `now_ms`, the stats bar's "22 msg/min" (audit U2). A
+/// message whose time doesn't read never counts.
+pub fn chat_per_minute<M: std::ops::Deref<Target = LiveChatMessage>>(
+    messages: &[M],
+    now_ms: i64,
+) -> u64 {
+    let since = now_ms - CHAT_PACE_WINDOW_MS;
+    messages
+        .iter()
+        .filter(|message| {
+            matches!(message.event_type.as_str(), "message" | "paid") && !message.is_deleted
+        })
+        .filter_map(|message| chrono::DateTime::parse_from_rfc3339(&message.received_at).ok())
+        .map(|at| at.timestamp_millis())
+        .filter(|at| *at > since && *at <= now_ms)
+        .count() as u64
+}
+
 /// `withLiveFollows`: the polled follower totals with the named follows
 /// that arrived after each platform's read, so the total moves with the
 /// follow row instead of on the next poll. The next read already includes
@@ -933,6 +956,42 @@ mod tests {
             details: Some(details),
             ..LiveChatMessage::default()
         })
+    }
+
+    /// Audit U2: the pace is the last minute's viewer messages, not the
+    /// session's total.
+    #[test]
+    fn chat_pace_counts_the_last_minute_of_viewer_messages() {
+        let at = |event_type: &str, received_at: &str, deleted: bool| {
+            Arc::new(LiveChatMessage {
+                event_type: event_type.into(),
+                received_at: received_at.into(),
+                is_deleted: deleted,
+                ..LiveChatMessage::default()
+            })
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-10T10:01:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let messages = [
+            // A minute and more ago: outside the window.
+            at("message", "2026-11-10T09:59:30Z", false),
+            at("message", "2026-11-10T10:00:00Z", false),
+            // Inside it.
+            at("message", "2026-11-10T10:00:00.001Z", false),
+            at("paid", "2026-11-10T10:00:30Z", false),
+            at("message", "2026-11-10T10:01:00Z", false),
+            // Never counted: removed, not chat, unreadable, from the future.
+            at("message", "2026-11-10T10:00:40Z", true),
+            at("follow", "2026-11-10T10:00:40Z", false),
+            at("system", "2026-11-10T10:00:40Z", false),
+            at("message", "", false),
+            at("message", "2026-11-10T10:01:01Z", false),
+        ];
+        assert_eq!(chat_per_minute(&messages, now), 3);
+        // A minute later the window has moved past all of them.
+        assert_eq!(chat_per_minute(&messages, now + CHAT_PACE_WINDOW_MS), 1);
+        assert_eq!(chat_per_minute::<Arc<LiveChatMessage>>(&[], now), 0);
     }
 
     #[test]

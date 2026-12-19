@@ -102,7 +102,11 @@ export const scenarios = [
     id: 'p821-reconnect',
     rows: [
       { row: 'P821', title: '"Reconnect YouTube…"', verb: 'force-state' },
-      { row: 'P838', title: 'Disabled reason "Fix the items above, then go live."', verb: 'hover' }
+      {
+        row: 'P838',
+        title: 'Disabled reason "No destination is ready. Fix one above, then go live."',
+        verb: 'hover'
+      }
     ],
     setup: [configure([youtubeOauth]), seed({ preflight: signInAgain })],
     act: async (h, { ui, sleep }) => {
@@ -115,7 +119,7 @@ export const scenarios = [
           check('P821', reconnect, `YouTube signed out of its account: ${said(reconnect)}`),
           check(
             'P838',
-            tip.shown && tip.text === 'Fix the items above, then go live.',
+            tip.shown && tip.text === 'No destination is ready. Fix one above, then go live.',
             tip.shown ? `hover on Go live: tooltip "${tip.text}"` : 'no tooltip on Go live'
           )
         ]

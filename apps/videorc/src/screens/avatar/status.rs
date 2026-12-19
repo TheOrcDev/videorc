@@ -9,7 +9,7 @@ use serde_json::Value;
 use videorc_app_core::buddy::copy as words;
 use videorc_app_core::nav::PageId;
 use videorc_kit::alert::{Alert, AlertVariant};
-use videorc_kit::button::{Button, ButtonVariant};
+use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::status_dot::{StatusDot, StatusTone};
@@ -169,7 +169,21 @@ pub fn render_status(
         column = column.child(
             Alert::new("avatar-on-stream-note")
                 .variant(AlertVariant::Quiet)
-                .title(words::on_stream_note(&name)),
+                .title(words::on_stream_note(&name))
+                // U11: the sentence names a switch in another window, so
+                // the way there is a button, never only words.
+                .action(
+                    Button::new("avatar-open-stream-manager")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .label(words::OPEN_STREAM_MANAGER)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::app::menus::ShowStreamManager),
+                                cx,
+                            );
+                        }),
+                ),
         );
     }
     column.into_any_element()

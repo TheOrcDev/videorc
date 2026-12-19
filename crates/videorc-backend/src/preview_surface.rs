@@ -2768,7 +2768,20 @@ mod tests {
             message.starts_with("App-drawn CPU screen preview"),
             "{message}"
         );
-        assert_eq!(state.preview_surface.lock().await.status, reused);
+        // The stored status took the same identity as the reply. The preview
+        // compositor the first create started keeps running on its own
+        // thread and counts each frame it publishes into the live status
+        // (`try_update_preview_surface_frames`: `frames_rendered` and
+        // `updated_at`, nothing else), so the reply is a snapshot that a first
+        // frame may already have moved on from. Compare everything else.
+        let mut stored = state.preview_surface.lock().await.status.clone();
+        assert!(
+            stored.frames_rendered >= reused.frames_rendered,
+            "the frame count never rewinds"
+        );
+        stored.frames_rendered = reused.frames_rendered;
+        stored.updated_at = reused.updated_at.clone();
+        assert_eq!(stored, reused);
 
         // A presenter's fallback copy keeps its reason; only the name moves.
         {

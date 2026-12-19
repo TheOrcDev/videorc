@@ -847,7 +847,15 @@ impl CommandPalette {
                     "facetime",
                     "other apps",
                 ])
-                .context("Output"),
+                // U17: a row that can't run says why where it says where.
+                .context(
+                    videorc_app_core::studio::virtual_camera::palette_disabled_reason(
+                        &camera,
+                        connected,
+                        crate::app::hotkeys::node_platform(),
+                    )
+                    .unwrap_or("Output"),
+                ),
             );
         }
         rows.push(

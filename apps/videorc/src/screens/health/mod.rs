@@ -105,6 +105,8 @@ pub struct HealthScreen {
     permission_pending: Option<videorc_app_core::desktop::permissions::SystemPermissionPane>,
     export_pending: bool,
     exported: Option<PathBuf>,
+    /// U7: "Copied" on Copy details, for 2 s after a press.
+    pub(super) risk_copied: bool,
     removing: bool,
     confirm: DialogHandle,
     /// Plan 257 / P1489: Linux desktop diagnostics + keyring probe.
@@ -284,6 +286,7 @@ impl HealthScreen {
             permission_pending: None,
             export_pending: false,
             exported: None,
+            risk_copied: false,
             removing: false,
             confirm: DialogHandle::new(false),
             linux_keyring: None,

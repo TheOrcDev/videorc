@@ -29,7 +29,9 @@
 mod on_stream;
 mod pictures;
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -310,6 +312,10 @@ pub struct ScenesSection {
     wake: Option<u64>,
     /// The cards' row width at the last paint.
     width: f32,
+    /// Audit U19: the window bottom of the first card row at the last
+    /// paint, or none with no cards. The Studio keeps it in view under the
+    /// Preview.
+    fold_mark: Rc<Cell<Option<f32>>>,
     /// The scene dialogs the section opens (Add scene…, the ⋯ menu's,
     /// Change screen…, Resolve scene sources).
     dialogs: Entity<SceneDialogs>,
@@ -378,11 +384,18 @@ impl ScenesSection {
             drag: None,
             wake: None,
             width: 0.,
+            fold_mark: Rc::new(Cell::new(None)),
             dialogs,
         };
         section.watch_privacy(cx);
         section.refresh(cx);
         section
+    }
+
+    /// Audit U19: where the first card row ends in the window, written as
+    /// the cards paint (none while there are no cards).
+    pub fn fold_mark(&self) -> Rc<Cell<Option<f32>>> {
+        self.fold_mark.clone()
     }
 
     /// Wire the talk-show host so the room-open Scenes line can toggle
@@ -1677,7 +1690,30 @@ impl ScenesSection {
         let count = gallery.cards.len();
         let mut cards: Vec<AnyElement> = Vec::with_capacity(count);
         for (index, card) in gallery.cards.iter().enumerate() {
-            cards.push(self.card(index, card, count, gallery.read_only, card_w, t, window, cx));
+            let card = self.card(index, card, count, gallery.read_only, card_w, t, window, cx);
+            // Audit U19: the first card's bottom is the first row's (every
+            // card in a row is as tall), for the Studio's fold.
+            let card = if index == 0 {
+                let mark = self.fold_mark.clone();
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(card)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| mark.set(Some(f32::from(bounds.bottom()))),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .into_any_element()
+            } else {
+                card
+            };
+            cards.push(card);
         }
         let weak = entity.downgrade();
         let measure = canvas(
@@ -1754,6 +1790,8 @@ impl Render for ScenesSection {
         if self.drag.is_some() && !cx.has_active_drag() {
             self.drag = None;
         }
+        // The first card's canvas sets it again as it paints.
+        self.fold_mark.set(None);
         match self.view.clone() {
             // P272: while the room is open the Show stage's layouts are
             // what goes on air. C3: Use scenes opt-in beside that line.

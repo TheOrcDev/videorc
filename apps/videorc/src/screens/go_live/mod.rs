@@ -17,7 +17,7 @@ use videorc_app_core::livestream::go_live_copy as copy;
 use videorc_app_core::livestream::go_live_output::{self, OutputAlert};
 use videorc_app_core::livestream::go_live_privacy::{self, ConfirmCopy};
 use videorc_app_core::livestream::golive::{
-    self, Advice, CaptionsStatus, DialogView, PrimaryPress, SignInFix,
+    self, Advice, CaptionsStatus, DialogView, PrimaryPress, RowAction, RowFix, SignInFix,
 };
 use videorc_app_core::livestream::lifecycle::streaming_without_targets;
 use videorc_app_core::livestream::start_notices::{self, StartNotice};
@@ -37,6 +37,7 @@ use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::icon::IconName;
 use videorc_kit::input::InputState;
+use videorc_kit::kebab_menu::{KebabMenu, KebabMenuItem};
 use videorc_kit::label::{Label, static_text, static_text_with_id};
 use videorc_kit::list_row::{GroupedList, ListRow};
 use videorc_kit::section_label::SectionLabel;
@@ -72,6 +73,13 @@ pub struct GoLiveDialog {
     has_scheduled: bool,
     has_instant: bool,
     title_issue: Option<String>,
+    /// The streamer left the title or pressed Go live this opening, so an
+    /// empty title says so (audit U3).
+    title_touched: bool,
+    /// Only the empty title holds the start: the primary stays pressable.
+    waits_on_title: bool,
+    /// Why the primary can't be pressed.
+    blocked_reason: &'static str,
     description_issue: Option<String>,
     entitlement: Option<String>,
     /// View Premium's page, only when the lock's reason sells Premium.
@@ -159,6 +167,9 @@ impl GoLiveDialog {
             has_scheduled: false,
             has_instant: false,
             title_issue: None,
+            title_touched: false,
+            waits_on_title: false,
+            blocked_reason: copy::GO_LIVE_BLOCKED_REASON,
             description_issue: None,
             entitlement: None,
             entitlement_upgrade: None,
@@ -285,14 +296,10 @@ impl GoLiveDialog {
         } else if let Some(partial) = &state.partial {
             copy::go_live_on_ready_label(&partial.ready_labels)
         } else {
-            golive::confirm_label(
-                state
-                    .preflight
-                    .as_ref()
-                    .map(|p| p.destinations.len())
-                    .unwrap_or(0),
-            )
+            // Only the ready destinations, as the "N of M ready" chip counts.
+            golive::ready_confirm_label(&gate.view)
         };
+        let blocked_reason = golive::blocked_reason(&gate.view);
         // What YouTube gets: its customised override, else the draft's
         // privacy (`effectiveInstantYouTubePrivacy`), while an instant
         // YouTube destination goes live.
@@ -368,6 +375,8 @@ impl GoLiveDialog {
             || self.has_scheduled != gate.has_scheduled
             || self.has_instant != gate.has_instant
             || self.title_issue != gate.title_issue
+            || self.waits_on_title != gate.waits_on_title
+            || self.blocked_reason != blocked_reason
             || self.description_issue != gate.description_issue
             || self.entitlement != gate.entitlement
             || self.entitlement_upgrade != entitlement_upgrade
@@ -390,6 +399,8 @@ impl GoLiveDialog {
         self.has_scheduled = gate.has_scheduled;
         self.has_instant = gate.has_instant;
         self.title_issue = gate.title_issue;
+        self.waits_on_title = gate.waits_on_title;
+        self.blocked_reason = blocked_reason;
         self.description_issue = gate.description_issue;
         self.entitlement = gate.entitlement;
         self.entitlement_upgrade = entitlement_upgrade;
@@ -404,6 +415,7 @@ impl GoLiveDialog {
         self.title_counter = title_counter;
         if !self.state.open {
             self.seeded = false;
+            self.title_touched = false;
         }
         if changed {
             cx.notify();
@@ -419,13 +431,19 @@ impl GoLiveDialog {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(dest_copy::UNTITLED));
         let description =
             cx.new(|cx| TextareaState::new(window, cx).placeholder(dest_copy::OPTIONAL));
-        cx.subscribe(&title, |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        cx.subscribe(&title, |this, state, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
                 let value = state.read(cx).value().to_string();
                 this.studio
                     .patch_metadata_draft(|draft| draft.title = value);
                 cx.notify();
             }
+            // Leaving the title shows its error (audit U3).
+            InputEvent::Blur if this.seeded && !this.title_touched => {
+                this.title_touched = true;
+                cx.notify();
+            }
+            _ => {}
         })
         .detach();
         cx.subscribe(&description, |this, state, event: &InputEvent, cx| {
@@ -459,9 +477,12 @@ impl GoLiveDialog {
             input.set_value(draft.description.clone(), window, cx)
         });
         // Electron's dialog opens with the title focused (`titleRef`, its
-        // initial focus), so an empty title shows its error ring at once.
+        // initial focus). An empty title says so only after a blur or a
+        // press (audit U3).
         let focus = title.read(cx).focus_handle(cx);
         cx.on_next_frame(window, move |_, window, cx| focus.focus(window, cx));
+        // A blur from the last closing never carries into this opening.
+        self.title_touched = false;
         self.seeded = true;
     }
 
@@ -659,8 +680,16 @@ impl GoLiveDialog {
             self.state.partial.is_some(),
             self.privacy_step.is_some(),
             self.privacy_dialog.is_open() || self.srt_dialog.is_open(),
+            self.waits_on_title && !self.state.pending,
         ) {
             PrimaryPress::Nothing => {}
+            PrimaryPress::ShowTitleIssue => {
+                self.title_touched = true;
+                if let Some((title, _)) = &self.inputs {
+                    title.read(cx).focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+            }
             PrimaryPress::AskPrivacy => {
                 self.privacy_dialog.open(window, cx);
                 cx.notify();
@@ -763,50 +792,49 @@ impl GoLiveDialog {
         self.studio.note_go_live_reconnect(target_id);
     }
 
+    /// One row per destination (audit U22): icon, name, the account it
+    /// signs in with, one state word, its one fix and the rest in ⋯; what
+    /// the platform said (and a scheduled event or a non-public privacy)
+    /// on a quiet line under it. Problems lead.
     fn destination_rows(
         &self,
         t: &videorc_kit::tokens::Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pending = self.state.pending;
+        let entity = cx.entity();
+        let mut rows: Vec<_> = self
+            .view
+            .destinations
+            .iter()
+            .map(|row| {
+                let reconnected = self
+                    .state
+                    .reconnected
+                    .iter()
+                    .any(|r| r == &row.destination.target_id);
+                (row, golive::row_state(row, reconnected))
+            })
+            .collect();
+        rows.sort_by_key(|(_, state)| state.rank);
+
+        let meta_line = |id: String, line: String| {
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text_with_id(SharedString::from(id), line))
+        };
+
         let mut list = GroupedList::new();
-        for row in &self.view.destinations {
+        for (row, state) in rows {
             let dest = &row.destination;
             let id = dest.target_id.clone();
-            let ready = row.ready;
-            let context = if dest.auth_mode == "oauth" {
-                dest.account_label
-                    .clone()
-                    .unwrap_or_else(|| dest_copy::AUTH_SIGN_IN.to_string())
-            } else {
-                dest_copy::ROW_STREAM_KEY.to_string()
-            };
-            let badge = if ready {
-                StatusBadge::new(READY).tone(StatusTone::Good)
-            } else {
-                StatusBadge::new(copy::NEEDS_ATTENTION_BADGE).tone(StatusTone::Warn)
-            };
-            let mut block = div().child(
-                ListRow::new(
-                    format!("go-live-dest-{}", dest.target_id),
-                    destination_label(&dest.label),
-                )
-                .icon(crate::screens::platform_glyph(&dest.platform))
-                .context(context)
-                // Electron: `h-auto min-h-10 py-1.5`.
-                .auto_height(true)
-                .min_height(40.)
-                .child(badge),
-            );
-            // `go-live-destination-body`: under the title (`pl-13`), 8 px
-            // apart, 12 px below.
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .pl(px(52.))
-                .pr(px(12.))
-                .pb(px(12.));
+            let label = destination_label(&dest.label);
+
+            let mut lines: Vec<gpui::Div> = Vec::new();
+            if let Some(detail) = state.detail.clone() {
+                lines.push(meta_line(format!("go-live-problem-{id}"), detail));
+            }
             if let Some(scheduled) = &dest.scheduled {
                 let title = scheduled
                     .get("title")
@@ -817,156 +845,122 @@ impl GoLiveDialog {
                 } else {
                     copy::scheduled_title(title)
                 };
-                body = body.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(static_text_with_id(
-                            SharedString::from(format!("go-live-scheduled-{id}")),
-                            line,
-                        )),
-                );
+                lines.push(meta_line(format!("go-live-scheduled-{id}"), line));
             }
             // A scheduled row already names its event's privacy above.
             if let Some((_, line)) = self.privacy_lines.iter().find(|(target, _)| target == &id) {
-                body = body.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(static_text_with_id(
-                            SharedString::from(format!("go-live-privacy-{id}")),
-                            line.clone(),
-                        )),
-                );
+                lines.push(meta_line(format!("go-live-privacy-{id}"), line.clone()));
             }
-            if let Some(problem) = row.problem.as_ref().filter(|_| !ready) {
-                body = body.child(div().type_scale(text::META).child(static_text_with_id(
-                    SharedString::from(format!("go-live-problem-{id}")),
-                    problem.clone(),
-                )));
-            }
-            let (read_label, read_tone) = golive::read_label(&dest.chat_read);
-            let (write_label, write_tone) = golive::write_label(&dest.chat_write);
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    // `StatusBadge label="Read"`: the tone's dot, the muted
-                    // label, the value.
-                    .child(
-                        StatusBadge::new(read_label)
-                            .id(SharedString::from(format!("go-live-read-{id}")))
-                            .label("Read")
-                            .tone(chat_tone(read_tone)),
-                    )
-                    .child(
-                        StatusBadge::new(write_label)
-                            .id(SharedString::from(format!("go-live-send-{id}")))
-                            .label("Send")
-                            .tone(chat_tone(write_tone)),
-                    ),
-            );
-            if !dest.chat_message.is_empty() {
-                body = body.child(
-                    div()
-                        .type_scale(text::META)
-                        .text_color(hsla(t.muted_foreground))
-                        .child(static_text_with_id(
-                            SharedString::from(format!("go-live-chat-{id}")),
-                            dest.chat_message.clone(),
-                        )),
-                );
-            }
-            if dest.chat_read == "needs-videorc-sign-in" {
-                body = body.child(
-                    Button::new(format!("go-live-sign-in-{id}"))
-                        .label("Sign in to Videorc")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(pending)
-                        .on_click(|_, _, cx| crate::app::accounts::sign_in(cx)),
-                );
-            }
-            if !ready {
-                let entity = cx.entity();
-                let mut actions = div().flex().flex_wrap().gap(px(8.));
-                let reconnected = self.state.reconnected.iter().any(|r| r == &id);
-                match golive::sign_in_fix(dest, reconnected) {
-                    Some(SignInFix::CheckAgain) => {
-                        actions = actions.child(
-                            Button::new(format!("go-live-recheck-{id}"))
-                                .label(dest_copy::CHECK_AGAIN)
-                                .variant(ButtonVariant::Outline)
-                                .disabled(pending)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, _, cx| entity.update(cx, |this, _| this.recheck())
-                                }),
-                        );
-                    }
-                    Some(SignInFix::Connect(label)) => {
-                        actions = actions.child(
-                            Button::new(format!("go-live-reconnect-{id}"))
-                                .label(label)
-                                .variant(ButtonVariant::Outline)
-                                .disabled(pending)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    let id = id.clone();
-                                    let platform = dest.platform.clone();
-                                    move |_, _, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.reconnect(&id, &platform, cx)
-                                        })
-                                    }
-                                }),
-                        );
-                    }
-                    None => {}
+
+            let fix = state.fix.as_ref().map(|fix| match fix {
+                RowFix::SignIn(SignInFix::CheckAgain) => {
+                    Button::new(format!("go-live-recheck-{id}"))
+                        .label(dest_copy::CHECK_AGAIN)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, _, cx| entity.update(cx, |this, _| this.recheck())
+                        })
                 }
-                if dest.auth_mode == "oauth" {
-                    actions = actions.child(
-                        Button::new(format!("go-live-manual-{id}"))
-                            .label(dest_copy::USE_STREAM_KEY)
-                            .variant(ButtonVariant::Outline)
-                            .disabled(pending)
-                            .on_click({
-                                let entity = entity.clone();
-                                let id = id.clone();
-                                move |_, _, cx| {
-                                    entity.update(cx, |this, _| {
-                                        this.resolve(id.clone(), "manual-rtmp")
-                                    })
-                                }
-                            }),
-                    );
-                }
-                actions = actions.child(
-                    Button::new(format!("go-live-exclude-{id}"))
-                        .label(golive::without_label(&dest.label))
-                        .variant(ButtonVariant::Outline)
-                        .disabled(pending)
+                RowFix::SignIn(SignInFix::Connect(label)) => {
+                    Button::new(format!("go-live-reconnect-{id}"))
+                        .label(label.clone())
                         .on_click({
                             let entity = entity.clone();
                             let id = id.clone();
+                            let platform = dest.platform.clone();
                             move |_, _, cx| {
-                                entity.update(cx, |this, _| this.resolve(id.clone(), "exclude"))
+                                entity.update(cx, |this, cx| this.reconnect(&id, &platform, cx))
                             }
-                        }),
+                        })
+                }
+                RowFix::VideorcSignIn => Button::new(format!("go-live-sign-in-{id}"))
+                    .label(copy::SIGN_IN_TO_VIDEORC)
+                    .on_click(|_, _, cx| crate::app::accounts::sign_in(cx)),
+                RowFix::LeaveOut => Button::new(format!("go-live-exclude-{id}"))
+                    .label(golive::without_label(&dest.label))
+                    .on_click({
+                        let entity = entity.clone();
+                        let id = id.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, _| this.resolve(id.clone(), "exclude"))
+                        }
+                    }),
+            });
+
+            let more: Vec<KebabMenuItem> = state
+                .more
+                .iter()
+                .map(|action| {
+                    let entity = entity.clone();
+                    let target = id.clone();
+                    match action {
+                        RowAction::UseStreamKey => KebabMenuItem::new(
+                            format!("go-live-manual-{id}"),
+                            dest_copy::USE_STREAM_KEY,
+                            move |_, cx| {
+                                entity.update(cx, |this, _| {
+                                    this.resolve(target.clone(), "manual-rtmp")
+                                })
+                            },
+                        ),
+                        RowAction::LeaveOut => KebabMenuItem::new(
+                            format!("go-live-exclude-{id}"),
+                            golive::without_label(&dest.label),
+                            move |_, cx| {
+                                entity.update(cx, |this, _| this.resolve(target.clone(), "exclude"))
+                            },
+                        ),
+                    }
+                })
+                .collect();
+
+            let mut list_row = ListRow::new(format!("go-live-dest-{id}"), label.clone())
+                .icon(crate::screens::platform_glyph(&dest.platform))
+                .min_height(40.)
+                .child(
+                    StatusBadge::new(state.word)
+                        .id(SharedString::from(format!("go-live-state-{id}")))
+                        .tone(chat_tone(state.tone)),
                 );
-                body = body.child(actions);
+            if let Some(account) = dest
+                .account_label
+                .clone()
+                .filter(|account| dest.auth_mode == "oauth" && !account.is_empty())
+            {
+                list_row = list_row.context(account);
             }
-            block = block.child(body);
-            list = list.item(block);
+            if let Some(fix) = fix {
+                list_row = list_row.child(
+                    fix.variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .disabled(pending),
+                );
+            }
+            if !more.is_empty() {
+                list_row = list_row.child(
+                    KebabMenu::new(format!("go-live-more-{id}"), more)
+                        .label(copy::more_for(&label))
+                        .disabled(pending),
+                );
+            }
+            let item = div().child(list_row).when(!lines.is_empty(), |item| {
+                // Under the name (`pl-13`), 12 px below.
+                item.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .pl(px(52.))
+                        .pr(px(12.))
+                        .pb(px(10.))
+                        .children(lines),
+                )
+            });
+            list = list.item(item);
         }
         for target in &self.excluded {
             let id = target.id.clone();
-            let entity = cx.entity();
-            let context = if target.auth_mode == "oauth" {
-                dest_copy::AUTH_SIGN_IN
-            } else {
-                dest_copy::ROW_STREAM_KEY
-            };
+            let entity = entity.clone();
             list = list.item(
                 div()
                     .child(
@@ -975,41 +969,23 @@ impl GoLiveDialog {
                             destination_label(&target.label),
                         )
                         .icon(crate::screens::platform_glyph(&target.platform))
-                        .context(context)
-                        .auto_height(true)
                         .min_height(40.)
-                        .child(StatusBadge::new(copy::LEFT_OUT).tone(StatusTone::Neutral)),
+                        .child(StatusBadge::new(copy::LEFT_OUT).tone(StatusTone::Neutral))
+                        .child(
+                            Button::new(format!("go-live-include-{id}"))
+                                .label(copy::ADD_BACK)
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                                .disabled(pending)
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |this, _| this.resolve(id.clone(), "include"))
+                                }),
+                        ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .pl(px(52.))
-                            .pr(px(12.))
-                            .pb(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .type_scale(text::META)
-                                    .text_color(hsla(t.muted_foreground))
-                                    .child(static_text_with_id(
-                                        SharedString::from(format!("go-live-excluded-note-{id}")),
-                                        copy::GO_LIVE_EXCLUDED_NOTE,
-                                    )),
-                            )
-                            .child(
-                                Button::new(format!("go-live-include-{id}"))
-                                    .label(copy::ADD_BACK)
-                                    .variant(ButtonVariant::Outline)
-                                    .disabled(pending)
-                                    .on_click(move |_, _, cx| {
-                                        entity.update(cx, |this, _| {
-                                            this.resolve(id.clone(), "include")
-                                        })
-                                    }),
-                            ),
-                    ),
+                    .child(div().pl(px(52.)).pr(px(12.)).pb(px(10.)).child(meta_line(
+                        format!("go-live-excluded-note-{}", target.id),
+                        copy::GO_LIVE_EXCLUDED_NOTE.to_string(),
+                    ))),
             );
         }
         list
@@ -1104,7 +1080,10 @@ impl Render for GoLiveDialog {
                                     id: "go-live",
                                     title,
                                     title_counter: self.title_counter.clone(),
-                                    title_error: self.title_issue.clone(),
+                                    title_error: golive::shown_title_issue(
+                                        self.title_issue.as_deref(),
+                                        self.title_touched,
+                                    ),
                                     description,
                                     description_error: self.description_issue.clone(),
                                     privacy: self.instant_youtube,
@@ -1123,11 +1102,13 @@ impl Render for GoLiveDialog {
                     ),
             );
         } else {
-            if let Some(issue) = &self.title_issue {
+            if let Some(issue) =
+                golive::shown_title_issue(self.title_issue.as_deref(), self.title_touched)
+            {
                 body = body.child(
                     Alert::new("go-live-title")
                         .variant(AlertVariant::Destructive)
-                        .title(issue.clone()),
+                        .title(issue),
                 );
             }
             if let Some(issue) = &self.description_issue {
@@ -1419,6 +1400,9 @@ impl Render for GoLiveDialog {
         }
 
         let can_confirm = self.can_confirm();
+        // A press with only the empty title in the way shows its error.
+        let can_press =
+            can_confirm || (self.waits_on_title && !pending && self.state.partial.is_none());
         // The dialog's keys, as Electron's: ⌘↵ is the primary from anywhere
         // in it; a plain Enter does nothing (the kit dialog's Enter would
         // close it, and a close is Cancel here). The body holds the focus
@@ -1476,14 +1460,14 @@ impl Render for GoLiveDialog {
                             )
                         },
                     )
-                    .disabled(!can_confirm)
+                    .disabled(!can_press)
                     .when(
-                        !pending && self.gate_blocked && self.state.partial.is_none(),
+                        !pending && !can_press && self.state.partial.is_none(),
                         // The reason is the button's description too, so a
                         // screen reader hears why it can't be pressed.
                         |b| {
-                            b.tooltip(copy::GO_LIVE_BLOCKED_REASON)
-                                .accessibility_description(copy::GO_LIVE_BLOCKED_REASON)
+                            b.tooltip(self.blocked_reason)
+                                .accessibility_description(self.blocked_reason)
                         },
                     )
                     .on_click({

@@ -55,12 +55,12 @@ use super::panes::{PaneKey, Panes, composer_available, key_runs};
 use super::person_card::PersonCardHost;
 use super::rows::OnPerson;
 use videorc_app_core::stream_manager::activity::{
-    ActivityItem, activity_items, follows_this_stream, with_live_follows,
+    ActivityItem, activity_items, chat_per_minute, follows_this_stream, with_live_follows,
 };
 use videorc_app_core::stream_manager::cards::KeyFocus;
 
 use super::sidekick::SidekickPane;
-use super::stats::{StatsView, stats_bar};
+use super::stats::{PastSession, StatsView, stats_bar};
 use super::status::status_bar;
 use crate::app::hide::HideFromStream;
 use crate::app::menus::ToggleStreamManager;
@@ -509,8 +509,8 @@ pub struct StreamManager {
     person_card: gpui::Entity<PersonCardHost>,
     panes: Panes,
     facts: Facts,
-    /// History session title + started-at line while viewing a past session (P943).
-    history: Option<(String, String)>,
+    /// The past session on the history bar while viewing one (P943).
+    history: Option<PastSession>,
     stats: StatsView,
     stats_layout: StatsLayout,
     /// Activity tab unseen tracking owned by `window.rs` (leaves `activity.rs` untouched, P954).
@@ -657,7 +657,8 @@ impl StreamManager {
         let stats = {
             let (board, items) = board_and_activity(&dashboard.borrow(), &studio);
             let follows = follows_this_stream(&items, board.started_at.as_deref());
-            StatsView::from_dashboard(&board, &follows, now)
+            let pace = chat_per_minute(studio.live_chat_now().messages.as_slice(), now);
+            StatsView::from_dashboard(&board, &follows, pace, now)
         };
         let stats_layout = studio.read_ui_settings(families::stats_layout);
         cx.spawn(async move |this, cx| {
@@ -678,7 +679,8 @@ impl StreamManager {
                     // followers' "+N", so they always agree (item 7).
                     let (board, items) = board_and_activity(&board, &sm.studio);
                     let follows = follows_this_stream(&items, board.started_at.as_deref());
-                    let next = StatsView::from_dashboard(&board, &follows, now);
+                    let pace = chat_per_minute(sm.studio.live_chat_now().messages.as_slice(), now);
+                    let next = StatsView::from_dashboard(&board, &follows, pace, now);
                     let changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
@@ -887,12 +889,11 @@ impl StreamManager {
     pub fn open_history(
         &mut self,
         session_id: String,
-        title: String,
-        started: String,
+        past: PastSession,
         messages: Vec<videorc_app_core::chat::model::LiveChatMessage>,
         cx: &mut Context<Self>,
     ) {
-        self.history = Some((title, started));
+        self.history = Some(past);
         self.facts.in_history = true;
         self.facts.marker = false;
         self.panes.pick(Pane::Chat);
@@ -1061,16 +1062,18 @@ impl StreamManager {
     ) {
         self.facts.in_history = fixture.history;
         self.history = fixture.history.then(|| {
-            (
-                fixture.mode["title"]
+            let started_at = fixture.mode["startedAt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            PastSession {
+                title: fixture.mode["title"]
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
-                fixture.mode["startedAt"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            )
+                started: started_at.clone(),
+                started_at,
+            }
         });
         self.panes.pick(Pane::Chat);
         self.chat
@@ -1637,7 +1640,7 @@ impl Render for StreamManager {
                     .child(crate::app::titlebar::wrap_header(
                         WindowHeader::new(TITLE).mac(mac),
                     ))
-                    .children(self.history.as_ref().map(|(title, started)| {
+                    .children(self.history.as_ref().map(|past| {
                         let entity = cx.entity();
                         div()
                             .id("history-bar")
@@ -1658,7 +1661,7 @@ impl Render for StreamManager {
                                     .whitespace_nowrap()
                                     .text_size(px(12.))
                                     .text_color(hsla(t.muted_foreground))
-                                    .child(format!("{title} · {started}")),
+                                    .child(past.bar_text()),
                             )
                             .child(
                                 Button::new("back-to-live")
@@ -1673,9 +1676,9 @@ impl Render for StreamManager {
                         let this = cx.entity().downgrade();
                         let layout = self.stats_layout.clone();
                         let hidden = self.screen_hidden;
-                        let history_stats = self.history.as_ref().map(|(title, started)| {
+                        let history_stats = self.history.as_ref().map(|past| {
                             let mut stats = self.stats.clone();
-                            stats.apply_history(title, &super::stats::history_date(started));
+                            stats.apply_history(past);
                             stats
                         });
                         let stats = history_stats.as_ref().unwrap_or(&self.stats);

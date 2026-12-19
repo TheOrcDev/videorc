@@ -30,6 +30,13 @@ const WEBHOOK_ENV = 'VIDEORC_DISCORD_RELEASE_WEBHOOK'
 const MAX_HIGHLIGHTS = 4
 const WINDOWS_ALPHA_DOWNLOAD_URL = 'https://www.videorc.com/download/windows'
 const DOWNLOAD_CHOOSER_URL = 'https://www.videorc.com/download'
+// The download a single-platform Beta post links. /download/windows is the
+// account download, which serves the GPUI Windows Beta once videorc-web's
+// VIDEORC_WINDOWS_BETA_STATE is public (videorc-web #228).
+const BETA_DOWNLOAD_URLS = Object.freeze({
+  linux: DOWNLOAD_CHOOSER_URL,
+  windows: 'https://www.videorc.com/download/windows'
+})
 const PLATFORM_LABELS = { macos: 'macOS', windows: 'Windows', linux: 'Linux' }
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 
@@ -56,8 +63,14 @@ export function buildDiscordReleaseMessage(entry, { platform = null } = {}) {
   const version = isAlpha
     ? formatReleaseVersion(entry.version)
     : entry.version.replace(/-beta\.\d+$/, '')
-  const linuxBeta = !isAlpha && platforms.length === 1 && platforms[0] === 'linux'
-  const audience = isAlpha || linuxBeta ? ` for ${formatPlatforms(platforms)}` : ''
+  // A Beta for Linux or Windows alone names its platform and links its
+  // download, so macOS followers never read it as their update. Windows gets
+  // the Beta label only on a Beta entry (a later stable Windows release is not
+  // a Beta); Linux keeps its earlier behaviour for every non-Alpha entry.
+  const solo = platforms.length === 1 ? platforms[0] : null
+  const soloBeta =
+    !isAlpha && (solo === 'linux' || (solo === 'windows' && entry.channel === 'beta')) ? solo : null
+  const audience = isAlpha || soloBeta ? ` for ${formatPlatforms(platforms)}` : ''
   const highlights = entry.highlights
     .slice(0, MAX_HIGHLIGHTS)
     .map((item) => `• ${stripInline(item)}`)
@@ -67,8 +80,8 @@ export function buildDiscordReleaseMessage(entry, { platform = null } = {}) {
   }
   const downloadLine = isAlpha
     ? alphaDownloadLine(platforms)
-    : linuxBeta
-      ? `Download the Linux Beta: ${DOWNLOAD_CHOOSER_URL}`
+    : soloBeta
+      ? `Download the ${PLATFORM_LABELS[soloBeta]} Beta: ${BETA_DOWNLOAD_URLS[soloBeta]}`
       : null
   if (downloadLine) {
     lines.push('', downloadLine)

@@ -100,6 +100,9 @@ pub struct RingLightPanel {
     placement: Placement,
     open: bool,
     sliders: Option<Sliders>,
+    /// Audit U5: the Studio's control says "Ring light" beside its bulb
+    /// while the row has room (the Studio page says when).
+    words: bool,
     _observe: Subscription,
 }
 
@@ -130,7 +133,16 @@ impl RingLightPanel {
             placement,
             open: false,
             sliders: None,
+            words: true,
             _observe: observe,
+        }
+    }
+
+    /// Audit U5: whether the Studio's control has room for its words.
+    pub fn set_words_shown(&mut self, words: bool, cx: &mut Context<Self>) {
+        if self.words != words {
+            self.words = words;
+            cx.notify();
         }
     }
 
@@ -502,9 +514,22 @@ impl Render for RingLightPanel {
             }
             Placement::Studio => {
                 let toggle = self.controller.clone();
-                let mut item = ToggleItem::new("on", LABEL)
-                    .child(icon(IconName::Lightbulb, 16., hsla(t.foreground)))
-                    .disabled(reason.is_some());
+                let bulb = icon(IconName::Lightbulb, 16., hsla(t.foreground));
+                let mut item = if self.words {
+                    // Audit U5: the bulb and its name, a chip with a
+                    // leading mark.
+                    ToggleItem::new("on", LABEL).chip(true).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(bulb)
+                            .child(LABEL),
+                    )
+                } else {
+                    ToggleItem::new("on", LABEL).child(bulb)
+                }
+                .disabled(reason.is_some());
                 item = item.tooltip(
                     reason
                         .clone()
