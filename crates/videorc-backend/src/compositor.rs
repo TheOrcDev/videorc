@@ -32758,8 +32758,10 @@ mod live_background_metal_tests {
             let render_cache = CompositorRenderCache::refresh_initial(&state).await;
             // The scene's screen source draws the capture frame on air: with
             // no preview capture bound, the frame the live sources hold.
-            let mut live_sources = CompositorLiveSources::default();
-            live_sources.last_screen_frame = Some(screen_frame());
+            let live_sources = CompositorLiveSources {
+                last_screen_frame: Some(screen_frame()),
+                ..CompositorLiveSources::default()
+            };
             Some(Self {
                 state,
                 recording_gpu,
