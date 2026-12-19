@@ -721,19 +721,22 @@ pub(super) fn background_slot_tile(
         .gap(px(4.))
         .px(px(8.));
 
-    if !matches!(
+    // The status badge goes last, after the actions: hidden, the ⋯ is only
+    // transparent and keeps its width, so a badge after it would sit in
+    // from the band's end. Last, it sits flush at the strip's 8 px inset,
+    // where a Live tile's tag sits, and the actions show to its left.
+    let status_tag = (!matches!(
         status,
         BackgroundAssetSlotStatus::Ready | BackgroundAssetSlotStatus::Active
-    ) {
+    ))
+    .then(|| {
         let (badge_label, badge_variant) = status_badge(status);
-        strip = strip.child(
-            div().flex_none().child(
-                Badge::new(badge_label)
-                    .variant(badge_variant)
-                    .when(pictured, |badge| badge.appearance(picture_chrome())),
-            ),
-        );
-    }
+        div().flex_none().child(
+            Badge::new(badge_label)
+                .variant(badge_variant)
+                .when(pictured, |badge| badge.appearance(picture_chrome())),
+        )
+    });
 
     if let Some(asset) = asset {
         // Shown with the actions: always while the slot is in use, else on
@@ -882,6 +885,7 @@ pub(super) fn background_slot_tile(
         );
         strip = strip.child(actions);
     }
+    let strip = strip.children(status_tag);
 
     let mut wrapper = div()
         .group(KEBAB_HOST)
