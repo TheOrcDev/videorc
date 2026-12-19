@@ -208,19 +208,18 @@ impl StatsView {
 
     /// Switch the bar into History mode (`P945`): shows the History chip,
     /// clears live watchdog alerts, and sets the session cell to the past
-    /// session's date and title detail.
-    #[allow(dead_code)]
-    pub fn apply_history(&mut self, title: &str, started: &str) {
+    /// session's day (read from its stored start) and title detail.
+    pub fn apply_history(&mut self, past: &PastSession) {
         self.chip = SessionChip::History;
         self.alert = None;
         if let Some(session) = self.cells.iter_mut().find(|cell| cell.id == "session") {
             // `sessionItem`'s history cell: "Session", never the live clock.
             session.label = "Session";
-            session.value = started.to_string();
-            session.details = if title.is_empty() {
+            session.value = history_date(&past.started_at);
+            session.details = if past.title.is_empty() {
                 Vec::new()
             } else {
-                vec![("Title".into(), title.to_string())]
+                vec![("Title".into(), past.title.clone())]
             };
         }
     }
@@ -248,6 +247,29 @@ fn top_watchdog_alert(board: &LiveDashboard) -> Option<StatsAlert> {
         card: watchdog_card(top, true),
         chip_label: watchdog_chip_label(top),
     })
+}
+
+/// A past session opened from the Library (⋯ → Open in Stream Manager).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PastSession {
+    /// Its name; empty when nobody named it, so the start is said once.
+    pub title: String,
+    /// Its start, in the Library row's words.
+    pub started: String,
+    /// Its start as stored (ISO), for the Session cell's day.
+    pub started_at: String,
+}
+
+impl PastSession {
+    /// The history bar's words: "Weekly Dev Update · Dec 12, 6:49 PM", or
+    /// the start alone for a take nobody named.
+    pub fn bar_text(&self) -> String {
+        if self.title.is_empty() {
+            self.started.clone()
+        } else {
+            format!("{} · {}", self.title, self.started)
+        }
+    }
 }
 
 /// `formatHistoryDate`: a past session's day, as "Nov 28" (the start in
@@ -1448,12 +1470,16 @@ mod tests {
             Some("open-audio")
         );
 
-        view.apply_history("Friday stream", "Nov 30");
+        view.apply_history(&PastSession {
+            title: "Friday stream".into(),
+            started: "Nov 30, 12:00 PM".into(),
+            started_at: "2026-11-30T12:00:00Z".into(),
+        });
         assert_eq!(view.chip, SessionChip::History);
         assert!(view.alert.is_none());
         let session = view.cells.iter().find(|c| c.id == "session").unwrap();
         assert_eq!(session.label, "Session");
-        assert_eq!(session.value, "Nov 30");
+        assert_eq!(session.value, history_date("2026-11-30T12:00:00Z"));
         assert_eq!(
             session.details,
             vec![("Title".to_string(), "Friday stream".to_string())]
@@ -1643,5 +1669,47 @@ mod tests {
         assert_eq!(history_date(noon), expected);
         assert!(expected.starts_with("Nov 2"));
         assert_eq!(history_date("not a time"), "History");
+    }
+
+    /// The history's Session cell reads the past session's day from its
+    /// stored start, never "History" for a readable one, and a take nobody
+    /// named says its start once.
+    #[test]
+    fn a_past_session_shows_its_day_and_its_start_once() {
+        let named = PastSession {
+            title: "Weekly Dev Update".into(),
+            started: "Nov 28, 12:00 PM".into(),
+            started_at: "2026-11-28T12:00:00Z".into(),
+        };
+        let mut stats = StatsView::default();
+        stats.apply_history(&named);
+        assert_eq!(stats.chip, SessionChip::History);
+        let session = stats
+            .cells
+            .iter()
+            .find(|cell| cell.id == "session")
+            .expect("the session cell");
+        assert_eq!(session.label, "Session");
+        assert_eq!(session.value, history_date("2026-11-28T12:00:00Z"));
+        assert_ne!(session.value, "History");
+        assert_eq!(
+            session.details,
+            vec![("Title".to_string(), "Weekly Dev Update".to_string())]
+        );
+        assert_eq!(named.bar_text(), "Weekly Dev Update · Nov 28, 12:00 PM");
+
+        let automatic = PastSession {
+            title: String::new(),
+            ..named
+        };
+        let mut stats = StatsView::default();
+        stats.apply_history(&automatic);
+        let session = stats
+            .cells
+            .iter()
+            .find(|cell| cell.id == "session")
+            .expect("the session cell");
+        assert!(session.details.is_empty());
+        assert_eq!(automatic.bar_text(), "Nov 28, 12:00 PM");
     }
 }
