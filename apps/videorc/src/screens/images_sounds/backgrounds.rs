@@ -722,8 +722,8 @@ pub(super) fn background_slot_tile(
         .px(px(8.));
 
     // The status badge goes last, after the actions: hidden, the ⋯ is only
-    // transparent and keeps its width, so a badge after it would sit in
-    // from the band's end. Last, it sits flush at the strip's 8 px inset,
+    // transparent and keeps its width, so a badge placed before it would
+    // sit in from the band's end. Last, it sits flush at the strip's 8 px inset,
     // where a Live tile's tag sits, and the actions show to its left.
     let status_tag = (!matches!(
         status,
