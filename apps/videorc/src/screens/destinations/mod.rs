@@ -2326,7 +2326,10 @@ mod tests {
 
     #[test]
     fn the_url_box_starts_again_only_when_the_url_mode_switches() {
-        assert!(!url_mode_switched(None, true), "a new box already holds its text");
+        assert!(
+            !url_mode_switched(None, true),
+            "a new box already holds its text"
+        );
         assert!(!url_mode_switched(Some(false), false));
         assert!(!url_mode_switched(Some(true), true));
         assert!(url_mode_switched(Some(false), true));

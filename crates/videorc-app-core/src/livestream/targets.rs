@@ -741,14 +741,11 @@ pub fn link_connected_accounts(config: &mut Value, accounts: &[PlatformAccount])
         {
             continue;
         }
-        let Some(account) = accounts
-            .iter()
-            .find(|a| {
-                a.platform == platform
-                    && !a.account_id.is_empty()
-                    && a.status != AccountStatus::Disconnected
-            })
-        else {
+        let Some(account) = accounts.iter().find(|a| {
+            a.platform == platform
+                && !a.account_id.is_empty()
+                && a.status != AccountStatus::Disconnected
+        }) else {
             continue;
         };
         map.insert("accountId".into(), json!(account.account_id));
@@ -910,10 +907,17 @@ mod tests {
         let list = &config["streaming"]["targets"];
         assert_eq!(list[0]["accountId"], json!("UC1"));
         assert_eq!(list[0]["accountLabel"], json!("Main channel"));
-        assert!(list[1].get("accountId").is_none(), "a stream-key row is not linked");
+        assert!(
+            list[1].get("accountId").is_none(),
+            "a stream-key row is not linked"
+        );
         assert_eq!(list[2]["accountId"], json!("x-1"));
         assert_eq!(list[2]["accountLabel"], json!("@orc"));
-        assert_eq!(list[3]["accountId"], json!("old"), "a named account is kept");
+        assert_eq!(
+            list[3]["accountId"],
+            json!("old"),
+            "a named account is kept"
+        );
         assert!(list[4].get("accountId").is_none(), "only YouTube and X");
         // Nothing left to link: no change, so no settings write.
         assert!(!link_connected_accounts(&mut config, &accounts));

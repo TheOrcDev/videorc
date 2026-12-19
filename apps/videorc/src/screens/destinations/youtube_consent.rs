@@ -87,7 +87,11 @@ impl DestinationsPanel {
             self.open_youtube_consent(window, cx);
             return;
         }
-        self.sign_in(&platform, sign_in_scopes(&platform, SignInAsk::Permissions), cx);
+        self.sign_in(
+            &platform,
+            sign_in_scopes(&platform, SignInAsk::Permissions),
+            cx,
+        );
     }
 
     /// `connect_provider` with Destinations' own browser-wait card
