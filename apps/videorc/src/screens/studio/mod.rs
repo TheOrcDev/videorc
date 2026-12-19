@@ -16,6 +16,7 @@ pub mod audio;
 pub mod background;
 pub mod chat;
 pub mod layout;
+pub mod preview_empty;
 pub mod quick_settings;
 pub mod room_picture;
 mod room_tile_http;
@@ -35,9 +36,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, KeyUpEvent, Role, ScrollHandle, Task, Window, canvas, div, point, prelude::*, px,
-    relative,
+    AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    KeyBinding, KeyDownEvent, KeyUpEvent, Pixels, Role, ScrollHandle, Task, Window, canvas, div,
+    point, prelude::*, px, relative,
 };
 use videorc_app_core::StopOrigin;
 use videorc_app_core::desktop::permissions::{PermissionPlatform, SystemPermissionPane};
@@ -76,9 +77,10 @@ use alerts::{CloudResumeSlot, PreviewNotes, StudioRequest};
 use audio::AudioSection;
 use chat::ChatSection;
 use layout::{
-    INSPECTOR_MAX_PX, StudioLayout, StudioSection, reveal_offset, stage_footprint,
-    stage_slot_aspect, stage_slot_share,
+    INSPECTOR_MAX_PX, StageFit, StudioLayout, StudioSection, reveal_offset, ring_light_words_fit,
+    stage_fit, stage_footprint, stage_slot_aspect, stage_slot_share,
 };
+use preview_empty::PreviewEmpty;
 use quick_settings::QuickSettingsSection;
 use scenes::ScenesSection;
 use session::SessionSection;
@@ -106,6 +108,9 @@ pub struct StudioPage {
     /// The docked slot's startup card (P135), over the slot until the first
     /// frame.
     preview_startup: Entity<PreviewStartup>,
+    /// Audit U20: the docked slot's empty state, over the slot while the
+    /// scene shows nothing that is on.
+    preview_empty: Entity<PreviewEmpty>,
     /// The cloud's Resume notice above Session; draws nothing until a show
     /// waits.
     cloud_resume: Entity<CloudResumeSlot>,
@@ -129,6 +134,13 @@ pub struct StudioPage {
     talk_show_host: Entity<TalkShowRoomHost>,
     /// The page's width at the last paint, for the breakpoint.
     width: f32,
+    /// Audit U5: the foot row's ring light control has room for its words,
+    /// as last told to it.
+    ring_words: Option<bool>,
+    /// Audit U19: the stage's box at the last paint, written by its canvas.
+    stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Audit U19: what the stage's height cap reads, from the last paint.
+    stage_measure: Option<StageMeasure>,
     /// The Space now dispatching is a held key's repeat.
     space_held: bool,
     /// The preview's permission fix (P133) is asking the OS or reopening.
@@ -226,8 +238,17 @@ impl StudioPage {
         cx.observe(&preview_notes, |_, _, cx| cx.notify()).detach();
         // P135: the startup card's Open Sources goes through the page's door.
         let startup_preview = preview.clone();
+        let empty_studio = startup_studio.clone();
         let preview_startup = cx.new(|cx| PreviewStartup::new(startup_studio, startup_preview, cx));
         cx.subscribe(&preview_startup, |_, _, open: &OpenPage, cx| cx.emit(*open))
+            .detach();
+        // Audit U20: the empty state's Open Sources goes through the page's
+        // door too.
+        let empty_preview = preview.clone();
+        let empty_transport = transport.clone();
+        let preview_empty =
+            cx.new(|cx| PreviewEmpty::new(empty_studio, empty_preview, empty_transport, cx));
+        cx.subscribe(&preview_empty, |_, _, open: &OpenPage, cx| cx.emit(*open))
             .detach();
         // Release While held pads when the window blurs (P343).
         cx.observe_window_activation(window, |page, window, cx| {
@@ -244,6 +265,7 @@ impl StudioPage {
             preview,
             preview_notes,
             preview_startup,
+            preview_empty,
             cloud_resume,
             session,
             chat,
@@ -256,6 +278,9 @@ impl StudioPage {
             show_stage,
             talk_show_host,
             width: 0.,
+            ring_words: None,
+            stage_bounds: Rc::new(Cell::new(None)),
+            stage_measure: None,
             space_held: false,
             permission_pending: false,
             scroll: ScrollHandle::new(),
@@ -281,6 +306,10 @@ impl StudioPage {
         );
         self.show_stage
             .update(cx, |stage, cx| stage.set_page_shown(active, cx));
+        // Review of #3227: the empty state (and Linux's cover under it) only
+        // while the Studio shows it, never on the Scene page's docked Preview.
+        self.preview_empty
+            .update(cx, |card, cx| card.set_studio_shown(active, cx));
         self.session
             .update(cx, |session, cx| session.set_shown(active, cx));
     }
@@ -340,6 +369,27 @@ impl StudioPage {
         .size_full()
     }
 
+    /// Audit U19: after the stage and the Scenes cards have painted (it sits
+    /// over the Scenes wrapper, after the section), reads what the stage's
+    /// cap needs and asks for a frame when it changed.
+    fn stage_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, cx| {
+                let scenes_top = f32::from(bounds.top());
+                let changed = page.update(cx, |page, cx| page.stage_measured(scenes_top, cx));
+                if matches!(changed, Ok(true)) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     /// The stage's footprint (`previewFootprintRatio`), its slot's real
     /// aspect (`previewSlotRatio`) and the slot's share of the footprint's
     /// width, for the recording profile (`captureConfig.video`).
@@ -354,12 +404,55 @@ impl StudioPage {
         )
     }
 
-    fn measured(&mut self, width: f32, cx: &mut Context<Self>) {
+    /// The page's width at a paint. True when something changed that the
+    /// next frame must draw.
+    fn measured(&mut self, width: f32, cx: &mut Context<Self>) -> bool {
         let flips = StudioLayout::for_width(width) != StudioLayout::for_width(self.width);
         self.width = width;
         if flips {
             cx.notify();
         }
+        // Audit U5: "Ring light" beside the bulb while the row has room.
+        let words = ring_light_words_fit(width, size::GUTTER);
+        let words_flip = self.ring_words != Some(words);
+        if words_flip {
+            self.ring_words = Some(words);
+            if let Some(panel) = crate::ring_light::studio_control(cx) {
+                panel.update(cx, |panel, cx| panel.set_words_shown(words, cx));
+            }
+        }
+        flips || words_flip
+    }
+
+    /// Audit U19: what the stage's cap reads now, from the stage's box, the
+    /// first scene row's bottom (or the Scenes section's top while it has no
+    /// cards) and the page scroll. Asks for one more frame when it changed.
+    fn stage_measured(&mut self, scenes_top: f32, cx: &mut Context<Self>) -> bool {
+        let Some(stage) = self.stage_bounds.get() else {
+            return false;
+        };
+        let view = self.scroll.bounds();
+        let view_height = f32::from(view.size.height);
+        if view_height <= 0. {
+            return false;
+        }
+        let content_top = f32::from(view.top()) + f32::from(self.scroll.offset().y);
+        let fold = self.scenes.read(cx).fold_mark().get().unwrap_or(scenes_top);
+        let measure = StageMeasure {
+            width: f32::from(stage.size.width),
+            view_height,
+            above: f32::from(stage.top()) - content_top,
+            below: fold - f32::from(stage.bottom()),
+        };
+        if self
+            .stage_measure
+            .is_some_and(|last| last.approx_eq(&measure))
+        {
+            return false;
+        }
+        self.stage_measure = Some(measure);
+        cx.notify();
+        true
     }
 
     fn toggle_record(&mut self, _: &ToggleRecord, window: &mut Window, cx: &mut Context<Self>) {
@@ -459,8 +552,39 @@ struct PermissionFix {
     label: String,
 }
 
-/// The docked frame's Close (`preview-stage.tsx:417`).
-const DOCKED_CLOSE_LABEL: &str = "Close";
+/// Audit U19: what the stage's height cap reads at a paint (see
+/// [`layout::stage_fit`]): the stage's width, the scroll's visible height,
+/// from the scrolled content's top to the stage's top, and from the stage's
+/// bottom to the bottom of Scenes' first card row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StageMeasure {
+    width: f32,
+    view_height: f32,
+    above: f32,
+    below: f32,
+}
+
+impl StageMeasure {
+    /// Within half a pixel everywhere: no new frame for subpixel noise.
+    fn approx_eq(&self, other: &Self) -> bool {
+        (self.width - other.width).abs() < 0.5
+            && (self.view_height - other.view_height).abs() < 0.5
+            && (self.above - other.above).abs() < 0.5
+            && (self.below - other.below).abs() < 0.5
+    }
+
+    fn fit(&self, footprint: f32, slot_aspect: f32) -> StageFit {
+        stage_fit(
+            self.width,
+            footprint,
+            slot_aspect,
+            self.view_height,
+            self.above,
+            self.below,
+            size::GUTTER,
+        )
+    }
+}
 
 /// P135: the docked slot shows the startup card where it would say
 /// "Opening preview…": docked, open, the native path up, no grant to wait
@@ -925,8 +1049,8 @@ impl StudioPage {
     }
 
     /// `preview-stage.tsx`'s dock control under the video: "Pop out" and
-    /// Close while docked; "Show here", Bring to front, Close Preview and
-    /// (macOS) Keep on top while the Preview floats; the detached card's
+    /// Close Preview while docked; "Show here", Bring to front, Close
+    /// Preview and (macOS) Keep on top while the Preview floats; the detached card's
     /// buttons while it is closed or has no native surface (P131). Retry
     /// preview while the open Preview failed (P146) and the permission fix
     /// while it waits for a grant (P133) join the row.
@@ -1134,12 +1258,13 @@ impl StudioPage {
                 .children(pin_row)
         } else {
             // The docked frame's row: the fix before Pop out, then Close
-            // (P140, `preview-stage.tsx:407-418`): the Preview closes where
-            // it is.
+            // Preview (P140, `preview-stage.tsx:407-418`; audit U5 names
+            // what it closes, as the floating card's): the Preview closes
+            // where it is.
             let shut = self.preview.clone();
             row.children(extras).child(button).child(
                 Button::new("preview-close-docked")
-                    .label(DOCKED_CLOSE_LABEL)
+                    .label(CLOSE_PREVIEW_LABEL)
                     .variant(ButtonVariant::Secondary)
                     .on_click(move |_, _, cx| shut.update(cx, |preview, cx| preview.close(cx))),
             )
@@ -1155,9 +1280,16 @@ impl Render for StudioPage {
         let layout = StudioLayout::for_width(self.width);
         let page = cx.entity().downgrade();
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 let width = f32::from(bounds.size.width);
-                page.update(cx, |page, cx| page.measured(width, cx)).ok();
+                // A change made mid-draw needs a frame of its own (a
+                // `refresh` here is a no-op).
+                if matches!(
+                    page.update(cx, |page, cx| page.measured(width, cx)),
+                    Ok(true)
+                ) {
+                    window.request_animation_frame();
+                }
             },
             |_, _, _, _| {},
         )
@@ -1194,22 +1326,38 @@ impl Render for StudioPage {
             } else {
                 (aspect, 1.)
             };
+            // Audit U19: once measured, the stage's height is capped so
+            // Scenes' first row of cards stays in view under it, and the slot
+            // is letterboxed on the video ground. Until then (the first
+            // paint) it keeps the footprint, never taller than the view.
+            let fit = self
+                .stage_measure
+                .map(|measure| (measure.width, measure.fit(aspect, slot_aspect)));
             let view_height = f32::from(self.scroll.bounds().size.height);
             let widest =
                 (view_height > 0.).then(|| (view_height - 2. * size::GUTTER).max(120.) * aspect);
             let closed_card = self.closed_card(window, cx);
             let has_closed_card = closed_card.is_some();
-            let corner_ground =
-                stage_corner_ground(slot_share, theme.glass_solid, theme.video_ground);
+            let share = match fit {
+                Some((width, fit)) if width > 0. => fit.slot_width / width,
+                _ => slot_share,
+            };
+            let corner_ground = stage_corner_ground(share, theme.glass_solid, theme.video_ground);
+            let stage_bounds = self.stage_bounds.clone();
             div()
                 .flex()
                 .justify_center()
                 .child(
                     div()
+                        .id("studio-preview-stage")
                         .relative()
                         .w_full()
-                        .when_some(widest, |stage, widest| stage.max_w(px(widest)))
-                        .aspect_ratio(aspect)
+                        .map(|stage| match fit {
+                            Some((_, fit)) => stage.h(px(fit.height)),
+                            None => stage
+                                .when_some(widest, |stage, widest| stage.max_w(px(widest)))
+                                .aspect_ratio(aspect),
+                        })
                         .flex()
                         .justify_center()
                         .rounded(px(radius::PANEL))
@@ -1218,19 +1366,32 @@ impl Render for StudioPage {
                         // black antialiasing fringes nor a native-view cutout
                         // leak around its rounded corners.
                         .when(!has_closed_card, |stage| {
+                            let slot = div().relative().flex_none().map(|slot| match fit {
+                                Some((_, fit)) => slot.w(px(fit.slot_width)).h(px(fit.height)),
+                                None => slot.w(relative(slot_share)).aspect_ratio(slot_aspect),
+                            });
                             stage.bg(hsla(theme.video_ground)).child(
-                                div()
-                                    .relative()
-                                    .flex_none()
-                                    .w(relative(slot_share))
-                                    .aspect_ratio(slot_aspect)
-                                    .child(Preview::docked_slot(&self.preview, corner_ground, cx)),
+                                slot.child(Preview::docked_slot(&self.preview, corner_ground, cx)),
                             )
                         })
                         // P135: over the slot's "Opening preview…" until the
                         // first frame (`preview-stage.tsx:373-380`).
                         .child(self.preview_startup.clone())
-                        .children(closed_card),
+                        // Audit U20: why the scene shows nothing, over the
+                        // slot and the startup card, while it does.
+                        .child(self.preview_empty.clone())
+                        .children(closed_card)
+                        // Audit U19: the stage's box, for its cap.
+                        .child(
+                            canvas(
+                                move |bounds, _, _| stage_bounds.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
                 )
                 .into_any_element()
         };
@@ -1303,7 +1464,8 @@ impl Render for StudioPage {
                     .id("studio-scenes-reveal")
                     .relative()
                     .child(self.scenes.clone())
-                    .child(self.reveal_probe(StudioSection::Scenes)),
+                    .child(self.reveal_probe(StudioSection::Scenes))
+                    .children((!preview_replaced).then(|| self.stage_probe(cx))),
             )
             .child(self.soundboard.clone())
             .child(

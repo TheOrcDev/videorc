@@ -221,6 +221,47 @@ fn the_publisher_sends_a_body_once_per_connection() {
     assert!(publisher.due().is_none());
 }
 
+/// Audit U20: the Preview's empty state trusts "no takeover, no banner"
+/// only once both lists were read on this connection.
+#[test]
+fn program_overlays_are_unknown_until_both_lists_are_read() {
+    let mut publisher = RemotePublisher::default();
+    let overlays = program_overlays_of(&publisher);
+    assert!(!overlays.known);
+    assert!(overlays.may_draw(), "unknown counts as drawn");
+
+    publisher.read.active_takeover = true;
+    assert!(
+        program_overlays_of(&publisher).may_draw(),
+        "banners still unread"
+    );
+    publisher.read.banners = true;
+    assert!(!program_overlays_of(&publisher).may_draw());
+
+    publisher.extras.banners = vec![RemoteBanner {
+        id: "b1".into(),
+        name: "Lower third".into(),
+        shown: false,
+    }];
+    assert!(
+        !program_overlays_of(&publisher).may_draw(),
+        "a hidden banner draws nothing"
+    );
+    publisher.extras.banners[0].shown = true;
+    assert!(program_overlays_of(&publisher).banner_shown);
+    assert!(program_overlays_of(&publisher).may_draw());
+    publisher.extras.banners[0].shown = false;
+
+    publisher.extras.active_takeover_id = Some("t1".into());
+    assert!(program_overlays_of(&publisher).takeover_on_air);
+    assert!(program_overlays_of(&publisher).may_draw());
+    publisher.extras.active_takeover_id = None;
+
+    // A new connection reads its lists afresh.
+    publisher.forget_connection();
+    assert!(!program_overlays_of(&publisher).known);
+}
+
 fn intent(kind: &str) -> RemoteIntentEnvelope {
     RemoteIntentEnvelope {
         intent_id: "i1".to_string(),
