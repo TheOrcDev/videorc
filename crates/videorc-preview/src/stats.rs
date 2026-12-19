@@ -77,11 +77,26 @@ pub struct LayerPresentRecord {
     pub presented_at: Option<Instant>,
 }
 
+/// One presenter request across all its layers. A retry of the same source
+/// frame gets a fresh ID because the earlier callbacks can still arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmissionId(u64);
+
+impl SubmissionId {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// A drawable's `presentedTime`, delivered by its presented handler, in the
 /// run's clock.
 #[derive(Debug, Clone, Copy)]
 pub struct PresentedStamp {
-    pub frame_id: u64,
+    pub submission_id: SubmissionId,
     pub layer: u8,
     pub presented_at: Instant,
 }
@@ -120,15 +135,15 @@ impl StampLog {
     }
 }
 
-/// Writes the display's stamps into their frames' layer records (the first
-/// stamp per frame and layer counts). Returns how many found no record.
+/// Attaches the first display stamp per submission and layer. Returns the
+/// number of stamps with no matching record.
 pub fn attach_stamps(records: &mut [LayerFrameRecord], stamps: &[PresentedStamp]) -> usize {
     let mut orphans = 0;
     for stamp in stamps {
         let slot = records
             .iter_mut()
             .rev()
-            .find(|record| record.frame_id == stamp.frame_id)
+            .find(|record| record.submission_id == stamp.submission_id)
             .and_then(|record| {
                 record
                     .layers
@@ -148,6 +163,7 @@ pub fn attach_stamps(records: &mut [LayerFrameRecord], stamps: &[PresentedStamp]
 /// One frame the presenter drew.
 #[derive(Debug, Clone)]
 pub struct LayerFrameRecord {
+    pub submission_id: SubmissionId,
     pub frame_id: u64,
     /// The presenter thread picked the frame up.
     pub started_at: Instant,
@@ -623,10 +639,10 @@ mod tests {
         // nobody asking for a stats report: it used to keep every stamp.
         let mut log = StampLog::default();
         let at = Instant::now();
-        for frame_id in 0..(60 * 60 * 60) {
+        for id in 0..(60 * 60 * 60) {
             for layer in 0..2 {
                 log.push(PresentedStamp {
-                    frame_id,
+                    submission_id: SubmissionId(id),
                     layer,
                     presented_at: at,
                 });
@@ -637,8 +653,15 @@ mod tests {
         assert!(log.is_empty());
         // The newest stamps, oldest first.
         assert_eq!(stamps.len(), StampLog::CAP);
-        assert_eq!(stamps.last().unwrap().frame_id, 60 * 60 * 60 - 1);
-        assert!(stamps.windows(2).all(|w| w[0].frame_id <= w[1].frame_id));
+        assert_eq!(
+            stamps.last().unwrap().submission_id,
+            SubmissionId(60 * 60 * 60 - 1)
+        );
+        assert!(
+            stamps
+                .windows(2)
+                .all(|w| w[0].submission_id.0 <= w[1].submission_id.0)
+        );
     }
 
     #[test]
@@ -671,6 +694,7 @@ mod tests {
     ) -> LayerFrameRecord {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         LayerFrameRecord {
+            submission_id: SubmissionId::next(),
             frame_id,
             started_at: at(offset_ms),
             import: if frame_id.is_multiple_of(3) {
@@ -717,29 +741,53 @@ mod tests {
     }
 
     #[test]
-    fn stamps_attach_to_their_frame_and_layer_once() {
+    fn same_frame_retries_keep_their_own_display_times() {
+        let t0 = Instant::now();
+        let original = record(t0, 7, 0, None);
+        let resubmitted = record(t0, 7, 16, None);
+        let first = PresentedStamp {
+            submission_id: original.submission_id,
+            layer: 0,
+            presented_at: t0 + Duration::from_millis(20),
+        };
+        let retry = PresentedStamp {
+            submission_id: resubmitted.submission_id,
+            presented_at: t0 + Duration::from_millis(36),
+            ..first
+        };
+        for callbacks in [[first, retry], [retry, first]] {
+            let mut records = [original.clone(), resubmitted.clone()];
+            assert_eq!(attach_stamps(&mut records, &callbacks), 0);
+            assert_eq!(records[0].layers[0].presented_at, Some(first.presented_at));
+            assert_eq!(records[1].layers[0].presented_at, Some(retry.presented_at));
+        }
+    }
+
+    #[test]
+    fn stamps_attach_to_their_submission_and_layer_once() {
         let t0 = Instant::now();
         let mut records = vec![record(t0, 3, 0, None), record(t0, 4, 16, None)];
+        let submission_id = records[1].submission_id;
         let orphans = attach_stamps(
             &mut records,
             &[
                 PresentedStamp {
-                    frame_id: 4,
+                    submission_id,
                     layer: 0,
                     presented_at: t0 + Duration::from_millis(30),
                 },
                 PresentedStamp {
-                    frame_id: 4,
+                    submission_id,
                     layer: 0,
                     presented_at: t0 + Duration::from_millis(31),
                 },
                 PresentedStamp {
-                    frame_id: 4,
+                    submission_id,
                     layer: 1,
                     presented_at: t0 + Duration::from_millis(30),
                 },
                 PresentedStamp {
-                    frame_id: 9,
+                    submission_id: SubmissionId::next(),
                     layer: 0,
                     presented_at: t0,
                 },
