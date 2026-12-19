@@ -2392,6 +2392,7 @@ mod tests {
                 delivered_fps: None,
                 drain_after_stop_ms: None,
                 reasons: Vec::new(),
+                d3d11: None,
             }],
         };
         let state = PerformanceCheckState {

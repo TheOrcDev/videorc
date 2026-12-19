@@ -28,7 +28,12 @@ import {
 } from './capture'
 import { formatVideoQuality } from './format-video'
 import { streamOutputCheckFailureMessage } from './stream-output-check-message'
-import { isUntrustedPerformanceCheckResult, outputLabel, outputVerdict } from './performance-check'
+import {
+  cpuOutputVerdict,
+  cpuRecommendation,
+  isUntrustedPerformanceCheckResult,
+  outputLabel
+} from './performance-check'
 
 // Everything a livestream start decides about its own output (plan 090):
 // which topology the host can run, whether the recording shares the stream's
@@ -197,14 +202,17 @@ export function softwareStreamAdvice({
   ) {
     return null
   }
-  if (result.belowFloor) {
-    return { kind: 'below-floor', floor: result.recommended }
+  // The CPU encodes this stream, so the cap and the floor are the CPU
+  // ladder's, not the take's (#3117).
+  const cpu = cpuRecommendation(result)
+  if (cpu.belowFloor) {
+    return { kind: 'below-floor', floor: cpu.recommended }
   }
-  const recommended = videoPresets[result.recommended.preset]
+  const recommended = videoPresets[cpu.recommended.preset]
   if (
-    result.recommended.preset === 'custom' ||
+    cpu.recommended.preset === 'custom' ||
     !recommended ||
-    outputVerdict(streamVideo, result) !== 'too-heavy' ||
+    cpuOutputVerdict(streamVideo, result) !== 'too-heavy' ||
     pixels(streamVideo) < pixels(recommended) ||
     streamVideo.fps < recommended.fps ||
     (pixels(streamVideo) === pixels(recommended) && streamVideo.fps === recommended.fps)
@@ -283,7 +291,8 @@ export function cpuCompositorStreamAdvice({
     return null
   }
   const fallback = videoPresets[GO_LIVE_CPU_COMPOSITOR_DEFAULT]
-  const recommended = videoPresets[result.recommended.preset]
+  // What the CPU compositor held, not what a take on D3D11 did (#3117).
+  const recommended = videoPresets[cpuRecommendation(result).recommended.preset]
   const target =
     recommended && recommended.preset !== 'custom' && pixelRate(recommended) < pixelRate(fallback)
       ? recommended

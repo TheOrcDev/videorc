@@ -294,6 +294,18 @@ impl WindowsD3d11MediaCoordinator {
     }
 }
 
+/// #3117 review: a media coordinator of its own, for the performance
+/// check's D3D11 rung. Its media thread, encoders and role leases never
+/// share the Studio's ([`AppState::windows_d3d11_media`]): a Record pressed
+/// while the rung winds down acquires the Studio's coordinator and creates
+/// its own encoder, whatever the rung's thread is doing. Dropping the last
+/// role handle retires the rung's thread; dropping the slot shuts down
+/// anything left. Only the Windows rung calls it outside tests.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn private_windows_d3d11_media_coordinator() -> WindowsD3d11MediaCoordinatorSlot {
+    Arc::new(StdMutex::new(WindowsD3d11MediaCoordinator::new()))
+}
+
 impl Drop for WindowsD3d11MediaCoordinator {
     fn drop(&mut self) {
         let _ = self.shutdown();
@@ -1915,6 +1927,59 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3117 review: the check's D3D11 rung shared the Studio's coordinator.
+    /// Winding down, its last role release closes that coordinator's
+    /// generation while the media thread drains and its encoder shuts down,
+    /// so a Record pressed then was refused (and, while the rung still held
+    /// its roles, a Record joined its thread beside the rung's Record
+    /// encoder). On a coordinator of its own, the Studio's stays idle and the
+    /// take starts its own media thread.
+    #[test]
+    fn a_record_starts_while_the_checks_d3d11_rung_winds_down() {
+        use crate::windows_d3d11_device::{
+            DxgiAdapterLuid, WindowsD3d11CoordinatorAcquireAction,
+            WindowsD3d11CoordinatorReleaseAction, WindowsD3d11MediaRole,
+        };
+        let adapter = DxgiAdapterLuid::from_u64(0x1234);
+        let record = WindowsD3d11MediaRole::Record;
+
+        // Shared, as before: the rung's release leaves the generation closing.
+        let mut shared = WindowsD3d11MediaCoordinator::new();
+        let (rung_lease, _) = shared.state.acquire(adapter, record).expect("rung");
+        assert!(matches!(
+            shared.state.release(rung_lease).expect("release"),
+            WindowsD3d11CoordinatorReleaseAction::DrainAndJoin { .. }
+        ));
+        assert!(
+            shared.state.acquire(adapter, record).is_err(),
+            "the take was refused"
+        );
+
+        // Private: the rung winds down on its own coordinator.
+        let rung = private_windows_d3d11_media_coordinator();
+        {
+            let mut rung = rung.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (rung_lease, _) = rung.state.acquire(adapter, record).expect("rung");
+            assert!(matches!(
+                rung.state.release(rung_lease).expect("release"),
+                WindowsD3d11CoordinatorReleaseAction::DrainAndJoin { .. }
+            ));
+        }
+        let mut studio = WindowsD3d11MediaCoordinator::new();
+        let (_take, action) = studio
+            .state
+            .acquire(adapter, record)
+            .expect("the take starts");
+        assert!(matches!(
+            action,
+            WindowsD3d11CoordinatorAcquireAction::StartMediaThread
+        ));
+        assert!(!Arc::ptr_eq(
+            &rung,
+            &private_windows_d3d11_media_coordinator()
+        ));
+    }
 
     #[tokio::test]
     async fn command_completion_fence_snapshots_pending_work_and_orders_turns() {
