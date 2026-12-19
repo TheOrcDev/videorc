@@ -678,6 +678,7 @@ impl<B: StudioBackend> Studio<B> {
             .backend
             .session_stop(SessionStopParams {
                 requested_at_ms: None,
+                expected_session_id: None,
             })
             .await;
         let effects = match answer {

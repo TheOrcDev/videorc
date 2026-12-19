@@ -14831,11 +14831,12 @@ async fn handle_text_message_with_role(
                 } else {
                     // `showId`, when given, holds the stop to that show
                     // (plan 265: a queued menu bar click).
-                    let show_id = command
-                        .params
-                        .get("showId")
-                        .and_then(serde_json::Value::as_str);
-                    context.recording_stop_of(show_id).await
+                    match named_show(&command.params) {
+                        Ok(show_id) => context.recording_stop_of(show_id).await,
+                        Err(problem) => {
+                            return ServerResponse::error(command.id, "invalid-params", problem);
+                        }
+                    }
                 };
                 match result {
                     Ok(status) => ServerResponse::ok(command.id, status),
@@ -15387,18 +15388,34 @@ async fn handle_text_message_with_role(
             }
         }
         "cloud.show.legs.end" => match cloud_context(state) {
-            Some(context) => match context.legs_end().await {
-                Ok(status) => {
-                    live_chat::stop_live_chat(state).await;
-                    if let Some(show) = status.show.as_ref() {
-                        forget_cloud_show_services(state, &show.id);
+            // `showId`, when given, holds it to that show (plan 265). Another
+            // show keeps its chat and services.
+            Some(context) => {
+                let show_id = match named_show(&command.params) {
+                    Ok(show_id) => show_id,
+                    Err(problem) => {
+                        return ServerResponse::error(command.id, "invalid-params", problem);
                     }
-                    ServerResponse::ok(command.id, status)
+                };
+                match context.legs_end_of(show_id).await {
+                    Ok(end) => {
+                        if end.chat_ends() {
+                            live_chat::stop_live_chat(state).await;
+                        }
+                        if let Some(ended) = end.ended.as_deref()
+                            && end.status.show.is_some()
+                        {
+                            forget_cloud_show_services(state, ended);
+                        }
+                        ServerResponse::ok(command.id, end.status)
+                    }
+                    Err(error) => ServerResponse::error(
+                        command.id,
+                        "cloud-legs-end-failed",
+                        format!("{error:#}"),
+                    ),
                 }
-                Err(error) => {
-                    ServerResponse::error(command.id, "cloud-legs-end-failed", format!("{error:#}"))
-                }
-            },
+            }
             None => cloud_unavailable(command.id),
         },
         "remote.intent" => {
@@ -16142,21 +16159,57 @@ async fn handle_text_message_with_role(
             start_session_command(state, command, role, SessionStartKind::CloudResume).await
         }
         "session.stop" => {
-            // Buddy's listen task drains with this capture (plan 068 review).
-            stop_live_chat_for_session_stop(state).await;
+            let names_a_session = command
+                .params
+                .get("expectedSessionId")
+                .is_some_and(|id| !id.is_null());
             // Older renderers send no params; the click timestamp is telemetry
-            // only, so a malformed payload degrades to "no timestamp".
+            // only, so a malformed payload degrades to "no timestamp". One
+            // that names a session is refused instead: it must never become a
+            // stop for whatever runs.
             let stop_params = if command.params.is_null() {
                 protocol::SessionStopParams::default()
             } else {
-                serde_json::from_value::<protocol::SessionStopParams>(command.params)
-                    .unwrap_or_default()
+                match serde_json::from_value::<protocol::SessionStopParams>(command.params) {
+                    Ok(params) => params,
+                    Err(error) if names_a_session => {
+                        return ServerResponse::error(
+                            command.id,
+                            "invalid-params",
+                            error.to_string(),
+                        );
+                    }
+                    Err(_) => protocol::SessionStopParams::default(),
+                }
             };
-            match stop_recording_with_intent(state.clone(), stop_params).await {
-                Ok(status) => {
+            // Buddy's listen task drains with this capture (plan 068 review).
+            let stop_chat = stop_live_chat_for_session_stop(state);
+            let named = stop_params.expected_session_id.clone();
+            let stopped = match named.as_deref() {
+                Some(session_id) => {
+                    recording::stop_recording_of(state.clone(), stop_params, session_id, stop_chat)
+                        .await
+                }
+                None => {
+                    stop_chat.await;
+                    stop_recording_with_intent(state.clone(), stop_params)
+                        .await
+                        .map(recording::SessionStop::Stopped)
+                }
+            };
+            match stopped {
+                // Plan 265: the named session ended before this stop, and
+                // another runs. Its chat, its cloud show and it go on.
+                Ok(recording::SessionStop::OtherSession(status)) => {
+                    ServerResponse::ok(command.id, status)
+                }
+                Ok(recording::SessionStop::Stopped(status)) => {
                     // Plan 184 C4: the desktop's Stop ends the cloud show this
                     // session fed. YouTube's `complete` stays with the renderer.
-                    cloud_show_session_stopped(state, status.session_id.as_deref()).await;
+                    // A named session that had already ended answers with no
+                    // id: its show, never another session's.
+                    let stopped = status.session_id.as_deref().or(named.as_deref());
+                    cloud_show_session_stopped(state, stopped).await;
                     ServerResponse::ok(command.id, status)
                 }
                 Err(error) => {
@@ -19372,6 +19425,16 @@ fn load_cloud_show_services(state: &AppState) -> Option<cloud_services::CloudSer
     }
 }
 
+/// The show a room stop is held to (`showId`), when its caller named one. One
+/// that can't be read is refused, never taken for "whatever show is open".
+fn named_show(params: &serde_json::Value) -> Result<Option<&str>, &'static str> {
+    match params.get("showId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(show)) => Ok(Some(show)),
+        Some(_) => Err("showId must be a string."),
+    }
+}
+
 /// The live interval ended here (End livestream, Close): its identity goes.
 /// An empty `show_id` forgets whatever is held. A takeover keeps it: if this
 /// computer takes the show back within the same interval, it reattaches.
@@ -22527,6 +22590,67 @@ mod tests {
     #[tokio::test]
     async fn screens_delete_active_output_failure_cannot_leave_database_ahead_of_output() {
         assert_active_screen_output_failure_prevents_persist("delete-active").await;
+    }
+
+    #[test]
+    fn a_room_stop_reads_its_show_or_is_refused() {
+        assert_eq!(named_show(&serde_json::Value::Null), Ok(None));
+        assert_eq!(named_show(&json!({})), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": null })), Ok(None));
+        assert_eq!(named_show(&json!({ "showId": "sh_a" })), Ok(Some("sh_a")));
+        assert!(named_show(&json!({ "showId": 7 })).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_names_another_session_touches_nothing_of_the_one_running() {
+        let state = test_state();
+        *state.recording.lock().await = Some(recording::test_active_recording_stub("b"));
+        state
+            .live_chat
+            .lock()
+            .await
+            .start_session("b".to_string(), Vec::new());
+        let stop = |params: serde_json::Value| {
+            json!({ "id": "stop", "method": "session.stop", "params": params }).to_string()
+        };
+
+        let response =
+            handle_text_message(&state, &stop(json!({ "expectedSessionId": "a" }))).await;
+        let status = response.payload.expect("b's status");
+        assert_eq!(status["sessionId"], "b");
+        assert_eq!(status["state"], "recording");
+
+        // A name that does not read never becomes a stop for whatever runs.
+        let response = handle_text_message(&state, &stop(json!({ "expectedSessionId": 7 }))).await;
+        assert_eq!(response.error.expect("a refusal").code, "invalid-params");
+
+        assert_eq!(state.live_chat.lock().await.session_id(), Some("b"));
+        assert!(state.recording_stop_timeline.lock().unwrap().is_none());
+        let running = state.recording.lock().await.take().expect("b still runs");
+        assert!(!running.stop_requested);
+    }
+
+    #[tokio::test]
+    async fn a_named_stop_with_nothing_running_still_ends_what_goes_with_the_capture() {
+        let state = test_state();
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let stop = recording::stop_recording_of(
+            state.clone(),
+            protocol::SessionStopParams::default(),
+            "a",
+            async { ended.store(true, std::sync::atomic::Ordering::Release) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stop,
+            recording::SessionStop::Stopped(status) if status.state == RecordingState::Idle
+        ));
+        assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            state.recording_stop_timeline.lock().unwrap().is_none(),
+            "no timeline is left for the next session"
+        );
     }
 
     #[tokio::test]

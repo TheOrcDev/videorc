@@ -30,7 +30,7 @@ use crate::livestream::go_live_copy::START_RECORDING_COMMAND;
 use crate::studio::StudioSnapshot;
 use crate::studio::inspector::StartGates;
 use crate::studio::screen_views::{STOP_CLOUD_RECORDING_LABEL, STOPPING_LABEL, TalkShowOutputs};
-use crate::studio::session::session_is_live;
+use crate::studio::session::{StopTarget, session_is_live};
 use crate::studio::start_blocked_copy::ENGINE_STARTING;
 use crate::studio::transport::{
     ALSO_RECORDS_LABEL, GoLiveButtonState, RecordButtonState, STARTING_LABEL, StatusBarView,
@@ -106,10 +106,10 @@ pub enum StatusItemCommand {
     /// `Studio::start_recording`; a refusal shows the main window and its
     /// start-blocked dialog.
     Record,
-    /// `Studio::request_stop(StopOrigin::MenuBar)`; a question shows the main
-    /// window.
+    /// `Studio::request_stop_of(StopOrigin::MenuBar, …)`; a question shows
+    /// the main window.
     Stop,
-    /// `Studio::stop_cloud_recording`: the talk-show room's recording.
+    /// `Studio::stop_cloud_recording_of`: the talk-show room's recording.
     StopCloudRecording,
     /// `ExitGuard::show_main_window`.
     OpenVideorc,
@@ -225,56 +225,45 @@ pub struct StatusItemModel {
     pub entries: Vec<StatusItemEntry>,
     /// The status line's clock runs: the app asks again each second.
     pub pulse: bool,
-    /// What the stop entry acts on, as the menu showed it: the local
-    /// session's id for Stop, the talk show's id for the room's Stop
-    /// recording ([`Self::with_room_show`]). A click queued before that one
-    /// ended never stops the next ([`stop_still_meant`]). None while no stop
-    /// shows.
-    pub stop_session: Option<String>,
+    /// What the stop entry acts on, as the menu showed it: the local session
+    /// (or the start that becomes it) for Stop, the talk show for the room's
+    /// Stop recording ([`Self::with_room_show`]). A click queued before that
+    /// one ended never stops the next (`Studio::request_stop_of`). None while
+    /// no stop shows.
+    pub stop_target: Option<StopTarget>,
 }
 
-/// A click on one of the menu's commands, with the session its Stop entry
-/// was for when the menu opened ([`OpenedStop`]).
+/// A click on one of the menu's commands, with what its Stop entry was for
+/// when the menu opened ([`OpenedStop`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusItemClick {
     pub command: StatusItemCommand,
-    pub stop_session: Option<String>,
+    pub stop_target: Option<StopTarget>,
 }
 
-/// Whether a Stop clicked while the menu showed `shown` still means the
-/// session running now: a different session (one that started after the
-/// clicked one ended) is never stopped by it. A click with no session known
-/// (a start not yet named) acts as the Studio's own button does. Pure.
-pub fn stop_still_meant(shown: Option<&str>, current: Option<&str>) -> bool {
-    match shown {
-        None => true,
-        Some(shown) => current == Some(shown),
-    }
-}
-
-/// The session an open menu's Stop stays with. The menu's words follow the
+/// What an open menu's Stop stays with. The menu's words follow the
 /// Studio while it is open, so a recording that ends and another that begins
 /// under the pointer read as one Stop row: the click means the one the person
 /// opened the menu on (or the first one shown since), never the later one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpenedStop(Option<String>);
+pub struct OpenedStop(Option<StopTarget>);
 
 impl OpenedStop {
     /// The menu opens while it shows `shown`.
-    pub fn open(&mut self, shown: Option<&str>) {
-        self.0 = shown.map(str::to_string);
+    pub fn open(&mut self, shown: Option<&StopTarget>) {
+        self.0 = shown.cloned();
     }
 
     /// The menu's model changed to one that shows `shown`.
-    pub fn follow(&mut self, shown: Option<&str>) {
+    pub fn follow(&mut self, shown: Option<&StopTarget>) {
         if self.0.is_none() {
             self.open(shown);
         }
     }
 
     /// What a Stop clicked now is for.
-    pub fn session(&self) -> Option<&str> {
-        self.0.as_deref()
+    pub fn target(&self) -> Option<&StopTarget> {
+        self.0.as_ref()
     }
 }
 
@@ -289,11 +278,19 @@ impl StatusItemModel {
         go_live_pending: bool,
         now: DateTime<Utc>,
     ) -> Self {
-        let transport = TransportView::from_snapshot(
+        let mut transport = TransportView::from_snapshot(
             snapshot,
             &StartGates::of_snapshot(snapshot),
             go_live_pending,
         );
+        // A Go Live taking over from the Clips buffer shows the buffer's last
+        // statuses. The Studio has its Go Live button for that; the menu has
+        // this row only, so it says the start as it says Record's.
+        if transport.record_state == RecordButtonState::Idle
+            && snapshot.session.pending_intent.is_some()
+        {
+            transport.record_state = RecordButtonState::Starting;
+        }
         let status = StatusBarView::from_snapshot(snapshot, now);
         let mut model = Self::compose(
             &transport,
@@ -311,8 +308,8 @@ impl StatusItemModel {
                 }
             )
         });
-        model.stop_session = shows_stop
-            .then(|| snapshot.session.status.session_id.clone())
+        model.stop_target = shows_stop
+            .then(|| snapshot.session.stop_target.clone())
             .flatten();
         model
     }
@@ -438,7 +435,7 @@ impl StatusItemModel {
             label: accessible_name(word),
             entries,
             pulse: status.pulse,
-            stop_session: None,
+            stop_target: None,
         }
     }
 
@@ -456,7 +453,7 @@ impl StatusItemModel {
             )
         });
         if stops_room {
-            self.stop_session = show_id;
+            self.stop_target = show_id.map(StopTarget::Show);
         }
         self
     }
@@ -512,11 +509,9 @@ fn snapshot_records(snapshot: &StudioSnapshot) -> bool {
     match session.status.state {
         RecordingState::Recording => true,
         RecordingState::Streaming => false,
-        _ => match session.intent {
+        _ => match session.pending_intent.or(session.intent) {
             Some(intent) => intent.record,
-            // Never the Clips buffer's status, nor a session's that ended: a
-            // Record start hands the buffer over, and its last status lands
-            // in the middle of the start.
+            // Never the Clips buffer's status, nor a session's that ended.
             None if session.owns_transport() && session.status.session_id.is_some() => {
                 session.status.output_path.is_some()
             }
@@ -540,9 +535,12 @@ mod tests {
     use super::*;
     use crate::desktop::menu::MenuRole;
     use crate::studio::Connection;
-    use crate::studio::session::{RECORDING_STOPS_TOO, SessionStartIntent, initial_status};
+    use crate::studio::session::{
+        RECORDING_STOPS_TOO, SessionStartIntent, SessionState, initial_status,
+    };
     use crate::studio::test_support::{health, ready_snapshot, set_status};
     use chrono::TimeZone;
+    use std::time::Instant;
     use videorc_protocol::{RecordingState, RecordingStatus};
 
     fn now() -> DateTime<Utc> {
@@ -859,16 +857,43 @@ mod tests {
     }
 
     #[test]
-    fn the_clips_buffer_s_last_status_never_dims_a_record_start() {
-        // Record hands the buffer over: its idle status, with no file, lands
-        // while the start is pending and takes the start's intent with it.
-        let mut snapshot = running(RecordingState::Idle, false);
-        snapshot.session.status.replay_only = true;
-        snapshot.session.status.output_path = None;
-        snapshot.session.start_pending = true;
-        snapshot.session.intent = None;
-        snapshot.settings.capture.record_enabled = true;
-        assert_eq!(model(&snapshot).icon, StatusItemIcon::Recording);
+    fn the_clips_buffer_s_last_status_never_hides_what_a_start_asked_for() {
+        // A start hands the buffer over: its idle status, with no file, lands
+        // while the start is pending. What the start asked for is the
+        // picture, whatever the saved switch says.
+        for (intent, icon) in [
+            (SessionStartIntent::RECORD, StatusItemIcon::Recording),
+            (
+                SessionStartIntent::livestream(true),
+                StatusItemIcon::Recording,
+            ),
+            (SessionStartIntent::livestream(false), StatusItemIcon::Idle),
+        ] {
+            let mut session = SessionState::new();
+            let buffer = |state| RecordingStatus {
+                replay_only: true,
+                output_path: None,
+                ..status(state, false)
+            };
+            session.apply_reported_status(buffer(RecordingState::Recording), Instant::now());
+            assert!(session.begin_start(intent));
+            for state in [RecordingState::Stopping, RecordingState::Idle] {
+                session.apply_reported_status(buffer(state.clone()), Instant::now());
+                let mut snapshot = ready_snapshot();
+                set_status(&mut snapshot, session.status().clone());
+                snapshot.session.start_pending = session.start_pending();
+                snapshot.session.intent = session.active_intent();
+                snapshot.session.pending_intent = session.pending_intent();
+                snapshot.settings.capture.record_enabled = !intent.record;
+                let item = model(&snapshot);
+                assert_eq!(item.icon, icon, "{intent:?} {state:?}");
+                assert_eq!(
+                    primary(&item),
+                    (STARTING_LABEL, StatusItemCommand::Record, false),
+                    "{intent:?} {state:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -889,29 +914,39 @@ mod tests {
 
     #[test]
     fn an_open_menu_s_stop_stays_with_the_session_it_opened_on() {
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| StopTarget::Session(id.to_string()));
         let mut opened = OpenedStop::default();
-        opened.open(Some("a"));
+        opened.open(Some(&a));
         // "a" ends and "b" begins while the menu is open.
         opened.follow(None);
-        opened.follow(Some("b"));
-        assert_eq!(opened.session(), Some("a"));
+        opened.follow(Some(&b));
+        assert_eq!(opened.target(), Some(&a));
         // Opened again, it is "b"'s.
-        opened.open(Some("b"));
-        assert_eq!(opened.session(), Some("b"));
+        opened.open(Some(&b));
+        assert_eq!(opened.target(), Some(&b));
         // Opened on Start recording: the first session shown since.
         opened.open(None);
-        assert_eq!(opened.session(), None);
-        opened.follow(Some("c"));
-        opened.follow(Some("d"));
-        assert_eq!(opened.session(), Some("c"));
+        assert_eq!(opened.target(), None);
+        opened.follow(Some(&c));
+        opened.follow(Some(&d));
+        assert_eq!(opened.target(), Some(&c));
     }
 
     #[test]
     fn the_stop_entry_names_the_session_it_acts_on() {
         let item = model(&running(RecordingState::Recording, false));
-        assert_eq!(item.stop_session.as_deref(), Some("s"));
+        assert_eq!(item.stop_target, Some(StopTarget::Session("s".into())));
+        // A start the backend has not named yet is named by its number.
+        let mut starting = running(RecordingState::Starting, false);
+        starting.session.status.session_id = None;
+        starting.session.start_pending = true;
+        starting.session.stop_target = Some(StopTarget::Start(3));
+        starting.session.intent = Some(SessionStartIntent::livestream(true));
+        let item = model(&starting);
+        assert_eq!(primary(&item).1, StatusItemCommand::Stop);
+        assert_eq!(item.stop_target, Some(StopTarget::Start(3)));
         // Nothing to stop, nothing named.
-        assert_eq!(model(&ready_snapshot()).stop_session, None);
+        assert_eq!(model(&ready_snapshot()).stop_target, None);
         // The room's recording is not the local session.
         let item = StatusItemModel::from_snapshot(
             &ready_snapshot(),
@@ -919,7 +954,7 @@ mod tests {
             false,
             now(),
         );
-        assert_eq!(item.stop_session, None);
+        assert_eq!(item.stop_target, None);
     }
 
     #[test]
@@ -928,21 +963,11 @@ mod tests {
         let item =
             StatusItemModel::from_snapshot(&ready_snapshot(), Some(&recording), false, now())
                 .with_room_show(Some("show-a".into()));
-        assert_eq!(item.stop_session.as_deref(), Some("show-a"));
+        assert_eq!(item.stop_target, Some(StopTarget::Show("show-a".into())));
         // No room recording: the show is not the stop's.
         let item =
             model(&running(RecordingState::Recording, false)).with_room_show(Some("show-a".into()));
-        assert_eq!(item.stop_session.as_deref(), Some("s"));
-    }
-
-    #[test]
-    fn a_stop_clicked_for_one_session_never_stops_the_next() {
-        assert!(stop_still_meant(Some("a"), Some("a")));
-        assert!(!stop_still_meant(Some("a"), Some("b")));
-        assert!(!stop_still_meant(Some("a"), None));
-        // No session known at the click: as the Studio's own button.
-        assert!(stop_still_meant(None, Some("b")));
-        assert!(stop_still_meant(None, None));
+        assert_eq!(item.stop_target, Some(StopTarget::Session("s".into())));
     }
 
     #[test]

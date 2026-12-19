@@ -508,6 +508,13 @@ try {
     (i) => reads(i, { icon: 'idle', title: 'Start recording' }),
     'the item idle while its menu is open'
   )
+  // The row under the pointer now starts one: the menu was opened to stop.
+  await smokeCommand('status-item-activate', { title: 'Start recording', phase: 'pick' })
+  for (let reads = 0; reads < 5; reads += 1) {
+    const still = await studioState()
+    assert.ok(idle(still), 'a menu opened on Stop recording must not start one')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
   await smokeCommand('studio-record')
   await waitItem(
     (i) => reads(i, { icon: 'recording', title: 'Stop recording' }),

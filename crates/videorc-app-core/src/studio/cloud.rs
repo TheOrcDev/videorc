@@ -136,6 +136,18 @@ pub(crate) fn room_holds_camera(status: &CloudStatus) -> bool {
         .is_some_and(|phase| phase != "closed")
 }
 
+/// How [`Studio::end_talk_show_livestream`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TalkShowEnd {
+    /// The cloud confirmed the show's platform legs stopped.
+    Ended,
+    /// It did not end: a toast said why, or nothing was on air.
+    Failed,
+    /// The show the stop was held to is over or another one is the room's:
+    /// nothing was ended.
+    Gone,
+}
+
 /// Active talk-show livestream session id (`talkShowSessionRef.current` with
 /// `streamUrl` live): `show.id` while the room's platform legs are on air.
 pub(crate) fn talk_show_live_session_id(status: Option<&CloudStatus>) -> Option<String> {
@@ -526,13 +538,22 @@ impl<B: StudioBackend> Studio<B> {
     /// complete YouTube broadcasts and release saved X preparations. A failed
     /// or unconfirmed leg stop completes nothing and leaves the platform owner
     /// intact for retry.
-    pub async fn end_talk_show_livestream(&self) -> bool {
+    ///
+    /// `expected` holds it to that show (a stop named for one, or one that
+    /// runs after another one's, plan 265): another show is left on air, with
+    /// no toast, and the backend holds it to that show too, since our status
+    /// can lag a show it has already moved on from.
+    pub(super) async fn end_talk_show_livestream(&self, expected: Option<&str>) -> TalkShowEnd {
         let state = self.cloud_now();
-        let Some(session_id) = talk_show_live_session_id(state.status.as_ref()) else {
-            return false;
+        let live = talk_show_live_session_id(state.status.as_ref());
+        if expected.is_some() && live.as_deref() != expected {
+            return TalkShowEnd::Gone;
+        }
+        let Some(session_id) = live else {
+            return TalkShowEnd::Failed;
         };
         if state.handed_off.contains(&session_id) {
-            return false;
+            return TalkShowEnd::Failed;
         }
         self.platform.next_run();
         self.end_x_for_talk_show(&session_id).await;
@@ -543,13 +564,27 @@ impl<B: StudioBackend> Studio<B> {
                     .id(CLOUD_TOAST_ID)
                     .finish(),
             )]);
-            return false;
+            return TalkShowEnd::Failed;
         }
-        let ended = match self.cloud_request(SHOW_LEGS_END, Value::Null).await {
+        let params = expected.map_or(Value::Null, |show| json!({ "showId": show }));
+        let ended = match self.cloud_request(SHOW_LEGS_END, params).await {
             Ok(status) => status,
             Err(error) => {
+                // The show ended while the request was out, and the request
+                // failed with it: not a failed stop.
+                let now = self.cloud_now().status;
+                if expected.is_some_and(|show| show_gone(now.as_ref(), show)) {
+                    self.config.logger.warn(format!(
+                        "Studio: \"{SHOW_LEGS_END}\" failed for a show that is over ({}).",
+                        error.message
+                    ));
+                    if now.is_some_and(|now| show_over(state.status.as_ref(), &now, &session_id)) {
+                        self.complete_talk_show_after_legs_end(&session_id).await;
+                    }
+                    return TalkShowEnd::Gone;
+                }
                 self.toast_cloud_error(&error, "end", "the livestream");
-                return false;
+                return TalkShowEnd::Failed;
             }
         };
         let legs_stopped = ended.show.as_ref().map(|show| show.id.as_str())
@@ -560,6 +595,18 @@ impl<B: StudioBackend> Studio<B> {
                 .and_then(|room| room.get("live"))
                 .and_then(Value::as_bool)
                 == Some(false);
+        if !legs_stopped && expected.is_some_and(|show| show_gone(Some(&ended), show)) {
+            // While a stop runs, a status that ends its show leaves the
+            // show's cleanup to it (`commit_cloud_status`). Read against the
+            // status from before the request: the event that ended the show
+            // can land ahead of this answer.
+            let over = show_over(state.status.as_ref(), &ended, &session_id);
+            self.commit_cloud(ended).await;
+            if over {
+                self.complete_talk_show_after_legs_end(&session_id).await;
+            }
+            return TalkShowEnd::Gone;
+        }
         let holds_camera = room_holds_camera(&ended);
         let open = room_open(&ended);
         self.feed_dashboard_cloud(&ended);
@@ -575,7 +622,7 @@ impl<B: StudioBackend> Studio<B> {
                     .id(CLOUD_TOAST_ID)
                     .finish(),
             )]);
-            return false;
+            return TalkShowEnd::Failed;
         }
         if let Some(owner) = terminal {
             if let Err(message) = self.settle_claimed_owner_with_skip_x(owner, true).await {
@@ -584,7 +631,7 @@ impl<B: StudioBackend> Studio<B> {
         } else {
             self.complete_talk_show_after_legs_end(&session_id).await;
         }
-        true
+        TalkShowEnd::Ended
     }
 
     /// `handOffCloudShow` (plan 243 C5): true when this computer stopped
@@ -926,12 +973,23 @@ impl<B: StudioBackend> Studio<B> {
 
 /// Whether the show `expected` names is gone from `status`: another show is
 /// the room's, or its room has closed. A room still closing is not gone (a
-/// Close that fails opens it again). Pure.
+/// Close that fails opens it again), nor is one another device took over:
+/// that show runs on. Pure.
 fn show_gone(status: Option<&CloudStatus>, expected: &str) -> bool {
     let show = status
         .and_then(|status| status.show.as_ref())
         .map(|show| show.id.as_str());
-    show != Some(expected) || talk_show_room(status).phase == "closed"
+    if show != Some(expected) {
+        return true;
+    }
+    talk_show_room(status).phase == "closed"
+        && status.is_some_and(|status| status.stopped_by.is_none())
+}
+
+/// Whether `now` says the show `show`, on air in `before`, ended, so its
+/// platform cleanup is due. Pure.
+fn show_over(before: Option<&CloudStatus>, now: &CloudStatus, show: &str) -> bool {
+    cloud_terminal_owner(before, now).as_deref() == Some(show)
 }
 
 #[cfg(test)]
@@ -964,10 +1022,15 @@ mod tests {
             "recording": { "active": true }
         }));
         assert!(show_gone(Some(&closed), "a"), "the room came down first");
+        let taken_over = status(json!({
+            "phase": "resumable", "show": { "id": "a", "kind": "talk" },
+            "stoppedBy": "taken-over"
+        }));
+        assert!(!show_gone(Some(&taken_over), "a"), "it runs on elsewhere");
         assert!(show_gone(None, "a"));
     }
     use crate::studio::test_support::Silent;
-    use crate::studio::{Studio, StudioConfig};
+    use crate::studio::{StopOrigin, StopOutcome, StopTarget, Studio, StudioConfig};
 
     #[test]
     fn the_focus_check_waits_ten_seconds_unless_the_clock_went_back() {
@@ -979,14 +1042,20 @@ mod tests {
 
     struct TalkShowStopBackend {
         calls: Mutex<Vec<String>>,
+        /// What each `cloud.show.legs.end` was sent with.
+        legs_params: Mutex<Vec<Value>>,
         legs_answer: Mutex<Result<Value, RpcError>>,
+        /// Holds that answer until the test lets go.
+        legs_gate: tokio::sync::Mutex<()>,
     }
 
     impl TalkShowStopBackend {
         fn new(legs_answer: Result<Value, RpcError>) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                legs_params: Mutex::new(Vec::new()),
                 legs_answer: Mutex::new(legs_answer),
+                legs_gate: tokio::sync::Mutex::new(()),
             }
         }
 
@@ -1053,14 +1122,14 @@ mod tests {
         ) -> Result<videorc_protocol::PreviewScreenStatus, RpcError> {
             Silent.preview_screen_start(params).await
         }
-        async fn livestream_request(
-            &self,
-            method: &str,
-            _params: Value,
-        ) -> Result<Value, RpcError> {
+        async fn livestream_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
             self.calls.lock().unwrap().push(method.to_string());
             match method {
-                SHOW_LEGS_END => self.legs_answer.lock().unwrap().clone(),
+                SHOW_LEGS_END => {
+                    self.legs_params.lock().unwrap().push(params);
+                    let _let_go = self.legs_gate.lock().await;
+                    self.legs_answer.lock().unwrap().clone()
+                }
                 crate::livestream::methods::X_END => Ok(json!({ "message": "X broadcast ended." })),
                 crate::livestream::methods::YOUTUBE_TRANSITION => {
                     Ok(json!({ "lifecycleStatus": "complete" }))
@@ -1175,7 +1244,10 @@ mod tests {
             streaming: prepared_x_and_youtube_streaming(),
         });
 
-        assert!(studio.end_talk_show_livestream().await);
+        assert_eq!(
+            studio.end_talk_show_livestream(None).await,
+            TalkShowEnd::Ended
+        );
         assert_eq!(
             backend.calls(),
             vec![
@@ -1204,7 +1276,10 @@ mod tests {
             streaming: prepared_x_and_youtube_streaming(),
         });
 
-        assert!(!studio.end_talk_show_livestream().await);
+        assert_eq!(
+            studio.end_talk_show_livestream(None).await,
+            TalkShowEnd::Failed
+        );
         assert_eq!(
             backend.calls(),
             vec![crate::livestream::methods::X_END, SHOW_LEGS_END]
@@ -1228,8 +1303,190 @@ mod tests {
             true
         });
 
-        assert!(!studio.end_talk_show_livestream().await);
+        assert_eq!(
+            studio.end_talk_show_livestream(None).await,
+            TalkShowEnd::Failed
+        );
         assert!(backend.calls().is_empty());
+    }
+
+    /// A Studio with the talk show "show-a" on air and its YouTube and X
+    /// broadcasts prepared; `legs.end` answers `answer`.
+    async fn show_a_on_air(
+        answer: Result<Value, RpcError>,
+    ) -> (Arc<TalkShowStopBackend>, Studio<TalkShowStopBackend>) {
+        let backend = Arc::new(TalkShowStopBackend::new(answer));
+        let studio = Studio::new(backend.clone(), StudioConfig::default());
+        connect_test_studio(&studio);
+        studio
+            .commit_cloud(live_talk_show_status("show-a", true, "open"))
+            .await;
+        studio.platform.install(Owner {
+            session_id: "show-a".into(),
+            streaming: prepared_x_and_youtube_streaming(),
+        });
+        (backend, studio)
+    }
+
+    /// The menu bar's End livestream for "show-a", asked and answered.
+    async fn confirm_end_of_show_a(studio: &Studio<TalkShowStopBackend>) -> bool {
+        let target = Some(StopTarget::Show("show-a".to_string()));
+        assert!(matches!(
+            studio.request_stop_of(StopOrigin::MenuBar, target).await,
+            StopOutcome::Confirm(_)
+        ));
+        studio.confirm_stop().await.0
+    }
+
+    #[tokio::test]
+    async fn only_a_stop_held_to_a_show_names_it_to_the_backend() {
+        let ended = json!({
+            "show": { "id": "show-a", "state": "open" },
+            "room": { "phase": "open", "live": false }
+        });
+        let (backend, studio) = show_a_on_air(Ok(ended.clone())).await;
+        assert!(confirm_end_of_show_a(&studio).await);
+        assert_eq!(
+            *backend.legs_params.lock().unwrap(),
+            [json!({ "showId": "show-a" })]
+        );
+
+        // The Studio's own button names nothing.
+        let (backend, studio) = show_a_on_air(Ok(ended)).await;
+        assert!(studio.stop().await);
+        assert_eq!(*backend.legs_params.lock().unwrap(), [Value::Null]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_end_the_backend_finds_for_another_show_ends_nothing() {
+        // Our status still reads "show-a"; the backend has moved on to
+        // "show-b", sends nothing for the named show and answers its status.
+        let (backend, studio) = show_a_on_air(Ok(json!({
+            "show": { "id": "show-b", "state": "live" },
+            "room": { "phase": "open", "live": true }
+        })))
+        .await;
+        let mut notices = studio.notices();
+        assert!(confirm_end_of_show_a(&studio).await, "not a failed stop");
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|method| method == crate::livestream::methods::YOUTUBE_TRANSITION),
+            "nothing says show-a ended, so its broadcast is not completed"
+        );
+        assert!(studio.platform.claim("show-a").is_some());
+        assert_eq!(
+            talk_show_live_session_id(studio.cloud_now().status.as_ref()).as_deref(),
+            Some("show-b"),
+            "show-b reads on air at once"
+        );
+        while let Ok(command) = notices.try_recv() {
+            let said = format!("{command:?}");
+            assert!(!said.contains("Couldn't end"), "{said}");
+        }
+        assert!(!studio.snapshot().session.stop_pending);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_end_for_a_show_that_ended_meanwhile_still_completes_it() {
+        // The show ended while the question was up: the stop in flight keeps
+        // the status's own cleanup away, so this one does it.
+        let (backend, studio) = show_a_on_air(Ok(json!({
+            "phase": "off", "endReason": "host"
+        })))
+        .await;
+        assert!(confirm_end_of_show_a(&studio).await);
+        assert_eq!(
+            backend.calls().last().map(String::as_str),
+            Some(crate::livestream::methods::YOUTUBE_TRANSITION)
+        );
+        assert!(studio.platform.claim("show-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_end_overtaken_by_the_show_s_own_end_still_completes_it() {
+        // The status that ended the show lands before the request's answer,
+        // which is that status again, or the failure of a dropped socket.
+        let over = json!({ "phase": "off", "endReason": "host" });
+        let dropped = RpcError::new(SHOW_LEGS_END, "cloud-legs-end-failed", "Not connected");
+        for answer in [Ok(over.clone()), Err(dropped)] {
+            let (backend, studio) = show_a_on_air(answer).await;
+            let gate = backend.legs_gate.lock().await;
+            let mut end = std::pin::pin!(confirm_end_of_show_a(&studio));
+            assert!(futures_util::poll!(end.as_mut()).is_pending());
+            assert!(backend.calls().iter().any(|method| method == SHOW_LEGS_END));
+            studio
+                .commit_cloud(CloudStatus::from_value(&over).unwrap())
+                .await;
+            drop(gate);
+            assert!(end.await);
+            assert_eq!(
+                backend.calls().last().map(String::as_str),
+                Some(crate::livestream::methods::YOUTUBE_TRANSITION)
+            );
+            assert!(studio.platform.claim("show-a").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_for_a_show_another_device_took_over_is_not_a_success() {
+        // Taken over while the request was out: the backend holds no room,
+        // but the show is still on air from the other device.
+        let (backend, studio) = show_a_on_air(Ok(json!({
+            "phase": "resumable",
+            "show": { "id": "show-a", "state": "live" },
+            "stoppedBy": "taken-over"
+        })))
+        .await;
+        let mut notices = studio.notices();
+        assert!(!confirm_end_of_show_a(&studio).await);
+        let mut said = Vec::new();
+        while let Ok(command) = notices.try_recv() {
+            said.push(format!("{command:?}"));
+        }
+        assert!(
+            said.iter()
+                .any(|line| line.contains("Couldn't end the livestream")),
+            "{said:?}"
+        );
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|method| method == crate::livestream::methods::YOUTUBE_TRANSITION)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_for_a_show_no_longer_on_air_sends_nothing() {
+        let (backend, studio) = show_a_on_air(Err(RpcError::not_connected(SHOW_LEGS_END))).await;
+        studio
+            .commit_cloud(live_talk_show_status("show-b", true, "open"))
+            .await;
+        assert_eq!(
+            studio.end_talk_show_livestream(Some("show-a")).await,
+            TalkShowEnd::Gone
+        );
+        assert!(backend.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_end_of_the_named_show_is_still_a_failure() {
+        let (_backend, studio) = show_a_on_air(Err(RpcError::new(
+            SHOW_LEGS_END,
+            "cloud-error",
+            "Legs failed to stop",
+        )))
+        .await;
+        assert_eq!(
+            studio.end_talk_show_livestream(Some("show-a")).await,
+            TalkShowEnd::Failed
+        );
+        assert!(
+            studio.platform.claim("show-a").is_some(),
+            "kept for a retry"
+        );
     }
 
     /// Answers the ring's Stop with an idle status, refuses every cloud

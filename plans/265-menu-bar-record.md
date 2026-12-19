@@ -56,21 +56,37 @@
   livestream dialog is seen. A refused start shows the main window and the
   same start-blocked dialog ⌘K shows. `RecordOrigin::MenuBar` names "the
   menu bar" in the Record log line. Quit goes through
-  `ExitGuard::request_quit`. A click carries the session its Stop entry
-  showed (`StatusItemClick`, `stop_session`), and the Stop runs only while
-  that session is still the one running (`stop_still_meant`), checked again
-  by the Studio once the stop has waited for any start in flight
-  (`Studio::request_stop_of`, `stop_of`): a click queued before its session
-  ended never stops the next one, and never ends a talk show begun since. The
-  session is the one the menu opened on (`OpenedStop`, set from the menu's
+  `ExitGuard::request_quit`. A click carries what its Stop entry was for
+  (`StatusItemClick`, `StopTarget`): the local session by its id, the start
+  in flight by its number until the backend has named its session (a Cancel
+  livestream then cancels that start, as the Studio's button does, B-16, and
+  never a later one), or the room's talk show. The Studio stops only that one
+  (`Studio::request_stop_of`, `stop_of`): it checks under the lock the
+  question is built under, under the lock the stop is marked under, and once
+  the stop has waited for any start in flight, and the backend checks last
+  (`session.stop`'s `expectedSessionId`, `stop_recording_of`), before it
+  touches the chat or the capture. So a click queued before its session ended
+  never stops the next one, asks about it, or ends a talk show begun since.
+  The target is the one the menu opened on (`OpenedStop`, set from the menu's
   `menuWillOpen:`): the main queue runs while a menu tracks (probed on macOS
   26, 2026-12-19), so a recording can end and another begin under the pointer.
-  The End livestream question keeps the session through its answer
-  (`stop_question_session`), and a Studio Stop that joined a stop which stood
-  down runs after it instead of taking its answer. The room's Stop recording is held to its
-  show the same way (`with_room_show`, `stop_cloud_recording_of`). A Cancel
-  livestream clicked before the start has a session id cancels the start in
-  flight, as the Studio's button does (B-16).
+  The End livestream question keeps the target through its answer
+  (`stop_question_target`). A stop that joins one on its way takes its answer
+  only when that one was sent for the same session; otherwise it runs after
+  it, held to its own session. Any other unnamed stop
+  (the Studio's button, a hotkey, a remote) names nothing to the backend. A click whose row changed kind under the pointer (Stop recording
+  became Start recording, or the room's became the local session's) does
+  nothing (`click_means_its_row`). The room's
+  Stop recording is held to its show the same way (`with_room_show`,
+  `stop_cloud_recording_of`). The menu offers no End livestream for a talk
+  show, but a Stop that runs after another one's can end one, so that is held
+  to its show too (`end_talk_show_livestream`),
+  and the backend checks `showId` under the lock it takes the show's control
+  from (`recording_stop_of`, `legs_end_of`). An answer settles only the show
+  it was sent for, so a show that took the room meanwhile keeps its
+  destinations, its chat and "on air". The app assumes the backend it ships
+  with; `--backend` with an older build ignores both names, as it would any
+  newer parameter.
 - **D5. SF Symbols, red only while recording or on air.** A stream-only
   start or stop writes no file, so it shows the idle picture beside its
   words ("Starting…", "Stopping…"), never the recording one. Idle is

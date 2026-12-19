@@ -2110,6 +2110,11 @@ export interface SimulcastParams {
 export interface SessionStopParams {
   /** Renderer Stop click timestamp (epoch ms) for stop-latency attribution. */
   requestedAtMs?: number
+  /**
+   * The only session this stop may end (plan 265; the GPUI app's menu bar item sends it). While
+   * another one runs nothing is stopped, and the answer is that one's status.
+   */
+  expectedSessionId?: string
 }
 
 /** One phase boundary of a start/stop latency timeline (ms since backend admission). */

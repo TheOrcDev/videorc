@@ -24,10 +24,8 @@ use chrono::Utc;
 use gpui::{App, AsyncApp, WeakEntity};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use videorc_app_core::desktop::status_item::{
-    StatusItemClick, StatusItemCommand, StatusItemModel, stop_still_meant,
-};
-use videorc_app_core::studio::StopOutcome;
+use videorc_app_core::desktop::status_item::{StatusItemClick, StatusItemCommand, StatusItemModel};
+use videorc_app_core::studio::{StopOutcome, StopTarget};
 use videorc_app_core::{StartOutcome, StopOrigin};
 
 use crate::app::exit::ExitGuard;
@@ -260,13 +258,37 @@ fn call_for(command: StatusItemCommand) -> MenuCall {
     }
 }
 
+/// Whether a click still means its row: a menu opened on one kind of row can
+/// show another under the pointer by the click. Start recording is never for
+/// a person who opened it to stop something, Stop never for the room's
+/// recording, nor the room's Stop recording for a local session. Which
+/// session a Stop is for is the Studio's to check. Pure.
+fn click_means_its_row(call: MenuCall, stop_target: Option<&StopTarget>) -> bool {
+    match call {
+        MenuCall::Start => stop_target.is_none(),
+        MenuCall::Stop(_) => !matches!(stop_target, Some(StopTarget::Show(_))),
+        MenuCall::StopCloudRecording => {
+            matches!(stop_target, None | Some(StopTarget::Show(_)))
+        }
+        MenuCall::ShowMainWindow | MenuCall::Quit => true,
+    }
+}
+
 /// One command from the menu.
 fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
     let StatusItemClick {
         command,
-        stop_session,
+        stop_target,
     } = click;
-    match call_for(command) {
+    let call = call_for(command);
+    if !click_means_its_row(call, stop_target.as_ref()) {
+        eprintln!(
+            "[videorc-app] {}: the menu bar's row changed before the click; ignored",
+            command.as_str()
+        );
+        return;
+    }
+    match call {
         MenuCall::Start => {
             let studio = setup.studio.clone();
             let job = setup
@@ -289,25 +311,13 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
         }
         MenuCall::Stop(origin) => {
             let studio = setup.studio.clone();
-            let job = setup.runtime.spawn(async move {
-                // The session ended since the click and another began: the
-                // click was for the one that ended, never this one.
-                let current = studio.snapshot().session.status.session_id;
-                if !stop_still_meant(stop_session.as_deref(), current.as_deref()) {
-                    return None;
-                }
-                // Checked again once the stop has waited for any start in
-                // flight: a session begun in between is never stopped.
-                Some(studio.request_stop_of(origin, stop_session).await)
-            });
+            // Only what the menu showed: the Studio never stops one begun
+            // since.
+            let job = setup
+                .runtime
+                .spawn(async move { studio.request_stop_of(origin, stop_target).await });
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let Ok(outcome) = job.await else {
-                    return;
-                };
-                let Some(outcome) = outcome else {
-                    eprintln!(
-                        "[videorc-app] Stop: the session the menu bar showed has ended; the new one keeps going"
-                    );
                     return;
                 };
                 eprintln!("[videorc-app] Stop: {outcome:?} (from the menu bar)");
@@ -319,10 +329,14 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
             .detach();
         }
         MenuCall::StopCloudRecording => {
+            let show = match stop_target {
+                Some(StopTarget::Show(show)) => Some(show),
+                _ => None,
+            };
             let studio = setup.studio.clone();
             setup.runtime.spawn(async move {
                 // Only the show the menu showed: never one begun since.
-                let stopped = studio.stop_cloud_recording_of(stop_session).await;
+                let stopped = studio.stop_cloud_recording_of(show).await;
                 eprintln!(
                     "[videorc-app] Stop cloud recording: stopped={stopped} (from the menu bar)"
                 );
@@ -393,7 +407,7 @@ mod tests {
                 title: word.to_string(),
             }],
             pulse: false,
-            stop_session: None,
+            stop_target: None,
         }
     }
 
@@ -519,6 +533,26 @@ mod tests {
             MenuCall::ShowMainWindow
         );
         assert_eq!(call_for(StatusItemCommand::Quit), MenuCall::Quit);
+    }
+
+    #[test]
+    fn a_click_on_a_row_that_changed_under_the_pointer_does_nothing() {
+        let session = StopTarget::Session("a".into());
+        let start = StopTarget::Start(1);
+        let show = StopTarget::Show("show-a".into());
+        let targets = [None, Some(&session), Some(&start), Some(&show)];
+        let means = |call| targets.map(|target| click_means_its_row(call, target));
+        assert_eq!(means(MenuCall::Start), [true, false, false, false]);
+        assert_eq!(
+            means(MenuCall::Stop(StopOrigin::MenuBar)),
+            [true, true, true, false]
+        );
+        assert_eq!(
+            means(MenuCall::StopCloudRecording),
+            [true, false, false, true]
+        );
+        assert_eq!(means(MenuCall::ShowMainWindow), [true; 4]);
+        assert_eq!(means(MenuCall::Quit), [true; 4]);
     }
 
     #[test]

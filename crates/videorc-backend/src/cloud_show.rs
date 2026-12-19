@@ -6537,6 +6537,9 @@ mod tests {
         stages: Vec<Value>,
         /// Every `POST …/legs/end` body, in order.
         legs_ends: Vec<Value>,
+        /// Runs once as the next `POST …/legs/end` is taken, before its
+        /// answer lands.
+        during_legs_end: Option<Box<dyn FnOnce() + Send>>,
         /// Every `POST …/recording` `on`, in order.
         recordings: Vec<bool>,
         /// Answers for the next stage, legs/end and recording calls, in the
@@ -6973,9 +6976,15 @@ mod tests {
             _show_id: &str,
             body: &DestinationsBody,
         ) -> std::result::Result<ControlRevAnswer, CloudApiError> {
-            let mut managed = self.managed.lock().unwrap();
-            managed.legs_ends.push(body.as_json().clone());
-            managed.route_answer()
+            let during = {
+                let mut managed = self.managed.lock().unwrap();
+                managed.legs_ends.push(body.as_json().clone());
+                managed.during_legs_end.take()
+            };
+            if let Some(during) = during {
+                during();
+            }
+            self.managed.lock().unwrap().route_answer()
         }
 
         async fn set_recording(
@@ -8168,12 +8177,12 @@ mod tests {
         // desktop reads off air, the room stays open, the destinations are
         // forgotten so the next Go Live hands fresh ones over.
         let context = harness.context.clone();
-        let end = tokio::spawn(async move { context.legs_end().await });
+        let end = tokio::spawn(async move { context.legs_end_of(None).await });
         let frame = server.next_frame().await;
         assert_eq!(frame["kind"], "legs.end");
         assert_eq!(frame.as_object().unwrap().len(), 3, "no payload: {frame}");
         server.send(json!({ "t": "ack", "id": frame["id"], "ok": true }));
-        let status = end.await.unwrap().expect("legs.end is acked");
+        let status = end.await.unwrap().expect("legs.end is acked").status;
         let room = status.room.as_ref().unwrap();
         assert!(!room.live, "off air once the legs end");
         assert!(room.live_since.is_none());
@@ -8220,7 +8229,7 @@ mod tests {
         assert!(status.room.as_ref().unwrap().live_since.is_some());
         // A refusal names the runner's problem and changes nothing.
         let context = harness.context.clone();
-        let end = tokio::spawn(async move { context.legs_end().await });
+        let end = tokio::spawn(async move { context.legs_end_of(None).await });
         let frame = server.next_frame().await;
         assert_eq!(frame["kind"], "legs.end");
         server.send(
@@ -15540,7 +15549,7 @@ mod tests {
                 .await
                 .unwrap();
             harness.context.recording_start().await.unwrap();
-            harness.context.legs_end().await.unwrap();
+            harness.context.legs_end_of(None).await.unwrap();
         }
     }
 
@@ -15577,7 +15586,7 @@ mod tests {
             // The failing first request is observed while virtual time is
             // still inside the one-second retry gap.
             wait_until(|| web.destination_bodies().len() == 2).await;
-            harness.context.legs_end().await.unwrap();
+            harness.context.legs_end_of(None).await.unwrap();
             web.set_state(managed_talk_state(json!([]), true, 1));
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(
@@ -15904,7 +15913,7 @@ mod tests {
 
         // End livestream: `POST …/legs/end` with the addresses this
         // computer holds, cleared only after the answer. The room stays.
-        let status = harness.context.legs_end().await.unwrap();
+        let status = harness.context.legs_end_of(None).await.unwrap().status;
         assert_eq!(
             web.managed.lock().unwrap().legs_ends,
             vec![json!({ "destinations": [
@@ -15939,7 +15948,7 @@ mod tests {
             .unwrap()
             .route_errors
             .push_back(web_error(409, "cloud-legs-end-solo"));
-        let error = harness.context.legs_end().await.unwrap_err();
+        let error = harness.context.legs_end_of(None).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             "Couldn't end the livestream: legs.end is for talk shows; a solo show ends with show.end. Try again, or close the room."
@@ -16014,6 +16023,108 @@ mod tests {
                 .to_string(),
             "The room is closed."
         );
+    }
+
+    /// A managed room on air to two platforms.
+    async fn managed_room_on_air(harness: &Harness) {
+        managed_room(harness).await;
+        harness
+            .context
+            .talk_go_live(
+                Some("bearer".to_string()),
+                destinations(),
+                vec!["youtube".to_string(), "twitch".to_string()],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Plan 265: End livestream answered for a show that is no longer the
+    // room's sends nothing and leaves the one on air as it is.
+    #[tokio::test(start_paused = true)]
+    async fn ending_another_shows_livestream_sends_nothing() {
+        let harness = harness(true);
+        managed_room_on_air(&harness).await;
+        let web = harness.context.web.clone();
+        let generation = lock(&harness.context.slot)
+            .destinations_generation
+            .current();
+        let end = harness.context.legs_end_of(Some("sh_other")).await.unwrap();
+        assert_eq!(end.ended, None);
+        assert!(!end.chat_ends(), "the show on air keeps its chat");
+        assert!(end.status.room.as_ref().unwrap().live);
+        assert!(web.managed.lock().unwrap().legs_ends.is_empty());
+        {
+            let runtime = lock(&harness.context.slot);
+            assert_eq!(runtime.show.as_ref().unwrap().destinations.len(), 2);
+            assert_eq!(
+                runtime.destinations_generation.current(),
+                generation,
+                "its recovery is not stopped either"
+            );
+        }
+
+        // Its own show ends as any End livestream does.
+        let end = harness.context.legs_end_of(Some("sh_abc")).await.unwrap();
+        assert_eq!(end.ended.as_deref(), Some("sh_abc"));
+        assert!(end.chat_ends());
+        assert!(!end.status.room.as_ref().unwrap().live);
+        assert_eq!(web.managed.lock().unwrap().legs_ends.len(), 1);
+
+        // The room closed first: the status, not "The room is closed".
+        harness
+            .context
+            .close_room(Some("bearer".to_string()))
+            .await
+            .unwrap();
+        let end = harness.context.legs_end_of(Some("sh_abc")).await.unwrap();
+        assert_eq!(end.ended, None);
+        assert_eq!(web.managed.lock().unwrap().legs_ends.len(), 1);
+        assert_eq!(
+            harness
+                .context
+                .legs_end_of(None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The room is closed."
+        );
+    }
+
+    // The room's show is replaced while End livestream is on the wire: the
+    // answer, good or bad, settles nothing of the show that took its place.
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_to_an_ended_livestream_never_settles_the_next_show() {
+        for refused in [false, true] {
+            let harness = harness(true);
+            managed_room_on_air(&harness).await;
+            let slot = harness.context.slot.clone();
+            {
+                let mut managed = harness.context.web.managed.lock().unwrap();
+                managed.during_legs_end = Some(Box::new(move || {
+                    lock(&slot).show.as_mut().unwrap().record.id = "sh_next".to_string();
+                }));
+                if refused {
+                    managed
+                        .route_errors
+                        .push_back(web_error(409, "cloud-legs-end-solo"));
+                }
+            }
+            let end = harness.context.legs_end_of(Some("sh_abc")).await;
+            match end {
+                Ok(end) => {
+                    assert!(!refused);
+                    assert_eq!(end.ended.as_deref(), Some("sh_abc"));
+                    assert!(!end.chat_ends(), "the chat is the next show's now");
+                }
+                Err(_) => assert!(refused),
+            }
+            let runtime = lock(&harness.context.slot);
+            assert_eq!(runtime.show.as_ref().unwrap().destinations.len(), 2);
+            let room = runtime.status().room.unwrap();
+            assert!(room.live, "the next show stays on air");
+            assert_eq!(room.message, None);
+        }
     }
 
     // Wire section 2.6: Record is `POST …/recording`, and each refusal

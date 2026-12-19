@@ -1656,6 +1656,28 @@ pub(crate) fn runner_on_stage(host: &str, participants: &[RunnerParticipant]) ->
     on_stage
 }
 
+/// What [`CloudShowContext::legs_end_of`] did.
+#[derive(Debug, Clone)]
+pub struct LegsEnd {
+    pub status: CloudStatus,
+    /// The show whose platform legs ended; none when the show it was held to
+    /// is gone and nothing was sent.
+    pub ended: Option<String>,
+}
+
+impl LegsEnd {
+    /// Whether the live chat is still the ended show's to stop: no other show
+    /// took the room while the answer was out.
+    pub fn chat_ends(&self) -> bool {
+        self.ended.is_some()
+            && self
+                .status
+                .show
+                .as_ref()
+                .is_none_or(|show| Some(&show.id) == self.ended.as_ref())
+    }
+}
+
 /// What End livestream reads when the runner refused `legs.end` or never
 /// answered: the problem itself, and what to do. The legs are still up.
 pub fn legs_end_failure(problem: &str) -> String {
@@ -2873,30 +2895,55 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
     /// running cloud recording stay, and the runner's next state lists no
     /// legs. A later Go Live hands fresh destinations over. A refusal or a
     /// silent runner is reported with its reason; nothing else changes.
-    pub async fn legs_end(&self) -> Result<CloudStatus> {
-        self.open_room_show_id()?;
-        // Stop recovery before sending End, even if its answer is lost.
-        // The retained destination list still travels on a retry; legs.end
-        // does not use the generation admission gate. Re-enabling recovery
-        // on failure could restart a stream whose stop actually succeeded.
-        lock(&self.slot).destinations_generation.stop();
-        let tx = self.control_tx().map_err(anyhow::Error::msg)?;
+    ///
+    /// `show_id` holds it to that show, when the caller names one (plan 265),
+    /// as [`Self::recording_stop_of`] does: the
+    /// show is read and its control and destinations are taken under one
+    /// lock, so another show's livestream never ends, and a named show that
+    /// is gone answers the status with nothing sent. The answer settles only
+    /// the show it was sent for.
+    pub async fn legs_end_of(&self, show_id: Option<&str>) -> Result<LegsEnd> {
+        let (ended, tx, held) = {
+            let runtime = lock(&self.slot);
+            let ended = match runtime.held_talk_show_id() {
+                Some(current) if stop_reaches_show(&current, show_id) => current,
+                None if show_id.is_none() => bail!("The room is closed."),
+                _ => {
+                    return Ok(LegsEnd {
+                        status: runtime.status(),
+                        ended: None,
+                    });
+                }
+            };
+            // Stop recovery before sending End, even if its answer is lost.
+            // The retained destination list still travels on a retry;
+            // legs.end does not use the generation admission gate.
+            // Re-enabling recovery on failure could restart a stream whose
+            // stop actually succeeded.
+            runtime.destinations_generation.stop();
+            let tx = runtime
+                .control_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Videorc Cloud is not connected right now"))?;
+            // Plan 234 (wire section 2.3): the web keeps no address, so on
+            // web control the intent carries the list this computer holds,
+            // which is cleared below only after the answer. The socket's
+            // frame has no payload, as the runner expects.
+            let held = match &tx {
+                ControlHandle::Web(_) => runtime.show.as_ref().map(|show| {
+                    crate::cloud_control_web::legs_end_destinations(&show.destinations)
+                }),
+                ControlHandle::Node(_) => None,
+            };
+            (ended, tx, held)
+        };
         let id = new_intent_id();
         let mut frame = json!({ "t": "intent", "id": id, "kind": "legs.end" });
-        // Plan 234 (wire section 2.3): the web keeps no address, so on web
-        // control the intent carries the list this computer holds, which is
-        // cleared below only after the answer. The socket's frame has no
-        // payload, as the runner expects.
-        if matches!(tx, ControlHandle::Web(_)) {
-            let held = lock(&self.slot)
-                .show
-                .as_ref()
-                .map(|show| crate::cloud_control_web::legs_end_destinations(&show.destinations));
-            if let Some(held) = held {
-                frame["destinations"] = held;
-            }
+        if let Some(held) = held {
+            frame["destinations"] = held;
         }
-        match tx.intent(frame, id, ACK_TIMEOUT).await {
+        let answer = tx.intent(frame, id, ACK_TIMEOUT).await;
+        let failure = match &answer {
             Ok(Some(answer))
                 if answer.get("ending").and_then(serde_json::Value::as_bool) == Some(true) =>
             {
@@ -2904,29 +2951,37 @@ impl<W: CloudWebApi, C: ControlConnector> CloudShowContext<W, C> {
                     "Videorc Cloud is still stopping the show. Wait for it to finish before completing the broadcast."
                 );
             }
-            Ok(_) => {
-                let mut runtime = lock(&self.slot);
-                if let Some(show) = runtime.show.as_mut() {
+            Ok(_) => None,
+            Err(problem) => Some(legs_end_failure(problem)),
+        };
+        {
+            let mut runtime = lock(&self.slot);
+            // Another show can hold the room by the time the answer lands:
+            // its destinations and its "on air" are its own.
+            if runtime.held_talk_show_id().as_deref() == Some(ended.as_str()) {
+                if failure.is_none()
+                    && let Some(show) = runtime.show.as_mut()
+                {
                     show.destinations.clear();
                     show.handed_over = false;
                 }
                 if let Some(talk) = runtime.talk.as_mut() {
-                    talk.live = false;
-                    talk.live_since = None;
-                    talk.message = None;
+                    talk.message = failure.clone();
+                    if failure.is_none() {
+                        talk.live = false;
+                        talk.live_since = None;
+                    }
                 }
-            }
-            Err(problem) => {
-                let message = legs_end_failure(&problem);
-                if let Some(talk) = lock(&self.slot).talk.as_mut() {
-                    talk.message = Some(message.clone());
-                }
-                self.hooks.emit_from(&self.slot);
-                bail!("{message}");
             }
         }
         self.hooks.emit_from(&self.slot);
-        Ok(lock(&self.slot).status())
+        if let Some(failure) = failure {
+            bail!("{failure}");
+        }
+        Ok(LegsEnd {
+            status: lock(&self.slot).status(),
+            ended: Some(ended),
+        })
     }
 
     /// `overlay.set` (D9): a PNG into a slot, per orientation, with a TTL.
@@ -3615,8 +3670,9 @@ fn avatar_observation_visible(
         && ((enabled.0 && applied.0 && running.0) || (enabled.1 && applied.1 && running.1))
 }
 
-/// Whether a recording stop the caller meant for `expected` (none named:
-/// whatever show is open) reaches the open show `current`. Pure.
+/// Whether a stop (the recording's, or the livestream's) the caller meant for
+/// `expected` (none named: whatever show is open) reaches the open show
+/// `current`. Pure.
 fn stop_reaches_show(current: &str, expected: Option<&str>) -> bool {
     expected.is_none_or(|expected| expected == current)
 }

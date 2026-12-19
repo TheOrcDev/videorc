@@ -1088,9 +1088,23 @@ describe('backend RPC contract', () => {
     expect(validateBackendRpcParams('session.stop', { requestedAtMs: 1_700_000_000_000 })).toEqual({
       requestedAtMs: 1_700_000_000_000
     })
+    expect(validateBackendRpcParams('session.stop', { expectedSessionId: 'session-a' })).toEqual({
+      expectedSessionId: 'session-a'
+    })
+    expect(() => validateBackendRpcParams('session.stop', { expectedSessionId: 7 })).toThrow()
     expect(() => validateBackendRpcParams('session.stop', { requestedAtMs: -1 })).toThrow()
     expect(() => validateBackendRpcParams('session.stop', { unexpected: true })).toThrow()
   })
+
+  it.each(['cloud.recording.stop', 'cloud.show.legs.end'] as const)(
+    'holds %s to a show only when one is named',
+    (method) => {
+      expect(validateBackendRpcParams(method, undefined)).toBeUndefined()
+      expect(validateBackendRpcParams(method, { showId: 'sh_a' })).toEqual({ showId: 'sh_a' })
+      expect(() => validateBackendRpcParams(method, { showId: 7 })).toThrow()
+      expect(() => validateBackendRpcParams(method, { unexpected: true })).toThrow()
+    }
+  )
 
   it('validates every destructive contract named in the runtime registry', () => {
     expect(runtimeValidatedBackendRpcMethods).toEqual(

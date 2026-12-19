@@ -515,10 +515,19 @@ mod tests {
         );
         let clicked = SessionStopParams {
             requested_at_ms: Some(5),
+            expected_session_id: None,
         };
         assert_eq!(
             serde_json::to_value(&clicked).unwrap(),
             json!({"requestedAtMs": 5})
+        );
+        let named = SessionStopParams {
+            requested_at_ms: None,
+            expected_session_id: Some("a".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            json!({"expectedSessionId": "a"})
         );
     }
 
