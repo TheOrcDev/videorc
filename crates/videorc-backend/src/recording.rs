@@ -5166,13 +5166,6 @@ async fn start_session_with_timeline(
         &format!("Starting {mode} session."),
         None,
     );
-    // #3113: what each process used of the GPU's engines during the take,
-    // summarized at Stop. A Clips buffer alone is not a take.
-    #[cfg(target_os = "windows")]
-    if !replay_only {
-        crate::gpu_engine_usage::begin_session(&session_id);
-    }
-
     // Plan 200 C5: the notice counts minutes, from the bitrate of every file
     // this take writes. Sent once the Starting status is out (below).
     let disk_space_check = (params.output.record_enabled && !replay_only).then(|| {
@@ -8587,6 +8580,15 @@ async fn start_session_with_timeline(
     // production monitor in one cancellation-free publication edge. The
     // reader is already running, so a fast post-readiness exit cannot finalize
     // before its fatal line and last progress sample are consumed.
+    //
+    // #3113: what each process used of the GPU's engines during the take,
+    // summarized by the monitor at Stop. Started here, with no await or
+    // fallible step before the monitor owns the session, so a refused start
+    // never leaves it sampling. A Clips buffer alone is not a take.
+    #[cfg(target_os = "windows")]
+    if !replay_only {
+        crate::gpu_engine_usage::begin_session(&session_id);
+    }
     tokio::spawn(monitor_session(
         state.clone(),
         child,
@@ -12993,6 +12995,9 @@ async fn monitor_session(
     }
 
     let Some(mut monitored_recording) = monitored_recording else {
+        // #3113: no take to report on; the sampler still stops here.
+        #[cfg(target_os = "windows")]
+        let _ = crate::gpu_engine_usage::finish_session(&session_id);
         return;
     };
     // Plan 181: the ring dies with the session's FFmpeg child. A user stop

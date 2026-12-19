@@ -35,7 +35,7 @@ const CLOSE_DIALOG = [{ key: 'Escape', wait: 250 }]
 
 export const SCENARIOS = [
   // P481 (Camera picker, none label "Off"), P482 (Screen / window picker,
-  // none label "None", searchable), P483 ("Apply without background"),
+  // none label "Off", searchable), P483 ("Apply without background"),
   // P484 ("Cancel").
   {
     id: 'resolve-with-background',
@@ -307,7 +307,7 @@ export const ROWS = [
   },
   {
     row: 'P482',
-    title: 'Resolve: "Screen / window" picker (none label "None"), searchable',
+    title: 'Resolve: "Screen / window" picker (none label "Off"), searchable',
     kind: 'control',
     states: ['resolve-with-background'],
     label: '^Screen / window$',

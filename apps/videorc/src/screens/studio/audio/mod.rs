@@ -624,7 +624,7 @@ impl AudioSection {
         let mic = &self.view.microphone;
         let muted = mic.muted;
         // D16: the chip, the bound key, then the mute (`MuteToggle`, an icon
-        // toggle: the speaker, never the word).
+        // toggle: the microphone, struck while muted, never the word).
         let mut header = source_header(
             "studio-microphone-header",
             IconName::Microphone,
@@ -647,7 +647,10 @@ impl AudioSection {
         header = header.child(
             mute_toggle("studio-mic-mute")
                 .size(ChannelToggleSize::Icon)
-                .icons(IconName::SpeakerHighDuotone, IconName::SpeakerSlashDuotone)
+                .icons(
+                    IconName::MicrophoneDuotone,
+                    IconName::MicrophoneSlashDuotone,
+                )
                 .pressed(muted)
                 .accessibility_label(words::MUTE_MICROPHONE)
                 .tooltip(mute_label)

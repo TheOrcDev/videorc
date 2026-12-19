@@ -13,9 +13,13 @@ pub const GO_LIVE: &str = "Go live";
 pub const GO_LIVE_LABEL: &str = "Go Live";
 /// `GO_LIVE_COMMAND`: ⌘K keeps the "…".
 pub const GO_LIVE_COMMAND: &str = "Go live…";
-/// `goLiveConfirmLabel`'s plural: the Go Live dialog's primary.
+/// `goLiveConfirmLabel`'s count: the Go Live dialog's primary.
 pub fn go_live_on(count: usize) -> String {
-    format!("Go live on {count} destinations")
+    if count == 1 {
+        "Go live on 1 destination".to_string()
+    } else {
+        format!("Go live on {count} destinations")
+    }
 }
 /// `goLiveOnReadyLabel` with one destination ready.
 pub fn go_live_on_label(label: &str) -> String {
@@ -71,6 +75,29 @@ pub fn go_live_without(label: &str) -> String {
 pub const GO_LIVE_DESCRIPTION: &str =
     "Check your destinations and stream details before Videorc starts the livestream.";
 pub const GO_LIVE_BLOCKED_REASON: &str = "Fix the items above, then go live.";
+/// The primary's reason when no destination is ready (audit U3).
+pub const NONE_READY_REASON: &str = "No destination is ready. Fix one above, then go live.";
+/// The primary's reason when no destination is on.
+pub const NO_DESTINATION_REASON: &str = "Turn on a destination in Destinations, then go live.";
+
+/// A destination row's one state word (audit U22): what it needs, or that
+/// it is ready. Chat words show only when chat can't do its job.
+pub const STATE_READY: &str = "Ready";
+pub const STATE_NEEDS_TITLE: &str = "Needs a title";
+pub const STATE_NEEDS_SIGN_IN: &str = "Needs sign-in";
+pub const STATE_NEEDS_RECONNECT: &str = "Needs reconnect";
+pub const STATE_NO_VERTICAL: &str = "No vertical here";
+pub const STATE_NOT_READY: &str = "Not ready";
+pub const STATE_CHAT_SIGN_IN: &str = "Chat needs sign-in";
+pub const STATE_RECONNECT_TO_SEND: &str = "Reconnect to send";
+pub const STATE_CHAT_FAILED: &str = "Chat failed";
+pub const STATE_CHAT_READ_ONLY: &str = "Chat read-only";
+/// The row's Videorc sign-in fix (chat needs the Videorc account).
+pub const SIGN_IN_TO_VIDEORC: &str = "Sign in to Videorc";
+/// The row's ⋯ menu.
+pub fn more_for(label: &str) -> String {
+    format!("More for {label}")
+}
 pub const GO_LIVE_EXCLUDED_NOTE: &str = "Only for this livestream. Your destination stays on.";
 /// The scheduled note: `others` is SCHEDULED_OTHERS when instant
 /// destinations go too, else "".

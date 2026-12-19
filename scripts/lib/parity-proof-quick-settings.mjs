@@ -128,12 +128,6 @@ export const ROWS = [
   control('P252', 'The "Background" row', ROWS_S, '^Background, ', 'button'),
   text('P252', 'The popover it opens', ['qs-background'], '^What viewers see$'),
   control('P255', 'The "Captions" row', ROWS_S, '^Captions', 'button'),
-  control(
-    'P256',
-    'The "Chat" door row',
-    ROWS_S,
-    '^Chat, Stream Manager · Ctrl\\+Shift\\+J$',
-    'button'
-  ),
+  control('P256', 'The "Chat" door row', ROWS_S, '^Chat, In Stream Manager$', 'button'),
   control('P256', 'The "Chat" row with new chat', ['qs-chat-new'], '^Chat, \\d+ new', 'button')
 ]

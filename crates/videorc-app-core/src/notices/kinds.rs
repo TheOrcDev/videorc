@@ -167,7 +167,8 @@ pub const KINDS: &[(&str, Kind)] = &[
     // Live captions the Studio starts on its own with a session could not start.
     ("captions", kind(Warning, Event)),
     ("app-news", kind(News, Event)),
-    // The late answer to Stop: the take is saved, with Play and the Library.
+    // The late answer to Stop: the take is saved, with Play and its file.
+    // The take's MP4 export runs and finishes on the same entry (U8).
     (
         "recording-saved",
         Kind {

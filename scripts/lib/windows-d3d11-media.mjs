@@ -109,6 +109,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::windows_d3d11_pool_reserves_capture_preview_and_encoded_targets',
     'windows_d3d11_device::tests::windows_d3d11_texture_descriptor_validates_format_and_dimensions',
     'windows_d3d11_session::tests::windows_d3d11_record_encoder_pipelines_and_live_keeps_low_latency',
+    'windows_d3d11_session::tests::windows_d3d11_record_start_falls_back_to_the_shipped_depth_when_the_deeper_pool_fails',
     'windows_d3d11_stage_timing::tests::encoder_timers_split_submit_from_the_transform_calls',
     'windows_d3d11_stage_timing::tests::gpu_ticks_convert_per_pass_and_reject_malformed_sets',
     'windows_d3d11_stage_timing::tests::gpu_timers_count_disjoint_and_skipped_sets_apart_from_samples',

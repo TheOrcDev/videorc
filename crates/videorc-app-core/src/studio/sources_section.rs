@@ -52,6 +52,8 @@ pub mod copy {
     pub const OFF: &str = "Off";
     /// `WINDOW_NAMES.streamManager`.
     pub const STREAM_MANAGER: &str = "Stream Manager";
+    /// The Chat row's value: where chat is, its key as a chip after it.
+    pub const IN_STREAM_MANAGER: &str = "In Stream Manager";
     pub const OPEN_STREAM_MANAGER: &str = "Open Stream Manager";
     /// `shortcutAccelerator('comments-window')`.
     pub const STREAM_MANAGER_ACCELERATOR: &str = "CommandOrControl+Shift+J";

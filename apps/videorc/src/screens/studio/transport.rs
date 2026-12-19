@@ -223,6 +223,10 @@ pub struct Transport {
     /// Go Live's checks running (`goLiveConfirmationPending`): Go Live reads
     /// "Checking…" and Record waits (P150).
     go_live_pending: Entity<Mirror<bool>>,
+    /// Audit U20: the reason the docked Preview's empty state says now; the
+    /// line under the buttons leaves out that same reason (Record keeps it
+    /// on its hover and focus).
+    reason_in_preview: Option<String>,
 }
 
 impl EventEmitter<OpenPage> for Transport {}
@@ -247,6 +251,15 @@ impl Transport {
             controls,
             talk_show,
             go_live_pending,
+            reason_in_preview: None,
+        }
+    }
+
+    /// Audit U20: the Preview's empty state shows `reason` (or nothing now).
+    pub fn set_reason_in_preview(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        if self.reason_in_preview != reason {
+            self.reason_in_preview = reason;
+            cx.notify();
         }
     }
 
@@ -447,7 +460,8 @@ impl Transport {
                 )
             })
             .when_some(
-                view.blocked_reason.clone().filter(|_| !local_active),
+                shown_blocked_reason(view, self.reason_in_preview.as_deref())
+                    .filter(|_| !local_active),
                 |section, reason| {
                     let jump = view.blocked_jump;
                     // A reason with a jump is one step from its fix, so the
@@ -511,6 +525,17 @@ impl Render for Transport {
         let outputs = self.talk_show.read(cx).value().transport_outputs();
         self.render_default(theme, &view, outputs.as_ref(), cx)
     }
+}
+
+/// The line under the buttons: the view's blocked reason, unless the docked
+/// Preview's empty state already says it (audit U20). A reason with a jump
+/// keeps its row: the jump is its fix.
+fn shown_blocked_reason(view: &TransportView, in_preview: Option<&str>) -> Option<String> {
+    let reason = view.blocked_reason.clone()?;
+    if view.blocked_jump.is_none() && in_preview == Some(reason.as_str()) {
+        return None;
+    }
+    Some(reason)
 }
 
 /// What pressed Record, as the log names it (#2512 item 2: recordings that
@@ -600,6 +625,40 @@ mod tests {
             blocked_jump: None,
             stop_overrun: false,
         }
+    }
+
+    /// Audit U20: the line under the buttons leaves out the reason the
+    /// Preview's empty state says, and only that one.
+    #[test]
+    fn the_blocked_line_leaves_out_the_reason_the_preview_shows() {
+        const BOTH: &str =
+            "This scene shows a screen and a camera, but both are off. Choose them in Sources.";
+        let blocked = TransportView {
+            record_enabled: false,
+            record_blocked: Some(BOTH.to_string()),
+            blocked_reason: Some(BOTH.to_string()),
+            ..idle()
+        };
+        assert_eq!(shown_blocked_reason(&blocked, None).as_deref(), Some(BOTH));
+        assert_eq!(shown_blocked_reason(&blocked, Some(BOTH)), None);
+        // Another reason in the Preview: the line keeps its own.
+        assert_eq!(
+            shown_blocked_reason(&blocked, Some("Something else.")).as_deref(),
+            Some(BOTH)
+        );
+        // A reason with a jump keeps its row (the jump is the fix).
+        let jump = TransportView {
+            blocked_jump: Some(videorc_app_core::studio::inspector::BlockedJump {
+                label: "Open Health",
+                page: videorc_app_core::nav::PageId::Diagnostics,
+            }),
+            ..blocked
+        };
+        assert_eq!(
+            shown_blocked_reason(&jump, Some(BOTH)).as_deref(),
+            Some(BOTH)
+        );
+        assert_eq!(shown_blocked_reason(&idle(), Some(BOTH)), None);
     }
 
     #[test]

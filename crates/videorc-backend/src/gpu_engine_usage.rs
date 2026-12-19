@@ -6,10 +6,14 @@
 //! shared with the Desktop Window Manager and every other app. While a
 //! recording or stream runs, a sampler thread reads
 //! `\GPU Engine(*)\Utilization Percentage` every few seconds and sums it per
-//! engine for four roles: the backend, the app that started it, the Desktop
-//! Window Manager, and every other process together, never named. At Stop
-//! the session gets one `gpu-engine-usage` health event with each engine
-//! type's mean and peak on the adapter the backend used most.
+//! engine for four roles: the backend and its child processes, the app that
+//! started it and its other child processes (Electron's GPU process among
+//! them), the Desktop Window Manager, and every other process together, never
+//! named. Each engine type is read on its busiest engine, so every role's
+//! number in a sample is from the same engine. At Stop the session gets one
+//! `gpu-engine-usage` health event with each engine type's mean and peak on
+//! the adapter the backend used most, or, when no backend use was seen, on
+//! the busiest adapter, which the event names as such.
 //!
 //! The parse and summary helpers are unit-tested on every platform; only
 //! Windows samples.
@@ -19,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// How often the sampler reads the counters.
@@ -110,16 +115,39 @@ type GpuEngineRoleValues = [f64; 5];
 /// The processes a sample's instances are sorted into.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct GpuEngineProcessRoles {
-    backend: u32,
-    app: Option<u32>,
+    /// The backend and its descendants (its FFmpeg children).
+    backend: Vec<u32>,
+    /// The app and its descendants outside the backend's tree (Electron's
+    /// GPU and renderer processes).
+    app: Vec<u32>,
     compositor: Vec<u32>,
 }
 
 impl GpuEngineProcessRoles {
+    /// Sorts one process snapshot (`(pid, parent pid)` pairs) into roles.
+    /// The backend's tree is taken first, so the app's tree never claims it.
+    fn from_processes(
+        backend: u32,
+        app: Option<u32>,
+        processes: &[(u32, u32)],
+        compositor: Vec<u32>,
+    ) -> Self {
+        let backend_tree = process_tree(backend, processes, &[]);
+        let app_tree = app
+            .filter(|app| !backend_tree.contains(app))
+            .map(|app| process_tree(app, processes, &backend_tree))
+            .unwrap_or_default();
+        Self {
+            backend: backend_tree,
+            app: app_tree,
+            compositor,
+        }
+    }
+
     fn role_of(&self, pid: u32) -> GpuEngineRole {
-        if pid == self.backend {
+        if self.backend.contains(&pid) {
             GpuEngineRole::Backend
-        } else if self.app == Some(pid) {
+        } else if self.app.contains(&pid) {
             GpuEngineRole::App
         } else if self.compositor.contains(&pid) {
             GpuEngineRole::Compositor
@@ -127,6 +155,27 @@ impl GpuEngineProcessRoles {
             GpuEngineRole::Other
         }
     }
+}
+
+/// `root` and every process whose parent chain reaches it, never entering
+/// `excluded`. Windows keeps a dead parent's pid on its children, so a cycle
+/// from a reused pid is cut by visiting each pid once.
+fn process_tree(root: u32, processes: &[(u32, u32)], excluded: &[u32]) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        next += 1;
+        for &(pid, parent_pid) in processes {
+            if parent_pid == parent
+                && pid != parent
+                && !excluded.contains(&pid)
+                && !tree.contains(&pid)
+            {
+                tree.push(pid);
+            }
+        }
+    }
+    tree
 }
 
 /// One engine type on one adapter: `(adapter, engine type)`.
@@ -161,9 +210,10 @@ struct GpuEngineAccumulator {
 }
 
 impl GpuEngineAccumulator {
-    /// Adds one read of the counter array. Each role's value for an engine
-    /// type is its summed use of the busiest engine of that type, capped at
-    /// 100%; an engine type absent from the read counts as idle.
+    /// Adds one read of the counter array. For each engine type the busiest
+    /// engine (by every process's summed use) is chosen once, and every
+    /// role's value is its use of that one engine, capped at 100%; an engine
+    /// type absent from the read counts as idle.
     fn add_sample<'a>(
         &mut self,
         rows: impl IntoIterator<Item = (&'a str, f64)>,
@@ -189,12 +239,16 @@ impl GpuEngineAccumulator {
         }
         self.latest.clear();
         for ((adapter, engine_type), per_engine) in engines {
-            let mut sample = GpuEngineRoleValues::default();
-            for values in per_engine.values() {
-                for (slot, value) in sample.iter_mut().zip(values) {
-                    *slot = slot.max(value.min(100.0));
-                }
-            }
+            // One physical engine's whole role vector, so the roles in a
+            // sample always describe who used the same engine.
+            let busiest = per_engine
+                .values()
+                .max_by(|left, right| {
+                    left[GpuEngineRole::All.index()].total_cmp(&right[GpuEngineRole::All.index()])
+                })
+                .copied()
+                .unwrap_or_default();
+            let sample = busiest.map(|value| value.min(100.0));
             let key = (adapter.to_string(), engine_type.to_string());
             let totals = self.totals.entry(key.clone()).or_default();
             for (index, value) in sample.iter().enumerate() {
@@ -275,15 +329,20 @@ impl GpuEngineAccumulator {
         if let Some(failure) = &self.last_failure {
             let _ = write!(message, " lastFailure=\"{failure}\"");
         }
-        message.push_str(
-            "; mean/peak % of each type's busiest engine on the adapter the backend used most",
-        );
-        let Some(adapter) =
+        let Some(report) =
             busiest_adapter(self.totals.iter().map(|(key, totals)| (key, &totals.sum)))
         else {
             message.push_str("; no GPU engine use recorded");
             return message;
         };
+        let _ = write!(message, " adapterBasis={}", report.basis());
+        message.push_str(if report.backend_observed {
+            "; mean/peak % of each type's busiest engine on the adapter the backend used most"
+        } else {
+            "; no backend GPU use was seen: mean/peak % of each type's busiest engine on the busiest adapter"
+        });
+        message.push_str("; backend and app include their child processes");
+        let adapter = report.adapter;
         let samples = self.samples as f64;
         let mut entries: Vec<(&str, GpuEngineRoleValues, GpuEngineRoleValues)> = self
             .totals
@@ -330,10 +389,12 @@ impl GpuEngineAccumulator {
             self.samples,
             self.latest_cost.as_secs_f64() * 1000.0
         );
-        let Some(adapter) = busiest_adapter(self.latest.iter()) else {
+        let Some(report) = busiest_adapter(self.latest.iter()) else {
             line.push_str(" no GPU engine use");
             return line;
         };
+        let _ = write!(line, " adapterBasis={}", report.basis());
+        let adapter = report.adapter;
         let mut entries: Vec<(&str, GpuEngineRoleValues)> = self
             .latest
             .iter()
@@ -364,10 +425,66 @@ fn micros_to_ms(micros: u64) -> f64 {
     micros as f64 / 1000.0
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Adds one read to the session's numbers and returns the line to log, if
+/// any. The line is built under the lock but written by the caller after it
+/// is released: Stop takes the same lock, and a stderr write can block.
+fn record_read(
+    accumulator: &Mutex<GpuEngineAccumulator>,
+    read: Result<Vec<(String, f64)>, String>,
+    roles: &GpuEngineProcessRoles,
+    cost: Duration,
+    span: Duration,
+) -> Option<String> {
+    let mut accumulator = lock(accumulator);
+    match read {
+        Ok(rows) => {
+            accumulator.add_sample(
+                rows.iter().map(|(name, value)| (name.as_str(), *value)),
+                roles,
+                cost,
+                span,
+            );
+            (accumulator.samples % GPU_ENGINE_LOG_EVERY_SAMPLES == 1)
+                .then(|| accumulator.latest_line())
+        }
+        Err(error) => {
+            let first = accumulator.failed_samples == 0;
+            let line = first.then(|| format!("a sample failed: {error}"));
+            accumulator.note_failed_sample(error, cost, span);
+            line
+        }
+    }
+}
+
+/// Which adapter a report reads, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GpuEngineReportAdapter<'a> {
+    adapter: &'a str,
+    /// True when the backend's own use picked it; false when no backend use
+    /// was seen and the busiest adapter overall stands in.
+    backend_observed: bool,
+}
+
+impl GpuEngineReportAdapter<'_> {
+    fn basis(self) -> &'static str {
+        if self.backend_observed {
+            "backend"
+        } else {
+            "busiest"
+        }
+    }
+}
+
 /// The adapter with the most backend use, then the most use by anyone.
 fn busiest_adapter<'a>(
     entries: impl Iterator<Item = (&'a GpuEngineKey, &'a GpuEngineRoleValues)>,
-) -> Option<&'a str> {
+) -> Option<GpuEngineReportAdapter<'a>> {
     let mut per_adapter: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
     for ((adapter, _), values) in entries {
         let use_of = per_adapter.entry(adapter.as_str()).or_default();
@@ -381,7 +498,10 @@ fn busiest_adapter<'a>(
                 .total_cmp(&right.0)
                 .then_with(|| left.1.total_cmp(&right.1))
         })
-        .map(|(adapter, _)| adapter)
+        .map(|(adapter, (backend_use, _))| GpuEngineReportAdapter {
+            adapter,
+            backend_observed: backend_use > 0.0,
+        })
 }
 
 /// 3D first, then by use of all processes, most first.
@@ -401,7 +521,7 @@ pub(crate) use sampler::{begin_session, finish_session};
 
 #[cfg(target_os = "windows")]
 mod sampler {
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -417,20 +537,14 @@ mod sampler {
     use windows::core::{PCWSTR, w};
 
     use super::{
-        GPU_ENGINE_LOG_EVERY_SAMPLES, GPU_ENGINE_MAX_SAMPLING, GPU_ENGINE_SAMPLE_INTERVAL,
-        GpuEngineAccumulator, GpuEngineProcessRoles,
+        GPU_ENGINE_MAX_SAMPLING, GPU_ENGINE_SAMPLE_INTERVAL, GpuEngineAccumulator,
+        GpuEngineProcessRoles, lock, record_read,
     };
 
     /// `PDH_FMT_NOCAP100`: windows-rs has no constant for it.
     const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
     /// The env var the app sets to its own pid when it starts the backend.
     const APP_PID_ENV: &str = crate::system_audio_capture_windows::ELECTRON_MAIN_PID_ENV;
-
-    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     #[derive(Default)]
     struct StopSignal {
@@ -541,35 +655,23 @@ mod sampler {
                 return;
             }
             let begun = Instant::now();
-            let compositor = process_snapshot()
-                .map(|snapshot| snapshot.compositor)
-                .unwrap_or_default();
+            let roles = process_snapshot()
+                .map(|snapshot| {
+                    GpuEngineProcessRoles::from_processes(
+                        backend,
+                        app,
+                        &snapshot.processes,
+                        snapshot.compositor,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    GpuEngineProcessRoles::from_processes(backend, app, &[], Vec::new())
+                });
             let rows = query.collect().and_then(|()| query.read(&mut buffer));
             let cost = begun.elapsed();
-            let roles = GpuEngineProcessRoles {
-                backend,
-                app,
-                compositor,
-            };
-            let mut accumulator = lock(accumulator);
-            match rows {
-                Ok(rows) => {
-                    accumulator.add_sample(
-                        rows.iter().map(|(name, value)| (name.as_str(), *value)),
-                        &roles,
-                        cost,
-                        started.elapsed(),
-                    );
-                    if accumulator.samples % GPU_ENGINE_LOG_EVERY_SAMPLES == 1 {
-                        tracing::info!("[gpu-engine-usage] {}", accumulator.latest_line());
-                    }
-                }
-                Err(error) => {
-                    if accumulator.failed_samples == 0 {
-                        tracing::info!("[gpu-engine-usage] a sample failed: {error}");
-                    }
-                    accumulator.note_failed_sample(error, cost, started.elapsed());
-                }
+            // Logged only after the lock is released (Stop takes it).
+            if let Some(line) = record_read(accumulator, rows, &roles, cost, started.elapsed()) {
+                tracing::info!("[gpu-engine-usage] {line}");
             }
         }
     }
@@ -685,6 +787,8 @@ mod sampler {
     struct ProcessSnapshot {
         parent: Option<u32>,
         compositor: Vec<u32>,
+        /// Every process as `(pid, parent pid)`, for the role trees.
+        processes: Vec<(u32, u32)>,
     }
 
     struct OwnedHandle(HANDLE);
@@ -698,8 +802,8 @@ mod sampler {
         }
     }
 
-    /// This process's parent and every `dwm.exe`, from one Toolhelp
-    /// snapshot. No other process name is read.
+    /// This process's parent, every `dwm.exe` and every process's parent
+    /// pid, from one Toolhelp snapshot. No other process name is read.
     fn process_snapshot() -> Option<ProcessSnapshot> {
         let current = std::process::id();
         // SAFETY: a process snapshot has no preconditions; the handle is
@@ -713,10 +817,14 @@ mod sampler {
         let mut result = ProcessSnapshot {
             parent: None,
             compositor: Vec::new(),
+            processes: Vec::new(),
         };
         // SAFETY: `entry.dwSize` is set as the API requires.
         unsafe { Process32FirstW(snapshot.0, &mut entry) }.ok()?;
         loop {
+            result
+                .processes
+                .push((entry.th32ProcessID, entry.th32ParentProcessID));
             if entry.th32ProcessID == current {
                 result.parent = Some(entry.th32ParentProcessID);
             }
@@ -750,11 +858,16 @@ mod tests {
     }
 
     fn roles() -> GpuEngineProcessRoles {
-        GpuEngineProcessRoles {
-            backend: 10,
-            app: Some(20),
-            compositor: vec![30],
-        }
+        GpuEngineProcessRoles::from_processes(10, Some(20), &[], vec![30])
+    }
+
+    fn add(accumulator: &mut GpuEngineAccumulator, rows: &[(String, f64)], span_s: u64) {
+        accumulator.add_sample(
+            rows.iter().map(|(name, value)| (name.as_str(), *value)),
+            &roles(),
+            Duration::from_millis(10),
+            Duration::from_secs(span_s),
+        );
     }
 
     #[test]
@@ -798,6 +911,150 @@ mod tests {
     }
 
     #[test]
+    fn child_processes_count_with_the_backend_or_the_app_that_started_them() {
+        // 20 is Electron's main process: it started the backend (10), its
+        // GPU process (21) and a renderer (22), whose child is 23. The
+        // backend started FFmpeg (11). 40 is unrelated, and 50/51 name each
+        // other as parents (a reused pid) without hanging the walk.
+        let processes = [
+            (20, 1),
+            (10, 20),
+            (11, 10),
+            (21, 20),
+            (22, 20),
+            (23, 22),
+            (40, 1),
+            (50, 51),
+            (51, 50),
+        ];
+        let roles = GpuEngineProcessRoles::from_processes(10, Some(20), &processes, vec![30]);
+        for pid in [10, 11] {
+            assert_eq!(roles.role_of(pid), GpuEngineRole::Backend, "{pid}");
+        }
+        for pid in [20, 21, 22, 23] {
+            assert_eq!(roles.role_of(pid), GpuEngineRole::App, "{pid}");
+        }
+        assert_eq!(roles.role_of(30), GpuEngineRole::Compositor);
+        for pid in [40, 50, 51] {
+            assert_eq!(roles.role_of(pid), GpuEngineRole::Other, "{pid}");
+        }
+        assert_eq!(process_tree(50, &processes, &[]), vec![50, 51]);
+
+        // Without a known app only the backend's tree is named.
+        let roles = GpuEngineProcessRoles::from_processes(10, None, &processes, Vec::new());
+        assert_eq!(roles.role_of(11), GpuEngineRole::Backend);
+        assert_eq!(roles.role_of(21), GpuEngineRole::Other);
+    }
+
+    #[test]
+    fn every_role_in_a_sample_reads_the_same_physical_engine() {
+        // The backend runs 70% on engine 0 and another process 75% on engine
+        // 1: a per-role maximum would claim `all=75 backend=70 other=75`.
+        let mut accumulator = GpuEngineAccumulator::default();
+        add(
+            &mut accumulator,
+            &[
+                (name(10, IGPU, 0, "3D"), 70.0),
+                (name(40, IGPU, 1, "3D"), 75.0),
+            ],
+            5,
+        );
+        assert_eq!(
+            accumulator.latest_line(),
+            "sample=1 costMs=10.0 adapterBasis=busiest; 3D all=75.0 other=75.0"
+        );
+        let summary = accumulator.summary();
+        assert!(
+            summary.ends_with("; 3D all=75.0/75.0 other=75.0/75.0"),
+            "{summary}"
+        );
+        assert!(!summary.contains("backend="), "{summary}");
+    }
+
+    #[test]
+    fn an_adapter_without_backend_use_is_named_as_the_busiest_not_the_backends() {
+        let mut accumulator = GpuEngineAccumulator::default();
+        add(&mut accumulator, &[(name(40, DGPU, 0, "3D"), 60.0)], 5);
+        let summary = accumulator.summary();
+        assert!(summary.contains(" adapterBasis=busiest;"), "{summary}");
+        assert!(
+            summary.contains("; no backend GPU use was seen: mean/peak % of each type's busiest engine on the busiest adapter;"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("the adapter the backend used most"),
+            "{summary}"
+        );
+
+        // Once the backend uses an adapter, that one is reported by name.
+        add(
+            &mut accumulator,
+            &[
+                (name(40, DGPU, 0, "3D"), 90.0),
+                (name(10, IGPU, 0, "3D"), 5.0),
+            ],
+            10,
+        );
+        let summary = accumulator.summary();
+        assert!(summary.contains(" adapterBasis=backend;"), "{summary}");
+        assert!(
+            summary.ends_with("; 3D all=2.5/5.0 backend=2.5/5.0"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_read_is_recorded_and_its_log_line_returned_with_the_lock_released() {
+        let accumulator = Mutex::new(GpuEngineAccumulator::default());
+        let line = record_read(
+            &accumulator,
+            Ok(vec![(name(10, IGPU, 0, "3D"), 40.0)]),
+            &roles(),
+            Duration::from_millis(3),
+            Duration::from_secs(5),
+        );
+        // The caller logs after the guard is gone: Stop can take it at once.
+        assert!(accumulator.try_lock().is_ok());
+        assert_eq!(
+            line.as_deref(),
+            Some("sample=1 costMs=3.0 adapterBasis=backend; 3D all=40.0 backend=40.0")
+        );
+        // Only every GPU_ENGINE_LOG_EVERY_SAMPLES-th read logs.
+        let quiet = record_read(
+            &accumulator,
+            Ok(Vec::new()),
+            &roles(),
+            Duration::from_millis(3),
+            Duration::from_secs(10),
+        );
+        assert_eq!(quiet, None);
+
+        let first_failure = record_read(
+            &accumulator,
+            Err("PdhCollectQueryData failed".to_string()),
+            &roles(),
+            Duration::from_millis(3),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            first_failure.as_deref(),
+            Some("a sample failed: PdhCollectQueryData failed")
+        );
+        let second_failure = record_read(
+            &accumulator,
+            Err("PdhCollectQueryData failed".to_string()),
+            &roles(),
+            Duration::from_millis(3),
+            Duration::from_secs(20),
+        );
+        assert_eq!(second_failure, None);
+        assert!(accumulator.try_lock().is_ok());
+        let accumulator = accumulator.into_inner().unwrap();
+        assert_eq!(accumulator.samples, 2);
+        assert_eq!(accumulator.failed_samples, 2);
+    }
+
+    #[test]
     fn summary_reports_the_backends_adapter_by_busiest_engine_without_names() {
         let mut accumulator = GpuEngineAccumulator::default();
         let first = [
@@ -835,7 +1092,7 @@ mod tests {
         let summary = accumulator.summary();
         assert!(
             summary.starts_with(
-                "gpuEngineUsage samples=2 failedSamples=0 spanS=10 intervalMs=5000 samplingCostMsP95=30.0 samplingCostMsMax=30.0 adapters=2 limitReached=false;"
+                "gpuEngineUsage samples=2 failedSamples=0 spanS=10 intervalMs=5000 samplingCostMsP95=30.0 samplingCostMsMax=30.0 adapters=2 limitReached=false adapterBasis=backend;"
             ),
             "{summary}"
         );
@@ -857,7 +1114,7 @@ mod tests {
 
         assert_eq!(
             accumulator.latest_line(),
-            "sample=2 costMs=30.0; 3D all=100.0 backend=50.0 dwm=70.0; VideoEncode all=20.0 backend=20.0"
+            "sample=2 costMs=30.0 adapterBasis=backend; 3D all=100.0 backend=50.0 dwm=70.0; VideoEncode all=20.0 backend=20.0"
         );
     }
 

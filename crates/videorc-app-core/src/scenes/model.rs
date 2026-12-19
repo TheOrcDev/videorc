@@ -764,14 +764,29 @@ fn kind_of(source: GapSource, window: bool) -> DeviceKind {
     }
 }
 
-/// `sceneSourceGaps`: the camera when the layout shows one, the screen or
-/// window when it shows one (a test pattern stands in for no screen);
-/// Freeform needs what it has. An app scene's window is the resolver's.
-pub fn scene_source_gaps(visual: &Value, devices: &[Device]) -> Vec<SourceGap> {
+/// The sources a scene's layout shows, as `(screen, camera)`: the preset's
+/// areas, or for Freeform the screen always and the camera when it has one.
+/// [`scene_source_gaps`] checks exactly these.
+pub fn scene_layout_shows(visual: &Value) -> (bool, bool) {
     let layout = get(Some(visual), "layout");
     let sources = get(Some(visual), "sources").cloned().unwrap_or(Value::Null);
     let freeform = string(get(layout, "arrangementMode")) == Some("freeform");
     let preset = string(get(layout, "layoutPreset")).and_then(parse_preset);
+    let camera = if freeform {
+        source_str(&sources, "cameraId").is_some()
+    } else {
+        preset.as_ref().is_some_and(layout_preset_needs_camera)
+    };
+    let screen = freeform || preset.as_ref().is_some_and(layout_preset_needs_screen);
+    (screen, camera)
+}
+
+/// `sceneSourceGaps`: the camera when the layout shows one, the screen or
+/// window when it shows one (a test pattern stands in for no screen);
+/// Freeform needs what it has. An app scene's window is the resolver's.
+pub fn scene_source_gaps(visual: &Value, devices: &[Device]) -> Vec<SourceGap> {
+    let sources = get(Some(visual), "sources").cloned().unwrap_or(Value::Null);
+    let (needs_screen, needs_camera) = scene_layout_shows(visual);
     let mut gaps = Vec::new();
     let check =
         |gaps: &mut Vec<SourceGap>, id: Option<&str>, source: GapSource, window: bool| match id {
@@ -794,17 +809,11 @@ pub fn scene_source_gaps(visual: &Value, devices: &[Device]) -> Vec<SourceGap> {
             }
         };
     let camera_id = source_str(&sources, "cameraId");
-    let needs_camera = if freeform {
-        camera_id.is_some()
-    } else {
-        preset.as_ref().is_some_and(layout_preset_needs_camera)
-    };
     if needs_camera {
         check(&mut gaps, camera_id, GapSource::Camera, false);
     }
     let window_id = source_str(&sources, "windowId");
     let base_id = window_id.or_else(|| source_str(&sources, "screenId"));
-    let needs_screen = freeform || preset.as_ref().is_some_and(layout_preset_needs_screen);
     if needs_screen && (!truthy(get(Some(&sources), "testPattern")) || base_id.is_some()) {
         if truthy(get(Some(&sources), "app")) {
             return gaps;
