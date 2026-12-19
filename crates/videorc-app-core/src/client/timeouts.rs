@@ -36,11 +36,16 @@ pub fn backend_request_timeout(method: &str) -> Duration {
         }
         "session.source.switch" => return SOURCE_SWITCH_REQUEST_TIMEOUT,
         "session.sources.get" => 10_000,
-        // Backend file mutations have a 30 s outcome-unknown boundary; 15 s
-        // more for queue admission and the answer.
-        "screens.importImage" | "banners.importImage" | "sounds.import" | "sessions.delete" => {
-            45_000
-        }
+        // Backend file mutations have a 30 s outcome-unknown boundary
+        // (`WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE`); 15 s more for queue
+        // admission and the answer.
+        "screens.importImage"
+        | "banners.importImage"
+        | "sounds.import"
+        | "sessions.delete"
+        | "scheduledThumbnail.import"
+        | "backgrounds.import"
+        | "banners.importHtml" => 45_000,
         // A cloud show's resume is a session start bound to the live show;
         // its hand-off stops one (plan 184).
         "stream.output.topology.probe"
@@ -89,6 +94,27 @@ mod tests {
             backend_request_timeout("no.such.method"),
             DEFAULT_REQUEST_TIMEOUT
         );
+    }
+
+    /// Every backend file mutation (30 s on the backend) waits 45 s here, so
+    /// a slow import reports its own outcome instead of the client's timeout.
+    #[test]
+    fn backend_file_mutations_get_headroom_past_the_backends_30_seconds() {
+        for method in [
+            "screens.importImage",
+            "banners.importImage",
+            "banners.importHtml",
+            "sounds.import",
+            "scheduledThumbnail.import",
+            "backgrounds.import",
+            "sessions.delete",
+        ] {
+            assert_eq!(
+                backend_request_timeout(method),
+                Duration::from_secs(45),
+                "{method}"
+            );
+        }
     }
 
     /// Sums `{ a: 5_000, b: 15_000 }` the way `Object.values(...).reduce` does.

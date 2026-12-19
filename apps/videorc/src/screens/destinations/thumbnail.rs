@@ -9,10 +9,6 @@ use videorc_app_core::BackendState;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details::{self, ThumbnailField};
 use videorc_app_core::livestream::scheduled_copy;
-use videorc_app_core::resources::{
-    capability::{IssueOptions, ResourceKind},
-    issue_capability,
-};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::field::Field as KitField;
 use videorc_kit::icon::{IconName, icon};
@@ -26,13 +22,11 @@ use super::{AppStudio, DestinationsPanel};
 /// (`VIDEORC_MANAGED_THUMBNAIL_ROOT`).
 const MANAGED_THUMBNAIL_DIR: &str = "scheduled-thumbnails";
 
-/// Choose thumbnail… for Stream details and Schedule: the picked file's
-/// single-use `input-file` capability, issued on the admin credential of the
-/// backend that is ready now, then `scheduledThumbnail.import` with it (the
-/// backend refuses a raw path on the Studio's credential, plan 260 S1.5b),
-/// as Images, Sounds and the Library import theirs. Answers the stored
-/// asset id, or the words the field shows under Thumbnail. Runs on the
-/// tokio runtime (the admin request is a socket).
+/// Choose thumbnail… for Stream details and Schedule, on the backend that is
+/// ready now: [`AppStudio::import_scheduled_thumbnail_file`] (the picked
+/// file's `input-file` capability, never its path; plan 260 S1.5b). Answers
+/// the stored asset id, or the words the field shows under Thumbnail. Runs
+/// on the tokio runtime (the admin request is a socket).
 pub(super) async fn import_thumbnail_file(
     studio: Arc<AppStudio>,
     backend: watch::Receiver<BackendState>,
@@ -43,19 +37,8 @@ pub(super) async fn import_thumbnail_file(
         .bootstrap()
         .cloned()
         .ok_or_else(|| scheduled_copy::RECONNECTING.to_string())?;
-    let (_, issued) = issue_capability(
-        &bootstrap,
-        &path,
-        ResourceKind::InputFile,
-        IssueOptions::default(),
-    )
-    .await
-    .map_err(|error| {
-        eprintln!("[videorc-app] Choose thumbnail: no file capability ({error})");
-        page_copy::THUMBNAIL_IMPORT_FAILED.to_string()
-    })?;
     studio
-        .import_scheduled_thumbnail_result(&issued.capability_id)
+        .import_scheduled_thumbnail_file(&bootstrap, &path)
         .await
 }
 
@@ -309,7 +292,8 @@ impl DestinationsPanel {
     }
 
     fn choose_thumbnail(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.thumbnail_field.choose_started();
+        // A later pick or Remove makes this pick's answer stale.
+        let ticket = self.thumbnail_field.choose_started();
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -333,18 +317,12 @@ impl DestinationsPanel {
                 .await
                 .unwrap_or_else(|_| Err(scheduled_copy::RECONNECTING.to_string()));
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(id) => {
-                        this.thumbnail_field.picked();
-                        this.thumbnail_probe = None;
-                        this.studio.patch_metadata_draft(|draft| {
-                            draft.thumbnail_asset_id = Some(id);
-                        });
-                        this.details_dirty = true;
-                    }
-                    Err(message) => {
-                        this.thumbnail_field.import_failed(&message);
-                    }
+                if let Some(id) = this.thumbnail_field.import_finished(ticket, result) {
+                    this.thumbnail_probe = None;
+                    this.studio.patch_metadata_draft(|draft| {
+                        draft.thumbnail_asset_id = Some(id);
+                    });
+                    this.details_dirty = true;
                 }
                 cx.notify();
             });
