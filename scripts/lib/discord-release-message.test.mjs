@@ -94,6 +94,27 @@ describe('buildDiscordReleaseMessage', () => {
     )
   })
 
+  it('labels a Windows-only Beta and links the Windows download', () => {
+    const entry = {
+      version: '0.39.7-beta.1',
+      channel: 'beta',
+      platforms: ['windows'],
+      title: 'The new Videorc comes to Windows',
+      highlights: ['The new Videorc app is now a Windows Beta.']
+    }
+    for (const message of [
+      buildDiscordReleaseMessage(entry),
+      buildDiscordReleaseMessage(entry, { platform: 'windows' })
+    ]) {
+      assert.match(message, /\*\*Videorc 0\.39\.7 for Windows: The new Videorc/)
+      assert.match(
+        message,
+        /Download the Windows Beta: https:\/\/www\.videorc\.com\/download\/windows$/
+      )
+      assert.doesNotMatch(message, /Alpha/)
+    }
+  })
+
   it('names Windows and Linux on a shared Alpha entry', () => {
     const message = buildDiscordReleaseMessage({
       version: '0.10.0-alpha.3',

@@ -24,10 +24,10 @@ app. Plan 262 (`plans/262-gpui-final-switch-mac-linux.md`, owner D18) switches
   swap (the GPUI AppImage) plus a published changelog entry, which is what the
   Electron AppImage's About notice reads.
 - **Windows:** the first GPUI Windows Beta, `0.39.7-beta.1` (version and
-  changelog in #3213), is being prepared on the GPUI Windows lane
-  ([Windows](#windows-gaps-b1)). The Electron Alpha
-  (`docs/releases/windows-alpha-runbook.md`) stays the public Windows app until
-  the owner switches. No Windows bridge is released yet.
+  changelog in #3213), is public since 2026-12-19 on the owner's waiver
+  ([Windows](#windows-gaps-b1), `docs/releases/0.39.7.md`): the Windows
+  download serves it. Installed Electron Alphas stay on Electron
+  (`docs/releases/windows-alpha-runbook.md`): no Windows bridge is released yet.
 
 This file is how the GPUI release is built, checked, signed, published and
 switched on, and how it is rolled back.
@@ -482,11 +482,11 @@ waiver (no physical acceptance pass; plan 257 D11 overridden). What changes:
   publish lists only the platforms that are out (`prepareGpuiChangelog`), so
   the macOS publish never announces Linux early.
 
-0.39.2, step by step. macOS 0.39.2 shipped from
-`b7c93846178a91a617c33dd6bf013b44af2bb9a0`; Linux 0.39.2 is built from the
-`main` that has the Linux Beta change (record both source commits in
-`docs/releases/0.39.2.md`). The `0.39.2-alpha.1` candidate (run 49835055785)
-is not published.
+  0.39.2, step by step. macOS 0.39.2 shipped from
+  `b7c93846178a91a617c33dd6bf013b44af2bb9a0`; Linux 0.39.2 is built from the
+  `main` that has the Linux Beta change (record both source commits in
+  `docs/releases/0.39.2.md`). The `0.39.2-alpha.1` candidate (run 49835055785)
+  is not published.
 
 1. **The candidate.** From current protected `main`:
 
@@ -498,6 +498,7 @@ is not published.
    It stores `candidates/linux-alpha/0.39.2-beta.1/<sourceCommit>/gpui/`.
    Take the AppImage SHA-256, size, `releasedAt` and source commit from its
    `release.json` (the run log prints the identity).
+
 2. **The record, by a reviewed PR.** `docs/acceptance/linux-beta/0.39.2-beta.1.json`
    (it replaces the `linux-alpha/0.39.2-alpha.1.json` draft):
 
@@ -525,9 +526,10 @@ is not published.
    ```
 
    `pnpm test:scripts` validates it (`loadValidatedLinuxBetaAcceptanceHistory`).
+
 3. **The download. OWNER ONLY.** `pnpm release:publish:gpui:linux-download --
-   --release-id 0.39.2-beta.1` (dry run), then the same with `--upload
-   --confirm-release-id 0.39.2-beta.1`, then `--verify`. It writes
+--release-id 0.39.2-beta.1` (dry run), then the same with `--upload
+--confirm-release-id 0.39.2-beta.1`, then `--verify`. It writes
    `releases/linux-beta/0.39.2-beta.1/` only.
 4. **The web. OWNER ONLY.** With the videorc-web Linux Beta change on
    production: `VIDEORC_LINUX_DOWNLOAD_CHANNEL=beta`,
@@ -538,13 +540,13 @@ is not published.
    check the signed-in Linux download (the recorded SHA-256), `/linux-beta`,
    `/linux-alpha` (redirects to `/linux-beta`) and `/api/downloads/linux/previous`.
 5. **The changelog, last.** `pnpm release:publish:gpui:linux-changelog --
-   --release-id 0.39.2-beta.1`, then `--upload --confirm-release-id
-   0.39.2-beta.1`. `https://www.videorc.com/api/changelog?since=0.39.1-alpha.0`
+--release-id 0.39.2-beta.1`, then `--upload --confirm-release-id
+0.39.2-beta.1`. `https://www.videorc.com/api/changelog?since=0.39.1-alpha.0`
    then lists `0.39.2-beta.1` with `macos` and `linux`: the 0.39.1 AppImage's
    About says 0.39.2-beta.1 is out.
 6. **Record and announce. OWNER ONLY.** `docs/releases/0.39.2.md` says Linux
    Beta, owner-waived, never PASS, with both source commits. `pnpm
-   release:notify:discord 0.39.2-beta.1 --platform linux --dry-run`, then
+release:notify:discord 0.39.2-beta.1 --platform linux --dry-run`, then
    without `--dry-run`.
 
 ## Windows (gaps B1)
@@ -558,7 +560,7 @@ public Windows app until the owner switches.
 
 The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
 `0.39.7` and `changelog/0.39.7-beta.1.md` (`platforms: [windows]`) come in
-#3213. Until the owner publishes it, it is a candidate, never a release.
+#3213. The owner published it on 2026-12-19 (`docs/releases/0.39.7.md`).
 
 - **The release id is `<V>-beta.<N>`.** `sign-windows-alpha.yml` with
   `app: gpui` refuses anything else before it builds (Electron keeps `-alpha.1`).
@@ -592,6 +594,7 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   (`GPUI_WINDOWS_KNOWN_ISSUES_URL` in `scripts/lib/gpui-windows-release.mjs`),
   even for a Beta. The candidate only names the page. What the page shows is
   the website's call (videorc-web), not this repo's.
+
 - **Check it anywhere:** `gh run download <run> -n gpui-windows-signed-<run>-<attempt> -D <dir>`,
   then `pnpm release:validate:gpui:windows -- --dir <dir> --release-id <V>-beta.<N> --source-commit <sha>`.
   It requires `release.json` byte for byte as its own fields make it, the
@@ -634,6 +637,25 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   **Known gap:** unlike the Linux download, this command reads no acceptance or
   waiver record. Nothing in it ties a public Windows download to a physical
   PASS or an owner waiver, so it will publish a candidate that has neither.
+- **The record, by a reviewed PR.** `docs/acceptance/windows-beta/<V>-beta.<N>.json`,
+  kind `videorc-windows-beta-owner-waiver`
+  (`scripts/lib/windows-beta-acceptance-record.mjs`; `pnpm test:scripts`
+  validates every committed one): `app: gpui`, the identity
+  `windows:gpui:<releaseId>:<sourceCommit>:sha256:<installerSha256>`, the sign
+  run URL, the installer's name, SHA-256, size and publisher, basis
+  `virtual-machine-acceptance` with the VM run's result and link, a plain
+  `statement` that no physical pass ran, and `physicalAcceptance.performed: false`.
+  `0.39.7-beta.1.json` is the first. Electron's `windows-alpha/` records are a
+  different kind and are refused here.
+- **The web.** videorc-web #228: with it deployed, set
+  `VIDEORC_WINDOWS_DOWNLOAD_APP=gpui`, `VIDEORC_WINDOWS_BETA_STATE=public` and
+  `VIDEORC_WINDOWS_DOWNLOAD_MANIFEST_OBJECT_KEY=releases/windows/gpui/latest/release.json`
+  in Vercel production (write down what they were for the rollback), then
+  `pnpm release:web:redeploy`. Windows `-beta.N` changelog entries are listed
+  only while the Beta state is `public`. Announce last with
+  `pnpm release:notify:discord <V>-beta.<N> --platform windows`, which says
+  "for Windows" and links `/download/windows`. `docs/releases/0.39.7.md` is the
+  first run.
 - **Publish order: the feed first, then the download and changelog.** Upload
   the feed (`release:upload:gpui:windows`) and check it before running
   `release:publish:gpui:windows`, so the download pointer and the changelog
@@ -680,11 +702,9 @@ The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
   [`docs/gpui/windows-updater.md`](../../../docs/gpui/windows-updater.md) is how
   it works, its tests, and `pnpm smoke:gpui-updater:windows` on a disposable
   Windows 11 machine.
-- **Not done yet (each needs the owner):** videorc-web serves Windows downloads
-  only for `-alpha.1` ids from `releases/windows/latest/` or the pilot pointer,
-  so the web download needs a change before it can serve the GPUI pointer.
-  `release.json` names `/windows-alpha` as the known-issues page, and the
-  website decides what that page says for a Beta. No Windows bridge is
+- **Not done yet (each needs the owner):** `release.json` names
+  `/windows-alpha` as the known-issues page; videorc-web shows a card there
+  that sends Beta users to `/windows-beta`. No Windows bridge is
   released: the bridge build exists, but with no floor set no Electron Alpha
   install is handed over to the GPUI feed. `release:publish:gpui:windows`
   checks no acceptance or waiver record (above). Physical acceptance on a
