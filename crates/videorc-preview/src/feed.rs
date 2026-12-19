@@ -3493,6 +3493,7 @@ mod tests {
         let now = Instant::now();
         let slot = Arc::default();
         let report = |other_layer| crate::PresentReport {
+            submission_id: crate::stats::SubmissionId::next(),
             frame_id: leased.frame_id,
             started_at: now,
             import: ImportOutcome::Cached,

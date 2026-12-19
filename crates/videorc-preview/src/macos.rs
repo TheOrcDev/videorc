@@ -40,6 +40,7 @@ use crate::LayerRect;
 use crate::feed::DisplayRetry;
 use crate::stats::{
     ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp, StampLog,
+    SubmissionId,
 };
 
 /// The addon keeps three imported textures: one per slot of the backend's
@@ -378,6 +379,7 @@ pub struct LayerPresent {
 /// What the presenter did with one frame.
 #[derive(Debug, Clone)]
 pub struct PresentReport {
+    pub(crate) submission_id: SubmissionId,
     pub frame_id: u64,
     /// The presenter thread picked the frame up.
     pub started_at: Instant,
@@ -397,6 +399,7 @@ impl PresentReport {
     /// record with no layers, counted as an import.
     pub fn into_record(self) -> LayerFrameRecord {
         LayerFrameRecord {
+            submission_id: self.submission_id,
             frame_id: self.frame_id,
             started_at: self.started_at,
             import: match self.import {
@@ -819,11 +822,13 @@ impl Worker {
 
     fn present(&mut self, request: &FrameRequest) -> PresentReport {
         let started_at = Instant::now();
+        let submission_id = SubmissionId::next();
         let (index, import) =
             match self.texture_for(request.iosurface_id, request.width, request.height) {
                 Ok(found) => found,
                 Err(error) => {
                     return PresentReport {
+                        submission_id,
                         frame_id: request.frame_id,
                         started_at,
                         import: ImportOutcome::Failed(error),
@@ -887,7 +892,7 @@ impl Worker {
                 ProtocolObject::from_ref(&*drawable);
             Self::install_presented_handler(
                 mtl_drawable,
-                request.frame_id,
+                submission_id,
                 attached.id,
                 self.stamps.clone(),
                 self.anchor,
@@ -912,6 +917,7 @@ impl Worker {
             }
         }
         PresentReport {
+            submission_id,
             frame_id: request.frame_id,
             started_at,
             import,
@@ -926,7 +932,7 @@ impl Worker {
     /// Records the drawable's `presentedTime` when the display shows it.
     fn install_presented_handler(
         drawable: &ProtocolObject<dyn MTLDrawable>,
-        frame_id: u64,
+        submission_id: SubmissionId,
         layer: u8,
         stamps: Arc<Mutex<StampLog>>,
         anchor: ClockAnchor,
@@ -945,7 +951,7 @@ impl Worker {
                     && let Ok(mut stamps) = stamps.lock()
                 {
                     stamps.push(PresentedStamp {
-                        frame_id,
+                        submission_id,
                         layer,
                         presented_at,
                     });
