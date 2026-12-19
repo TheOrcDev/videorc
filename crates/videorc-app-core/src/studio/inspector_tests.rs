@@ -215,6 +215,64 @@ fn a_scene_source_turned_off_blocks_both_starts() {
     );
 }
 
+/// Audit U20: the empty Preview says why only while nothing the layout
+/// shows is on, never over a picture and never while a session runs.
+#[test]
+fn the_empty_preview_says_why_only_when_the_scene_shows_nothing() {
+    let mut off = idle();
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    off.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraOff": true });
+    assert_eq!(
+        preview_empty_reason(&off).as_deref(),
+        Some(source_off_copy::BOTH)
+    );
+    // Screen only, with Screen set to None: nothing to show either.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-only" });
+    off.settings.capture_doc["sources"] = json!({ "captureOff": true });
+    assert_eq!(
+        preview_empty_reason(&off).as_deref(),
+        Some(source_off_copy::SCREEN)
+    );
+    // Camera only, with the camera off.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "camera-only" });
+    off.settings.capture_doc["sources"] = json!({ "cameraOff": true });
+    assert_eq!(
+        preview_empty_reason(&off).as_deref(),
+        Some(source_off_copy::CAMERA)
+    );
+
+    // Screen + camera with a screen still chosen: the camera is off, but
+    // the screen is a picture, so the Preview keeps it (Record still says
+    // why in the inspector).
+    let mut screen_on = idle();
+    screen_on.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    screen_on.settings.capture_doc["sources"] = json!({
+        "captureOff": true, "screenId": "screen:screencapturekit:1", "cameraOff": true
+    });
+    assert_eq!(
+        record_blocked_reason(&screen_on, &none()).as_deref(),
+        Some(source_off_copy::CAMERA)
+    );
+    assert_eq!(preview_empty_reason(&screen_on), None);
+
+    // Nothing turned off: no empty state.
+    assert_eq!(preview_empty_reason(&idle()), None);
+
+    // A session running or on its way always shows the program.
+    let mut running = with_status(status(RecordingState::Recording, false));
+    running.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    running.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraOff": true });
+    assert_eq!(preview_empty_reason(&running), None);
+    let mut starting = off.clone();
+    starting.session.start_pending = true;
+    assert_eq!(preview_empty_reason(&starting), None);
+
+    // The engine away: the startup card speaks, not the empty state.
+    let mut away = off.clone();
+    away.connection = Connection::Waiting;
+    assert_eq!(preview_empty_reason(&away), None);
+}
+
 #[test]
 fn the_gates_block_in_the_renderers_order() {
     let ready = idle();
