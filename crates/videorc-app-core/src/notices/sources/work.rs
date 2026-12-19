@@ -469,19 +469,33 @@ mod tests {
     }
 
     /// The same for a finished export: a late "Recording saved" leaves the
-    /// finished take as it is (no second pop-up, no reset to unread), and
-    /// one that lands mid-export still answers Stop.
+    /// finished take as it is (still read), but Stop is still answered with
+    /// one pop-up, as on main; one that lands mid-export answers Stop too.
     #[test]
     fn a_finished_export_is_never_reset_by_a_late_recording_saved() {
         use super::super::session::publish_recording_saved;
         let mut store = store();
         store.publish(mp4_ready("take-1"), 1_000);
+        // Idle, the finished export waits behind the bell.
+        assert_eq!(shown(&store.take_effects()), 0);
         store.mark_read("recording-saved:take-1", 1_500);
         let _ = store.take_effects();
         publish_recording_saved(&mut store, Some("take-1"), 2_000);
         let ready = entry(&store, "recording-saved:take-1");
         assert_eq!(ready.state, State::Done);
+        assert_eq!(ready.title, "Recording saved");
         assert!(ready.read);
+        assert_eq!(store.snapshot().len(), 1);
+        // Stop's answer: one pop-up, with Play.
+        let effects = store.take_effects();
+        assert_eq!(shown(&effects), 1);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Show { entry, action: Some(action), .. }
+                if entry.state == State::Done && action.id == "play"
+        )));
+        // Never a second one.
+        publish_recording_saved(&mut store, Some("take-1"), 2_500);
         assert_eq!(shown(&store.take_effects()), 0);
 
         // Mid-export, Stop's answer still lands on the take's entry.
@@ -492,9 +506,77 @@ mod tests {
             entry(&store, "recording-saved:take-1").state,
             State::Happened
         );
+        assert_eq!(shown(&store.take_effects()), 1);
         store.publish(mp4_ready("take-1"), 3_000);
         assert_eq!(entry(&store, "recording-saved:take-1").state, State::Done);
         assert_eq!(store.snapshot().len(), 1);
+        assert_eq!(shown(&store.take_effects()), 0);
+    }
+
+    /// A failed export never pops up again for Stop's late answer: the bell
+    /// keeps the failure.
+    #[test]
+    fn a_late_recording_saved_never_pops_over_a_failed_export() {
+        use super::super::session::publish_recording_saved;
+        let mut store = store();
+        store.publish(mp4_export_failed("take-1", None), 1_000);
+        let _ = store.take_effects();
+        publish_recording_saved(&mut store, Some("take-1"), 2_000);
+        assert_eq!(shown(&store.take_effects()), 0);
+        assert_eq!(
+            entry(&store, "recording-saved:take-1").title,
+            "MP4 export failed"
+        );
+    }
+
+    /// A take the streamer cleared stays cleared when Stop's "Recording
+    /// saved" lands late, whether its export failed or finished, and whether
+    /// it went with Clear or Clear all.
+    #[test]
+    fn a_cleared_take_stays_cleared_after_a_late_recording_saved() {
+        use super::super::session::publish_recording_saved;
+        for failed in [true, false] {
+            for clear_all in [false, true] {
+                let mut store = store();
+                store.publish(
+                    if failed {
+                        mp4_export_failed("take-1", None)
+                    } else {
+                        mp4_ready("take-1")
+                    },
+                    1_000,
+                );
+                if clear_all {
+                    store.clear_all(1_500);
+                } else {
+                    store.clear("recording-saved:take-1", 1_500);
+                }
+                assert!(store.snapshot().is_empty());
+                let _ = store.take_effects();
+                publish_recording_saved(&mut store, Some("take-1"), 2_000);
+                assert!(
+                    store.snapshot().is_empty(),
+                    "failed {failed}, clear all {clear_all}"
+                );
+                assert_eq!(shown(&store.take_effects()), 0);
+                // The next take is its own entry.
+                publish_recording_saved(&mut store, Some("take-2"), 3_000);
+                assert_eq!(store.snapshot().len(), 1);
+            }
+        }
+    }
+
+    /// A cleared take is only remembered until something new is said about
+    /// it: an export that then fails is news again.
+    #[test]
+    fn a_cleared_take_comes_back_for_a_new_report_on_it() {
+        let mut store = store();
+        store.publish(mp4_finalizing("take-1", "Saving MP4 · 12%"), 1_000);
+        store.clear("recording-saved:take-1", 1_500);
+        assert!(store.was_cleared("recording-saved:take-1"));
+        store.publish(mp4_export_failed("take-1", None), 2_000);
+        assert!(!store.was_cleared("recording-saved:take-1"));
+        assert_eq!(entry(&store, "recording-saved:take-1").state, State::Failed);
     }
 
     #[test]

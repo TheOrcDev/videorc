@@ -76,16 +76,22 @@ pub fn recording_saved(session_id: Option<&str>) -> Input {
     }
 }
 
-/// Stop's "Recording saved", unless the take's entry already finished or
-/// failed. The session's end and the MP4 export arrive on two channels in
-/// either order (U8 review): a late "Recording saved" must never write over
-/// "MP4 export failed", nor over the finished take it already reads as.
+/// Stop's "Recording saved" on the take's entry. The session's end and the
+/// MP4 export arrive on two channels in either order (U8 review):
+/// - A failed export stays as it is: "MP4 export failed" is what the
+///   streamer must see.
+/// - A finished export already reads "Recording saved": the entry stays as
+///   it is, and Stop's answer pops it up once if nothing has yet.
+/// - A take the streamer cleared stays cleared.
 pub fn publish_recording_saved(store: &mut Store, session_id: Option<&str>, now: u64) {
     let key = recording_saved_key(session_id);
-    if matches!(store.state_of(&key), Some(State::Done | State::Failed)) {
-        return;
+    match store.state_of(&key) {
+        Some(State::Failed) => {}
+        Some(State::Done) => store.pop_up_once(&key, "recording-saved", now),
+        // A take with no id shares its key with every other one.
+        None if session_id.is_some() && store.was_cleared(&key) => {}
+        _ => store.publish(recording_saved(session_id), now),
     }
-    store.publish(recording_saved(session_id), now);
 }
 
 /// `showSessionFinished`. `current_notice` is the session's microphone
