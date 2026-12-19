@@ -516,7 +516,8 @@ export const ROWS = [
     'P838',
     'Blocked primary with its reason',
     RECONNECT,
-    '^Go live on 2 destinations$',
+    // Audit U3: the primary counts only the ready destinations (1 of 2).
+    '^Go live on 1 destination$',
     'button',
     {
       disabled: true,
