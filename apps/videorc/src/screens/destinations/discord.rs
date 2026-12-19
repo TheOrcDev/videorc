@@ -53,7 +53,7 @@ impl DestinationsPanel {
         cx.subscribe_in(
             &paste,
             window,
-            |this, state, event: &InputEvent, _, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.discord_memory.paste = state.read(cx).value().to_string();
                     this.discord_memory.refusal = None;
@@ -66,7 +66,7 @@ impl DestinationsPanel {
                         && discord::webhook_format_error(&value).is_none()
                     {
                         this.discord_memory.paste = value;
-                        this.connect_webhook(cx);
+                        this.connect_webhook(window, cx);
                     }
                 }
                 _ => {}
@@ -172,7 +172,9 @@ impl DestinationsPanel {
                         .disabled(!can_connect)
                         .on_click({
                             let entity = entity.clone();
-                            move |_, _, cx| entity.update(cx, |this, cx| this.connect_webhook(cx))
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.connect_webhook(window, cx))
+                            }
                         }),
                 );
             if paste_cancel {
@@ -876,7 +878,7 @@ impl DestinationsPanel {
         .detach();
     }
 
-    fn connect_webhook(&mut self, cx: &mut Context<Self>) {
+    fn connect_webhook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discord_memory.paste_pending {
             return;
         }
@@ -888,15 +890,20 @@ impl DestinationsPanel {
         let job = self
             .runtime
             .spawn(async move { studio.discord_save_webhook(&url).await });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let refused = job.await.unwrap_or(None);
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.discord_memory.paste_pending = false;
                 if let Some(message) = refused {
                     this.discord_memory.refusal = Some(message);
                 } else {
+                    // The box empties with the memory: it kept the secret
+                    // URL while Connect stayed off (bug hunt 12-19 #11).
                     this.discord_memory.paste.clear();
                     this.discord_memory.adding = false;
+                    if let Some(paste) = &this.discord_paste {
+                        paste.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
                 }
                 cx.notify();
             });

@@ -667,6 +667,18 @@ impl<B: StudioBackend> Studio<B> {
         self.program_overlays_tx.subscribe()
     }
 
+    /// The takeover screens as this connection's lists say (`screens.list`,
+    /// `screens.changed`), (id, name): Videorc Cloud's Hold image offers
+    /// them (`CloudSection`'s `screens`).
+    pub fn takeover_screens(&self) -> Vec<(String, String)> {
+        self.remote_lock()
+            .extras
+            .takeovers
+            .iter()
+            .map(|screen| (screen.id.clone(), screen.name.clone()))
+            .collect()
+    }
+
     /// The surface the Studio would publish now (for the app and tests).
     pub fn remote_surface(&self) -> RemoteSurface {
         let snapshot = self.snapshot();

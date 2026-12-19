@@ -6037,6 +6037,109 @@ async fn the_bootstrap_reads_the_accounts_and_an_announcement_closes_the_browser
 }
 
 #[tokio::test]
+async fn a_connected_account_links_its_sign_in_destination_for_scheduled_go_live() {
+    // Bug hunt 12-19 #6: connecting YouTube never wrote `accountId` onto the
+    // signed-in destination, so "Use for Go Live" on a scheduled event
+    // found no destination until the first instant stream.
+    let mut capture = capture_config_with_twitch();
+    capture["streaming"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "youtube", "platform": "youtube", "label": "YouTube",
+            "enabled": false, "authMode": "oauth",
+            "createdAt": "2026-11-08T00:00:00Z", "updatedAt": "2026-11-08T00:00:00Z"
+        }));
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let youtube = |studio: &Studio<Scripted>| {
+        studio.snapshot().settings.capture_doc["streaming"]["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|target| target["id"] == "youtube")
+            .cloned()
+            .expect("the YouTube destination")
+    };
+    assert!(youtube(&studio).get("accountId").is_none());
+
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.changed".to_string(),
+            payload: json!([{
+                "platform": "youtube", "accountId": "UC1", "accountLabel": "Main channel"
+            }]),
+        })
+        .await;
+    let target = youtube(&studio);
+    assert_eq!(target["accountId"], "UC1", "{target}");
+    assert_eq!(target["accountLabel"], "Main channel", "{target}");
+}
+
+#[tokio::test]
+async fn reconnecting_an_expired_youtube_account_loads_its_channels() {
+    // Bug hunt 12-19 #8: the accounts announcement came first and was
+    // followed with the old "needs reconnect" check, so the channels were
+    // cleared and never loaded once the new check passed.
+    let backend = Scripted::new();
+    let account = json!([{ "platform": "youtube", "accountId": "UC1", "accountLabel": "Main" }]);
+    answer_livestream(&backend, "platformAccounts.list", account.clone());
+    answer_livestream(
+        &backend,
+        "platformAccounts.validate",
+        json!([{ "platform": "youtube", "state": "needs-reconnect" }]),
+    );
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(studio.platforms_now().youtube_channels.is_empty());
+
+    // The sign-in finishes: the list is announced, then the callback.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.changed".to_string(),
+            payload: account.clone(),
+        })
+        .await;
+    assert!(studio.platforms_now().youtube_channels.is_empty());
+    answer_livestream(&backend, "platformAccounts.list", account);
+    answer_livestream(
+        &backend,
+        "platformAccounts.validate",
+        json!([{ "platform": "youtube", "state": "valid" }]),
+    );
+    answer_livestream(
+        &backend,
+        "platformAccounts.youtube.channels",
+        json!({ "channels": [
+            { "channelId": "UC1", "title": "Main" },
+            { "channelId": "UC2", "title": "Second" }
+        ] }),
+    );
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "platformAccounts.oauth.callback".to_string(),
+            payload: json!({
+                "platform": "youtube", "status": "success", "accountConnected": true
+            }),
+        })
+        .await;
+    let channels: Vec<String> = studio
+        .platforms_now()
+        .youtube_channels
+        .into_iter()
+        .map(|channel| channel.channel_id)
+        .collect();
+    assert_eq!(channels, ["UC1", "UC2"]);
+}
+
+#[tokio::test]
 async fn disconnecting_says_so_and_offline_asks_nothing() {
     let backend = Scripted::new();
     let studio = new_studio(&backend);
@@ -6156,7 +6259,10 @@ async fn a_category_search_needs_two_characters_and_reads_numeric_ids() {
 
     studio.search_categories("twitch", " g ").await;
     assert_eq!(livestream_methods(&backend).len(), before);
-    assert_eq!(studio.details_now().category_searched, None);
+    assert_eq!(
+        studio.details_now().category_search("twitch").searched,
+        None
+    );
 
     answer_livestream(
         &backend,
@@ -6164,17 +6270,54 @@ async fn a_category_search_needs_two_characters_and_reads_numeric_ids() {
         json!({ "categories": [{ "id": 509658, "name": "Just Chatting" }] }),
     );
     studio.search_categories("twitch", "ju").await;
-    let details = studio.details_now();
+    let details = studio.details_now().category_search("twitch");
     assert_eq!(
-        details.category_results,
+        details.results,
         [("509658".to_string(), "Just Chatting".to_string())]
     );
-    assert_eq!(details.category_searched.as_deref(), Some("ju"));
-    assert!(!details.category_pending);
+    assert_eq!(details.searched.as_deref(), Some("ju"));
+    assert!(!details.pending);
     let script = backend.script.lock().unwrap();
     let (_, params) = script.livestream_calls.last().expect("a search");
     assert_eq!(params["first"], 10);
     assert_eq!(params["query"], "ju");
+}
+
+#[tokio::test]
+async fn twitch_and_kick_category_searches_keep_their_own_results() {
+    let backend = Scripted::new();
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    answer_livestream(
+        &backend,
+        "streamTargets.twitch.searchCategories",
+        json!({ "categories": [{ "id": "509658", "name": "Just Chatting" }] }),
+    );
+    studio.search_categories("twitch", "ju").await;
+    answer_livestream(
+        &backend,
+        "streamTargets.kick.searchCategories",
+        json!({ "categories": [{ "id": 15, "name": "Gaming" }] }),
+    );
+    studio.search_categories("kick", "ga").await;
+
+    let details = studio.details_now();
+    let twitch = details.category_search("twitch");
+    let kick = details.category_search("kick");
+    assert_eq!(
+        twitch.results,
+        [("509658".to_string(), "Just Chatting".to_string())]
+    );
+    assert_eq!(twitch.searched.as_deref(), Some("ju"));
+    assert_eq!(kick.results, [("15".to_string(), "Gaming".to_string())]);
+    assert_eq!(kick.searched.as_deref(), Some("ga"));
+
+    // Clearing Kick's query leaves Twitch's list alone.
+    studio.search_categories("kick", "").await;
+    let details = studio.details_now();
+    assert!(details.category_search("kick").results.is_empty());
+    assert_eq!(details.category_search("twitch").results.len(), 1);
 }
 
 // --- S1.6c: plan 226's chat commands -----------------------------------

@@ -15,7 +15,7 @@ use crate::client::RpcError;
 use crate::livestream::details::{MetadataDraft, TargetDraft, Validation};
 use crate::livestream::discord::{self, Preview, Snapshot};
 use crate::livestream::ready::Topology;
-use crate::livestream::{DetailsState, copy, methods};
+use crate::livestream::{CategorySearch, DetailsState, copy, methods};
 use crate::notices::{NoticeAction, NoticeCommand, ToastRequest};
 use crate::process::BackendBootstrap;
 use crate::resources::capability::{IssueOptions, ResourceKind};
@@ -326,25 +326,26 @@ impl<B: StudioBackend> Studio<B> {
             .await
     }
 
-    /// `searchTwitchCategories` / `searchKickCategories`.
+    /// `searchTwitchCategories` / `searchKickCategories`. Each platform keeps
+    /// its own results, so a Kick search never replaces Twitch's list.
     pub async fn search_categories(&self, platform: &str, query: &str) {
         let trimmed = query.trim().to_string();
         let kick = platform == "kick";
-        if trimmed.chars().count() < 2 {
+        let set = |search: CategorySearch| {
             self.edit_details(|state| {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.insert(platform.to_string(), search);
             });
+        };
+        if trimmed.chars().count() < 2 {
+            set(CategorySearch::default());
             return;
         }
         #[cfg(debug_assertions)]
         if let Some(seed) = self.details_now().smoke_category_search {
             if seed.pending {
-                self.edit_details(|state| {
-                    state.category_results.clear();
-                    state.category_pending = true;
-                    state.category_searched = None;
+                set(CategorySearch {
+                    pending: true,
+                    ..CategorySearch::default()
                 });
                 return;
             }
@@ -354,10 +355,10 @@ impl<B: StudioBackend> Studio<B> {
                 .into_iter()
                 .filter(|(_, name)| name.to_lowercase().contains(&needle))
                 .collect();
-            self.edit_details(|state| {
-                state.category_results = filtered;
-                state.category_pending = false;
-                state.category_searched = Some(trimmed.clone());
+            set(CategorySearch {
+                results: filtered,
+                pending: false,
+                searched: Some(trimmed.clone()),
             });
             return;
         }
@@ -365,7 +366,13 @@ impl<B: StudioBackend> Studio<B> {
             .platforms_now()
             .account(platform)
             .map(|a| a.account_id.clone());
-        self.edit_details(|state| state.category_pending = true);
+        self.edit_details(|state| {
+            state
+                .category_searches
+                .entry(platform.to_string())
+                .or_default()
+                .pending = true;
+        });
         let (method, params) = if kick {
             (
                 methods::KICK_SEARCH_CATEGORIES,
@@ -396,10 +403,10 @@ impl<B: StudioBackend> Studio<B> {
                     .collect()
             })
             .unwrap_or_default();
-        self.edit_details(|state| {
-            state.category_results = results;
-            state.category_pending = false;
-            state.category_searched = Some(trimmed.clone());
+        set(CategorySearch {
+            results,
+            pending: false,
+            searched: Some(trimmed.clone()),
         });
         if let Err(error) = answer {
             let object = if kick {
@@ -458,9 +465,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.edit_details(|state| {
             if seed.clear {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.clear();
                 state.smoke_category_search = None;
                 state.smoke_thumbnail_error = None;
                 state.smoke_x_live = None;
@@ -503,9 +508,7 @@ impl<B: StudioBackend> Studio<B> {
                 });
             }
             if let Some(category_search) = seed.category_search {
-                state.category_results.clear();
-                state.category_pending = false;
-                state.category_searched = None;
+                state.category_searches.clear();
                 state.smoke_category_search = category_search;
             }
             if let Some(twitch_category) = seed.twitch_category {

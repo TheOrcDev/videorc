@@ -722,6 +722,28 @@ fn a_banners_change_moves_the_revision_the_scene_page_rereads_on() {
     assert_eq!(studio.snapshot().banners_revision, before + 1);
 }
 
+/// Bug hunt 12-19 #10: Videorc Cloud's Hold image offers the takeover
+/// screens, as the lists hear them.
+#[test]
+fn the_takeover_screens_are_what_cloud_hold_image_offers() {
+    let studio = silent_studio();
+    assert!(studio.takeover_screens().is_empty());
+    studio.follow_remote_list(
+        "screens.changed",
+        &json!([
+            { "id": "brb", "name": "Be right back" },
+            { "id": "intro", "name": "Starting soon" }
+        ]),
+    );
+    assert_eq!(
+        studio.takeover_screens(),
+        [
+            ("brb".to_string(), "Be right back".to_string()),
+            ("intro".to_string(), "Starting soon".to_string())
+        ]
+    );
+}
+
 #[test]
 fn the_lists_follow_their_events_and_a_late_read_never_wins() {
     let studio = silent_studio();

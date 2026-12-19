@@ -714,6 +714,54 @@ pub fn take_youtube_channel(config: &mut Value, selected: &PlatformAccount) {
     bridge_streaming_to_legacy(config);
 }
 
+/// The platforms whose scheduled events pick a destination by its account
+/// ("Use for Go Live" matches `accountId`).
+const LINKED_ACCOUNT_PLATFORMS: [&str; 2] = ["youtube", "x"];
+
+/// A signed-in YouTube or X destination with no account yet takes the
+/// platform's connected account, so a scheduled event of that account can
+/// be used for Go Live before the first instant stream (which used to be
+/// the only writer besides a channel pick). A destination that already
+/// names an account keeps it. True when anything changed.
+pub fn link_connected_accounts(config: &mut Value, accounts: &[PlatformAccount]) -> bool {
+    let Some(list) = targets_mut(config) else {
+        return false;
+    };
+    let mut changed = false;
+    for target in list.iter_mut() {
+        let Value::Object(map) = target else {
+            continue;
+        };
+        let Some(platform) = text(map, "platform").map(str::to_string) else {
+            continue;
+        };
+        if !LINKED_ACCOUNT_PLATFORMS.contains(&platform.as_str())
+            || text(map, "authMode") != Some("oauth")
+            || text(map, "accountId").is_some_and(|id| !id.is_empty())
+        {
+            continue;
+        }
+        let Some(account) = accounts
+            .iter()
+            .find(|a| {
+                a.platform == platform
+                    && !a.account_id.is_empty()
+                    && a.status != AccountStatus::Disconnected
+            })
+        else {
+            continue;
+        };
+        map.insert("accountId".into(), json!(account.account_id));
+        if account.account_label.is_empty() {
+            map.remove("accountLabel");
+        } else {
+            map.insert("accountLabel".into(), json!(account.account_label));
+        }
+        changed = true;
+    }
+    changed
+}
+
 /// `withStreamQuality`: the default quality and its bitrate.
 pub fn set_stream_quality(config: &mut Value, preset_name: &str) {
     let Some((.., kbps)) = preset(preset_name) else {
@@ -836,6 +884,49 @@ mod tests {
             stream_server_url_issue("RTMPS://live.example:443/app", false),
             None
         );
+    }
+
+    #[test]
+    fn a_connected_youtube_or_x_account_links_its_unlinked_sign_in_destinations() {
+        let mut config = json!({ "streaming": { "targets": [
+            { "id": "yt", "platform": "youtube", "authMode": "oauth" },
+            { "id": "yt-key", "platform": "youtube", "authMode": "manual-rtmp" },
+            { "id": "x", "platform": "x", "authMode": "oauth", "accountId": "" },
+            { "id": "x-kept", "platform": "x", "authMode": "oauth", "accountId": "old", "accountLabel": "Old" },
+            { "id": "twitch", "platform": "twitch", "authMode": "oauth" },
+        ] } });
+        let account = |platform: &str, id: &str, label: &str| PlatformAccount {
+            platform: platform.into(),
+            account_id: id.into(),
+            account_label: label.into(),
+            ..PlatformAccount::default()
+        };
+        let accounts = [
+            account("youtube", "UC1", "Main channel"),
+            account("x", "x-1", "@orc"),
+            account("twitch", "tw-1", "orc"),
+        ];
+        assert!(link_connected_accounts(&mut config, &accounts));
+        let list = &config["streaming"]["targets"];
+        assert_eq!(list[0]["accountId"], json!("UC1"));
+        assert_eq!(list[0]["accountLabel"], json!("Main channel"));
+        assert!(list[1].get("accountId").is_none(), "a stream-key row is not linked");
+        assert_eq!(list[2]["accountId"], json!("x-1"));
+        assert_eq!(list[2]["accountLabel"], json!("@orc"));
+        assert_eq!(list[3]["accountId"], json!("old"), "a named account is kept");
+        assert!(list[4].get("accountId").is_none(), "only YouTube and X");
+        // Nothing left to link: no change, so no settings write.
+        assert!(!link_connected_accounts(&mut config, &accounts));
+        // No connected account (none, or one marked disconnected): nothing.
+        let mut bare = json!({ "streaming": { "targets": [
+            { "id": "yt", "platform": "youtube", "authMode": "oauth" },
+        ] } });
+        assert!(!link_connected_accounts(&mut bare, &[]));
+        let gone = PlatformAccount {
+            status: AccountStatus::Disconnected,
+            ..account("youtube", "UC1", "Main channel")
+        };
+        assert!(!link_connected_accounts(&mut bare, &[gone]));
     }
 
     #[test]

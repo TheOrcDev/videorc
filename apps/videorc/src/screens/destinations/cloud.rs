@@ -125,7 +125,9 @@ impl DestinationsPanel {
         );
 
         if view.show_hold {
-            let hold_choices = cloud_view::hold_image_choices(&[]);
+            // The streamer's takeover screens after the card (bug hunt
+            // 12-19 #10: the list was always empty).
+            let hold_choices = cloud_view::hold_image_choices(&self.studio.takeover_screens());
             let hold_image = view.hold_image.clone();
             let mut image_select = Select::new("cloud-hold-image")
                 .accessibility_label(HOLD_IMAGE_LABEL)

@@ -211,6 +211,25 @@ pub struct SmokeXLiveParityOverride {
     pub retry_categories: Option<Vec<x_categories::XLiveCategory>>,
 }
 
+/// One platform's category search: its results (id, name), whether it is
+/// still running, and what was searched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CategorySearch {
+    pub results: Vec<(String, String)>,
+    pub pending: bool,
+    pub searched: Option<String>,
+}
+
+impl DetailsState {
+    /// `platform`'s category search, empty when it has none yet.
+    pub fn category_search(&self, platform: &str) -> CategorySearch {
+        self.category_searches
+            .get(platform)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 /// S3.5b: Stream details, the output check and Discord, apart from the
 /// snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -219,10 +238,9 @@ pub struct DetailsState {
     pub draft: Option<details::MetadataDraft>,
     pub validation: Option<details::Validation>,
     pub save_pending: bool,
-    /// The category search's results (id, name), and what was searched.
-    pub category_results: Vec<(String, String)>,
-    pub category_pending: bool,
-    pub category_searched: Option<String>,
+    /// Each platform's category search (Twitch and Kick each own one, so
+    /// both pickers can be open in "Details for each destination").
+    pub category_searches: std::collections::BTreeMap<String, CategorySearch>,
     /// The output check (`stream.output.topology.probe`): the request's
     /// key, and its answer or failure.
     pub topology: ready::Topology,
