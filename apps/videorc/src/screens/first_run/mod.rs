@@ -684,7 +684,10 @@ impl FirstRunScreen {
         }
         let platform = Some(self.platform());
         self.mode = SetupMode::Replay { return_to };
-        self.sync_look_from_studio();
+        // A setup already open keeps the look it shows.
+        if !self.open {
+            self.sync_look_from_studio();
+        }
         self.goal = setting_text(&self.studio, fr::FIRST_RUN_KEY)
             .as_deref()
             .and_then(|value| fr::parse_record(Some(value)))
@@ -720,7 +723,10 @@ impl FirstRunScreen {
     pub fn open_first_run(&mut self, step: Step, goal: Option<Goal>, cx: &mut Context<Self>) {
         let platform = Some(self.platform());
         self.mode = SetupMode::FirstRun;
-        self.sync_look_from_studio();
+        // A setup already open keeps the look it shows.
+        if !self.open {
+            self.sync_look_from_studio();
+        }
         self.goal = goal;
         let steps = fr::steps_for(goal, platform);
         self.step = steps
