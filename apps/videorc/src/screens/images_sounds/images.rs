@@ -1437,7 +1437,6 @@ impl ImagesPanel {
             });
             div()
                 .flex_none()
-                .ml_auto()
                 .rounded(px(radius::CHIP))
                 .when(pictured, |host| host.bg(strip_control_chip(t)))
                 .track_focus(&focus)
@@ -1693,9 +1692,13 @@ fn picture_tile(
                 .min_w(px(0.))
                 .gap(px(4.))
                 .px(px(8.))
-                .when(live, |strip| strip.child(live_tag(pictured)))
-                // The tile's one control, at the strip's end.
-                .children(trailing),
+                // The tile's one control goes before the Live tag. Hidden,
+                // it is only transparent and keeps its width, so after the
+                // tag it pushed the tag in from the band's end. Here the tag
+                // sits flush at the strip's 8 px inset, and the control
+                // shows to its left without moving it.
+                .children(trailing)
+                .when(live, |strip| strip.child(live_tag(pictured))),
         )
 }
 
