@@ -8491,11 +8491,21 @@ impl WindowsD3d11WriterTotals {
 /// worker reports them, not inputs its queue accepted. The recording leg
 /// feeds the session's Media Foundation count with them.
 #[cfg(any(target_os = "windows", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowsD3d11AcceptedInputs {
     accounts_session_frames: bool,
     window: u64,
+    /// #3116 review: the current generation's worker's count of inputs Media
+    /// Foundation took and no progress has carried yet. Held by the writer:
+    /// a retiring generation clears its encoder registry (and recovery stops
+    /// the old pump) before the writer installs the replacement, so the
+    /// client can no longer find that worker by then.
+    generation: Option<WindowsD3d11GenerationAcceptedInputs>,
 }
+
+/// Takes what one generation's encoder worker accepted since it was last
+/// asked; see [`WindowsD3d11AcceptedInputs::adopt_generation`].
+#[cfg(any(target_os = "windows", test))]
+type WindowsD3d11GenerationAcceptedInputs = Box<dyn Fn() -> u64 + Send>;
 
 #[cfg(any(target_os = "windows", test))]
 impl WindowsD3d11AcceptedInputs {
@@ -8503,6 +8513,23 @@ impl WindowsD3d11AcceptedInputs {
         Self {
             accounts_session_frames,
             window: 0,
+            generation: None,
+        }
+    }
+
+    /// #3116 review: the writer now feeds `generation`'s encoder. What the
+    /// retiring generation's worker took since the last progress is counted
+    /// first, or a recovery loses it from the take.
+    fn adopt_generation(&mut self, generation: Option<WindowsD3d11GenerationAcceptedInputs>) {
+        self.collect_generation();
+        self.generation = generation;
+    }
+
+    /// What the current generation's worker took since the last progress,
+    /// also after it failed: its poll then answers only the error.
+    fn collect_generation(&mut self) {
+        if let Some(inputs) = self.generation.as_ref().map(|take| take()) {
+            self.take(inputs);
         }
     }
 
@@ -8582,6 +8609,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
         );
         return;
     }
+    accepted.adopt_generation(windows_d3d11_generation_accepted_inputs(&current_input));
 
     'ticks: while !stop.load(Ordering::Relaxed) {
         if let Some(error) = current_input.terminal_error() {
@@ -8595,6 +8623,8 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                 ),
             ) {
                 Ok(Some(replacement)) => {
+                    accepted
+                        .adopt_generation(windows_d3d11_generation_accepted_inputs(&replacement));
                     current_input = replacement;
                     last_submitted_sequence = None;
                     last_seen_published = current_input.latest_published_sequence();
@@ -8674,12 +8704,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                 // #3116 review: a worker that failed after Media Foundation
                 // took inputs still counts them, before a replacement
                 // generation (or the end of the take) drops the worker.
-                if let Ok(inputs) = current_input
-                    .client
-                    .take_encoder_accepted_inputs(current_input.role)
-                {
-                    accepted.take(inputs);
-                }
+                accepted.collect_generation();
                 match wait_for_windows_d3d11_generation_replacement(
                     &input,
                     &current_input,
@@ -8690,6 +8715,9 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                     ),
                 ) {
                     Ok(Some(replacement)) => {
+                        accepted.adopt_generation(windows_d3d11_generation_accepted_inputs(
+                            &replacement,
+                        ));
                         current_input = replacement;
                         last_submitted_sequence = None;
                         last_seen_published = current_input.latest_published_sequence();
@@ -8876,6 +8904,9 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                             ),
                         ) {
                             Ok(Some(replacement)) => {
+                                accepted.adopt_generation(
+                                    windows_d3d11_generation_accepted_inputs(&replacement),
+                                );
                                 current_input = replacement;
                                 last_submitted_sequence = None;
                                 recovery_wait_started_at = None;
@@ -9017,13 +9048,9 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
     }
     // #3116 review: inputs accepted after the last successful poll (a
     // terminal error skips the drain), counted whether or not the FIFO
-    // still takes output. What shutdown hands back was accepted too.
-    if let Ok(inputs) = current_input
-        .client
-        .take_encoder_accepted_inputs(current_input.role)
-    {
-        accepted.take(inputs);
-    }
+    // still takes output. What shutdown hands back was accepted too. The
+    // writer's own hold reaches a worker its retired generation dropped.
+    accepted.collect_generation();
     if let Ok(progress) = current_input
         .client
         .shutdown_encoder(current_input.role, 2_000)
@@ -9118,6 +9145,17 @@ fn wait_for_windows_d3d11_generation_replacement(
 fn windows_d3d11_schedule_index_at(elapsed: Duration, fps: u32) -> u64 {
     let frame_index = elapsed.as_nanos().saturating_mul(u128::from(fps.max(1))) / 1_000_000_000;
     u64::try_from(frame_index).unwrap_or(u64::MAX)
+}
+
+/// #3116 review: the writer's hold on `input`'s encoder worker for the inputs
+/// Media Foundation took, taken while its generation is live (the writer
+/// validated it just now) so it still answers after that generation retires.
+#[cfg(target_os = "windows")]
+fn windows_d3d11_generation_accepted_inputs(
+    input: &WindowsD3d11EncoderTicketSourceSnapshot,
+) -> Option<WindowsD3d11GenerationAcceptedInputs> {
+    let worker = input.client.encoder_accepted_inputs(input.role).ok()?;
+    Some(Box::new(move || worker.take()))
 }
 
 #[cfg(target_os = "windows")]
@@ -10907,6 +10945,36 @@ mod tests {
         accepted.take(1);
         let session = totals.with_window(accepted.take_window(), 1, 3_000, 0);
         assert_eq!(session.runtime_stats().zero_copy_frames, 4);
+    }
+
+    /// #3116 review: Media Foundation took inputs after the writer's last
+    /// poll, then the generation was replaced (pump stopped, poll failed or
+    /// a submission failed). The retiring worker's remainder is counted once
+    /// as the writer adopts the replacement; the new worker's from then on.
+    #[test]
+    fn windows_d3d11_writer_carries_accepted_inputs_across_a_generation_replacement() {
+        let pending = |count: &Arc<AtomicU64>| -> WindowsD3d11GenerationAcceptedInputs {
+            let count = Arc::clone(count);
+            Box::new(move || count.swap(0, Ordering::SeqCst))
+        };
+        let retiring = Arc::new(AtomicU64::new(0));
+        let replacement = Arc::new(AtomicU64::new(0));
+        let mut accepted = WindowsD3d11AcceptedInputs::new(false);
+        accepted.adopt_generation(Some(pending(&retiring)));
+        accepted.take(3); // polled progress
+        retiring.store(2, Ordering::SeqCst); // taken after the last poll
+        accepted.adopt_generation(Some(pending(&replacement)));
+        assert_eq!(accepted.take_window(), 5);
+        retiring.store(7, Ordering::SeqCst);
+        replacement.store(1, Ordering::SeqCst);
+        accepted.collect_generation(); // the end of the take
+        assert_eq!(
+            accepted.take_window(),
+            1,
+            "only the current generation is collected"
+        );
+        accepted.collect_generation();
+        assert_eq!(accepted.take_window(), 0, "collected once");
     }
 
     /// #3116: the D3D11 writer's two-second windows add up to session

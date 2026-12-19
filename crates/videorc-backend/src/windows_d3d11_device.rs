@@ -2709,6 +2709,22 @@ mod runtime {
     type WindowsD3d11EncoderRegistry =
         Arc<Mutex<BTreeMap<WindowsD3d11MediaRole, Arc<WindowsD3d11EncoderWorkerShared>>>>;
 
+    /// #3116 review: one worker's count of inputs Media Foundation took, as
+    /// the writer holds it. A retiring generation clears the registry (and
+    /// recovery stops the old pump) before the writer installs the
+    /// replacement, so the writer takes this while the generation is live and
+    /// collects the remainder from it then. It holds the worker's shared
+    /// state only: the transform and its tickets stay on the worker thread,
+    /// which stops on its own flag, not on this.
+    pub(crate) struct WindowsD3d11EncoderAcceptedInputs(Arc<WindowsD3d11EncoderWorkerShared>);
+
+    impl WindowsD3d11EncoderAcceptedInputs {
+        /// The inputs taken since the writer (or a progress) last asked.
+        pub(crate) fn take(&self) -> u64 {
+            self.0.take_accepted_inputs()
+        }
+    }
+
     impl WindowsD3d11EncoderWorkerShared {
         fn lock_state(&self) -> std::sync::MutexGuard<'_, WindowsD3d11EncoderWorkerState> {
             self.state
@@ -2807,6 +2823,30 @@ mod runtime {
             assert!(worker.poll().is_err());
             assert_eq!(worker.take_accepted_inputs(), 1);
             assert_eq!(worker.take_accepted_inputs(), 0, "taken once");
+        }
+
+        /// #3116 review: Media Foundation takes an input after the writer's
+        /// last poll, then the generation retires: its media thread clears
+        /// the registry and drops the worker before the writer installs the
+        /// replacement. The writer's own hold still collects that input.
+        #[test]
+        fn windows_d3d11_writer_keeps_a_retired_generations_accepted_inputs() {
+            let registry: WindowsD3d11EncoderRegistry = Arc::new(Mutex::new(BTreeMap::new()));
+            registry
+                .lock()
+                .expect("registry")
+                .insert(WindowsD3d11MediaRole::Record, Arc::new(worker()));
+            let held = WindowsD3d11EncoderAcceptedInputs(Arc::clone(
+                registry
+                    .lock()
+                    .expect("registry")
+                    .get(&WindowsD3d11MediaRole::Record)
+                    .expect("live worker"),
+            ));
+            held.0.lock_state().accepted_inputs += 1;
+            registry.lock().expect("registry").clear();
+            assert_eq!(held.take(), 1, "the retired generation's input");
+            assert_eq!(held.take(), 0, "taken once");
         }
     }
 
@@ -3976,14 +4016,17 @@ mod runtime {
             self.encoder_worker(role)?.poll()
         }
 
-        /// #3116 review: the inputs the role's worker accepted since the
-        /// writer last collected them, also after the worker failed. Reads
+        /// #3116 review: the writer's hold on the role's worker for the
+        /// inputs it accepted, collected also after the worker failed and
+        /// after its generation retired (which clears this registry). Reads
         /// shared state only, like [`Self::poll_encoder`].
-        pub(crate) fn take_encoder_accepted_inputs(
+        pub(crate) fn encoder_accepted_inputs(
             &self,
             role: WindowsD3d11MediaRole,
-        ) -> Result<u64, WindowsD3d11Error> {
-            Ok(self.encoder_worker(role)?.take_accepted_inputs())
+        ) -> Result<WindowsD3d11EncoderAcceptedInputs, WindowsD3d11Error> {
+            Ok(WindowsD3d11EncoderAcceptedInputs(
+                self.encoder_worker(role)?,
+            ))
         }
 
         /// Submits every input already accepted, then drains the transform.
