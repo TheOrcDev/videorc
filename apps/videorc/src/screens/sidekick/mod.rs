@@ -1316,6 +1316,14 @@ impl SidekickScreen {
         cx.notify();
     }
 
+    /// U11: "Allow cloud AI…" under the status: the consent dialog, with
+    /// nothing to turn on after it.
+    pub(crate) fn ask_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_on = false;
+        self.consent.open(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if on && !self.consented {
             self.pending_on = true;
@@ -1748,7 +1756,7 @@ impl Render for SidekickScreen {
                 entity.update(cx, |screen, cx| screen.select_tab(index, cx));
             });
 
-        let consent = overview::consent_dialog(&self.consent, window, cx);
+        let consent = overview::consent_dialog(&self.consent, self.pending_on, window, cx);
 
         div()
             .id("sidekick-screen")
