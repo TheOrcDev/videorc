@@ -2535,6 +2535,36 @@ mod tests {
     }
 
     #[test]
+    fn windows_d3d11_nv12_converter_counts_are_stable_on_the_wire() {
+        // #3113: which converter made the encoders' NV12, and why the shader did.
+        let diagnostics = WindowsD3d11MediaDiagnostics {
+            nv12_video_processor_frames: 120,
+            nv12_shader_frames: 3,
+            nv12_shader_reason: Some("blt-failed".into()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&diagnostics).unwrap();
+        assert_eq!(wire["nv12VideoProcessorFrames"], 120);
+        assert_eq!(wire["nv12ShaderFrames"], 3);
+        assert_eq!(wire["nv12ShaderReason"], "blt-failed");
+
+        let unset = serde_json::to_value(WindowsD3d11MediaDiagnostics::default()).unwrap();
+        assert!(unset.get("nv12ShaderReason").is_none());
+        let legacy: WindowsD3d11MediaDiagnostics = serde_json::from_value(serde_json::json!({
+            "state": "unavailable"
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                legacy.nv12_video_processor_frames,
+                legacy.nv12_shader_frames
+            ),
+            (0, 0)
+        );
+        assert_eq!(legacy.nv12_shader_reason, None);
+    }
+
+    #[test]
     fn windows_d3d11_media_stage_timings_are_stable_on_the_wire() {
         // #1042: the media thread's per-stage time, so one stalled moment
         // names the call that blocked.

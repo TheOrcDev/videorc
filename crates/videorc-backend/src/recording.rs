@@ -21931,6 +21931,12 @@ fn windows_d3d11_live_diagnostics(
         cursor_composited_frames: capture
             .map_or(0, |diagnostics| diagnostics.pointer_composited_frames),
         compositor_cpu_fallback_frames: 0,
+        nv12_video_processor_frames: compositor
+            .map_or(0, |diagnostics| diagnostics.nv12_video_processor_frames),
+        nv12_shader_frames: compositor.map_or(0, |diagnostics| diagnostics.nv12_shader_frames),
+        nv12_shader_reason: compositor
+            .and_then(|diagnostics| diagnostics.nv12_shader_reason)
+            .map(|reason| reason.as_str().to_string()),
         preview_presents: presenter.map_or(0, |presenter| presenter.successful_presents),
         preview_drops,
         preview_bmp_requests: polls.camera_bmp.saturating_add(polls.screen_bmp),
