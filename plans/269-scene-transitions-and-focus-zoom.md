@@ -40,17 +40,17 @@
 
 ## What exists today (reused)
 
-| Piece | Where | Reused for |
-| --- | --- | --- |
-| Scene motion: `SceneTransition`, `scene_with_transition`, `next_scene_transition`, `snapshot_with_transition`, `ease_in_out_cubic` | `crates/videorc-backend/src/compositor.rs` | S4 extends it; S1 adds Focus zoom beside it at the same choke point |
-| Full-transform lerp incl. the four crops | `lerp_scene_transform` | Focus zoom is a crop, so it glides with a scene change for free |
-| `transition_ms` on `CompositorSceneUpdateParams` and the scene commit | `videorc-protocol`, `scene_switch.rs` (`SCENE_TRANSITION_MS = 320`) | S5 sends the chosen speed in the same field; no protocol change |
-| "Animate scene changes" (`settings.animateSceneChanges`) | `studio/settings.rs`, Scene page `layout.rs` (P511), Settings → General link | S5 turns it into the Scene transition row |
-| Crops drawn on every render path (Metal, CPU, Windows D3D11 via `source_render_edit`) | compositor | Focus zoom needs no shader work |
-| Global shortcuts: `GlobalShortcutsConfig`, `GPUI_ACTIONS`, `StudioActions` | `desktop/global_shortcuts.rs`, `apps/videorc/src/app/hotkeys.rs` | S1 adds `focus-zoom-toggle` the way plan 263 R5 added the ring light |
-| Ring light's foot-row toggle, popover and status-bar chip | `apps/videorc/src/ring_light/ui.rs` | S2 copies its shape for Focus zoom |
-| Off-stream key HUD (plan 231 D20) | scene key path | S2, only if the owner says yes (D11) |
-| Separate source recordings build their own full-frame source | `source_iso_snapshot` | The Screen file stays unzoomed by construction (D10) |
+| Piece                                                                                                                              | Where                                                                        | Reused for                                                           |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Scene motion: `SceneTransition`, `scene_with_transition`, `next_scene_transition`, `snapshot_with_transition`, `ease_in_out_cubic` | `crates/videorc-backend/src/compositor.rs`                                   | S4 extends it; S1 adds Focus zoom beside it at the same choke point  |
+| Full-transform lerp incl. the four crops                                                                                           | `lerp_scene_transform`                                                       | Focus zoom is a crop, so it glides with a scene change for free      |
+| `transition_ms` on `CompositorSceneUpdateParams` and the scene commit                                                              | `videorc-protocol`, `scene_switch.rs` (`SCENE_TRANSITION_MS = 320`)          | S5 sends the chosen speed in the same field; no protocol change      |
+| "Animate scene changes" (`settings.animateSceneChanges`)                                                                           | `studio/settings.rs`, Scene page `layout.rs` (P511), Settings → General link | S5 turns it into the Scene transition row                            |
+| Crops drawn on every render path (Metal, CPU, Windows D3D11 via `source_render_edit`)                                              | compositor                                                                   | Focus zoom needs no shader work                                      |
+| Global shortcuts: `GlobalShortcutsConfig`, `GPUI_ACTIONS`, `StudioActions`                                                         | `desktop/global_shortcuts.rs`, `apps/videorc/src/app/hotkeys.rs`             | S1 adds `focus-zoom-toggle` the way plan 263 R5 added the ring light |
+| Ring light's foot-row toggle, popover and status-bar chip                                                                          | `apps/videorc/src/ring_light/ui.rs`                                          | S2 copies its shape for Focus zoom                                   |
+| Off-stream key HUD (plan 231 D20)                                                                                                  | scene key path                                                               | S2, only if the owner says yes (D11)                                 |
+| Separate source recordings build their own full-frame source                                                                       | `source_iso_snapshot`                                                        | The Screen file stays unzoomed by construction (D10)                 |
 
 **New:** the Focus zoom state machine and pointer follow (pure, in a new
 `crates/videorc-backend/src/focus_zoom.rs`), a pointer sampler per platform
@@ -155,7 +155,7 @@ speed.
     packaged builds, like the other `test.*` RPCs), pins the pointer for
     tests and the S8 smoke.
 - **RPC** `compositor.focusZoom.set { on, level?, follow? }` → `{ on, level,
-  follow, available, unavailableReason? }`; `compositor.status` carries the
+follow, available, unavailableReason? }`; `compositor.status` carries the
   same `focusZoom` object. Refused (`available: false`) when the scene shows
   no screen or window, while the screen is hidden (it turns off), and on a
   benchmark scene. `level` is clamped to 1.25…4.
@@ -207,12 +207,12 @@ compositor tick at 1080p60 and 4K30) and `pnpm smoke:recording-matrix`.
 
 ## Platforms
 
-| | macOS | Windows | Linux X11 | Linux Wayland |
-| --- | --- | --- | --- | --- |
-| Move transitions | S4/S5 | S4/S5 (D3D11 reads `source_render_edit`, which already applies the transition) | S4/S5 | S4/S5 |
-| Focus zoom pointer | S1 | S6 | S6 | unavailable, honest line (S7 explores the portal's cursor metadata) |
-| Global key | Carbon | `RegisterHotKey` | X11 | portal GlobalShortcuts |
-| Sharp zoom | S3 | S3 (WGC size) | S3 (PipeWire size) | S3 |
+|                    | macOS  | Windows                                                                        | Linux X11          | Linux Wayland                                                       |
+| ------------------ | ------ | ------------------------------------------------------------------------------ | ------------------ | ------------------------------------------------------------------- |
+| Move transitions   | S4/S5  | S4/S5 (D3D11 reads `source_render_edit`, which already applies the transition) | S4/S5              | S4/S5                                                               |
+| Focus zoom pointer | S1     | S6                                                                             | S6                 | unavailable, honest line (S7 explores the portal's cursor metadata) |
+| Global key         | Carbon | `RegisterHotKey`                                                               | X11                | portal GlobalShortcuts                                              |
+| Sharp zoom         | S3     | S3 (WGC size)                                                                  | S3 (PipeWire size) | S3                                                                  |
 
 ## Risks and unknowns
 
@@ -254,19 +254,19 @@ compositor tick at 1080p60 and 4K30) and `pnpm smoke:recording-matrix`.
 Built with the recommended choice where it is reversible; each is a setting
 or a constant.
 
-| # | Question | Choices | Recommended (built) |
-| --- | --- | --- | --- |
-| D1 | Name | Focus zoom / Zoom to pointer / Spotlight | **Focus zoom** |
-| D2 | What zooms | The screen or window only / The whole picture | **Screen or window only**: the camera and banners stay readable |
-| D3 | Default key | ⌃⌥Z on every platform / Unset, like Ring light | **⌃⌥Z** (Hide screen also ships a default) |
-| D4 | Default zoom | 1.5× / 2× / 3× | **2×** |
-| D5 | Key behaviour | Press in, press out / Hold to zoom | **Press in, press out** (hold is awkward while typing) |
-| D6 | Sharp zoom capture | On by default / Off by default / Not at all | **On by default after the perf bench passes** (S3, not built) |
-| D7 | Move transitions default | Keep Cut (owner call 2026-08-20) / Move for new installs | **Keep Cut** until the owner checks the glide |
-| D8 | Transition speed | Quick, Smooth, Slow / One fixed speed | **Quick, Smooth, Slow** |
-| D9 | Free or Premium | Free / Premium | **Free** (local, no cloud cost) |
-| D10 | Screen file | Stays the whole screen / Zoomed like the recording | **Whole screen** |
-| D11 | Off-stream HUD for the key | Show "Focus zoom · 2×" for 900 ms / Nothing | **Show it** (plan 231 D20 says nothing else chips; asked, not built) |
+| #   | Question                   | Choices                                                  | Recommended (built)                                                  |
+| --- | -------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------- |
+| D1  | Name                       | Focus zoom / Zoom to pointer / Spotlight                 | **Focus zoom**                                                       |
+| D2  | What zooms                 | The screen or window only / The whole picture            | **Screen or window only**: the camera and banners stay readable      |
+| D3  | Default key                | ⌃⌥Z on every platform / Unset, like Ring light           | **⌃⌥Z** (Hide screen also ships a default)                           |
+| D4  | Default zoom               | 1.5× / 2× / 3×                                           | **2×**                                                               |
+| D5  | Key behaviour              | Press in, press out / Hold to zoom                       | **Press in, press out** (hold is awkward while typing)               |
+| D6  | Sharp zoom capture         | On by default / Off by default / Not at all              | **On by default after the perf bench passes** (S3, not built)        |
+| D7  | Move transitions default   | Keep Cut (owner call 2026-08-20) / Move for new installs | **Keep Cut** until the owner checks the glide                        |
+| D8  | Transition speed           | Quick, Smooth, Slow / One fixed speed                    | **Quick, Smooth, Slow**                                              |
+| D9  | Free or Premium            | Free / Premium                                           | **Free** (local, no cloud cost)                                      |
+| D10 | Screen file                | Stays the whole screen / Zoomed like the recording       | **Whole screen**                                                     |
+| D11 | Off-stream HUD for the key | Show "Focus zoom · 2×" for 900 ms / Nothing              | **Show it** (plan 231 D20 says nothing else chips; asked, not built) |
 
 ## Slices
 
@@ -282,6 +282,7 @@ Battle order:
 8. S8 One build and one smoke on main (all merged)
 
 ## Slice S1 — Focus zoom by key, macOS
+
 **Goal:** pressing ⌃⌥Z eases the screen or window into 2× around the
 pointer on every output, and again eases it out.
 **Depends on:** none.
@@ -293,6 +294,7 @@ override), `videorc-protocol` (`FocusZoomParams`, `FocusZoomStatus`),
 `videorc-app-core` (`desktop/global_shortcuts.rs`, `studio`),
 `apps/videorc/src/app/hotkeys.rs`, `CONTEXT.md` (glossary).
 **Steps:**
+
 1. Pure `focus_zoom.rs`: `zoom_crop(visible, centre, level)`,
    `follow_centre(current, pointer, view, follow, dt)`, `ease_level(...)`,
    `FocusZoomAnimator::tick(request, pointer, now) -> Option<FocusZoomFrame>`.
@@ -305,17 +307,18 @@ override), `videorc-protocol` (`FocusZoomParams`, `FocusZoomStatus`),
 5. `focus-zoom-toggle` in `GPUI_ACTIONS` with its label "Focus zoom in or
    out" and default ⌃⌥Z; `StudioActions::run` calls
    `studio.toggle_focus_zoom()`.
-**Done when:** `cargo test -p videorc-backend --bin videorc-backend focus_zoom`
-passes (crop clamping at each edge, aspect kept, dead zone holds, follow is
-frame-rate independent at 30 and 60 fps, ease reaches 1× exactly, a
-benchmark scene and a hidden screen refuse), the compositor test shows the
-primary and the vertical snapshot get the same zoom and the ISO snapshot
-none, the RPC test round-trips, and the global-shortcut tests list the new
-action with its default key; fmt and clippy clean.
-**Out of scope:** UI beyond Settings → Shortcuts' automatic row; Windows,
-Linux; capture size.
+   **Done when:** `cargo test -p videorc-backend --bin videorc-backend focus_zoom`
+   passes (crop clamping at each edge, aspect kept, dead zone holds, follow is
+   frame-rate independent at 30 and 60 fps, ease reaches 1× exactly, a
+   benchmark scene and a hidden screen refuse), the compositor test shows the
+   primary and the vertical snapshot get the same zoom and the ISO snapshot
+   none, the RPC test round-trips, and the global-shortcut tests list the new
+   action with its default key; fmt and clippy clean.
+   **Out of scope:** UI beyond Settings → Shortcuts' automatic row; Windows,
+   Linux; capture size.
 
 ## Slice S2 — Focus zoom controls in the Studio
+
 **Goal:** the Zoom toggle and its settings popover under the Preview, the
 status-bar chip, and ⌘K.
 **Depends on:** S1.
@@ -324,17 +327,19 @@ Studio stage foot row and status bar in `apps/videorc/src/app/shell.rs`
 (one call each, next to Ring light), the command palette, the app-core
 `focusZoom` settings.
 **Steps:**
+
 1. Settings fields `focusZoom.level` and `focusZoom.follow`, read by the
    RPC call.
 2. The foot-row toggle and caret, the popover (Zoom, Follow, the honest
    line), the chip while zoomed, the ⌘K entries.
 3. Copy constants in one place with tests for the words.
-**Done when:** unit tests for the view model (label "Zoom 2×", the
-unavailable lines, the level and follow round-trip through settings) pass;
-`pnpm test:scripts` design guards pass; clippy on `apps/videorc` clean.
-**Out of scope:** the off-stream HUD (D11), remote and MCP.
+   **Done when:** unit tests for the view model (label "Zoom 2×", the
+   unavailable lines, the level and follow round-trip through settings) pass;
+   `pnpm test:scripts` design guards pass; clippy on `apps/videorc` clean.
+   **Out of scope:** the off-stream HUD (D11), remote and MCP.
 
 ## Slice S3 — Sharp zoom capture
+
 **Goal:** a 2× zoom stays sharp on a Retina or 4K display.
 **Depends on:** S1.
 **Touches:** `preview_screen.rs` (`choose_preview_dimensions` and the
@@ -345,6 +350,7 @@ after within the plan 261 budgets; `pnpm smoke:recording-matrix` and
 **Out of scope:** changing capture size on a key press (never).
 
 ## Slice S4 — Move transitions on both legs
+
 **Goal:** the vertical stream glides with the horizontal one, and each box
 glides from its own predecessor.
 **Depends on:** none.
@@ -358,6 +364,7 @@ forward; the existing transition tests stay green.
 **Out of scope:** fades (S7).
 
 ## Slice S5 — Scene transition picker and speed
+
 **Goal:** Cut | Move with Quick, Smooth, Slow, on the Scene page, sent with
 every scene commit.
 **Depends on:** S4.
@@ -371,6 +378,7 @@ model test shows the row; clippy clean.
 **Out of scope:** changing the default (D7).
 
 ## Slice S6 — Focus zoom pointer on Windows and Linux X11
+
 **Goal:** Focus zoom follows the pointer on Windows and on Linux X11.
 **Depends on:** S1.
 **Touches:** `focus_zoom_pointer.rs` (`cfg(windows)`, `cfg(linux)`), the
@@ -380,6 +388,7 @@ normalization tests; a Windows box and ogre by-eye check after S8.
 **Out of scope:** Wayland pointer.
 
 ## Slice S7 — Enter and exit fades; Wayland pointer (later)
+
 **Goal:** a box that enters fades and grows in, one that leaves fades out;
 explore the portal's metadata cursor mode for Wayland.
 **Depends on:** S4, S6.
@@ -388,6 +397,7 @@ explore the portal's metadata cursor mode for Wayland.
 **Out of scope:** everything else.
 
 ## Slice S8 — One build and one smoke on main
+
 **Goal:** prove the merged work in the real app once.
 **Depends on:** S1, S2, S4, S5 merged.
 **Steps:** build the GPUI app from main; `pnpm smoke:live-layout-switch-recording`
