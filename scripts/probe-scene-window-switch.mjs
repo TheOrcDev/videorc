@@ -992,9 +992,8 @@ function createGpuiDriver(smoke) {
   const configureVideo = (video) => command('studio-capture-configure', { config: { video } })
   const clipsOff = () => command('studio-replay-buffer', { armed: false })
   const chooseCameraOff = async () => {
-    await command('studio-capture-configure', {
-      config: { sources: { cameraId: null, cameraName: null, cameraOff: true } }
-    })
+    // The picker clears the camera keys. A null cameraId fails scene validation.
+    await command('select-camera-device', { off: true, settleMs: 0 })
     return waitFor(
       (current) =>
         current.canSave &&
