@@ -303,9 +303,53 @@ impl OutputCameraView {
     }
 }
 
+/// U17: why the ⌘K row for the camera is off, short enough for a row's
+/// context; none while it can run. Offline is the reconnect; otherwise the
+/// camera can't run on this computer (the Output row's own words).
+pub fn palette_disabled_reason(
+    view: &OutputCameraView,
+    connected: bool,
+    os: &str,
+) -> Option<&'static str> {
+    if !view.disabled {
+        return None;
+    }
+    if !connected {
+        return Some(crate::studio::start_blocked_copy::RECONNECTING);
+    }
+    Some(match os {
+        "darwin" => "Videorc Camera can't run on this Mac.",
+        "win32" => "Videorc Camera can't run on this PC.",
+        _ => "Videorc Camera can't run on this computer.",
+    })
+}
+
 #[cfg(test)]
 mod output_view_tests {
     use super::*;
+
+    #[test]
+    fn the_palette_row_says_why_the_camera_is_off() {
+        let off = |disabled| OutputCameraView {
+            hidden: false,
+            checked: false,
+            disabled,
+            line: None,
+            action: None,
+            command: None,
+        };
+        assert_eq!(palette_disabled_reason(&off(false), true, "darwin"), None);
+        assert_eq!(
+            palette_disabled_reason(&off(true), false, "darwin"),
+            Some("Videorc is reconnecting. Try again in a moment.")
+        );
+        for os in ["darwin", "win32", "linux"] {
+            assert_eq!(
+                palette_disabled_reason(&off(true), true, os).map(str::to_string),
+                Some(camera_copy::cant_run(crate::format::device_noun(os)))
+            );
+        }
+    }
 
     fn status(
         state: VirtualCameraState,

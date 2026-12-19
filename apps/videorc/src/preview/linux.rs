@@ -113,6 +113,10 @@ pub(super) struct Cover {
     /// first draw, when there is no drawn frame to read a path from (GPUI
     /// asserts on the empty dispatch tree: ogre, 2026-11-26, launch panic).
     primed: bool,
+    /// Audit U20: the Studio's empty state is over the slot. The child sits
+    /// above the window's drawing, so its picture is covered (as for the
+    /// slot's own words) while the empty state shows.
+    empty_state: bool,
 }
 
 impl Cover {
@@ -597,6 +601,18 @@ impl Preview {
         self.sync_linux_visibility(false);
     }
 
+    /// Audit U20: the Studio's empty state shows over the docked slot (or
+    /// no longer does).
+    pub(super) fn set_linux_empty_cover(&mut self, on: bool) {
+        let Some(native) = self.native.as_mut() else {
+            return;
+        };
+        if native.cover.empty_state != on {
+            native.cover.empty_state = on;
+            self.apply_linux_visibility();
+        }
+    }
+
     fn sync_linux_visibility(&mut self, slot_is_current: bool) {
         // P143: the CPU route shows GPUI's image (no child to hide).
         if self.cpu.is_some() {
@@ -611,7 +627,12 @@ impl Preview {
         // child's picture so its words show over any buffer it still holds.
         // Not a host hide: the watchdog keeps judging, so the Preview can
         // recover and Retry can rearm it.
-        let words_cover = self.mode == WindowMode::Docked && self.words_beat_picture();
+        let empty_state = self
+            .native
+            .as_ref()
+            .is_some_and(|native| native.cover.empty_state);
+        let words_cover =
+            self.mode == WindowMode::Docked && (self.words_beat_picture() || empty_state);
         let visible = child_visible(
             self.closed,
             self.mode == WindowMode::Floating,

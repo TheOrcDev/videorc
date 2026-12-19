@@ -827,17 +827,27 @@ fn destination_view(
     let gate = streaming_destination_enable_gate(input.entitlements, enabled_ids, &target.id);
     let lock_gate = (!disabled && !target.enabled && !gate.allowed()).then_some(&gate);
     let label = destination_label(&target.label);
-    // V-2: the vertical twin says 9:16 in words beside how it connects; a
-    // signed-in row names the account the backend reports.
+    // V-2: the vertical twin says 9:16 in words. Then the row's state
+    // (audit U10; it was how it connects, "Stream key", on every row): a
+    // signed-in row names the account the backend reports, else "Ready" or
+    // "Not set up". A row whose chip already says its state ("Needs setup",
+    // "Prepared", "Live") adds no word of its own.
+    let state = if oauth_mode
+        && let Some(label) = account
+            .map(|a| a.account_label.clone())
+            .filter(|label| !label.is_empty())
+    {
+        Some(label)
+    } else if badge.is_some() {
+        None
+    } else if destination_setup(target, account) == Setup::Ready {
+        Some(copy::ROW_READY.to_string())
+    } else {
+        Some(copy::ROW_NOT_SET_UP.to_string())
+    };
     let context = [
         target.vertical().then(|| copy::ROW_VERTICAL.to_string()),
-        if oauth_mode {
-            account
-                .map(|a| a.account_label.clone())
-                .filter(|label| !label.is_empty())
-        } else {
-            Some(copy::ROW_STREAM_KEY.to_string())
-        },
+        state,
     ]
     .into_iter()
     .flatten()

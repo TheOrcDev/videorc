@@ -130,7 +130,7 @@ describe('the Windows crossover proof: builds and the feed', () => {
 describe('the Windows crossover proof: Windows after the crossover', () => {
   const entry = {
     key: ELECTRON_UNINSTALL_GUID,
-    DisplayName: 'Videorc Beta',
+    DisplayName: 'Videorc',
     DisplayVersion: '0.39.4',
     InstallLocation: `${INSTALL}\\`,
     UninstallString: `"${INSTALL}\\Uninstall Videorc.exe" /currentuser`

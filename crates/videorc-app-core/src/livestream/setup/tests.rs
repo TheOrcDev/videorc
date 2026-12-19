@@ -37,12 +37,13 @@ fn the_rows_say_how_each_destination_connects() {
     );
     let youtube = card(&view, "youtube");
     assert_eq!(youtube.label, "YouTube");
-    assert_eq!(youtube.context, "Stream key");
+    // Audit U10: the row says its state, never how it connects.
+    assert_eq!(youtube.context, "Not set up");
     assert_eq!(youtube.switch_label, "Enable YouTube");
     assert!(youtube.badge.is_none());
     assert!(!youtube.expanded);
     let vertical = card(&view, "youtube-vertical");
-    assert_eq!(vertical.context, "9:16 · Stream key");
+    assert_eq!(vertical.context, "9:16 · Not set up");
     let custom = card(&view, "custom");
     assert_eq!(custom.label, "Custom RTMP");
     assert_eq!(custom.url_mode, Some(0));
@@ -66,6 +67,24 @@ fn the_rows_say_how_each_destination_connects() {
         ))
     );
     assert_eq!(view.quality.options.len(), 2);
+}
+
+/// Audit U10: a set-up row says Ready; a row whose chip already says
+/// "Needs setup" adds no word; an off row with nothing saved says Not set up.
+#[test]
+fn each_row_says_its_state() {
+    let mut capture = config();
+    // Kick on with nothing saved; YouTube's key saved but off.
+    capture["streaming"]["targets"][2]["enabled"] = json!(true);
+    capture["streaming"]["targets"][0]["streamKeyPresent"] = json!(true);
+    let platforms = PlatformsState::default();
+    let view = setup_view(&input(&capture, &platforms), &PageMemory::default());
+    let youtube = card(&view, "youtube");
+    assert_eq!(youtube.context, "Ready");
+    let kick = card(&view, "kick");
+    assert_eq!(kick.badge, Some((Tone::Warning, "Needs setup".to_string())));
+    assert_eq!(kick.context, "");
+    assert_eq!(card(&view, "facebook").context, "Not set up");
 }
 
 #[test]

@@ -148,7 +148,7 @@ export const ROWS = [
     title: '"Turn on YouTube, Twitch, Kick or X…" line',
     kind: 'text',
     states: ['i-none-on'],
-    label: '^Turn on YouTube, Twitch, Kick or X in Destinations to set details for each\\.$',
+    label: '^Turn on YouTube, Twitch, Kick or X above to set details for each\\.$',
     role: null
   },
   {
