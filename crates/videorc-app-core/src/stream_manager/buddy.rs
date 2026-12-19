@@ -1778,6 +1778,22 @@ pub fn talk_mode_label(talk: CohostTalkMode) -> &'static str {
     }
 }
 
+/// The `cohost.settings.set` params for the pane's Talk control, built from
+/// the settings `cohost.settings.get` just answered: the whole `autoChat`
+/// block with only `talk` changed. The backend replaces `autoChat` wholesale,
+/// so a bare `{ talk }` reset Greetings, Answers and Banter to their defaults
+/// (Electron's `mergeAutoChatRelayPatch` merges into the current block too).
+/// `None` when the answer's block does not read, so nothing gets overwritten.
+pub fn talk_settings_patch(settings: &Value, talk: CohostTalkMode) -> Option<Value> {
+    let mut next = match settings.get("autoChat") {
+        None | Some(Value::Null) => CohostAutoChat::default(),
+        Some(block) => serde_json::from_value::<CohostAutoChat>(block.clone()).ok()?,
+    };
+    next.talk = Some(talk);
+    next.normalize_talk();
+    Some(serde_json::json!({ "autoChat": next }))
+}
+
 /// "Grum talks".
 pub fn talk_label(name: Option<&str>) -> String {
     format!("{} talks", display_name(name))
@@ -2402,6 +2418,68 @@ pub mod words {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug hunt 2026-12-19 2.1: a Talk change sent `{ autoChat: { talk } }`
+    /// and the backend's wholesale replace wiped Greetings, Answers and
+    /// Banter. The patch carries the whole block with only `talk` changed.
+    #[test]
+    fn a_talk_change_keeps_greetings_answers_and_banter() {
+        let settings = serde_json::json!({
+            "enabled": true,
+            "autoChat": {
+                "talk": "bubble",
+                "greetings": {
+                    "enabled": true,
+                    "ai": false,
+                    "templates": [{
+                        "id": "t1",
+                        "kind": "follow",
+                        "text": "Thanks for the follow, {name}!",
+                        "state": "talk",
+                        "enabled": true
+                    }]
+                },
+                "answers": { "enabled": false, "cooldownSeconds": 45 },
+                "banter": { "enabled": true, "cooldownSeconds": 600 }
+            }
+        });
+        let before: CohostAutoChat = serde_json::from_value(settings["autoChat"].clone()).unwrap();
+        let patch = talk_settings_patch(&settings, CohostTalkMode::Suggest).unwrap();
+        let after: CohostAutoChat = serde_json::from_value(patch["autoChat"].clone()).unwrap();
+        assert_eq!(after.talk(), CohostTalkMode::Suggest);
+        assert_eq!(after.greetings, before.greetings, "Greetings kept");
+        assert_eq!(after.answers, before.answers, "Answers kept");
+        assert_eq!(after.banter, before.banter, "Banter kept");
+        assert_eq!(
+            patch["autoChat"]["greetings"]["templates"],
+            settings["autoChat"]["greetings"]["templates"],
+            "the greeting templates go back on the wire as they were"
+        );
+        assert_ne!(
+            after.answers,
+            serde_json::from_value::<CohostAutoChat>(serde_json::json!({}))
+                .unwrap()
+                .answers,
+            "the fixture's Answers differ from the defaults a bare patch fell back to"
+        );
+    }
+
+    /// A settings answer with no block yet patches the defaults; one whose
+    /// block does not read sends nothing rather than overwrite it.
+    #[test]
+    fn a_talk_change_without_a_readable_block() {
+        let patch =
+            talk_settings_patch(&serde_json::json!({ "enabled": true }), CohostTalkMode::Off)
+                .unwrap();
+        assert_eq!(patch["autoChat"]["talk"], "off");
+        assert!(
+            talk_settings_patch(
+                &serde_json::json!({ "autoChat": { "answers": "nope" } }),
+                CohostTalkMode::Off
+            )
+            .is_none()
+        );
+    }
 
     /// Electron's plan 239 D3 case: Bubble, Sidekick Live on, and Sidekick
     /// writing lines: the notice offers Suggest too.
