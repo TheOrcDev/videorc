@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, ImageSource,
     KeyDownEvent, ObjectFit, PathPromptOptions, Role, SharedString, Task, WeakEntity, Window, div,
-    img, linear_color_stop, linear_gradient, prelude::*, px,
+    img, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 
@@ -56,13 +56,15 @@ use videorc_kit::panel_section::PanelSection;
 use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::section_label::SectionLabel;
 use videorc_kit::spinner::Spinner;
-use videorc_kit::theme::{self, FONT, TypeScale, hsla, with_alpha};
+use videorc_kit::theme::{self, FONT, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, size, text};
 
 use super::backgrounds::{
-    BackgroundStyleSliders, CameraDoor, LiveStyleSliders, PendingBackgroundReplace, StyleTarget,
-    background_slot_tile, background_style_popover, live_background_style_popover,
+    BackgroundStyleSliders, CameraDoor, LiveStyleSliders, NAME_FEATHER_PX,
+    PendingBackgroundReplace, StyleTarget, background_slot_tile, background_style_popover,
+    live_background_style_popover, picture_chrome, picture_name_strip,
     remove_background_confirm_copy, replace_background_dialog, replace_with_camera_line,
+    strip_control_chip,
 };
 use crate::app::shell::Shell;
 
@@ -1394,9 +1396,12 @@ impl ImagesPanel {
             == Some(live_id);
         let pending = self.background_pending.as_deref() == Some(&format!("live-{live_id}"));
         let entity = cx.entity();
+        let pictured = picture.is_some();
         // Adjust style in the name strip (P1286), while live or not. A tile
         // that isn't on the scene shows it on hover and focus, and keeps it
-        // while its popover is open (`REVEAL_ON_HOVER`).
+        // while its popover is open (`REVEAL_ON_HOVER`). Over the band it
+        // sits on the theme's chip, as the picture tiles' actions do; the
+        // chip shows and hides with it.
         let style = self.live_style.get(live_id).map(|sliders| {
             let open = self.live_style_open == Some(live_id);
             let focus = window
@@ -1433,6 +1438,8 @@ impl ImagesPanel {
             div()
                 .flex_none()
                 .ml_auto()
+                .rounded(px(radius::CHIP))
+                .when(pictured, |host| host.bg(strip_control_chip(t)))
                 .track_focus(&focus)
                 .when(hidden, |host| {
                     host.opacity(0.0)
@@ -1645,8 +1652,10 @@ fn ghost_btn(
 
 /// A Gallery picture tile (`PresetTile`, `LiveBackgroundTile`): a 16:9
 /// frame on a hairline (`rounded-row border`, `hover:border-foreground/30`)
-/// with its name strip along the bottom (`px-2 pt-5 pb-1`, the name at
-/// text-xs medium) and, for a live background, its outline Live tag.
+/// with the Images page's name strip along the bottom
+/// ([`picture_name_strip`], the same band the picture tiles below carry)
+/// and, for a live background, its outline Live tag drawn in the band's
+/// dark column so it reads over the brightest frame.
 fn picture_tile(
     id: SharedString,
     name: SharedString,
@@ -1655,15 +1664,7 @@ fn picture_tile(
     trailing: Option<AnyElement>,
     t: &Theme,
 ) -> MediaCard {
-    // Over a picture the strip fades up from the background
-    // (`bg-gradient-to-t from-background/95 to-transparent`), so the name
-    // reads on any picture.
     let pictured = picture.is_some();
-    let fade = linear_gradient(
-        0.,
-        linear_color_stop(hsla(with_alpha(t.background, 0.95)), 0.),
-        linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
-    );
     MediaCard::new(id)
         .relative()
         .w_full()
@@ -1686,37 +1687,27 @@ fn picture_tile(
                 .object_fit(ObjectFit::Cover)
         }))
         .child(
-            div()
+            picture_name_strip(name, pictured, NAME_FEATHER_PX, t)
                 .relative()
                 .w_full()
                 .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .px(px(8.))
-                .pt(px(20.))
-                .pb(px(4.))
-                .when(pictured, |strip| strip.bg(fade))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(hsla(t.foreground))
-                        .child(name),
-                )
-                .when(live, |strip| {
-                    strip.child(
-                        div()
-                            .flex_none()
-                            .child(Badge::new(assets::LIVE_BADGE).variant(BadgeVariant::Outline)),
-                    )
-                })
-                // The tile's one control, at the strip's end (`ml-auto`).
+                .when(live, |strip| strip.child(live_tag(pictured)))
+                // The tile's one control, at the strip's end.
                 .children(trailing),
         )
+}
+
+/// A live background's outline Live tag: in the band over a picture it
+/// draws in the band's dark column, like the picture tiles' status badges,
+/// so it never sits light-on-bright over a frame.
+fn live_tag(pictured: bool) -> gpui::Div {
+    div().flex_none().child(
+        Badge::new(assets::LIVE_BADGE)
+            .variant(BadgeVariant::Outline)
+            .when(pictured, |badge| badge.appearance(picture_chrome())),
+    )
 }
 
 fn style_from_scene_background(raw: &Value) -> BackgroundStyle {
