@@ -681,6 +681,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             ),
             Entry::Separator => rows.push(
                 div()
+                    .debug_selector(|| "menu-separator".into())
                     .h(px(1.0))
                     .mx(px(-4.0))
                     .my(px(4.0))
@@ -954,15 +955,19 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                 progress,
                 // The rows scroll inside the glass, not the glass itself: a
                 // scrolling box moves all its children, fill included, so a
-                // scrolled long menu would draw see-through.
+                // scrolled long menu would draw see-through. The scrolling
+                // box is a block, not a flex column, so a long menu never
+                // shrinks its rows (or its 1 px separators) to fit; and it
+                // holds the 4 px inset, so a separator's -4 px margin still
+                // reaches the rim inside the box's clip.
                 div()
                     .id("menu-scroll")
+                    .debug_selector(|| "menu-scroll".into())
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows),
+                    .p(px(4.0))
+                    .child(div().flex().flex_col().children(rows)),
             )
             .min_w(px(128.0))
             .when_some(width, |panel, width| panel.w(px(width)))
@@ -970,7 +975,6 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             .max_h(max_height)
             .flex()
             .flex_col()
-            .p(px(4.0))
             .text_color(hsla(t.popover_foreground)),
         )
 }
@@ -1152,5 +1156,85 @@ mod tests {
         let menu = Menu::new().label("Nothing yet").separator();
         assert_eq!(menu.step(None, true), None);
         assert_eq!(Menu::new().first(), None);
+    }
+
+    /// A menu panel longer than its window: one separator, then 30 rows.
+    struct LongMenu;
+
+    impl gpui::Render for LongMenu {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let mut menu = Menu::new().item(MenuItem::new("First")).separator();
+            for i in 0..30 {
+                menu = menu.item(MenuItem::new(format!("Item {i}")));
+            }
+            let panel = Panel {
+                key: "long".into(),
+                theme: resolve(None, window, cx),
+                menu: Rc::new(menu),
+                nav: menu_nav("long/menu".into(), window, cx),
+                exits: PanelExits {
+                    close_all: Rc::new(|_, _| {}),
+                    on_escape: None,
+                    close_self: None,
+                },
+                progress: 1.0,
+            };
+            div()
+                .size_full()
+                .p(px(8.0))
+                .child(menu_panel(panel, window, cx))
+        }
+    }
+
+    /// Review of #3230: a long menu's scrolling box was a flex column, so it
+    /// shrank its 1 px separator to nothing, and its clip cut the separator's
+    /// -4 px margin, so every separator stopped 4 px short of the rim.
+    #[gpui::test]
+    fn a_long_menu_keeps_its_separator_and_its_glass(cx: &mut gpui::TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point, size};
+
+        let (_, window) = cx.add_window_view(|_, _| LongMenu);
+        window.simulate_resize(size(px(400.0), px(400.0)));
+        window.run_until_parked();
+
+        let glass = window.debug_bounds("floating-glass").expect("the glass");
+        let separator = window
+            .debug_bounds("menu-separator")
+            .expect("the separator");
+        assert_eq!(
+            separator.size.height,
+            px(1.0),
+            "the separator keeps its 1 px: {separator:?}"
+        );
+        assert!(
+            (separator.left() - glass.left()).abs() < px(0.5)
+                && (separator.right() - glass.right()).abs() < px(0.5),
+            "the separator runs rim to rim: separator {separator:?}, glass {glass:?}"
+        );
+        assert!(
+            glass.size.height <= px(400.0 - 16.0 + 0.5),
+            "the menu stays inside its window: {glass:?}"
+        );
+
+        let scroll = window.debug_bounds("menu-scroll").expect("the rows' box");
+        window.simulate_event(ScrollEvent {
+            position: scroll.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+            ..Default::default()
+        });
+        window.run_until_parked();
+        let scrolled = window
+            .debug_bounds("menu-separator")
+            .expect("the separator");
+        assert!(
+            scrolled.top() < separator.top() - px(100.0),
+            "the rows scrolled: {separator:?} -> {scrolled:?}"
+        );
+        let after = window.debug_bounds("floating-glass").expect("the glass");
+        assert_eq!(after, glass, "the glass stays put behind the rows");
     }
 }
