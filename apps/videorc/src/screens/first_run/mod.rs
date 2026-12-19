@@ -1179,8 +1179,7 @@ impl FirstRunScreen {
     /// Look's Camera shape (`setShape`): written to the Studio at once
     /// (`cameraShapePatch`), as the Scene page's shape control writes it.
     fn set_camera_shape(&mut self, shape: CameraShape, cx: &mut Context<Self>) {
-        if shape == self.camera_shape || fr::replay_locked(&self.studio.snapshot().session.status)
-        {
+        if shape == self.camera_shape || fr::replay_locked(&self.studio.snapshot().session.status) {
             return;
         }
         self.camera_shape = shape;

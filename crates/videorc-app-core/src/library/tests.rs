@@ -1879,7 +1879,12 @@ async fn cloud_separate_files_load_import_follow_and_cancel() {
         cloud_iso::IMPORT,
         RpcError::new(cloud_iso::IMPORT, "cloud-iso-import-failed", "boom"),
     );
-    assert!(library.start_cloud_iso_import("sh_1", "tk_2", None).await.is_err());
+    assert!(
+        library
+            .start_cloud_iso_import("sh_1", "tk_2", None)
+            .await
+            .is_err()
+    );
     let take = &library.data().cloud_iso_imports["tk_2"];
     assert!(take.failed && !take.starting);
 }

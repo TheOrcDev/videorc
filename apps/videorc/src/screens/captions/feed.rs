@@ -14,8 +14,8 @@ use gpui::{App, AppContext, Context, Entity, Global};
 use serde_json::Value;
 use videorc_app_core::account::entitlements::{EntitlementGate, cloud_ai_upload_gate};
 use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, methods};
-use videorc_app_core::livestream::captions_preflight;
 use videorc_app_core::client::RpcError;
+use videorc_app_core::livestream::captions_preflight;
 use videorc_app_core::protocol::{EntitlementsSnapshot, RecordingState};
 use videorc_app_core::user_error::{Failure, UserErrorContext, user_error_message};
 use videorc_app_core::{BackendClient, BackendEvent, Studio, StudioSnapshot};
@@ -485,7 +485,10 @@ mod tests {
         assert!(!text.contains("status 3"), "{text}");
 
         let offline = start_error_text(&RpcError::not_connected("captions.start"));
-        assert!(offline.starts_with("Couldn't start live captions."), "{offline}");
+        assert!(
+            offline.starts_with("Couldn't start live captions."),
+            "{offline}"
+        );
         assert!(offline.contains("reconnecting"), "{offline}");
         assert!(!offline.contains("not-connected"), "{offline}");
     }

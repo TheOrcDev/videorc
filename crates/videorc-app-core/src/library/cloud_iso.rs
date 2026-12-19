@@ -182,10 +182,16 @@ mod tests {
         );
         let raw = RpcError::new(IMPORT, "invalid-params", "missing field `showId`");
         let text = import_refusal_text(&raw);
-        assert!(text.starts_with("Couldn't import the separate files."), "{text}");
+        assert!(
+            text.starts_with("Couldn't import the separate files."),
+            "{text}"
+        );
         assert!(!text.contains("showId"), "{text}");
         let cancel = cancel_refusal_text(&RpcError::new(CANCEL_IMPORT, "x", "boom"));
-        assert!(cancel.starts_with("Couldn't cancel the import."), "{cancel}");
+        assert!(
+            cancel.starts_with("Couldn't cancel the import."),
+            "{cancel}"
+        );
         assert!(!cancel.contains("boom"), "{cancel}");
     }
 

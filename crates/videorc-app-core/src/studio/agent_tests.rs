@@ -318,8 +318,12 @@ impl StudioBackend for AgentFakeBackend {
                 if let Some(error) = state.vcam_set_error.clone() {
                     return Err(error);
                 }
-                let on = params["on"].as_bool().expect("virtualCamera.set takes { on }");
-                Ok(json!({ "on": on, "available": true, "state": if on { "ready" } else { "off" } }))
+                let on = params["on"]
+                    .as_bool()
+                    .expect("virtualCamera.set takes { on }");
+                Ok(
+                    json!({ "on": on, "available": true, "state": if on { "ready" } else { "off" } }),
+                )
             }
             _ => Err(RpcError::new(
                 method,
@@ -1545,7 +1549,10 @@ async fn update_settings_videorc_camera_sends_virtual_camera_set() {
     .await;
     assert!(!ack.ok);
     let message = ack.message.unwrap_or_default();
-    assert!(message.starts_with("Couldn't change Videorc Camera."), "{message}");
+    assert!(
+        message.starts_with("Couldn't change Videorc Camera."),
+        "{message}"
+    );
     assert!(!message.contains("database"), "{message}");
     assert!(!message.contains("virtualCamera"), "{message}");
 }

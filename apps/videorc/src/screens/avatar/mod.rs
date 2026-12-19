@@ -1039,9 +1039,8 @@ mod tests {
         });
         let user_data_dir =
             std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
-        let avatar = cx.new(|cx| {
-            super::AvatarScreen::new(studio, handle, backend_rx, user_data_dir, cx)
-        });
+        let avatar =
+            cx.new(|cx| super::AvatarScreen::new(studio, handle, backend_rx, user_data_dir, cx));
         cx.run_until_parked();
         (backend_state, accounts, avatar)
     }

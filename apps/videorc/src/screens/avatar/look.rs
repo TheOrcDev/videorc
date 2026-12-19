@@ -970,8 +970,7 @@ fn copy_pet_folder(source: &Path, target: &Path) -> Result<(), String> {
         return Err(PACK_TOO_LARGE.into());
     }
     let copy = || -> Result<(), String> {
-        std::fs::create_dir_all(target.join("sources"))
-            .map_err(|_| PET_COPY_FAILED.to_string())?;
+        std::fs::create_dir_all(target.join("sources")).map_err(|_| PET_COPY_FAILED.to_string())?;
         for (file, path, _) in &files {
             let parts = Path::new(file);
             if !parts
@@ -1770,7 +1769,10 @@ mod tests {
         assert!(!text.contains("Electron"), "{text}");
 
         let offline = import_refusal(&RpcError::not_connected("cohost.pet.import"));
-        assert!(offline.starts_with("Couldn't import these moves."), "{offline}");
+        assert!(
+            offline.starts_with("Couldn't import these moves."),
+            "{offline}"
+        );
         assert!(!offline.contains("not-connected"), "{offline}");
 
         let pack = RpcError::new(
@@ -1778,7 +1780,10 @@ mod tests {
             PET_INVALID,
             "The manifest needs a neutral gaze frame.",
         );
-        assert_eq!(import_refusal(&pack), "The manifest needs a neutral gaze frame.");
+        assert_eq!(
+            import_refusal(&pack),
+            "The manifest needs a neutral gaze frame."
+        );
 
         let token = RpcError::new(
             "cohost.pet.import",

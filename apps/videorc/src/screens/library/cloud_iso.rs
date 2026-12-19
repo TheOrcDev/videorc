@@ -7,14 +7,13 @@
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use videorc_app_core::format::format_bytes;
 use videorc_app_core::guests::iso::{
-    ISO_FOLDER_UNAVAILABLE, ISO_LAYOUT_UNKNOWN_NOTE, ISO_OVERLAP_NOTE, IsoImports,
-    iso_file_word, iso_take_import, iso_take_import_summary,
+    ISO_FOLDER_UNAVAILABLE, ISO_LAYOUT_UNKNOWN_NOTE, ISO_OVERLAP_NOTE, IsoImports, iso_file_word,
+    iso_take_import, iso_take_import_summary,
 };
 use videorc_app_core::guests::view::Tone;
 use videorc_app_core::library::cloud_iso::{
     CloudIsoTake, cancel_refusal_text, import_refusal_text, import_sentence,
 };
-use videorc_protocol::cloud_source_iso::IsoDownloadState;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
@@ -24,6 +23,7 @@ use videorc_kit::{
     theme::{TypeScale, hsla},
     tokens::text,
 };
+use videorc_protocol::cloud_source_iso::IsoDownloadState;
 
 use super::LibraryScreen;
 
@@ -464,8 +464,16 @@ impl LibraryScreen {
                 }
                 block = block.child(list);
                 let notes = [
-                    (rows.iter().any(|row| row.layout_unknown), "layout", ISO_LAYOUT_UNKNOWN_NOTE),
-                    (rows.iter().any(|row| row.overlap), "overlap", ISO_OVERLAP_NOTE),
+                    (
+                        rows.iter().any(|row| row.layout_unknown),
+                        "layout",
+                        ISO_LAYOUT_UNKNOWN_NOTE,
+                    ),
+                    (
+                        rows.iter().any(|row| row.overlap),
+                        "overlap",
+                        ISO_OVERLAP_NOTE,
+                    ),
                 ];
                 for (shown, key, note) in notes {
                     if shown {
@@ -562,7 +570,13 @@ mod tests {
         assert_eq!(idle.show_id, "sh_1");
         assert!(!idle.running);
         assert_eq!(idle.action_label.as_deref(), Some(IMPORT));
-        assert!(idle.rows.as_ref().unwrap().iter().all(|r| r.status_label.is_none()));
+        assert!(
+            idle.rows
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|r| r.status_label.is_none())
+        );
 
         let file = |state, bytes| IsoFileImport {
             state,
@@ -580,7 +594,10 @@ mod tests {
                 failed: false,
                 files: [
                     ("a".to_string(), file(IsoDownloadState::Complete, Some(100))),
-                    ("b".to_string(), file(IsoDownloadState::Downloading, Some(50))),
+                    (
+                        "b".to_string(),
+                        file(IsoDownloadState::Downloading, Some(50)),
+                    ),
                 ]
                 .into(),
             },
@@ -594,13 +611,7 @@ mod tests {
         assert_eq!(rows[1].local_session_id, None, "layout unknown never opens");
         assert_eq!(rows[1].status_label.as_deref(), Some("Downloading 50%"));
 
-        let unreadable = take_view(
-            &CloudIsoTake {
-                rows: None,
-                ..take
-            },
-            &IsoImports::new(),
-        );
+        let unreadable = take_view(&CloudIsoTake { rows: None, ..take }, &IsoImports::new());
         assert_eq!(unreadable.rows, None);
         assert_eq!(unreadable.action_label, None);
     }
