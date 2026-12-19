@@ -362,13 +362,33 @@ impl HealthScreen {
             section = section.child(
                 div().flex().child(
                     Button::new(SharedString::from(format!("{id}-copy-details")))
-                        .label(h::COPY_RISK_DETAILS_LABEL)
-                        .icon(IconName::Copy)
+                        .label(if self.risk_copied {
+                            h::COPIED_RISK_DETAILS_LABEL
+                        } else {
+                            h::COPY_RISK_DETAILS_LABEL
+                        })
+                        .icon(if self.risk_copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))
-                        }),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+                            this.risk_copied = true;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_secs(2))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.risk_copied = false;
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
                 ),
             );
         }

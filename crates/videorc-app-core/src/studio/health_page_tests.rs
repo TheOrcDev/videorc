@@ -147,7 +147,6 @@ fn a_recording_at_risk_is_amber_and_says_why_in_plain_words() {
     let repeated = json!({
         "recordingAtRisk": true,
         "activeOutputMode": "record",
-        "encoderBridgeRepeatedFrames": 12,
         "recordingRiskReasons": [
             "12 duplicate frame(s) re-fed to the encoder across 10 burst(s), max run 3 (compositor under-run)",
             "encoder source freshness over 100ms budget (p95 age 140ms)",
@@ -157,7 +156,7 @@ fn a_recording_at_risk_is_amber_and_says_why_in_plain_words() {
     // U7: one plain sentence leads; the raw reasons are only copied.
     assert_eq!(
         recording_risk_summary(f(&repeated)),
-        "Videorc repeated 12 frames because the picture was late. Close heavy apps or lower the frame rate."
+        "Videorc repeated 12 frames because the picture was late. Close heavy apps or lower the frame rate. 1 more cause is in Copy details."
     );
     assert_eq!(
         recording_risk_details(f(&repeated)).as_deref(),
@@ -178,39 +177,182 @@ fn a_recording_at_risk_is_amber_and_says_why_in_plain_words() {
             .iter()
             .all(|metric| metric.label != "Scene version")
     );
-
-    // The strongest cause leads, each with what to do about it.
-    let dropped =
-        json!({"recordingAtRisk": true, "droppedFrames": 1, "encoderBridgeRepeatedFrames": 4});
-    assert!(recording_risk_summary(f(&dropped)).starts_with("The encoder dropped 1 frame because"));
-    let filled = json!({"recordingAtRisk": true, "encoderBridgeSyntheticFrames": 3});
-    assert!(recording_risk_summary(f(&filled)).starts_with("Videorc filled in 3 frames"));
-    let mic = json!({"recordingAtRisk": true, "micCaptureCoverage": 0.5});
-    assert!(recording_risk_summary(f(&mic)).starts_with("The microphone dropped audio."));
-    let slow = json!({"recordingAtRisk": true, "encoderSpeed": 0.9});
-    assert!(recording_risk_summary(f(&slow)).starts_with("The encoder is slower than real time."));
-    let late = json!({"recordingAtRisk": true});
-    assert_eq!(
-        recording_risk_summary(f(&late)),
-        "The picture is arriving late. Close heavy apps or lower the frame rate."
-    );
-    // Not at risk, or at risk with no reasons: nothing to copy.
-    assert_eq!(recording_risk_details(f(&late)), None);
+    // Not at risk, or at risk with no reasons: nothing to copy, and no
+    // sentence that points at it.
+    let unnamed = json!({"recordingAtRisk": true});
+    assert_eq!(recording_risk_summary(f(&unnamed)), RISK_NO_REASON);
+    assert_eq!(recording_risk_details(f(&unnamed)), None);
     assert_eq!(
         recording_risk_details(f(&json!({"recordingRiskReasons": ["x"]}))),
         None
     );
-    for sentence in [
-        recording_risk_summary(f(&repeated)),
-        recording_risk_summary(f(&dropped)),
-        recording_risk_summary(f(&filled)),
-        recording_risk_summary(f(&late)),
-    ] {
+}
+
+/// U7 review: every cause the backend names (in its own words, as
+/// `classify_recording_risk` writes them) reads as its own plain sentence,
+/// and a reason this build doesn't know is never guessed at.
+#[test]
+fn every_backend_risk_cause_has_its_own_plain_sentence() {
+    let cases: [(&str, &str); 19] = [
+        (
+            "encoder behind real-time (0.90x)",
+            "The encoder is slower than real time. Lower the bitrate or the resolution.",
+        ),
+        (
+            "capture video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "Your screen or camera is sending fewer frames than the frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "render video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "Videorc is drawing fewer frames than the frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "recording output video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "The recording is getting fewer frames than its frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "stream output video cadence 20.0fps below 24.0fps floor for 30fps target",
+            "The stream is getting fewer frames than its frame rate. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "encoder dropped 7 frame(s)",
+            "The encoder dropped 7 frames, so the recording has gaps. Lower the bitrate or the resolution.",
+        ),
+        (
+            "recording output queue dropped 1 frame(s) before delivery",
+            "Videorc dropped 1 frame on the way to the recording, so it has gaps. Lower the bitrate or the resolution.",
+        ),
+        (
+            "4 duplicate frame(s) re-fed to the encoder (compositor under-run)",
+            "Videorc repeated 4 frames because the picture was late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "3 synthetic filler frame(s) fed (no real source ready)",
+            "Videorc filled in 3 frames because no source had a picture ready. Check that your camera and screen are still sending.",
+        ),
+        (
+            "encoder source freshness over 100ms budget (p95 age 140ms)",
+            "The picture is arriving late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "compositor tick cadence over 100ms budget (p95 gap 120ms)",
+            "The picture is arriving late. Close heavy apps or lower the frame rate.",
+        ),
+        (
+            "encoder writer deadline over 100ms budget (p95 lag 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "recording encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "stream encoder writer loop over 100ms budget (p95 total 130ms)",
+            "The encoder is taking too long on each frame. Lower the bitrate or the resolution.",
+        ),
+        (
+            "microphone dropped 5 frame(s)",
+            "The microphone dropped audio. Check it in Sources, or close heavy apps.",
+        ),
+        (
+            "microphone capture gap (coverage 80%)",
+            "The microphone dropped audio. Check it in Sources, or close heavy apps.",
+        ),
+        (
+            "duplicate capture of FaceTime HD Camera",
+            "Videorc is capturing FaceTime HD Camera twice. Use each source once.",
+        ),
+        (
+            "second encoded leg (1080x1920) is starved: 100 frame(s) encoded against 600 on the recording leg",
+            "The second stream is falling behind the recording and is missing frames. Lower its resolution or bitrate.",
+        ),
+    ];
+    for (reason, sentence) in cases {
+        assert_ne!(risk_cause(reason), RiskCause::Other, "{reason}");
+        assert_eq!(risk_sentence(&risk_cause(reason)), sentence, "{reason}");
         assert!(
             !sentence.contains('\u{2014}'),
             "no em-dash in UI copy: {sentence}"
         );
     }
+    // Never a guess: a reason this build can't read says only what is known.
+    assert_eq!(risk_cause("gpu caught fire"), RiskCause::Other);
+    assert_eq!(risk_sentence(&RiskCause::Other), RISK_UNKNOWN);
+
+    // Frame loss before the file leads over a late picture, whatever the
+    // backend's order; a second stream behind is never "the picture is late".
+    let stats = json!({"recordingRiskReasons": [
+        "encoder source freshness over 100ms budget (p95 age 140ms)",
+        "recording output queue dropped 9 frame(s) before delivery",
+        "4 duplicate frame(s) re-fed to the encoder",
+    ]});
+    assert_eq!(
+        recording_risk_summary(f(&stats)),
+        "Videorc dropped 9 frames on the way to the recording, so it has gaps. Lower the bitrate or the resolution. 2 more causes are in Copy details."
+    );
+    let starved = json!({"recordingRiskReasons": [
+        "second encoded leg is starved: 100 frame(s) encoded against 600 on the recording leg",
+    ]});
+    assert!(recording_risk_summary(f(&starved)).starts_with("The second stream is falling behind"));
+    // Two microphone reasons are one cause.
+    let mic = json!({"recordingRiskReasons": [
+        "microphone dropped 5 frame(s)", "microphone capture gap (coverage 80%)",
+    ]});
+    assert_eq!(
+        recording_risk_summary(f(&mic)),
+        "The microphone dropped audio. Check it in Sources, or close heavy apps."
+    );
+}
+
+/// The patterns above are the backend's words: this fails when
+/// `classify_recording_risk` changes a reason or adds a cause, so a new one
+/// gets its own sentence instead of the unknown one.
+#[test]
+fn the_risk_patterns_are_the_backends_words() {
+    const BACKEND: &str = include_str!("../../../videorc-backend/src/diagnostics.rs");
+    let start = BACKEND.find("pub fn classify_recording_risk").unwrap();
+    let end = BACKEND.find("fn starved_stream_leg_reason").unwrap();
+    let body = &BACKEND[start..end];
+    for words in [
+        "encoder behind real-time",
+        "encoder dropped {} frame(s)",
+        "recording output queue dropped",
+        "duplicate frame(s) re-fed to the encoder",
+        "synthetic filler frame(s) fed",
+        "\"encoder source freshness\"",
+        "\"compositor tick cadence\"",
+        "\"encoder writer deadline\"",
+        "\"encoder writer loop\"",
+        "\"recording encoder writer loop\"",
+        "\"stream encoder writer loop\"",
+        "\"capture\"",
+        "\"render\"",
+        "\"recording output\"",
+        "\"stream output\"",
+        "\"microphone dropped {} frame(s)\"",
+        "\"microphone capture gap",
+        "\"duplicate capture of {}\"",
+    ] {
+        assert!(body.contains(words), "the backend no longer says {words}");
+    }
+    assert!(BACKEND.contains("{label} video cadence"));
+    assert!(BACKEND.contains("{label} over {budget_ms:.0}ms budget"));
+    assert!(BACKEND.contains("\"second encoded leg{} is starved"));
+    let emitters = [
+        "reasons.push(",
+        "push_ms_budget_risk(",
+        "push_video_cadence_risk(",
+    ]
+    .map(|call| body.matches(call).count());
+    assert_eq!(
+        emitters,
+        [9, 6, 4],
+        "a risk cause was added or removed: give it its own sentence in `risk_cause`"
+    );
 }
 
 #[test]
