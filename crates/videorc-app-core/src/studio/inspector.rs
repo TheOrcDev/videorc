@@ -35,6 +35,7 @@ use videorc_protocol::{RecordingState, VideoSettings};
 
 use super::health::{HealthTelemetry, RecentDrops};
 use super::health_page::{OPEN_HEALTH_LABEL, format_frame_rate, status_word_from_value};
+use super::remote::ProgramOverlays;
 use super::session::{SESSION_START_FAILED_TOAST_TITLE, SessionStartIntent, session_is_live};
 use super::source_selection::{scene_source_off_blocked_reason, scene_sources_turned_off};
 use super::transport::OPEN_DESTINATIONS_LABEL;
@@ -354,17 +355,25 @@ fn visual_in_use(snapshot: &StudioSnapshot) -> Value {
 }
 
 /// Audit U20: why the docked Preview has nothing to show, for its empty
-/// state. The sources-off start reason, only while the engine is connected,
-/// nothing runs or is on its way, and every source the scene's layout shows
-/// is turned off: a scene still showing its camera (or its screen) has a
-/// picture, and that picture is never covered. While a session runs the
-/// Preview always shows the program.
-pub fn preview_empty_reason(snapshot: &StudioSnapshot) -> Option<String> {
+/// state. The sources-off start reason, only when the program would draw
+/// nothing the streamer put there: the engine is connected, nothing runs or
+/// is on its way, every source the scene's layout shows is turned off, the
+/// scene has no background picture, and `overlays` know there is no takeover
+/// on air and no banner shown. Anything unknown counts as drawn, so the card
+/// never covers a picture, and while a session runs the Preview always shows
+/// the program.
+pub fn preview_empty_reason(
+    snapshot: &StudioSnapshot,
+    overlays: ProgramOverlays,
+) -> Option<String> {
     if !matches!(snapshot.connection, super::Connection::Connected { .. }) {
         return None;
     }
     let session = &snapshot.session;
     if session.is_session_active() || session.start_pending || session.stop_pending {
+        return None;
+    }
+    if overlays.may_draw() || scene_draws_background(snapshot) {
         return None;
     }
     let visual = visual_in_use(snapshot);
@@ -376,6 +385,22 @@ pub fn preview_empty_reason(snapshot: &StudioSnapshot) -> Option<String> {
         return None;
     }
     source_off_blocked_reason(snapshot)
+}
+
+/// The look on stream has a background picture: the compositor draws it with
+/// every source off. Any of the places one can be named counts (the last
+/// commit's, the working look's, the capture config's).
+fn scene_draws_background(snapshot: &StudioSnapshot) -> bool {
+    let named = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+    snapshot.scenes.working_background.is_some()
+        || named(
+            snapshot
+                .scenes
+                .working_visual
+                .as_ref()
+                .and_then(|visual| visual.get("background")),
+        )
+        || named(snapshot.settings.capture_doc.get("background"))
 }
 
 /// Why Record waits (`recordBlockedReason`).

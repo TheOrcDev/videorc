@@ -1321,6 +1321,8 @@ pub struct Studio<B: StudioBackend> {
     /// The remote-control surface's publisher and the intents waiting
     /// (`remote`).
     remote: Mutex<remote::RemotePublisher>,
+    /// Audit U20: [`remote::ProgramOverlays`], for the Preview's empty state.
+    program_overlays_tx: watch::Sender<remote::ProgramOverlays>,
     /// The surface changed; the driver publishes it.
     remote_publish_kick: Notify,
     /// A remote intent waits; the driver runs it.
@@ -1522,6 +1524,7 @@ impl<B: StudioBackend> Studio<B> {
             smoke_scene_banners_parity_tx,
             moderation_tx,
             remote: Mutex::new(remote::RemotePublisher::default()),
+            program_overlays_tx: watch::channel(remote::ProgramOverlays::default()).0,
             remote_publish_kick: Notify::new(),
             remote_intent_kick: Notify::new(),
             remote_lists_kick: Notify::new(),

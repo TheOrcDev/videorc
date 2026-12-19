@@ -66,8 +66,10 @@ pub fn stage_slot_share(width: u32, height: u32) -> f32 {
     (stage_slot_aspect(width, height) / stage_footprint(width, height)).min(1.)
 }
 
-/// Audit U19: the stage is never shorter than this, even when the window is
-/// too short to keep Scenes' first row in view as well.
+/// Audit U19: the cap never takes the stage under this, even when the window
+/// is too short to keep Scenes' first row in view as well. A column too
+/// narrow for it keeps its own shorter footprint (the cap only ever lowers
+/// the stage, never raises it past the column's width).
 pub const STAGE_MIN_HEIGHT_PX: f32 = 180.;
 
 /// The stage's box in the preview column (audit U19).
@@ -95,10 +97,12 @@ pub struct StageFit {
 ///
 /// Neither `above` nor `below` depends on the stage's height, so one
 /// measurement settles it. The stage is the footprint at the column's width
-/// when that fits, else the room left, but never under
-/// [`STAGE_MIN_HEIGHT_PX`] nor taller than the view leaves inside the
-/// column's two gutters (the docked slot must fit whole: Linux hides its
-/// child while the slot is not wholly in view).
+/// when that fits, else the room left. The cap never goes under
+/// [`STAGE_MIN_HEIGHT_PX`] (a column under `STAGE_MIN_HEIGHT_PX * footprint`
+/// wide, 320 px at 16:9, keeps its shorter footprint) and the stage is never
+/// taller than the view leaves inside the column's two gutters (the docked
+/// slot must fit whole: Linux hides its child while the slot is not wholly in
+/// view).
 pub fn stage_fit(
     column_width: f32,
     footprint: f32,
@@ -245,6 +249,11 @@ mod tests {
         assert_eq!(tall.height, 900. - 2. * GUTTER);
         let narrow = stage_fit(300., aspect, aspect, 900., 16., 0., GUTTER);
         assert_eq!(narrow.height, 300. / aspect);
+        // A column under 320 px keeps its own footprint, under the floor:
+        // the cap only lowers the stage.
+        let slim = stage_fit(300., aspect, aspect, 400., 16., 330., GUTTER);
+        assert_eq!(slim.height, 300. / aspect);
+        assert!(slim.height < STAGE_MIN_HEIGHT_PX);
         // A zero-width first paint: zero, not negative.
         assert_eq!(
             stage_fit(0., aspect, aspect, 800., 16., 330., GUTTER).height,

@@ -306,6 +306,10 @@ impl StudioPage {
         );
         self.show_stage
             .update(cx, |stage, cx| stage.set_page_shown(active, cx));
+        // Review of #3227: the empty state (and Linux's cover under it) only
+        // while the Studio shows it, never on the Scene page's docked Preview.
+        self.preview_empty
+            .update(cx, |card, cx| card.set_studio_shown(active, cx));
         self.session
             .update(cx, |session, cx| session.set_shown(active, cx));
     }
