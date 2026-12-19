@@ -105,7 +105,15 @@ impl LibraryScreen {
         live.clone()
     }
 
-    fn cloud_iso_for_item(&self, item: &c::CloudRecordingItem) -> Option<cloud_iso::IsoTakeView> {
+    fn cloud_iso_for_item(
+        &self,
+        item: &c::CloudRecordingItem,
+        takes: &std::collections::BTreeMap<
+            String,
+            videorc_app_core::library::cloud_iso::CloudIsoTake,
+        >,
+        imports: &videorc_app_core::guests::iso::IsoImports,
+    ) -> Option<cloud_iso::IsoTakeView> {
         #[cfg(debug_assertions)]
         if let Some(seed) = self.smoke_cloud_seed.as_ref() {
             let take_key = item.take_id.as_deref().unwrap_or(item.id.as_str());
@@ -115,8 +123,9 @@ impl LibraryScreen {
                 .find(|take| take.take_id == take_key || take.take_id == item.id)
                 .map(cloud_iso::from_seed);
         }
-        let _ = item;
-        None
+        takes
+            .get(&item.id)
+            .map(|take| cloud_iso::take_view(take, imports))
     }
 
     /// `PageTabs`: Local | Cloud in the strip under the toolbar, and the
@@ -212,6 +221,7 @@ impl LibraryScreen {
                     Ok((signed_in, rows)) => {
                         this.cloud_signed_in = Some(signed_in);
                         this.cloud.refreshed(&rows);
+                        this.load_cloud_iso(&rows, !quiet);
                     }
                     Err(error) => this.cloud.refresh_failed(quiet, &error),
                 }
@@ -219,6 +229,25 @@ impl LibraryScreen {
             },
             cx,
         );
+    }
+
+    /// Separate files (`useCloudIsoLibrary`): the newest shows are asked
+    /// again when the list's shows change (or on a Refresh the user asked
+    /// for), and the journal with them.
+    fn load_cloud_iso(&mut self, rows: &[c::CloudRecordingItem], force: bool) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let shows = videorc_app_core::library::cloud_iso::shows_to_ask(rows, now_ms);
+        if !force && shows == self.cloud_iso_shows {
+            return;
+        }
+        self.cloud_iso_shows = shows.clone();
+        let core = self.core.clone();
+        self.runtime.spawn(async move {
+            if !shows.is_empty() {
+                core.load_cloud_iso_shows(&shows, now_ms).await;
+            }
+            core.reconcile_cloud_iso_imports().await;
+        });
     }
 
     pub(super) fn ensure_cloud_poll(&mut self, cx: &mut Context<Self>) {
@@ -494,6 +523,13 @@ impl LibraryScreen {
         let now = chrono::Utc::now();
         let now_ms = now.timestamp_millis();
         let active_show_id = self.cloud_active_show_id();
+        // Separate files: each take by its cloud recording (the journal,
+        // then the shows' lists), read against when the shows were asked.
+        let iso_takes = videorc_app_core::library::cloud_iso::cloud_iso_takes(
+            &data.cloud_iso_journals,
+            &data.cloud_iso_by_show,
+            data.cloud_iso_checked_ms,
+        );
         let view = c::cloud_tab_view(
             &self.cloud,
             &downloads,
@@ -695,7 +731,9 @@ impl LibraryScreen {
                         .child(line.grouped()),
                 );
 
-                if let Some(iso_take) = self.cloud_iso_for_item(&item) {
+                if let Some(iso_take) =
+                    self.cloud_iso_for_item(&item, &iso_takes, &data.cloud_iso_imports)
+                {
                     let iso_el = self.separate_files_section(&iso_take, data.online, t, cx);
                     rows = rows.item(div().flex().flex_col().child(row_surface).child(iso_el));
                 } else {

@@ -6,6 +6,15 @@
 
 use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 use videorc_app_core::format::format_bytes;
+use videorc_app_core::guests::iso::{
+    ISO_FOLDER_UNAVAILABLE, ISO_LAYOUT_UNKNOWN_NOTE, ISO_OVERLAP_NOTE, IsoImports,
+    iso_file_word, iso_take_import, iso_take_import_summary,
+};
+use videorc_app_core::guests::view::Tone;
+use videorc_app_core::library::cloud_iso::{
+    CloudIsoTake, cancel_refusal_text, import_refusal_text, import_sentence,
+};
+use videorc_protocol::cloud_source_iso::IsoDownloadState;
 use videorc_kit::{
     badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
@@ -49,11 +58,70 @@ pub struct IsoFileRow {
 /// One cloud take's separate-files block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IsoTakeView {
+    /// The show the take belongs to: `cloud.iso.import` names it.
+    pub show_id: String,
     pub take_id: String,
     pub running: bool,
     pub job_id: Option<String>,
-    pub action_label: String,
+    /// The Import button's words; None once every file is here.
+    pub action_label: Option<String>,
     pub rows: Option<Vec<IsoFileRow>>,
+}
+
+/// `StatusDot`'s tone for a file's word.
+fn status_tone(tone: Tone) -> StatusTone {
+    match tone {
+        Tone::Good => StatusTone::Good,
+        Tone::Warn => StatusTone::Warn,
+        Tone::Error => StatusTone::Error,
+        Tone::Live => StatusTone::Live,
+        Tone::Neutral => StatusTone::Neutral,
+    }
+}
+
+/// `LibraryCloudIsoTake`: a take's rows with each file's local state, the
+/// Import button's words and the running job (`isoTakeImportSummary`).
+pub fn take_view(take: &CloudIsoTake, imports: &IsoImports) -> IsoTakeView {
+    let state = iso_take_import(imports, &take.take_id);
+    let summary = take
+        .rows
+        .as_ref()
+        .map(|rows| iso_take_import_summary(rows, &state));
+    let rows = take.rows.as_ref().map(|rows| {
+        rows.iter()
+            .map(|row| {
+                let file = state.files.get(&row.entry_id);
+                let word = iso_file_word(file, row.bytes);
+                let imported = file.is_some_and(|file| file.state == IsoDownloadState::Complete);
+                // A layout-unknown file is never opened as a picture.
+                let local_session_id = (imported && !row.layout_unknown).then(|| {
+                    file.and_then(|file| file.local_session_id.clone())
+                        .unwrap_or_else(|| row.local_session_id.clone())
+                });
+                IsoFileRow {
+                    entry_id: row.entry_id.clone(),
+                    title: row.title.clone(),
+                    context: row.context.clone().unwrap_or_default(),
+                    bytes: row.bytes.map(|bytes| bytes as f64),
+                    partial: row.partial,
+                    overlap: row.overlap,
+                    layout_unknown: row.layout_unknown,
+                    status_label: word.as_ref().map(|word| word.label.clone()),
+                    status_tone: word.map_or(StatusTone::Neutral, |word| status_tone(word.tone)),
+                    local_session_id,
+                    unavailable: row.unavailable.clone(),
+                }
+            })
+            .collect()
+    });
+    IsoTakeView {
+        show_id: take.show_id.clone(),
+        take_id: take.take_id.clone(),
+        running: summary.as_ref().is_some_and(|summary| summary.running),
+        job_id: state.job_id.clone(),
+        action_label: summary.and_then(|summary| summary.action.map(str::to_string)),
+        rows,
+    }
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -103,19 +171,26 @@ pub fn from_seed(seed: &videorc_app_core::studio::cloud_clips::SmokeIsoTakeSeed)
         .as_ref()
         .is_some_and(|rows| rows.iter().any(|r| r.local_session_id.is_some()));
     IsoTakeView {
+        show_id: String::new(),
         take_id: seed.take_id.clone(),
         running: seed.running,
         job_id: seed.job_id.clone(),
-        action_label: seed
-            .action_label
-            .clone()
-            .unwrap_or_else(|| iso_action_label(has_imported).to_string()),
+        action_label: Some(
+            seed.action_label
+                .clone()
+                .unwrap_or_else(|| iso_action_label(has_imported).to_string()),
+        ),
         rows,
     }
 }
 
 impl LibraryScreen {
-    pub(super) fn iso_import_take(&mut self, take_id: String, cx: &mut Context<Self>) {
+    pub(super) fn iso_import_take(
+        &mut self,
+        show_id: String,
+        take_id: String,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(debug_assertions)]
         if let Some(seed) = self.smoke_cloud_seed.as_mut() {
             if let Some(take) = seed
@@ -129,17 +204,45 @@ impl LibraryScreen {
             cx.notify();
             return;
         }
-        if !self.core.data().online {
+        if !self.core.data().online || show_id.is_empty() || take_id.is_empty() {
             return;
         }
-        let backend = self.studio.backend().clone();
+        let core = self.core.clone();
+        let files = self.files.clone();
+        // Output's folder, as the capability the admin credential issues
+        // (never a path), as Download on a cloud recording sends it.
+        let folder = self
+            .studio
+            .snapshot()
+            .recordings_folder
+            .folder
+            .map(|folder| folder.path);
         self.task(
             async move {
-                backend
-                    .request("cloud.iso.import", serde_json::json!({ "takeId": take_id }))
+                let capability = match folder {
+                    Some(folder) => {
+                        let issued = match files.bootstrap() {
+                            Ok(bootstrap) => videorc_app_core::resources::issue_capability(
+                                &bootstrap,
+                                &folder,
+                                videorc_app_core::resources::capability::ResourceKind::OutputDirectory,
+                                Default::default(),
+                            )
+                            .await
+                            .ok(),
+                            Err(_) => None,
+                        };
+                        let Some((_, issued)) = issued else {
+                            core.cloud_iso_import_not_started(&take_id);
+                            return Err(import_sentence(ISO_FOLDER_UNAVAILABLE));
+                        };
+                        Some(issued.capability_id)
+                    }
+                    None => None,
+                };
+                core.start_cloud_iso_import(&show_id, &take_id, capability.as_deref())
                     .await
-                    .map(drop)
-                    .map_err(|_| "Couldn't import the separate files.".into())
+                    .map_err(|error| import_refusal_text(&error))
             },
             |this, result, _| {
                 this.message = result.err();
@@ -171,17 +274,12 @@ impl LibraryScreen {
         if !self.core.data().online {
             return;
         }
-        let backend = self.studio.backend().clone();
+        let core = self.core.clone();
         self.task(
             async move {
-                backend
-                    .request(
-                        "cloud.iso.import.cancel",
-                        serde_json::json!({ "jobId": job_id }),
-                    )
+                core.cancel_cloud_iso_import(&job_id)
                     .await
-                    .map(drop)
-                    .map_err(|_| "Couldn't cancel the import.".into())
+                    .map_err(|error| cancel_refusal_text(&error))
             },
             |this, result, _| {
                 this.message = result.err();
@@ -198,26 +296,39 @@ impl LibraryScreen {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let take_id = take.take_id.clone();
-        let action_btn = if take.running {
-            let job_id = take.job_id.clone().unwrap_or_else(|| take_id.clone());
-            Button::new(SharedString::from(format!("cloud-iso-cancel-{take_id}")))
-                .label(CANCEL)
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Xs)
-                .disabled(!online)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.iso_cancel_import(take_id.clone(), job_id.clone(), cx);
-                }))
-        } else {
-            Button::new(SharedString::from(format!("cloud-iso-import-{take_id}")))
-                .label(take.action_label.clone())
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Xs)
-                .disabled(!online || take.rows.is_none())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.iso_import_take(take_id.clone(), cx);
-                }))
-        };
+        // Cancel while a job this window knows runs; Import (its words say
+        // Starting… / Importing… while it runs) until every file is here.
+        let mut actions = div().flex().items_center().gap(px(8.));
+        if take.running
+            && let Some(job_id) = take.job_id.clone()
+        {
+            let take_id = take_id.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("cloud-iso-cancel-{take_id}")))
+                    .label(CANCEL)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Xs)
+                    .disabled(!online)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.iso_cancel_import(take_id.clone(), job_id.clone(), cx);
+                    })),
+            );
+        }
+        if let Some(label) = take.action_label.clone() {
+            let show_id = take.show_id.clone();
+            let take_id = take_id.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("cloud-iso-import-{take_id}")))
+                    .label(label)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Xs)
+                    .disabled(!online || take.running || take.rows.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.iso_import_take(show_id.clone(), take_id.clone(), cx);
+                    })),
+            );
+        }
+        let action_btn = actions;
 
         let header = div()
             .flex()
@@ -352,6 +463,26 @@ impl LibraryScreen {
                     list = list.row(line);
                 }
                 block = block.child(list);
+                let notes = [
+                    (rows.iter().any(|row| row.layout_unknown), "layout", ISO_LAYOUT_UNKNOWN_NOTE),
+                    (rows.iter().any(|row| row.overlap), "overlap", ISO_OVERLAP_NOTE),
+                ];
+                for (shown, key, note) in notes {
+                    if shown {
+                        block = block.child(
+                            div()
+                                .type_scale(text::META)
+                                .text_color(hsla(t.muted_foreground))
+                                .child(static_text_with_id(
+                                    SharedString::from(format!(
+                                        "cloud-iso-{key}-note-{}",
+                                        take.take_id
+                                    )),
+                                    note,
+                                )),
+                        );
+                    }
+                }
             }
         }
 
@@ -399,6 +530,79 @@ mod tests {
         assert_eq!(iso_openable_session(&row), Some("session-2"));
         assert_eq!(iso_action_label(true), IMPORT_AGAIN);
         assert_eq!(iso_action_label(false), IMPORT);
+    }
+
+    /// Bug hunt 2026-12-19 record 3.1: a take from the Library's data
+    /// carries its show for the import, each file's local state, and the
+    /// Cancel's job while it runs.
+    #[test]
+    fn take_view_reads_the_rows_the_import_and_the_show() {
+        use videorc_app_core::guests::iso::{IsoFileImport, IsoLibraryRow, IsoTakeImport};
+        let row = |entry: &str, layout_unknown: bool| IsoLibraryRow {
+            entry_id: entry.into(),
+            title: "Host microphone".into(),
+            context: None,
+            role: "host-microphone".into(),
+            importable: true,
+            partial: false,
+            overlap: false,
+            layout_unknown,
+            bytes: Some(100),
+            duration_ms: None,
+            unavailable: None,
+            local_session_id: format!("cloud-iso-tk-{entry}"),
+        };
+        let take = CloudIsoTake {
+            show_id: "sh_1".into(),
+            take_id: "tk_1".into(),
+            rows: Some(vec![row("a", false), row("b", true)]),
+        };
+
+        let idle = take_view(&take, &IsoImports::new());
+        assert_eq!(idle.show_id, "sh_1");
+        assert!(!idle.running);
+        assert_eq!(idle.action_label.as_deref(), Some(IMPORT));
+        assert!(idle.rows.as_ref().unwrap().iter().all(|r| r.status_label.is_none()));
+
+        let file = |state, bytes| IsoFileImport {
+            state,
+            bytes,
+            expected_bytes: None,
+            error: None,
+            local_session_id: None,
+        };
+        let mut imports = IsoImports::new();
+        imports.insert(
+            "tk_1".into(),
+            IsoTakeImport {
+                job_id: Some("job_1".into()),
+                starting: false,
+                failed: false,
+                files: [
+                    ("a".to_string(), file(IsoDownloadState::Complete, Some(100))),
+                    ("b".to_string(), file(IsoDownloadState::Downloading, Some(50))),
+                ]
+                .into(),
+            },
+        );
+        let running = take_view(&take, &imports);
+        assert!(running.running);
+        assert_eq!(running.job_id.as_deref(), Some("job_1"));
+        let rows = running.rows.unwrap();
+        assert_eq!(rows[0].local_session_id.as_deref(), Some("cloud-iso-tk-a"));
+        assert_eq!(rows[0].status_label.as_deref(), Some("Imported"));
+        assert_eq!(rows[1].local_session_id, None, "layout unknown never opens");
+        assert_eq!(rows[1].status_label.as_deref(), Some("Downloading 50%"));
+
+        let unreadable = take_view(
+            &CloudIsoTake {
+                rows: None,
+                ..take
+            },
+            &IsoImports::new(),
+        );
+        assert_eq!(unreadable.rows, None);
+        assert_eq!(unreadable.action_label, None);
     }
 
     #[test]
