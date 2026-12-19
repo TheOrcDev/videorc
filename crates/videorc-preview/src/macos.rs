@@ -37,13 +37,18 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use videorc_gpu_import::{ImportedMetalTexture, import_iosurface_metal};
 
 use crate::LayerRect;
+use crate::feed::DisplayRetry;
 use crate::stats::{
     ImportCounters, ImportKind, LayerFrameRecord, LayerPresentRecord, PresentedStamp, StampLog,
+    SubmissionId,
 };
 
 /// The addon keeps three imported textures: one per slot of the backend's
 /// ring.
 const IMPORT_CACHE_SIZE: usize = 3;
+
+/// One drawable may still be on screen while the other two await display.
+const DRAWABLE_COUNT: usize = 3;
 
 /// The layer is inserted above everything the UI framework draws (the
 /// addon's value).
@@ -151,7 +156,7 @@ impl VideoLayer {
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setOpaque(true);
         layer.setFramebufferOnly(true);
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(DRAWABLE_COUNT);
         layer.setPresentsWithTransaction(false);
         layer.setAllowsNextDrawableTimeout(true);
         layer.setDisplaySyncEnabled(true);
@@ -374,6 +379,7 @@ pub struct LayerPresent {
 /// What the presenter did with one frame.
 #[derive(Debug, Clone)]
 pub struct PresentReport {
+    pub(crate) submission_id: SubmissionId,
     pub frame_id: u64,
     /// The presenter thread picked the frame up.
     pub started_at: Instant,
@@ -382,6 +388,7 @@ pub struct PresentReport {
     /// The import cache's counters after this frame.
     pub counters: ImportCounters,
     pub layers: Vec<LayerPresent>,
+    pub(crate) retry: Option<DisplayRetry>,
     /// Every layer's command buffer completed (`waitUntilCompleted`).
     pub gpu_done_at: Instant,
 }
@@ -392,6 +399,7 @@ impl PresentReport {
     /// record with no layers, counted as an import.
     pub fn into_record(self) -> LayerFrameRecord {
         LayerFrameRecord {
+            submission_id: self.submission_id,
             frame_id: self.frame_id,
             started_at: self.started_at,
             import: match self.import {
@@ -423,6 +431,7 @@ struct FrameRequest {
     iosurface_id: u32,
     width: u32,
     height: u32,
+    live: bool,
     reply: Sender<PresentReport>,
 }
 
@@ -554,12 +563,36 @@ impl PresenterClient {
         width: u32,
         height: u32,
     ) -> Receiver<PresentReport> {
+        self.submit(frame_id, iosurface_id, width, height, false)
+    }
+
+    /// The live feed may skip a frame while the display catches up. The
+    /// player's last seek or paused frame must always go through.
+    pub(crate) fn present_live(
+        &self,
+        frame_id: u64,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Receiver<PresentReport> {
+        self.submit(frame_id, iosurface_id, width, height, true)
+    }
+
+    fn submit(
+        &self,
+        frame_id: u64,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+        live: bool,
+    ) -> Receiver<PresentReport> {
         let (reply, receiver) = mpsc::channel();
         let _ = self.commands.send(Command::Present(FrameRequest {
             frame_id,
             iosurface_id,
             width,
             height,
+            live,
             reply,
         }));
         receiver
@@ -583,9 +616,74 @@ impl Drop for Presenter {
     }
 }
 
+/// A covered layer can take a full second to return a drawable. Give it
+/// that interval plus a margin before assuming the callbacks were lost.
+/// The GPU command deadline is much shorter and says nothing about display.
+const DISPLAY_TIMEOUT: Duration = Duration::from_millis(1250);
+
+/// Core Animation may retain drawables after the GPU finishes. Each live
+/// layer reserves one drawable to avoid blocking in nextDrawable when a
+/// fullscreen Space change delays display callbacks.
+#[derive(Default)]
+struct DisplayQueue {
+    state: Arc<Mutex<DisplayState>>,
+    last_submit: Option<Instant>,
+}
+
+#[derive(Default)]
+struct DisplayState {
+    pending: usize,
+    wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl DisplayQueue {
+    fn defer(&mut self, now: Instant, retry: &mut Option<DisplayRetry>) -> bool {
+        let Some(last) = self.last_submit else {
+            return false;
+        };
+        let deadline = last + DISPLAY_TIMEOUT;
+        let mut state = self.state.lock().unwrap();
+        if state.pending < DRAWABLE_COUNT - 1 {
+            return false;
+        }
+        if now >= deadline {
+            // Late callbacks can only release their original submissions.
+            drop(state);
+            *self = Self::default();
+            return false;
+        }
+        // Check and arm under the same lock. Any deferred layer can wake
+        // this draw, and the next frame replaces the previous request.
+        let retry = retry.get_or_insert_with(|| DisplayRetry {
+            slot: Arc::default(),
+            deadline,
+        });
+        retry.deadline = retry.deadline.min(deadline);
+        state.wake = Some(retry.slot.clone());
+        true
+    }
+
+    fn submitted(&mut self, now: Instant) -> impl Fn() + use<> {
+        self.last_submit = Some(now);
+        self.state.lock().unwrap().pending += 1;
+        let state = self.state.clone();
+        move || {
+            let wake = {
+                let mut state = state.lock().unwrap();
+                state.pending -= 1;
+                state.wake.take()
+            };
+            if let Some(slot) = wake {
+                slot.notify_one();
+            }
+        }
+    }
+}
+
 struct AttachedLayer {
     id: u8,
     layer: Retained<CAMetalLayer>,
+    display: DisplayQueue,
 }
 
 struct Worker {
@@ -666,6 +764,7 @@ impl Worker {
                 self.layers.push(AttachedLayer {
                     id,
                     layer: layer.0.0,
+                    display: DisplayQueue::default(),
                 });
             }
             Command::RemoveLayer { id } => {
@@ -723,17 +822,20 @@ impl Worker {
 
     fn present(&mut self, request: &FrameRequest) -> PresentReport {
         let started_at = Instant::now();
+        let submission_id = SubmissionId::next();
         let (index, import) =
             match self.texture_for(request.iosurface_id, request.width, request.height) {
                 Ok(found) => found,
                 Err(error) => {
                     return PresentReport {
+                        submission_id,
                         frame_id: request.frame_id,
                         started_at,
                         import: ImportOutcome::Failed(error),
                         import_time: started_at.elapsed(),
                         counters: self.counters,
                         layers: Vec::new(),
+                        retry: None,
                         gpu_done_at: Instant::now(),
                     };
                 }
@@ -742,8 +844,12 @@ impl Worker {
         let source = self.cache[index].texture.clone();
         let mut committed: Vec<(u8, Retained<ProtocolObject<dyn MTLCommandBuffer>>)> = Vec::new();
         let mut layers = Vec::with_capacity(self.layers.len());
-        for attached in &self.layers {
+        let mut retry = None;
+        for attached in &mut self.layers {
             let wait_started = Instant::now();
+            if request.live && attached.display.defer(wait_started, &mut retry) {
+                continue;
+            }
             let Some(drawable) = attached.layer.nextDrawable() else {
                 layers.push(LayerPresent {
                     layer: attached.id,
@@ -784,7 +890,14 @@ impl Worker {
             }
             let mtl_drawable: &ProtocolObject<dyn MTLDrawable> =
                 ProtocolObject::from_ref(&*drawable);
-            self.install_presented_handler(mtl_drawable, request.frame_id, attached.id);
+            Self::install_presented_handler(
+                mtl_drawable,
+                submission_id,
+                attached.id,
+                self.stamps.clone(),
+                self.anchor,
+                attached.display.submitted(Instant::now()),
+            );
             command_buffer.presentDrawable(mtl_drawable);
             command_buffer.commit();
             layers.push(LayerPresent {
@@ -804,27 +917,31 @@ impl Worker {
             }
         }
         PresentReport {
+            submission_id,
             frame_id: request.frame_id,
             started_at,
             import,
             import_time,
             counters: self.counters,
             layers,
+            retry,
             gpu_done_at: Instant::now(),
         }
     }
 
     /// Records the drawable's `presentedTime` when the display shows it.
     fn install_presented_handler(
-        &self,
         drawable: &ProtocolObject<dyn MTLDrawable>,
-        frame_id: u64,
+        submission_id: SubmissionId,
         layer: u8,
+        stamps: Arc<Mutex<StampLog>>,
+        anchor: ClockAnchor,
+        complete: impl Fn() + Send + Sync + 'static,
     ) {
-        let stamps = self.stamps.clone();
-        let anchor = self.anchor;
         let block: PresentedHandler =
             RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // A drawable skipped by the display (zero time) also frees a slot.
+                complete();
                 // SAFETY: Metal passes the drawable the handler was added to.
                 let media_time = unsafe { presented.as_ref() }.presentedTime();
                 if media_time <= 0.0 {
@@ -834,7 +951,7 @@ impl Worker {
                     && let Ok(mut stamps) = stamps.lock()
                 {
                     stamps.push(PresentedStamp {
-                        frame_id,
+                        submission_id,
                         layer,
                         presented_at,
                     });
@@ -944,6 +1061,71 @@ mod tests {
         assert!(!same_frame(at(0.0, 574.0), at(0.0, 607.0)));
     }
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_static_frame_retries_on_display_even_if_the_callback_precedes_the_wait() {
+        let now = Instant::now();
+        let mut queue = DisplayQueue::default();
+        let mut retry = None;
+        let first = queue.submitted(now);
+        assert!(!queue.defer(now, &mut retry));
+        assert!(retry.is_none());
+        let second = queue.submitted(now);
+        assert!(queue.defer(now + Duration::from_millis(150), &mut retry));
+        // A skipped drawable can answer before the one still on screen.
+        second();
+        tokio::time::timeout(Duration::from_millis(10), retry.unwrap().wait())
+            .await
+            .unwrap();
+        assert!(!queue.defer(now + Duration::from_millis(151), &mut None));
+        first();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_frame_replaces_the_wait_and_a_covered_layer_keeps_its_slots() {
+        let now = Instant::now();
+        let mut queue = DisplayQueue::default();
+        let first = queue.submitted(now);
+        let second = queue.submitted(now);
+        let mut old = None;
+        let mut newest = None;
+        assert!(queue.defer(now, &mut old));
+        assert!(queue.defer(now + Duration::from_secs(1), &mut newest));
+        first();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), old.unwrap().wait())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_millis(10), newest.unwrap().wait())
+            .await
+            .unwrap();
+        second();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_or_late_display_callbacks_cannot_stop_or_overfill_the_layer() {
+        let mut queue = DisplayQueue::default();
+        let now = tokio::time::Instant::now().into_std();
+        let late = queue.submitted(now);
+        let _lost = queue.submitted(now);
+        let mut wait = None;
+        assert!(queue.defer(now, &mut wait));
+        wait.unwrap().wait().await;
+        let retry = tokio::time::Instant::now().into_std();
+        // Allow a covered layer its one-second drawable wait, but recover
+        // before a second such wait would have elapsed.
+        let elapsed = retry.duration_since(now);
+        assert!(elapsed > Duration::from_secs(1) && elapsed < Duration::from_secs(2));
+        assert!(!queue.defer(retry, &mut None));
+        let a = queue.submitted(retry);
+        let b = queue.submitted(retry);
+        late();
+        assert!(queue.defer(retry, &mut None));
+        a();
+        assert!(!queue.defer(retry, &mut None));
+        b();
+    }
 
     #[test]
     fn a_flipped_host_keeps_the_top_left_origin() {
