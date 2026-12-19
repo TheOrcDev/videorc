@@ -2495,13 +2495,22 @@ fn bridge_accounts_session_frames(
     role: EncoderBridgeOutputRole,
     iso_member: Option<&IsoBatchMember>,
 ) -> bool {
-    role != EncoderBridgeOutputRole::Stream
-        && !iso_member.is_some_and(|member| {
-            matches!(
-                member.role,
-                source_iso_batch::SCREEN | source_iso_batch::CAMERA
-            )
-        })
+    role != EncoderBridgeOutputRole::Stream && bridge_feeds_session_diagnostics(iso_member)
+}
+
+/// #3116 review: in an ISO take the session's encoder-bridge diagnostics are
+/// Combined's. The Screen and Camera writers run under the parent session ID
+/// and the Recording role, so their events would land on Combined's totals;
+/// their last one (applied by the diagnostics task or replayed from the
+/// shutdown report) lands after the Combined bridge has finished and before
+/// the frame-accounting line at Stop reads the snapshot.
+fn bridge_feeds_session_diagnostics(iso_member: Option<&IsoBatchMember>) -> bool {
+    !iso_member.is_some_and(|member| {
+        matches!(
+            member.role,
+            source_iso_batch::SCREEN | source_iso_batch::CAMERA
+        )
+    })
 }
 
 /// Plan 200 D1: a bridge lag above this, held for `ISO_SHED_LAG_HOLD`, sheds
@@ -3136,8 +3145,10 @@ impl EncoderBridgeRecordingSession {
                 task.abort();
                 // The task was late or blocked: the report carries the
                 // writer's final event itself, for the caller to apply. A
-                // detached writer is still running, so it has none yet.
-                if outer_reaped {
+                // detached writer is still running, so it has none yet. A
+                // Screen or Camera file's writer never speaks for the
+                // session's (Combined's) totals.
+                if outer_reaped && bridge_feeds_session_diagnostics(self.iso_member.as_ref()) {
                     unapplied_final_event = self
                         .writer_events
                         .as_ref()
@@ -3934,11 +3945,15 @@ pub fn start_synthetic_recording_bridge(
         watch::channel::<Option<EncoderBridgeWriterEvent>>(None);
     let writer_events = diagnostics_rx.clone();
     let diagnostics_state = state.clone();
+    let feeds_session_diagnostics = bridge_feeds_session_diagnostics(iso_member.as_ref());
     let diagnostics_task = tokio::spawn(async move {
         while diagnostics_rx.changed().await.is_ok() {
             let Some(event) = diagnostics_rx.borrow_and_update().clone() else {
                 continue;
             };
+            if !feeds_session_diagnostics {
+                continue;
+            }
             emit_encoder_bridge_diagnostics(
                 &diagnostics_state,
                 &event.session_id,
@@ -10940,7 +10955,13 @@ mod tests {
                 EncoderBridgeOutputRole::Recording,
                 Some(&member(role)),
             ));
+            // #3116 review: nor do their diagnostics land on Combined's.
+            assert!(!bridge_feeds_session_diagnostics(Some(&member(role))));
         }
+        assert!(bridge_feeds_session_diagnostics(Some(&member(
+            source_iso_batch::COMBINED
+        ))));
+        assert!(bridge_feeds_session_diagnostics(None));
         // Outside an ISO take nothing changes: Recording and Shared count,
         // a dedicated stream writer never does.
         assert!(bridge_accounts_session_frames(
@@ -11401,6 +11422,16 @@ mod tests {
         session_id: &str,
         gate_open: bool,
     ) -> (EncoderBridgeShutdownReport, u64) {
+        stop_and_reap_iso_writer_with_diagnostics_task(session_id, gate_open, None)
+    }
+
+    /// The same teardown for a writer in an ISO take, `iso_role` naming its
+    /// file (`source_iso_batch::COMBINED`, `SCREEN` or `CAMERA`).
+    fn stop_and_reap_iso_writer_with_diagnostics_task(
+        session_id: &str,
+        gate_open: bool,
+        iso_role: Option<usize>,
+    ) -> (EncoderBridgeShutdownReport, u64) {
         let _serial = ENCODER_BRIDGE_LIFECYCLE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -11457,6 +11488,10 @@ mod tests {
         let mut session = test_session_with_writer(stop, writer, lifecycle);
         session.diagnostics_task = Some(diagnostics_task);
         session.writer_events = Some(writer_events);
+        session.iso_member = iso_role.map(|role| IsoBatchMember {
+            store: Arc::new(SourceIsoBatchStore::default()),
+            role,
+        });
         // The reap blocks this thread, as it blocks its own in production.
         let report = session.stop_and_reap(Duration::from_millis(500));
         (report, applied.load(Ordering::SeqCst))
@@ -11483,6 +11518,37 @@ mod tests {
             .unapplied_final_event
             .expect("the report carries the writer's final event");
         assert_eq!(event.session_id, "session-blocked-counts");
+        assert_eq!(event.stats.video_toolbox_output_frames, 42);
+    }
+
+    /// #3116 review: a Screen or Camera file's writer runs under the parent
+    /// session ID and the Recording role. Its final event must not be
+    /// replayed onto the session's totals, which are Combined's: the Combined
+    /// bridge finishes first, so the replay would overwrite them before the
+    /// frame-accounting line at Stop reads them. Combined's own is replayed.
+    #[test]
+    fn an_iso_file_writer_never_replays_its_counts_onto_combined() {
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            let (report, applied) = stop_and_reap_iso_writer_with_diagnostics_task(
+                "session-iso-file-counts",
+                false,
+                Some(role),
+            );
+            assert!(report.reaped);
+            assert_eq!(applied, 0, "the gate held the task");
+            assert!(
+                report.unapplied_final_event.is_none(),
+                "ISO role {role} carried its final event for the session's totals"
+            );
+        }
+        let (report, _) = stop_and_reap_iso_writer_with_diagnostics_task(
+            "session-iso-combined-counts",
+            false,
+            Some(source_iso_batch::COMBINED),
+        );
+        let EncoderBridgeFinalWriterEvent(event) = report
+            .unapplied_final_event
+            .expect("Combined's final event is the session's");
         assert_eq!(event.stats.video_toolbox_output_frames, 42);
     }
 
