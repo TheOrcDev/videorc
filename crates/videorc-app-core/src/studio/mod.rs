@@ -262,7 +262,7 @@ const NOTICE_CHANNEL_CAPACITY: usize = 64;
 /// The events the Studio reads: the include list for its client socket
 /// (`backend.ready` always arrives, before any filter). The other areas add
 /// theirs as they land (S1.6b to S1.6e).
-pub const STUDIO_EVENTS: [&str; 55] = [
+pub const STUDIO_EVENTS: [&str; 56] = [
     crate::client::names::RECORDING_STATUS,
     crate::client::names::SCENE_CHANGED,
     crate::client::names::DEVICES_CHANGED,
@@ -283,6 +283,8 @@ pub const STUDIO_EVENTS: [&str; 55] = [
     remote_lists::SOUNDS_CHANGED_EVENT,
     remote_lists::SOUNDS_PLAYBACK_EVENT,
     scene_on_stream::SCREEN_PRIVACY_CHANGED_EVENT,
+    // The highlight card on stream, for the empty Preview (review of #3227).
+    remote_lists::HIGHLIGHT_STATUS_EVENT,
     // The toasts' news.
     crate::client::names::STREAM_TARGETS,
     crate::client::names::REPLAY_STATE,

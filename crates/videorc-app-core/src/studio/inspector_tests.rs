@@ -220,8 +220,7 @@ fn a_scene_source_turned_off_blocks_both_starts() {
 fn no_overlays() -> ProgramOverlays {
     ProgramOverlays {
         known: true,
-        takeover_on_air: false,
-        banner_shown: false,
+        ..ProgramOverlays::default()
     }
 }
 
@@ -332,6 +331,35 @@ fn the_empty_preview_never_covers_a_background_a_banner_or_a_takeover() {
     assert_eq!(preview_empty_reason(&off, takeover), None);
     // The lists not read yet (or a read failed): unknown counts as drawn.
     assert_eq!(preview_empty_reason(&off, ProgramOverlays::default()), None);
+}
+
+/// Review of #3227 (Neon): the compositor's idle run draws the avatar, the
+/// chat box and a highlighted message with Screen and Camera off, so the card
+/// stands only when nothing at all draws.
+#[test]
+fn the_empty_preview_never_covers_the_avatar_the_chat_box_or_a_highlight() {
+    let off = all_off("screen-camera");
+    assert_eq!(
+        preview_empty_reason(&off, no_overlays()).as_deref(),
+        Some(source_off_copy::BOTH),
+        "nothing at all draws"
+    );
+    for drawn in [
+        ProgramOverlays {
+            avatar_shown: true,
+            ..no_overlays()
+        },
+        ProgramOverlays {
+            chat_box_shown: true,
+            ..no_overlays()
+        },
+        ProgramOverlays {
+            highlight_shown: true,
+            ..no_overlays()
+        },
+    ] {
+        assert_eq!(preview_empty_reason(&off, drawn), None, "{drawn:?}");
+    }
 }
 
 #[test]

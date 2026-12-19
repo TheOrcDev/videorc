@@ -359,7 +359,9 @@ fn visual_in_use(snapshot: &StudioSnapshot) -> Value {
 /// nothing the streamer put there: the engine is connected, nothing runs or
 /// is on its way, every source the scene's layout shows is turned off, the
 /// scene has no background picture, and `overlays` know there is no takeover
-/// on air and no banner shown. Anything unknown counts as drawn, so the card
+/// on air, no banner shown, and none of the items the compositor's idle run
+/// draws (the avatar, the chat box, a highlighted message). Anything unknown
+/// counts as drawn, so the card
 /// never covers a picture, and while a session runs the Preview always shows
 /// the program.
 pub fn preview_empty_reason(

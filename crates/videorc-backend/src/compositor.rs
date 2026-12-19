@@ -24635,6 +24635,47 @@ mod tests {
         );
     }
 
+    /// Review of #3227: the app's empty Preview counts exactly the items the
+    /// idle run draws on the program (`OverlayItem::IDLE_PROGRAM`), each on
+    /// either switch. An item turned on alone draws on the idle program iff
+    /// the list names it, so a new idle item can't hide under the card.
+    #[test]
+    fn the_idle_program_draws_exactly_the_items_the_app_counts() {
+        use crate::overlay_layout::{OverlayItem, OverlayItemLayout, OverlayLayout};
+        fn item(layout: &mut OverlayLayout, which: OverlayItem) -> &mut OverlayItemLayout {
+            match which {
+                OverlayItem::Highlight => &mut layout.highlight,
+                OverlayItem::Captions => &mut layout.captions,
+                OverlayItem::Buddy => &mut layout.buddy,
+                OverlayItem::Chat => &mut layout.chat,
+            }
+        }
+        let mut dark = OverlayLayout::default();
+        for which in OverlayItem::ALL {
+            let switches = item(&mut dark, which);
+            switches.show_on_stream = false;
+            switches.show_in_recording = false;
+        }
+        let none = OverlayLegFlags::idle(&dark);
+        assert!(!(none.highlight_on_program || none.buddy_on_program || none.chat_on_program));
+        for which in OverlayItem::ALL {
+            for (on_stream, in_recording) in [(true, false), (false, true)] {
+                let mut layout = dark;
+                let switches = item(&mut layout, which);
+                switches.show_on_stream = on_stream;
+                switches.show_in_recording = in_recording;
+                let idle = OverlayLegFlags::idle(&layout);
+                let drawn =
+                    idle.highlight_on_program || idle.buddy_on_program || idle.chat_on_program;
+                assert_eq!(
+                    drawn,
+                    OverlayItem::IDLE_PROGRAM.contains(&which),
+                    "{which:?} on stream {on_stream}, in recording {in_recording}"
+                );
+            }
+        }
+    }
+
     /// Plan 205 (S1, D1/D2): the idle run draws the program, so a stream-only
     /// Buddy is on its primary; a buffer-only (Clips) lease keeps the
     /// session's recording plan, which drops it, and a layout saved while

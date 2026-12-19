@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use videorc_protocol::RecordingState;
 
+use super::remote::IdleProgramItems;
 use super::session::session_is_live;
 use super::{Connection, Studio, StudioBackend, StudioSnapshot};
 use crate::chat::LiveChat;
@@ -189,8 +190,33 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `overlays.layout`: the layout the backend pushed.
     pub(super) fn set_chat_overlay_layout(&self, layout: Value) {
+        let items = IdleProgramItems::of_layout(&layout);
         self.chat_overlay_lock().layout = Some(layout);
         self.chat_overlay_kick.notify_one();
+        if items.is_some() {
+            self.edit_remote(|remote| remote.idle_items = items);
+        }
+    }
+
+    /// Review of #3227: `overlays.layout.get`'s answer on this connection's
+    /// list read, for the empty Preview. A layout already held (pushed since,
+    /// or read by the box) is newer and stays.
+    pub(super) fn take_overlay_layout_read(&self, generation: u64, layout: Value) {
+        if self.remote_lock().generation() != generation {
+            return;
+        }
+        let held = self
+            .chat_overlay_lock()
+            .layout
+            .get_or_insert(layout)
+            .clone();
+        let items = IdleProgramItems::of_layout(&held);
+        self.take_list_read(generation, |remote| remote.idle_items = items);
+    }
+
+    /// The box went on stream or came off it.
+    fn note_chat_box_on_stream(&self, on_stream: bool) {
+        self.edit_remote(|remote| remote.chat_box_on_stream = on_stream);
     }
 
     /// The overlay layout as last read or pushed on this connection, else
@@ -243,9 +269,16 @@ impl<B: StudioBackend> Studio<B> {
             ask
         };
         if ask && let Ok(layout) = self.overlay_layout().await {
-            let mut state = self.chat_overlay_lock();
-            if state.layout.is_none() {
-                state.layout = Some(layout);
+            let items = {
+                let mut state = self.chat_overlay_lock();
+                state.layout.is_none().then(|| {
+                    let items = IdleProgramItems::of_layout(&layout);
+                    state.layout = Some(layout);
+                    items
+                })
+            };
+            if let Some(items @ Some(_)) = items {
+                self.edit_remote(|remote| remote.idle_items = items);
             }
         }
         let layout = self.chat_overlay_lock().layout.clone();
@@ -266,9 +299,12 @@ impl<B: StudioBackend> Studio<B> {
             }
             match self.backend.chat_request(methods::CLEAR, json!({})).await {
                 Ok(_) => {
-                    let mut state = self.chat_overlay_lock();
-                    state.installed = false;
-                    state.painted = None;
+                    {
+                        let mut state = self.chat_overlay_lock();
+                        state.installed = false;
+                        state.painted = None;
+                    }
+                    self.note_chat_box_on_stream(false);
                 }
                 Err(error) => self.config.logger.warn(format!(
                     "Chat on stream: the box did not clear ({}).",
@@ -318,9 +354,12 @@ impl<B: StudioBackend> Studio<B> {
         let params = set_params(&messages, &paint);
         match self.backend.chat_request(methods::SET, params).await {
             Ok(_) => {
-                let mut state = self.chat_overlay_lock();
-                state.installed = true;
-                state.painted = Some(signature);
+                {
+                    let mut state = self.chat_overlay_lock();
+                    state.installed = true;
+                    state.painted = Some(signature);
+                }
+                self.note_chat_box_on_stream(true);
             }
             Err(error) => self.config.logger.warn(format!(
                 "Chat on stream: the box did not reach the stream ({}).",
