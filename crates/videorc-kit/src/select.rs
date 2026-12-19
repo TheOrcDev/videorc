@@ -870,9 +870,21 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                 floating(
                     popup_glass(p.t),
                     p.progress,
-                    div().flex().flex_col().children(rows),
+                    // The rows scroll here, inside the glass: a scrolling
+                    // box moves all its children, so had the box itself
+                    // scrolled, the fill would scroll away with the rows and
+                    // a long list would draw see-through.
+                    div()
+                        .id("select-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
                 )
                 .id("select-content")
+                .debug_selector(|| "select-content".into())
                 .role(Role::ListBox)
                 // Only an open list has this context (gpui-base keys the
                 // trigger `Select` open or closed): the app's shell chords
@@ -888,7 +900,8 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
                     }
                 })
                 .max_h(px(320.0))
-                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .p(px(4.0))
                 .font_family(FONT)
                 .text_size(px(14.0))
@@ -910,12 +923,25 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use gpui::{Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div};
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        Window, div, px,
+    };
 
     use super::Select;
 
     /// How many `SelectOpen` states are alive (test builds only).
     static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Tests that make Selects run one at a time, so the leak count sees
+    /// only its own page's.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     pub(super) struct Live;
 
@@ -953,6 +979,7 @@ mod tests {
 
     #[gpui::test]
     fn a_closed_page_frees_its_selects(cx: &mut TestAppContext) {
+        let _serial = one_at_a_time();
         let (page, window) = cx.add_window_view(|_, _| Page { shown: true });
         window.run_until_parked();
         let before = LIVE.load(Ordering::SeqCst);
@@ -982,5 +1009,79 @@ mod tests {
         // A strong handle in the search field's callback kept each visit's
         // state (and its search field) alive: 3 more per visit.
         assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    }
+
+    /// One Select with more options than its 320 px list shows (X's live
+    /// categories in Go Live), its first row marked.
+    struct LongList;
+
+    impl Render for LongList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut select = Select::new("long-select");
+            for i in 0..40_usize {
+                let label = format!("Category {i}");
+                let mut option = super::SelectOption::new(format!("c{i}"), label.clone());
+                if i == 0 {
+                    option =
+                        option.child(div().debug_selector(|| "first-option".into()).child(label));
+                }
+                select = select.option_item(option);
+            }
+            div()
+                .size_full()
+                .p(px(8.0))
+                .child(div().w(px(240.0)).child(select))
+        }
+    }
+
+    /// The user report on 0.39.5: a scrolled category list drew its rows
+    /// over Destinations with nothing behind them. The list box itself
+    /// scrolled, and a scrolling box moves every child, so its glass fill
+    /// scrolled up with the rows.
+    #[gpui::test]
+    fn a_scrolled_list_keeps_its_fill_behind_every_row(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, size};
+
+        let _serial = one_at_a_time();
+        cx.update(gpui_base::init);
+        let (_, window) = cx.add_window_view(|_, _| LongList);
+        window.simulate_resize(size(px(600.0), px(800.0)));
+        window.run_until_parked();
+        // Open it (the trigger is 28 px tall at 8, 8).
+        window.simulate_click(point(px(40.0), px(22.0)), Modifiers::none());
+        window.run_until_parked();
+        let list = window
+            .debug_bounds("select-content")
+            .expect("the open list");
+        let first_before = window.debug_bounds("first-option").expect("the first row");
+
+        window.simulate_event(ScrollEvent {
+            position: list.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+            ..Default::default()
+        });
+        window.run_until_parked();
+
+        let list = window
+            .debug_bounds("select-content")
+            .expect("the open list");
+        let glass = window
+            .debug_bounds("floating-glass")
+            .expect("the list's glass");
+        let first_after = window.debug_bounds("first-option").expect("the first row");
+        assert!(
+            first_after.top() < first_before.top() - px(100.0),
+            "the rows scrolled: {first_before:?} -> {first_after:?}"
+        );
+        // The glass grows from 98 % as it enters: allow its 1 % inset.
+        let slack = px(8.0);
+        assert!(
+            glass.top() <= list.top() + slack && glass.bottom() >= list.bottom() - slack,
+            "the glass stays behind the whole list: glass {glass:?}, list {list:?}"
+        );
+
+        // Leave no Select alive for the leak count.
+        window.update(|window, _| window.remove_window());
+        cx.run_until_parked();
     }
 }
