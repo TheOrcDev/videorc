@@ -1,5 +1,12 @@
 # Implementation Plans
 
+- 2026-12-20: [Plan 267](267-guest-co-streaming-and-producer.md), the
+  owner's pick (Q374): talk-show guests stream the show to their own
+  channels, and an off-camera Producer runs the stage. Desktop first: stage
+  intents and a Producer role on the Phone remote (PR A), guest legs kept
+  apart from the host's and the host's guest-channels switch (PR B). The
+  guest page, guest legs and producer seats from anywhere are cloud work
+  (W1 to W6), planned only.
 - 2026-12-15: [Plan 264](264-camera-only-background-from-assets.md), the
   owner's ask: a background picture from Images behind the camera only, the
   screen recording left clean. Plan 258's camera picture already does it on
