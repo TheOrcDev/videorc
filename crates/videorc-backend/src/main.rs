@@ -114,6 +114,8 @@ mod frame_store;
 mod html_overlay;
 mod join_chime;
 mod output_session;
+// Issue #3214: why FFmpeg stopped reading the session audio FIFO.
+mod output_stall_cause;
 mod preview_debug_sample;
 mod provider_output;
 mod room_audio_bridge;

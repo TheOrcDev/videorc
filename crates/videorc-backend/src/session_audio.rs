@@ -1497,6 +1497,13 @@ pub struct OutputStallReport {
     pub max_lag_ms: u64,
     /// Captured audio (microphone and system) replaced with silence.
     pub lost_ms: u64,
+    /// When the output caught up again (issue #3214: what covered the stall
+    /// is read from the window that ends here).
+    pub ended_at: Instant,
+    /// The longest single PCM write that waited on the reader during the
+    /// episode. Far shorter than the episode means the bus thread itself ran
+    /// late, not FFmpeg.
+    pub max_write_block_ms: u64,
 }
 
 /// Issue 1064: what the microphone silence watchdog reports.
@@ -3274,6 +3281,7 @@ struct StallEpisode {
     started: Instant,
     max_lag: u64,
     lost_before: u64,
+    max_write_block: Duration,
 }
 impl OutputStall {
     /// `lag` is how far the cursor trails the wall clock; `lost` is the
@@ -3292,6 +3300,7 @@ impl OutputStall {
                     started: now.checked_sub(behind).unwrap_or(now),
                     max_lag: lag,
                     lost_before: lost,
+                    max_write_block: Duration::ZERO,
                 });
             }
             None => {}
@@ -3311,7 +3320,16 @@ impl OutputStall {
             duration_ms: now.saturating_duration_since(episode.started).as_millis() as u64,
             max_lag_ms: episode.max_lag * 1_000 / 48_000,
             lost_ms: lost.saturating_sub(episode.lost_before) * 1_000 / 48_000,
+            ended_at: now,
+            max_write_block_ms: episode.max_write_block.as_millis() as u64,
         })
+    }
+
+    /// Issue #3214: a PCM write has waited `block` on the reader so far.
+    fn note_write_block(&mut self, block: Duration) {
+        if let Some(episode) = self.episode.as_mut() {
+            episode.max_write_block = episode.max_write_block.max(block);
+        }
     }
 }
 
@@ -6883,6 +6901,7 @@ fn run_bus_owned(
             ) {
                 publish_output_stall(shared, report);
             }
+            stall.note_write_block(now.saturating_duration_since(write_started));
             let placement = Placement {
                 epoch,
                 playout_delay,
@@ -7012,6 +7031,7 @@ fn run_bus_owned(
             .as_ref()
             .map(|(system_samples, _)| ChunkLevels::of(system_samples));
         diagnostics.max_write_stall = diagnostics.max_write_stall.max(write_started.elapsed());
+        stall.note_write_block(write_started.elapsed());
         if let Some(slot) = system.as_mut() {
             let cursor = timeline.cursor();
             for health in deferred_health {
@@ -13185,6 +13205,10 @@ mod mix_tests {
         assert_eq!(stall.observe(t0 + ms(100), 12_000, 10), None);
         assert!(stall.output_behind(t0 + ms(200)));
         assert_eq!(stall.observe(t0 + ms(2_000), 96_000, 20_000), None);
+        // Issue #3214: the longest write that waited on the reader.
+        stall.note_write_block(ms(1_200));
+        stall.note_write_block(ms(2_900));
+        stall.note_write_block(ms(40));
         assert!(
             !stall.output_behind(t0 + Duration::from_secs(16)),
             "stuck, not stalled"
@@ -13198,12 +13222,19 @@ mod mix_tests {
                 duration_ms: 3_250,
                 max_lag_ms: 2_000,
                 lost_ms: 1_000,
+                ended_at: t0 + ms(3_100),
+                max_write_block_ms: 2_900,
             }
         );
+        // Outside an episode a write wait is ordinary pacing, not a stall.
+        stall.note_write_block(ms(5_000));
         assert!(!stall.output_behind(t0 + ms(3_200)));
         // A busy machine wakes the bus tens of ms late: that is caught up.
         assert_eq!(stall.observe(t0 + ms(4_000), 12_000, 0), None);
-        assert!(stall.observe(t0 + ms(5_000), 3_000, 0).is_some());
+        let next = stall
+            .observe(t0 + ms(5_000), 3_000, 0)
+            .expect("the next episode ends");
+        assert_eq!(next.max_write_block_ms, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

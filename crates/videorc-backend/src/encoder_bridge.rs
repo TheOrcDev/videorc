@@ -8371,6 +8371,12 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
     let mut recovery_wait_started_at = None;
     // #1042: where the frames between the compositor and the encoder go.
     let mut slot_loss = WindowsD3d11WriterSlotLoss::default();
+    let stall_evidence = crate::output_stall_cause::for_session(&session_id);
+    let stall_track = WindowsD3d11StallTrack {
+        evidence: &stall_evidence,
+        track: windows_d3d11_stall_track_name(current_input.role),
+        encoder_started_at,
+    };
     let mut deadline_lag_times_ms = Vec::with_capacity(128);
     let mut writer_active_times_ms = Vec::with_capacity(128);
     // The frame store is single-slot latest-wins: a publish that lands while
@@ -8469,6 +8475,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                     &mut output_frames,
                     &mut output_bytes,
                     &mut fifo_write_times_ms,
+                    stall_track,
                 ) {
                     terminal_error = Some(format!(
                         "{:?} D3D11 Media Foundation output stopped: {error}",
@@ -8577,6 +8584,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                         last_submitted_sequence = Some(sequence);
                         input_frames = input_frames.saturating_add(1);
                         queue_depth = progress.status.pending_frame_count as u64;
+                        stall_track.submitted(progress.status.pending_frame_count);
                         if let Err(error) = write_windows_d3d11_encoder_progress(
                             progress,
                             &mut fifo,
@@ -8585,6 +8593,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                             &mut output_frames,
                             &mut output_bytes,
                             &mut fifo_write_times_ms,
+                            stall_track,
                         ) {
                             terminal_error = Some(format!(
                                 "{:?} D3D11 Media Foundation output stopped: {error}",
@@ -8604,6 +8613,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                                 &mut output_frames,
                                 &mut output_bytes,
                                 &mut fifo_write_times_ms,
+                                stall_track,
                             )
                         {
                             terminal_error = Some(format!(
@@ -8639,6 +8649,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                                 &mut output_frames,
                                 &mut output_bytes,
                                 &mut fifo_write_times_ms,
+                                stall_track,
                             ) {
                                 terminal_error = Some(format!(
                                     "{:?} D3D11 Media Foundation output stopped: {error}",
@@ -8784,6 +8795,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
                     &mut output_frames,
                     &mut output_bytes,
                     &mut fifo_write_times_ms,
+                    stall_track,
                 ) {
                     terminal_error = Some(format!(
                         "Draining {:?} D3D11 Media Foundation output failed: {error}",
@@ -8938,7 +8950,13 @@ fn write_windows_d3d11_encoder_progress<W: StdWrite>(
     output_frames: &mut u64,
     output_bytes: &mut u64,
     fifo_write_times_ms: &mut Vec<f64>,
+    stall_track: WindowsD3d11StallTrack<'_>,
 ) -> io::Result<()> {
+    let newest_pts_100ns = progress
+        .encoded_frames
+        .iter()
+        .map(|frame| frame.pts_100ns)
+        .max();
     let mut zero_copy_frames = 0;
     write_media_foundation_frames(
         progress.encoded_frames,
@@ -8949,7 +8967,56 @@ fn write_windows_d3d11_encoder_progress<W: StdWrite>(
         output_frames,
         output_bytes,
         fifo_write_times_ms,
-    )
+    )?;
+    if let Some(pts_100ns) = newest_pts_100ns {
+        stall_track.written(pts_100ns);
+    }
+    Ok(())
+}
+
+/// Issue #3214: where one D3D11 writer records, for explaining a stalled
+/// session audio FIFO, when frames reached its encoder and when encoded video
+/// reached FFmpeg.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct WindowsD3d11StallTrack<'a> {
+    evidence: &'a crate::output_stall_cause::StallEvidence,
+    track: &'static str,
+    /// The writer's PTS schedule starts here.
+    encoder_started_at: Instant,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsD3d11StallTrack<'_> {
+    fn submitted(self, pending_frames: usize) {
+        self.evidence.video_submitted(
+            self.track,
+            u32::try_from(pending_frames).unwrap_or(u32::MAX),
+        );
+    }
+
+    /// Encoded video up to the frame scheduled at `pts_100ns` went out.
+    fn written(self, pts_100ns: i64) {
+        let behind_schedule = u64::try_from(pts_100ns).ok().map(|pts| {
+            self.encoder_started_at
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(pts.saturating_mul(100)))
+        });
+        self.evidence.video_written(self.track, behind_schedule);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_d3d11_stall_track_name(
+    role: crate::windows_d3d11_device::WindowsD3d11MediaRole,
+) -> &'static str {
+    use crate::windows_d3d11_device::WindowsD3d11MediaRole;
+    match role {
+        WindowsD3d11MediaRole::Record => "record",
+        WindowsD3d11MediaRole::Stream => "stream",
+        WindowsD3d11MediaRole::Compositor => "compositor",
+        WindowsD3d11MediaRole::Preview => "preview",
+    }
 }
 
 #[cfg(target_os = "windows")]
