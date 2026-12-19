@@ -867,15 +867,20 @@ impl WorkerStderrTail {
         if line.is_empty() || !metadata_records(line).is_empty() {
             return;
         }
-        let mut redacted = line.to_string();
-        for needle in &self.redact {
-            redacted = redacted.replace(needle, "<device>");
-        }
-        let redacted = bounded_prefix(&redacted, STDERR_TAIL_LINE_BYTES);
+        let redacted = bounded_prefix(&self.redact(line), STDERR_TAIL_LINE_BYTES);
         self.lines.push_back(redacted);
         while self.lines.len() > STDERR_TAIL_LINES {
             self.lines.pop_front();
         }
+    }
+
+    /// `text` with the device name and its moniker replaced by `<device>`.
+    fn redact(&self, text: &str) -> String {
+        let mut redacted = text.to_string();
+        for needle in &self.redact {
+            redacted = redacted.replace(needle, "<device>");
+        }
+        redacted
     }
 
     /// `line | line | line`, at most `STDERR_TAIL_BYTES`, or `None` when the
@@ -908,6 +913,12 @@ pub(crate) struct CapturedInput {
     pub stats: Arc<AudioCaptureStats>,
     pub owner: Box<dyn Send>,
     pub failure: Failure,
+    /// Why the worker stopped, filled only by a cause that ends it (#3214
+    /// review): a named clock refusal, a bounded queue overflow, a pipe
+    /// failure, the assembler's own refusal. An FFmpeg stderr line that only
+    /// mentions an error, while PCM keeps flowing, may lead `failure` but
+    /// never fills this.
+    pub stop_cause: Failure,
     pub stderr_tail: StderrTail,
 }
 
@@ -1672,6 +1683,37 @@ fn fail(failure: &Failure, message: impl Into<String>) {
     }
 }
 
+/// A cause that ends the worker: the first one is its stop cause, and leads
+/// `failure` when nothing came before it.
+fn fail_terminal(failure: &Failure, stop_cause: &Failure, message: impl Into<String>) {
+    let message = message.into();
+    fail(failure, message.clone());
+    let mut slot = stop_cause.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        *slot = Some(message);
+    }
+}
+
+/// Records what a worker stderr line says about a stop, with the device name
+/// and its moniker redacted as in the tail (#3214 review: the reason reaches
+/// the session log). Only a named clock refusal, which the worker prints as
+/// it stops, is a stop cause; any other line that mentions an error may be
+/// followed by more PCM, so it only fills `failure`.
+fn record_stderr_failure(text: &str, tail: &StderrTail, failure: &Failure, stop_cause: &Failure) {
+    let Some(reason) = stderr_line_failure(text) else {
+        return;
+    };
+    let reason = tail
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .redact(&reason);
+    if text.contains("VIDEORC_DSHOW_CLOCK_INVALID") || text.contains("VIDEORC_AVF_CLOCK_INVALID") {
+        fail_terminal(failure, stop_cause, reason);
+    } else {
+        fail(failure, reason);
+    }
+}
+
 pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     let protocol = if crate::audio::parse_windows_dshow_microphone_id(device_id).is_some() {
         CaptureProtocol::DirectShow
@@ -1694,6 +1736,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     let child = spawn_owned_std(&mut capture_command(&worker, &device, protocol))?;
     let stop = Arc::new(AtomicBool::new(false));
     let failure: Failure = Arc::new(Mutex::new(None));
+    let stop_cause: Failure = Arc::new(Mutex::new(None));
     let stderr_tail: StderrTail = Arc::new(Mutex::new(WorkerStderrTail::new(vec![
         device_name.clone(),
         device.clone(),
@@ -1723,6 +1766,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     let (pcm_tx, receiver) = mpsc::sync_channel::<AudioFrame>(16);
     let read_stop = stop.clone();
     let read_failure = failure.clone();
+    let read_stop_cause = stop_cause.clone();
     owner.threads.push(
         thread::Builder::new()
             .name("capture-pcm-read".into())
@@ -1735,14 +1779,22 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                         Ok(count) => match raw_tx.try_send(&bytes[..count]) {
                             Ok(()) => {}
                             Err(RawPcmSendError::Full) => {
-                                fail(&read_failure, "Capture PCM exceeded its bounded queue");
+                                fail_terminal(
+                                    &read_failure,
+                                    &read_stop_cause,
+                                    "Capture PCM exceeded its bounded queue",
+                                );
                                 break;
                             }
                             // The assembler is gone. Do not record that as an overflow.
                             Err(RawPcmSendError::Disconnected) => break,
                         },
                         Err(error) => {
-                            fail(&read_failure, format!("Capture PCM read failed: {error}"));
+                            fail_terminal(
+                                &read_failure,
+                                &read_stop_cause,
+                                format!("Capture PCM read failed: {error}"),
+                            );
                             break;
                         }
                     }
@@ -1751,6 +1803,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     );
     let read_stop = stop.clone();
     let read_failure = failure.clone();
+    let read_stop_cause = stop_cause.clone();
     let read_tail = stderr_tail.clone();
     owner.threads.push(
         thread::Builder::new()
@@ -1777,8 +1830,9 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                                 match metadata_tx.try_send(record) {
                                     Ok(()) => {}
                                     Err(mpsc::TrySendError::Full(_)) => {
-                                        fail(
+                                        fail_terminal(
                                             &read_failure,
+                                            &read_stop_cause,
                                             "Capture timestamp metadata exceeded its bounded queue",
                                         );
                                         return;
@@ -1787,14 +1841,18 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                                     Err(mpsc::TrySendError::Disconnected(_)) => return,
                                 }
                             }
-                            if let Some(reason) = stderr_line_failure(&text) {
-                                fail(&read_failure, reason);
-                            }
+                            record_stderr_failure(
+                                &text,
+                                &read_tail,
+                                &read_failure,
+                                &read_stop_cause,
+                            );
                         } else {
                             line.push(*byte);
                             if line.len() > MAX_METADATA_BYTES {
-                                fail(
+                                fail_terminal(
                                     &read_failure,
+                                    &read_stop_cause,
                                     "Capture worker emitted oversized timestamp metadata",
                                 );
                                 return;
@@ -1806,6 +1864,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
     );
     let assemble_stop = stop.clone();
     let assemble_failure = failure.clone();
+    let assemble_stop_cause = stop_cause.clone();
     let assemble_stats = stats.clone();
     owner.threads.push(
         thread::Builder::new()
@@ -1827,7 +1886,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
                 if let Err(error) = result
                     && !assemble_stop.load(Ordering::Acquire)
                 {
-                    fail(&assemble_failure, error.to_string());
+                    fail_terminal(&assemble_failure, &assemble_stop_cause, error.to_string());
                 }
                 assemble_stop.store(true, Ordering::Release);
                 drop(keep_open);
@@ -1839,6 +1898,7 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         stats,
         owner: Box::new(owner),
         failure,
+        stop_cause,
         stderr_tail,
     })
 }
@@ -2323,6 +2383,129 @@ mod tests {
             None
         );
         assert_eq!(stderr_line_failure("size=  12kB time=00:00:01"), None);
+    }
+
+    const TEST_DEVICE_NAME: &str = "Digital Microphone (2- Cirrus Logic High Definition Audio)";
+    const TEST_DEVICE_MONIKER: &str =
+        "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{ABC}";
+
+    fn worker_slots() -> (StderrTail, Failure, Failure) {
+        (
+            Arc::new(Mutex::new(WorkerStderrTail::new(vec![
+                TEST_DEVICE_NAME.into(),
+                TEST_DEVICE_MONIKER.into(),
+            ]))),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    #[test]
+    fn a_stderr_diagnostic_then_valid_pcm_then_an_assembler_refusal_stops_on_the_refusal() {
+        // #3214 review: FFmpeg prints a line that mentions an error and PCM
+        // keeps flowing; the assembler refuses a later packet. The loss log
+        // says "The capture stopped because" the refusal, never the earlier
+        // line, and no reason the worker records names the device.
+        let (tail, failure, stop_cause) = worker_slots();
+        record_stderr_failure(
+            &format!(
+                "[dshow @ 0x1] Error setting buffer size on \"{TEST_DEVICE_NAME}\" ({TEST_DEVICE_MONIKER}); using the default"
+            ),
+            &tail,
+            &failure,
+            &stop_cause,
+        );
+        let diagnostic = failure.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            diagnostic,
+            "[dshow @ 0x1] Error setting buffer size on \"<device>\" (<device>); using the default"
+        );
+        assert_eq!(*stop_cause.lock().unwrap(), None, "a diagnostic is no stop");
+
+        // One valid DirectShow packet, then one with a non-finite sample.
+        let pair = ClockPair::sample().unwrap();
+        let (meta_tx, meta_rx) = mpsc::channel();
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        for (n, delivered_ago_ms) in [(0_i64, 40_i128), (1, 20)] {
+            let wall_100ns = (pair.wall_ns - delivered_ago_ms * 1_000_000) / 100;
+            meta_tx
+                .send(format!(
+                    "VIDEORC_DSHOW_CLOCK version=1 sample_100ns={} graph_100ns={} wall_before_100ns={wall_100ns} wall_after_100ns={wall_100ns} bytes=3840 frames=960 rate=48000 channels=2 bits=16 format=1",
+                    n * 200_000,
+                    (n + 1) * 200_000,
+                ))
+                .unwrap();
+            meta_tx.send(pcm(n as u64, n * 960, 960)).unwrap();
+            let mut bytes: Vec<u8> = (0..1920).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+            if n == 1 {
+                bytes[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+            }
+            raw_tx.try_send(&bytes).unwrap();
+        }
+        let (out_tx, out_rx) = mpsc::sync_channel(4);
+        let result = assemble_pcm_with(
+            &FrozenTime {
+                now: pair.monotonic,
+                wall_ns: pair.wall_ns,
+            },
+            CaptureProtocol::DirectShow,
+            pair,
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &AudioCaptureStats::default(),
+        );
+        assert_eq!(
+            out_rx.try_iter().count(),
+            1,
+            "the valid packet was delivered"
+        );
+        let refusal = result.unwrap_err().to_string();
+        assert!(refusal.contains("non-finite"), "{refusal}");
+        drop((meta_tx, raw_tx));
+
+        // What `open`'s assembler thread records as it ends.
+        fail_terminal(&failure, &stop_cause, refusal.clone());
+        assert_eq!(*stop_cause.lock().unwrap(), Some(refusal));
+        assert_eq!(
+            *failure.lock().unwrap(),
+            Some(diagnostic),
+            "the readiness reason still leads with what came first"
+        );
+    }
+
+    #[test]
+    fn a_named_clock_refusal_is_the_redacted_stop_cause_and_the_first_one_wins() {
+        let (tail, failure, stop_cause) = worker_slots();
+        record_stderr_failure(
+            &format!(
+                "[dshow @ 0x1] VIDEORC_DSHOW_CLOCK_INVALID reason=wall-bracket device={TEST_DEVICE_MONIKER}"
+            ),
+            &tail,
+            &failure,
+            &stop_cause,
+        );
+        let expected = Some(
+            "DirectShow could not map the selected device capture clock (reason=wall-bracket device=<device>)"
+                .to_string(),
+        );
+        assert_eq!(*stop_cause.lock().unwrap(), expected);
+        assert_eq!(*failure.lock().unwrap(), expected);
+        // FFmpeg's generic demux line and the assembler's EOF follow it.
+        record_stderr_failure(
+            "[in#0/dshow @ 0x1] Error during demuxing: Invalid data found when processing input",
+            &tail,
+            &failure,
+            &stop_cause,
+        );
+        fail_terminal(
+            &failure,
+            &stop_cause,
+            "The capture worker stopped producing timestamped PCM",
+        );
+        assert_eq!(*stop_cause.lock().unwrap(), expected);
+        assert_eq!(*failure.lock().unwrap(), expected);
     }
 
     #[test]
