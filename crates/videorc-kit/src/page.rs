@@ -512,7 +512,6 @@ mod tests {
 
     #[gpui::test]
     fn dual_scroll_columns_move_independently_in_wide_mode(cx: &mut TestAppContext) {
-        cx.update(crate::init);
         let page_scroll = ScrollHandle::new();
         let lead_scroll = ScrollHandle::new();
         let trail_scroll = ScrollHandle::new();
@@ -581,7 +580,6 @@ mod tests {
 
     #[gpui::test]
     fn narrow_mode_falls_back_to_single_page_scroll(cx: &mut TestAppContext) {
-        cx.update(crate::init);
         let page_scroll = ScrollHandle::new();
         let lead_scroll = ScrollHandle::new();
         let trail_scroll = ScrollHandle::new();
@@ -654,7 +652,6 @@ mod tests {
 
     #[gpui::test]
     fn single_scroll_column_keeps_other_column_pinned(cx: &mut TestAppContext) {
-        cx.update(crate::init);
         let handle = cx.open_window(size(px(1200.0), px(600.0)), |_, _| SingleScrollHost);
         let mut window = gpui::VisualTestContext::from_window(handle.into(), cx);
         window.run_until_parked();
