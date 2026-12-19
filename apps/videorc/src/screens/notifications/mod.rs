@@ -538,8 +538,8 @@ impl Hub {
         {
             return Some(action);
         }
-        // "Recording saved"'s Play and Open in Library, a cleaned copy's
-        // Play and reveal (`session_press`), and "MP4 ready"'s reveal.
+        // A take's Play and Show in Finder (Open in Library when it has
+        // no id), a cleaned copy's Play and reveal (`session_press`).
         if let Some(action) = sources::session::session_action(key, id)
             .or_else(|| sources::work::reveal_action(key, id))
         {
