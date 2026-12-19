@@ -392,6 +392,7 @@ pub fn render_overview(
 
 pub fn consent_dialog(
     handle: &DialogHandle,
+    turns_live_on: bool,
     window: &Window,
     cx: &mut Context<SidekickScreen>,
 ) -> Dialog {
@@ -414,8 +415,11 @@ pub fn consent_dialog(
             .text_color(hsla(t.muted_foreground))
             .child(static_text(CLOUD_AI_KEEPS)),
     );
-    Dialog::new("sidekick-consent", handle, words::CONSENT_TITLE)
-        .description(words::CONSENT_DESCRIPTION)
+    // U11 review: "Allow cloud AI…" asks the same question without turning
+    // Sidekick Live on, so it never says "turn on".
+    let (title, description, accept) = words::consent_words(turns_live_on);
+    Dialog::new("sidekick-consent", handle, title)
+        .description(description)
         .close_button(false)
         .on_open_change(move |open, _, window, cx| {
             if !open {
@@ -437,7 +441,7 @@ pub fn consent_dialog(
         .footer(
             Button::new("consent-allow")
                 .variant(ButtonVariant::Default)
-                .label(words::CONSENT_ACCEPT)
+                .label(accept)
                 .on_click(move |_, window, cx| {
                     entity.update(cx, |screen, cx| screen.answer_consent(true, window, cx));
                 }),

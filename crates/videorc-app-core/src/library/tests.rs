@@ -1760,3 +1760,44 @@ fn an_automatic_title_is_recognised_and_a_chosen_one_is_kept() {
     assert!(!is_automatic_title("My take 2026-12-12 18:49"));
     assert!(!is_automatic_title(""));
 }
+
+/// U18 review: an automatic name shows its moment once, the rename field
+/// starts from the stored name (saving unchanged keeps the automatic one),
+/// Open in Stream Manager still gets the start, and search matches what the
+/// row says as well as the stored name.
+#[test]
+fn an_automatic_name_shows_once_and_renames_and_searches_by_what_is_stored_and_shown() {
+    let sessions = vec![
+        session(
+            json!({"id": "auto", "title": "Session 2026-07-01 12:00", "mp4Path": "/r/a.mp4", "durationMs": 60_000}),
+        ),
+        session(
+            json!({"id": "named", "title": "Weekly Dev Update", "mp4Path": "/r/b.mp4", "durationMs": 60_000}),
+        ),
+    ];
+    let page = hold_page(&sessions, &[], &[], status(RecordingState::Idle, None));
+    let row = |id: &str| page.rows.iter().find(|row| row.id == id).unwrap();
+    let day = crate::format::day_label("2026-07-01T10:00:00Z");
+
+    let auto = row("auto");
+    assert_eq!(auto.title, day);
+    assert_eq!(auto.stored_title, "Session 2026-07-01 12:00");
+    assert_eq!(auto.started, day);
+    assert!(!auto.meta.contains(&day), "the day once: {:?}", auto.meta);
+
+    let named = row("named");
+    assert_eq!(named.title, "Weekly Dev Update");
+    assert_eq!(named.stored_title, "Weekly Dev Update");
+    assert!(named.meta.starts_with(&day));
+    assert_eq!(named.started, day);
+
+    // Search: the stored name, and the day the row shows.
+    let found = |query: &str| ids(&filter_sessions(&sessions, LibraryFilter::All, query));
+    assert_eq!(found("session 2026"), ["auto"]);
+    let shown_word = day.split_whitespace().next().unwrap().to_string();
+    assert!(
+        found(&shown_word).contains(&"auto".to_string()),
+        "{shown_word}"
+    );
+    assert_eq!(found("weekly"), ["named"]);
+}

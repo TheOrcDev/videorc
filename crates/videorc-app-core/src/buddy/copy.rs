@@ -170,6 +170,25 @@ pub const CONSENT_TITLE: &str = "Turn on Sidekick Live?";
 pub const CONSENT_DESCRIPTION: &str = "Sidekick uses Videorc's cloud AI while you're live.";
 pub const CONSENT_DECLINE: &str = "Not now";
 pub const CONSENT_ACCEPT: &str = "Allow and turn on";
+/// U11 review: the same question from "Allow cloud AI…", which allows and
+/// turns nothing on, so it says only that.
+pub const CONSENT_ONLY_TITLE: &str = "Allow cloud AI?";
+pub const CONSENT_ONLY_DESCRIPTION: &str = "Sidekick can read chat and hear you through Videorc's cloud AI. Sidekick Live stays off until you turn it on.";
+pub const CONSENT_ONLY_ACCEPT: &str = ALLOW_CLOUD_AI;
+
+/// The consent's title, description and Allow button: "Allow and turn on"
+/// only when the answer turns Sidekick Live on.
+pub fn consent_words(turns_live_on: bool) -> (&'static str, &'static str, &'static str) {
+    if turns_live_on {
+        (CONSENT_TITLE, CONSENT_DESCRIPTION, CONSENT_ACCEPT)
+    } else {
+        (
+            CONSENT_ONLY_TITLE,
+            CONSENT_ONLY_DESCRIPTION,
+            CONSENT_ONLY_ACCEPT,
+        )
+    }
+}
 /// A failed turn-on after the consent offers it again (`buddy-tab.tsx`).
 pub const RETRY: &str = "Retry";
 
@@ -735,6 +754,17 @@ mod tests {
             "Its files are deleted from this computer and from your Videorc library, so no other computer gets them. Making it again uses one of your creations. Grum goes back to Still."
         );
         assert_eq!(counter(12, 600), "12/600");
+        assert_eq!(
+            consent_words(true),
+            (
+                "Turn on Sidekick Live?",
+                "Sidekick uses Videorc's cloud AI while you're live.",
+                "Allow and turn on"
+            )
+        );
+        let (title, description, accept) = consent_words(false);
+        assert_eq!((title, accept), ("Allow cloud AI?", "Allow cloud AI"));
+        assert!(!description.contains("turns on") && description.contains("stays off"));
         assert_eq!(power_button_text("Chat"), "Open Chat settings");
         assert_eq!(power_button_text("Voice"), "Open Voice settings");
         assert!(

@@ -1756,7 +1756,7 @@ impl Render for SidekickScreen {
                 entity.update(cx, |screen, cx| screen.select_tab(index, cx));
             });
 
-        let consent = overview::consent_dialog(&self.consent, window, cx);
+        let consent = overview::consent_dialog(&self.consent, self.pending_on, window, cx);
 
         div()
             .id("sidekick-screen")

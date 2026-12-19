@@ -36,7 +36,7 @@ use videorc_kit::power_slider::PowerSlider;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::slider::{SliderEvent, SliderState};
-use videorc_kit::theme::{hsla, with_alpha};
+use videorc_kit::theme::{Appearance, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius};
 
 use super::images::ImagesPanel;
@@ -739,7 +739,11 @@ pub(super) fn background_slot_tile(
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(hsla(t.foreground))
+                .text_color(hsla(if pictured {
+                    t.video_ground_foreground
+                } else {
+                    t.foreground
+                }))
                 .child(name.clone()),
         );
 
@@ -749,14 +753,29 @@ pub(super) fn background_slot_tile(
     ) {
         let (badge_label, badge_variant) = status_badge(status);
         strip = strip.child(
-            div()
-                .flex_none()
-                .child(Badge::new(badge_label).variant(badge_variant)),
+            div().flex_none().child(
+                Badge::new(badge_label)
+                    .variant(badge_variant)
+                    .when(pictured, |badge| badge.appearance(picture_chrome())),
+            ),
         );
     }
 
     if let Some(asset) = asset {
-        let mut actions = div().flex_none().flex().items_center().gap(px(2.));
+        // The actions keep the app's theme (their menus and popover do), so
+        // over the dark band they sit on a chip of the theme's ground: shown
+        // with them, always while the slot is in use, else on hover.
+        let chip = hsla(t.background);
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(radius::CHIP))
+            .when(pictured && active, |actions| actions.bg(chip))
+            .when(pictured && !active, |actions| {
+                actions.group_hover(KEBAB_HOST, move |style| style.bg(chip))
+            });
         if active && let Some(sliders) = sliders {
             actions = actions.child(background_style_popover(
                 SharedString::from(format!("bg-style-{slot_id}")),
@@ -1068,7 +1087,11 @@ pub(super) fn replace_background_dialog(
                         .text_size(px(12.))
                         .line_height(px(16.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(hsla(t.foreground))
+                        .text_color(hsla(if pictured {
+                            t.video_ground_foreground
+                        } else {
+                            t.foreground
+                        }))
                         .child(name),
                 ),
         );
@@ -1148,21 +1171,30 @@ pub(super) fn replace_background_dialog(
 /// How far the name strip's scrim feathers up into the picture.
 const NAME_FEATHER_PX: f32 = 16.;
 
-/// The name strip over a picture (UI audit U15): a near-opaque band of the
-/// theme's ground under the words, so 12 px text keeps AA over the
-/// brightest art, and a feather above it into the picture. The old fade ran
-/// from 95% to nothing across the words, so white text sat on half-clear
-/// ground over bright art.
+/// The name strip over a picture (UI audit U15): picture chrome, not theme
+/// chrome, so it is the same fixed dark band in both themes (the video
+/// ground at 85%, about 13:1 for its 12 px words over the brightest art),
+/// with a feather above it into the picture. The old fade ran from 95% to
+/// nothing across the words, so white text sat on half-clear ground over
+/// bright art.
 fn name_scrim(t: &Theme) -> (gpui::Hsla, gpui::Background) {
-    let band = with_alpha(t.background, 0.9);
+    let band = with_alpha(t.video_ground, NAME_BAND_ALPHA);
     (
         hsla(band),
         linear_gradient(
             0.,
             linear_color_stop(hsla(band), 0.),
-            linear_color_stop(hsla(with_alpha(t.background, 0.)), 1.),
+            linear_color_stop(hsla(with_alpha(t.video_ground, 0.)), 1.),
         ),
     )
+}
+
+/// How much of the video ground the name band paints.
+const NAME_BAND_ALPHA: f32 = 0.85;
+
+/// The dark column the band's badge draws in, whatever the app's theme.
+fn picture_chrome() -> Appearance {
+    Appearance::of(gpui::WindowAppearance::Dark, false)
 }
 
 /// The feather above the band: decoration, never a hit target.
@@ -1178,6 +1210,27 @@ fn name_feather(feather: gpui::Background, height: f32) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
+
+    /// U15 review: the name band is picture chrome, the same in every theme,
+    /// and its words keep AA over the brightest art (pure white).
+    #[test]
+    fn the_name_band_keeps_aa_over_white_art_in_every_theme() {
+        use videorc_kit::theme::{contrast_ratio, faded_over};
+        use videorc_kit::tokens::{DARK, DARK_INCREASE_CONTRAST, LIGHT, LIGHT_INCREASE_CONTRAST};
+        for theme in [
+            &DARK,
+            &LIGHT,
+            &DARK_INCREASE_CONTRAST,
+            &LIGHT_INCREASE_CONTRAST,
+        ] {
+            let band = faded_over(theme.video_ground, 0xffffffff, super::NAME_BAND_ALPHA);
+            let ratio = contrast_ratio(theme.video_ground_foreground, band);
+            assert!(ratio >= 4.5, "{ratio:.2}:1 over white");
+            // Fixed: the light column's band is as dark as the dark one's.
+            assert_eq!(theme.video_ground, DARK.video_ground);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -15,7 +15,7 @@ impl LibraryScreen {
             return;
         };
         let title = row.title.clone();
-        let started = row.meta.split(" · ").next().unwrap_or_default().to_string();
+        let started = row.started.clone();
         let backend = self.studio.backend().clone();
         let session_id = id.clone();
         self.task(
@@ -63,13 +63,16 @@ impl LibraryScreen {
                 let Some(row) = self.view().rows.into_iter().find(|r| r.id == id) else {
                     return;
                 };
+                // U18 review: the field starts from the stored name, never
+                // the day label the row shows for an automatic one.
                 self.ui.rename = Some(p::RenameState {
                     session_id: id,
-                    draft: row.title.clone(),
+                    draft: row.stored_title.clone(),
                     error: None,
                 });
-                self.rename_input
-                    .update(cx, |input, cx| input.set_value(row.title, window, cx));
+                self.rename_input.update(cx, |input, cx| {
+                    input.set_value(row.stored_title, window, cx)
+                });
                 self.rename_dialog.open(window, cx);
                 cx.on_next_frame(window, |this, window, cx| {
                     this.rename_input

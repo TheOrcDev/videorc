@@ -150,7 +150,14 @@ pub fn filter_sessions<'a>(
         .iter()
         .filter(|session| {
             matches_filter(&session.mode, filter)
-                && (needle.is_empty() || session.title.to_lowercase().contains(&needle))
+                && (needle.is_empty()
+                    || session.title.to_lowercase().contains(&needle)
+                    // U18: an automatic name shows as its day and time, so
+                    // the search matches what the row says too.
+                    || (is_automatic_title(&session.title)
+                        && crate::format::day_label(&session.started_at)
+                            .to_lowercase()
+                            .contains(&needle)))
         })
         .collect()
 }

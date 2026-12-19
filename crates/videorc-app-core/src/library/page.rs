@@ -325,7 +325,14 @@ pub struct MenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowView {
     pub id: String,
+    /// What the row shows: the take's name, or its day and time when nobody
+    /// named it (U18).
     pub title: String,
+    /// The name as stored, the rename field's start: never the day label,
+    /// so saving unchanged keeps the take's automatic name.
+    pub stored_title: String,
+    /// When the take started, as the row's words say it ("12 Dec at 18:49").
+    pub started: String,
     pub meta: String,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
@@ -1001,6 +1008,8 @@ fn row_view(
     RowView {
         id: session.id.clone(),
         title,
+        stored_title: library_title(&session.title),
+        started: day_label(&session.started_at),
         meta,
         quality: quality_chip(session.quality_status.as_ref()),
         scene,
