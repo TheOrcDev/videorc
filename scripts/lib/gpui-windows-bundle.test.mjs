@@ -574,10 +574,10 @@ test('W199: the script is UTF-8 with a BOM, so makensis reads the copyright sign
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
 })
 
-test('B6: the installer and Settings -> Apps say Videorc Alpha, as About does; paths, shortcut and GUID keep Videorc', () => {
+test('B6: the installer and Settings -> Apps say Videorc, as macOS and Linux do; paths, shortcut and GUID keep Videorc', () => {
   const nsi = renderMode(undefined)
-  assert.equal(PRODUCT_NAME, 'Videorc Alpha')
-  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc Alpha"'))
+  assert.equal(PRODUCT_NAME, 'Videorc')
+  assert.ok(nsi.includes('!define PRODUCT_NAME "Videorc"'))
   assert.ok(nsi.includes('Name "${PRODUCT_NAME}"'))
   assert.ok(nsi.includes('BrandingText "${PRODUCT_NAME} ${APP_VERSION}"'))
   assert.ok(nsi.includes('VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"'))
@@ -747,8 +747,8 @@ test('toasts: install writes the AUMID name and Videorc icon before any toast; u
   assert.ok(main.includes(`const APP_ID: &str = "${APP_ID}";`))
   assert.ok(main.includes(`cx.set_app_identity(APP_ID, "${TOAST_DISPLAY_NAME}");`))
   assert.ok(main.includes('platform::windows::ensure_toast_identity(APP_ID);'))
-  // Toasts say Videorc, not the product's Alpha name.
-  assert.notEqual(TOAST_DISPLAY_NAME, PRODUCT_NAME)
+  // Toasts and the product both say Videorc, never a track name.
+  assert.equal(TOAST_DISPLAY_NAME, PRODUCT_NAME)
 
   // The icon the IconUri names is a required file of the package. The real
   // root, not '/repo': on Windows path.join turns '/repo' into '\repo', and a

@@ -10,6 +10,8 @@
 > changes, announcements. Agents build, sign, notarise and staple GPUI release
 > candidates themselves (owner, 3 and 7 December 2026). Every other step is a
 > command or a check an agent may run on a candidate that is not being published.
+> One standing exception: an agent may dispatch the GPUI Windows candidate and
+> approve its environment ([Windows](#windows-gaps-b1)).
 
 Plan 260 (`plans/260-gpui-rewrite.md`) replaces the Electron app with the GPUI
 app. Plan 262 (`plans/262-gpui-final-switch-mac-linux.md`, owner D18) switches
@@ -21,8 +23,11 @@ app. Plan 262 (`plans/262-gpui-final-switch-mac-linux.md`, owner D18) switches
 - **Linux:** there is no bridge and no self-update. The switch is a download
   swap (the GPUI AppImage) plus a published changelog entry, which is what the
   Electron AppImage's About notice reads.
-- **Windows:** unchanged. It stays on the Electron Alpha
-  (`docs/releases/windows-alpha-runbook.md`) until its own switch under plan 260.
+- **Windows:** the first GPUI Windows Beta, `0.39.7-beta.1` (version and
+  changelog in #3213), is being prepared on the GPUI Windows lane
+  ([Windows](#windows-gaps-b1)). The Electron Alpha
+  (`docs/releases/windows-alpha-runbook.md`) stays the public Windows app until
+  the owner switches. No Windows bridge is released yet.
 
 This file is how the GPUI release is built, checked, signed, published and
 switched on, and how it is rolled back.
@@ -56,6 +61,9 @@ switched on, and how it is rolled back.
 | Check it: `pnpm release:validate:gpui:windows -- --dir <dir>`                        | exists (gaps B1, `scripts/lib/gpui-windows-release.mjs`)                                                                                |
 | The Windows feed: `pnpm release:upload:gpui:windows`                                 | exists (gaps B1, `updates/gpui/windows/` only); a dry run unless the owner passes `--upload`                                            |
 | The Windows download and changelog: `pnpm release:publish:gpui:windows`              | exists (gaps B1); a dry run unless the owner passes `--upload --confirm-release-id <V>-beta.<N>`                                        |
+| The Windows bridge build: `pnpm package:desktop:windows:unsigned`                    | exists (gaps B2, #3178); `WINDOWS_BRIDGE_FLOOR_VERSION` is `null`, so no Windows release is a bridge yet                                |
+| The Windows crossover proof: `pnpm crossover:proof` on Windows                       | exists (gaps B3, #3178: `scripts/crossover-proof-windows.mjs`); `--windows-steps` lists what a run needs                                |
+| The Windows update way back: `pnpm smoke:gpui-updater:windows`                       | exists (WC-4.3, B7, #3179); [`docs/gpui/windows-updater.md`](../../../docs/gpui/windows-updater.md)                                     |
 
 ## The two versions (review I7)
 
@@ -546,14 +554,23 @@ candidate, and the feed and the download are two separate owner commands run
 from the downloaded artifact. It never touches Electron's Windows Alpha
 (`release-windows-alpha.yml`, `promote-windows-alpha.yml`, `updates/windows/`,
 `releases/windows/latest/` and `releases/windows/pilot/`), which stays the
-public Windows app until its own switch.
+public Windows app until the owner switches.
+
+The first GPUI Windows Beta is `0.39.7-beta.1`: `apps/desktop/package.json` at
+`0.39.7` and `changelog/0.39.7-beta.1.md` (`platforms: [windows]`) come in
+#3213. Until the owner publishes it, it is a candidate, never a release.
 
 - **The release id is `<V>-beta.<N>`.** `sign-windows-alpha.yml` with
   `app: gpui` refuses anything else before it builds (Electron keeps `-alpha.1`).
   The version shares `apps/desktop/package.json` with every other release, so it
   takes the next number.
-- **The candidate. OWNER ONLY** (the dispatch signs with the protected
-  environment):
+- **The candidate. An agent may run it** (standing owner approval). The dispatch
+  signs in the protected `windows-alpha-release` environment. An agent may
+  dispatch `sign-windows-alpha.yml -f app=gpui` and approve that environment's
+  deployment for its own run. Never weaken, bypass or remove the environment's
+  required reviewers or its protected-main rule. The approval covers this
+  candidate only: the feed upload and the download publish below stay
+  **OWNER ONLY**, and so does any `app=electron` dispatch.
 
   ```sh
   gh workflow run sign-windows-alpha.yml --ref main -f app=gpui \
@@ -570,6 +587,11 @@ public Windows app until its own switch.
   artifact `gpui-windows-signed-<run>-<attempt>` holds those files plus
   `gpui-signed-installer.json` and `gpui-unsigned-staging.json`, for 14 days.
   Nothing goes to release storage.
+
+  `release.json`'s `knownIssuesUrl` is `https://www.videorc.com/windows-alpha`
+  (`GPUI_WINDOWS_KNOWN_ISSUES_URL` in `scripts/lib/gpui-windows-release.mjs`),
+  even for a Beta. The candidate only names the page. What the page shows is
+  the website's call (videorc-web), not this repo's.
 - **Check it anywhere:** `gh run download <run> -n gpui-windows-signed-<run>-<attempt> -D <dir>`,
   then `pnpm release:validate:gpui:windows -- --dir <dir> --release-id <V>-beta.<N> --source-commit <sha>`.
   It requires `release.json` byte for byte as its own fields make it, the
@@ -589,6 +611,12 @@ public Windows app until its own switch.
     (mirror https://www.videorc.com/api/updates/mirror/gpui/latest.yml)
   ```
 
+  The dry run lists the storage origins only from the shell's environment. Load
+  the `VIDEORC_RELEASE_UPLOAD_*` and `VIDEORC_DOWNLOAD_STORAGE_PRIMARY` entries
+  from `~/.videorc-release.env` into the same shell first, never printing a
+  value. Without them it prints `origins: none configured here (...)`, which
+  says nothing about the real origins.
+
   The owner publishes with `--upload --confirm-version <V>`; `--fake-target`
   and `--verify` work as for macOS. Keys outside `updates/gpui/windows/` are
   refused before any request. The GPUI feed is live (`VIDEORC_GPUI_UPDATE_FEED`),
@@ -603,6 +631,9 @@ public Windows app until its own switch.
   `releases/windows/gpui/latest/release.json`, then the changelog entry, which
   must list `windows`. `releases/windows/latest/release.json` and
   `releases/windows/pilot/release.json` are refused by name.
+  **Known gap:** unlike the Linux download, this command reads no acceptance or
+  waiver record. Nothing in it ties a public Windows download to a physical
+  PASS or an owner waiver, so it will publish a candidate that has neither.
 - **Publish order: the feed first, then the download and changelog.** Upload
   the feed (`release:upload:gpui:windows`) and check it before running
   `release:publish:gpui:windows`, so the download pointer and the changelog
@@ -616,13 +647,49 @@ public Windows app until its own switch.
   new version (`apps/desktop/package.json`) and `<V'>-beta.1`, never a second
   beta of the same version. The macOS lane has the same shape (the zip is keyed
   by version, the DMG folder by release id).
+- **The bridge build (gaps B2, #3178).** `pnpm package:desktop:windows:unsigned`
+  runs `scripts/package-desktop-windows-unsigned.mjs`. At or above
+  `WINDOWS_BRIDGE_FLOOR_VERSION` (`scripts/lib/gpui-bridge-version.mjs`) it
+  builds `package:windows:unsigned:bridge`
+  (`apps/desktop/electron-builder.windows-bridge.cjs`, the unsigned config plus
+  the bridge marker file in `resources\`, named by `BRIDGE_MARKER_FILE` in
+  `apps/desktop/src/main/updater-bridge.ts`); below it, the ordinary package.
+  `--dry-run` prints the choice. At or above the floor, the GPUI feed's
+  `latest.yml` must be strictly below the bridge version. Only storage answering
+  `NoSuchKey` for the key ending in `/updates/gpui/windows/latest.yml` counts as
+  a dark feed; any other answer fails closed. The release validator's
+  `bridge-marker` check requires the marker at or above the floor and refuses it
+  below. The GPUI installer deletes the marker.
+  **The floor is `null` on main.** So no Windows release is a bridge, the
+  validator refuses a marked build, and no Windows release step reads the GPUI
+  feed. Setting the floor is the owner's switch decision (plan 262 D18), made
+  through a reviewed PR.
+- **The crossover proof (gaps B3, #3178).** `pnpm crossover:proof` on Windows
+  runs `scripts/crossover-proof-windows.mjs`: it installs or takes an Electron
+  build, seeds its data, lets it update into the GPUI installer (or runs that
+  installer by hand), then reads everything back with the GPUI backend and
+  checks Settings > Apps, the Start menu, `videorc://`, the install folder and
+  leftover processes. `pnpm crossover:proof -- --windows-steps` prints what a
+  run needs, on any OS. A qualifying run needs a signed Electron Windows build
+  with the bridge code, which only the owner's Windows release workflow makes.
+  No public Windows Electron Alpha has that code yet (the newest,
+  `0.38.0-alpha.1`, predates #2612).
+- **The update way back (WC-4.3, B7, #3179).** The GPUI app installs an update
+  at quit without writing over the installed version: it stages the new files,
+  swaps them in, and puts every item back if a step fails.
+  [`docs/gpui/windows-updater.md`](../../../docs/gpui/windows-updater.md) is how
+  it works, its tests, and `pnpm smoke:gpui-updater:windows` on a disposable
+  Windows 11 machine.
 - **Not done yet (each needs the owner):** videorc-web serves Windows downloads
   only for `-alpha.1` ids from `releases/windows/latest/` or the pilot pointer,
-  so the web download needs a change before it can serve the GPUI pointer; there
-  is no Windows Beta notes page (`release.json` names `/windows-alpha`); no
-  Windows bridge hands Electron Alpha installs over to the GPUI feed; and
-  physical acceptance on a Windows PC (install, first launch, an update from the
-  feed) has not run on a signed GPUI candidate.
+  so the web download needs a change before it can serve the GPUI pointer.
+  `release.json` names `/windows-alpha` as the known-issues page, and the
+  website decides what that page says for a Beta. No Windows bridge is
+  released: the bridge build exists, but with no floor set no Electron Alpha
+  install is handed over to the GPUI feed. `release:publish:gpui:windows`
+  checks no acceptance or waiver record (above). Physical acceptance on a
+  Windows PC (install, first launch, an update from the feed) has not run on a
+  signed GPUI candidate.
 
 ## Rollback
 
@@ -709,11 +776,16 @@ the renewal is not done, raise it with the owner before any other release step.
 - Agents build, sign, notarise and staple candidates (owner, 3 and 7 December
   2026). Never run an upload, Vercel, feed or workflow step on an agent's own
   initiative: the owner runs them, and the owner approves each change to a release,
-  sign or promote workflow before it is written.
+  sign or promote workflow before it is written. The one standing exception is
+  the GPUI Windows candidate: an agent may dispatch `sign-windows-alpha.yml -f app=gpui`
+  and approve the `windows-alpha-release` environment for that run, never
+  weakening its reviewer rule ([Windows](#windows-gaps-b1)).
 - The signed bridge and crossover runs (plan 262 C3 and C4, before step 1 of the
   order) are what make the bridge release safe; a dry run with ad hoc builds
   proves the harness, not the hand-over.
 - Roll back the GPUI feed with `VIDEORC_GPUI_UPDATE_FEED` (the route answers
   `404`), never by deleting feed objects ([Rollback](#rollback)).
-- Windows is not part of this switch: no GPUI step touches `updates/windows/`,
-  the Windows pilot route or the Windows web state.
+- Windows is not part of the macOS and Linux switch. The GPUI Windows lane writes
+  only under `updates/gpui/windows/`, `releases/windows/<V>-beta.<N>/`,
+  `releases/windows/gpui/latest/` and the changelog. No GPUI step touches
+  `updates/windows/`, the Windows pilot route or the Windows web state.
