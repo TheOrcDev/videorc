@@ -35,7 +35,7 @@ use crate::notices::toasts::{
     MicrophoneNotice, MicrophonePhase, Notice, NoticeAction, NoticeKind, RuntimeActivity,
     recording_startup_health_toast,
 };
-use crate::notices::types::{Action, ActionKind, Input};
+use crate::notices::types::{Action, ActionKind, Input, State};
 
 fn action(id: &str, label: &str, kind: ActionKind) -> Action {
     Action {
@@ -76,6 +76,18 @@ pub fn recording_saved(session_id: Option<&str>) -> Input {
     }
 }
 
+/// Stop's "Recording saved", unless the take's entry already finished or
+/// failed. The session's end and the MP4 export arrive on two channels in
+/// either order (U8 review): a late "Recording saved" must never write over
+/// "MP4 export failed", nor over the finished take it already reads as.
+pub fn publish_recording_saved(store: &mut Store, session_id: Option<&str>, now: u64) {
+    let key = recording_saved_key(session_id);
+    if matches!(store.state_of(&key), Some(State::Done | State::Failed)) {
+        return;
+    }
+    store.publish(recording_saved(session_id), now);
+}
+
 /// `showSessionFinished`. `current_notice` is the session's microphone
 /// notice, if one is up; its ended form is handed back for the Studio to
 /// keep (`replaceNotice`).
@@ -102,7 +114,7 @@ pub fn session_finished(
     // Plan 218, plan 250: the session's open problems end with it.
     session_ended_notifications(store, activity.is_live(), now);
     if activity.saves_recording() {
-        store.publish(recording_saved(session_id), now);
+        publish_recording_saved(store, session_id, now);
     }
     ended
 }

@@ -443,6 +443,60 @@ mod tests {
         assert_eq!(store.count().unread, 1);
     }
 
+    /// U8 review: the session's end and the export arrive on two channels,
+    /// in either order. A failed export is what stays, whichever came last.
+    #[test]
+    fn a_failed_export_is_never_overwritten_by_a_late_recording_saved() {
+        use super::super::session::publish_recording_saved;
+        // The export fails first, then Stop's "Recording saved" lands.
+        let mut store = store();
+        store.publish(mp4_export_failed("take-1", None), 1_000);
+        publish_recording_saved(&mut store, Some("take-1"), 2_000);
+        let failed = entry(&store, "recording-saved:take-1");
+        assert_eq!(failed.state, State::Failed);
+        assert_eq!(failed.title, "MP4 export failed");
+        assert_eq!(failed.actions[0].id, "retry");
+        assert_eq!(store.snapshot().len(), 1);
+
+        // "Recording saved" first, then the export fails.
+        let mut store = self::store();
+        publish_recording_saved(&mut store, Some("take-1"), 1_000);
+        store.publish(mp4_export_failed("take-1", None), 2_000);
+        let failed = entry(&store, "recording-saved:take-1");
+        assert_eq!(failed.state, State::Failed);
+        assert_eq!(failed.title, "MP4 export failed");
+        assert_eq!(store.snapshot().len(), 1);
+    }
+
+    /// The same for a finished export: a late "Recording saved" leaves the
+    /// finished take as it is (no second pop-up, no reset to unread), and
+    /// one that lands mid-export still answers Stop.
+    #[test]
+    fn a_finished_export_is_never_reset_by_a_late_recording_saved() {
+        use super::super::session::publish_recording_saved;
+        let mut store = store();
+        store.publish(mp4_ready("take-1"), 1_000);
+        store.mark_read("recording-saved:take-1", 1_500);
+        let _ = store.take_effects();
+        publish_recording_saved(&mut store, Some("take-1"), 2_000);
+        let ready = entry(&store, "recording-saved:take-1");
+        assert_eq!(ready.state, State::Done);
+        assert!(ready.read);
+        assert_eq!(shown(&store.take_effects()), 0);
+
+        // Mid-export, Stop's answer still lands on the take's entry.
+        let mut store = self::store();
+        store.publish(mp4_finalizing("take-1", "Saving MP4 · 12%"), 1_000);
+        publish_recording_saved(&mut store, Some("take-1"), 2_000);
+        assert_eq!(
+            entry(&store, "recording-saved:take-1").state,
+            State::Happened
+        );
+        store.publish(mp4_ready("take-1"), 3_000);
+        assert_eq!(entry(&store, "recording-saved:take-1").state, State::Done);
+        assert_eq!(store.snapshot().len(), 1);
+    }
+
     #[test]
     fn an_mp4_export_is_one_entry_a_spinner_then_ready() {
         let mut store = store();

@@ -150,6 +150,12 @@ impl Store {
         self.held.iter().find(|item| item.entry.key == key)
     }
 
+    /// The state of the entry under `key`, cleared or not; `None` when the
+    /// store holds none.
+    pub fn state_of(&self, key: &str) -> Option<State> {
+        self.index(key).map(|index| self.held[index].entry.state)
+    }
+
     fn index(&self, key: &str) -> Option<usize> {
         self.held.iter().position(|item| item.entry.key == key)
     }
