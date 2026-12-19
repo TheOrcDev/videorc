@@ -1937,6 +1937,29 @@ fn preview_read_back_target(private: bool, ring_wanted: bool) -> PreviewReadBack
     }
 }
 
+/// #3117 review: whether a media thread published to the process-wide CPU
+/// preview ring. Only one that did clears the ring when it retires. The
+/// check's rung marks its read-back private only once its encoder and
+/// display capture have started, so a rung whose startup failed retired a
+/// generation that was not yet private and cleared the ring the Studio's
+/// Preview reads.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PreviewRingUse {
+    published: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl PreviewRingUse {
+    fn note_published(&mut self) {
+        self.published = true;
+    }
+
+    const fn clears_at_retirement(self) -> bool {
+        self.published
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use super::*;
@@ -3310,6 +3333,9 @@ mod runtime {
         /// staging of its own and counts the frames; nothing reaches the
         /// CPU preview ring.
         private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack>,
+        /// #3117 review: whether this generation published to the CPU
+        /// preview ring, so its retirement clears only a ring it fed.
+        preview_ring_use: PreviewRingUse,
         /// Plan 260 D17/R2: the Preview read back for the CPU preview ring
         /// while one wants it (`preview_cpu_readback.rs`).
         cpu_readback: Option<crate::windows_d3d11_cpu_readback::WindowsD3d11CpuReadback>,
@@ -3344,6 +3370,7 @@ mod runtime {
                 preview_handover_tokens: 0,
                 preview_handover_active: Arc::new(AtomicBool::new(false)),
                 private_preview_read_back: Arc::default(),
+                preview_ring_use: PreviewRingUse::default(),
                 cpu_readback: None,
                 cpu_readback_failed: false,
                 retired_encoder_counters: WindowsD3d11MediaRuntimeCounters::default(),
@@ -4837,10 +4864,8 @@ mod runtime {
             .store(false, AtomicOrdering::Release);
         // This generation's last read-back frame is not the program any more:
         // the CPU preview ring goes back to the compositor's frames. A
-        // private read-back (#3117) never published there.
-        if preview_read_back_target(media_runtime.private_preview_read_back.enabled(), true)
-            != PreviewReadBackTarget::Private
-        {
+        // generation that never published there leaves it alone (#3117).
+        if media_runtime.preview_ring_use.clears_at_retirement() {
             crate::preview_cpu_readback::readback().clear();
         }
         drop(media_runtime);
@@ -5053,7 +5078,10 @@ mod runtime {
                     .frames
                     .fetch_add(1, AtomicOrdering::AcqRel);
             }
-            Ok(Some(read_back)) => readback.publish(read_back),
+            Ok(Some(read_back)) => {
+                media_runtime.preview_ring_use.note_published();
+                readback.publish(read_back);
+            }
             Ok(None) => {}
             Err(error) => {
                 if !media_runtime.cpu_readback_failed {
@@ -6927,6 +6955,21 @@ mod tests {
             preview_read_back_target(true, false),
             PreviewReadBackTarget::Private
         );
+    }
+
+    /// #3117 review: the check's rung acquires its own media thread, then
+    /// its display capture fails to start, so its generation retires before
+    /// it was marked private. It never published to the CPU preview ring,
+    /// so it must not clear the frames the Studio's Preview reads there. A
+    /// generation that fed the ring clears it as before.
+    #[test]
+    fn a_generation_clears_the_preview_ring_only_if_it_fed_it() {
+        use super::PreviewRingUse;
+        let failed_rung_startup = PreviewRingUse::default();
+        assert!(!failed_rung_startup.clears_at_retirement());
+        let mut studio = PreviewRingUse::default();
+        studio.note_published();
+        assert!(studio.clears_at_retirement());
     }
 
     #[test]
