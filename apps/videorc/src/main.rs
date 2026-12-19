@@ -703,6 +703,10 @@ fn main() -> Result<()> {
     let exit_events = client.subscribe();
     let exit_runtime = runtime.handle().clone();
 
+    // Before the app finishes launching: the View menu's only full screen
+    // item is the app's own (release check e24c).
+    #[cfg(target_os = "macos")]
+    platform::macos::hide_automatic_full_screen_item();
     let application = gpui_platform::application();
     // Registered before `run`, so a link that starts the app is not lost.
     let apple_links = deep_links.clone();

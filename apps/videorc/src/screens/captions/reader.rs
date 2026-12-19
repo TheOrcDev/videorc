@@ -285,6 +285,7 @@ impl CaptionsReader {
             let frame = frame.clone();
             move |_, window, _| frame.moved(window)
         });
+        crate::app::menus::follow_full_screen(window, cx);
         let feed_sub = cx.observe(&feed, |_, _, cx| cx.notify());
         // Part of the show: the stream may capture it.
         let _ = HideFromStream::apply(window, WindowRole::Captions, false, cx);

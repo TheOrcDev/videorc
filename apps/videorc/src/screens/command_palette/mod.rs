@@ -367,9 +367,20 @@ impl Row {
     }
 }
 
+/// The microphone row's glyph: the microphone, as the Studio's mute button
+/// draws it (`MuteToggle`), never a speaker (release check e24c). It shows
+/// what the row will do: struck to mute, plain to unmute.
+fn microphone_icon(muted: bool) -> IconName {
+    if muted {
+        IconName::Microphone
+    } else {
+        IconName::MicrophoneSlash
+    }
+}
+
 /// Each command's glyph in Electron's palette (`command-palette.tsx`, the
 /// aliases in `icons.tsx`). Hide screen has none there. Mute picks its
-/// speaker at the row, from the microphone's state.
+/// microphone at the row, from the microphone's state.
 fn command_icon(command: &Command) -> Option<IconName> {
     Some(match command {
         Command::Page(page) => crate::app::shell::page_icon(*page),
@@ -383,7 +394,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::GoLive => IconName::Broadcast,
         Command::HideScreen => return None,
         Command::Stop | Command::StopAllSounds => IconName::Stop,
-        Command::Microphone => IconName::SpeakerSlash,
+        Command::Microphone => microphone_icon(false),
         Command::Clip(_) => IconName::Scissors,
         Command::Scene(_) | Command::AddScene => IconName::SquaresFour,
         Command::SceneBackground => IconName::SlidersHorizontal,
@@ -870,12 +881,7 @@ impl CommandPalette {
                 Command::Microphone,
                 connected,
             )
-            // `MuteIcon`: the speaker on while muted (Unmute), off to mute.
-            .icon(if s.settings.capture.audio.microphone_muted {
-                IconName::SpeakerHigh
-            } else {
-                IconName::SpeakerSlash
-            })
+            .icon(microphone_icon(s.settings.capture.audio.microphone_muted))
             .keywords(&["mic", "microphone", "audio", "mute", "silence"])
             .shortcut(bound_accelerator(&globals, "micToggle")),
         );
@@ -2300,6 +2306,19 @@ mod tests {
         assert_eq!(
             command_icon(&Command::HideAllBanners),
             Some(IconName::ImageSquare)
+        );
+    }
+
+    /// Release check e24c: Mute microphone wore a speaker while the Studio's
+    /// mute button had moved to the microphone. Struck to mute, plain to
+    /// unmute; never a speaker.
+    #[test]
+    fn the_microphone_row_wears_the_microphone_not_a_speaker() {
+        assert_eq!(microphone_icon(false), IconName::MicrophoneSlash);
+        assert_eq!(microphone_icon(true), IconName::Microphone);
+        assert_eq!(
+            command_icon(&Command::Microphone),
+            Some(IconName::MicrophoneSlash)
         );
     }
 }

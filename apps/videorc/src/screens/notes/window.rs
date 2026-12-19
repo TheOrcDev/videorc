@@ -273,6 +273,7 @@ impl Notes {
             let frame = frame.clone();
             move |_, window, _| frame.moved(window)
         });
+        crate::app::menus::follow_full_screen(window, cx);
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             let _ = this.update(cx, |notes, cx| notes.flush_save(cx));

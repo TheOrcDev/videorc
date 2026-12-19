@@ -78,6 +78,15 @@ fn remember_screen_asked() {
         .setBool_forKey(true, &NSString::from_str(SCREEN_ASKED_KEY));
 }
 
+/// AppKit adds its own Enter Full Screen item to a menu titled View unless
+/// told not to; beside the app's own full screen item it was a second one,
+/// and it read Enter Full Screen in full screen (release check e24c).
+/// Electron turns it off the same way, before the app finishes launching.
+pub fn hide_automatic_full_screen_item() {
+    objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .setBool_forKey(false, &NSString::from_str("NSFullScreenMenuItemEverywhere"));
+}
+
 /// `NSFloatingWindowLevel`, what Electron's `setAlwaysOnTop(true)` uses.
 const FLOATING_LEVEL: isize = 3;
 const NORMAL_LEVEL: isize = 0;
