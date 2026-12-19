@@ -890,6 +890,28 @@ describe('Windows stream performance modes and evidence verdicts', () => {
       VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA: '1'
     })
   })
+  it('keeps the opt-in NV12 converter out of a default-path run (#3113)', () => {
+    // An inherited video-processor setting is refused on its own, by name.
+    assert.throws(
+      () =>
+        assertWindowsStreamSelectionEnvironmentIsRunnerOwned({
+          VIDEORC_WINDOWS_NV12_CONVERTER: 'video-processor'
+        }),
+      /stream runner owns it: VIDEORC_WINDOWS_NV12_CONVERTER$/
+    )
+    // Blank stays absent, as for every selector.
+    assert.doesNotThrow(() =>
+      assertWindowsStreamSelectionEnvironmentIsRunnerOwned({ VIDEORC_WINDOWS_NV12_CONVERTER: ' ' })
+    )
+    // The launch overlay clears it, so the app gets the shader default.
+    const launch = {
+      VIDEORC_WINDOWS_NV12_CONVERTER: 'video-processor',
+      ...windowsStreamSelectionEnvironmentOverlay({ VIDEORC_WINDOWS_D3D11_MEDIA: '1' })
+    }
+    assert.equal(launch.VIDEORC_WINDOWS_NV12_CONVERTER, undefined)
+    assert.ok(Object.hasOwn(launch, 'VIDEORC_WINDOWS_NV12_CONVERTER'))
+    assert.equal(launch.VIDEORC_WINDOWS_D3D11_MEDIA, '1')
+  })
   it('defaults to the complete protected gate and keeps calibration/single-scenario non-release', () => {
     const gate = parseWindowsStreamPerformanceArgs([])
     assert.equal(gate.mode, 'gate')

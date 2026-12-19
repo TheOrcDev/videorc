@@ -55,7 +55,10 @@ export const WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS = Object.freeze([
   'VIDEORC_ENCODER_BRIDGE',
   'VIDEORC_RECORDING_ENCODER_BRIDGE',
   'VIDEORC_STREAMING_ENCODER_BRIDGE',
-  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE'
+  'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
+  // #3113: the opt-in NV12 converter. A default-path proof must measure the
+  // shader pass, never a video processor an inherited shell turned on.
+  'VIDEORC_WINDOWS_NV12_CONVERTER'
 ])
 
 export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
