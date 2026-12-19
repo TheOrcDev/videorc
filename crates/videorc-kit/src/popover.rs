@@ -2,7 +2,9 @@
 //! behaviour (the trigger toggles it, Enter and Space too; Escape and an
 //! outside press dismiss it and focus returns; the AccessKit dialog role),
 //! the popup tier of the float glass: 288 px wide, the popup radius, p-3.
-//! It fades and grows in and fades out in 100 ms (`motion.rs`).
+//! It fades and grows in and fades out in 100 ms (`motion.rs`). It never
+//! runs past the window: narrower and shorter than it by 8 px each side, its
+//! content scrolling inside the glass.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -144,6 +146,16 @@ pub fn popup_surface(t: &Theme) -> gpui::Div {
         .text_color(hsla(t.popover_foreground))
 }
 
+/// A popover's width and height cap in a window of `viewport`: its width,
+/// 8 px clear of each side (the 380 px notifications in a 320 px Stream
+/// Manager), never under 200 px; the window's height less 8 px each side.
+fn surface_size(width: f32, viewport: gpui::Size<Pixels>) -> (f32, f32) {
+    (
+        width.min((f32::from(viewport.width) - 16.0).max(200.0)),
+        (f32::from(viewport.height) - 16.0).max(120.0),
+    )
+}
+
 /// What a popover keeps between frames: whether it is open, and where its
 /// popup last stood, for the fade out after gpui-base has closed it.
 struct PopoverMotion {
@@ -170,15 +182,28 @@ impl RenderOnce for Popover {
         };
         let shown = presence(key, open, window, cx);
         let progress = shown.progress;
+        let (width, max_height) = surface_size(width, window.viewport_size());
 
         let surface = move |progress: f32, content: Option<AnyElement>| {
             floating(
                 popup_glass(t),
                 progress,
-                div().flex().flex_col().gap(px(12.0)).children(content),
+                // The content scrolls here, inside the glass (`floating`):
+                // a long Twitch category list ran off the window's bottom
+                // with nothing to scroll. A block holding the inset, around
+                // the column of content, so nothing in it shrinks to fit.
+                div()
+                    .id("popover-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(if flush { 0.0 } else { 12.0 }))
+                    .child(div().flex().flex_col().gap(px(12.0)).children(content)),
             )
             .w(px(width))
-            .p(px(if flush { 0.0 } else { 12.0 }))
+            .max_h(px(max_height))
+            .flex()
+            .flex_col()
             .text_size(px(14.0))
             .text_color(hsla(t.popover_foreground))
         };
@@ -235,5 +260,61 @@ impl RenderOnce for Popover {
                 .with_priority(gpui_base::POPUP_PRIORITY)
             });
         div().child(popover).children(leaving)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px,
+    };
+
+    use super::Popover;
+    use crate::button::Button;
+
+    /// A 380 px popover (the notifications bell's) holding 40 rows.
+    struct Page;
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p(px(8.0)).child(
+                Popover::new("bell")
+                    .width(380.0)
+                    .open(true)
+                    .trigger(Button::new("bell-trigger").label("Bell"))
+                    .content(|_, _| {
+                        div().children(
+                            (0..40_usize).map(|i| div().h(px(28.0)).child(format!("{i}"))),
+                        )
+                    }),
+            )
+        }
+    }
+
+    /// The bug hunt (visual #9): a popover had no width or height cap, so
+    /// the notifications ran 68 px past a 320 px Stream Manager and a long
+    /// category list past the window's bottom, with nothing to scroll.
+    #[gpui::test]
+    fn a_popover_stays_inside_a_small_window(cx: &mut TestAppContext) {
+        use gpui::size;
+
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, _| Page);
+        window.simulate_resize(size(px(320.0), px(400.0)));
+        window.run_until_parked();
+        // The popup places itself once it knows its trigger: one more frame.
+        page.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+        let glass = window
+            .debug_bounds("floating-glass")
+            .expect("the open popover");
+        assert!(
+            glass.left() >= px(0.0) && glass.right() <= px(320.0),
+            "the popover fits the window's width: {glass:?}"
+        );
+        assert!(
+            glass.top() >= px(0.0) && glass.bottom() <= px(400.0),
+            "the popover fits the window's height: {glass:?}"
+        );
     }
 }

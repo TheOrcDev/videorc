@@ -13,17 +13,19 @@
 //!
 //! [`ContextMenu`]: crate::context_menu::ContextMenu
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Action, Anchor, AnyElement, App, ClickEvent, ElementId, Entity, FocusHandle, Hsla, IntoElement,
-    KeyDownEvent, Role, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
+    Action, Anchor, AnyElement, App, Bounds, ClickEvent, ElementId, Entity, FocusHandle, Hsla,
+    IntoElement, KeyDownEvent, Pixels, Role, ScrollHandle, SharedString, Size, Stateful, Toggled,
+    Window, div, prelude::*, px,
 };
+use gpui_base::ElementExt;
 
 use crate::{
     a11y_disabled::A11yDisabledExt,
     icon::{IconName, icon},
-    motion::{floating, presence},
+    motion::{floating, presence, reveal_row},
     popover::popup_glass,
     shortcut_keys::{ShortcutKeys, ShortcutStyle},
     tabular_nums::TabularNums,
@@ -388,7 +390,36 @@ pub(crate) struct MenuNav {
     /// Opened from the keyboard: the panel's next draw highlights the first
     /// row that acts and focuses it (see [`MenuNav::open_from_keyboard`]).
     keyboard_open: bool,
+    /// The rows scroll here.
+    scroll: ScrollHandle,
+    /// The focused row scrolls into view as it next draws (an arrow moved
+    /// it past the rows a tall menu shows).
+    reveal: bool,
+    /// Where the menu's trigger stood as it last drew open (its popover
+    /// reports it; a context menu has none).
+    trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The panel's size with all its rows showing, as it last drew.
+    natural: Option<Size<Pixels>>,
+    /// The panel's height cap on the side it opens to.
+    max_height: Option<Pixels>,
+    /// The side its owner opened it to, as it last rendered.
+    side: Option<Side>,
 }
+
+/// The side a menu opened to from its trigger.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    /// A DropdownMenu: below its trigger or above it, capped to that room.
+    Vertical { below: bool, room: Option<Pixels> },
+    /// A submenu: right of its row or left of it.
+    Horizontal { right: bool },
+}
+
+/// Between the window's edge and a menu: gpui-base's popup margin.
+const EDGE: f32 = 8.0;
+
+/// Between a menu and its trigger (a submenu and its row).
+const OFFSET: f32 = 4.0;
 
 impl MenuNav {
     pub(crate) fn reset(&mut self) {
@@ -435,6 +466,55 @@ impl MenuNav {
     fn focus_for(&self, index: Option<usize>) -> Option<FocusHandle> {
         index.and_then(|index| self.item_focuses.get(index).cloned())
     }
+
+    /// Records where the trigger stands, from the popover's placement.
+    fn trigger_recorder(&self) -> impl Fn(gpui_base::ResolvedPosition, Bounds<Pixels>) + use<> {
+        let trigger = self.trigger.clone();
+        move |_, bounds| trigger.set(Some(bounds))
+    }
+
+    /// The side a menu opens to from its trigger (`below` or above it, the
+    /// first menu draw of all opens below), and its height cap there.
+    /// gpui-base's popover never flips, it only clamps: a menu at the
+    /// window's bottom (the narrow Stream Manager's `⋯`) slid up over its own
+    /// trigger. A menu opens below when it fits there or has more room there.
+    fn vertical(&self, viewport: Size<Pixels>, offset: Pixels) -> (bool, Option<Pixels>) {
+        let (Some(trigger), Some(natural)) = (self.trigger.get(), self.natural) else {
+            return (true, None);
+        };
+        let below = viewport.height - px(EDGE) - trigger.bottom() - offset;
+        let above = trigger.top() - px(EDGE) - offset;
+        let opens_below = natural.height <= below || below >= above;
+        let room = if opens_below { below } else { above };
+        (opens_below, Some(room.max(px(96.0))))
+    }
+
+    /// Whether a submenu opens to its row's right (or its left): a submenu
+    /// in a narrow window opened right, hit the edge and clamped back over
+    /// its own menu. It opens right when it fits there or has more room.
+    fn opens_right(&self, viewport: Size<Pixels>, offset: Pixels) -> bool {
+        let (Some(trigger), Some(natural)) = (self.trigger.get(), self.natural) else {
+            return true;
+        };
+        let right = viewport.width - px(EDGE) - trigger.right() - offset;
+        let left = trigger.left() - px(EDGE) - offset;
+        natural.width <= right || right >= left
+    }
+
+    /// The side its owner would pick now, from this frame's trigger and
+    /// size: a menu reopened after its trigger moved (a scrolled list)
+    /// first drew where the trigger stood before.
+    fn side_now(&self, viewport: Size<Pixels>) -> Option<Side> {
+        self.side.map(|side| match side {
+            Side::Vertical { .. } => {
+                let (below, room) = self.vertical(viewport, px(OFFSET));
+                Side::Vertical { below, room }
+            }
+            Side::Horizontal { .. } => Side::Horizontal {
+                right: self.opens_right(viewport, px(OFFSET)),
+            },
+        })
+    }
 }
 
 pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> Entity<MenuNav> {
@@ -444,6 +524,12 @@ pub(crate) fn menu_nav(key: SharedString, window: &mut Window, cx: &mut App) -> 
         highlighted: None,
         submenu: None,
         keyboard_open: false,
+        scroll: ScrollHandle::new(),
+        reveal: false,
+        trigger: Rc::new(Cell::new(None)),
+        natural: None,
+        max_height: None,
+        side: None,
     })
 }
 
@@ -548,6 +634,27 @@ fn row(
         .when(disabled, |row| row.opacity(0.5))
 }
 
+/// A row's words: they end in an ellipsis in a menu the window caps (a
+/// fixed 224 px account menu, a narrow Stream Manager's "Send to").
+fn row_label(label: SharedString) -> gpui::Div {
+    div().min_w(px(0.0)).truncate().child(label)
+}
+
+/// Scrolls `nav`'s list to the row at `bounds` once an arrow moved there.
+fn reveal_on_prepaint(
+    nav: &Entity<MenuNav>,
+) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+    let nav = nav.clone();
+    move |bounds, window, cx| {
+        let (reveal, scroll) = nav.update(cx, |nav, _| {
+            (std::mem::take(&mut nav.reveal), nav.scroll.clone())
+        });
+        if reveal {
+            reveal_row(&scroll, bounds, px(4.0), window);
+        }
+    }
+}
+
 /// One menu panel to draw: its key (the root of its rows' ids), its rows,
 /// what it keeps between frames, how it closes, and how far it has faded in.
 pub(crate) struct Panel {
@@ -569,6 +676,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         exits,
         progress,
     } = panel;
+    let viewport = window.viewport_size();
     let width = menu.width;
     let tabular = menu.tabular_nums;
     let (focus, item_focuses, highlighted, open_submenu, keyboard_open) =
@@ -718,8 +826,9 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                             row.aria_description(reason.clone())
                                 .tooltip(tooltip(reason))
                         })
+                        .when(lit, |row| row.on_prepaint(reveal_on_prepaint(&nav)))
                         .children(item.icon.as_ref().map(|icon| icon(text)))
-                        .child(item.label.clone())
+                        .child(row_label(item.label.clone()))
                         .children(item.end.as_ref().map(|end| {
                             div()
                                 .ml_auto()
@@ -774,7 +883,8 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                                 activate_on_click(event, &menu, index, &nav, &exits, window, cx)
                             })
                         })
-                        .child(label.clone())
+                        .when(lit, |row| row.on_prepaint(reveal_on_prepaint(&nav)))
+                        .child(row_label(label.clone()))
                         .when(*checked, |row| {
                             row.child(
                                 div()
@@ -838,17 +948,28 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .text_color(text)
                     .when(lit || open, |row| row.bg(fill))
                     .on_hover(hover(index, true, true))
+                    .when(lit, |row| row.on_prepaint(reveal_on_prepaint(&nav)))
                     .children(glyph.as_ref().map(|icon| icon(text)))
-                    .child(label.clone())
+                    .child(row_label(label.clone()))
                     .child(div().ml_auto().pl(px(16.0)).child(icon(
                         IconName::CaretRight,
                         16.0,
                         text,
                     )));
+                let (opens_right, record_row) = sub_nav.update(cx, |sub, _| {
+                    let right = sub.opens_right(viewport, px(OFFSET));
+                    sub.side = Some(Side::Horizontal { right });
+                    (right, sub.trigger_recorder())
+                });
                 rows.push(
                     gpui_base::Popover::new(ElementId::from(sub_key.clone()))
-                        .anchor(Anchor::LeftCenter)
-                        .offset(px(4.0))
+                        .anchor(if opens_right {
+                            Anchor::LeftCenter
+                        } else {
+                            Anchor::RightCenter
+                        })
+                        .offset(px(OFFSET))
+                        .on_position(record_row)
                         .open(open)
                         .track_focus(&sub_focus)
                         .on_open_change({
@@ -886,7 +1007,35 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
         }
     }
 
-    let max_height = window.viewport_size().height - px(16.0);
+    let window_height = viewport.height - px(2.0 * EDGE);
+    let max_height = nav
+        .read(cx)
+        .max_height
+        .map_or(window_height, |room| room.min(window_height));
+    // Never wider than the window less 8 px each side.
+    let max_width = (viewport.width - px(2.0 * EDGE)).max(px(128.0));
+    let scroll = nav.read(cx).scroll.clone();
+    // The rows' full height, for the side the menu opens to next draw.
+    let measure = {
+        let nav = nav.clone();
+        move |rows: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            // The scrolling box's 4 px inset, top and bottom, and each side.
+            let natural = Size {
+                width: rows.size.width + px(8.0),
+                height: rows.size.height + px(8.0),
+            };
+            let changed = nav.update(cx, |nav, _| {
+                let changed = nav.natural != Some(natural);
+                nav.natural = Some(natural);
+                changed || nav.side_now(window.viewport_size()) != nav.side
+            });
+            // The owner picks the side from it as it renders: one more
+            // frame (`refresh` does nothing mid-draw).
+            if changed {
+                window.request_animation_frame();
+            }
+        }
+    };
     let keys = {
         let menu = menu.clone();
         let nav = nav.clone();
@@ -932,6 +1081,7 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
             };
             let next_focus = nav.update(cx, |nav, cx| {
                 nav.highlighted = next;
+                nav.reveal = true;
                 cx.notify();
                 nav.focus_for(next)
             });
@@ -966,11 +1116,13 @@ pub(crate) fn menu_panel(panel: Panel, window: &mut Window, cx: &mut App) -> Sta
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .p(px(4.0))
-                    .child(div().flex().flex_col().children(rows)),
+                    .child(div().flex().flex_col().children(rows).on_prepaint(measure)),
             )
             .min_w(px(128.0))
-            .when_some(width, |panel, width| panel.w(px(width)))
+            .max_w(max_width)
+            .when_some(width, |panel, width| panel.w(px(width).min(max_width)))
             .when(tabular, |panel| panel.tabular_nums())
             .max_h(max_height)
             .flex()
@@ -1041,12 +1193,25 @@ impl RenderOnce for DropdownMenu {
         let progress = presence(open_key, *open.read(cx), window, cx).progress;
         let focus = nav.read(cx).focus.clone();
         let build = self.menu;
+        // Below the trigger, or above it when it fits only there (a status
+        // bar's menu); the panel's height is capped to that side.
+        let offset = px(OFFSET);
+        let viewport = window.viewport_size();
+        let (opens_below, record_trigger) = nav.update(cx, |nav, _| {
+            let (below, room) = nav.vertical(viewport, offset);
+            nav.max_height = room;
+            nav.side = Some(Side::Vertical { below, room });
+            (below, nav.trigger_recorder())
+        });
         let mut popover = gpui_base::Popover::new(self.id)
-            .anchor(match self.align {
-                MenuAlign::Start => Anchor::TopLeft,
-                MenuAlign::End => Anchor::TopRight,
+            .anchor(match (self.align, opens_below) {
+                (MenuAlign::Start, true) => Anchor::TopLeft,
+                (MenuAlign::End, true) => Anchor::TopRight,
+                (MenuAlign::Start, false) => Anchor::BottomLeft,
+                (MenuAlign::End, false) => Anchor::BottomRight,
             })
-            .offset(px(4.0))
+            .offset(offset)
+            .on_position(record_trigger)
             .track_focus(&focus)
             .on_open_change({
                 let nav = nav.clone();
@@ -1236,5 +1401,189 @@ mod tests {
         );
         let after = window.debug_bounds("floating-glass").expect("the glass");
         assert_eq!(after, glass, "the glass stays put behind the rows");
+    }
+
+    /// A DropdownMenu whose trigger sits at a corner of the window: the
+    /// bottom right (a status bar's `⋯`) or the top left.
+    struct Corner {
+        at_bottom: bool,
+        /// One item with a long label (a narrow Stream Manager's "Send to").
+        long: bool,
+        trigger: FocusHandle,
+    }
+
+    impl gpui::Render for Corner {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let long = self.long;
+            let menu = DropdownMenu::new("more")
+                .align(if self.at_bottom {
+                    MenuAlign::End
+                } else {
+                    MenuAlign::Start
+                })
+                .trigger(
+                    gpui_base::Button::new("more-trigger")
+                        .track_focus(&self.trigger)
+                        .w(px(60.0))
+                        .h(px(28.0))
+                        .child("More"),
+                )
+                .menu(move |_, _| {
+                    let submenu = Menu::new().item(
+                        MenuItem::new("Top left")
+                            .icon(|_| div().size(px(16.0)).debug_selector(|| "sub-item".into())),
+                    );
+                    let mut menu = Menu::new().submenu("Highlight position", submenu);
+                    for i in 0..40_usize {
+                        menu = menu.item(MenuItem::new(format!("Item {i}")).icon(move |_| {
+                            let mark = div().size(px(16.0));
+                            if i == 39 {
+                                mark.debug_selector(|| "last-item".into())
+                            } else {
+                                mark
+                            }
+                        }));
+                    }
+                    if long {
+                        menu.item(
+                            MenuItem::new(
+                                "Send to the highlight card on every connected destination",
+                            )
+                            .end(|_| div().size(px(8.0)).debug_selector(|| "end-mark".into())),
+                        )
+                    } else {
+                        menu
+                    }
+                });
+            let corner = div()
+                .debug_selector(|| "trigger-box".into())
+                .absolute()
+                .w(px(60.0))
+                .h(px(28.0));
+            let corner = if self.at_bottom {
+                corner.bottom(px(8.0)).right(px(8.0))
+            } else {
+                corner.top(px(8.0)).left(px(8.0))
+            };
+            div().size_full().relative().child(corner.child(menu))
+        }
+    }
+
+    fn corner(
+        cx: &mut gpui::TestAppContext,
+        at_bottom: bool,
+        long: bool,
+        window_size: (f32, f32),
+    ) -> (gpui::Entity<Corner>, &mut gpui::VisualTestContext) {
+        use gpui::size;
+
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, cx| Corner {
+            at_bottom,
+            long,
+            trigger: cx.focus_handle(),
+        });
+        window.simulate_resize(size(px(window_size.0), px(window_size.1)));
+        window.run_until_parked();
+        (page, window)
+    }
+
+    /// The frames a reveal or a placement asks for, which a test window
+    /// never draws on its own.
+    fn settle(page: &gpui::Entity<Corner>, window: &mut gpui::VisualTestContext) {
+        for _ in 0..3 {
+            page.update(window, |_, cx| cx.notify());
+            window.run_until_parked();
+        }
+    }
+
+    fn open_by_click(page: &gpui::Entity<Corner>, window: &mut gpui::VisualTestContext) {
+        let trigger = window.debug_bounds("trigger-box").expect("the trigger");
+        window.simulate_click(trigger.center(), gpui::Modifiers::none());
+        window.run_until_parked();
+        settle(page, window);
+    }
+
+    /// The bug hunt (visual #10): a status-bar menu opened down, ran off
+    /// the window and clamped back up over its own `⋯`.
+    #[gpui::test]
+    fn a_menu_at_the_bottom_opens_above_its_trigger(cx: &mut gpui::TestAppContext) {
+        let (page, window) = corner(cx, true, false, (400.0, 400.0));
+        open_by_click(&page, window);
+        let trigger = window.debug_bounds("trigger-box").expect("the trigger");
+        let menu = window.debug_bounds("menu-scroll").expect("the open menu");
+        assert!(
+            menu.bottom() <= trigger.top(),
+            "the menu stands clear above its trigger: menu {menu:?}, trigger {trigger:?}"
+        );
+        assert!(
+            menu.top() >= px(8.0 - 0.5),
+            "and inside the window: {menu:?}"
+        );
+    }
+
+    /// The bug hunt (visual #10): in a narrow Stream Manager a submenu
+    /// opened right, hit the edge and clamped back over its own menu.
+    #[gpui::test]
+    fn a_submenu_at_the_right_edge_opens_to_the_left(cx: &mut gpui::TestAppContext) {
+        let (page, window) = corner(cx, true, false, (400.0, 400.0));
+        open_by_click(&page, window);
+        let menu = window.debug_bounds("menu-scroll").expect("the open menu");
+        // Rest on the submenu row, the menu's first.
+        window.simulate_mouse_move(
+            gpui::point(menu.center().x, menu.top() + px(18.0)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        window.run_until_parked();
+        settle(&page, window);
+        let item = window
+            .debug_bounds("sub-item")
+            .expect("the open submenu's item");
+        assert!(
+            item.right() < menu.left(),
+            "the submenu stands left of its menu: item {item:?}, menu {menu:?}"
+        );
+    }
+
+    /// The bug hunt (visual #10): End (or Down past the rows a tall menu
+    /// shows) moved the focus out of sight.
+    #[gpui::test]
+    fn the_focused_row_scrolls_into_view(cx: &mut gpui::TestAppContext) {
+        let (page, window) = corner(cx, false, false, (400.0, 300.0));
+        let trigger = page.read_with(window, |page, _| page.trigger.clone());
+        window.update(|window, cx| trigger.focus(window, cx));
+        window.run_until_parked();
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        settle(&page, window);
+        window.simulate_keystrokes("end");
+        window.run_until_parked();
+        settle(&page, window);
+        let menu = window.debug_bounds("menu-scroll").expect("the open menu");
+        let last = window.debug_bounds("last-item").expect("the last row");
+        assert!(
+            last.top() >= menu.top() && last.bottom() <= menu.bottom(),
+            "the focused last row shows: row {last:?}, menu {menu:?}"
+        );
+    }
+
+    /// The bug hunt (visual #10): a long item label never wraps or ends in
+    /// an ellipsis, so in a narrow window it ran under the menu's edge and
+    /// pushed its row's mark (a status dot, a shortcut) out of sight.
+    #[gpui::test]
+    fn a_menu_fits_a_narrow_window(cx: &mut gpui::TestAppContext) {
+        let (page, window) = corner(cx, false, true, (240.0, 400.0));
+        open_by_click(&page, window);
+        let menu = window.debug_bounds("menu-scroll").expect("the open menu");
+        assert!(
+            menu.left() >= px(8.0 - 0.5) && menu.right() <= px(240.0 - 8.0 + 0.5),
+            "the menu keeps 8 px from each side: {menu:?}"
+        );
+        let mark = window.debug_bounds("end-mark").expect("the row's mark");
+        assert!(
+            mark.right() <= menu.right(),
+            "the long row keeps its mark in the menu: mark {mark:?}, menu {menu:?}"
+        );
     }
 }

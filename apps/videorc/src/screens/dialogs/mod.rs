@@ -51,10 +51,10 @@ pub fn after_open_change<T: 'static>(
 
 /// Enter submits here (Win11 VM grind B1): `child` answers the kit Dialog's
 /// `Confirm` with `submit` and stops it. Left to the Dialog, `Confirm` (its
-/// `enter` binding, on key down) closes the dialog with nothing submitted:
-/// from a single-line field, which hands Enter on, and from a focused footer
-/// button, which arms its own Enter click for key up, by when the dialog
-/// and the focus are gone.
+/// `enter` binding, on key down) goes on to the focused control: from a
+/// single-line field, which hands Enter on, it does nothing (it closed the
+/// dialog with nothing submitted until the bug hunt of 2026-12-19), and a
+/// focused footer button presses itself on key up.
 ///
 /// Wrap a dialog's text field and its primary footer button with the same
 /// `submit`, never Cancel. `submit` keeps the dialog open while it waits for
@@ -353,7 +353,7 @@ mod open_change_guard {
     ];
 
     /// Review of #3162: a dialog with a single-line field and no Enter
-    /// handling at all closes on Enter with nothing saved (Sound, Guest and
+    /// handling at all closed on Enter with nothing saved (Sound, Guest and
     /// Avatar rename had no `PressEnter`, so the guard above passed them).
     /// Every file with a Dialog and a single-line field answers the Dialog's
     /// `Confirm` ([`super::submit_on_enter`], [`super::hold_on_enter`], or its
@@ -409,7 +409,7 @@ mod open_change_guard {
         );
         assert!(
             no_enter.is_empty(),
-            "a dialog field's Enter closes the dialog with nothing saved: {no_enter:?}"
+            "a dialog field's Enter does nothing: {no_enter:?}"
         );
         assert!(
             no_focus.is_empty(),
@@ -554,16 +554,17 @@ mod enter_in_a_field {
         assert!(open, "the owner closes the dialog once the write lands");
     }
 
-    /// What the VM saw: left to the Dialog, Enter closes it and nothing is
-    /// submitted.
+    /// Left to the Dialog, Enter in a field does nothing: the VM saw it
+    /// close the dialog with nothing submitted, until the kit Dialog left
+    /// Enter to the focused control (bug hunt 2026-12-19, visual #2).
     #[gpui::test]
-    fn unanswered_enter_closes_the_dialog_without_submitting(cx: &mut TestAppContext) {
+    fn unanswered_enter_in_the_field_keeps_the_dialog(cx: &mut TestAppContext) {
         let (view, window) = open(cx, false);
         window.simulate_input("Grind");
         press_enter(window);
         let (submits, _, open) = state(&view, window);
         assert!(submits.is_empty());
-        assert!(!open);
+        assert!(open, "Enter no longer throws the typed name away");
     }
 
     /// Review of #3162: Tab to Rename, then Enter. The Dialog's Confirm runs
@@ -587,17 +588,19 @@ mod enter_in_a_field {
         assert!(open);
     }
 
-    /// The control: left to the Dialog, Enter on the focused button closes
-    /// the dialog on key down, and the button's key-up click finds the focus
-    /// gone: nothing renamed.
+    /// Left to the Dialog, Enter on the focused button presses it, once:
+    /// it closed the dialog on key down, and the button's key-up click found
+    /// the focus gone, until the kit Dialog left Enter to the focused control
+    /// (bug hunt 2026-12-19, visual #2: "End livestream" cancelled).
     #[gpui::test]
-    fn unanswered_enter_on_the_button_closes_without_renaming(cx: &mut TestAppContext) {
+    fn unanswered_enter_on_the_button_presses_it(cx: &mut TestAppContext) {
         let (view, window) = open(cx, false);
         window.simulate_input("Grind");
         focus_the_button(&view, window);
         press_enter(window);
-        let (submits, _, open) = state(&view, window);
-        assert!(submits.is_empty(), "{submits:?}");
-        assert!(!open);
+        let (submits, submitted, open) = state(&view, window);
+        assert_eq!(submits, ["click"], "the button's own click, once");
+        assert_eq!(submitted.as_deref(), Some("Grind"));
+        assert!(open);
     }
 }

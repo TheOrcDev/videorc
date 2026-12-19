@@ -1728,7 +1728,18 @@ impl Render for StreamManager {
                         },
                     ))
                     .child(self.person_card.clone())
-                    .child(self.notices.read(cx).toasts())
+                    // The toasts stay with assistive technology while a
+                    // dialog (the narrow person card, Sidekick's consent)
+                    // leaves the rest of the window out, as in the main
+                    // window's shell (W193).
+                    .child(
+                        div()
+                            .id("toast-layer")
+                            .absolute()
+                            .inset_0()
+                            .aria_exposed_behind_modal()
+                            .child(self.notices.read(cx).toasts()),
+                    )
                     .when_some(marker, |root, color| {
                         root.child(div().absolute().inset_0().bg(color))
                     }),
