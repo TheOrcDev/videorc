@@ -249,7 +249,7 @@ export const ROWS = [
   // P134's own line: the state fails (and with it this line) when the slot is off screen, collapsed or not at the
   // canvas's aspect.
   control('P134', 'The docked slot keeps the canvas aspect', ['ps-slot'], '^Pop out$', 'button'),
-  control('P140', '"Close Preview"', DOCKED, '^Close Preview$', 'button'),
+  control('P140', '"Close"', DOCKED, '^Close$', 'button'),
   text(
     'P147',
     '"The Show stage replaces the Preview…"',
