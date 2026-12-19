@@ -1,10 +1,18 @@
 //! Stream details thumbnail field (`ThumbnailField`, P758-P763).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{AnyElement, Context, ObjectFit, PathPromptOptions, Window, div, img, prelude::*, px};
+use tokio::sync::watch;
+use videorc_app_core::BackendState;
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details::{self, ThumbnailField};
+use videorc_app_core::livestream::scheduled_copy;
+use videorc_app_core::resources::{
+    capability::{IssueOptions, ResourceKind},
+    issue_capability,
+};
 use videorc_kit::button::{Button, ButtonVariant};
 use videorc_kit::field::Field as KitField;
 use videorc_kit::icon::{IconName, icon};
@@ -12,11 +20,44 @@ use videorc_kit::label::static_text_with_id;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{radius, text};
 
-use super::DestinationsPanel;
+use super::{AppStudio, DestinationsPanel};
 
 /// Managed subdirectory holding imported livestream thumbnails
 /// (`VIDEORC_MANAGED_THUMBNAIL_ROOT`).
 const MANAGED_THUMBNAIL_DIR: &str = "scheduled-thumbnails";
+
+/// Choose thumbnail… for Stream details and Schedule: the picked file's
+/// single-use `input-file` capability, issued on the admin credential of the
+/// backend that is ready now, then `scheduledThumbnail.import` with it (the
+/// backend refuses a raw path on the Studio's credential, plan 260 S1.5b),
+/// as Images, Sounds and the Library import theirs. Answers the stored
+/// asset id, or the words the field shows under Thumbnail. Runs on the
+/// tokio runtime (the admin request is a socket).
+pub(super) async fn import_thumbnail_file(
+    studio: Arc<AppStudio>,
+    backend: watch::Receiver<BackendState>,
+    path: PathBuf,
+) -> Result<String, String> {
+    let bootstrap = backend
+        .borrow()
+        .bootstrap()
+        .cloned()
+        .ok_or_else(|| scheduled_copy::RECONNECTING.to_string())?;
+    let (_, issued) = issue_capability(
+        &bootstrap,
+        &path,
+        ResourceKind::InputFile,
+        IssueOptions::default(),
+    )
+    .await
+    .map_err(|error| {
+        eprintln!("[videorc-app] Choose thumbnail: no file capability ({error})");
+        page_copy::THUMBNAIL_IMPORT_FAILED.to_string()
+    })?;
+    studio
+        .import_scheduled_thumbnail_result(&issued.capability_id)
+        .await
+}
 
 /// Cached disk probe for the currently selected thumbnail asset id so paint
 /// frames never stat or decode headers repeatedly.
@@ -277,6 +318,8 @@ impl DestinationsPanel {
             prompt: Some(page_copy::CHOOSE_THUMBNAIL.into()),
         });
         let studio = self.studio.clone();
+        let backend = self.backend.clone();
+        let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let paths = picked.await;
             let Ok(Ok(Some(paths))) = paths else {
@@ -285,8 +328,10 @@ impl DestinationsPanel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let path_str = path.to_string_lossy().to_string();
-            let result = studio.import_scheduled_thumbnail_result(&path_str).await;
+            let result = runtime
+                .spawn(import_thumbnail_file(studio, backend, path))
+                .await
+                .unwrap_or_else(|_| Err(scheduled_copy::RECONNECTING.to_string()));
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {

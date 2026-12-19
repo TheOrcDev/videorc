@@ -120,6 +120,9 @@ pub struct DestinationsPanel {
     active: bool,
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
+    /// The backend that is ready now: Choose thumbnail… issues the picked
+    /// file's capability on its admin credential.
+    backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
     user_data_dir: PathBuf,
     tab: DestinationsTab,
     memory: PageMemory,
@@ -277,6 +280,7 @@ impl DestinationsPanel {
     pub fn new(
         studio: Arc<AppStudio>,
         runtime: tokio::runtime::Handle,
+        backend: tokio::sync::watch::Receiver<videorc_app_core::BackendState>,
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -369,6 +373,7 @@ impl DestinationsPanel {
             active: false,
             studio,
             runtime,
+            backend,
             user_data_dir,
             tab: DestinationsTab::Setup,
             memory: PageMemory::default(),
