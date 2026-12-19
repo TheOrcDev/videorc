@@ -13,6 +13,7 @@ use videorc_protocol::{RecordingStatus, VideoPreset};
 use super::*;
 use crate::notices::{AudioIssue, MICROPHONE_SILENT_CODE, RuntimeActivity};
 use crate::studio::health::DIAGNOSTICS_STATS_EVENT;
+use crate::studio::remote::ProgramOverlays;
 use crate::studio::session::{
     RecordingFailedNotice, SessionActivity, SessionStartFailure, SessionStartFailureKind,
     initial_status,
@@ -213,6 +214,124 @@ fn a_scene_source_turned_off_blocks_both_starts() {
         record_blocked_reason(&off, &none()).as_deref(),
         Some(source_off_copy::CAMERA)
     );
+}
+
+/// Nothing past the scene: both lists read, no takeover, no banner.
+fn no_overlays() -> ProgramOverlays {
+    ProgramOverlays {
+        known: true,
+        takeover_on_air: false,
+        banner_shown: false,
+    }
+}
+
+fn all_off(preset: &str) -> StudioSnapshot {
+    let mut off = idle();
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": preset });
+    off.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraOff": true });
+    off
+}
+
+/// Audit U20: the empty Preview says why only while nothing the layout
+/// shows is on, never over a picture and never while a session runs.
+#[test]
+fn the_empty_preview_says_why_only_when_the_scene_shows_nothing() {
+    let clear = no_overlays();
+    let mut off = all_off("screen-camera");
+    assert_eq!(
+        preview_empty_reason(&off, clear).as_deref(),
+        Some(source_off_copy::BOTH)
+    );
+    // Screen only, with Screen set to None: nothing to show either.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-only" });
+    off.settings.capture_doc["sources"] = json!({ "captureOff": true });
+    assert_eq!(
+        preview_empty_reason(&off, clear).as_deref(),
+        Some(source_off_copy::SCREEN)
+    );
+    // Camera only, with the camera off.
+    off.settings.capture_doc["layout"] = json!({ "layoutPreset": "camera-only" });
+    off.settings.capture_doc["sources"] = json!({ "cameraOff": true });
+    assert_eq!(
+        preview_empty_reason(&off, clear).as_deref(),
+        Some(source_off_copy::CAMERA)
+    );
+
+    // Screen + camera with a screen still chosen: the camera is off, but
+    // the screen is a picture, so the Preview keeps it (Record still says
+    // why in the inspector).
+    let mut screen_on = idle();
+    screen_on.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    screen_on.settings.capture_doc["sources"] = json!({
+        "captureOff": true, "screenId": "screen:screencapturekit:1", "cameraOff": true
+    });
+    assert_eq!(
+        record_blocked_reason(&screen_on, &none()).as_deref(),
+        Some(source_off_copy::CAMERA)
+    );
+    assert_eq!(preview_empty_reason(&screen_on, clear), None);
+
+    // Nothing turned off: no empty state.
+    assert_eq!(preview_empty_reason(&idle(), clear), None);
+
+    // A session running or on its way always shows the program.
+    let mut running = with_status(status(RecordingState::Recording, false));
+    running.settings.capture_doc["layout"] = json!({ "layoutPreset": "screen-camera" });
+    running.settings.capture_doc["sources"] = json!({ "captureOff": true, "cameraOff": true });
+    assert_eq!(preview_empty_reason(&running, clear), None);
+    let mut starting = all_off("screen-camera");
+    starting.session.start_pending = true;
+    assert_eq!(preview_empty_reason(&starting, clear), None);
+
+    // The engine away: the startup card speaks, not the empty state.
+    let mut away = all_off("screen-camera");
+    away.connection = Connection::Waiting;
+    assert_eq!(preview_empty_reason(&away, clear), None);
+}
+
+/// Review of #3227: with every source off the compositor still draws the
+/// scene's background and the banners, so a scene with either shows them,
+/// never the card. A takeover covers the scene, and lists not read yet
+/// count as drawn.
+#[test]
+fn the_empty_preview_never_covers_a_background_a_banner_or_a_takeover() {
+    let background = json!({ "assetId": "aurora", "fit": "fill" });
+    // Background only, as the last commit drew it.
+    let mut committed = all_off("screen-camera");
+    committed.scenes.working_background = Some(background.clone());
+    assert_eq!(preview_empty_reason(&committed, no_overlays()), None);
+    // Background only, in the working look.
+    let mut working = all_off("screen-camera");
+    working.scenes.working_visual = Some(json!({ "background": background.clone() }));
+    assert_eq!(preview_empty_reason(&working, no_overlays()), None);
+    // Background only, in the capture config.
+    let mut config = all_off("screen-camera");
+    config.settings.capture_doc["background"] = background;
+    assert_eq!(preview_empty_reason(&config, no_overlays()), None);
+    // A null background is no background.
+    let mut null = all_off("screen-camera");
+    null.scenes.working_visual = Some(json!({ "background": null }));
+    null.settings.capture_doc["background"] = serde_json::Value::Null;
+    assert_eq!(
+        preview_empty_reason(&null, no_overlays()).as_deref(),
+        Some(source_off_copy::BOTH)
+    );
+
+    let off = all_off("screen-camera");
+    // Banner only.
+    let banner = ProgramOverlays {
+        banner_shown: true,
+        ..no_overlays()
+    };
+    assert_eq!(preview_empty_reason(&off, banner), None);
+    // A takeover on air.
+    let takeover = ProgramOverlays {
+        takeover_on_air: true,
+        ..no_overlays()
+    };
+    assert_eq!(preview_empty_reason(&off, takeover), None);
+    // The lists not read yet (or a read failed): unknown counts as drawn.
+    assert_eq!(preview_empty_reason(&off, ProgramOverlays::default()), None);
 }
 
 #[test]

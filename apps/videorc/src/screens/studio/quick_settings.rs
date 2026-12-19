@@ -44,7 +44,7 @@ use videorc_kit::navigable_row::NavigableRow;
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::popover::Popover;
 use videorc_kit::select::Select;
-use videorc_kit::shortcut_keys::{label as shortcut_label, parse_accelerator};
+use videorc_kit::shortcut_keys::{ShortcutKeys, label as shortcut_label, parse_accelerator};
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Theme, size, text};
 
@@ -117,16 +117,21 @@ fn section_view(
 
 /// The Chat row's value and its hint (plan 213 B1, `ChatDoorRow`): "3 new"
 /// while a livestream with chat is on air, with "Open Stream Manager" on
-/// hover; else the door and its key, "Stream Manager · Ctrl+Shift+J" ("·
-/// ⇧⌘J" on a Mac), the key printed as `ShortcutKeys` prints it, with the
-/// whole sentence on hover for when the inspector cuts the value. The
-/// accelerator is `door.accelerator`, as Electron prints it: the menu's
-/// binding sits behind the shell's modal gate, which the keymap only
-/// reports to a focused view.
-fn chat_door_value(new_label: Option<&str>, accelerator: &str, mac: bool) -> (String, String) {
+/// hover; else where chat is, "In Stream Manager", with its key as a chip
+/// after the words (`chat_row`, the UI audit's U14: never the window's name
+/// and key glued as one value) and the whole sentence, key and all, on
+/// hover. The bool says whether the row shows the key chip. The accelerator
+/// is `door.accelerator`, as Electron prints it: the menu's binding sits
+/// behind the shell's modal gate, which the keymap only reports to a
+/// focused view.
+fn chat_door_value(
+    new_label: Option<&str>,
+    accelerator: &str,
+    mac: bool,
+) -> (String, String, bool) {
     let open = section_copy::OPEN_STREAM_MANAGER;
     if let Some(new_label) = new_label {
-        return (new_label.to_string(), open.to_string());
+        return (new_label.to_string(), open.to_string(), false);
     }
     let strokes = parse_accelerator(accelerator, mac);
     let key = shortcut_label(
@@ -136,8 +141,9 @@ fn chat_door_value(new_label: Option<&str>, accelerator: &str, mac: bool) -> (St
         mac,
     );
     (
-        format!("{} · {key}", section_copy::STREAM_MANAGER),
+        section_copy::IN_STREAM_MANAGER.to_string(),
         format!("{open} · {key}"),
+        true,
     )
 }
 
@@ -789,16 +795,21 @@ impl QuickSettingsSection {
     }
 
     fn chat_row(&self, t: &Theme, cx: &mut Context<Self>) -> NavigableRow {
-        let (value, hint) = chat_door_value(
+        let accelerator = self.view.chat.accelerator;
+        let (value, hint, keys) = chat_door_value(
             self.view.chat.new_label.as_deref(),
-            self.view.chat.accelerator,
+            accelerator,
             cfg!(target_os = "macos"),
         );
-        // A text value, so the row's rule holds: "Chat" keeps its width and
-        // the value gives way with an ellipsis (W200: as a composed control
-        // it kept its width and "Chat" read ".." beside Windows' longer
-        // "Ctrl+Shift+J" in the 320 px inspector). The hint has every word.
+        // A text value with the key as the row's own chip, so the row's rule
+        // holds: "Chat" and the chip keep their width and the words give way
+        // with an ellipsis (W200: as a composed control it kept its width and
+        // "Chat" read ".." beside Windows' longer "Ctrl+Shift+J" in the 320 px
+        // inspector). The hint has every word.
         NavigableRow::new("quick-settings-chat", section_copy::CHAT, value)
+            .when(keys, |row| {
+                row.keys(ShortcutKeys::accelerator(accelerator).id("quick-settings-chat-keys"))
+            })
             .hint([hint])
             .icon(icon(IconName::ChatCircle, 16., hsla(t.muted_foreground)))
             .on_navigate(cx.listener(|section, _, _, cx| {
@@ -838,21 +849,26 @@ mod tests {
 
     /// W200: the door reads as one text value, so the row keeps "Chat" and
     /// cuts the value with an ellipsis; the hint keeps every word.
+    /// U14: the value says where chat is, and the key is its own chip
+    /// (never "Stream Manager · ⇧⌘J" glued as one value); the hint keeps
+    /// every word.
     #[test]
-    fn the_chat_door_is_words_with_its_key() {
+    fn the_chat_door_says_where_chat_is_with_its_key_apart() {
         let accelerator = "CommandOrControl+Shift+J";
         assert_eq!(
             chat_door_value(None, accelerator, false),
             (
-                "Stream Manager · Ctrl+Shift+J".to_string(),
-                "Open Stream Manager · Ctrl+Shift+J".to_string()
+                "In Stream Manager".to_string(),
+                "Open Stream Manager · Ctrl+Shift+J".to_string(),
+                true
             )
         );
         assert_eq!(
             chat_door_value(None, accelerator, true),
             (
-                "Stream Manager · ⇧⌘J".to_string(),
-                "Open Stream Manager · ⇧⌘J".to_string()
+                "In Stream Manager".to_string(),
+                "Open Stream Manager · ⇧⌘J".to_string(),
+                true
             )
         );
     }
@@ -861,7 +877,11 @@ mod tests {
     fn new_messages_on_air_read_their_count() {
         assert_eq!(
             chat_door_value(Some("3 new"), "CommandOrControl+Shift+J", false),
-            ("3 new".to_string(), "Open Stream Manager".to_string())
+            (
+                "3 new".to_string(),
+                "Open Stream Manager".to_string(),
+                false
+            )
         );
     }
 }

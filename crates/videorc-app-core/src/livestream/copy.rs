@@ -66,8 +66,11 @@ pub const AUTH_STREAM_KEY: &str = "Stream key";
 pub const X_AUTH_SIGN_IN: &str = "Sign in · Chat works";
 pub const X_AUTH_STREAM_KEY: &str = "Stream key · No chat";
 
-/// The row's inline context when it connects with a key.
+/// The key field's label in an open stream-key destination.
 pub const ROW_STREAM_KEY: &str = "Stream key";
+/// The row's state when nothing else names it (audit U10): set up, or not.
+pub const ROW_READY: &str = "Ready";
+pub const ROW_NOT_SET_UP: &str = "Not set up";
 /// The vertical twin's 9:16, in words beside how it connects (V-2).
 pub const ROW_VERTICAL: &str = "9:16";
 
@@ -354,8 +357,10 @@ pub const LOADING_DETAILS: &str = "Loading stream details…";
 pub const THUMBNAIL_ALT: &str = "Livestream thumbnail";
 pub const DETAILS_FOR_EACH: &str = "Details for each destination";
 pub const NEEDS_ATTENTION: &str = "Needs attention";
+/// Under the list on the Destinations page itself (audit U10): only these
+/// four carry details of their own, so the line names them.
 pub const TURN_ON_FOR_DETAILS: &str =
-    "Turn on YouTube, Twitch, Kick or X in Destinations to set details for each.";
+    "Turn on YouTube, Twitch, Kick or X above to set details for each.";
 pub const CUSTOM_TITLE: &str = "Custom title and description";
 pub fn custom_title_for(label: &str) -> String {
     format!("Custom title and description for {label}")

@@ -60,6 +60,16 @@ pub(super) struct ListsHeard {
     pub(super) buddy_live: bool,
 }
 
+/// Audit U20: which of this connection's list reads answered (an event that
+/// said the list counts as read too). The Preview's empty state needs both
+/// to know the program draws no takeover and no banner; a read still on its
+/// way or failed keeps the state away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ListsRead {
+    pub(super) active_takeover: bool,
+    pub(super) banners: bool,
+}
+
 /// `{id, name}` of each entry with a string id (the takeovers, a board's
 /// sounds). `None` when it isn't a list.
 pub fn named_list(value: &Value) -> Option<Vec<RemoteNamed>> {
@@ -164,6 +174,7 @@ impl<B: StudioBackend> Studio<B> {
                 if let Some(banners) = banner_list(payload) {
                     self.edit_remote(|remote| {
                         remote.heard.banners = true;
+                        remote.read.banners = true;
                         remote.extras.banners = banners;
                     });
                 }
@@ -204,6 +215,7 @@ impl<B: StudioBackend> Studio<B> {
         let active = active_takeover_of(payload);
         self.edit_remote(|remote| {
             remote.heard.active_takeover = true;
+            remote.read.active_takeover = true;
             remote.extras.active_takeover_id = active;
         });
     }
@@ -283,6 +295,7 @@ impl<B: StudioBackend> Studio<B> {
             Ok(active) => {
                 let active = active.map(|screen| screen.id);
                 self.take_list_read(generation, |remote| {
+                    remote.read.active_takeover = true;
                     if !remote.heard.active_takeover {
                         remote.extras.active_takeover_id = active;
                     }
@@ -294,6 +307,7 @@ impl<B: StudioBackend> Studio<B> {
             Ok(list) => {
                 if let Some(banners) = banner_list(&list) {
                     self.take_list_read(generation, |remote| {
+                        remote.read.banners = true;
                         if !remote.heard.banners {
                             remote.extras.banners = banners;
                         }

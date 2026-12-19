@@ -6,7 +6,7 @@
 //!
 //! - [`session_finished`]: a lost microphone takes its ended words, the
 //!   session's open problems end with it, and a take that saved a file is
-//!   "Recording saved" with Play and Open in Library (D13: behind the bell,
+//!   "Recording saved" with Play and Show in Finder (D13: behind the bell,
 //!   and briefly up while idle, because the streamer just pressed Stop).
 //! - [`route_session_health_event`]: one `health` event of the running
 //!   session, to the Clips ring, the toast, the quality notice or the table.
@@ -35,7 +35,7 @@ use crate::notices::toasts::{
     MicrophoneNotice, MicrophonePhase, Notice, NoticeAction, NoticeKind, RuntimeActivity,
     recording_startup_health_toast,
 };
-use crate::notices::types::{Action, ActionKind, Input};
+use crate::notices::types::{Action, ActionKind, Input, State};
 
 fn action(id: &str, label: &str, kind: ActionKind) -> Action {
     Action {
@@ -45,23 +45,52 @@ fn action(id: &str, label: &str, kind: ActionKind) -> Action {
     }
 }
 
-/// `recording-saved:{session}`.
+/// `recording-saved:{session}`: the take's one entry (UI audit U8). Its MP4
+/// export runs, then is done or failed, on the same key
+/// ([`super::work::mp4_key`]), so a stop leaves one entry per take.
 pub fn recording_saved_key(session_id: Option<&str>) -> String {
     format!("recording-saved:{}", session_id.unwrap_or(CURRENT_SESSION))
 }
 
-/// The "Recording saved" entry: Play and Open in Library, once.
+/// The take's buttons: Play, and its file in the file manager. A take with
+/// no id has no file to reveal, so its second button is the Library.
+pub fn take_actions(session_id: Option<&str>) -> Vec<Action> {
+    vec![
+        action("play", "Play", ActionKind::Fix),
+        match session_id {
+            Some(_) => action("reveal", reveal_label(), ActionKind::Fix),
+            None => action("open-library", "Open in Library", ActionKind::Door),
+        },
+    ]
+}
+
+/// The "Recording saved" entry: Play and Show in Finder, once.
 pub fn recording_saved(session_id: Option<&str>) -> Input {
     Input {
         key: recording_saved_key(session_id),
         kind: "recording-saved".into(),
         title: "Recording saved".into(),
-        actions: vec![
-            action("play", "Play", ActionKind::Fix),
-            action("open-library", "Open in Library", ActionKind::Door),
-        ],
+        actions: take_actions(session_id),
         once: true,
         ..Input::default()
+    }
+}
+
+/// Stop's "Recording saved" on the take's entry. The session's end and the
+/// MP4 export arrive on two channels in either order (U8 review):
+/// - A failed export stays as it is: "MP4 export failed" is what the
+///   streamer must see.
+/// - A finished export already reads "Recording saved": the entry stays as
+///   it is, and Stop's answer pops it up once if nothing has yet.
+/// - A take the streamer cleared stays cleared.
+pub fn publish_recording_saved(store: &mut Store, session_id: Option<&str>, now: u64) {
+    let key = recording_saved_key(session_id);
+    match store.state_of(&key) {
+        Some(State::Failed) => {}
+        Some(State::Done) => store.pop_up_once(&key, "recording-saved", now),
+        // A take with no id shares its key with every other one.
+        None if session_id.is_some() && store.was_cleared(&key) => {}
+        _ => store.publish(recording_saved(session_id), now),
     }
 }
 
@@ -91,7 +120,7 @@ pub fn session_finished(
     // Plan 218, plan 250: the session's open problems end with it.
     session_ended_notifications(store, activity.is_live(), now);
     if activity.saves_recording() {
-        store.publish(recording_saved(session_id), now);
+        publish_recording_saved(store, session_id, now);
     }
     ended
 }
@@ -286,6 +315,10 @@ pub fn session_press(key: &str, action_id: &str) -> Option<SessionPress> {
                 None => SessionPress::OpenLibrary { session_id: None },
             }),
             "open-library" => Some(SessionPress::OpenLibrary { session_id }),
+            "reveal" => Some(match session_id {
+                Some(session_id) => SessionPress::Reveal { session_id },
+                None => SessionPress::OpenLibrary { session_id: None },
+            }),
             _ => None,
         };
     }
@@ -443,6 +476,12 @@ mod tests {
             })
         );
         assert_eq!(
+            session_press(&saved.key, "reveal"),
+            Some(SessionPress::Reveal {
+                session_id: "take-1".into()
+            })
+        );
+        assert_eq!(
             session_press(&saved.key, "open-library"),
             Some(SessionPress::OpenLibrary {
                 session_id: Some("take-1".into())
@@ -510,11 +549,12 @@ mod tests {
                 Some(NoticeAction::PlayRecording {
                     session_id: Some("take-1".into())
                 }),
-                Some(NoticeAction::OpenLibrary {
-                    session_id: Some("take-1".into())
+                Some(NoticeAction::RevealSession {
+                    session_id: "take-1".into()
                 }),
             ]
         );
+        assert_eq!(entry.actions[1].label, reveal_label());
         // Without an id, Play is the Library, as Electron's.
         let unnamed = recording_saved(None);
         for button in &unnamed.actions {

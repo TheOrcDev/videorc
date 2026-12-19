@@ -83,6 +83,8 @@ pub enum IconName {
     ImageBroken,
     /// `MicrophoneIcon` (Phosphor's Microphone).
     Microphone,
+    /// Phosphor's MicrophoneSlash: a microphone that is muted.
+    MicrophoneSlash,
     /// `RecordIcon` / `OutputIcon` (Phosphor's Record).
     Record,
     /// `SaveIcon` (Phosphor's FloppyDisk).
@@ -274,6 +276,9 @@ pub enum IconName {
     MonitorDuotone,
     /// `MicrophoneIcon` at duotone weight.
     MicrophoneDuotone,
+    /// Phosphor's MicrophoneSlash at duotone weight: the microphone's
+    /// mute toggle while muted.
+    MicrophoneSlashDuotone,
     /// `DesktopIcon` at duotone weight.
     DesktopDuotone,
     /// `SpeakerOnIcon` at duotone weight.
@@ -373,6 +378,7 @@ impl IconName {
             IconName::Trash => include_bytes!("../icons/trash.svg"),
             IconName::ImageBroken => include_bytes!("../icons/image-broken.svg"),
             IconName::Microphone => include_bytes!("../icons/microphone.svg"),
+            IconName::MicrophoneSlash => include_bytes!("../icons/microphone-slash.svg"),
             IconName::Record => include_bytes!("../icons/record.svg"),
             IconName::FloppyDisk => include_bytes!("../icons/floppy-disk.svg"),
             IconName::SpeakerHigh => include_bytes!("../icons/speaker-high.svg"),
@@ -473,6 +479,9 @@ impl IconName {
             IconName::VideoCameraDuotone => include_bytes!("../icons/video-camera-duotone.svg"),
             IconName::MonitorDuotone => include_bytes!("../icons/monitor-duotone.svg"),
             IconName::MicrophoneDuotone => include_bytes!("../icons/microphone-duotone.svg"),
+            IconName::MicrophoneSlashDuotone => {
+                include_bytes!("../icons/microphone-slash-duotone.svg")
+            }
             IconName::DesktopDuotone => include_bytes!("../icons/desktop-duotone.svg"),
             IconName::SpeakerHighDuotone => include_bytes!("../icons/speaker-high-duotone.svg"),
             IconName::SpeakerSlashDuotone => include_bytes!("../icons/speaker-slash-duotone.svg"),
