@@ -1112,8 +1112,9 @@ button is pressed. App changes, so that every line reaches the tree as text: eac
 
 `scripts/lib/parity-proof-quick-settings.mjs`: PASS 5/5 rows. P252, P255 and P256 are ticked on Windows. The camera is
 the debug fixture camera, put back to none afterwards. The Background row opens its popover, which Escape closes. The
-Chat row reads "Stream Manager · Ctrl+Shift+J" while idle. On air it reads "{n} new", as Electron's `chatDoorNewLabel`
-does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
+Chat row read "Stream Manager · Ctrl+Shift+J" while idle in that run; since the UI audit's U14 it reads "In Stream
+Manager" with Ctrl+Shift+J as a key chip, and the proof's row reads "Chat, In Stream Manager". On air it reads
+"{n} new", as Electron's `chatDoorNewLabel` does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
 `liveChat.snapshot`; both are cleared afterwards. The snapshot's messages are the starting point, so the proof reads
 "Chat, 0 new".
 
@@ -2016,7 +2017,7 @@ until the runtime, visual and accessibility checks above can run.
 | P253 | Background stage warning line | Effect stage covering or can't run | `renderer/components/studio/quick-settings.tsx:284` | [x] | [x] | [x] |
 | P254 | System effect info line | macOS Video Effects / Windows Studio Effects altering camera *(macOS + Windows)* | `renderer/components/studio/quick-settings.tsx:254` | [x] | [x] | n/a |
 | P255 | "Captions" row | Captions status; opens Captions panel | `renderer/components/studio/quick-settings.tsx:123` | [x] | [x] | [x] |
-| P256 | "Chat" door row | "n new" or "Stream Manager · ⌘⇧J"; opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [x] | [x] |
+| P256 | "Chat" door row | "n new" or "In Stream Manager" with its key as a chip (UI audit U14); opens it | `renderer/components/studio/quick-settings.tsx:145` | [x] | [x] | [x] |
 
 ### Camera background popover (opened from Camera row)
 
