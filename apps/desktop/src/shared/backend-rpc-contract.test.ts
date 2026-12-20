@@ -4010,6 +4010,30 @@ describe('display identity contracts (plan 213 F1)', () => {
   })
 })
 
+describe('built-in camera contracts (plan 263 R3)', () => {
+  it('accepts the built-in camera mark on a listed camera, never null', () => {
+    const camera = {
+      id: 'camera:avfoundation:1',
+      name: 'FaceTime HD Camera',
+      kind: 'camera',
+      status: 'available'
+    }
+    for (const builtin of [true, false]) {
+      const payload = { devices: [{ ...camera, builtin }], warnings: [] }
+      expect(validateBackendRpcResult('devices.list', payload)).toEqual(payload)
+      expect(validateBackendEventPayload('devices.changed', payload)).toEqual(payload)
+    }
+    for (const builtin of [null, 'true', 1]) {
+      expect(() =>
+        validateBackendRpcResult('devices.list', {
+          devices: [{ ...camera, builtin }],
+          warnings: []
+        })
+      ).toThrow()
+    }
+  })
+})
+
 describe('app window source contracts (plan 210 S1)', () => {
   it('accepts legacy and app-aware devices, rejecting null metadata', () => {
     const device = {

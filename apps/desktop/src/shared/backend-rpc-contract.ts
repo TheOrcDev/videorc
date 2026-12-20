@@ -1445,6 +1445,8 @@ const deviceSchema = objectSchema(
     windowTitle: optionalText,
     // Plan 213 F1: a display's UUID, its identity across reconnects.
     displayUuid: optionalText,
+    // Plan 263 R3: cameras only, the computer's built-in camera.
+    builtin: optionalSchema(booleanSchema),
     id: boundedString,
     name: boundedString,
     kind: enumSchema(['screen', 'window', 'camera', 'microphone', 'system-audio']),
