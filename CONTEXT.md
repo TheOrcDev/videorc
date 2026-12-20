@@ -231,6 +231,16 @@ Windows and Linux) until changed in Settings → Shortcuts, and on macOS a
 password manager in front hides the screen too. Plan 210.
 _Avoid_: blur (it isn't live), privacy mode, BRB (that's a takeover), censor
 
+**Focus zoom**:
+Eases the scene's screen or window into a zoom around the pointer (1.5×, 2×
+or 3×) on every output except the Screen file, follows the pointer calmly,
+and eases back out on the next press; the camera and banners stay where
+they are. Its key is Control-Option-Z (Ctrl+Alt+Z on Windows and Linux)
+until changed in Settings → Shortcuts; the Studio's Zoom toggle under the
+Preview, the status bar's "Zoom 2×" chip and ⌘K mirror it. Hide screen and
+a scene without a screen end it. Plan 269.
+_Avoid_: magnifier, spotlight, zoom to cursor, punch-in
+
 **Source**:
 A capture input: a screen or window, a camera, a microphone, system audio.
 _Avoid_: input, feed

@@ -8,6 +8,7 @@ use gpui::{AnyElement, Context, Role, SharedString, Window, div, prelude::*, px}
 use serde_json::{Map, json};
 use videorc_app_core::editor::inspector::copy as inspector_copy;
 use videorc_app_core::nav::PageId;
+use videorc_app_core::studio::settings::SCENE_TRANSITION_SPEEDS;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::{Label, static_text};
@@ -251,7 +252,10 @@ impl ScenePage {
         }
 
         // P511: Animate scene changes.
-        let animate_page = page;
+        let animate_page = page.clone();
+        let speed_page = page;
+        let animate_on = view.animate;
+        let speed_ms = self.model.transition_speed_ms;
         section = section.child(
             SettingsRow::new("animate-scene-changes", copy::ANIMATE)
                 .flush(true)
@@ -265,6 +269,27 @@ impl ScenePage {
                         }),
                 ),
         );
+        // Plan 269 S5: the glide's speed, while it is on.
+        if animate_on {
+            let mut speed = SegmentedControl::new("scene-transition-speed-control")
+                .accessibility_label(copy::SPEED)
+                .fit(true)
+                .value(Some(speed_ms.to_string()));
+            for (ms, name) in SCENE_TRANSITION_SPEEDS {
+                speed = speed.option(Segment::new(ms.to_string(), name));
+            }
+            let speed = speed.on_change(move |value, _, cx| {
+                if let Ok(ms) = value.parse::<u32>() {
+                    let _ = speed_page.update(cx, |page, _| page.set_transition_speed(ms));
+                }
+            });
+            section = section.child(
+                SettingsRow::new("scene-transition-speed", copy::SPEED)
+                    .flush(true)
+                    .description(copy::SPEED_DESCRIPTION)
+                    .child(speed),
+            );
+        }
         section.into_any_element()
     }
 
@@ -327,6 +352,15 @@ impl ScenePage {
         self.run(async move {
             let ok = studio.apply_camera_preset(patch, false).await;
             eprintln!("[videorc-app] Scene framing: {ok}");
+        });
+    }
+
+    /// Plan 269 S5: Quick, Smooth or Slow.
+    fn set_transition_speed(&self, ms: u32) {
+        let studio = self.studio.clone();
+        self.run(async move {
+            let result = studio.set_scene_transition_speed(ms).await;
+            eprintln!("[videorc-app] Scene transition speed: {result:?}");
         });
     }
 

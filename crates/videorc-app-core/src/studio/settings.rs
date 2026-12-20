@@ -367,6 +367,15 @@ impl SettingWrite {
 /// defaultSettings)`), every field kept as stored, and written back whole
 /// (`JSON.stringify(settings)`) after each change. The accessors read each
 /// field the way the renderer's consumers do.
+/// Plan 269 S5: the Move transition's speeds, in ms, with their names.
+pub const SCENE_TRANSITION_SPEEDS: [(u32, &str); 3] = [
+    (200, "Quick"),
+    (SCENE_TRANSITION_SMOOTH_MS, "Smooth"),
+    (500, "Slow"),
+];
+/// The default speed, the 0.9.63 glide's.
+pub const SCENE_TRANSITION_SMOOTH_MS: u32 = 320;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StudioSettings {
@@ -473,6 +482,27 @@ impl StudioSettings {
     /// Scene motion (`=== true`).
     pub fn animate_scene_changes(&self) -> bool {
         self.field("animateSceneChanges") == Some(&Value::Bool(true))
+    }
+
+    /// Plan 269 S5: the Move transition's speed in ms (one of
+    /// [`SCENE_TRANSITION_SPEEDS`]); an unknown or missing value is Smooth.
+    pub fn scene_transition_speed_ms(&self) -> u32 {
+        self.field("sceneTransitionMs")
+            .and_then(Value::as_u64)
+            .and_then(|ms| {
+                SCENE_TRANSITION_SPEEDS
+                    .iter()
+                    .find(|(speed, _)| u64::from(*speed) == ms)
+                    .map(|(speed, _)| *speed)
+            })
+            .unwrap_or(SCENE_TRANSITION_SMOOTH_MS)
+    }
+
+    /// The `transitionMs` a scene commit sends: the speed with Move on,
+    /// nothing with Cut.
+    pub fn scene_transition_ms(&self) -> Option<u32> {
+        self.animate_scene_changes()
+            .then(|| self.scene_transition_speed_ms())
     }
 
     /// Chat in Studio (plan 204): `=== true`.
@@ -742,6 +772,29 @@ mod tests {
             delete: Vec::new(),
             writer: writer.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn cut_sends_no_transition_and_move_sends_its_speed() {
+        let mut studio = StudioSettings::default();
+        // Cut stays the default (owner call 2026-08-20, plan 269 D7).
+        assert_eq!(studio.scene_transition_ms(), None);
+        studio.set("animateSceneChanges", json!(true));
+        assert_eq!(studio.scene_transition_ms(), Some(320));
+        for (speed, _) in SCENE_TRANSITION_SPEEDS {
+            studio.set("sceneTransitionMs", json!(speed));
+            assert_eq!(studio.scene_transition_ms(), Some(speed));
+        }
+        // A speed the row never writes is Smooth, never a raw number.
+        studio.set("sceneTransitionMs", json!(5000));
+        assert_eq!(studio.scene_transition_ms(), Some(320));
+        studio.set("sceneTransitionMs", json!("fast"));
+        assert_eq!(studio.scene_transition_speed_ms(), 320);
+        // The speed is kept while Cut is on.
+        studio.set("sceneTransitionMs", json!(500));
+        studio.set("animateSceneChanges", json!(false));
+        assert_eq!(studio.scene_transition_ms(), None);
+        assert_eq!(studio.scene_transition_speed_ms(), 500);
     }
 
     #[test]

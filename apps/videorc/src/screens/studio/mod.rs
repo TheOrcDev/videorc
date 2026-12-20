@@ -1067,6 +1067,8 @@ impl StudioPage {
                 row.px(px(size::GUTTER)).pb(px(size::GUTTER))
             })
             .children(crate::ring_light::studio_control(cx))
+            // Plan 269 S2: Focus zoom beside it.
+            .children(crate::focus_zoom::studio_control(cx))
             .child(div().flex_1().min_w_0().children(end))
             .into_any_element()
     }

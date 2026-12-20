@@ -81,6 +81,10 @@ pub fn supported(action: &str) -> bool {
             | "layout-previous"
             | videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
     ) || action.starts_with("scene:")
+        // Plan 269 S1: only where the backend can read the pointer (macOS
+        // until S6), so the key is never taken from every app for nothing.
+        || (action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE
+            && cfg!(target_os = "macos"))
         || videorc_app_core::desktop::global_shortcuts::scene_slot_position(action).is_some()
 }
 impl ShortcutActions for StudioActions {
@@ -92,6 +96,16 @@ impl ShortcutActions for StudioActions {
         // hops there (`ring_light::request_toggle`).
         if action == videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE {
             crate::ring_light::request_toggle();
+            return;
+        }
+        // Plan 269 S1: Focus zoom is the backend's; the key only asks it.
+        if action == videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE {
+            let studio = self.studio.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = studio.toggle_focus_zoom().await {
+                    eprintln!("[videorc-app] Focus zoom key: {error}");
+                }
+            });
             return;
         }
         let studio = self.studio.clone();
@@ -806,6 +820,15 @@ mod tests {
             videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
         ));
         assert!(!super::supported("ring-light"));
+    }
+
+    /// Plan 269 S1: so is Focus zoom's, where the pointer can be read.
+    #[test]
+    fn the_focus_zoom_toggle_is_supported_on_macos() {
+        assert_eq!(
+            super::supported(videorc_app_core::desktop::global_shortcuts::FOCUS_ZOOM_TOGGLE),
+            cfg!(target_os = "macos")
+        );
     }
 
     use std::collections::BTreeMap;

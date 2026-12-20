@@ -101,6 +101,7 @@ pub mod cloud_program_health;
 pub mod dashboard;
 mod entitlements_feed;
 pub mod families;
+pub mod focus_zoom;
 pub mod follow_runner;
 pub mod gallery_show_stage;
 pub mod go_live;

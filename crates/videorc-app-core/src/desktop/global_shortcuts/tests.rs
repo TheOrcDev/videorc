@@ -341,6 +341,12 @@ fn on_wayland_it_warns_only_about_keys_someone_set() {
         registration_notice(&GlobalShortcutsConfig::default(), &unavailable),
         Some(RegistrationNotice::Withdraw)
     );
+    // Plan 269: nor does Focus zoom's default key; a key set for it does.
+    let set_zoom = config(json!({ "focusZoomToggle": "F14" }));
+    assert!(matches!(
+        registration_notice(&set_zoom, &unavailable),
+        Some(RegistrationNotice::Problem { .. })
+    ));
     let set_slot = config(json!({ "sceneSlots": { "1": "F13" } }));
     let set_record = config(json!({ "recordToggle": "Control+Shift+R" }));
     let set_hide = config(json!({ "screenHideToggle": "Control+Alt+H" }));
@@ -464,4 +470,34 @@ fn the_ring_light_toggle_is_a_gpui_action_unset_by_default() {
         global_shortcut_rows(false, false).last(),
         Some(&RING_LIGHT_TOGGLE)
     );
+}
+
+/// Plan 269 S1: Focus zoom's key is the GPUI app's own, on ⌃⌥Z unless the
+/// streamer chose another key or released it.
+#[test]
+fn focus_zoom_is_a_gpui_action_on_control_alt_z() {
+    assert!(is_global_shortcut_action(FOCUS_ZOOM_TOGGLE));
+    assert!(!FIXED_ACTIONS.contains(&FOCUS_ZOOM_TOGGLE));
+    assert_eq!(
+        global_shortcut_label(FOCUS_ZOOM_TOGGLE),
+        "Focus zoom in or out"
+    );
+    let defaults = global_shortcut_entries(&GlobalShortcutsConfig::default(), Some("darwin"));
+    assert!(defaults.contains(&(
+        FOCUS_ZOOM_TOGGLE.to_string(),
+        Some(DEFAULT_FOCUS_ZOOM_SHORTCUT.to_string())
+    )));
+    let chosen: GlobalShortcutsConfig =
+        serde_json::from_value(json!({ "focusZoomToggle": "F13" })).unwrap();
+    assert!(
+        global_shortcut_entries(&chosen, Some("linux"))
+            .contains(&(FOCUS_ZOOM_TOGGLE.to_string(), Some("F13".to_string())))
+    );
+    let released = with_global_shortcut(&GlobalShortcutsConfig::default(), FOCUS_ZOOM_TOGGLE, "");
+    assert_eq!(released.focus_zoom_toggle.as_deref(), Some(""));
+    assert!(
+        global_shortcut_entries(&released, Some("darwin"))
+            .contains(&(FOCUS_ZOOM_TOGGLE.to_string(), Some(String::new())))
+    );
+    assert!(global_shortcut_rows(false, false).contains(&FOCUS_ZOOM_TOGGLE));
 }

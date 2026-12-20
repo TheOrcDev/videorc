@@ -1397,6 +1397,62 @@ pub struct EditorChrome {
     pub slot_css_width: Option<f64>,
 }
 
+/// Plan 269: how Focus zoom's view follows the pointer.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FocusZoomFollow {
+    /// A wide still zone and a slow follow: typing and small clicks hold
+    /// the view still.
+    #[default]
+    Calm,
+    /// The pointer stays near the middle of the view.
+    Tight,
+}
+
+/// `compositor.focusZoom.set`: every field optional. `toggle` flips the
+/// current state (the key); `on` sets it. Neither keeps it and only changes
+/// the level or the follow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FocusZoomParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub toggle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FocusZoomFollow>,
+    /// Reduce Motion: cut in and out instead of easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant: Option<bool>,
+}
+
+/// Focus zoom as the backend holds it: the answer to
+/// `compositor.focusZoom.set` and `.get`, and the `focusZoom.changed` event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusZoomStatus {
+    pub on: bool,
+    pub level: f64,
+    pub follow: FocusZoomFollow,
+    /// Whether a press would zoom now.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// `test.focusZoom.pointer` (debug builds only): pins the pointer at a point
+/// of the zoomed source, 0 to 1 across it, or gives the real one back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FocusZoomPointerParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+}
+
 /// One frame of the Scene editor's live drag: the ghost rect of the dragged
 /// source plus the chrome to draw. Applied by the compositor at its snapshot
 /// choke point; never committed, never recorded. Without a `transform` the

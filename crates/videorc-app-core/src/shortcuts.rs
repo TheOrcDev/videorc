@@ -782,8 +782,9 @@ mod tests {
         });
         assert_eq!(view.global_description, GLOBAL_DESCRIPTION);
         // System audio is not here and nothing is bound to it.
-        // Electron's eight here, then the ring light's (plan 263 R5).
-        assert_eq!(view.action_rows.len(), 9);
+        // Electron's eight here, then the GPUI app's own: Focus zoom (plan
+        // 269) and the ring light (plan 263 R5).
+        assert_eq!(view.action_rows.len(), 10);
         let record = &view.action_rows[1];
         assert_eq!(record.label, "Record / stop recording");
         assert_eq!(record.value.as_deref(), Some("Cmd+Shift+R"));
@@ -815,7 +816,7 @@ mod tests {
         });
         assert_eq!(wayland.global_description, GLOBAL_DESCRIPTION_UNAVAILABLE);
         assert_eq!(wayland.unavailable.as_deref(), Some("No key grab here."));
-        assert_eq!(wayland.action_rows.len(), 10);
+        assert_eq!(wayland.action_rows.len(), 11);
         assert_eq!(
             wayland.scene_rows[0].value.as_deref(),
             Some("Control+Alt+Shift+1")

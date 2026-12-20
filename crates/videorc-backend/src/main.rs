@@ -110,6 +110,8 @@ mod ffmpeg;
 mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
+mod focus_zoom;
+mod focus_zoom_pointer;
 mod frame_store;
 mod html_overlay;
 mod join_chime;
@@ -6585,6 +6587,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scene.sources.reorder"
         | "scene.editor.draft.set"
         | "scene.editor.draft.clear"
+        // Plan 269 S1: Focus zoom in and out, and the debug pointer.
+        | "compositor.focusZoom.set"
+        | "test.focusZoom.pointer"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -6932,6 +6937,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cloud.recordings.downloads"
         | "cloud.iso.imports"
         | "compositor.status"
+        // Plan 269 S1: Focus zoom as the backend holds it.
+        | "compositor.focusZoom.get"
         | "preview.debug.sample"
         | "preview.camera.status"
         | "preview.screen.status"
@@ -15809,6 +15816,39 @@ async fn handle_text_message_with_role(
                         reason,
                     ),
                 },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "compositor.focusZoom.set" => {
+            match serde_json::from_value::<protocol::FocusZoomParams>(command.params) {
+                Ok(params) => {
+                    ServerResponse::ok(command.id, compositor::set_focus_zoom(state, params).await)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "compositor.focusZoom.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "compositor.focusZoom.get does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.focusZoom.pointer" => {
+            match serde_json::from_value::<protocol::FocusZoomPointerParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::set_focus_zoom_pointer_override(state, params).await,
+                ),
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

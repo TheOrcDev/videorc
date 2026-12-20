@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 use super::capture_config::simulcast_armed;
 use super::scene_switch::APPLY_LIVE_METHOD;
+use super::settings::StudioSettings;
 use super::vertical_stream::simulcast_leg_live_request_of;
 use super::{Connection, Inner, Studio, StudioBackend};
 use crate::scenes::v2::{Scene, layout_preset};
@@ -48,6 +49,14 @@ pub(super) struct VerticalLeg {
     own_screen_asked: Option<String>,
     /// The scene the drain puts on again with its own screen.
     own_screen_due: Option<String>,
+}
+
+/// Plan 269 S4: the `transitionMs` a vertical-leg request carries, the
+/// same as the program's commit (nothing with Cut). The key that skips an
+/// unchanged request is taken before it, so the speed never makes one look
+/// new.
+pub(super) fn vertical_leg_transition_ms(studio: &StudioSettings) -> Option<u32> {
+    studio.scene_transition_ms()
 }
 
 impl Inner {
@@ -100,6 +109,12 @@ impl Inner {
         // Echoed back, never registered: the leg must not supersede a
         // horizontal intent that is still in flight.
         request["intentId"] = json!(self.scenes.switch.intent().max(1));
+        // Plan 269 S4: the vertical leg glides with the program.
+        if let Some(ms) = vertical_leg_transition_ms(&StudioSettings::load(
+            self.settings.get(super::settings::keys::SETTINGS),
+        )) {
+            request["transitionMs"] = json!(ms);
+        }
         self.vertical_leg.queue.push_back(request);
         true
     }
