@@ -16,6 +16,21 @@
   Zipformer and Silero in sherpa-onnx on the same runtime elsewhere); F6
   one build and smoke per platform. D1-D4 taken as the recommended
   defaults (the owner closed the page without choosing).
+- 2026-12-20: [Plan 277](277-b-cam.md), the owner's pick from the round 2
+  ideas ("lets plan out these 4"): B-cam, a second camera angle from the
+  one webcam. PLANNED, no code. Honest tiers: a reframed close-up is ready
+  now on every platform; a 2.5D side view from depth and the person matte
+  is a measured macOS spike; a true novel view (RealCam and the like) is
+  datacenter-only and only watched. B1 (about a week): one key, ⌃⌥B, hard
+  cuts the camera to a tight, off-centre close-up on every output, applied
+  at the compositor's choke point after Focus zoom; the Camera file stays
+  wide; B only ever narrows the creator's own camera crop. Then B2 face
+  follow (macOS), B3 a sharp capture, B4 auto cuts on emphasis with a cut
+  log, B5 face follow on Windows and Linux, B6 the side-view spike, B7 a
+  watch list, B8 one build and smoke on main. Face detection, the frame
+  reader, the ONNX runtime and on-device speech come from plan 278 (Camera
+  vision foundation). D1-D10 taken as the recommended defaults (the
+  owner closed the page without choosing).
 - 2026-12-20: [Plan 268](268-video-takeovers-and-countdown.md), the
   owner's pick (Q374): play MP4/WebM intro, sponsor or B-roll videos with
   their sound on stream and in recordings, and a "Starting soon" countdown
