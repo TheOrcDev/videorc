@@ -447,6 +447,19 @@ impl TransportView {
             stop_overrun: active && session.stop_overrun,
         }
     }
+
+    /// ⌘K's "Go live…" (`command-palette.tsx`: `disabled={busy}`): on Go
+    /// Live's own state, never Record's. It is offered while nothing holds
+    /// the transport, and waits only while Go Live's checks run or a start
+    /// is on its way. A Go Live that can't run answers the press itself
+    /// (`refuse_go_live`'s toast). Record's blockers (a scene source off,
+    /// the recorder, a cloud recording already running in an open room) say
+    /// nothing about Go Live.
+    pub fn go_live_command_enabled(&self) -> bool {
+        self.go_live_shown
+            && self.go_live_state == GoLiveButtonState::Idle
+            && self.record_state == RecordButtonState::Idle
+    }
 }
 
 #[cfg(test)]

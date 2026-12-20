@@ -723,12 +723,14 @@ impl CommandPalette {
         let s = self.snapshot();
         let connected = self.studio.is_connected();
         // In an open talk-show room the room's reasons gate the starts, not
-        // the local scene's sources (plan 224 C-G6).
+        // the local scene's sources (plan 224 C-G6). Go Live's checks hold
+        // both starts while they run (B-14).
+        let go_live_pending = self.studio.go_live_now().pending;
         let view = self.studio.with_cloud(|cloud| {
             TransportView::from_snapshot_in_room(
                 &s,
                 &StartGates::of_snapshot(&s),
-                false,
+                go_live_pending,
                 cloud.status.as_ref(),
             )
         });
@@ -764,7 +766,9 @@ impl CommandPalette {
                     "Session",
                     GO_LIVE_COMMAND,
                     Command::GoLive,
-                    connected && view.record_enabled,
+                    // Go Live's own state, never Record's (a cloud recording
+                    // running in an open room blocks Record, not Go Live).
+                    connected && view.go_live_command_enabled(),
                 )
                 .keywords(&["stream", "livestream", "broadcast"]),
             );

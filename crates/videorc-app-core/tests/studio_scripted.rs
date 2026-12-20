@@ -9319,3 +9319,41 @@ async fn go_live_with_nothing_ready_answers_the_press() {
         .collect();
     assert_eq!(answers, [true]);
 }
+
+/// ⌘K's "Go live…" follows Go Live's own state, never Record's: a cloud
+/// recording running in an open room (or a recorder that isn't there)
+/// blocks Record, and Go Live stays offered. Go Live's checks hold it.
+#[tokio::test]
+async fn the_palettes_go_live_follows_go_live_not_record() {
+    // An open room with its cloud recording running.
+    let (_backend, studio) = talk_show_studio(true).await;
+    let snapshot = studio.snapshot();
+    let room = studio.cloud_now().status;
+    let view = TransportView::from_snapshot_in_room(
+        &snapshot,
+        &StartGates::default(),
+        false,
+        room.as_ref(),
+    );
+    assert!(!view.record_enabled, "Record answers: already recording");
+    assert!(view.go_live_command_enabled());
+
+    // Go Live's checks running: both starts wait.
+    let checking = TransportView::from_snapshot_in_room(
+        &snapshot,
+        &StartGates::default(),
+        true,
+        room.as_ref(),
+    );
+    assert!(!checking.go_live_command_enabled());
+
+    // No room, no recorder: Record is blocked, Go Live is still offered (its
+    // press says why it can't run).
+    let backend = Scripted::new();
+    backend.with(|script| script.health_answers.push_back(health_ffmpeg_missing()));
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let view = transport(&studio);
+    assert!(!view.record_enabled);
+    assert!(view.go_live_command_enabled());
+}
