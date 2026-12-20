@@ -1,8 +1,8 @@
 # Plan 268: Video takeovers and a Starting soon countdown
 
 > **Executor instructions**: work the slices in order. Plan PR first (docs
-> only, draft), then the video takeover PR (V1-V4) and the countdown PR
-> (C1-C3), drafts until each batch is done (`AGENTS.md` batching rules). No
+> only, draft), then one draft PR for V1-V4 and C1-C3 (one area: takeovers,
+> `AGENTS.md` batching rules). No
 > app runs while building: everything merges, then one build and one smoke on
 > main (P1). Every cargo command goes through `node scripts/with-build-slot.mjs`,
 > one at a time; backend tests only as `--bin videorc-backend -j 1`.
@@ -13,8 +13,8 @@
   features, execute and open prs"): play MP4/WebM intro, sponsor or B-roll
   clips with their sound on stream and in recordings, plus a customizable
   "Starting soon" countdown that switches to the main scene when it ends.
-- **State:** planned 2026-12-20; V1-V4 and C1-C3 being built by the same
-  thread in two draft PRs.
+- **State:** planned 2026-12-20; V1-V4 and C1-C3 built in one draft PR (see
+  As built); P1 waits for the merge.
 - **Base:** `origin/main` `578f12c3a` (2026-12-20).
 - **Route:** Orchestrator, then Implementation (recording-studio area),
   fit 9, Claude Hub Opus. Review by Neon (the other model).
@@ -565,3 +565,40 @@ black frame at the start, the scene after the countdown); run
 Windows box by eye.
 **Done when:** the analyzer passes and the numbers are in the plan's As
 built.
+
+## As built (2026-12-20, draft PR on `feat/268-video-takeovers`)
+
+V1-V4 and C1-C3 are in one draft PR (one area: takeovers). Every choice is
+the recommended one (D1-D8). Where the build differs from the text above:
+
+- **V3, the sound, uses the soundboard voice with the whole WAV in memory**
+  instead of a streamed voice. `SoundPlayer::play_takeover_sound` places it
+  at the pass instant plus `audio_offset_ms` on the bus (the soundboard's
+  placement, ramps and monitor), as a voice `takeover:<id>` that "Stop all
+  sounds" never stops. Memory is the cost: up to ~115 MB at the 10-minute
+  limit (48 kHz stereo s16), freed when the takeover comes off. A streamed
+  voice is the follow-up if long videos are common. The board's Level
+  (Sources → Sounds) applies to it, as to every sound.
+- **Loop re-places the sound at each pass** (the picture's exact end), so the
+  two never drift apart across loops.
+- **`screens.playback` is an event only** (no RPC); the Studio reads it.
+- **Volume** is in the backend (`screens.setVideoOptions {volumeDb}`, −24 to
+  +12 dB) but has no control in Images yet; Loop is a toggle on the row.
+- **Countdown**: no custom "mm:ss" field (the 1/3/5/10 min chips and +1 min
+  while running); a picture takeover or the designed still behind it; the
+  header button uses the counter-clockwise arrow icon (the kit has no timer
+  icon; adding one needs a videorc-ui twin PR).
+- **C3**: ⌘K "Start countdown" (5 min, Starting soon, the still, ending on
+  the scene on stream) and "Stop countdown" are built. The Stream Deck
+  intents and the MCP tools are not: each needs its allowlist and leak
+  argument (`docs/remote-control.md`, `docs/agents-mcp.md`), a follow-up.
+- **The countdown in cloud rooms** forwards its still without the clock
+  (the room takes static takeover pictures).
+
+Proof in the PR: backend unit tests (import of real lavfi MP4/WebM, refusals,
+the file-level A/V check: the first white frame and the tone's first sample
+within one frame plus 5 ms; frame timing; a real 1 s play to its end; the
+takeover slot standing in for the still on the CPU path; the sound placed at
+the pass instant with the offset; the countdown book, clock and frames on
+16:9 and 9:16), app-core and app view tests. Not run: any app, the recording
+proof (P1), Windows and Linux.
