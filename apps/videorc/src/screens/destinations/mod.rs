@@ -1793,7 +1793,10 @@ impl DestinationsPanel {
                     }
                 }
                 if let Some(key_input) = self.manual_key_drafts.get(&dest.id) {
-                    detail = detail.child(card_field(
+                    // Full URL mode: the key is inside the URL, so there is
+                    // no key field (Electron's `!fullUrl`). Restore stays.
+                    detail = detail.when(!manual.full_url, |detail| {
+                        detail.child(card_field(
                         t,
                         format!("dest-key-{}", dest.id),
                         page_copy::ROW_STREAM_KEY,
@@ -1846,7 +1849,8 @@ impl DestinationsPanel {
                                         }),
                                 )
                             }),
-                    ));
+                        ))
+                    });
                     if let Some(restore) = &manual.restore {
                         let entity = entity.clone();
                         let id = id.clone();
