@@ -264,6 +264,12 @@ export function summarizeAll(results) {
     ),
     memoryAppMb: summarize(pick(q, (r) => r.idle?.memoryMb.app)),
     memoryBackendMb: summarize(pick(q, (r) => r.idle?.memoryMb.backend)),
+    privateAppMb: summarize(pick(q, (r) => r.idle?.privateMb?.app)),
+    privateBackendMb: summarize(pick(q, (r) => r.idle?.privateMb?.backend)),
+    idlePreviewCommitsPerSecond: summarize(pick(q, (r) => r.idle?.preview?.commitsPerSecond)),
+    recordPreviewCommitsPerSecond: summarize(
+      pick(q, (r) => r.record?.window?.preview?.commitsPerSecond)
+    ),
     recordCpuPct: summarize(
       pick(q, (r) => r.record?.window?.cpu.totalPct),
       2
@@ -342,4 +348,17 @@ export function isCargoProfileBinary(binary) {
   const profile = parts.at(-2)
   const target = parts.at(-3)
   return target === 'target' && (profile === 'debug' || profile === 'release')
+}
+
+/**
+ * The checkout and cargo profile a `target/<profile>/` binary was built in.
+ * The bench may time another worktree's build, so its own `git rev-parse`
+ * does not name the code under test.
+ */
+export function cargoBinaryLayout(binary) {
+  if (!isCargoProfileBinary(binary)) return { checkout: null, profile: null }
+  const parts = String(binary).split(/([\\/]+)/)
+  // Drop `target`, the profile and the file name with their separators.
+  const checkout = parts.slice(0, -6).join('') || null
+  return { checkout, profile: parts.at(-3) }
 }

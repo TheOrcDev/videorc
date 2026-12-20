@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  cargoBinaryLayout,
   checkBudgets,
   cpuBetween,
   isCargoProfileBinary,
@@ -122,6 +123,18 @@ test('a recording that never started leaves its metrics empty, not a crash', () 
   assert.equal(summary.recordRedrawsPerSecond.n, 1)
   assert.equal(summary.liveCpuPct.n, 0)
   assert.equal(summary.idleCpuPct.median, 5.5)
+})
+
+test('a cargo binary names the checkout and profile it was built in', () => {
+  assert.deepEqual(cargoBinaryLayout('C:\\Users\\me\\vrc tester\\target\\release\\Videorc.exe'), {
+    checkout: 'C:\\Users\\me\\vrc tester',
+    profile: 'release'
+  })
+  assert.deepEqual(cargoBinaryLayout('/w/videorc/target/debug/Videorc'), {
+    checkout: '/w/videorc',
+    profile: 'debug'
+  })
+  assert.deepEqual(cargoBinaryLayout('/w/bins/base/Videorc'), { checkout: null, profile: null })
 })
 
 test('only a binary in a cargo profile folder runs as a dev build (never packaged)', () => {
