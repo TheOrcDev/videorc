@@ -78,6 +78,97 @@ fn remember_screen_asked() {
         .setBool_forKey(true, &NSString::from_str(SCREEN_ASKED_KEY));
 }
 
+/// AppKit adds its own Enter Full Screen item to a menu titled View unless
+/// told not to; beside the app's own full screen item it was a second one,
+/// and it read Enter Full Screen in full screen (release check e24c).
+/// Electron turns it off the same way, before the app finishes launching:
+/// a registered default, for this run only, never written to the app's
+/// preferences file.
+pub fn hide_automatic_full_screen_item() {
+    use objc2::runtime::AnyObject;
+    let key = NSString::from_str("NSFullScreenMenuItemEverywhere");
+    let no = objc2_foundation::NSNumber::new_bool(false);
+    let value: &AnyObject = &no;
+    let defaults =
+        objc2_foundation::NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[value]);
+    // SAFETY: an NSString key and an NSNumber value, the registration
+    // dictionary's documented types.
+    unsafe {
+        objc2_foundation::NSUserDefaults::standardUserDefaults().registerDefaults(&defaults);
+    }
+}
+
+/// AppKit's notifications that the window the View menu's full screen item
+/// acts on changed state: any window of the app entered or left full screen
+/// (sent once the transition is over), became or stopped being the key
+/// window, closed or minimized, or the app was hidden or came back. Kept for
+/// the app's life (`app::menus`); removed when dropped.
+pub struct WindowStateObserver {
+    tokens: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
+}
+
+impl WindowStateObserver {
+    /// `on_change` runs on the main thread for each notification.
+    pub fn start(on_change: impl Fn() + 'static) -> Self {
+        use objc2_app_kit::{
+            NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
+            NSWindowDidBecomeKeyNotification, NSWindowDidEnterFullScreenNotification,
+            NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
+            NSWindowDidResignKeyNotification, NSWindowWillCloseNotification,
+        };
+        use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+        let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| on_change());
+        let center = NSNotificationCenter::defaultCenter();
+        let queue = NSOperationQueue::mainQueue();
+        // SAFETY: AppKit's constant notification names, read once; extern
+        // statics, so reading them is unsafe.
+        let names = unsafe {
+            [
+                NSWindowDidEnterFullScreenNotification,
+                NSWindowDidExitFullScreenNotification,
+                NSWindowDidBecomeKeyNotification,
+                NSWindowDidResignKeyNotification,
+                NSWindowWillCloseNotification,
+                NSWindowDidMiniaturizeNotification,
+                NSApplicationDidHideNotification,
+                NSApplicationDidBecomeActiveNotification,
+            ]
+        };
+        let mut tokens = Vec::with_capacity(names.len());
+        for name in names {
+            // SAFETY: no object, so every window's; the block runs on the
+            // main queue, where it was made.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&queue),
+                    &block,
+                )
+            };
+            tokens.push(token);
+        }
+        Self { tokens }
+    }
+}
+
+impl Drop for WindowStateObserver {
+    fn drop(&mut self) {
+        use objc2::runtime::AnyObject;
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        for token in &self.tokens {
+            let token: &objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol> =
+                token;
+            // SAFETY: a token this center handed out.
+            unsafe {
+                center.removeObserver(<objc2::runtime::ProtocolObject<
+                    dyn objc2_foundation::NSObjectProtocol,
+                > as AsRef<AnyObject>>::as_ref(token));
+            }
+        }
+    }
+}
+
 /// `NSFloatingWindowLevel`, what Electron's `setAlwaysOnTop(true)` uses.
 const FLOATING_LEVEL: isize = 3;
 const NORMAL_LEVEL: isize = 0;

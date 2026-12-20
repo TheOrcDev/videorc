@@ -20,14 +20,14 @@
 //! roles' selectors would reach.
 
 use gpui::{
-    Action, App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction, SystemMenuType,
-    actions,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction,
+    SystemMenuType, actions,
 };
 use gpui_base::input as text;
 use std::rc::Rc;
 use videorc_app_core::desktop::menu::{
     MenuCommand, MenuEntry, MenuPlatform, MenuRole, PageKey, WindowId, app_menu_template,
-    release_notes_url,
+    full_screen_title, release_notes_url,
 };
 use videorc_app_core::nav;
 
@@ -197,10 +197,25 @@ fn bind(
     }
 }
 
-fn items(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>) -> Vec<MenuItem> {
+/// An entry's title in the menu bar: the template's, except the full screen
+/// item, which says what it will do to the active window (Enter, or Exit
+/// while it is in full screen).
+fn entry_title(entry: &MenuEntry, full_screen: bool) -> String {
+    match entry {
+        MenuEntry::Role(MenuRole::ToggleFullScreen) => full_screen_title(full_screen).to_string(),
+        other => other.title(APP_NAME).unwrap_or_default(),
+    }
+}
+
+fn items(
+    cx: &App,
+    entries: &[MenuEntry],
+    bindings: &mut Vec<KeyBinding>,
+    full_screen: bool,
+) -> Vec<MenuItem> {
     let mut out = Vec::new();
     for entry in entries {
-        let title = entry.title(APP_NAME).unwrap_or_default();
+        let title = entry_title(entry, full_screen);
         match entry {
             MenuEntry::Separator => out.push(MenuItem::separator()),
             MenuEntry::Role(role) => match role_item(*role) {
@@ -256,7 +271,7 @@ fn items(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>) -> Vec
                 items: children, ..
             } => {
                 // A submenu with nothing GPUI can show stays out.
-                let children = items(cx, children, bindings);
+                let children = items(cx, children, bindings, full_screen);
                 if !children.is_empty() {
                     out.push(MenuItem::submenu(Menu {
                         name: title.into(),
@@ -271,8 +286,14 @@ fn items(cx: &App, entries: &[MenuEntry], bindings: &mut Vec<KeyBinding>) -> Vec
 }
 
 /// The menu bar for this platform (`None` off macOS, where the window
-/// carries no menu bar, as Electron's).
-pub fn menu_bar(cx: &App, windows: &[WindowId], guests_shown: bool) -> Option<MenuBar> {
+/// carries no menu bar, as Electron's). `full_screen`: the active window is in
+/// full screen, so the View menu offers to exit it.
+pub fn menu_bar(
+    cx: &App,
+    windows: &[WindowId],
+    guests_shown: bool,
+    full_screen: bool,
+) -> Option<MenuBar> {
     let mut availability = nav::menu_availability(windows, guests_shown);
     availability.pages.insert(PageKey::Settings);
     let template = app_menu_template(
@@ -290,7 +311,7 @@ pub fn menu_bar(cx: &App, windows: &[WindowId], guests_shown: bool) -> Option<Me
         {
             menus.push(Menu {
                 name: entry.title(APP_NAME).unwrap_or_default().into(),
-                items: items(cx, children, &mut bindings),
+                items: items(cx, children, &mut bindings, full_screen),
                 disabled: false,
             });
         }
@@ -480,12 +501,100 @@ pub fn host_os_release() -> Option<String> {
         .clone()
 }
 
+/// What the menu bar's labels follow: the Guests page shown, and the active
+/// window in full screen.
+#[derive(Default)]
+struct MenuState {
+    guests_shown: bool,
+    full_screen: bool,
+}
+
+impl MenuState {
+    /// Records the active window's full screen state; whether it changed (the
+    /// menu bar is rebuilt only then).
+    #[cfg(any(target_os = "macos", test))]
+    fn set_full_screen(&mut self, full_screen: bool) -> bool {
+        let changed = self.full_screen != full_screen;
+        self.full_screen = full_screen;
+        changed
+    }
+}
+
+impl Global for MenuState {}
+
+fn set_menus_from_state(cx: &mut App) {
+    let (guests_shown, full_screen) = cx
+        .try_global::<MenuState>()
+        .map_or((false, false), |state| {
+            (state.guests_shown, state.full_screen)
+        });
+    if let Some(bar) = menu_bar(cx, &windows(), guests_shown, full_screen) {
+        cx.set_menus(bar.menus);
+    }
+}
+
 /// Only the menu labels change. Digit actions are bound once and resolve
 /// against current availability when fired, including from auxiliary windows.
 pub fn refresh_page_menu(guests_shown: bool, cx: &mut App) {
-    if let Some(bar) = menu_bar(cx, &windows(), guests_shown) {
-        cx.set_menus(bar.menus);
+    cx.default_global::<MenuState>().guests_shown = guests_shown;
+    set_menus_from_state(cx);
+}
+
+/// Whether the window the full screen item acts on (the active one) is in
+/// full screen: `false` with no active window (every window closed,
+/// minimized or hidden, as `ExitGuard::close_main` hides the main one).
+#[cfg(any(target_os = "macos", test))]
+fn active_window_full_screen(cx: &mut App) -> bool {
+    cx.active_window()
+        .and_then(|window| {
+            window
+                .update(cx, |_, window, _| window.is_fullscreen())
+                .ok()
+        })
+        .unwrap_or(false)
+}
+
+/// The View menu's full screen item follows the active window (release
+/// check e24c): Enter Full Screen, or Exit Full Screen while it is in full
+/// screen. Run outside any window's own callback (it reads the active window),
+/// after a window enters or leaves full screen or the active window changes;
+/// the menu bar is rebuilt only when the state changed. Off macOS there is no
+/// menu bar to follow.
+#[cfg(any(target_os = "macos", test))]
+fn sync_full_screen(cx: &mut App) {
+    let full_screen = active_window_full_screen(cx);
+    if cx
+        .default_global::<MenuState>()
+        .set_full_screen(full_screen)
+    {
+        set_menus_from_state(cx);
     }
+}
+
+/// macOS: AppKit's own notifications drive [`sync_full_screen`], for every
+/// window the app has (the floating Preview included). GPUI's items are its
+/// own, so AppKit cannot swap their titles as it does for its own
+/// `toggleFullScreen:` item, and GPUI's bounds callback is no signal: it can
+/// run during the exit animation while the window still reads full screen,
+/// and not at all when entering at the window's own size. Did Enter and Did
+/// Exit Full Screen come once the transition is over; a key window change,
+/// close, minimize or hide covers the active window changing or going away.
+/// A burst of notifications syncs once, after AppKit has finished.
+#[cfg(target_os = "macos")]
+fn follow_full_screen(cx: &mut App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let observer = crate::platform::macos::WindowStateObserver::start(move || {
+        let _ = changed.send(());
+    });
+    cx.spawn(async move |cx| {
+        // Kept for the app's life.
+        let _observer = observer;
+        while changes.recv().await.is_some() {
+            while changes.try_recv().is_ok() {}
+            cx.update(sync_full_screen);
+        }
+    })
+    .detach();
 }
 
 /// The shell's own chords, beside the menus' page and window items.
@@ -514,9 +623,11 @@ pub fn install(cx: &mut App) {
     #[cfg(target_os = "macos")]
     super::speech::install(cx);
     cx.bind_keys(shell_bindings());
-    if let Some(bar) = menu_bar(cx, &windows(), true) {
+    if let Some(bar) = menu_bar(cx, &windows(), true, false) {
         cx.bind_keys(bar.bindings);
         refresh_page_menu(false, cx);
+        #[cfg(target_os = "macos")]
+        follow_full_screen(cx);
     } else {
         cx.bind_keys([KeyBinding::new(secondary!("q"), Quit, None)]);
         cx.bind_keys(menu_less_bindings(cx, &windows(), true));
@@ -677,6 +788,82 @@ mod tests {
             );
         }
         assert!(windows.contains(&(WindowId::Captions, Some("CmdOrCtrl+Shift+C".to_string()))));
+    }
+
+    /// Release check e24c: the View menu's full screen item says Exit Full
+    /// Screen while the active window is in full screen, Enter otherwise;
+    /// every other item keeps the template's title.
+    #[test]
+    fn the_full_screen_item_says_what_it_will_do() {
+        use videorc_app_core::desktop::menu::{MenuEntry, MenuRole};
+        let item = MenuEntry::Role(MenuRole::ToggleFullScreen);
+        assert_eq!(super::entry_title(&item, false), "Enter Full Screen");
+        assert_eq!(super::entry_title(&item, true), "Exit Full Screen");
+        assert_eq!(
+            super::entry_title(&MenuEntry::Role(MenuRole::Minimize), true),
+            "Minimize"
+        );
+    }
+
+    /// The menu bar is rebuilt only when the active window's full screen
+    /// state changes.
+    #[test]
+    fn the_menu_state_reports_only_a_full_screen_change() {
+        let mut state = super::MenuState::default();
+        assert!(!state.set_full_screen(false), "windowed, as it started");
+        assert!(state.set_full_screen(true), "entered full screen");
+        assert!(!state.set_full_screen(true), "a resize in full screen");
+        assert!(
+            state.set_full_screen(false),
+            "left, or the window went away"
+        );
+        assert!(!state.full_screen);
+    }
+
+    /// Neon review of #3235: the item follows the active window, and with no
+    /// active window (the full screen one closed, minimized or hidden) it is
+    /// Enter again, never a stale Exit; a page refresh keeps the state.
+    #[gpui::test]
+    fn the_full_screen_state_follows_the_active_window(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, Window, div};
+        struct Blank;
+        impl Render for Blank {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let full_screen = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| cx.try_global::<super::MenuState>().map(|s| s.full_screen))
+        };
+        cx.update(super::sync_full_screen);
+        assert_eq!(full_screen(cx), Some(false), "no window: Enter");
+
+        let window = cx.add_window(|_, _| Blank);
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.update(super::sync_full_screen);
+        assert_eq!(full_screen(cx), Some(false), "a windowed window");
+
+        window
+            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.update(super::sync_full_screen);
+        assert_eq!(full_screen(cx), Some(true), "in full screen: Exit");
+
+        cx.update(|cx| super::refresh_page_menu(true, cx));
+        assert_eq!(full_screen(cx), Some(true), "a page refresh keeps it");
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(super::sync_full_screen);
+        assert_eq!(
+            full_screen(cx),
+            Some(false),
+            "the full screen window gone: Enter, not a stale Exit"
+        );
     }
 
     #[test]
