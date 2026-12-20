@@ -7,13 +7,13 @@ import {
   checkBudgets,
   cpuBetween,
   isCargoProfileBinary,
-  ownedTreeKill,
   parseCpuTime,
   parsePsRows,
   parseTimelineMarks,
   parseTopMem,
   processTree,
   pythonCommand,
+  stopSpawnedChild,
   summarize,
   summarizeAll
 } from './perf-gpui-bench.mjs'
@@ -60,12 +60,19 @@ test('a binary older than its checkout HEAD is flagged; a missing time is unknow
   )
 })
 
-test('a pre-ready stop signals only the app group on POSIX and its tree on Windows', () => {
-  assert.deepEqual(ownedTreeKill(4321, { platform: 'win32' }), {
-    command: 'taskkill',
-    args: ['/PID', '4321', '/T', '/F']
-  })
-  assert.deepEqual(ownedTreeKill(4321, { platform: 'darwin' }), { group: -4321, signal: 'SIGTERM' })
+test('a pre-ready stop signals only a child that is still running', () => {
+  const calls = []
+  const signal = (...args) => calls.push(args)
+  const running = { pid: 42, exitCode: null, signalCode: null }
+  assert.equal(stopSpawnedChild(running, signal), true)
+  assert.deepEqual(calls, [[42, running, 'SIGTERM']])
+
+  const exited = { pid: 42, exitCode: 0, signalCode: null }
+  assert.equal(stopSpawnedChild(exited, signal), false)
+  const killed = { pid: 42, exitCode: null, signalCode: 'SIGKILL' }
+  assert.equal(stopSpawnedChild(killed, signal), false)
+  assert.equal(stopSpawnedChild(null, signal), false)
+  assert.equal(calls.length, 1)
 })
 
 test('ps cputime parses the macOS and the POSIX forms', () => {

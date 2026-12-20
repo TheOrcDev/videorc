@@ -53,7 +53,7 @@ import { cpus, loadavg, release } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp } from './lib/app-launcher.mjs'
+import { SMOKE_FIXTURE_CAMERA_DIR, launchDevApp, signalProcessGroup } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { evaluateRecordingWallDuration } from './lib/recording-duration-gate.mjs'
@@ -82,8 +82,8 @@ import {
   isCargoProfileBinary,
   cargoBinaryLayout,
   binaryPredatesCheckoutHead,
-  ownedTreeKill,
-  pythonCommand
+  pythonCommand,
+  stopSpawnedChild
 } from './lib/perf-gpui-bench.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
@@ -281,23 +281,18 @@ async function launch({ args, runDir, label, env = {} }) {
   const lines = []
   const loadAtLaunch = load1()
   // Ctrl-C between spawn and readiness: the app is not in `cleanups` yet, so
-  // stop its own tree here. Removed once the launch settles (`stop` takes over).
-  let spawnedPid = null
+  // stop its own tree here, but only while the child is still running (an
+  // exited child's PID may be reused). Removed once the launch settles (`stop`
+  // takes over).
+  let spawnedChild = null
   const stopBeforeReady = () => {
-    if (spawnedPid === null) return
-    const kill = ownedTreeKill(spawnedPid)
-    if (kill.command) spawnSync(kill.command, kill.args, { stdio: 'ignore' })
-    else {
-      try {
-        process.kill(kill.group, kill.signal)
-      } catch {}
-    }
+    stopSpawnedChild(spawnedChild, signalProcessGroup)
   }
   let app
   try {
     app = await launchDevApp({
-      onSpawn: (pid) => {
-        spawnedPid = pid
+      onSpawn: (_pid, child) => {
+        spawnedChild = child
         cleanups.add(stopBeforeReady)
       },
       env: {

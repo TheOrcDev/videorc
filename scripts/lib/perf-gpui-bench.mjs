@@ -387,13 +387,13 @@ export function binaryPredatesCheckoutHead({ binaryModifiedAt, headCommittedAt }
 }
 
 /**
- * How a pre-ready stop reaches the app's own tree. POSIX: the launcher starts
- * the app detached, so it leads its own process group and `-pid` names the
- * group. Windows: `taskkill /T` walks the recorded PID's tree (no name kills).
+ * Stops a spawned app before its handshake, only while the child itself is
+ * still running: Windows reuses PIDs, so a saved PID of an exited child may
+ * name a stranger (the launcher's `treeExists` refuses the same way).
+ * `signal` is app-launcher's `signalProcessGroup`. Returns whether it signalled.
  */
-export function ownedTreeKill(pid, { platform = process.platform } = {}) {
-  if (platform === 'win32') {
-    return { command: 'taskkill', args: ['/PID', String(pid), '/T', '/F'] }
-  }
-  return { group: -pid, signal: 'SIGTERM' }
+export function stopSpawnedChild(child, signal) {
+  if (!child?.pid || child.exitCode != null || child.signalCode != null) return false
+  signal(child.pid, child, 'SIGTERM')
+  return true
 }
