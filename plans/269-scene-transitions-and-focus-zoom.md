@@ -12,8 +12,10 @@
   animated transitions between scenes where boxes glide to their new place
   (a move transition), and a hotkey, Focus zoom, that smoothly zooms the
   program into the pointer for code and UI demos.
-- **State:** PLANNED 2026-12-20; S1, S2, S4 and S5 built in draft PRs the
-  same day (see the PR list at the end). S3, S6 and S7 planned, not built.
+- **State:** PLANNED 2026-12-20. S1, S2, S4 and S5 built the same day in
+  draft PR 3254 (branch `feat/269-scene-transitions-focus-zoom`), unit
+  gates green, no app run. S3, S6 and S7 planned, not built; S8 after the
+  merge.
 - **Base:** `origin/main` `578f12c3a` (2026-12-20).
 - **Route:** Orchestrator, then Implementation with UI/Product Design, fit 8,
   Claude Hub Opus. Review by Neon (cross-model).
