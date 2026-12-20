@@ -7,6 +7,15 @@
   apart from the host's and the host's guest-channels switch (PR B). The
   guest page, guest legs and producer seats from anywhere are cloud work
   (W1 to W6), planned only.
+- 2026-12-20: [Plan 269](269-scene-transitions-and-focus-zoom.md), the
+  owner's pick (Q374): smooth scene transitions and Focus zoom. The 0.9.63
+  glide exists (off by default, one speed, the vertical leg cuts); Focus
+  zoom is new: one key eases the screen or window into 2× around the
+  pointer on every output, applied once at the compositor's snapshot choke
+  point like the glide, so no capture re-opens. 8 slices: S1 the key on
+  macOS, S2 the Studio control, S3 sharp capture, S4 both legs glide, S5
+  Cut/Move with a speed, S6 Windows and Linux X11, S7 fades (later), S8 one
+  build and smoke on main. D1-D11 built with the recommendations.
 - 2026-12-15: [Plan 264](264-camera-only-background-from-assets.md), the
   owner's ask: a background picture from Images behind the camera only, the
   screen recording left clean. Plan 258's camera picture already does it on
