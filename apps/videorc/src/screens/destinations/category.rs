@@ -31,6 +31,10 @@ pub(super) struct CategoryPicker {
 /// popover instead of running off the window (Electron `max-h-72`-ish).
 const CATEGORY_LIST_MAX_HEIGHT: f32 = 240.;
 
+/// The category trigger's widest, the kit Select's `max-w-56`: past it a
+/// chosen category's name ends in an ellipsis.
+const CATEGORY_TRIGGER_MAX_WIDTH: f32 = 224.;
+
 /// The results' scrolling box, capped at [`CATEGORY_LIST_MAX_HEIGHT`]. The
 /// list scrolls inside the popover's content, never the popover box itself
 /// (its glass fill would scroll away, #3230). The scroller is a block around
@@ -191,6 +195,10 @@ impl DestinationsPanel {
                 Button::new(format!("category-trigger-{platform}"))
                     .label(value_label)
                     .variant(ButtonVariant::Outline)
+                    // A chosen category can be any length: it ends in an
+                    // ellipsis inside the Select's 224 px (`max-w-56`)
+                    // instead of running past the row.
+                    .max_width(CATEGORY_TRIGGER_MAX_WIDTH)
                     .disabled(disabled),
             )
             .content({
