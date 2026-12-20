@@ -265,7 +265,7 @@ impl<B: StudioBackend> Studio<B> {
             Err(error) => {
                 self.config
                     .logger
-                    .warn(&format!("Studio: a remote's room key failed: {error}"));
+                    .warn(format!("Studio: a remote's room key failed: {error}"));
                 refused(copy::STAGE_FAILED)
             }
         }
