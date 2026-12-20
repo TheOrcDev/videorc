@@ -12214,14 +12214,14 @@ fn emit_audio_output_stalled_health_event(
     // of a stall, so the line waits for it (at most a few seconds).
     let evidence = crate::output_stall_cause::for_session(session_id);
     let state = state.clone();
-    let (ended_at, duration, write_block) = (
-        report.ended_at,
-        Duration::from_millis(report.duration_ms),
-        Duration::from_millis(report.max_write_block_ms),
-    );
+    let (ended_at, duration) = (report.ended_at, Duration::from_millis(report.duration_ms));
+    let bus = crate::output_stall_cause::BusSide {
+        write_block: Duration::from_millis(report.max_write_block_ms),
+        unwatched: Duration::from_millis(report.unwatched_ms),
+    };
     tokio::spawn(async move {
         let explanation = evidence
-            .explain_when_reported(ended_at, duration, write_block)
+            .explain_when_reported(ended_at, duration, bus)
             .await;
         state.emit_log("warn", format!("{message} {}", explanation.log_text()));
     });
@@ -33145,6 +33145,7 @@ mod tests {
             lost_ms: 3_500,
             ended_at: Instant::now(),
             max_write_block_ms: 3_500,
+            unwatched_ms: 0,
         });
         assert_eq!(
             message,

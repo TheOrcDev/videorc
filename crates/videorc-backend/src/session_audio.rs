@@ -1495,7 +1495,9 @@ pub struct SourceRecovery {
 pub struct OutputStallReport {
     pub duration_ms: u64,
     pub max_lag_ms: u64,
-    /// Captured audio (microphone and system) replaced with silence.
+    /// Captured audio (microphone and system) replaced with silence, plus
+    /// the time the bus itself did not run (`unwatched_ms`), whose audio
+    /// never reached it.
     pub lost_ms: u64,
     /// When the output caught up again (issue #3214: what covered the stall
     /// is read from the window that ends here).
@@ -1504,6 +1506,9 @@ pub struct OutputStallReport {
     /// episode. Far shorter than the episode means the bus thread itself ran
     /// late, not FFmpeg.
     pub max_write_block_ms: u64,
+    /// Issue #3214: how long the bus did not run at all during the episode
+    /// (this computer paused or starved the whole backend).
+    pub unwatched_ms: u64,
 }
 
 /// Issue 1064: what the microphone silence watchdog reports.
@@ -1890,6 +1895,10 @@ struct AudioShared {
     mix_observation: Option<Arc<std::sync::Mutex<MixTestObservation>>>,
     #[cfg(test)]
     mix_fixture_gate: Option<Arc<MixFixtureGate>>,
+    /// Issue #3214: once the cursor reaches `.0`, the bus thread sleeps for
+    /// `.1`, as if this computer had paused the whole backend.
+    #[cfg(test)]
+    bus_pause_fixture: Option<(u64, Duration)>,
     #[cfg(debug_assertions)]
     caption_injector: Option<crate::audio::CaptionContractTestAudioInjector>,
 }
@@ -2953,6 +2962,8 @@ pub fn attach_prepared_with(
         mix_observation: None,
         #[cfg(test)]
         mix_fixture_gate: None,
+        #[cfg(test)]
+        bus_pause_fixture: None,
         #[cfg(debug_assertions)]
         caption_injector: source.as_ref().and_then(|source| source.caption_injector()),
     }));
@@ -3196,6 +3207,49 @@ impl SourceActivity {
             placed: now,
         }
     }
+
+    /// Issue #3214: the bus did not run for `unwatched`, so it could not see
+    /// the source deliver. That time is not the source's silence: the
+    /// timers move forward by it, less [`BUS_UNWATCHED_AFTER`], so a bus that
+    /// keeps running late still ages a source that really stopped.
+    fn excuse_unwatched(&mut self, unwatched: Duration, now: Instant) {
+        let excused = unwatched.saturating_sub(BUS_UNWATCHED_AFTER);
+        if excused.is_zero() {
+            return;
+        }
+        self.arrival = (self.arrival + excused).min(now);
+        self.live = (self.live + excused).min(now);
+    }
+}
+
+/// The bus looks at its sources every few milliseconds, from the pacing loop
+/// and from inside a blocked write. A longer gap between two looks is time
+/// Videorc itself did not run: this computer paused or starved the whole
+/// backend, the sources' capture threads included (issue #3214). A gap this
+/// short is ordinary scheduling on a busy machine.
+const BUS_UNWATCHED_AFTER: Duration = Duration::from_millis(250);
+
+/// When the bus last looked at its sources (issue #3214).
+#[derive(Debug, Clone, Copy)]
+struct BusWatch {
+    last_look: Instant,
+}
+impl BusWatch {
+    fn new(now: Instant) -> Self {
+        Self { last_look: now }
+    }
+
+    /// The whole gap since the last look when the bus did not run for longer
+    /// than [`BUS_UNWATCHED_AFTER`], otherwise zero.
+    fn look(&mut self, now: Instant) -> Duration {
+        let gap = now.saturating_duration_since(self.last_look);
+        self.last_look = self.last_look.max(now);
+        if gap > BUS_UNWATCHED_AFTER {
+            gap
+        } else {
+            Duration::ZERO
+        }
+    }
 }
 
 /// A source can only be re-anchored this often while its buffers keep
@@ -3275,6 +3329,9 @@ const OUTPUT_STALL_FORGIVENESS: Duration = Duration::from_secs(15);
 struct OutputStall {
     kept_pace: bool,
     episode: Option<StallEpisode>,
+    /// Issue #3214: time the bus did not run, noticed since the last
+    /// observation. The episode open then (or opened by that lag) takes it.
+    unwatched: Duration,
 }
 #[derive(Debug, Clone, Copy)]
 struct StallEpisode {
@@ -3282,11 +3339,16 @@ struct StallEpisode {
     max_lag: u64,
     lost_before: u64,
     max_write_block: Duration,
+    unwatched: Duration,
 }
 impl OutputStall {
     /// `lag` is how far the cursor trails the wall clock; `lost` is the
     /// running count of captured frames lost to a stalled output.
     fn observe(&mut self, now: Instant, lag: u64, lost: u64) -> Option<OutputStallReport> {
+        let unwatched = std::mem::take(&mut self.unwatched);
+        if let Some(episode) = self.episode.as_mut() {
+            episode.unwatched += unwatched;
+        }
         if lag <= OUTPUT_CAUGHT_UP_FRAMES {
             self.kept_pace = true;
             return self.finish(now, lost);
@@ -3294,18 +3356,25 @@ impl OutputStall {
         match self.episode.as_mut() {
             Some(episode) => episode.max_lag = episode.max_lag.max(lag),
             None if self.kept_pace && lag >= OUTPUT_STALL_START_FRAMES => {
-                // The reader stopped about `lag` ago.
+                // The reader stopped about `lag` ago, or the bus itself did
+                // not run for `unwatched` of it.
                 let behind = Duration::from_nanos(lag * 1_000_000_000 / 48_000);
                 self.episode = Some(StallEpisode {
                     started: now.checked_sub(behind).unwrap_or(now),
                     max_lag: lag,
                     lost_before: lost,
                     max_write_block: Duration::ZERO,
+                    unwatched,
                 });
             }
             None => {}
         }
         None
+    }
+
+    /// Issue #3214: the bus did not run for `unwatched` (see [`BusWatch`]).
+    fn note_unwatched(&mut self, unwatched: Duration) {
+        self.unwatched += unwatched;
     }
 
     fn output_behind(&self, now: Instant) -> bool {
@@ -3316,12 +3385,20 @@ impl OutputStall {
 
     fn finish(&mut self, now: Instant, lost: u64) -> Option<OutputStallReport> {
         let episode = self.episode.take()?;
+        let duration_ms = now.saturating_duration_since(episode.started).as_millis() as u64;
+        let unwatched_ms = episode.unwatched.as_millis() as u64;
+        let output_lost_ms = lost.saturating_sub(episode.lost_before) * 1_000 / 48_000;
         Some(OutputStallReport {
-            duration_ms: now.saturating_duration_since(episode.started).as_millis() as u64,
+            duration_ms,
             max_lag_ms: episode.max_lag * 1_000 / 48_000,
-            lost_ms: lost.saturating_sub(episode.lost_before) * 1_000 / 48_000,
+            // Nothing the sources captured while the bus did not run reached
+            // it in time: that stretch is silent too. What a source captured
+            // then and handed over late was dropped and counted already, so
+            // with a pause the sum is held to the episode.
+            lost_ms: (output_lost_ms + unwatched_ms).min(duration_ms.max(output_lost_ms)),
             ended_at: now,
             max_write_block_ms: episode.max_write_block.as_millis() as u64,
+            unwatched_ms,
         })
     }
 
@@ -3355,12 +3432,24 @@ fn publish_output_stall(shared: &std::sync::Mutex<AudioShared>, report: OutputSt
         );
         return;
     }
-    tracing::warn!(
-        duration_ms = report.duration_ms,
-        max_lag_ms = report.max_lag_ms,
-        lost_ms = report.lost_ms,
-        "Session audio output stalled (the FIFO reader stopped draining); captured audio in the gap was replaced with silence and every source kept running."
-    );
+    if report.unwatched_ms * 2 >= report.duration_ms {
+        // Issue #3214: the reader did not stop; the bus did not run.
+        tracing::warn!(
+            duration_ms = report.duration_ms,
+            max_lag_ms = report.max_lag_ms,
+            lost_ms = report.lost_ms,
+            unwatched_ms = report.unwatched_ms,
+            "Session audio fell behind because the audio bus itself did not run (this computer paused or starved the backend); the gap is silent and every source kept running."
+        );
+    } else {
+        tracing::warn!(
+            duration_ms = report.duration_ms,
+            max_lag_ms = report.max_lag_ms,
+            lost_ms = report.lost_ms,
+            unwatched_ms = report.unwatched_ms,
+            "Session audio output stalled (the FIFO reader stopped draining); captured audio in the gap was replaced with silence and every source kept running."
+        );
+    }
     shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6219,6 +6308,7 @@ fn run_bus_owned(
     let mut pending: Option<PendingHandoff> = None;
     let mut observe: Option<OutputObservation> = None;
     let mut activity = SourceActivity::new(Instant::now());
+    let mut watch = BusWatch::new(Instant::now());
     let mut microphone_fault = TimelineFault::default();
     let mut stall = OutputStall::default();
     // Plan 076: the microphone's band envelope, and the system slot's while
@@ -6335,6 +6425,25 @@ fn run_bus_owned(
                 gate.before_ingest(timeline.cursor(), stop, draining)?;
             }
         }
+        // A test stands in for this computer pausing the whole backend.
+        #[cfg(test)]
+        {
+            let pause = {
+                let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                match shared.bus_pause_fixture {
+                    Some((at, _)) if timeline.cursor() >= at => shared.bus_pause_fixture.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, pause)) = pause {
+                thread::sleep(pause);
+            }
+        }
+        // Issue #3214: time the bus did not run is not its sources' silence.
+        let now = Instant::now();
+        let unwatched = watch.look(now);
+        activity.excuse_unwatched(unwatched, now);
+        stall.note_unwatched(unwatched);
         let placement = Placement {
             epoch,
             playout_delay,
@@ -6894,6 +7003,9 @@ fn run_bus_owned(
             // keep the stall episode current (plan 076): a reader that stops
             // for seconds is the output's fault, not the sources'.
             let now = Instant::now();
+            let unwatched = watch.look(now);
+            activity.excuse_unwatched(unwatched, now);
+            stall.note_unwatched(unwatched);
             if let Some(report) = stall.observe(
                 now,
                 wall_cursor_at(now, epoch, playout_delay).saturating_sub(timeline.cursor()),
@@ -12668,6 +12780,79 @@ mod mix_tests {
         }
     }
 
+    /// Issue #3214: this computer stopped the whole backend for 2.5 s. The
+    /// microphone never stopped, so it is never retired: the stretch is
+    /// reported as an output stall the bus did not run through, and the
+    /// microphone is back right after it. Before, the bus counted its own
+    /// pause against the microphone and retired it, and the session reopened
+    /// it (in the dev app that cost another second of audio). Two shapes:
+    /// - its next buffers already wait when the bus runs again (a capture
+    ///   worker process kept running): before, "none could be placed";
+    /// - nothing waits, since the capture thread stopped with the bus (an
+    ///   in-process capture): before, "the capture stopped".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paused_backend_keeps_its_microphone() {
+        const PAUSE_AT: usize = 72_000;
+        for hole in [120_000, 120_000 + 14_400] {
+            let resumes_at = PAUSE_AT + hole;
+            let epoch = Instant::now() + Duration::from_millis(100);
+            let mut microphone = signal_packets(epoch, 0, PAUSE_AT, 480, |_| (0.2, 0.2));
+            microphone.extend(signal_packets(epoch, resumes_at, 48_000 * 10, 480, |_| {
+                (0.2, 0.2)
+            }));
+            let bus = start_bus(
+                epoch,
+                Some(microphone),
+                AudioProcessingSettings::default(),
+                SessionAudioOptions::default(),
+            )
+            .await;
+            bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
+                Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+            let (mut losses, mut recoveries, mut stalls) = (Vec::new(), Vec::new(), Vec::new());
+            let mut observe = || {
+                let observation = bus.session.observation(false);
+                losses.extend(observation.losses);
+                recoveries.extend(observation.recoveries);
+                stalls.extend(observation.output_stalls);
+                observation.input_state
+            };
+            // A second of output past the pause.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while *bus.progress.borrow() < resumes_at + 48_000 {
+                observe();
+                assert!(Instant::now() < deadline, "the bus got past the pause");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let input_state = observe();
+            assert!(bus.session.microphone_owner_present(), "never retired");
+            let (bytes, _) = bus.finish();
+            let samples = decode(&bytes);
+            assert_eq!(losses, vec![], "not a source loss ({hole})");
+            assert_eq!(recoveries, vec![], "not a timeline loss either ({hole})");
+            assert_eq!(input_state, NativeAudioInputState::Live);
+            let unwatched: u64 = stalls.iter().map(|stall| stall.unwatched_ms).sum();
+            assert!(unwatched >= 2_500, "{stalls:?}");
+            assert!(
+                stalls.iter().any(|stall| stall.lost_ms >= 2_500),
+                "the pause is reported as silent: {stalls:?}"
+            );
+            let tolerance = 2 * CHUNK_FRAMES;
+            let before = frames_at(&samples, 24_000, PAUSE_AT, 0.2);
+            assert!(before >= PAUSE_AT - 24_000 - tolerance, "before: {before}");
+            let silent = frames_at(&samples, PAUSE_AT + CHUNK_FRAMES, resumes_at, 0.0);
+            assert!(
+                silent >= resumes_at - PAUSE_AT - CHUNK_FRAMES - tolerance,
+                "the pause is silent: {silent}"
+            );
+            let after = frames_at(&samples, resumes_at + 24_000, resumes_at + 48_000, 0.2);
+            assert!(
+                after >= 24_000 - tolerance,
+                "the microphone is back: {after}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rnnoise_capture_health_stays_raw_while_output_is_suppressed() {
         use crate::protocol::MicrophoneNoiseSuppression;
@@ -13224,6 +13409,7 @@ mod mix_tests {
                 lost_ms: 1_000,
                 ended_at: t0 + ms(3_100),
                 max_write_block_ms: 2_900,
+                unwatched_ms: 0,
             }
         );
         // Outside an episode a write wait is ordinary pacing, not a stall.
@@ -13235,6 +13421,116 @@ mod mix_tests {
             .observe(t0 + ms(5_000), 3_000, 0)
             .expect("the next episode ends");
         assert_eq!(next.max_write_block_ms, 0);
+    }
+
+    /// Issue #3214: this computer stopped the whole backend for 2.5 s right
+    /// after the microphone's last buffer. The bus, which looks every few ms,
+    /// saw none of that time, so it is not the microphone's silence; before,
+    /// it read as 2.5 s without a buffer and retired a working microphone.
+    #[test]
+    fn time_the_bus_did_not_run_is_not_a_source_stall() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let timeout = crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT;
+        let reason = |activity: &SourceActivity, now: Instant| {
+            microphone_loss_reason(
+                false,
+                now.saturating_duration_since(activity.arrival),
+                now.saturating_duration_since(activity.live),
+                timeout,
+            )
+        };
+        let mut watch = BusWatch::new(t0);
+        // Turns a busy machine wakes late are ordinary scheduling.
+        for turn in 1..=10 {
+            assert_eq!(watch.look(t0 + ms(turn * 20)), Duration::ZERO);
+        }
+        let mut activity = SourceActivity::new(t0 + ms(200));
+        let resumed = t0 + ms(200 + 2_500);
+        let unwatched = watch.look(resumed);
+        assert_eq!(unwatched, ms(2_500));
+        assert_eq!(
+            reason(&activity, resumed),
+            Some(SourceLossReason::CaptureStopped),
+            "what the bus did before"
+        );
+        activity.excuse_unwatched(unwatched, resumed);
+        assert_eq!(reason(&activity, resumed), None);
+        // A microphone that really stopped then is still found, once the bus
+        // has watched it stay silent: 250 ms of the pause counted.
+        let mut now = resumed;
+        while reason(&activity, now).is_none() {
+            now += ms(20);
+            assert_eq!(watch.look(now), Duration::ZERO);
+        }
+        assert_eq!(now - resumed, ms(1_760));
+    }
+
+    /// Issue #3214: a bus that keeps running 300 ms late still retires a
+    /// microphone that stopped; only the time past 250 ms of each gap is
+    /// excused.
+    #[test]
+    fn a_starved_bus_still_retires_a_stopped_source() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut watch = BusWatch::new(t0);
+        let mut activity = SourceActivity::new(t0);
+        let mut now = t0;
+        loop {
+            now += ms(300);
+            let unwatched = watch.look(now);
+            assert_eq!(unwatched, ms(300));
+            activity.excuse_unwatched(unwatched, now);
+            if microphone_loss_reason(
+                false,
+                now.saturating_duration_since(activity.arrival),
+                now.saturating_duration_since(activity.live),
+                crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+            )
+            .is_some()
+            {
+                break;
+            }
+        }
+        assert_eq!(now - t0, ms(2_400));
+    }
+
+    /// Issue #3214: a stall the bus did not run through carries that time,
+    /// and counts it as silent: nothing the sources captured then reached
+    /// the bus in time.
+    #[test]
+    fn a_stall_the_bus_did_not_run_through_counts_that_time_as_silent() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut stall = OutputStall::default();
+        // A pause before the bus ever kept pace opens no episode, and is not
+        // carried into a later one.
+        stall.note_unwatched(ms(1_000));
+        assert_eq!(stall.observe(t0, 480_000, 0), None);
+        assert_eq!(stall.observe(t0, 480, 0), None);
+        // The bus did not run for 2.5 s: on its next turn the cursor trails
+        // the wall clock by that.
+        stall.note_unwatched(ms(2_500));
+        assert_eq!(stall.observe(t0 + ms(2_510), 120_480, 0), None);
+        // It catches up 100 ms later, having dropped 50 ms that arrived
+        // meanwhile.
+        let report = stall
+            .observe(t0 + ms(2_610), 480, 2_400)
+            .expect("caught up ends the episode");
+        assert_eq!(report.unwatched_ms, 2_500);
+        assert_eq!(report.lost_ms, 2_550);
+        assert_eq!(report.max_write_block_ms, 0);
+        assert_eq!(report.duration_ms, 2_610);
+        // The dev app's shape: the capture thread caught up after a 2 s
+        // pause and handed over 1.2 s it had captured meanwhile, which the
+        // trailing output dropped. That audio is inside the pause, so the
+        // stall is silent for its own 2.12 s, not 3.2 s.
+        stall.note_unwatched(ms(2_000));
+        assert_eq!(stall.observe(t0 + ms(5_000), 101_760, 0), None);
+        let report = stall
+            .observe(t0 + ms(5_000), 480, 57_600)
+            .expect("caught up ends the episode");
+        assert_eq!((report.duration_ms, report.lost_ms), (2_120, 2_120));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
