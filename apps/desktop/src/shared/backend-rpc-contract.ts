@@ -1672,7 +1672,7 @@ const performanceCheckRunParamsSchema = objectSchema(
   { allowUnknown: false }
 ) as RuntimeSchema<PerformanceCheckRunParams>
 
-const performanceCheckRungSchema = objectSchema({
+const performanceCheckRungFields = {
   video: videoSettingsSchema,
   verdict: enumSchema(['passed', 'failed', 'skipped']),
   encodeBackend: optionalSchema(encodeBackendSchema),
@@ -1681,6 +1681,12 @@ const performanceCheckRungSchema = objectSchema({
   deliveredFps: optionalSchema(numberSchema({ min: 0 })),
   drainAfterStopMs: optionalSchema(nonNegativeInteger),
   reasons: arraySchema(stringSchema({ maxLength: 64 }), { maxLength: 16 })
+}
+
+const performanceCheckRungSchema = objectSchema({
+  ...performanceCheckRungFields,
+  // #3117: the same rung on the D3D11 path, beside the CPU verdict.
+  d3d11: optionalSchema(objectSchema(performanceCheckRungFields))
 })
 
 const performanceCheckStateSchema = objectSchema({

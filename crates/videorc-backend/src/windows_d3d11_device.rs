@@ -1911,6 +1911,55 @@ impl WindowsD3d11MediaAuthorityState {
     }
 }
 
+/// Where a media thread's Preview frame is read back to (plan 260 D17/R2,
+/// #3117).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewReadBackTarget {
+    /// Nothing wants it: no read-back, and the staging textures go.
+    Nobody,
+    /// The CPU preview ring the Preview shows.
+    Ring,
+    /// The performance check's rung: staging of its own media thread,
+    /// counted and dropped. Never the ring, even while the Preview wants
+    /// one: the check must stay invisible (plan 212).
+    Private,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn preview_read_back_target(private: bool, ring_wanted: bool) -> PreviewReadBackTarget {
+    if private {
+        PreviewReadBackTarget::Private
+    } else if ring_wanted {
+        PreviewReadBackTarget::Ring
+    } else {
+        PreviewReadBackTarget::Nobody
+    }
+}
+
+/// #3117 review: whether a media thread published to the process-wide CPU
+/// preview ring. Only one that did clears the ring when it retires. The
+/// check's rung marks its read-back private only once its encoder and
+/// display capture have started, so a rung whose startup failed retired a
+/// generation that was not yet private and cleared the ring the Studio's
+/// Preview reads.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PreviewRingUse {
+    published: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl PreviewRingUse {
+    fn note_published(&mut self) {
+        self.published = true;
+    }
+
+    const fn clears_at_retirement(self) -> bool {
+        self.published
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use super::*;
@@ -3385,6 +3434,14 @@ mod runtime {
         /// Shared with the clients: the session composes the preview while
         /// it is set, even with no presenter configured.
         preview_handover_active: Arc<AtomicBool>,
+        /// #3117: the performance check's own read-back (shared with the
+        /// clients). While on, this generation reads the Preview back into
+        /// staging of its own and counts the frames; nothing reaches the
+        /// CPU preview ring.
+        private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack>,
+        /// #3117 review: whether this generation published to the CPU
+        /// preview ring, so its retirement clears only a ring it fed.
+        preview_ring_use: PreviewRingUse,
         /// Plan 260 D17/R2: the Preview read back for the CPU preview ring
         /// while one wants it (`preview_cpu_readback.rs`).
         cpu_readback: Option<crate::windows_d3d11_cpu_readback::WindowsD3d11CpuReadback>,
@@ -3418,6 +3475,8 @@ mod runtime {
                 preview_handover: None,
                 preview_handover_tokens: 0,
                 preview_handover_active: Arc::new(AtomicBool::new(false)),
+                private_preview_read_back: Arc::default(),
+                preview_ring_use: PreviewRingUse::default(),
                 cpu_readback: None,
                 cpu_readback_failed: false,
                 retired_encoder_counters: WindowsD3d11MediaRuntimeCounters::default(),
@@ -3701,6 +3760,19 @@ mod runtime {
         pub(crate) metadata: WindowsD3d11TestPatternMetadata,
     }
 
+    /// #3117: see `WindowsD3d11MediaClient::keep_preview_read_back_private`.
+    #[derive(Debug, Default)]
+    pub(crate) struct WindowsD3d11PrivatePreviewReadBack {
+        enabled: AtomicBool,
+        frames: AtomicU64,
+    }
+
+    impl WindowsD3d11PrivatePreviewReadBack {
+        fn enabled(&self) -> bool {
+            self.enabled.load(AtomicOrdering::Acquire)
+        }
+    }
+
     #[derive(Clone)]
     pub(crate) struct WindowsD3d11MediaClient {
         command_sender: SyncSender<QueuedMediaCommand>,
@@ -3711,6 +3783,7 @@ mod runtime {
         preview_slot: Arc<Mutex<Option<WindowsD3d11QueuedPreviewFrame>>>,
         preview_replaced_frames: Arc<AtomicU64>,
         preview_handover_active: Arc<AtomicBool>,
+        private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack>,
         /// #1042: the live encoder workers. Polls, status reads and drains go
         /// straight to them; only submissions pass through the media thread,
         /// which owns the texture pool the tickets are checked against.
@@ -4102,7 +4175,10 @@ mod runtime {
                 || metadata.format != WindowsD3d11TextureFormat::Bgra8Unorm
                 || (preview_generation == 0
                     && !self.preview_handover_active()
-                    && !crate::preview_cpu_readback::readback().wanted())
+                    && super::preview_read_back_target(
+                        self.private_preview_read_back.enabled(),
+                        crate::preview_cpu_readback::readback().wanted(),
+                    ) == super::PreviewReadBackTarget::Nobody)
             {
                 return Err(WindowsD3d11Error::new(
                     WindowsD3d11ErrorCode::InvalidLease,
@@ -4172,6 +4248,24 @@ mod runtime {
         /// composes the preview with no presenter configured).
         pub(crate) fn preview_handover_active(&self) -> bool {
             self.preview_handover_active.load(Ordering::Acquire)
+        }
+
+        /// #3117: the performance check's rung reads this generation's
+        /// Preview back as a take's CPU preview ring would, into staging of
+        /// its own; the frames are counted and dropped. One-way: the rung's
+        /// media thread retires with the rung.
+        pub(crate) fn keep_preview_read_back_private(&self) {
+            self.private_preview_read_back
+                .enabled
+                .store(true, Ordering::Release);
+        }
+
+        /// Frames the private read-back mapped (see
+        /// `keep_preview_read_back_private`).
+        pub(crate) fn private_preview_read_back_frames(&self) -> u64 {
+            self.private_preview_read_back
+                .frames
+                .load(Ordering::Acquire)
         }
 
         pub(crate) fn texture_ticket(
@@ -4564,6 +4658,8 @@ mod runtime {
             let thread_preview_replaced_frames = Arc::clone(&preview_replaced_frames);
             let preview_handover_active = Arc::new(AtomicBool::new(false));
             let thread_preview_handover_active = Arc::clone(&preview_handover_active);
+            let private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack> = Arc::default();
+            let thread_private_preview_read_back = Arc::clone(&private_preview_read_back);
             let encoders: WindowsD3d11EncoderRegistry = Arc::new(Mutex::new(BTreeMap::new()));
             let thread_encoders = Arc::clone(&encoders);
             let join = thread::Builder::new()
@@ -4578,6 +4674,7 @@ mod runtime {
                         thread_preview_slot,
                         thread_preview_replaced_frames,
                         thread_preview_handover_active,
+                        thread_private_preview_read_back,
                         thread_encoders,
                         startup_sender,
                         thread_cancel,
@@ -4610,6 +4707,7 @@ mod runtime {
                     preview_slot,
                     preview_replaced_frames,
                     preview_handover_active,
+                    private_preview_read_back,
                     encoders,
                 },
                 shutdown_requested: cancel_startup,
@@ -4661,6 +4759,7 @@ mod runtime {
         preview_slot: Arc<Mutex<Option<WindowsD3d11QueuedPreviewFrame>>>,
         preview_replaced_frames: Arc<AtomicU64>,
         preview_handover_active: Arc<AtomicBool>,
+        private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack>,
         encoder_registry: WindowsD3d11EncoderRegistry,
         startup_sender: SyncSender<Result<MediaThreadStartup, WindowsD3d11Error>>,
         cancel_startup: Arc<AtomicBool>,
@@ -4676,6 +4775,7 @@ mod runtime {
                 WindowsD3d11MediaRuntimeState::new(generation, compositor, encoder_registry)?;
             media_runtime.wake_event = Some(event.clone());
             media_runtime.preview_handover_active = Arc::clone(&preview_handover_active);
+            media_runtime.private_preview_read_back = Arc::clone(&private_preview_read_back);
             Ok::<_, WindowsD3d11Error>((apartment, event, device, texture_pool, media_runtime))
         })();
         let Ok((apartment, event, mut device, mut texture_pool, mut media_runtime)) = setup else {
@@ -4845,7 +4945,10 @@ mod runtime {
             // with a next Preview frame, which a session with no presenter
             // or hand-over stops composing once nothing wants the read-back.
             if media_runtime.cpu_readback.is_some()
-                && !crate::preview_cpu_readback::readback().wanted()
+                && preview_read_back_target(
+                    media_runtime.private_preview_read_back.enabled(),
+                    crate::preview_cpu_readback::readback().wanted(),
+                ) == PreviewReadBackTarget::Nobody
             {
                 media_runtime.cpu_readback = None;
             }
@@ -4879,8 +4982,11 @@ mod runtime {
             .preview_handover_active
             .store(false, AtomicOrdering::Release);
         // This generation's last read-back frame is not the program any more:
-        // the CPU preview ring goes back to the compositor's frames.
-        crate::preview_cpu_readback::readback().clear();
+        // the CPU preview ring goes back to the compositor's frames. A
+        // generation that never published there leaves it alone (#3117).
+        if media_runtime.preview_ring_use.clears_at_retirement() {
+            crate::preview_cpu_readback::readback().clear();
+        }
         drop(media_runtime);
         drop(texture_pool);
         drop(device);
@@ -4963,7 +5069,11 @@ mod runtime {
         media_runtime: &mut WindowsD3d11MediaRuntimeState,
     ) {
         use crate::windows_d3d11_cpu_readback::{WindowsD3d11CpuReadback, bgra_size};
-        if !crate::preview_cpu_readback::readback().wanted() {
+        let target = super::preview_read_back_target(
+            media_runtime.private_preview_read_back.enabled(),
+            crate::preview_cpu_readback::readback().wanted(),
+        );
+        if target == super::PreviewReadBackTarget::Nobody {
             media_runtime.cpu_readback = None;
             return;
         }
@@ -5038,7 +5148,13 @@ mod runtime {
     ) {
         use crate::windows_d3d11_cpu_readback::FrameMetadata;
         let readback = crate::preview_cpu_readback::readback();
-        if !readback.wanted() {
+        // #3117: the check's rung reads back into its own staging and only
+        // counts the frames; nothing reaches the CPU preview ring.
+        let target = super::preview_read_back_target(
+            media_runtime.private_preview_read_back.enabled(),
+            readback.wanted(),
+        );
+        if target == super::PreviewReadBackTarget::Nobody {
             media_runtime.cpu_readback = None;
             return;
         }
@@ -5075,7 +5191,16 @@ mod runtime {
                 .observe_preview_readback(micros_since(started_at), step);
         }
         match stepped {
-            Ok(Some(read_back)) => readback.publish(read_back),
+            Ok(Some(_)) if target == super::PreviewReadBackTarget::Private => {
+                media_runtime
+                    .private_preview_read_back
+                    .frames
+                    .fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            Ok(Some(read_back)) => {
+                media_runtime.preview_ring_use.note_published();
+                readback.publish(read_back);
+            }
             Ok(None) => {}
             Err(error) => {
                 if !media_runtime.cpu_readback_failed {
@@ -6926,6 +7051,44 @@ mod tests {
             windows_d3d11_preview_status_authority(false, false),
             WindowsD3d11PreviewStatusAuthority::Missing
         );
+    }
+
+    #[test]
+    fn a_private_read_back_never_feeds_the_preview_ring() {
+        use super::{PreviewReadBackTarget, preview_read_back_target};
+        assert_eq!(
+            preview_read_back_target(false, false),
+            PreviewReadBackTarget::Nobody
+        );
+        assert_eq!(
+            preview_read_back_target(false, true),
+            PreviewReadBackTarget::Ring
+        );
+        // #3117: the check's rung reads back while the Preview's ring is
+        // open, and its frames still never reach it.
+        assert_eq!(
+            preview_read_back_target(true, true),
+            PreviewReadBackTarget::Private
+        );
+        assert_eq!(
+            preview_read_back_target(true, false),
+            PreviewReadBackTarget::Private
+        );
+    }
+
+    /// #3117 review: the check's rung acquires its own media thread, then
+    /// its display capture fails to start, so its generation retires before
+    /// it was marked private. It never published to the CPU preview ring,
+    /// so it must not clear the frames the Studio's Preview reads there. A
+    /// generation that fed the ring clears it as before.
+    #[test]
+    fn a_generation_clears_the_preview_ring_only_if_it_fed_it() {
+        use super::PreviewRingUse;
+        let failed_rung_startup = PreviewRingUse::default();
+        assert!(!failed_rung_startup.clears_at_retirement());
+        let mut studio = PreviewRingUse::default();
+        studio.note_published();
+        assert!(studio.clears_at_retirement());
     }
 
     #[test]

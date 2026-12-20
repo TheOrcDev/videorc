@@ -19623,6 +19623,18 @@ fn requested_session_video_output(
     }
 }
 
+/// The output a take asks the encoder bridge for, or `None` when the request
+/// alone sends it down the legacy path (`bridge_ruled_out` is
+/// [`compositor_encoder_bridge_ruled_out`], as `start_session` reads it).
+/// #3117 review: the performance check's D3D11 probe asked for the bridge's
+/// output whatever the opt-out said.
+fn take_bridge_video_output(
+    params: &StartSessionParams,
+    bridge_ruled_out: bool,
+) -> Option<EncoderBridgeVideoOutput> {
+    (!bridge_ruled_out).then(|| requested_session_video_output(params, true))
+}
+
 async fn should_use_compositor_encoder_bridge(
     state: &AppState,
     params: &StartSessionParams,
@@ -20549,7 +20561,17 @@ fn performance_check_software_cap(
         .filter(|rung| rung.verdict == crate::protocol::PerformanceCheckRungVerdict::Passed)
         .map(|rung| &rung.video)
         .max_by_key(|video| video.width.min(video.height));
-    let video = passed.or_else(|| result.below_floor.then_some(&result.recommended))?;
+    // #3117 review: the software encoder records on the CPU compositor, so
+    // only the CPU verdicts count: the rungs themselves, never the D3D11
+    // verdict the recommendation follows. Nothing passed: the floor, when
+    // the CPU measured it and it failed.
+    let video = passed.or_else(|| {
+        result
+            .rungs
+            .last()
+            .filter(|floor| floor.verdict == crate::protocol::PerformanceCheckRungVerdict::Failed)
+            .map(|floor| &floor.video)
+    })?;
     Some((
         video
             .width
@@ -20780,6 +20802,37 @@ async fn resolve_windows_record_only_video(
         cache.insert(key, selected.clone());
     }
     Some(selected)
+}
+
+/// #3117 review: whether a take with these params would hand the Media
+/// Foundation encoder D3D11 textures, as `media_foundation_selected` decides
+/// at session start: the encoded bridge resolved to Media Foundation and
+/// every leg's probed input accepts textures (plan 065, B2). The performance
+/// check asks it per rung; the probe behind the answer is cached per output.
+/// A request the bridge is ruled out for (the developer opt-out, a profile
+/// outside the bridge envelope) records through legacy FFmpeg and never
+/// reaches Media Foundation, so it is answered before any probe.
+pub(crate) async fn windows_take_feeds_d3d11_textures(params: &StartSessionParams) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    let Some(requested) =
+        take_bridge_video_output(params, compositor_encoder_bridge_ruled_out(params))
+    else {
+        return false;
+    };
+    let Ok(plan) = encoder_output_topology_plan_from_session(params) else {
+        return false;
+    };
+    let ffmpeg_path = resolve_ffmpeg_path(params.output.ffmpeg_path.clone());
+    resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested)
+        .await
+        .is_ok_and(|decision| {
+            matches!(
+                decision.effective,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
+            ) && decision.bitrate_overrides.allows_d3d11_textures()
+        })
 }
 
 async fn resolve_windows_encoded_bridge_decision(
@@ -44762,6 +44815,33 @@ mod tests {
         assert!(args.contains(&"video=USB Camera".to_string()));
     }
 
+    /// #3117 review: a take the bridge is ruled out for (the developer
+    /// opt-out, a profile outside the envelope) records through legacy
+    /// FFmpeg, so the check's D3D11 probe has no bridge output to ask about.
+    #[tokio::test]
+    async fn a_take_the_bridge_is_ruled_out_for_asks_for_no_bridge_output() {
+        let params = base_params(true, false);
+        assert_eq!(
+            take_bridge_video_output(&params, false),
+            Some(requested_session_video_output(&params, true))
+        );
+        // The developer opt-out (`VIDEORC_ENCODER_BRIDGE=0`) rules the
+        // bridge out for any request.
+        assert!(encoder_bridge_disabled_setting(Some("0")));
+        assert_eq!(take_bridge_video_output(&params, true), None);
+
+        // Outside the envelope the request alone rules it out, and the
+        // probe answers before it resolves FFmpeg or an encoder.
+        let mut no_output = base_params(false, false);
+        no_output.output.ffmpeg_path = Some("no-such-ffmpeg-for-this-test".to_string());
+        assert!(compositor_encoder_bridge_ruled_out(&no_output));
+        assert_eq!(
+            take_bridge_video_output(&no_output, compositor_encoder_bridge_ruled_out(&no_output)),
+            None
+        );
+        assert!(!windows_take_feeds_d3d11_textures(&no_output).await);
+    }
+
     /// PH-10: `base_params` names FFmpeg devices a lookup would resolve to
     /// screen 3 and camera 0. A request the bridge carries must come back
     /// without them, which is the proof the device listing did not run.
@@ -60208,6 +60288,7 @@ mod low_end_windows_recording_tests {
                 delivered_fps: None,
                 drain_after_stop_ms: None,
                 reasons: Vec::new(),
+                d3d11: None,
             }
         };
         let result = |rungs: Vec<PerformanceCheckRung>, below_floor: bool| PerformanceCheckResult {
@@ -60270,6 +60351,31 @@ mod low_end_windows_recording_tests {
         assert_eq!(
             performance_check_software_cap(&state(Some(nothing_measured), false)),
             None
+        );
+        // #3117 review: the D3D11 verdict never moves the software cap. Its
+        // CPU rungs all failed while D3D11 held 720p, so the recommendation
+        // is 720p and not below the floor; the software encoder still gets
+        // the CPU floor.
+        let mut d3d11_held = rung(720, 4_000, PerformanceCheckRungVerdict::Failed);
+        d3d11_held.d3d11 = Some(Box::new(rung(
+            720,
+            4_000,
+            PerformanceCheckRungVerdict::Passed,
+        )));
+        let gpu_only = PerformanceCheckResult {
+            recommended: video(1280, 720, 30, 4_000),
+            ..result(
+                vec![
+                    rung(1080, 6_000, PerformanceCheckRungVerdict::Failed),
+                    d3d11_held,
+                    rung(540, 2_500, PerformanceCheckRungVerdict::Failed),
+                ],
+                false,
+            )
+        };
+        assert_eq!(
+            performance_check_software_cap(&state(Some(gpu_only), false)),
+            Some((540, 2_500))
         );
     }
 
