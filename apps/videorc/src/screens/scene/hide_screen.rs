@@ -261,8 +261,11 @@ impl ScenePage {
                 })),
             );
         }
+        // The popover's own width less its padding: a fixed 288 px ran 24 px
+        // past the glass of the 288 px, 12 px-padded popover.
         div()
-            .w(px(288.))
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
             .gap(px(8.))
