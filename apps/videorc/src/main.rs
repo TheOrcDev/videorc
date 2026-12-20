@@ -1134,6 +1134,7 @@ fn main() -> Result<()> {
                 });
                 let takeover = cx.new(|cx| {
                     TakeoverSection::new(
+                        studio.clone(),
                         studio.backend().clone(),
                         core_handle.clone(),
                         takeover_link.clone(),

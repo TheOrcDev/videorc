@@ -79,13 +79,21 @@ pub const BANNER_ALREADY_FIRST: &str = "This banner is already first.";
 pub const BANNER_ALREADY_LAST: &str = "This banner is already last.";
 
 pub const TAKEOVERS: &str = "Takeovers";
-pub const TAKEOVERS_DESCRIPTION: &str = "Full-frame images that cover the output, turned on from the Studio. Turning one on mutes your microphone until you turn it off. Drop images here to import them.";
-pub const IMPORT_IMAGES: &str = "Import images…";
+pub const TAKEOVERS_DESCRIPTION: &str = "Full-frame images and videos that cover the output, turned on from the Studio. Turning one on mutes your microphone until you turn it off. Drop files here to import them.";
+/// Plan 268: one button imports pictures and videos.
+pub const IMPORT_TAKEOVERS: &str = "Import…";
+pub const CHOOSING_FILES: &str = "Choosing files…";
+/// Plan 268: a video takeover's kind, beside its length.
+pub const VIDEO: &str = "Video";
+/// Plan 268: plays again until taken off.
+pub const LOOP: &str = "Loop";
+pub const LOOP_ON: &str = "Plays again until you turn it off.";
+pub const LOOP_OFF: &str = "Comes off when it ends.";
 pub const CHOOSING_SOUNDS_IMAGES: &str = "Choosing images…";
 pub const LOADING_TAKEOVERS: &str = "Loading takeovers…";
 pub const NO_TAKEOVERS: &str = "No takeovers yet";
 pub const NO_TAKEOVERS_HINT: &str =
-    "Import or drop PNG, JPEG or WebP images to make the first ones.";
+    "Import or drop images or videos (MP4, MOV, WebM) to make the first ones.";
 pub const DELETE_TAKEOVER_PREFIX: &str = "Delete ";
 pub const DELETE_TAKEOVER_SUFFIX: &str = "?";
 pub const DELETE_TAKEOVER: &str = "Delete takeover";
@@ -98,8 +106,9 @@ pub const CANCEL: &str = "Cancel";
 pub const OFFLINE_LOCK: &str = "Videorc is reconnecting. These controls come back in a moment.";
 
 /// Electron's `SCREEN_IMAGE_REFUSALS` (`shared/screen-image-files.ts`).
-pub const TAKEOVER_TOO_MANY: &str = "Choose at most 32 images at a time.";
-pub const TAKEOVER_NOT_IMAGES: &str = "Only PNG, JPEG or WebP image files can become takeovers.";
+pub const TAKEOVER_TOO_MANY: &str = "Choose at most 32 files at a time.";
+pub const TAKEOVER_NOT_IMAGES: &str =
+    "Only PNG, JPEG or WebP images, or MP4, MOV or WebM videos, can become takeovers.";
 /// One toast for a refused Takeovers drop, replaced by the next.
 pub const TAKEOVER_DROP_REFUSED_ID: &str = "takeover-drop-refused";
 

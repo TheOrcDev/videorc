@@ -992,7 +992,7 @@ impl ImagesPanel {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(assets::IMPORT_IMAGES.into()),
+            prompt: Some(assets::IMPORT_TAKEOVERS.into()),
         });
         cx.spawn(async move |this, cx| {
             let paths = match picked.await {
@@ -1069,7 +1069,8 @@ impl ImagesPanel {
                         studio
                             .backend()
                             .sources_request(
-                                "screens.importImage",
+                                // Plan 268: a video becomes a video takeover.
+                                videorc_app_core::assets::takeover_import_method(&path),
                                 json!({ "sourceCapability": issued.capability_id }),
                             )
                             .await
@@ -2552,77 +2553,117 @@ impl Render for ImagesPanel {
                 let first = index == 0;
                 let last = index + 1 == self.takeovers.len();
                 let edit_locked = offline || session_lock;
+                // Plan 268: a video wears the play icon, its length and a
+                // Loop toggle.
+                let video_loop = screen.video.as_ref().map(|video| video.loop_playback);
+                let mut row = ListRow::new(format!("takeover-{}", screen.id), screen.name.clone())
+                    .context(videorc_app_core::assets::takeover_row_context(screen));
+                if video_loop.is_some() {
+                    row = row.icon(icon(IconName::Play, 16., hsla(t.muted_foreground)));
+                }
                 list = list.item(
-                    ListRow::new(format!("takeover-{}", screen.id), screen.name.clone())
-                        .context(format!("{}", screen.sort_order))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(ghost_btn(
-                                    format!("takeover-rename-{id}"),
-                                    assets::RENAME_ELLIPSIS,
-                                    edit_locked,
-                                    {
-                                        let entity = entity.clone();
-                                        let screen = screen.clone();
-                                        move |_, window, cx| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(video_loop, |actions, looping| {
+                                let entity = entity.clone();
+                                let id = id.clone();
+                                actions.child(
+                                    Button::new(SharedString::from(format!("takeover-loop-{id}")))
+                                        .label(assets::LOOP)
+                                        .size(ButtonSize::Xs)
+                                        .variant(ButtonVariant::Outline)
+                                        .when(looping, |button| button.icon(IconName::Check))
+                                        .accessibility_description(if looping {
+                                            assets::LOOP_ON
+                                        } else {
+                                            assets::LOOP_OFF
+                                        })
+                                        .tooltip(if looping {
+                                            assets::LOOP_ON
+                                        } else {
+                                            assets::LOOP_OFF
+                                        })
+                                        .disabled(offline)
+                                        .on_click(move |_, _, cx| {
                                             entity.update(cx, |panel, cx| {
-                                                panel.open_rename_takeover(&screen, window, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-earlier-{id}"),
-                                    assets::MOVE_EARLIER,
-                                    edit_locked || first,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.move_takeover(id.clone(), true, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-later-{id}"),
-                                    assets::MOVE_LATER,
-                                    edit_locked || last,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        move |_, _, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.move_takeover(id.clone(), false, cx)
-                                            })
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    format!("takeover-delete-{id}"),
-                                    assets::DELETE_TAKEOVER,
-                                    edit_locked,
-                                    {
-                                        let entity = entity.clone();
-                                        let id = id.clone();
-                                        let name = name.clone();
-                                        move |_, window, cx| {
-                                            entity.update(cx, |panel, cx| {
-                                                panel.ask_delete_takeover(
-                                                    id.clone(),
-                                                    name.clone(),
-                                                    window,
+                                                panel.screens_request(
+                                                    "screens.setVideoOptions",
+                                                    json!({
+                                                        "screenId": id.clone(),
+                                                        "loopPlayback": !looping,
+                                                    }),
                                                     cx,
                                                 )
                                             })
-                                        }
-                                    },
-                                )),
-                        ),
+                                        }),
+                                )
+                            })
+                            .child(ghost_btn(
+                                format!("takeover-rename-{id}"),
+                                assets::RENAME_ELLIPSIS,
+                                edit_locked,
+                                {
+                                    let entity = entity.clone();
+                                    let screen = screen.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.open_rename_takeover(&screen, window, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-earlier-{id}"),
+                                assets::MOVE_EARLIER,
+                                edit_locked || first,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.move_takeover(id.clone(), true, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-later-{id}"),
+                                assets::MOVE_LATER,
+                                edit_locked || last,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.move_takeover(id.clone(), false, cx)
+                                        })
+                                    }
+                                },
+                            ))
+                            .child(ghost_btn(
+                                format!("takeover-delete-{id}"),
+                                assets::DELETE_TAKEOVER,
+                                edit_locked,
+                                {
+                                    let entity = entity.clone();
+                                    let id = id.clone();
+                                    let name = name.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |panel, cx| {
+                                            panel.ask_delete_takeover(
+                                                id.clone(),
+                                                name.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                },
+                            )),
+                    ),
                 );
             }
             takeovers_section = takeovers_section.child(list);

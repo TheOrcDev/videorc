@@ -6172,13 +6172,80 @@ pub struct StreamScreen {
     pub status: StreamScreenStatus,
     pub created_at: String,
     pub updated_at: String,
+    /// Plan 268: a video takeover's video. Absent for a picture takeover,
+    /// whose JSON stays byte-identical (never `null` on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<StreamScreenVideo>,
 }
+
+impl StreamScreen {
+    /// Plan 268: whether this takeover plays a video.
+    pub fn is_video(&self) -> bool {
+        self.video.is_some()
+    }
+}
+
+/// Plan 268: what a video takeover plays. `image_path` on the takeover is
+/// the video's first frame (its still), so every path that only knows
+/// pictures keeps a real picture.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamScreenVideo {
+    /// The managed copy, `Screens/<id>.<ext>`.
+    pub file_path: String,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second × 1000, capped at 60 000.
+    pub fps_milli: u32,
+    /// The levelled sound, `Screens/<id>.wav` (48 kHz stereo s16), when the
+    /// video has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
+    /// The sound's start minus the picture's start in the file, in ms.
+    #[serde(default)]
+    pub audio_offset_ms: i64,
+    /// The soundboard's levelling (−18 LUFS), in dB.
+    #[serde(default)]
+    pub level_db: f64,
+    /// The streamer's Volume on top of the levelling, in dB.
+    #[serde(default)]
+    pub volume_db: f64,
+    /// Loop until taken off, instead of coming off at the end.
+    #[serde(default)]
+    pub loop_playback: bool,
+}
+
+// The dB fields are always finite (rounded to a tenth on the way in).
+impl Eq for StreamScreenVideo {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportScreenImageParams {
     pub path: String,
     pub ffmpeg_path: Option<String>,
+}
+
+/// `screens.setVideoOptions` (plan 268 V4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetScreenVideoOptionsParams {
+    pub screen_id: String,
+    #[serde(default)]
+    pub loop_playback: Option<bool>,
+    #[serde(default)]
+    pub volume_db: Option<f64>,
+}
+
+/// `screens.playback` (plan 268 V2): where the video takeover on air is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPlayback {
+    pub screen_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub loop_playback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

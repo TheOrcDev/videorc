@@ -1,5 +1,5 @@
 // Linux proof of P1301's drop: an image file dragged in from another desktop
-// app onto Images → Takeovers imports it as a takeover, as "Import images…"
+// app onto Images → Takeovers imports it as a takeover, as "Import…"
 // does. Real X11 drag and drop (XDND) between two windows of the lab's own
 // Xwayland: `x11-drag.py source` is a GTK window offering the file as
 // text/uri-list, and `x11-drag.py drag` presses, moves and releases the
@@ -82,7 +82,7 @@ export const scenarios = [
       let tree = await ui.tree()
       const before = takeoverRows(tree).length
       const importButton = rawNodes(tree).find(
-        (n) => n.role === 'button' && /^Import images/.test(n.label ?? '')
+        (n) => n.role === 'button' && /^Import…$/.test(n.label ?? '')
       )
       const section = rawNodes(tree).find((n) => n.label === 'Takeovers' && n.bounds)
       const app = swayWindow('Videorc')
@@ -102,7 +102,7 @@ export const scenarios = [
       const appNow = swayWindow('Videorc')
       tree = await ui.tree()
       const target = importButton
-        ? rawNodes(tree).find((n) => n.role === 'button' && /^Import images/.test(n.label ?? ''))
+        ? rawNodes(tree).find((n) => n.role === 'button' && /^Import…$/.test(n.label ?? ''))
         : null
       const at =
         appNow && target?.bounds
@@ -139,7 +139,7 @@ export const scenarios = [
           {
             row: 'P1301',
             pass: Boolean(importButton && section && from && at && imported),
-            detail: `Takeovers ${section ? 'shown' : 'not found'}, ${importButton ? `"${importButton.label}"` : 'no import button'}; the app at ${JSON.stringify(app)} then ${JSON.stringify(appNow)}; the drag source at ${JSON.stringify(from)}; ${dropped || 'no drag'} (beside "Import images…" in Takeovers' header); takeover rows: ${before} before the drop, ${rows.length} after (the new one is "Lab Takeover Drop" in the shot); source: ${sourceLog.trim().split('\n').join(' / ')}`
+            detail: `Takeovers ${section ? 'shown' : 'not found'}, ${importButton ? `"${importButton.label}"` : 'no import button'}; the app at ${JSON.stringify(app)} then ${JSON.stringify(appNow)}; the drag source at ${JSON.stringify(from)}; ${dropped || 'no drag'} (beside "Import…" in Takeovers' header); takeover rows: ${before} before the drop, ${rows.length} after (the new one is "Lab Takeover Drop" in the shot); source: ${sourceLog.trim().split('\n').join(' / ')}`
           }
         ]
       }

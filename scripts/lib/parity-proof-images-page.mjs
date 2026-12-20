@@ -225,7 +225,7 @@ export const ROWS = [
   text('P1299', 'Offline alert', ['img-offline'], '^Videorc is reconnecting\\.'),
   text('P1300', 'Confirm "Delete banner?"', ['img-banner-delete'], '^Delete banner\\?$', 'dialog'),
   text('P1301', 'Section "Takeovers"', TOP, '^Takeovers$', 'heading'),
-  control('P1301', '"Import images…"', TOP, '^Import images…$', 'button'),
+  control('P1301', '"Import…"', TOP, '^Import…$', 'button'),
   text('P1302', 'Quiet alert', ['img-quiet'], '^You can import images now\\.'),
   control('P1303', '"Takeover name"', ['img-takeover-rename'], '^Takeover name$', 'text-input'),
   control(

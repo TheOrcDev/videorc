@@ -246,10 +246,24 @@ A capture input: a screen or window, a camera, a microphone, system audio.
 _Avoid_: input, feed
 
 **Takeover**:
-A full-frame image the streamer puts on stream over everything else.
-Images → Takeovers manages them; Studio's Takeover section puts one on
+A full-frame image or video the streamer puts on stream over everything
+else. Images → Takeovers manages them; Studio's Takeover section puts one on
 stream.
 _Avoid_: screen, takeover screen
+
+**Video takeover**:
+A takeover that plays a video (MP4, MOV or WebM) with its sound into the
+recording and every stream, then comes off by itself, or plays again with
+Loop (plan 268). Its first frame is its still. It is not a clip: a clip is
+what Clips saves.
+_Avoid_: clip, media, B-roll (as the feature's name), intro video
+
+**Countdown**:
+The "Starting soon" clock on stream (plan 268): a title and the time left
+over a designed still or a picture takeover, started from the Takeover
+section's Countdown. At 0:00 it comes off and the chosen scene goes on
+stream, or it holds 0:00 with "Stay on the countdown".
+_Avoid_: timer, starting-soon screen
 
 **Banner**:
 An image the streamer places anywhere on the picture: a sponsor, their

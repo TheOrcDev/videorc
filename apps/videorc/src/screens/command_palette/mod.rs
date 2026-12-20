@@ -89,6 +89,10 @@ pub enum Command {
     PlaySound(String),
     /// Stop every playing sound (P103).
     StopAllSounds,
+    /// Plan 268 C3: a 5-minute "Starting soon" countdown that ends on the
+    /// scene on stream, and its stop.
+    StartCountdown,
+    StopCountdown,
     /// One of the Avatar page's tabs, by its index in `AVATAR_TABS`.
     AvatarTab(usize),
     /// One of Sidekick's tabs, by its index in `TABS`.
@@ -426,7 +430,8 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::Record => IconName::Record,
         Command::GoLive => IconName::Broadcast,
         Command::HideScreen => return None,
-        Command::Stop | Command::StopAllSounds => IconName::Stop,
+        Command::Stop | Command::StopAllSounds | Command::StopCountdown => IconName::Stop,
+        Command::StartCountdown => IconName::ArrowCounterClockwise,
         Command::Microphone => microphone_icon(false),
         Command::Clip(_) => IconName::Scissors,
         Command::Scene(_) | Command::AddScene => IconName::SquaresFour,
@@ -1234,6 +1239,28 @@ impl CommandPalette {
                 );
             }
         }
+        // Plan 268 C3: the countdown (the Takeover section's popover is its
+        // home and sets its title, length and end).
+        rows.push(
+            Row::new(
+                "countdown-start",
+                "Takeover",
+                "Start countdown",
+                Command::StartCountdown,
+                connected,
+            )
+            .keywords(&["countdown", "starting soon", "timer", "intro", "takeover"]),
+        );
+        rows.push(
+            Row::new(
+                "countdown-stop",
+                "Takeover",
+                "Stop countdown",
+                Command::StopCountdown,
+                connected,
+            )
+            .keywords(&["countdown", "starting soon", "timer", "stop"]),
+        );
         // Avatar and Sidekick: every tab one jump away (plans 239, 150).
         for (index, (id, label)) in AVATAR_TABS.into_iter().enumerate() {
             rows.push(
@@ -1524,6 +1551,21 @@ impl CommandPalette {
                                 .backend()
                                 .sounds_request("sounds.stop", json!({}))
                                 .await;
+                        }
+                        Command::StartCountdown => {
+                            let then = studio.scenes().on_stream_id.unwrap_or_else(|| {
+                                videorc_app_core::studio::countdown::STAY_VALUE.to_string()
+                            });
+                            let params = videorc_app_core::studio::countdown::start_params(
+                                videorc_app_core::studio::countdown::DEFAULT_TITLE,
+                                videorc_app_core::studio::countdown::DEFAULT_LENGTH_MS,
+                                videorc_app_core::studio::countdown::STILL_VALUE,
+                                &then,
+                            );
+                            let _ = studio.backend().request("countdown.start", params).await;
+                        }
+                        Command::StopCountdown => {
+                            let _ = studio.backend().request("countdown.stop", json!({})).await;
                         }
                         // `camera.setOn(on, { toastFailure: true })`: the
                         // Output page follows `virtualCamera.changed`.

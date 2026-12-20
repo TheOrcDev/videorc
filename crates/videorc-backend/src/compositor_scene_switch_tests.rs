@@ -2128,6 +2128,7 @@ async fn source_edit_takeover_pixels_do_not_prove_hidden_capture_and_clear_revea
         status: crate::protocol::StreamScreenStatus::Ready,
         created_at: String::new(),
         updated_at: String::new(),
+        video: None,
     });
     let request = SourceSwitchParams {
         session_id: "proof".into(),
