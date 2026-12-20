@@ -49,8 +49,15 @@ pub const FIXED_ACTIONS: [&str; 9] = [
 ];
 
 /// The GPUI app's own actions, after Electron's (plan 263 R5: the ring
-/// light has no Electron twin). Unset by default.
-pub const GPUI_ACTIONS: [&str; 1] = [RING_LIGHT_TOGGLE];
+/// light has no Electron twin, unset by default; plan 269: Focus zoom, on
+/// ⌃⌥Z by default).
+pub const GPUI_ACTIONS: [&str; 2] = [FOCUS_ZOOM_TOGGLE, RING_LIGHT_TOGGLE];
+
+/// Plan 269 S1: Focus zoom in or out.
+pub const FOCUS_ZOOM_TOGGLE: &str = "focus-zoom-toggle";
+
+/// Plan 269 D3: Focus zoom works out of the box, like Hide screen.
+pub const DEFAULT_FOCUS_ZOOM_SHORTCUT: &str = "Control+Alt+Z";
 
 /// Plan 263 R5: turns the ring light on or off.
 pub const RING_LIGHT_TOGGLE: &str = "ring-light-toggle";
@@ -105,6 +112,10 @@ pub struct GlobalShortcutsConfig {
     /// Plan 263 R5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_light_toggle: Option<String>,
+    /// Plan 269 S1. Missing uses [`DEFAULT_FOCUS_ZOOM_SHORTCUT`]; an empty
+    /// string releases the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_zoom_toggle: Option<String>,
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
 }
@@ -131,6 +142,7 @@ impl GlobalShortcutsConfig {
             "layout-next" => &mut self.layout_next,
             "layout-previous" => &mut self.layout_previous,
             RING_LIGHT_TOGGLE => &mut self.ring_light_toggle,
+            FOCUS_ZOOM_TOGGLE => &mut self.focus_zoom_toggle,
             _ => return None,
         })
     }
@@ -147,6 +159,11 @@ impl GlobalShortcutsConfig {
             "layout-next" => self.layout_next.clone(),
             "layout-previous" => self.layout_previous.clone(),
             RING_LIGHT_TOGGLE => self.ring_light_toggle.clone(),
+            FOCUS_ZOOM_TOGGLE => Some(
+                self.focus_zoom_toggle
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_FOCUS_ZOOM_SHORTCUT.to_string()),
+            ),
             _ => None,
         }
     }
@@ -510,6 +527,7 @@ pub fn global_shortcut_label(action: &str) -> String {
         "layout-next" => "Next scene",
         "layout-previous" => "Previous scene",
         RING_LIGHT_TOGGLE => "Turn the ring light on or off",
+        FOCUS_ZOOM_TOGGLE => "Focus zoom in or out",
         other => other,
     }
     .to_string()
@@ -547,6 +565,8 @@ pub fn registration_notice(
         // only the default Hide screen and position keys, Settings says it.
         let user_set = GlobalShortcutsConfig {
             screen_hide_toggle: Some(config.screen_hide_toggle.clone().unwrap_or_default()),
+            // Plan 269: Focus zoom's default key is not one someone set.
+            focus_zoom_toggle: Some(config.focus_zoom_toggle.clone().unwrap_or_default()),
             ..config.clone()
         };
         let set_any = global_shortcut_entries(&user_set, None)

@@ -99,6 +99,10 @@ pub enum Command {
     RingLight(bool),
     /// Plan 263 R4: the Studio, with the ring light's popover open.
     RingLightSettings,
+    /// Plan 269 S2: Focus zoom, to this state.
+    FocusZoom(bool),
+    /// Plan 269 S2: the Studio, with Focus zoom's popover open.
+    FocusZoomSettings,
     /// Plan 258 S5 (P089, P090): the camera's Background, as the Studio's
     /// Camera row picks it (`background.choose`).
     CameraBackground(ChoiceId),
@@ -259,6 +263,35 @@ fn ring_light_rows(state: crate::ring_light::PaletteState) -> Vec<Row> {
     ]
 }
 
+/// Plan 269 S2: "Focus zoom in" or "Focus zoom out", and "Focus zoom
+/// settings".
+fn focus_zoom_rows(state: crate::focus_zoom::PaletteState) -> Vec<Row> {
+    use crate::focus_zoom::PaletteState;
+    use videorc_app_core::studio::focus_zoom::{PALETTE_IN, PALETTE_OUT, SETTINGS_LABEL};
+    const KEYWORDS: [&str; 5] = ["zoom", "magnify", "pointer", "cursor", "code"];
+    let on = state == PaletteState::On;
+    vec![
+        Row::new(
+            "focus-zoom",
+            "Session",
+            if on { PALETTE_OUT } else { PALETTE_IN },
+            Command::FocusZoom(!on),
+            state != PaletteState::Unavailable,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+        Row::new(
+            "focus-zoom-settings",
+            "Session",
+            SETTINGS_LABEL,
+            Command::FocusZoomSettings,
+            true,
+        )
+        .keywords(&KEYWORDS)
+        .context("Studio"),
+    ]
+}
+
 const RING_LIGHT_TURN_ON: &str = "Turn on ring light";
 const RING_LIGHT_TURN_OFF: &str = "Turn off ring light";
 
@@ -412,6 +445,7 @@ fn command_icon(command: &Command) -> Option<IconName> {
         Command::SidekickTab(_) => IconName::UserSound,
         Command::VideorcCamera(_) | Command::CameraBackground(_) => IconName::VideoCamera,
         Command::RingLight(_) | Command::RingLightSettings => IconName::Lightbulb,
+        Command::FocusZoom(_) | Command::FocusZoomSettings => IconName::MagnifyingGlassPlus,
         Command::StopAgents => IconName::Stop,
         // `HiddenFromStreamIcon` (Phosphor's EyeClosed).
         Command::StreamManagerHidden(_) => IconName::EyeClosed,
@@ -839,6 +873,9 @@ impl CommandPalette {
         // Plan 263 R4: the ring light's two rows; the toggle is off while
         // the platform can't draw it, its settings always open.
         rows.extend(ring_light_rows(crate::ring_light::palette_state()));
+        // Plan 269 S2: Focus zoom in or out (off while nothing can be
+        // zoomed), and its settings.
+        rows.extend(focus_zoom_rows(crate::focus_zoom::palette_state()));
         // Plan 214 E2 (`command-palette.tsx:356-380`): a mirror of Output →
         // Videorc Camera, never where the camera is hidden, off while it
         // can't run.
@@ -1413,6 +1450,11 @@ impl CommandPalette {
                 .run(action);
             }
             Command::RingLight(on) => crate::ring_light::set_on(on, cx),
+            Command::FocusZoom(on) => crate::focus_zoom::set_on(on, cx),
+            Command::FocusZoomSettings => {
+                cx.emit(Command::Page(PageId::Studio));
+                crate::focus_zoom::request_settings(cx);
+            }
             Command::RingLightSettings => {
                 cx.emit(Command::Page(PageId::Studio));
                 crate::ring_light::request_settings(cx);

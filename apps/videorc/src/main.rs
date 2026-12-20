@@ -52,6 +52,7 @@ macro_rules! secondary {
 }
 
 mod app;
+mod focus_zoom;
 mod platform;
 
 /// The version this build is released as: apps/desktop/package.json's, the
@@ -849,6 +850,8 @@ fn main() -> Result<()> {
         let ring_light = ring_light::install(paths.user_data_dir.clone(), cx);
         ring_light::follow_studio(&ring_light, studio.clone(), &core_handle, cx);
         ring_light::follow_shortcut_and_session(&ring_light, ring_light_capture.clone(), cx);
+        // Focus zoom (plan 269): the backend holds it; the control follows.
+        focus_zoom::install(studio.clone(), &core_handle, cx);
 
         // Only Studio-owned actions register; Settings keeps the bindings current.
         let global_keys = hotkeys::Hotkeys::install(
@@ -1738,6 +1741,8 @@ fn backend_events() -> Vec<&'static str> {
         // The hide state: Follow the app in front, and Studio's
         // Scenes section (Hide screen).
         .chain(["screen.privacy.changed"])
+        // Plan 269: Focus zoom's state, including the backend's own changes.
+        .chain(focus_zoom::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,
@@ -1763,6 +1768,7 @@ mod backend_event_filter_tests {
             "srtInput.changed",
             // Library -> Cloud -> Separate files' progress (bug hunt 3.1).
             "cloud.iso.import",
+            "focusZoom.changed",
         ] {
             assert!(
                 events.contains(&wanted),

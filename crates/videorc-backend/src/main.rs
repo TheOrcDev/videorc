@@ -110,6 +110,8 @@ mod ffmpeg;
 mod ffmpeg_input_queue;
 mod ffmpeg_work;
 mod fifo;
+mod focus_zoom;
+mod focus_zoom_pointer;
 mod frame_store;
 #[cfg(any(target_os = "windows", test))]
 mod gpu_engine_usage;
@@ -6588,6 +6590,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scene.sources.reorder"
         | "scene.editor.draft.set"
         | "scene.editor.draft.clear"
+        // Plan 269 S1: Focus zoom in and out, and the debug pointer.
+        | "compositor.focusZoom.set"
+        | "test.focusZoom.pointer"
         | "sessions.rename"
         | "sessions.duplicate"
         | "liveChat.start"
@@ -6935,6 +6940,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cloud.recordings.downloads"
         | "cloud.iso.imports"
         | "compositor.status"
+        // Plan 269 S1: Focus zoom as the backend holds it.
+        | "compositor.focusZoom.get"
         | "preview.debug.sample"
         | "preview.camera.status"
         | "preview.screen.status"
@@ -15817,6 +15824,39 @@ async fn handle_text_message_with_role(
                 }
             }
         }
+        "compositor.focusZoom.set" => {
+            match serde_json::from_value::<protocol::FocusZoomParams>(command.params) {
+                Ok(params) => {
+                    ServerResponse::ok(command.id, compositor::set_focus_zoom(state, params).await)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "compositor.focusZoom.get" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "compositor.focusZoom.get does not accept parameters.",
+                )
+            } else {
+                ServerResponse::ok(command.id, compositor::focus_zoom_status(state).await)
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.focusZoom.pointer" => {
+            match serde_json::from_value::<protocol::FocusZoomPointerParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    compositor::set_focus_zoom_pointer_override(state, params).await,
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         "scene.editor.draft.clear" => {
             if !rpc_params_are_empty(&command.params) {
                 ServerResponse::error(
@@ -18391,6 +18431,8 @@ async fn handle_text_message_with_role(
                     // in between frosts itself; this covers a static screen.
                     state.emit_event("screen.privacy.changed", privacy.clone());
                     preview_screen::hold_screen_now(state).await;
+                    // Plan 269: a zoom ends with the hide, ticking or not.
+                    compositor::settle_focus_zoom(state).await;
                     ServerResponse::ok(command.id, privacy)
                 }
             }
@@ -18407,6 +18449,8 @@ async fn handle_text_message_with_role(
                 let privacy = state.screen_privacy.show();
                 preview_screen::release_screen_now(state).await;
                 state.emit_event("screen.privacy.changed", privacy.clone());
+                // Plan 269: a zoom can run again (it stays off until asked).
+                compositor::settle_focus_zoom(state).await;
                 ServerResponse::ok(command.id, privacy)
             }
         }
