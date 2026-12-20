@@ -12,7 +12,9 @@
 //!   reconnect keeps the last answer.
 //! - Start recording is the Studio's `start_recording_for_dialog`; a refusal
 //!   brings the main window forward with its start-blocked dialog, as ⌘K's
-//!   does, and reads only there (no "Couldn't start" card or toast too). Stop
+//!   does, and reads only there (no "Couldn't start" card or toast too).
+//!   Before the main window's dialogs are bound it is `start_recording`, whose
+//!   card and toast say it instead (`RefusalShown`). Stop
 //!   asks first while on air (`StopOrigin::MenuBar`), and the question
 //!   brings the main window forward so it can be answered. Quit is the exit
 //!   guard's, which asks first while on air.
@@ -35,7 +37,9 @@ use videorc_protocol::RecordingState;
 use crate::app::exit::ExitGuard;
 use crate::app::shell::until_next_clock_tick;
 use crate::screens::dialogs::DialogsHost;
-use crate::screens::studio::transport::{AppStudio, RecordOrigin, talk_show_of};
+use crate::screens::studio::transport::{
+    AppStudio, RecordOrigin, RefusalShown, start_recording_shown, talk_show_of,
+};
 
 /// The main window's dialogs, once it has them: a refused start shows its
 /// reason there.
@@ -301,9 +305,16 @@ fn run(click: StatusItemClick, setup: Setup, cx: &mut App) {
     match call {
         MenuCall::Start => {
             let studio = setup.studio.clone();
+            let bound = setup
+                .dialogs
+                .borrow()
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some();
+            let shown = RefusalShown::with_dialog(bound);
             let job = setup
                 .runtime
-                .spawn(async move { studio.start_recording_for_dialog().await });
+                .spawn(async move { start_recording_shown(&studio, shown).await });
             let dialogs = setup.dialogs.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let Ok(outcome) = job.await else {

@@ -50,6 +50,7 @@ use videorc_kit::{
 };
 
 use crate::app::hotkeys::{ShortcutActions, StudioActions};
+use crate::screens::studio::transport::{RefusalShown, start_recording_shown};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -748,6 +749,13 @@ impl CommandPalette {
     pub fn set_open_windows(&mut self, windows: OpenWindows) {
         self.windows = windows;
     }
+    /// Where ⌘K's Record says why it was refused: in the start-blocked
+    /// dialog once the main window bound it, else in the Studio's card and
+    /// toast.
+    fn record_refusal_shown(&self) -> RefusalShown {
+        RefusalShown::with_dialog(self.dialogs.is_some())
+    }
+
     pub fn bind_dialogs(&mut self, dialogs: Entity<crate::screens::dialogs::DialogsHost>) {
         self.dialogs = Some(dialogs);
     }
@@ -1496,8 +1504,11 @@ impl CommandPalette {
                 }
                 let dialogs = self.dialogs.clone();
                 if command == Command::Record {
+                    // A refusal reads once: in the dialog when it is bound,
+                    // else in the Studio's card and toast.
+                    let shown = self.record_refusal_shown();
                     cx.spawn(async move |_, cx| {
-                        let outcome = studio.start_recording().await;
+                        let outcome = start_recording_shown(&studio, shown).await;
                         if let videorc_app_core::StartOutcome::Refused { message } = outcome
                             && let Some(dialogs) = dialogs
                         {
@@ -2125,6 +2136,32 @@ mod tests {
             assert_check_row(nodes, label, "MenuItemRadio", label == theme);
         }
         assert_check_row(nodes, "Chat in Studio", "MenuItemCheckBox", chat);
+    }
+
+    /// Plan 265 follow-up: ⌘K's refused Record reads once. With the main
+    /// window's dialogs bound it is the start-blocked dialog only; before
+    /// that the Studio's "Couldn't start" card and toast are where it shows.
+    #[gpui::test]
+    fn a_refused_record_reads_in_the_dialog_once_one_is_bound(cx: &mut gpui::TestAppContext) {
+        let (_runtime, palette, window) = open_palette(cx);
+        let shown = |window: &mut gpui::VisualTestContext| {
+            window.update(|_, cx| palette.read(cx).record_refusal_shown())
+        };
+        assert_eq!(shown(window), RefusalShown::CardAndToast, "no host yet");
+        let dialogs = window.update(|_, cx| {
+            let (studio, runtime) = {
+                let palette = palette.read(cx);
+                (palette.studio.clone(), palette.runtime.clone())
+            };
+            let controls = crate::app::bridge::mirror(
+                cx,
+                studio.watch(),
+                crate::screens::studio::transport::SessionControls::of,
+            );
+            cx.new(|cx| crate::screens::dialogs::DialogsHost::new(studio, runtime, controls, cx))
+        });
+        palette.update(window, |palette, _| palette.bind_dialogs(dialogs));
+        assert_eq!(shown(window), RefusalShown::InDialog, "the host is bound");
     }
 
     /// Gap L1: the Preview row opens the Preview window on every platform
