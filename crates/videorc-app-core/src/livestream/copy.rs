@@ -147,6 +147,9 @@ pub const GUIDANCE_INSTAGRAM_URL: &str = "https://www.instagram.com/live/produce
 pub const GUIDANCE_LIVE_PRODUCER_LINK: &str = "Live Producer";
 pub const GUIDANCE_FACEBOOK: &str = "Facebook keys come from Live Producer: choose Streaming software, and turn on Persistent stream key to reuse it. Start the stream here, then press \"Go live\" there. Pages and professional profiles need 100 followers.";
 pub const GUIDANCE_CUSTOM: &str = "Your streaming server gives you its server URL and stream key.";
+/// Full URL mode's line: one address, the key inside it.
+pub const GUIDANCE_FULL_URL: &str =
+    "Paste the full RTMP URL your streaming server gives you. It includes the stream key.";
 
 /// The key fields.
 pub const FULL_RTMP_URL: &str = "Full RTMP URL";

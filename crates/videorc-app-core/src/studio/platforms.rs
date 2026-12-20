@@ -498,7 +498,10 @@ impl<B: StudioBackend> Studio<B> {
                 let id = target_id.to_string();
                 let _ = self
                     .update_capture_config(|config| {
-                        targets::apply_stored_key(config, &id, &stored, &now)
+                        targets::apply_stored_key(config, &id, &stored, &now);
+                        // The slot now holds this mode's key: the other URL
+                        // mode's remembered key is gone from it.
+                        targets::forget_other_url_mode_keys(config, &id);
                     })
                     .await;
                 true

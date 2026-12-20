@@ -498,21 +498,136 @@ pub fn patch_stream_target_for_edit(
         next.remove("scheduledAttemptId");
     }
     if let Some(Some(Value::String(mode))) = patch.get("urlMode")
-        && Some(mode.as_str()) != text(target, "urlMode")
+        && mode.as_str() != url_mode_of(target)
     {
-        let server = if mode == "full-url" || platform == "custom" {
-            String::new()
-        } else {
-            text(target, "serverUrl").unwrap_or_default().to_string()
-        };
-        next.insert("serverUrl".into(), json!(server));
-        next.insert("streamKey".into(), json!(""));
-        next.remove("streamKeySecretRef");
-        next.insert("streamKeyPresent".into(), json!(false));
-        next.insert("status".into(), not_configured());
+        switch_url_mode(target, &mut next, mode, &platform);
     }
     remove_unavailable_oauth_state(&mut next);
     next
+}
+
+/// The target's URL mode; none saved is Server + key.
+fn url_mode_of(target: &Map<String, Value>) -> &str {
+    match text(target, "urlMode") {
+        Some(FULL_URL_MODE) => FULL_URL_MODE,
+        _ => SERVER_AND_KEY_MODE,
+    }
+}
+
+const FULL_URL_MODE: &str = "full-url";
+const SERVER_AND_KEY_MODE: &str = "server-and-key";
+/// What each URL mode had when the streamer left it, by mode: switching
+/// back brings it back, so a mode switch never drops a saved server URL or
+/// key (smoke 12-20: Full URL and back left a Ready Custom RTMP "Needs
+/// setup"). Never a secret: the key's slot reference and hint only.
+pub const URL_MODE_MEMORY: &str = "urlModeMemory";
+/// The fields a URL mode keeps. Both modes share the target's one key slot
+/// (a full URL is saved as its key), so the live fields are cleared on a
+/// switch: the backend would read a key as a full URL.
+const URL_MODE_KEY_FIELDS: [&str; 3] = ["streamKeySecretRef", "streamKeyPresent", "streamKeyHint"];
+
+/// A URL mode switch: the mode left is remembered, the mode entered comes
+/// back as it was left (or empty, the first time).
+fn switch_url_mode(
+    target: &Map<String, Value>,
+    next: &mut Map<String, Value>,
+    mode: &str,
+    platform: &str,
+) {
+    let left = url_mode_of(target).to_string();
+    let mut memory = match target.get(URL_MODE_MEMORY) {
+        Some(Value::Object(memory)) => memory.clone(),
+        _ => Map::new(),
+    };
+    let mut kept = Map::new();
+    if left == SERVER_AND_KEY_MODE
+        && let Some(server) = text(target, "serverUrl").filter(|url| !url.trim().is_empty())
+    {
+        kept.insert("serverUrl".into(), json!(server));
+    }
+    for key in URL_MODE_KEY_FIELDS {
+        if let Some(value) = target.get(key) {
+            kept.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(Value::Object(status)) = target.get("status") {
+        kept.insert("status".into(), Value::Object(status.clone()));
+    }
+    memory.insert(left, Value::Object(kept));
+    let back = match memory.remove(mode) {
+        Some(Value::Object(back)) => back,
+        _ => Map::new(),
+    };
+
+    let server = if mode == FULL_URL_MODE {
+        String::new()
+    } else if let Some(server) = text(&back, "serverUrl") {
+        server.to_string()
+    } else if platform == "custom" {
+        String::new()
+    } else {
+        text(target, "serverUrl").unwrap_or_default().to_string()
+    };
+    next.insert("serverUrl".into(), json!(server));
+    next.insert("streamKey".into(), json!(""));
+    let restored_key = text(&back, "streamKeySecretRef").is_some_and(|r| !r.is_empty())
+        || back.get("streamKeyPresent") == Some(&Value::Bool(true));
+    for key in URL_MODE_KEY_FIELDS {
+        match back.get(key).filter(|_| restored_key) {
+            Some(value) => {
+                next.insert(key.into(), value.clone());
+            }
+            None => {
+                next.remove(key);
+            }
+        }
+    }
+    if !restored_key {
+        next.insert("streamKeyPresent".into(), json!(false));
+    }
+    next.insert(
+        "status".into(),
+        back.get("status")
+            .filter(|_| restored_key)
+            .cloned()
+            .unwrap_or_else(not_configured),
+    );
+    if memory.is_empty() {
+        next.remove(URL_MODE_MEMORY);
+    } else {
+        next.insert(URL_MODE_MEMORY.into(), Value::Object(memory));
+    }
+}
+
+/// A key was saved, cleared or restored in the target's one slot: the key
+/// another URL mode remembered is gone from it (its server URL stays).
+pub fn forget_other_url_mode_keys(config: &mut Value, target_id: &str) {
+    let Some(list) = targets_mut(config) else {
+        return;
+    };
+    for target in list.iter_mut() {
+        let Value::Object(map) = target else {
+            continue;
+        };
+        if text(map, "id") != Some(target_id) {
+            continue;
+        }
+        let Some(Value::Object(memory)) = map.get_mut(URL_MODE_MEMORY) else {
+            continue;
+        };
+        for kept in memory.values_mut() {
+            if let Value::Object(kept) = kept {
+                for key in URL_MODE_KEY_FIELDS {
+                    kept.remove(key);
+                }
+                kept.remove("status");
+            }
+        }
+        memory.retain(|_, kept| kept.as_object().is_some_and(|kept| !kept.is_empty()));
+        if memory.is_empty() {
+            map.remove(URL_MODE_MEMORY);
+        }
+    }
 }
 
 fn targets_mut(config: &mut Value) -> Option<&mut Vec<Value>> {
@@ -931,6 +1046,108 @@ mod tests {
             ..account("youtube", "UC1", "Main channel")
         };
         assert!(!link_connected_accounts(&mut bare, &[gone]));
+    }
+
+    fn ready_custom() -> Value {
+        json!({ "streaming": { "targets": [{
+            "id": "custom", "platform": "custom", "label": "Custom RTMP",
+            "enabled": true, "authMode": "manual-rtmp", "urlMode": "server-and-key",
+            "serverUrl": "rtmp://live.example.com/app", "streamKey": "",
+            "streamKeySecretRef": "stream-target:custom:manual-key",
+            "streamKeyPresent": true, "streamKeyHint": "7f3a",
+            "status": { "state": "not-configured" }
+        }] } })
+    }
+
+    fn custom_target(config: &Value) -> Target {
+        targets(config).into_iter().next().expect("custom")
+    }
+
+    fn switch(config: &mut Value, mode: &str) {
+        patch_target(
+            config,
+            "custom",
+            &TargetPatch::default().set("urlMode", json!(mode)),
+            "now",
+        );
+    }
+
+    #[test]
+    fn full_url_and_back_never_drops_the_saved_server_url_or_key() {
+        // Smoke 12-20: a Ready Custom RTMP went "Needs setup" after Full URL
+        // and back, with nothing typed.
+        let mut config = ready_custom();
+        assert_eq!(
+            destination_setup(&custom_target(&config), None),
+            Setup::Ready
+        );
+
+        switch(&mut config, "full-url");
+        let full = custom_target(&config);
+        assert!(full.full_url());
+        assert_eq!(
+            full.server_url, "",
+            "the backend never reads the server as a full URL"
+        );
+        assert!(full.stream_key_secret_ref.is_none(), "nor the key as one");
+        assert!(!full.stream_key_present);
+
+        switch(&mut config, "server-and-key");
+        let back = custom_target(&config);
+        assert_eq!(back.server_url, "rtmp://live.example.com/app");
+        assert_eq!(
+            back.stream_key_secret_ref.as_deref(),
+            Some("stream-target:custom:manual-key")
+        );
+        assert!(back.stream_key_present);
+        assert_eq!(back.stream_key_hint.as_deref(), Some("7f3a"));
+        assert_eq!(destination_setup(&back, None), Setup::Ready);
+        assert!(
+            config["streaming"]["targets"][0]
+                .get(URL_MODE_MEMORY)
+                .is_some(),
+            "Full URL is remembered for next time (it had nothing)"
+        );
+    }
+
+    #[test]
+    fn a_saved_full_url_comes_back_too() {
+        let mut config = ready_custom();
+        switch(&mut config, "full-url");
+        // The full URL is stored in the slot (the key went to "previous").
+        forget_other_url_mode_keys(&mut config, "custom");
+        let raw = &mut config["streaming"]["targets"][0];
+        raw["streamKeySecretRef"] = json!("stream-target:custom:manual-key");
+        raw["streamKeyPresent"] = json!(true);
+        raw["streamKeyHint"] = json!("b2c9");
+        switch(&mut config, "server-and-key");
+        let server = custom_target(&config);
+        assert_eq!(
+            server.server_url, "rtmp://live.example.com/app",
+            "the URL stays"
+        );
+        assert!(
+            !server.stream_key_present,
+            "the slot holds the full URL now, so the key is not claimed"
+        );
+        switch(&mut config, "full-url");
+        let full = custom_target(&config);
+        assert!(full.stream_key_present);
+        assert_eq!(full.stream_key_hint.as_deref(), Some("b2c9"));
+        assert_eq!(destination_setup(&full, None), Setup::Ready);
+    }
+
+    #[test]
+    fn choosing_the_mode_it_is_already_in_changes_nothing() {
+        let mut config = ready_custom();
+        config["streaming"]["targets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("urlMode");
+        switch(&mut config, "server-and-key");
+        let target = custom_target(&config);
+        assert_eq!(target.server_url, "rtmp://live.example.com/app");
+        assert!(target.stream_key_present);
     }
 
     #[test]
