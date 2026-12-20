@@ -1690,14 +1690,19 @@ impl CompositorRenderCache {
         } else {
             // Plan 268: a playing video takeover moves on even when the
             // runtime lock is contended; its slot has its own short mutex.
-            self.active_image_source = takeover_frame_or_still(
-                self.snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.active_screen.as_ref()),
-                self.active_still_source.as_ref(),
-                &self.takeover_frames,
-            );
+            self.refresh_takeover_frame();
         }
+    }
+
+    /// The takeover layer's newest frame (or its still), from the slot alone.
+    fn refresh_takeover_frame(&mut self) {
+        self.active_image_source = takeover_frame_or_still(
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.active_screen.as_ref()),
+            self.active_still_source.as_ref(),
+            &self.takeover_frames,
+        );
     }
 
     fn from_runtime(compositor: &CompositorRuntime) -> Self {
