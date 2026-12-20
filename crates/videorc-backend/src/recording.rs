@@ -10673,7 +10673,10 @@ pub(crate) async fn finish_recording_encoder_bridge_teardown(
     batch: Option<EncoderBridgeShutdownBatch>,
     origin: &'static str,
 ) -> Option<EncoderBridgeShutdownBatchReport> {
-    let report = batch?.finish().await;
+    let mut report = batch?.finish().await;
+    // #3116 review: a writer whose diagnostics task was late still lands
+    // its last counts, from the report itself.
+    crate::encoder_bridge::apply_unapplied_final_writer_events(state, &mut report.reports).await;
     if let Some(error) = report.task_error.as_ref() {
         state.emit_log(
             "warn",

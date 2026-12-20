@@ -2541,6 +2541,9 @@ mod runtime {
         pub(crate) encoded_frames: Vec<MediaFoundationEncodedFrame>,
         pub(crate) released_leases: Vec<WindowsD3d11LeaseRelease>,
         pub(crate) status: WindowsD3d11EncoderStatus,
+        /// #3116 review: inputs Media Foundation's `ProcessInput` took since
+        /// the last progress, not inputs the worker's queue accepted.
+        pub(crate) accepted_inputs: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -2681,6 +2684,8 @@ mod runtime {
         pending_frames: usize,
         /// Inputs the media thread refused at the in-flight cap.
         capacity_refusals: u64,
+        /// Inputs `ProcessInput` took, not yet handed to the writer.
+        accepted_inputs: u64,
         /// The first failure; every later call reports it.
         error: Option<WindowsD3d11Error>,
         timers: WindowsD3d11EncoderStageTimers,
@@ -2703,6 +2708,22 @@ mod runtime {
 
     type WindowsD3d11EncoderRegistry =
         Arc<Mutex<BTreeMap<WindowsD3d11MediaRole, Arc<WindowsD3d11EncoderWorkerShared>>>>;
+
+    /// #3116 review: one worker's count of inputs Media Foundation took, as
+    /// the writer holds it. A retiring generation clears the registry (and
+    /// recovery stops the old pump) before the writer installs the
+    /// replacement, so the writer takes this while the generation is live and
+    /// collects the remainder from it then. It holds the worker's shared
+    /// state only: the transform and its tickets stay on the worker thread,
+    /// which stops on its own flag, not on this.
+    pub(crate) struct WindowsD3d11EncoderAcceptedInputs(Arc<WindowsD3d11EncoderWorkerShared>);
+
+    impl WindowsD3d11EncoderAcceptedInputs {
+        /// The inputs taken since the writer (or a progress) last asked.
+        pub(crate) fn take(&self) -> u64 {
+            self.0.take_accepted_inputs()
+        }
+    }
 
     impl WindowsD3d11EncoderWorkerShared {
         fn lock_state(&self) -> std::sync::MutexGuard<'_, WindowsD3d11EncoderWorkerState> {
@@ -2736,7 +2757,15 @@ mod runtime {
                 encoded_frames: mem::take(&mut state.encoded_frames),
                 released_leases: mem::take(&mut state.released_leases),
                 status: self.status_of(state),
+                accepted_inputs: mem::take(&mut state.accepted_inputs),
             }
+        }
+
+        /// #3116 review: the inputs Media Foundation took since the writer
+        /// last asked. A failed worker's poll answers only its error, so the
+        /// writer collects these separately or they are lost from the take.
+        fn take_accepted_inputs(&self) -> u64 {
+            mem::take(&mut self.lock_state().accepted_inputs)
         }
 
         /// The writer's poll: never waits on the worker or the media thread.
@@ -2746,6 +2775,78 @@ mod runtime {
                 return Err(error.clone());
             }
             Ok(self.take_progress_locked(&mut state))
+        }
+    }
+
+    #[cfg(test)]
+    mod encoder_worker_progress_tests {
+        use super::*;
+
+        fn worker() -> WindowsD3d11EncoderWorkerShared {
+            let (commands, _receiver) = mpsc::sync_channel(1);
+            WindowsD3d11EncoderWorkerShared {
+                role: WindowsD3d11MediaRole::Record,
+                in_flight_capacity: 2,
+                commands,
+                stop: AtomicBool::new(false),
+                state: Mutex::new(WindowsD3d11EncoderWorkerState {
+                    identity: String::new(),
+                    diagnostics: MediaFoundationD3d11EncoderDiagnostics::default(),
+                    encoded_frames: Vec::new(),
+                    released_leases: Vec::new(),
+                    queued: 0,
+                    retained: 0,
+                    pending_frames: 0,
+                    capacity_refusals: 0,
+                    accepted_inputs: 0,
+                    error: None,
+                    timers: WindowsD3d11EncoderStageTimers::default(),
+                }),
+            }
+        }
+
+        /// #3116 review: Media Foundation takes an input, then the worker
+        /// fails before the writer polls again. The poll answers only the
+        /// error; the accepted input is still the writer's to collect.
+        #[test]
+        fn a_failed_worker_still_hands_over_the_inputs_it_took() {
+            let worker = worker();
+            worker.lock_state().accepted_inputs = 2;
+            assert_eq!(worker.poll().expect("healthy").accepted_inputs, 2);
+
+            // One more success, then the failure, before the next poll.
+            worker.lock_state().accepted_inputs += 1;
+            worker.lock_state().error = Some(WindowsD3d11Error::new(
+                WindowsD3d11ErrorCode::EncoderUnavailable,
+                "ProcessInput failed",
+            ));
+            assert!(worker.poll().is_err());
+            assert_eq!(worker.take_accepted_inputs(), 1);
+            assert_eq!(worker.take_accepted_inputs(), 0, "taken once");
+        }
+
+        /// #3116 review: Media Foundation takes an input after the writer's
+        /// last poll, then the generation retires: its media thread clears
+        /// the registry and drops the worker before the writer installs the
+        /// replacement. The writer's own hold still collects that input.
+        #[test]
+        fn windows_d3d11_writer_keeps_a_retired_generations_accepted_inputs() {
+            let registry: WindowsD3d11EncoderRegistry = Arc::new(Mutex::new(BTreeMap::new()));
+            registry
+                .lock()
+                .expect("registry")
+                .insert(WindowsD3d11MediaRole::Record, Arc::new(worker()));
+            let held = WindowsD3d11EncoderAcceptedInputs(Arc::clone(
+                registry
+                    .lock()
+                    .expect("registry")
+                    .get(&WindowsD3d11MediaRole::Record)
+                    .expect("live worker"),
+            ));
+            held.0.lock_state().accepted_inputs += 1;
+            registry.lock().expect("registry").clear();
+            assert_eq!(held.take(), 1, "the retired generation's input");
+            assert_eq!(held.take(), 0, "taken once");
         }
     }
 
@@ -2785,6 +2886,7 @@ mod runtime {
                     retained: 0,
                     pending_frames: 0,
                     capacity_refusals: 0,
+                    accepted_inputs: 0,
                     error: None,
                     timers: WindowsD3d11EncoderStageTimers::default(),
                 }),
@@ -3086,6 +3188,10 @@ mod runtime {
         match submitted {
             Ok(progress) => {
                 runtime.retained_tickets.insert(lease_id, ticket);
+                {
+                    let mut state = shared.lock_state();
+                    state.accepted_inputs = state.accepted_inputs.saturating_add(1);
+                }
                 worker_publish(generation, runtime, shared, progress, true);
             }
             Err(failure) => {
@@ -3908,6 +4014,19 @@ mod runtime {
             role: WindowsD3d11MediaRole,
         ) -> Result<WindowsD3d11EncoderProgress, WindowsD3d11Error> {
             self.encoder_worker(role)?.poll()
+        }
+
+        /// #3116 review: the writer's hold on the role's worker for the
+        /// inputs it accepted, collected also after the worker failed and
+        /// after its generation retired (which clears this registry). Reads
+        /// shared state only, like [`Self::poll_encoder`].
+        pub(crate) fn encoder_accepted_inputs(
+            &self,
+            role: WindowsD3d11MediaRole,
+        ) -> Result<WindowsD3d11EncoderAcceptedInputs, WindowsD3d11Error> {
+            Ok(WindowsD3d11EncoderAcceptedInputs(
+                self.encoder_worker(role)?,
+            ))
         }
 
         /// Submits every input already accepted, then drains the transform.
