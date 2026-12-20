@@ -7171,6 +7171,35 @@ mod tests {
         .layers[0]
     }
 
+    /// Plan 268 V2, the D3D11 twin on every host: a playing video
+    /// takeover's frames each carry a new revision (from the takeover slot),
+    /// so the immutable takeover upload copies every new frame once, never a
+    /// held one, and each frame still plans edge to edge.
+    #[test]
+    fn windows_d3d11_a_moving_takeover_uploads_every_new_frame() {
+        use crate::windows_d3d11_compositor::{
+            WindowsD3d11SceneOutputTargets, windows_d3d11_upload_requires_update,
+        };
+        let frames = crate::video_takeover_player::TakeoverFrames::default();
+        frames.publish_for_test("intro", vec![0; 16 * 9 * 4], 16, 9);
+        let first = frames.latest_for("intro").unwrap().revision;
+        frames.publish_for_test("intro", vec![255; 16 * 9 * 4], 16, 9);
+        let second = frames.latest_for("intro").unwrap().revision;
+        assert_ne!(first, second);
+        // A fresh slot (u64::MAX) and every new frame copy; a held one not.
+        assert!(windows_d3d11_upload_requires_update(true, u64::MAX, first));
+        assert!(windows_d3d11_upload_requires_update(true, first, second));
+        assert!(!windows_d3d11_upload_requires_update(true, second, second));
+        assert!(windows_d3d11_upload_requires_update(false, second, second));
+        let layer =
+            windows_d3d11_takeover_layer((16, 9), WindowsD3d11SceneOutputTargets::ALL).unwrap();
+        let planned = plan_one_layer(layer, (1280, 720));
+        assert_eq!(
+            (planned.destination.width, planned.destination.height),
+            (1280, 720)
+        );
+    }
+
     /// Owner fix list 2026-12-17, item 14, the D3D11 twin on every host: the
     /// takeover's planned box is the whole canvas on 16:9 and 9:16 and the
     /// picture is cut to cover it (cropped, never letterboxed or stretched),

@@ -10982,7 +10982,12 @@ async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamS
                     return;
                 };
                 runtime.spawn(async move {
-                    if state.video_takeover.playing().map(|(_, g)| g) != Some(generation) {
+                    // Asked again after the WAV loads, under the sound
+                    // player's lock: a takeover that came off meanwhile
+                    // starts no sound.
+                    let still_playing =
+                        || state.video_takeover.playing().map(|(_, g)| g) == Some(generation);
+                    if !still_playing() {
                         return;
                     }
                     if let Err(error) = state
@@ -10994,6 +10999,7 @@ async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamS
                             video.level_db + video.volume_db,
                             video.audio_offset_ms,
                             at,
+                            still_playing,
                         )
                         .await
                     {
@@ -11014,7 +11020,9 @@ async fn sync_video_takeover(state: &AppState, active: Option<&protocol::StreamS
             } => {
                 // The still holds for the rest of the video's length, then
                 // the takeover comes off as if it had played: never black.
+                // The sound stops now and the Studio's bar goes away.
                 tracing::warn!(%screen_id, "A video takeover stopped playing: {reason}");
+                video_takeover_failed(&state, &screen_id, generation);
                 runtime.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(video.duration_ms)).await;
                     end_video_takeover(&state, &screen_id, generation).await;
@@ -11089,7 +11097,7 @@ async fn start_countdown(
         updated_at: String::new(),
         video: None,
     };
-    {
+    let started = {
         let _transition = state.active_screen_transition.lock().await;
         // A takeover on air comes off for the countdown (its microphone
         // mute is given back by the Studio on this event).
@@ -11102,18 +11110,23 @@ async fn start_countdown(
         }
         state.countdown.stop();
         apply_active_screen_output(state, Some(screen)).await?;
-    }
-    let generation = state.takeover_frames.begin();
-    let book = countdown::CountdownBook {
-        title,
-        ends_at: std::time::Instant::now() + Duration::from_millis(params.duration_ms),
-        duration_ms: params.duration_ms,
-        background_screen_id: params.background_screen_id,
-        then_scene_id: params.then_scene_id.filter(|id| !id.trim().is_empty()),
-        generation,
+        // Review fix: the countdown is running before the transition lock
+        // is released, so a `screens.activate` or `screens.clear` that
+        // follows always finds it and ends it.
+        let generation = state.takeover_frames.begin();
+        let book = countdown::CountdownBook {
+            title,
+            ends_at: std::time::Instant::now() + Duration::from_millis(params.duration_ms),
+            duration_ms: params.duration_ms,
+            background_screen_id: params.background_screen_id,
+            then_scene_id: params.then_scene_id.filter(|id| !id.trim().is_empty()),
+            generation,
+        };
+        let status = book.status(std::time::Instant::now());
+        state.countdown.start(book);
+        (generation, status)
     };
-    let status = book.status(std::time::Instant::now());
-    state.countdown.start(book);
+    let (generation, status) = started;
     let timer_state = state.clone();
     tokio::spawn(async move {
         run_countdown(
@@ -11224,6 +11237,17 @@ async fn take_countdown_off(state: &AppState) {
     if on_output && let Err(error) = apply_active_screen_output(state, None).await {
         tracing::warn!("The countdown did not come off the output: {error:#}");
     }
+}
+
+/// Plan 268 (review fix): the decoder failed. The still stays up for the
+/// video's length, but its sound ramps out and `screens.playback` says
+/// `null` at once, if this play is still the one on air.
+fn video_takeover_failed(state: &AppState, screen_id: &str, generation: u64) {
+    if state.video_takeover.playing() != Some((screen_id.to_string(), generation)) {
+        return;
+    }
+    state.soundboard.stop_takeover_sound(state, screen_id);
+    emit_screen_playback_stopped(state, screen_id);
 }
 
 /// `screens.playback`: where the video takeover on air is, or `null`.
@@ -29132,6 +29156,92 @@ mod tests {
             assert!(OAUTH_CALLBACK_PORT_CANDIDATES.contains(&first_port));
             assert!(OAUTH_CALLBACK_PORT_CANDIDATES.contains(&second_port));
         }
+    }
+
+    /// Plan 268 review fix: a decoder failure stops the takeover's sound
+    /// and says `screens.playback = null` at once; a stale play's failure
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_failed_video_takeover_stops_its_sound_and_its_bar() {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let wav_dir = crate::test_temp_dir::TestTempDir::new("video-takeover-failed");
+        let wav = wav_dir.join("intro.wav");
+        std::fs::write(
+            &wav,
+            crate::sound_store::write_wav_s16_stereo_48k(&vec![500; 48_000 * 2]),
+        )
+        .unwrap();
+        let request = video_takeover_player::PlayRequest {
+            screen_id: "intro".to_string(),
+            file_path: "/nonexistent/intro.mp4".to_string(),
+            ffmpeg_path: "/nonexistent/ffmpeg".to_string(),
+            source_size: (160, 90),
+            canvas: (1920, 1080),
+            fps_milli: 30_000,
+            duration_ms: 1_000,
+            loop_playback: false,
+            started_at: std::time::Instant::now(),
+        };
+        let generation = state
+            .video_takeover
+            .start(request, std::sync::Arc::new(|_| {}));
+        assert!(
+            state
+                .soundboard
+                .play_takeover_sound(
+                    &state,
+                    "intro",
+                    wav.to_str().unwrap(),
+                    0.0,
+                    0,
+                    std::time::Instant::now(),
+                    || true,
+                )
+                .await
+                .unwrap()
+        );
+
+        video_takeover_failed(&state, "intro", generation + 1);
+        assert!(
+            state.soundboard.takeover_sound_playing("intro"),
+            "a stale play changes nothing"
+        );
+
+        video_takeover_failed(&state, "intro", generation);
+        assert!(!state.soundboard.takeover_sound_playing("intro"));
+        let mut saw_null = false;
+        while let Ok(event) = events.try_recv() {
+            if event.event == SCREENS_PLAYBACK_EVENT && event.payload.is_null() {
+                saw_null = true;
+            }
+        }
+        assert!(saw_null, "screens.playback = null");
+        state.video_takeover.stop();
+    }
+
+    /// Plan 268 review fix: a countdown is running by the time its start
+    /// answers, so a takeover clear right after always ends it.
+    #[tokio::test]
+    async fn a_clear_right_after_a_countdown_start_ends_it() {
+        let state = test_state();
+        let started = handle_text_message(
+            &state,
+            r#"{"id":"1","method":"countdown.start","params":{"durationMs":60000}}"#,
+        )
+        .await;
+        assert!(started.error.is_none(), "{:?}", started.error);
+        assert!(state.countdown.status().running);
+        let cleared =
+            handle_text_message(&state, r#"{"id":"2","method":"screens.clear","params":{}}"#).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert!(!state.countdown.status().running);
+        let status = handle_text_message(
+            &state,
+            r#"{"id":"3","method":"countdown.status","params":{}}"#,
+        )
+        .await;
+        assert_eq!(status.payload.as_ref().unwrap()["running"], false);
     }
 
     fn test_state() -> AppState {

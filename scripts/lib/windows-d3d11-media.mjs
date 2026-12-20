@@ -251,6 +251,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::tests::the_preview_bit_follows_program_shows_over_every_d3d11_session_shape',
     'windows_d3d11_session::tests::the_preview_draws_the_program_and_each_encoded_leg_keeps_its_plan',
     'windows_d3d11_session::tests::windows_banner_layers_sit_between_scene_and_captions',
+    'windows_d3d11_session::tests::windows_d3d11_a_moving_takeover_uploads_every_new_frame',
     'windows_d3d11_session::tests::windows_d3d11_accepts_scaled_split_outputs_and_screen_camera_upload',
     'windows_d3d11_session::tests::windows_d3d11_auto_falls_back_past_level_5_1',
     'windows_d3d11_session::tests::windows_d3d11_auto_names_layout_and_window_fallbacks',

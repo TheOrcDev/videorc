@@ -106,19 +106,40 @@ impl TakeoverFrames {
         width: u32,
         height: u32,
     ) -> bool {
+        self.publish_recycling(generation, screen_id, bgra, width, height)
+            .is_some()
+    }
+
+    /// Publishes a frame and hands back the frame it replaced as a buffer to
+    /// read the next one into, when nothing else holds it any more (review
+    /// fix: no new 8 to 33 MB allocation per frame). `None` when this play's
+    /// frames no longer land.
+    pub(crate) fn publish_recycling(
+        &self,
+        generation: u64,
+        screen_id: &str,
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Option<Option<Vec<u8>>> {
         let mut slot = self.lock();
         if self.generation.load(Ordering::Acquire) != generation {
-            return false;
+            return None;
         }
         let revision = self.next_revision.fetch_add(1, Ordering::AcqRel);
-        *slot = Some(Arc::new(TakeoverFrame {
+        let previous = slot.replace(Arc::new(TakeoverFrame {
             screen_id: screen_id.to_string(),
             bgra: Arc::new(bgra),
             width,
             height,
             revision,
         }));
-        true
+        drop(slot);
+        Some(
+            previous
+                .and_then(|frame| Arc::try_unwrap(frame).ok())
+                .and_then(|frame| Arc::try_unwrap(frame.bgra).ok()),
+        )
     }
 
     #[cfg(test)]
@@ -214,10 +235,50 @@ impl PlayRequest {
     }
 }
 
+/// The FFmpeg decoding the pass now, so a stop can kill it even while the
+/// play thread is blocked reading its pipe (review fix).
+#[derive(Default)]
+struct DecoderSlot {
+    child: StdMutex<Option<Child>>,
+}
+
+impl DecoderSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Kills the decoder (its own PID, never a pattern); the play thread
+    /// reaps it.
+    fn kill(&self) {
+        if let Some(child) = self.lock().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Takes, kills and reaps the decoder; its error output.
+    fn reap(&self) -> String {
+        match self.lock().take() {
+            Some(child) => reap(child),
+            None => String::new(),
+        }
+    }
+}
+
 struct Running {
     screen_id: String,
     generation: u64,
     stop: Arc<AtomicBool>,
+    decoder: Arc<DecoderSlot>,
+}
+
+impl Running {
+    fn halt(self) -> String {
+        self.stop.store(true, Ordering::Release);
+        self.decoder.kill();
+        self.screen_id
+    }
 }
 
 /// The one video takeover playing (one takeover at a time).
@@ -225,6 +286,14 @@ struct Running {
 pub(crate) struct VideoTakeoverPlayer {
     frames: Arc<TakeoverFrames>,
     running: StdMutex<Option<Running>>,
+}
+
+impl Drop for VideoTakeoverPlayer {
+    /// Review fix: a player that goes away (shutdown, a test) leaves no
+    /// decoder behind.
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 impl VideoTakeoverPlayer {
@@ -258,20 +327,22 @@ impl VideoTakeoverPlayer {
     pub(crate) fn start(&self, request: PlayRequest, sink: PlayerSink) -> u64 {
         let mut running = self.lock();
         if let Some(previous) = running.take() {
-            previous.stop.store(true, Ordering::Release);
+            previous.halt();
         }
         let generation = self.frames.begin();
         let stop = Arc::new(AtomicBool::new(false));
+        let decoder = Arc::new(DecoderSlot::default());
         *running = Some(Running {
             screen_id: request.screen_id.clone(),
             generation,
             stop: stop.clone(),
+            decoder: decoder.clone(),
         });
         drop(running);
         let frames = self.frames.clone();
         let spawned = std::thread::Builder::new()
             .name("video-takeover".to_string())
-            .spawn(move || play(request, generation, frames, stop, sink));
+            .spawn(move || play(request, generation, frames, stop, decoder, sink));
         if let Err(error) = spawned {
             tracing::warn!("Could not start the video takeover thread: {error}");
         }
@@ -282,10 +353,7 @@ impl VideoTakeoverPlayer {
     pub(crate) fn stop(&self) -> Option<String> {
         let running = self.lock().take();
         self.frames.end();
-        running.map(|running| {
-            running.stop.store(true, Ordering::Release);
-            running.screen_id
-        })
+        running.map(Running::halt)
     }
 
     /// Stops the play only if it is still `generation` (an end or failure
@@ -299,7 +367,7 @@ impl VideoTakeoverPlayer {
             return false;
         }
         if let Some(running) = running.take() {
-            running.stop.store(true, Ordering::Release);
+            running.halt();
         }
         drop(running);
         self.frames.end();
@@ -307,12 +375,17 @@ impl VideoTakeoverPlayer {
     }
 }
 
+/// Whether a pass first asks for hardware decode: VideoToolbox on macOS,
+/// with a software retry when it refuses the file (review fix).
+const HARDWARE_DECODE_FIRST: bool = cfg!(target_os = "macos");
+
 /// The FFmpeg that decodes one pass.
-fn decoder_command(request: &PlayRequest, size: (u32, u32)) -> Command {
+fn decoder_command(request: &PlayRequest, size: (u32, u32), hardware: bool) -> Command {
     let mut command = Command::new(&request.ffmpeg_path);
     command.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-    #[cfg(target_os = "macos")]
-    command.args(["-hwaccel", "videotoolbox"]);
+    if hardware {
+        command.args(["-hwaccel", "videotoolbox"]);
+    }
     command
         .arg("-i")
         .arg(crate::ffmpeg::ffmpeg_path_arg(Path::new(
@@ -377,27 +450,49 @@ fn play(
     generation: u64,
     frames: Arc<TakeoverFrames>,
     stop: Arc<AtomicBool>,
+    decoder: Arc<DecoderSlot>,
     sink: PlayerSink,
 ) {
     let size = fit_size(request.source_size, request.canvas);
     let frame_bytes = size.0 as usize * size.1 as usize * 4;
     let mut pass_started = request.started_at;
+    let mut hardware = HARDWARE_DECODE_FIRST;
+    let mut announce = true;
+    let mut scratch = Vec::new();
     loop {
-        sink(PlayerEvent::PassStarted {
-            generation,
-            at: pass_started,
-        });
-        match play_pass(
+        if announce {
+            sink(PlayerEvent::PassStarted {
+                generation,
+                at: pass_started,
+            });
+        }
+        let pass = play_pass(
             &request,
-            generation,
-            size,
-            frame_bytes,
-            pass_started,
+            PassContext {
+                generation,
+                size,
+                frame_bytes,
+                started: pass_started,
+                hardware,
+            },
             &frames,
             &stop,
+            &decoder,
+            &mut scratch,
             &sink,
-        ) {
+        );
+        match pass {
             Pass::Stopped => return,
+            // Hardware decode refused the file before a frame: the same pass
+            // again in software, on the same clock.
+            Pass::Failed(reason) if hardware => {
+                tracing::info!(
+                    "VideoToolbox did not decode a video takeover, retrying in software: {reason}"
+                );
+                hardware = false;
+                announce = false;
+                continue;
+            }
             Pass::Failed(reason) => {
                 sink(PlayerEvent::Failed {
                     generation,
@@ -414,6 +509,7 @@ fn play(
                 }
                 if request.loop_playback && count > 0 {
                     pass_started = end;
+                    announce = true;
                     continue;
                 }
                 sink(PlayerEvent::Ended {
@@ -426,18 +522,32 @@ fn play(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn play_pass(
-    request: &PlayRequest,
+/// One pass's fixed facts.
+struct PassContext {
     generation: u64,
     size: (u32, u32),
     frame_bytes: usize,
     started: Instant,
+    hardware: bool,
+}
+
+fn play_pass(
+    request: &PlayRequest,
+    pass: PassContext,
     frames: &TakeoverFrames,
     stop: &AtomicBool,
+    decoder: &DecoderSlot,
+    scratch: &mut Vec<u8>,
     sink: &PlayerSink,
 ) -> Pass {
-    let mut child = match decoder_command(request, size).spawn() {
+    let PassContext {
+        generation,
+        size,
+        frame_bytes,
+        started,
+        hardware,
+    } = pass;
+    let mut child = match decoder_command(request, size, hardware).spawn() {
         Ok(child) => child,
         Err(error) => return Pass::Failed(format!("FFmpeg did not start: {error}")),
     };
@@ -445,19 +555,26 @@ fn play_pass(
         reap(child);
         return Pass::Failed("FFmpeg gave no picture pipe.".to_string());
     };
+    *decoder.lock() = Some(child);
     let interval = frame_time(1, request.fps_milli);
     let mut index: u64 = 0;
     let mut last_position = Instant::now() - Duration::from_secs(1);
     loop {
         if stop.load(Ordering::Acquire) {
             drop(stdout);
-            reap(child);
+            decoder.reap();
             return Pass::Stopped;
         }
-        let mut buffer = vec![0u8; frame_bytes];
-        if let Err(error) = stdout.read_exact(&mut buffer) {
+        // One buffer, reused for late frames and recycled from the slot.
+        if scratch.len() != frame_bytes {
+            *scratch = vec![0u8; frame_bytes];
+        }
+        if let Err(error) = stdout.read_exact(scratch) {
             drop(stdout);
-            let stderr = reap(child);
+            let stderr = decoder.reap();
+            if stop.load(Ordering::Acquire) {
+                return Pass::Stopped;
+            }
             if index == 0 {
                 return Pass::Failed(if stderr.is_empty() {
                     format!("FFmpeg gave no frame: {error}")
@@ -476,13 +593,17 @@ fn play_pass(
         }
         if !wait_until(due, stop) {
             drop(stdout);
-            reap(child);
+            decoder.reap();
             return Pass::Stopped;
         }
-        if !frames.publish(generation, &request.screen_id, buffer, size.0, size.1) {
-            drop(stdout);
-            reap(child);
-            return Pass::Stopped;
+        let frame = std::mem::take(scratch);
+        match frames.publish_recycling(generation, &request.screen_id, frame, size.0, size.1) {
+            Some(recycled) => *scratch = recycled.unwrap_or_default(),
+            None => {
+                drop(stdout);
+                decoder.reap();
+                return Pass::Stopped;
+            }
         }
         if last_position.elapsed() >= Duration::from_millis(250) {
             last_position = Instant::now();
@@ -656,5 +777,194 @@ mod tests {
         );
         assert!(revisions.len() >= 10, "frames moved: {}", revisions.len());
         assert!(revisions.windows(2).all(|pair| pair[1] > pair[0]));
+    }
+
+    /// A stand-in FFmpeg: a shell script in a fresh folder.
+    #[cfg(unix)]
+    fn stand_in_ffmpeg(dir: &crate::test_temp_dir::TestTempDir, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ffmpeg");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// A decoder that hangs without a frame, then a stop (or a drop): its
+    /// own PID is killed and reaped within moments.
+    #[cfg(unix)]
+    fn a_hung_decoder_dies_when(end: impl FnOnce(VideoTakeoverPlayer)) {
+        let dir = crate::test_temp_dir::TestTempDir::new("video-takeover-hung");
+        let pid_file = dir.join("pid");
+        let ffmpeg = stand_in_ffmpeg(
+            &dir,
+            &format!("echo $$ > '{}'\nexec sleep 600", pid_file.display()),
+        );
+        let player = VideoTakeoverPlayer::default();
+        player.start(
+            PlayRequest {
+                screen_id: "hung".to_string(),
+                file_path: "/nonexistent/video.mp4".to_string(),
+                ffmpeg_path: ffmpeg,
+                source_size: (160, 90),
+                canvas: (1920, 1080),
+                fps_milli: 30_000,
+                duration_ms: 1_000,
+                loop_playback: false,
+                started_at: Instant::now(),
+            },
+            Arc::new(|_| {}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                && !pid.trim().is_empty()
+            {
+                break pid.trim().to_string();
+            }
+            assert!(Instant::now() < deadline, "the stand-in never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(alive(&pid));
+        end(player);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while alive(&pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the decoder {pid} outlived its stop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Review fix: stop() kills a decoder blocked before its first frame.
+    #[cfg(unix)]
+    #[test]
+    fn stop_kills_a_decoder_blocked_on_its_pipe() {
+        a_hung_decoder_dies_when(|player| {
+            assert_eq!(player.stop().as_deref(), Some("hung"));
+            // Keep the player alive: only the stop may end the decoder.
+            std::thread::sleep(Duration::from_millis(200));
+            std::mem::forget(player);
+        });
+    }
+
+    /// Review fix: a player dropped while playing leaves no decoder behind.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_player_kills_its_decoder() {
+        a_hung_decoder_dies_when(drop);
+    }
+
+    /// Review fix: when VideoToolbox refuses the file the same pass plays in
+    /// software. The stand-in refuses `-hwaccel`, then runs the real FFmpeg.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_hardware_decode_plays_in_software() {
+        let real = crate::ffmpeg::resolve_ffmpeg_path(None);
+        if Command::new(&real).arg("-version").output().is_err() {
+            eprintln!("skipping: no FFmpeg at {real}");
+            return;
+        }
+        let dir = crate::test_temp_dir::TestTempDir::new("video-takeover-vt");
+        let file = dir.join("half-second.mov");
+        assert!(
+            Command::new(&real)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i"
+                ])
+                .arg("testsrc2=size=160x90:rate=30:duration=0.5")
+                .args(["-c:v", "mjpeg"])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ffmpeg = stand_in_ffmpeg(
+            &dir,
+            &format!("case \"$*\" in *hwaccel*) exit 1;; esac\nexec '{real}' \"$@\""),
+        );
+        let player = VideoTakeoverPlayer::default();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = events.clone();
+        let generation = player.start(
+            PlayRequest {
+                screen_id: "vt".to_string(),
+                file_path: file.display().to_string(),
+                ffmpeg_path: ffmpeg,
+                source_size: (160, 90),
+                canvas: (1920, 1080),
+                fps_milli: 30_000,
+                duration_ms: 500,
+                loop_playback: false,
+                started_at: Instant::now(),
+            },
+            Arc::new(move |event| recorded.lock().unwrap().push(event)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = events.lock().unwrap().clone();
+            if seen
+                .iter()
+                .any(|event| matches!(event, PlayerEvent::Ended { .. }))
+            {
+                assert!(
+                    !seen
+                        .iter()
+                        .any(|event| matches!(event, PlayerEvent::Failed { .. })),
+                    "{seen:?}"
+                );
+                let passes = seen
+                    .iter()
+                    .filter(|event| matches!(event, PlayerEvent::PassStarted { generation: g, .. } if *g == generation))
+                    .count();
+                assert_eq!(passes, 1, "the retry is the same pass, announced once");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no end: {seen:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Review fix: a published frame's buffer comes back to be read into
+    /// once nothing else holds the frame it replaced.
+    #[test]
+    fn a_replaced_frames_buffer_is_recycled() {
+        let frames = TakeoverFrames::default();
+        let generation = frames.begin();
+        assert_eq!(
+            frames.publish_recycling(generation, "a", vec![1; 16], 2, 2),
+            Some(None)
+        );
+        let recycled = frames
+            .publish_recycling(generation, "a", vec![2; 16], 2, 2)
+            .expect("lands");
+        assert_eq!(recycled, Some(vec![1; 16]));
+        // A frame the compositor still holds is never handed back.
+        let held = frames.latest_for("a").unwrap();
+        assert_eq!(
+            frames.publish_recycling(generation, "a", vec![3; 16], 2, 2),
+            Some(None)
+        );
+        drop(held);
+        frames.end();
+        assert_eq!(
+            frames.publish_recycling(generation, "a", vec![4; 16], 2, 2),
+            None
+        );
     }
 }

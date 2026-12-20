@@ -186,6 +186,11 @@ pub(crate) fn takeover_voice_id(screen_id: &str) -> String {
 
 const TAKEOVER_VOICE_PREFIX: &str = "takeover:";
 
+/// The library key of a takeover's whole, untrimmed sound (never a voice).
+fn takeover_source_id(screen_id: &str) -> String {
+    format!("takeover-source:{screen_id}")
+}
+
 fn is_takeover_voice(sound_id: &str) -> bool {
     sound_id.starts_with(TAKEOVER_VOICE_PREFIX)
 }
@@ -223,7 +228,14 @@ impl SoundPlayer {
     pub(crate) fn playback(&self) -> SoundsPlayback {
         let inner = self.lock();
         SoundsPlayback {
-            voices: inner.voices.iter().map(PlayerVoice::wire).collect(),
+            // A video takeover's sound is no pad: Stop all never stops it,
+            // so it never lights Stop all either.
+            voices: inner
+                .voices
+                .iter()
+                .filter(|voice| !is_takeover_voice(&voice.sound_id))
+                .map(PlayerVoice::wire)
+                .collect(),
             session_without_sounds: inner.unmixed_session.is_some(),
         }
     }
@@ -591,6 +603,12 @@ impl SoundPlayer {
     /// soundboard's placement, so it lands with the picture), in the monitor
     /// as any sound. `offset_ms` is the file's sound start minus its picture
     /// start. Replaces any sound the takeover was playing.
+    ///
+    /// `still_playing` is asked under the player's lock after the WAV has
+    /// loaded: a takeover cleared, replaced or deleted during the load starts
+    /// nothing (its stop already ran and found no voice). Answers whether a
+    /// voice started.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn play_takeover_sound(
         &self,
         state: &AppState,
@@ -599,10 +617,14 @@ impl SoundPlayer {
         gain_db: f64,
         offset_ms: i64,
         at: Instant,
-    ) -> Result<()> {
+        still_playing: impl Fn() -> bool,
+    ) -> Result<bool> {
         let voice_name = takeover_voice_id(screen_id);
-        let cached = self.lock().library.get(&voice_name).cloned();
-        let pcm = match cached {
+        // The whole WAV is cached under its own key, never trimmed: a loop
+        // with a negative offset trims each pass from the original.
+        let source_name = takeover_source_id(screen_id);
+        let cached = self.lock().library.get(&source_name).cloned();
+        let cached_or_loaded: Arc<[i16]> = match cached {
             Some(pcm) => pcm,
             None => {
                 let path = std::path::PathBuf::from(audio_path);
@@ -619,6 +641,7 @@ impl SoundPlayer {
                 })?
             }
         };
+        let pcm = cached_or_loaded.clone();
         // A positive offset starts the sound later than the picture; a
         // negative one drops its first frames (it began before frame 0).
         let (received_at, pcm) = if offset_ms >= 0 {
@@ -631,8 +654,13 @@ impl SoundPlayer {
         let duration_ms = (frames as u64 * 1000 / 48_000) as u32;
         let gain = crate::audio::db_to_gain(gain_db as f32);
         let started_at_ms = now_ms().saturating_sub(at.elapsed().as_millis() as u64);
+        let source = cached_or_loaded.clone();
         let (key, bus, stopped) = {
             let mut inner = self.lock();
+            if !still_playing() {
+                return Ok(false);
+            }
+            inner.library.insert(source_name.clone(), source);
             inner.library.insert(voice_name.clone(), pcm.clone());
             inner.next_key += 1;
             let key = inner.next_key;
@@ -698,7 +726,7 @@ impl SoundPlayer {
             player.end_voice(&timer_state, key);
         });
         self.emit(state);
-        Ok(())
+        Ok(true)
     }
 
     /// Plan 268 V3: the takeover came off (or another started): its sound
@@ -706,7 +734,20 @@ impl SoundPlayer {
     pub(crate) fn stop_takeover_sound(&self, state: &AppState, screen_id: &str) {
         let voice_name = takeover_voice_id(screen_id);
         self.stop(state, Some(&voice_name));
-        self.lock().library.remove(&voice_name);
+        let mut inner = self.lock();
+        inner.library.remove(&voice_name);
+        inner.library.remove(&takeover_source_id(screen_id));
+    }
+
+    /// Whether a takeover's sound is playing (`sounds.playback` leaves it
+    /// out: it is no pad).
+    #[cfg(test)]
+    pub(crate) fn takeover_sound_playing(&self, screen_id: &str) -> bool {
+        let voice_name = takeover_voice_id(screen_id);
+        self.lock()
+            .voices
+            .iter()
+            .any(|voice| voice.sound_id == voice_name)
     }
 
     #[cfg(test)]
@@ -780,8 +821,10 @@ mod tests {
 
     /// Plan 268 V3: a video takeover's sound is placed on the bus at the
     /// pass instant plus the file's sound offset, at its own gain, never
-    /// looping; a negative offset drops the sound before frame 0; Stop all
-    /// leaves it under its picture and the takeover's own stop ends it.
+    /// looping; a negative offset drops the sound before frame 0, from the
+    /// original on every pass (review fix: never re-trimmed); Stop all leaves
+    /// it under its picture, `sounds.playback` never lists it (review fix: no
+    /// dead Stop all), and the takeover's own stop ends it.
     #[tokio::test]
     async fn a_takeover_sound_lands_at_its_pass_instant() {
         use crate::session_audio::TestCapturedSound;
@@ -792,63 +835,128 @@ mod tests {
         std::fs::write(&wav, write_wav_s16_stereo_48k(&one_second)).unwrap();
         let (handle, captured) = SoundboardHandle::test_capturing_bus();
         player.session_started("record", handle, 0, true);
+        let starts = |captured: &std::sync::mpsc::Receiver<TestCapturedSound>| {
+            let mut seen = Vec::new();
+            while let Ok(event) = captured.recv_timeout(Duration::from_millis(300)) {
+                seen.push(event);
+            }
+            seen
+        };
 
         let at = Instant::now();
-        player
-            .play_takeover_sound(&state, "intro", wav.to_str().unwrap(), -6.0, 120, at)
+        let started = player
+            .play_takeover_sound(
+                &state,
+                "intro",
+                wav.to_str().unwrap(),
+                -6.0,
+                120,
+                at,
+                || true,
+            )
             .await
             .unwrap();
-        let TestCapturedSound::Start {
+        assert!(started);
+        let seen = starts(&captured);
+        let Some(TestCapturedSound::Start {
             key,
             received_at,
             samples,
             gain,
             looping,
-        } = captured.recv_timeout(Duration::from_secs(2)).unwrap()
+        }) = seen.first().cloned()
         else {
-            panic!("a start");
+            panic!("a start: {seen:?}");
         };
         assert_eq!(received_at, at + Duration::from_millis(120));
         assert_eq!(samples, one_second.len());
         assert!((gain - crate::audio::db_to_gain(-6.0)).abs() < 1e-6);
         assert!(!looping);
-        let voices = player.playback().voices;
-        assert_eq!(voices.len(), 1);
-        assert_eq!(voices[0].sound_id, takeover_voice_id("intro"));
-        assert!(voices[0].on_air);
+        assert!(player.takeover_sound_playing("intro"));
+        assert!(
+            player.playback().voices.is_empty(),
+            "a takeover's sound is no pad"
+        );
 
         // Stop all is the soundboard's, not the takeover's.
         player.stop(&state, None);
-        assert_eq!(player.playback().voices.len(), 1);
+        assert!(player.takeover_sound_playing("intro"));
 
-        // A new pass (Loop) replaces the voice; a negative offset trims.
-        let again = Instant::now();
-        player
-            .play_takeover_sound(&state, "intro", wav.to_str().unwrap(), 0.0, -250, again)
-            .await
-            .unwrap();
-        let mut seen = Vec::new();
-        while let Ok(event) = captured.recv_timeout(Duration::from_millis(500)) {
-            seen.push(event);
+        // Two loop passes with a negative offset: each trims the original.
+        for pass in 0..2 {
+            let again = Instant::now();
+            player
+                .play_takeover_sound(
+                    &state,
+                    "intro",
+                    wav.to_str().unwrap(),
+                    0.0,
+                    -250,
+                    again,
+                    || true,
+                )
+                .await
+                .unwrap();
+            let seen = starts(&captured);
+            if pass == 0 {
+                assert!(seen.contains(&TestCapturedSound::Stop { key: Some(key) }));
+            }
+            let trimmed = seen.iter().find_map(|event| match event {
+                TestCapturedSound::Start {
+                    received_at,
+                    samples,
+                    ..
+                } => Some((*received_at, *samples)),
+                _ => None,
+            });
+            assert_eq!(
+                trimmed,
+                Some((again, one_second.len() - 250 * 48 * 2)),
+                "pass {pass}"
+            );
         }
-        assert!(seen.contains(&TestCapturedSound::Stop { key: Some(key) }));
-        let trimmed = seen.iter().find_map(|event| match event {
-            TestCapturedSound::Start {
-                received_at,
-                samples,
-                ..
-            } => Some((*received_at, *samples)),
-            _ => None,
-        });
-        assert_eq!(trimmed, Some((again, one_second.len() - 250 * 48 * 2)));
 
         player.stop_takeover_sound(&state, "intro");
-        assert!(player.playback().voices.is_empty());
+        assert!(!player.takeover_sound_playing("intro"));
+        let inner = player.lock();
+        assert!(!inner.library.contains_key(&takeover_voice_id("intro")));
+        assert!(!inner.library.contains_key(&takeover_source_id("intro")));
+    }
+
+    /// Review fix: a takeover cleared, replaced or deleted while its WAV
+    /// loads starts no voice (its stop ran before the voice existed, and
+    /// Stop all can't reach a takeover's sound).
+    #[tokio::test]
+    async fn a_takeover_stopped_during_the_load_starts_no_sound() {
+        use crate::session_audio::TestCapturedSound;
+        let (dir, state, _events) = player_state();
+        let player = state.soundboard.clone();
+        let wav = dir.join("intro.wav");
+        std::fs::write(&wav, write_wav_s16_stereo_48k(&vec![1_000; 4_800 * 2])).unwrap();
+        let (handle, captured) = SoundboardHandle::test_capturing_bus();
+        player.session_started("record", handle, 0, true);
+
+        let started = player
+            .play_takeover_sound(
+                &state,
+                "intro",
+                wav.to_str().unwrap(),
+                0.0,
+                0,
+                Instant::now(),
+                || false,
+            )
+            .await
+            .unwrap();
+        assert!(!started);
+        assert!(!player.takeover_sound_playing("intro"));
+        assert!(player.lock().library.is_empty(), "no PCM left behind");
         assert!(
-            !player
-                .lock()
-                .library
-                .contains_key(&takeover_voice_id("intro"))
+            !matches!(
+                captured.recv_timeout(Duration::from_millis(300)),
+                Ok(TestCapturedSound::Start { .. })
+            ),
+            "the bus never hears it"
         );
     }
 

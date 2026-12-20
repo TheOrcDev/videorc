@@ -452,6 +452,20 @@ impl Default for WindowsD3d11LayerEffects {
     }
 }
 
+/// Whether an upload slot copies its pixels again this tick: always for a
+/// mutable source, and for an immutable one (an image, a takeover) whenever
+/// its revision changed. A playing video takeover (plan 268) is an
+/// immutable upload whose every frame carries a new revision, so each new
+/// frame is copied once and a held frame never is.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_d3d11_upload_requires_update(
+    immutable: bool,
+    cached_revision: u64,
+    revision: u64,
+) -> bool {
+    !immutable || cached_revision != revision
+}
+
 /// Where `SceneVs` puts one corner of a layer: `destination` (normalized
 /// output rect) at `unit`, then, for a sprite, the 2x2 turn about its pivot
 /// in output pixels (`texel` = 1 / output size). The Rust twin of the shader,
@@ -2176,8 +2190,11 @@ mod runtime {
             };
 
             let entry = &mut self.uploads[index];
-            let requires_update =
-                !upload.immutable || entry.content_revision != upload.content_revision;
+            let requires_update = windows_d3d11_upload_requires_update(
+                upload.immutable,
+                entry.content_revision,
+                upload.content_revision,
+            );
             let mut upload_micros = None;
             if requires_update {
                 let upload_started_at = Instant::now();
